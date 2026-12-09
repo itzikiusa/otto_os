@@ -252,6 +252,19 @@ fn dangerous_detail_surfaces_cadence_and_destination() {
     assert!(d.ends_with(" … (+50 more characters)"), "{d}");
 }
 
+#[test]
+fn dangerous_detail_says_what_a_check_update_changes() {
+    let args = serde_json::json!({"run_id":"r","check_id":"c","decision":"skip","note":"flaky"});
+    let d = dangerous_detail("otto.update_flow_check", &args);
+    assert!(
+        d.ends_with("'c' in Thread Flow 'r': decision 'skip'; edits note"),
+        "{d}"
+    );
+    let args = serde_json::json!({"run_id":"r","check_id":"c","command":"true","kind":"command"});
+    let d = dangerous_detail("otto.update_flow_check", &args);
+    assert!(d.ends_with(": command 'true'; edits kind"), "{d}");
+}
+
 // ----- All-features expansion -----------------------------------------
 
 /// (bare short name, mutating) for every spec.
@@ -1423,6 +1436,24 @@ fn query_db_readonly_leaves_the_read_only_verdict_to_the_route() {
     assert!(route_for("query_db_readonly", &json!({"connection_id":"c1"})).is_err());
 }
 
+/// C-612: the one-call schema summary is a default-on read that takes a
+/// connection reference and calls the schema-context route.
+#[test]
+fn db_schema_summary_reads_the_schema_context_route() {
+    let call = route_for(
+        "db_schema_summary",
+        &json!({"connection_id":"c1","node":"db:shop"}),
+    )
+    .unwrap();
+    assert_eq!(
+        call.path,
+        "/api/v1/connections/c1/db/schema-context?node=db%3Ashop"
+    );
+    assert!(!tool_is_mutating("db_schema_summary"));
+    assert!(DEFAULT_ENABLED.contains(&"db_schema_summary"));
+    assert!(REF_ARGS.contains(&("db_schema_summary", "connection_id", "connection")));
+}
+
 #[test]
 fn query_db_is_a_governed_irreversible_database_writer() {
     let specs = otto_tool_specs();
@@ -1687,6 +1718,7 @@ fn long_running_tools_get_a_longer_self_call_budget() {
         75
     );
     assert!(call_timeout("api_run_automation", &json!({})).as_secs() >= 120);
+    assert!(call_timeout("run_flow_api_check", &json!({})).as_secs() >= 120);
     assert!(call_timeout("k8s_logs", &json!({})).as_secs() > 60);
 }
 
@@ -1773,15 +1805,29 @@ fn new_discovery_and_git_tools_route_and_classify() {
     assert!(DANGEROUS.contains(&"merge_pr"));
     let c = route_for(
         "merge_pr",
-        &json!({"repo_id":"r","number":4,"strategy":"squash"}),
+        &json!({"repo_id":"r","number":4,"strategy":"squash","expected_head_sha":"abc123"}),
     )
     .unwrap();
     assert_eq!(
         (c.method, c.path.as_str()),
         (Method::Post, "/api/v1/repos/r/prs/4/merge")
     );
-    assert_eq!(c.body.unwrap(), json!({"strategy":"squash"}));
-    assert!(dangerous_detail("otto.merge_pr", &json!({"repo_id":"r","number":4})).contains("#4"));
+    // G-419: the reviewed head is forwarded, so a newer push gets the route's 409.
+    assert_eq!(
+        c.body.unwrap(),
+        json!({"strategy":"squash","expected_head_sha":"abc123"})
+    );
+    // G-425: an omitted strategy is a merge commit (MergePrReq's default).
+    let detail = dangerous_detail("otto.merge_pr", &json!({"repo_id":"r","number":4}));
+    assert!(
+        detail.contains("#4") && detail.contains("strategy: merge, head: not pinned"),
+        "{detail}"
+    );
+    assert!(dangerous_detail(
+        "otto.merge_pr",
+        &json!({"repo_id":"r","number":4,"expected_head_sha":"abc123"})
+    )
+    .contains("head: abc123"));
     assert_eq!(
         route_for(
             "list_prs",
@@ -2955,6 +3001,16 @@ fn previews_cut_on_characters_and_say_how_much_is_hidden() {
         &json!({"channel": "#ops", "text": whole}),
     );
     assert!(card.ends_with(&whole) && !card.contains("more characters"));
+    // An agent's database write is approved on its whole statement (C-603).
+    let stmt = format!(
+        "{}; DELETE FROM orders",
+        "INSERT INTO t VALUES (1);".repeat(60)
+    );
+    let card = dangerous_detail(
+        "otto.query_db",
+        &json!({"connection_id": "c", "statement": stmt}),
+    );
+    assert!(card.ends_with("; DELETE FROM orders"), "{card}");
     // No team named: the card says the default team is used.
     let card = dangerous_detail(
         "otto.slack_post_message",
@@ -3311,6 +3367,11 @@ fn thread_flow_tools_have_governed_routes_and_encoded_ids() {
             "/api/v1/thread-flows/r%2Fx/tasks/t?workspace_id=w%20s",
         ),
         (
+            "update_flow_check",
+            Method::Patch,
+            "/api/v1/thread-flows/r%2Fx/checks/c?workspace_id=w%20s",
+        ),
+        (
             "report_flow_finding",
             Method::Patch,
             "/api/v1/thread-flows/r%2Fx/findings/f?workspace_id=w%20s",
@@ -3318,7 +3379,7 @@ fn thread_flow_tools_have_governed_routes_and_encoded_ids() {
     ];
     for (tool, method, path) in cases {
         let call = route_for(tool, &json!({
-            "workspace_id":"w s", "run_id":"r/x", "question_id":"q", "task_id":"t", "finding_id":"f",
+            "workspace_id":"w s", "run_id":"r/x", "question_id":"q", "task_id":"t", "finding_id":"f", "check_id":"c",
             "limit":2, "action":"pause", "status": if tool == "list_thread_flows" {"running"} else {"verified"},
         })).unwrap();
         assert_eq!(call.method, method, "{tool}");
@@ -3331,6 +3392,19 @@ fn thread_flow_tools_have_governed_routes_and_encoded_ids() {
             assert!(body.get("workspace_id").is_none() && body.get("run_id").is_none());
         }
     }
+    // A worker's API check run: a POST that is not mutating, so no card.
+    let api = route_for(
+        "run_flow_api_check",
+        &json!({"check_id":"c/1", "base_url":"http://127.0.0.1:8080", "run_id":"r"}),
+    )
+    .unwrap();
+    assert_eq!(api.method, Method::Post);
+    assert_eq!(api.path, "/api/v1/thread-flows/checks/c%2F1/api-run");
+    assert_eq!(
+        api.body.unwrap(),
+        json!({"base_url":"http://127.0.0.1:8080"})
+    );
+    assert!(!super::catalog::tool_is_mutating("run_flow_api_check"));
     let new = route_for(
         "report_flow_finding",
         &json!({"run_id":"r", "claim":"race"}),
@@ -3338,6 +3412,14 @@ fn thread_flow_tools_have_governed_routes_and_encoded_ids() {
     .unwrap();
     assert_eq!(new.method, Method::Post);
     assert_eq!(new.path, "/api/v1/thread-flows/r/findings");
+    let add = route_for(
+        "update_flow_check",
+        &json!({"run_id":"r", "title":"Builds", "kind":"command", "priority":"high"}),
+    )
+    .unwrap();
+    assert_eq!(add.method, Method::Post);
+    assert_eq!(add.path, "/api/v1/thread-flows/r/checks");
+    assert_eq!(add.body.unwrap()["title"], "Builds");
     assert!(route_for(
         "report_flow_finding",
         &json!({"run_id":"r","status":"verified"})
@@ -3348,4 +3430,21 @@ fn thread_flow_tools_have_governed_routes_and_encoded_ids() {
         &json!({"run_id":"r","finding_id":"f"})
     )
     .is_err());
+}
+
+/// G-427: an agent can anchor a comment on a deleted line and to the head it read.
+#[test]
+fn comment_pr_forwards_side_old_line_and_commit_id() {
+    let c = route_for(
+        "comment_pr",
+        &json!({"repo_id":"r","number":4,"body":"b","path":"a.rs","line":7,
+                "side":"old","old_line":7,"commit_id":"abc"}),
+    )
+    .unwrap();
+    let body = c.body.unwrap();
+    assert_eq!(
+        (body["side"].as_str(), body["old_line"].as_u64()),
+        (Some("old"), Some(7))
+    );
+    assert_eq!(body["commit_id"], "abc");
 }

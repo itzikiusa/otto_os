@@ -100,6 +100,7 @@ impl Driver for RedisDriver {
             default_port: 6379,
             schema_levels: vec!["Database".into(), "Namespace".into(), "Key".into()],
             query_language: "redis".into(),
+            no_backslash_escapes: None,
         }
     }
 
@@ -277,10 +278,11 @@ impl Driver for RedisDriver {
                 let mut bare: Vec<String> = Vec::new();
                 for key in &scan.keys {
                     match key.split_once(':') {
-                        Some((prefix, _)) => {
+                        // A non-UTF-8 key (shown quoted) has no namespace pattern.
+                        Some((prefix, _)) if !key.starts_with('"') => {
                             *namespaces.entry(prefix.to_string()).or_insert(0) += 1;
                         }
-                        None => bare.push(key.clone()),
+                        _ => bare.push(key.clone()),
                     }
                 }
 
@@ -460,9 +462,10 @@ impl Driver for RedisDriver {
 
         // Trip 1 (DB-08): TYPE + TTL + OBJECT ENCODING pipelined. Trip 2: the
         // type-dependent length + preview, also pipelined where possible.
-        let (ty, ttl, encoding) = key_header(&mut conn, &key).await;
+        let raw = key_bytes(&key);
+        let (ty, ttl, encoding) = key_header(&mut conn, &raw).await;
         conn.ensure_alive()?;
-        let (length, preview) = length_and_preview(&mut conn, &key, &ty).await;
+        let (length, preview) = length_and_preview(&mut conn, &raw, &ty).await;
         conn.ensure_alive()?;
 
         let mut detail = ObjectDetail::new(key, NodeKind::Key);
@@ -478,7 +481,7 @@ impl Driver for RedisDriver {
 
     async fn run(&self, cfg: &ResolvedConfig, req: &QueryRequest) -> Result<QueryResult> {
         // Parse every command line upfront (honouring single/double quotes,
-        // `\xHH` binary escapes, and inline `#` comments) and validate against
+        // `\xHH` binary escapes; whole-line `#` comments are skipped) and validate against
         // continuous-stream / framing guards before opening the connection.
         let mut commands: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
         for raw_line in req.statement.lines() {
@@ -554,7 +557,9 @@ impl Driver for RedisDriver {
                 }
                 Err(e) => {
                     results.push(types::errored_batch_entry(preview, e.to_string()));
-                    break;
+                    if !req.continue_on_error {
+                        break;
+                    }
                 }
             }
         }
@@ -857,9 +862,9 @@ async fn scan_keys(
         }
         cmd.arg("COUNT").arg(count);
 
-        let (next, batch): (u64, Vec<String>) =
+        let (next, batch): (u64, Vec<Vec<u8>>) =
             cmd.query_async(conn).await.map_err(types::upstream)?;
-        keys.extend(batch);
+        keys.extend(batch.into_iter().map(key_text));
         cursor = next;
 
         if keys.len() >= key_cap {
@@ -901,6 +906,31 @@ async fn build_key_nodes(
         nodes.push(truncation_hint(db, "More keys — refine the prefix"));
     }
     Ok(nodes)
+}
+
+/// A key as the tree shows it: verbatim when UTF-8, else the console's quoted
+/// `\xHH` form, which [`key_bytes`] (and the console) parse back to the bytes.
+fn key_text(raw: Vec<u8>) -> String {
+    String::from_utf8(raw).unwrap_or_else(|e| {
+        let mut s = String::from("\"");
+        for &b in e.as_bytes() {
+            match b {
+                b'"' | b'\\' => s.extend(['\\', b as char]),
+                0x20..=0x7e => s.push(b as char),
+                _ => s.push_str(&format!("\\x{b:02x}")),
+            }
+        }
+        s.push('"');
+        s
+    })
+}
+
+/// The bytes a tree key addresses: the inverse of [`key_text`].
+fn key_bytes(key: &str) -> Vec<u8> {
+    match try_split_args(key).as_deref() {
+        Ok([one]) if key.starts_with('"') && std::str::from_utf8(one).is_err() => one.clone(),
+        _ => key.as_bytes().to_vec(),
+    }
 }
 
 /// A passive (non-clickable, non-expandable) hint row appended to a truncated
@@ -1000,7 +1030,7 @@ async fn types_of(conn: &mut BoundedConnection, keys: &[String]) -> Vec<String> 
     for chunk in keys.chunks(KEY_LIST_CAP) {
         let mut pipe = redis::pipe();
         for key in chunk {
-            pipe.cmd("TYPE").arg(key);
+            pipe.cmd("TYPE").arg(key_bytes(key));
         }
         match pipe.query_async::<Vec<String>>(conn).await {
             Ok(mut types) if types.len() == chunk.len() => out.append(&mut types),
@@ -1013,7 +1043,7 @@ async fn types_of(conn: &mut BoundedConnection, keys: &[String]) -> Vec<String> 
 /// `TYPE`, `TTL` and `OBJECT ENCODING` for one key in a single pipelined
 /// round trip. Each reply is decoded independently, so one failing command
 /// (e.g. `OBJECT` disabled by ACL) degrades only its own field.
-async fn key_header(conn: &mut BoundedConnection, key: &str) -> (String, i64, Option<String>) {
+async fn key_header(conn: &mut BoundedConnection, key: &[u8]) -> (String, i64, Option<String>) {
     let mut pipe = redis::pipe();
     // Per-command errors come back in place (as `ServerError` values).
     pipe.ignore_errors();
@@ -1068,7 +1098,7 @@ fn decode_key_header(replies: Vec<RedisValue>) -> (String, i64, Option<String>) 
 /// previews are cursor scans, so they run after the length.
 async fn length_and_preview(
     conn: &mut BoundedConnection,
-    key: &str,
+    key: &[u8],
     ty: &str,
 ) -> (Option<i64>, JsonValue) {
     let len_cmd = match ty {
@@ -1122,7 +1152,7 @@ async fn length_and_preview(
 }
 
 /// `TYPE key` → "string"/"hash"/... ("none" when missing).
-async fn type_of(conn: &mut BoundedConnection, key: &str) -> String {
+async fn type_of(conn: &mut BoundedConnection, key: &[u8]) -> String {
     redis::cmd("TYPE")
         .arg(key)
         .query_async::<String>(conn)
@@ -1131,7 +1161,7 @@ async fn type_of(conn: &mut BoundedConnection, key: &str) -> String {
 }
 
 /// Length of the value sized appropriately for its type.
-async fn length_of(conn: &mut BoundedConnection, key: &str, ty: &str) -> Option<i64> {
+async fn length_of(conn: &mut BoundedConnection, key: &[u8], ty: &str) -> Option<i64> {
     let cmd = match ty {
         "string" => "STRLEN",
         "hash" => "HLEN",
@@ -1149,7 +1179,7 @@ async fn length_of(conn: &mut BoundedConnection, key: &str, ty: &str) -> Option<
 /// value can be hundreds of MB), `HSCAN`/`SSCAN` instead of `HGETALL`/`SMEMBERS`
 /// (a hash/set can hold millions of members), and range commands with an
 /// explicit stop for list/zset/stream.
-async fn preview_of(conn: &mut BoundedConnection, key: &str, ty: &str) -> JsonValue {
+async fn preview_of(conn: &mut BoundedConnection, key: &[u8], ty: &str) -> JsonValue {
     match ty {
         "string" => redis::cmd("GETRANGE")
             .arg(key)
@@ -1210,7 +1240,7 @@ async fn preview_of(conn: &mut BoundedConnection, key: &str, ty: &str) -> JsonVa
 /// collection the way `HGETALL`/`SMEMBERS` did.
 async fn scan_preview(
     conn: &mut BoundedConnection,
-    key: &str,
+    key: &[u8],
     cmd: &str,
     pairs: bool,
 ) -> JsonValue {
@@ -1597,7 +1627,8 @@ fn bytes_to_json(bytes: Vec<u8>) -> JsonValue {
 /// - Single-quoted `'...'` strings preserve all characters literally except
 ///   `\'` (so `'a\\b'` retains both backslashes and `'{"a": "b c"}'` stays intact).
 /// - A closing quote (`"` or `'`) must be followed by whitespace or end-of-line.
-/// - Unquoted `#` at a token boundary starts an inline comment to end-of-line.
+/// - `#` is an ordinary character (`SET color #ff0000`); only a whole line
+///   starting with `#` is a comment, and callers skip it before splitting.
 /// - Unclosed single or double quotes return an error instead of executing a
 ///   mangled command.
 fn try_split_args(line: &str) -> Result<Vec<Vec<u8>>> {
@@ -1680,10 +1711,6 @@ fn try_split_args(line: &str) -> Result<Vec<Vec<u8>>> {
                 '\'' => {
                     in_single = true;
                     has_token = true;
-                }
-                '#' if !has_token => {
-                    // Inline `#` comment after whitespace (or at start of line).
-                    break;
                 }
                 c if c.is_whitespace() => {
                     if has_token {
@@ -1841,7 +1868,18 @@ fn command_is_read_only(parts: &[Vec<u8>]) -> bool {
         .map(str::to_ascii_uppercase);
 
     match upper.as_str() {
-        "CONFIG" => matches!(sub.as_deref(), Some("GET" | "HELP")),
+        // A CONFIG GET pattern that can match a credential parameter is not a read.
+        "CONFIG" => match sub.as_deref() {
+            Some("GET") => parts[2..].iter().all(|p| {
+                let p = String::from_utf8_lossy(p).to_ascii_lowercase();
+                !p.contains(['[', '\\'])
+                    && !REDIS_SECRET_CONFIGS
+                        .iter()
+                        .any(|s| glob_matches(p.as_bytes(), s.as_bytes()))
+            }),
+            Some("HELP") => true,
+            _ => false,
+        },
         "CLIENT" => matches!(
             sub.as_deref(),
             Some("ID" | "INFO" | "LIST" | "GETNAME" | "GETREDIR" | "TRACKINGINFO" | "HELP")
@@ -1851,7 +1889,8 @@ fn command_is_read_only(parts: &[Vec<u8>]) -> bool {
             Some("USAGE" | "STATS" | "DOCTOR" | "MALLOC-STATS" | "HELP")
         ),
         "ACL" => match sub.as_deref() {
-            Some("WHOAMI" | "LIST" | "USERS" | "GETUSER" | "CAT" | "DRYRUN" | "HELP") => true,
+            // LIST and GETUSER return password hashes: not offered as reads.
+            Some("WHOAMI" | "USERS" | "CAT" | "DRYRUN" | "HELP") => true,
             Some("LOG") => match parts.get(2).and_then(|b| std::str::from_utf8(b).ok()) {
                 None => true,
                 Some(arg) => parts.len() == 3 && arg.parse::<u64>().is_ok(),
@@ -1903,6 +1942,27 @@ fn command_is_read_only(parts: &[Vec<u8>]) -> bool {
             )
         ),
         other => REDIS_READ_ONLY_VERBS.contains(&other),
+    }
+}
+
+/// Config parameters holding credentials; CONFIG GET of any of them is never a read.
+const REDIS_SECRET_CONFIGS: &[&str] = &[
+    "requirepass",
+    "masterauth",
+    "masteruser",
+    "tls-key-file-pass",
+    "tls-client-key-file-pass",
+];
+
+/// Redis-style glob match for `*` and `?` (callers refuse `[` and `\\`).
+fn glob_matches(pattern: &[u8], name: &[u8]) -> bool {
+    match pattern.first() {
+        None => name.is_empty(),
+        Some(b'*') => (0..=name.len()).any(|i| glob_matches(&pattern[1..], &name[i..])),
+        Some(&c) => {
+            name.first().is_some_and(|&n| c == b'?' || c == n)
+                && glob_matches(&pattern[1..], &name[1..])
+        }
     }
 }
 
@@ -2409,6 +2469,20 @@ mod tests {
         assert!(!c.explain);
     }
 
+    // C-261: the UI quotes a key holding `'` (or starting with `#`) as `"…"`;
+    // bare, `'` opens a span here and `'tmp'` would name the key tmp.
+    #[test]
+    fn split_args_reads_ui_quoted_apostrophe_and_hash_keys_back() {
+        assert_eq!(
+            split_args(r#"GET "user:o'brien""#),
+            vec!["GET", "user:o'brien"]
+        );
+        assert_eq!(split_args(r#"GET "'tmp'""#), vec!["GET", "'tmp'"]);
+        assert_eq!(split_args("GET #tmp"), vec!["GET", "#tmp"]);
+        assert!(try_split_args("GET user:o'brien").is_err());
+        assert_eq!(split_args("GET 'tmp'"), vec!["GET", "tmp"]);
+    }
+
     #[test]
     fn split_args_handles_quotes_and_spaces() {
         assert_eq!(split_args("GET app:name"), vec!["GET", "app:name"]);
@@ -2454,14 +2528,17 @@ mod tests {
         // Empty quoted strings produce an empty argument (`SET k ""` or `SET k ''`).
         assert_eq!(split_args(r#"SET empty """#), vec!["SET", "empty", ""]);
         assert_eq!(split_args("SET empty ''"), vec!["SET", "empty", ""]);
-        // Inline `#` comment after whitespace is stripped, while `#` inside a
-        // token or inside quotes is preserved.
+        // `#` is an ordinary argument character, as in redis-cli (no inline comments).
         assert_eq!(
-            split_args("INCR counter:visits   # increment visit counter"),
-            vec!["INCR", "counter:visits"]
+            split_args("MSET a 1 #b 2"),
+            vec!["MSET", "a", "1", "#b", "2"]
         );
         assert_eq!(
-            split_args(r##"HSET user#1 tag "#vip" # inline note"##),
+            split_args("SET color #ff0000"),
+            vec!["SET", "color", "#ff0000"]
+        );
+        assert_eq!(
+            split_args(r##"HSET user#1 tag "#vip""##),
             vec!["HSET", "user#1", "tag", "#vip"]
         );
         // Unclosed quotes or closing quotes not followed by whitespace fail with a validation error.
@@ -2566,6 +2643,29 @@ mod tests {
     }
 
     #[test]
+    fn key_ids_keep_slashes_and_non_utf8_bytes() {
+        // A key or namespace with `/` parses back whole from its node id.
+        for key in ["a/b:c", "cache:https://example.com/a"] {
+            let id = format!("kdb:0/key:{key}");
+            let path = NodePath::parse(&id);
+            assert_eq!(path.get("key"), Some(key));
+            assert_eq!(path.get("kdb"), Some("0"));
+            assert_eq!(path.to_id(), id);
+        }
+        assert_eq!(
+            NodePath::parse("kdb:2/ns:http://x").get("ns"),
+            Some("http://x")
+        );
+        // A non-UTF-8 key is shown in the console's quoted form and addresses its exact bytes.
+        let raw = b"\xac\xed\x00\x05t\"q\\:x".to_vec();
+        let shown = key_text(raw.clone());
+        assert_eq!(shown, r#""\xac\xed\x00\x05t\"q\\:x""#);
+        assert_eq!(key_bytes(&shown), raw);
+        assert_eq!(key_text(b"plain".to_vec()), "plain");
+        assert_eq!(key_bytes("\"quoted\""), b"\"quoted\"");
+    }
+
+    #[test]
     fn statement_read_only_and_keys_classification_matches_executor_parsing() {
         assert!(statement_is_read_only(
             "GET k\n# comment\nXLEN stream:orders # inline"
@@ -2585,6 +2685,20 @@ mod tests {
         assert!(!statement_is_read_only("MEMORY PURGE"));
         assert!(!statement_is_read_only("MEMORY UNKNOWN"));
         assert!(!statement_is_read_only("CONFIG SET maxmemory 100"));
+        // Credentials are not reads: a CONFIG GET pattern that can match one, and ACL LIST/GETUSER.
+        assert!(statement_is_read_only("CONFIG GET maxmemory max* save"));
+        for secret in [
+            "CONFIG GET requirepass",
+            "CONFIG GET *",
+            "config get \"require*\"",
+            "CONFIG GET maxmemory *auth",
+            "CONFIG GET ?asteruser",
+            "CONFIG GET [r]equirepass",
+            "ACL LIST",
+            "ACL GETUSER default",
+        ] {
+            assert!(!statement_is_read_only(secret), "{secret}");
+        }
         assert!(!statement_is_read_only("CONFIG RESETSTAT"));
         assert!(!statement_is_read_only("CLIENT KILL ID 7"));
         assert!(!statement_is_read_only("ACL LOG RESET"));

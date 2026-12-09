@@ -13,7 +13,9 @@ import { git } from '../../../lib/stores/git.svelte';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
 import { ide, ideBasename, type IdeBottomTab } from '../ideStore.svelte';
-import { ideGit } from './ideGitController.svelte';
+import { DISCARD_UNDO, ideGit } from './ideGitController.svelte';
+import { warnStashConflicts } from '../../../lib/gitStashOutcome';
+import { refNameProblem } from '../../../lib/gitRefName';
 
 export type IdeMenuAnchor = MouseEvent | KeyboardEvent | Element | null;
 
@@ -108,8 +110,7 @@ export async function gitCreateNewBranch(absPath: string): Promise<void> {
     title: 'New Git branch',
     confirmLabel: 'Create & checkout',
     placeholder: 'feat/my-change',
-    validate: (v) =>
-      /\s/.test(v) || v.includes('..') ? 'Branch names cannot contain spaces or "..".' : null,
+    validate: (v) => refNameProblem(v),
   });
   if (!name) return;
   try {
@@ -169,8 +170,17 @@ export async function gitOpenBranchesMenu(absPath: string, anchor: IdeMenuAnchor
         hint: br.sha?.slice(0, 7),
         action: () => {
           const localName = br.name.replace(/^[^/]+\//, '');
-          void gitApi
-            .checkout(repo.id, { branch: localName, create: !local.some((l) => l.name === localName) })
+          const create = !local.some((l) => l.name === localName);
+          // The checkout route's create bases on origin/<name> only: any other
+          // remote creates the branch AT its own ref (else it forks from HEAD).
+          const switched = create && !br.name.startsWith('origin/')
+            ? api.post<RepoStatusResp>(`/repos/${encodeURIComponent(repo.id)}/branch`, {
+              name: localName,
+              start_point: br.name,
+              checkout: true,
+            })
+            : gitApi.checkout(repo.id, { branch: localName, create });
+          void switched
             .then(async (st) => {
               ideGit.applyStatus(repo.id, st);
               git.bumpRefs(repo.id);
@@ -224,7 +234,13 @@ export async function gitUnstashMenu(absPath: string, anchor: IdeMenuAnchor): Pr
       label: `stash@{${s.index}}: ${s.message || s.sha.slice(0, 7)}`,
       icon: 'archive',
       hint: 'Pop',
-      action: () => {
+      action: async () => {
+        // G-244: the same confirm and outcome check as the Git page's stash browser.
+        const ok = await confirmer.ask(
+          `Apply stash@{${s.index}} to your working tree and remove it from the stash list? If it conflicts, the stash is kept.`,
+          { title: 'Pop stash', confirmLabel: 'Pop' },
+        );
+        if (!ok) return;
         void api
           .post<RepoStatusResp>(`/repos/${encodeURIComponent(repo.id)}/stash`, {
             op: 'pop',
@@ -235,7 +251,7 @@ export async function gitUnstashMenu(absPath: string, anchor: IdeMenuAnchor): Pr
             git.bumpRefs(repo.id);
             await ide.loadTree();
             await ideGit.reloadCleanOpenTabsForRepo(repo.path);
-            toasts.success(`Popped stash@{${s.index}}`, repo.name);
+            if (!warnStashConflicts('pop', st)) toasts.success(`Popped stash@{${s.index}}`, repo.name);
           })
           .catch((err) => toastError('Couldn’t apply stash', err));
       },
@@ -265,13 +281,12 @@ export async function gitRollbackSingleFile(absPath: string): Promise<void> {
   const rel = ideGit.repoRelativePath(repo, absPath);
   if (!rel) return;
   const ok = await confirmer.ask(
-    `Rollback uncommitted changes in “${ideBasename(absPath)}”? This cannot be undone from Git (a Local History snapshot is preserved).`,
+    `Rollback uncommitted changes in “${ideBasename(absPath)}”? ${DISCARD_UNDO}`,
     { title: 'Rollback file?', confirmLabel: 'Rollback', danger: true },
   );
   if (!ok) return;
   try {
-    await ideGit.discardPaths(repo.id, [rel], false);
-    toasts.info('Rolled back changes', ideBasename(absPath));
+    await ideGit.discardPaths(repo.id, [rel], false, `Rolled back ${ideBasename(absPath)}`);
   } catch (e) {
     toastError('Couldn’t rollback file', e);
   }

@@ -361,3 +361,143 @@ async fn early_exit_with_large_stdin_reports_git_error_not_epipe() {
         "{stderr}"
     );
 }
+
+/// G-037: a GIT_DIR / GIT_INDEX_FILE inherited from the shell that started
+/// the daemon must not redirect a repo's git.
+#[test]
+fn base_cmd_scrubs_inherited_repo_location() {
+    let cmd = LocalGit::new("/tmp").base_cmd();
+    for k in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+    ] {
+        assert!(
+            cmd.as_std().get_envs().any(|(n, v)| n == k && v.is_none()),
+            "{k} is inherited"
+        );
+    }
+}
+
+/// G-039: a repo's `gc.auto` / `maintenance.auto` never start an auto-gc
+/// inside a daemon spawn (command-line config beats the repo's).
+#[tokio::test]
+async fn repo_auto_gc_is_off_inside_daemon_git() {
+    let (_tmp, repo) = repo();
+    sh(&repo, &["config", "gc.auto", "1"]);
+    sh(&repo, &["config", "maintenance.auto", "true"]);
+    let git = LocalGit::new(&repo);
+    for (verb, want) in [("gc.auto", "0"), ("maintenance.auto", "false")] {
+        let got = git.run(&["config", "--get", verb]).await.expect("config");
+        assert_eq!(got.trim(), want, "{verb}");
+    }
+    let got = git
+        .run(&["commit", "--allow-empty", "-m", "x"])
+        .await
+        .map(|_| ());
+    assert!(got.is_ok(), "{got:?}");
+}
+
+/// G-048: a hook sees the person's locale (no forced `LC_ALL=C`) while git's
+/// own messages stay English for the error mapping.
+#[tokio::test]
+async fn hooks_keep_the_locale_and_git_messages_stay_english() {
+    let (tmp, repo) = repo();
+    let seen = tmp.path().join("seen");
+    let hook = repo.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\necho \"[$LC_ALL][$LC_MESSAGES]\" > '{}'\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = LocalGit::new(&repo);
+    git.run(&["commit", "--allow-empty", "-m", "c"])
+        .await
+        .expect("commit");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), "[][C]");
+}
+
+/// G-049: a hook that leaves a background child holding git's stdout must
+/// not turn a finished commit into a timeout, and the child is ended.
+#[tokio::test]
+async fn a_hook_child_holding_the_pipe_does_not_stall_the_commit() {
+    let (tmp, repo) = repo();
+    let pid_file = tmp.path().join("bg.pid");
+    let hook = repo.join(".git/hooks/post-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nsleep 60 &\necho $! > '{}'\nexit 0\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = LocalGit::new(&repo).with_budget(std::time::Duration::from_secs(10));
+    let started = std::time::Instant::now();
+    let got = git.run(&["commit", "--allow-empty", "-m", "c"]).await;
+    assert!(got.is_ok(), "{got:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "the hook's background child still runs");
+}
+
+/// G-051: a missing git binary is a 409 that says to install git, not a 500.
+#[tokio::test]
+async fn a_missing_git_binary_is_a_typed_error() {
+    let (_tmp, repo) = repo();
+    let git = LocalGit::new(&repo).with_git_bin("/nonexistent/otto-no-git");
+    let err = git.run(&["status"]).await.unwrap_err();
+    assert!(
+        matches!(&err, otto_core::Error::Conflict(m) if m.contains("install Git")),
+        "{err:?}"
+    );
+}
+
+/// G-138: a pre-commit hook's whole report reaches the person as a 409.
+#[tokio::test]
+async fn a_failing_hook_returns_its_whole_output() {
+    let (_tmp, repo) = repo();
+    let hook = repo.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nfor i in $(seq 1 30); do echo \"lint error $i\"; done\nexit 1\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(repo.join("f.txt"), "x").unwrap();
+    sh(&repo, &["add", "f.txt"]);
+    let git = LocalGit::new(&repo);
+    for err in [
+        git.commit_signed("c", false, None).await.unwrap_err(),
+        git.commit("c", false).await.unwrap_err(),
+    ] {
+        let otto_core::Error::Conflict(m) = &err else {
+            panic!("{err:?}")
+        };
+        assert!(
+            m.contains("lint error 1\n") && m.contains("lint error 30"),
+            "{m}"
+        );
+    }
+}

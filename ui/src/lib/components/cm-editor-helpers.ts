@@ -6,22 +6,26 @@ import {
   autocompletion,
   closeBrackets,
   closeBracketsKeymap,
+  closeCompletion,
+  completionStatus,
+  selectedCompletion,
   startCompletion,
   type CompletionSource,
 } from '@codemirror/autocomplete';
-import { history, historyField, historyKeymap } from '@codemirror/commands';
+import { history, historyField, historyKeymap, insertNewlineAndIndent } from '@codemirror/commands';
 import { foldedRanges, foldGutter, unfoldEffect } from '@codemirror/language';
 import {
   EditorSelection,
   EditorState,
   Prec,
+  StateEffect,
+  StateField,
   type ChangeSpec,
   type Extension,
   type SelectionRange,
-  type StateEffect,
   type Text,
 } from '@codemirror/state';
-import { crosshairCursor, EditorView, gutter, keymap, rectangularSelection } from '@codemirror/view';
+import { crosshairCursor, Decoration, EditorView, gutter, keymap, rectangularSelection, type DecorationSet } from '@codemirror/view';
 import {
   forgetEditorState,
   loadEditorState,
@@ -304,7 +308,17 @@ export function createCompletionExtension(
       queueMicrotask(() => startCompletion(v));
     }
   });
-  return [autocompletion({ override: [completionSource], activateOnTyping: true, maxRenderedOptions: 40 }), autoTrigger];
+  // Enter on a suggestion equal to the word just typed (`FROM users⏎`) is a newline, not a no-op accept.
+  const enterOnTypedWord = Prec.highest(keymap.of([{ key: 'Enter', run: (v) => {
+    const c = completionStatus(v.state) === 'active' ? selectedCompletion(v.state) : null;
+    const text = c && (typeof c.apply === 'string' ? c.apply : c.apply ? null : c.label);
+    const at = v.state.selection.main.head - (text?.length ?? 0);
+    if (!text || at < 0 || v.state.sliceDoc(at, at + text.length) !== text || /[\w$]/.test(v.state.sliceDoc(Math.max(0, at - 1), at))) return false;
+    closeCompletion(v);
+    return insertNewlineAndIndent(v);
+  } }]));
+  // Ahead of autocompletion's own Prec.highest keymap, so it sees Enter first.
+  return [enterOnTypedWord, autocompletion({ override: [completionSource], activateOnTyping: true, maxRenderedOptions: 40 }), autoTrigger];
 }
 
 export function splitSelectionIntoLinesSync(view: EditorView): boolean {
@@ -755,3 +769,25 @@ export function createEditorStateCache() {
 
 // Re-exported so the shared editor needs no extra import line (see cm-outside-text.ts).
 export { outsideText } from './cm-outside-text.ts';
+
+/** Marks the lines of a range (`setRunMark.of({ from, to })`, null clears):
+ *  the query editor's statement that ⌘↵ will run. Mapped through edits until
+ *  the next mark arrives. */
+export const setRunMark = StateEffect.define<{ from: number; to: number } | null>();
+const runMarkLine = Decoration.line({ class: 'cm-run-stmt' });
+export const runMarkField = [
+  StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(deco, tr) {
+      const e = tr.effects.findLast((x) => x.is(setRunMark));
+      if (!e) return deco.map(tr.changes);
+      const doc = tr.state.doc, m = e.value as { from: number; to: number } | null;
+      if (!m || m.to > doc.length) return Decoration.none;
+      const marks = [];
+      for (let n = doc.lineAt(m.from).number, last = doc.lineAt(m.to).number; n <= last; n++) marks.push(runMarkLine.range(doc.line(n).from));
+      return Decoration.set(marks);
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  }),
+  EditorView.baseTheme({ '.cm-run-stmt': { boxShadow: 'inset 2px 0 0 var(--border-strong)' } }),
+];

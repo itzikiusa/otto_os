@@ -296,16 +296,14 @@ for (const s of ['light', 'dark'] as const) {
         await expect(page.getByRole('button', { name: 'Show History', exact: true })).toBeVisible();
         await page.keyboard.press('Meta+b');
         await expect(side).toBeVisible();
-        // Builder: the table palette is the view's Detail pane, open beside the canvas.
-        await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
-        await page.getByRole('menu').getByText('Builder', { exact: true }).click();
+        // Visual mode: the table palette is the builder's Detail pane, open beside the canvas.
+        await page.getByTestId('page-header').getByRole('button', { name: 'Visual', exact: true }).click();
         const palette = page.getByTestId('qb-palette');
         await expect(palette).toBeVisible({ timeout: 15_000 });
         await page.getByTitle('Add orders to the canvas', { exact: true }).click();
         await shot(page, `database-desktop-builder-${s}`);
         // Diagram: the table picker likewise.
-        await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
-        await page.getByRole('menu').getByText('Diagram', { exact: true }).click();
+        await page.getByTestId('page-header').getByRole('tab', { name: 'Diagram', exact: true }).click();
         await expect(page.getByTestId('erd-picker')).toBeVisible({ timeout: 15_000 });
         await shot(page, `database-desktop-diagram-${s}`);
         await page.getByTestId('erd-picker-close').click();

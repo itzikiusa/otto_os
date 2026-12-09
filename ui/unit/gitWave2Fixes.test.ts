@@ -13,6 +13,11 @@ function branchMenuLabels(opts: { canOpenPr: boolean; worktreeBranch?: string },
     '../../../lib/stores/ui.svelte': { ui: {} },
     '../refTracking': refTracking(),
     '../../../lib/diff/gitBridge.svelte': { gitBridge: {} },
+    '../../../lib/stores/git.svelte': { git: { allRepos: [{ id: 'r1', remote_url: 'git@github.com:o/r.git', forge: 'github' }], repos: [] } },
+    '../../../lib/external': { openExternal: () => {} },
+    '../../../lib/api/git': { fullMessage: (d: { subject: string }) => d.subject, gitApi: { commitDetail: async () => ({ subject: '', body: '' }) } },
+    '../forgeLinks': loadSource(new URL('../src/modules/git/forgeLinks.ts', import.meta.url), {}),
+    '../submoduleFollow': { followSubmodules: async () => {}, followsSubmodules: () => false, setFollowSubmodules() {} },
   });
   const wt = new Map(opts.worktreeBranch ? [[opts.worktreeBranch, { path: '/wt', branch: opts.worktreeBranch }]] : []);
   const host = {
@@ -76,7 +81,8 @@ test('New branch: a refused name re-opens the dialog holding what was typed', as
     repoId: 'r1',
     busy: '',
     confirmer: { promptText: async (_m: string, o: any) => { prompts.push(o.initial); return answers.shift(); } },
-    git: { checkout: async () => { throw new Error('not a valid branch name'); } },
+    git: { checkout: async () => { throw new Error('not a valid branch name'); }, refs: async () => ({ refs: { local: [] } }) },
+    claimVerb: () => () => {},
     toasts: { success() {} },
     toastError() {},
     onstatus() {},

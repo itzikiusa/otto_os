@@ -18,7 +18,7 @@ function flow() {
     './results-format': { cellStr: (v: unknown) => String(v), SET_NULL: '\u0000otto:set-null', SET_EMPTY: '\u0000otto:set-empty' },
     './edit-types': { adapterFor: () => ({}) },
     './edit-sql': { scopeDatabase: (n: string | null) => n }, './edit-mongo': {}, '../../lib/jsonTree/expansion-plan': {},
-    './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } },
+    './edit-typed': {}, './edit-check': loadSource(new URL('../src/modules/database/edit-check.ts', import.meta.url), {}, {}, { relative: true }), './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } },
     '../../lib/toastError': { toastError() {} }, '../../lib/plural': plural,
   });
   const f = new EditFlow();
@@ -67,4 +67,14 @@ test('the cell viewer opens a binary cell read-only, as bytes', () => {
   f.openCell('AAEC/w==', 0, 2);
   assert.equal(f.viewer?.binary, true);
   assert.equal(f.viewer?.edit, null);
+});
+
+// C-275: a generated column is computed by the engine; an UPDATE of it fails
+// only after review, so the grid never offers it for editing.
+test('a generated column is not editable', () => {
+  const f = flow();
+  f.editSchema = [{ name: 'name', data_type: 'text', nullable: true, extra: 'STORED GENERATED' }];
+  assert.equal(f.isEditableCell(1), false);
+  f.editSchema = [{ name: 'name', data_type: 'text', nullable: true, extra: null }];
+  assert.equal(f.isEditableCell(1), true);
 });

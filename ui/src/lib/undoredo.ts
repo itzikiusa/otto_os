@@ -11,6 +11,9 @@
 //   - focus in a CodeMirror editor → that editor's history (`@codemirror/commands`);
 //   - focus in xterm → nothing (a shell has no undo; ⌘Z never reached it before);
 //   - focus in another document (a side-pane <iframe>) → nothing, that pane owns it;
+//   - focus inside a `[data-undo-host]` surface (the visual query builder) but
+//     not in a text field → an `undohost` event on that surface, which keeps
+//     its own history;
 //   - anything else (inputs, textareas) → the native `execCommand`, as before.
 // In a plain browser none of this runs: CodeMirror's own keymap handles ⌘Z.
 //
@@ -66,6 +69,11 @@ const liveDeps: UndoDeps = {
   },
 };
 
+/** Typing targets keep the native undo; a checkbox or button does not. */
+export function isTextEntry(el: Element | null): boolean {
+  return !!el?.matches?.('textarea, select, [contenteditable="true"], input:not([type=checkbox]):not([type=radio]):not([type=button])');
+}
+
 /** ⌘Z keydowns closer than this to a menu event are the same keypress. */
 const SAME_PRESS_MS = 400;
 
@@ -116,6 +124,11 @@ export function undoRedoInFocus(
   lastMenu = { action, at: now };
   const route = undoRoute(el);
   if (action === 'undo' && route === 'native' && appUndo?.(el)) return 'app';
+  const host = route === 'native' && !isTextEntry(el) ? el?.closest?.('[data-undo-host]') : null;
+  if (host) {
+    host.dispatchEvent(new CustomEvent('undohost', { detail: action }));
+    return 'app';
+  }
   if (route === 'editor') deps.editor(el!.closest('.cm-editor') as HTMLElement, action);
   else if (route === 'native') deps.exec(action);
   return route;

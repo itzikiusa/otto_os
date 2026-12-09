@@ -82,3 +82,10 @@ test('needs you: a review asked of you, or your PR with failing checks or change
   assert.equal(needsYou(pr({ review: { status: 'waiting', approvals: 0 } }), false), false);
   assert.equal(needsYou(pr({ asks_me: true, state: 'merged' }), false), false, 'closed PRs need nobody');
 });
+
+test('unreadable CI is never calm or ready (G-345)', () => {
+  const ok = { ...base, reviewers: [{ name: 'Iris', approved: true, changes_requested: false, avatar_url: null, reviewed_at: null }] };
+  const unknown = { ci: { state: 'unknown', total: 0, passed: 0, failed: 0, url: null }, checks: [] } as PrChecksResp;
+  assert.deepEqual(prStatusLine(ok, unknown, null), { words: 'Checks couldn’t be read', tone: 'warning', next: 'review', failingUrl: null, blocked: 'Checks unknown' });
+  assert.deepEqual(prRowWord({ ...(base as PrSummary), ci_status: 'unknown' }), { word: 'Checks unknown', tone: 'warning' });
+});

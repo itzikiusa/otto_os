@@ -99,6 +99,7 @@
   {/if}
 {/snippet}
 
+{#snippet eolMark(eol: 'crlf' | 'lf' | undefined)}{#if eol}<span class="eol-mark" title="Line ending changed: this line ends in {eol.toUpperCase()}">{eol.toUpperCase()}</span>{/if}{/snippet}
 {#snippet codeText(
   content: string,
   lang: string | null,
@@ -199,7 +200,7 @@
     {@render gut('old', r.line.old_line, r.line.new_line, act, picked)}
     {@render gut('new', r.line.new_line, r.line.old_line, act, picked)}
     <span class="sign" data-find-skip>{sign(r.line)}</span>
-    <span class="code mono">{@render codeText(r.line.content, lang, r.key, lineWords(effFile, r.hi, r.line))}</span>
+    <span class="code mono">{@render codeText(r.line.content, lang, r.key, lineWords(effFile, r.hi, r.line))}{@render eolMark(r.line.eol)}</span>
   </div>
 {:else if r.kind === 'split'}
   {@const lang = langOf(r.file.path)}
@@ -209,10 +210,10 @@
   <div class="vrow split-vrow" data-rk={r.key} use:measure={[r.key, i]}>
     {@render gut('old', L?.old_line ?? null, null, null)}
     <span class="code mono half {L ? (L.origin === 'del' ? 'del' : '') : 'void'}"
-      >{#if L}{@render codeText(L.content, lang, r.key + ':L', lineWords(effFile, r.hi, L))}{/if}</span>
+      >{#if L}{@render codeText(L.content, lang, r.key + ':L', lineWords(effFile, r.hi, L))}{@render eolMark(L.eol)}{/if}</span>
     {@render gut('new', R?.new_line ?? null, null, null)}
     <span class="code mono half {R ? (R.origin === 'add' ? 'add' : '') : 'void'}"
-      >{#if R}{@render codeText(R.content, lang, r.key + ':R', lineWords(effFile, r.hi, R))}{/if}</span>
+      >{#if R}{@render codeText(R.content, lang, r.key + ':R', lineWords(effFile, r.hi, R))}{@render eolMark(R.eol)}{/if}</span>
   </div>
 {:else if r.kind === 'more'}
   <div class="hunk-cap-cell" data-rk={r.key} use:measure={[r.key, i]}>
@@ -244,6 +245,15 @@
 {/if}
 
 <style>
+  .eol-mark {
+    margin-inline-start: 6px;
+    padding: 0 4px;
+    border-radius: var(--radius-m);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    border: 1px solid var(--border);
+    user-select: none;
+  }
   .drow-file {
     padding-block-start: 10px;
   }

@@ -151,16 +151,19 @@ export function windowShort(w: Pick<WindowLimit, 'name' | 'window_minutes'>): st
  *  ≥ 95 %), and one tooltip line per window with its reset. When only some
  *  model groups are at their limit (`partial`), the meter shows the tightest
  *  window that can still run, never at less than a warning, and `atLimit`
- *  names the groups that wait. Null when the provider has no fresh numbers. */
+ *  names the groups that wait. The login is the named Otto account the
+ *  session runs on (`accountId`, its `meta.account_id`), else the CLI's
+ *  default login — never another login of the same provider. Null when that
+ *  login has no fresh numbers. */
 export function providerMeter(
   accounts: readonly AccountLimits[],
   provider: string,
   staleAfterSecs: number,
   now: number,
+  accountId: string | null = null,
 ): { short: string; used: number; tone: 'danger' | 'warning' | 'ok'; lines: string[]; partial: boolean; atLimit: string[] } | null {
-  const mine = accounts.filter((a) => a.provider === provider && a.status === 'ok' && !isStale(a, staleAfterSecs, now));
-  const a = mine.find((x) => x.source === 'default') ?? mine[0];
-  if (!a) return null;
+  const a = accounts.find((x) => x.provider === provider && (accountId ? x.account_id === accountId : x.source === 'default'));
+  if (a?.status !== 'ok' || isStale(a, staleAfterSecs, now)) return null;
   const summary = limitSummary(a, false, now);
   const partial = summary.kind === 'partial';
   const pool = partial ? summary.available.flatMap((g) => g.windows) : a.windows;

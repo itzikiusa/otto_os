@@ -408,11 +408,13 @@ export type ChangeInput = {title:string;description:string;script:string;targets
 export type DatabaseChange = ChangeInput & {id:string;author_id:string;real_author_id:string;revision:number;status:string;content_hash:string;executor_id:string|null;validation:unknown;approved_by:string|null;approved_real_by:string|null;approval_hash:string|null;cancellation_requested:boolean;created_at:string;updated_at:string};
 export type ChangeAttempt = {id:string;change_id:string;connection_id:string;node:string|null;state:string;executor_id:string;ordinal:number;summary:string|null;started_at:string|null;finished_at:string|null};
 export type ChangeEvent = {id:string;revision:number;action:string;actor_id:string;real_actor_id:string;data:unknown;created_at:string};
-export type ChangeDetail = {change:DatabaseChange;attempts:ChangeAttempt[];history:ChangeEvent[]};
+/** `people`: display names by user id for everyone the change names (older daemons omit it). */
+export type ChangeDetail = {change:DatabaseChange;attempts:ChangeAttempt[];history:ChangeEvent[];people?:Record<string,string>};
 
 // Git recovery tools (otto-git/recovery.rs).
-export interface GitRecoveryEntry { sha: string; selector: string; subject: string }
-export interface GitPlanCommit { sha: string; subject: string; action: 'pick' | 'squash' | 'edit' }
+/** `kept`: a tip Otto kept under refs/otto/recovery/ (G-005), listed ahead of the first reflog page. */
+export interface GitRecoveryEntry { sha: string; selector: string; subject: string; kept?: boolean }
+export interface GitPlanCommit { sha: string; subject: string; action: 'pick' | 'squash' | 'edit' | 'fixup' | 'drop' }
 export interface GitInteractivePlan { head_sha: string; onto_sha: string; base_sha: string; commits: GitPlanCommit[] }
 export interface GitBisectState {
   active: boolean; current_sha: string; current_subject: string;
@@ -494,6 +496,15 @@ export interface ConnectionExportFormat {
   password_support: 'native' | 'sidecar';
   description: string;
   import_instructions: string;
+}
+/** POST /state/connections/export body. */
+export interface ConnectionExportRequest {
+  format: string;
+  scope: 'all' | 'workspaces';
+  workspace_ids?: string[];
+  include_passwords?: boolean;
+  /** Export only these profiles (a selection or a folder's rows); absent = no filter. */
+  connection_ids?: string[];
 }
 export interface ConnectionExportResult {
   format: string;

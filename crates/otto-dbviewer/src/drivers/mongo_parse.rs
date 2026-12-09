@@ -474,14 +474,35 @@ fn sentinel(key: &str, value: Value) -> Value {
 
 /// Map a constructor name + args to an EJSON sentinel.
 fn build_constructor(name: &str, args: Vec<Value>) -> Result<Value> {
-    if args.len() > 1 {
+    let max_args = if matches!(name, "Timestamp" | "BinData" | "RegExp") {
+        2
+    } else {
+        1
+    };
+    if args.len() > max_args {
         return Err(err("multi-argument constructors require mongosh"));
     }
     match name {
         "Date" | "ISODate" => {
             let s = match args.first() {
                 None => chrono::Utc::now().to_rfc3339(),
-                Some(Value::String(s)) => s.clone(),
+                // mongosh reads an ISODate without a zone as UTC and accepts a
+                // space before the time; JS `new Date("…")` reads a zoneless string as local.
+                Some(Value::String(s)) => {
+                    let mut s = s.clone();
+                    if name == "ISODate" && s.as_bytes().get(10) == Some(&b' ') {
+                        s.replace_range(10..11, "T");
+                    }
+                    if s.len() > 10 && !has_zone(&s) {
+                        if name == "Date" {
+                            return Err(err(format!(
+                                "Date(\"{s}\") has no time zone (JS reads it as local time) — add a Z or an offset"
+                            )));
+                        }
+                        s.push('Z');
+                    }
+                    s
+                }
                 Some(Value::Number(n)) => {
                     let ms = n
                         .as_i64()
@@ -502,18 +523,65 @@ fn build_constructor(name: &str, args: Vec<Value>) -> Result<Value> {
             };
             Ok(sentinel("$oid", Value::String(hex)))
         }
-        "NumberLong" => Ok(sentinel(
+        "NumberLong" | "Long" => Ok(sentinel(
             "$numberLong",
             Value::String(num_arg(&args, name)?),
         )),
-        "NumberInt" => Ok(sentinel("$numberInt", Value::String(num_arg(&args, name)?))),
-        "NumberDecimal" => Ok(sentinel(
+        "NumberInt" | "Int32" => Ok(sentinel("$numberInt", Value::String(num_arg(&args, name)?))),
+        "Double" => Ok(sentinel(
+            "$numberDouble",
+            Value::String(num_arg(&args, name)?),
+        )),
+        "NumberDecimal" | "Decimal128" => Ok(sentinel(
             "$numberDecimal",
             Value::String(num_arg(&args, name)?),
         )),
+        "MinKey" | "MaxKey" if args.is_empty() => Ok(sentinel(
+            if name == "MinKey" {
+                "$minKey"
+            } else {
+                "$maxKey"
+            },
+            Value::from(1),
+        )),
+        "Timestamp" => match args.as_slice() {
+            [Value::Number(t), Value::Number(i)] => Ok(sentinel(
+                "$timestamp",
+                serde_json::json!({ "t": t, "i": i }),
+            )),
+            _ => Err(err("Timestamp() expects two numbers (seconds, increment)")),
+        },
+        "BinData" => match args.as_slice() {
+            [Value::Number(sub), Value::String(b64)] => {
+                let sub = sub
+                    .as_u64()
+                    .filter(|s| *s <= 0xff)
+                    .ok_or_else(|| err("BinData() subtype must be 0-255"))?;
+                Ok(sentinel(
+                    "$binary",
+                    serde_json::json!({ "base64": b64, "subType": format!("{sub:02x}") }),
+                ))
+            }
+            _ => Err(err(
+                "BinData() expects a subtype number and a base64 string",
+            )),
+        },
+        "RegExp" => match args.as_slice() {
+            [Value::String(p)] | [Value::String(p), Value::String(_)] => Ok(sentinel(
+                "$regularExpression",
+                serde_json::json!({ "pattern": p, "options": args.get(1).and_then(Value::as_str).unwrap_or("") }),
+            )),
+            _ => Err(err("RegExp() expects a pattern string and optional flags")),
+        },
         "UUID" => Ok(sentinel("$uuid", Value::String(str_arg(&args, name)?))),
         other => Err(err(format!("unsupported constructor '{other}(…)'"))),
     }
+}
+
+/// Whether a date string names a zone after its `YYYY-MM-DD` part (`Z` or an offset).
+fn has_zone(s: &str) -> bool {
+    s.get(10..)
+        .is_some_and(|t| t.contains(['Z', 'z', '+', '-']))
 }
 
 /// First arg of a numeric constructor, as a digit string (accepts string or number).
@@ -570,6 +638,65 @@ mod tests {
         assert!(parse_value(&ok).is_ok());
         let over = format!("{}{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1));
         assert!(parse_value(&over).is_err());
+    }
+
+    #[test]
+    fn shell_constructors_otto_displays_map_to_their_sentinels() {
+        for (input, expected) in [
+            ("Timestamp(1, 2)", json!({"$timestamp": {"t": 1, "i": 2}})),
+            (
+                "BinData(0, 'AQI=')",
+                json!({"$binary": {"base64": "AQI=", "subType": "00"}}),
+            ),
+            ("MinKey()", json!({"$minKey": 1})),
+            ("MaxKey()", json!({"$maxKey": 1})),
+            (
+                "RegExp('a', 'i')",
+                json!({"$regularExpression": {"pattern": "a", "options": "i"}}),
+            ),
+            (
+                "RegExp('a')",
+                json!({"$regularExpression": {"pattern": "a", "options": ""}}),
+            ),
+            ("Long(5)", json!({"$numberLong": "5"})),
+            ("Int32(5)", json!({"$numberInt": "5"})),
+            ("Double(10.5)", json!({"$numberDouble": "10.5"})),
+            ("Decimal128('1.5')", json!({"$numberDecimal": "1.5"})),
+        ] {
+            assert_eq!(parse_value(input).unwrap(), expected, "{input}");
+        }
+        assert!(parse_value("Nope(1)")
+            .unwrap_err()
+            .to_string()
+            .contains("Nope"));
+        assert!(parse_value("Timestamp(1)").is_err());
+    }
+
+    #[test]
+    fn isodate_without_a_zone_or_with_a_space_is_utc() {
+        for input in [
+            "ISODate('2024-01-02 03:04:05')",
+            "ISODate('2024-01-02T03:04:05')",
+            "ISODate('2024-01-02T03:04:05Z')",
+        ] {
+            assert_eq!(
+                parse_value(input).unwrap(),
+                json!({"$date": "2024-01-02T03:04:05Z"}),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            parse_value("ISODate('2024-01-02 03:04:05+02:00')").unwrap(),
+            json!({"$date": "2024-01-02T03:04:05+02:00"})
+        );
+        assert_eq!(
+            parse_value("ISODate('2024-01-02')").unwrap(),
+            json!({"$date": "2024-01-02"})
+        );
+        let e = parse_value("new Date('2024-01-02T03:04:05')")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("add a Z or an offset"), "{e}");
     }
 
     #[test]

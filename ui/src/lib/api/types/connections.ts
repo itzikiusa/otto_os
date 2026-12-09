@@ -101,10 +101,11 @@ export interface TestUnsavedConnectionReq {
 // Import connections from other DB tools
 // ---------------------------------------------------------------------------
 
-/** A DB tool Otto can import saved connections from. The daemon runs locally
- *  and reads each tool's config from its default macOS location — the user
- *  picks a tool, never a file. */
-export type ImportSource = 'mysql_workbench' | 'dbeaver' | 'datagrip' | 'nosqlbooster';
+/** A DB tool Otto can import saved connections from. The daemon reads the
+ *  first four from their default macOS location; the file-only ones (and a
+ *  copied tool config) come from a file the user picks — a scan result's
+ *  `source` names the detected format. */
+export type ImportSource = 'mysql_workbench' | 'dbeaver' | 'datagrip' | 'nosqlbooster' | 'navicat' | 'otto' | 'redisinsight';
 
 /** One tool's availability (GET …/connections/import/sources). */
 export interface SourceStatus {
@@ -132,6 +133,14 @@ export interface ParsedConnection {
    *  must add it after import (MongoDB uses a `{secret}` placeholder). */
   needs_password: boolean;
   note?: string | null;
+  /** The source's saved password as Navicat-AES hex — never plaintext. Echo it
+   *  back on create to store it in the Keychain. Absent from older daemons. */
+  saved_password?: string;
+  /** The source tool's folder path ("Prod/EU"). */
+  folder?: string;
+  /** Carried by an Otto export. */
+  environment?: Environment;
+  read_only?: boolean;
 }
 
 /** Result of scanning a single tool (POST …/connections/import/scan). */
@@ -151,6 +160,10 @@ export interface ImportCreateItem {
   params: Record<string, unknown>;
   environment?: Environment;
   read_only?: boolean;
+  /** `ParsedConnection.saved_password`, echoed back; stored on create only. */
+  saved_password?: string;
+  /** Section for this row, overriding the request's `section_id`. */
+  section_id?: Id | null;
 }
 
 /** POST …/connections/import/create body. */
@@ -178,6 +191,8 @@ export interface SftpEntry {
   size: number;
   /** Raw date/time field from the listing (e.g. "Jun 20 12:00"), if present. */
   mtime: string | null;
+  /** `mtime` as sortable ISO 8601 (server local time): "2025-06-20T12:00", or "2025-06-20" for an old file. Absent from older daemons. */
+  modified?: string;
   /** The 10-char permission string (e.g. "drwxr-xr-x"). */
   perms: string;
   /** For symlinks, the link target; null otherwise. */

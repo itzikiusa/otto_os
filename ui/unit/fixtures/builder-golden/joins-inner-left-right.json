@@ -1,0 +1,164 @@
+{
+  "model": {
+    "distinct": false,
+    "from": {
+      "alias": "o",
+      "schema": null,
+      "table": "orders"
+    },
+    "joins": [
+      {
+        "type": "INNER",
+        "table": {
+          "alias": "c",
+          "schema": null,
+          "table": "customers"
+        },
+        "on": {
+          "kind": "group",
+          "id": "on1",
+          "conj": "AND",
+          "items": [
+            {
+              "kind": "cond",
+              "id": "j2",
+              "target": {
+                "ref": {
+                  "alias": "o",
+                  "column": "customer_id"
+                }
+              },
+              "op": "=",
+              "right": {
+                "alias": "c",
+                "column": "id"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "LEFT",
+        "table": {
+          "alias": "regions",
+          "schema": null,
+          "table": "regions"
+        },
+        "on": {
+          "kind": "group",
+          "id": "on3",
+          "conj": "AND",
+          "items": [
+            {
+              "kind": "cond",
+              "id": "j4",
+              "target": {
+                "ref": {
+                  "alias": "c",
+                  "column": "region_id"
+                }
+              },
+              "op": "=",
+              "right": {
+                "alias": "regions",
+                "column": "id"
+              }
+            },
+            {
+              "kind": "cond",
+              "id": "j5",
+              "target": {
+                "ref": {
+                  "alias": "o",
+                  "column": "region"
+                }
+              },
+              "op": "=",
+              "right": {
+                "alias": "regions",
+                "column": "code"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "RIGHT",
+        "table": {
+          "alias": "o2",
+          "schema": null,
+          "table": "orders"
+        },
+        "on": {
+          "kind": "group",
+          "id": "on6",
+          "conj": "AND",
+          "items": [
+            {
+              "kind": "cond",
+              "id": "j7",
+              "target": {
+                "ref": {
+                  "alias": "o",
+                  "column": "id"
+                }
+              },
+              "op": "=",
+              "right": {
+                "alias": "o2",
+                "column": "id"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "select": [
+      {
+        "kind": "column",
+        "id": "s1",
+        "ref": {
+          "alias": "o",
+          "column": "id"
+        }
+      },
+      {
+        "kind": "column",
+        "id": "s2",
+        "ref": {
+          "alias": "c",
+          "column": "name"
+        },
+        "as": "customer"
+      },
+      {
+        "kind": "column",
+        "id": "s3",
+        "ref": {
+          "alias": "regions",
+          "column": "*"
+        }
+      }
+    ],
+    "where": {
+      "kind": "group",
+      "id": "g1",
+      "conj": "AND",
+      "items": []
+    },
+    "groupBy": [],
+    "having": {
+      "kind": "group",
+      "id": "g2",
+      "conj": "AND",
+      "items": []
+    },
+    "orderBy": [],
+    "limit": 50,
+    "offset": null,
+    "types": {}
+  },
+  "mysql": "SELECT `o`.`id`, `c`.`name` AS `customer`, `regions`.*\nFROM `orders` AS `o`\nINNER JOIN `customers` AS `c` ON `o`.`customer_id` = `c`.`id`\nLEFT JOIN `regions` ON `c`.`region_id` = `regions`.`id` AND `o`.`region` = `regions`.`code`\nRIGHT JOIN `orders` AS `o2` ON `o`.`id` = `o2`.`id`\nLIMIT 50;",
+  "postgres": "SELECT \"o\".\"id\", \"c\".\"name\" AS \"customer\", \"regions\".*\nFROM \"orders\" AS \"o\"\nINNER JOIN \"customers\" AS \"c\" ON \"o\".\"customer_id\" = \"c\".\"id\"\nLEFT JOIN \"regions\" ON \"c\".\"region_id\" = \"regions\".\"id\" AND \"o\".\"region\" = \"regions\".\"code\"\nRIGHT JOIN \"orders\" AS \"o2\" ON \"o\".\"id\" = \"o2\".\"id\"\nLIMIT 50;",
+  "clickhouse": "SELECT `o`.`id`, `c`.`name` AS `customer`, `regions`.*\nFROM `orders` AS `o`\nINNER JOIN `customers` AS `c` ON `o`.`customer_id` = `c`.`id`\nLEFT JOIN `regions` ON `c`.`region_id` = `regions`.`id` AND `o`.`region` = `regions`.`code`\nRIGHT JOIN `orders` AS `o2` ON `o`.`id` = `o2`.`id`\nLIMIT 50;"
+}

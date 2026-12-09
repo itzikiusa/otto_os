@@ -582,6 +582,7 @@ impl otto_agent_run::step::StepRunner for Fake {
         };
         std::fs::write(&h, body).unwrap();
         Ok(otto_agent_run::step::StepOutcome {
+            person_turn: false,
             thread_id,
             reply: "done".into(),
             handoff_written: true,
@@ -610,6 +611,7 @@ impl otto_agent_run::step::StepRunner for Fake {
             .push((id.clone(), start_ordinal));
         if self.quiet_resume.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(otto_agent_run::step::StepOutcome {
+                person_turn: false,
                 thread_id: id.clone(),
                 reply: "done".into(),
                 handoff_written: true,

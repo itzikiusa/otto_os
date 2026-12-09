@@ -369,6 +369,52 @@ async fn read_blob_once(
 }
 
 /// `GET /repos/{id}/file?path=<repo_rel_path>&rev=<optional, default HEAD>`
+/// Ceiling of `GET /repos/{id}/file/raw` (an image diff's one side).
+const MAX_RAW_BYTES: usize = 20 * 1024 * 1024;
+
+/// A blob's exact bytes at `rev` (G-112), at most `cap`: over it is a 413,
+/// a missing path a 404.
+pub(crate) async fn raw_blob(
+    root: std::path::PathBuf,
+    rev: &str,
+    path: &str,
+    cap: usize,
+) -> Result<Vec<u8>> {
+    let rel_path = normalize_repo_rel_path(path)?;
+    let rev = normalize_rev(Some(rev))?;
+    match crate::plumbing::cat_file_blob(root, rev.clone(), rel_path.clone(), cap).await? {
+        None => Err(Error::NotFound(format!("{rel_path} at {rev}"))),
+        Some((_, true)) => Err(Error::PayloadTooLarge(format!(
+            "{rel_path} is over {} MiB",
+            cap >> 20
+        ))),
+        Some((bytes, false)) => Ok(bytes),
+    }
+}
+
+/// `GET /repos/{id}/file/raw?path=&rev=`: the blob's bytes as
+/// `application/octet-stream` (never sniffed); the client types them.
+pub(crate) async fn repo_file_raw(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Query(q): Query<RepoFileQuery>,
+) -> ApiResult<axum::response::Response> {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
+    let rev = q.rev.as_deref().unwrap_or("HEAD");
+    let bytes = raw_blob(git.repo_path.clone(), rev, &q.path, MAX_RAW_BYTES).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 pub(crate) async fn repo_file(
     State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
@@ -430,3 +476,47 @@ mod person_call_tests {
 #[cfg(test)]
 #[path = "round5_tests.rs"]
 mod round5_tests;
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn raw_blob_returns_exact_bytes_and_refuses_over_the_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(["-c", "user.email=o@t.l", "-c", "user.name=O"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&["init", "-q"]);
+        // PNG signature, NULs included (the text reader stops at them).
+        let png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 1,
+        ];
+        std::fs::write(dir.join("a.png"), &png).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "img"]);
+        let root = dir.to_path_buf();
+        let got = super::raw_blob(root.clone(), "HEAD", "a.png", 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(got, png);
+        let big = super::raw_blob(root.clone(), "HEAD", "a.png", 4).await;
+        assert!(
+            matches!(big, Err(otto_core::Error::PayloadTooLarge(_))),
+            "{big:?}"
+        );
+        let miss = super::raw_blob(root.clone(), "HEAD^", "a.png", 1 << 20).await;
+        assert!(
+            matches!(miss, Err(otto_core::Error::NotFound(_))),
+            "{miss:?}"
+        );
+        let bad = super::raw_blob(root, "HEAD", "../x", 1 << 20).await;
+        assert!(matches!(bad, Err(otto_core::Error::Invalid(_))), "{bad:?}");
+    }
+}

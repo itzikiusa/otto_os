@@ -48,10 +48,15 @@
     diffId: string;
     /** Extra content under the rows (the untracked-cap note). */
     footer?: Snippet;
+    /** Paths whose stage request is in flight: their box waits; `waiting` once it is slow. */
+    busy?: Set<string>;
+    waiting?: boolean;
+    /** Changed files over 5 MiB, path → bytes (G-096). */
+    large?: Record<string, number>;
   }
   let {
     section, title, count, lines = false, rows, lw, open = $bindable(), empty, tree, selected, partial, counts,
-    collapsed, ontoggle, onstage, ondiscard, onselect, onfilemenu, onfoldermenu, all, diffId, footer,
+    collapsed, ontoggle, onstage, ondiscard, onselect, onfilemenu, onfoldermenu, all, diffId, footer, busy, waiting = false, large,
   }: Props = $props();
 
   const isStaged = $derived(section === 'staged');
@@ -66,11 +71,10 @@
       ? 'Delete all untracked files…'
       : section === 'unstaged'
         ? 'Discard all unstaged changes…'
-        : 'Discard all staged changes…',
+        : 'Discard all included changes…',
   );
-  const bulkLabel = $derived(
-    section === 'untracked' ? 'all untracked files' : section === 'unstaged' ? 'all unstaged files' : 'all staged files',
-  );
+  // The confirm names the count (G-002); Included may hold unstaged files ("include all").
+  const bulkLabel = $derived(`all ${plural(all.length, section === 'untracked' ? 'new file' : section === 'staged' ? 'included file' : 'file')}`);
 
   /** The right-click menu without a `oncontextmenu` attribute on a div
    *  (`use:rowMenu` is the row's keyboard and touch way into it). */
@@ -78,6 +82,20 @@
     el.addEventListener('contextmenu', handler);
     return () => el.removeEventListener('contextmenu', handler);
   };
+
+  // Shift-click a box (G-087): the same action for every row from the last
+  // clicked one — by index, since that row has usually moved to the other list.
+  let anchor: { key: string; i: number } | null = null;
+  let shift = false;
+  function pick(key: string, paths: string[]): string[] {
+    const to = rows.findIndex((r) => r.key === key);
+    const from = anchor && shift && to >= 0 ? (rows[anchor.i]?.key !== anchor.key && to < anchor.i ? anchor.i - 1 : anchor.i) : -1;
+    anchor = { key, i: to };
+    shift = false;
+    if (from < 0) return paths;
+    const span = rows.slice(Math.min(from, to), Math.max(from, to) + 1);
+    return [...new Set(span.flatMap((r) => (r.node.type === 'folder' ? r.node.files.map((f) => f.path) : [r.node.change.path])))];
+  }
 
   const fmt = (n: number): string => n.toLocaleString();
   const lineTotals = $derived.by(() => {
@@ -112,10 +130,13 @@
       type="checkbox"
       class="wp-check"
       checked={isStaged}
+      disabled={busy?.has(path)}
       data-row-key={key}
-      onchange={() => onstage([path], { section, key })}
-      title={verb}
+      onclick={(e) => (shift = e.shiftKey)}
+      onchange={(e) => { e.currentTarget.checked = isStaged; onstage(pick(key, [path]), { section, key }); }}
+      title="{verb} (S) — Shift-click: every file from the last one clicked"
       aria-label="{verb} {path}"
+      aria-keyshortcuts="S"
     /></label>
     <button
       class="wp-name"
@@ -128,9 +149,13 @@
       {@render kindBadge(file.change.kind)}
       <span class="wp-fname" dir="ltr">{file.name}</span>
       {#if !tree && file.dir}<span class="wp-dir" dir="ltr">{file.dir}</span>{:else}<span class="wp-fill"></span>{/if}
+      {#if waiting && busy?.has(path)}<span class="wp-wait" title="Waiting for another git operation in this repository to finish">Waiting…</span>{/if}
       {#if partial.has(path)}
         <!-- Same path in both trees: some hunks staged, some not. -->
         <Badge tone="accent" variant="outline" label="Partial" title="Partially staged" testid="wip-partial" />
+      {/if}
+      {#if large?.[path]}
+        <Badge tone="warn" variant="outline" label="{(large[path] / 1048576).toFixed(0)} MB" title="Large file — leave it out (.gitignore) or track it with Git LFS before committing" testid="wip-large" />
       {/if}
       {#if stat && (stat.added || stat.deleted)}
         <span class="wp-stat" title="{fmt(stat.added ?? 0)} added, {fmt(stat.deleted ?? 0)} deleted">
@@ -143,7 +168,8 @@
     </button>
     <button
       class="wp-discard"
-      title="{discardWord} this file…"
+      title="{discardWord} this file… (X)"
+      aria-keyshortcuts="X"
       aria-label="{section === 'untracked' ? 'Delete' : 'Discard'} {path}"
       onclick={() => ondiscard([path], path, { section, key })}
     >
@@ -165,7 +191,8 @@
       class="wp-check"
       checked={isStaged}
       data-row-key={key}
-      onchange={() => onstage(node.files.map((f) => f.path), { section, key })}
+      onclick={(e) => (shift = e.shiftKey)}
+      onchange={(e) => { e.currentTarget.checked = isStaged; onstage(pick(key, node.files.map((f) => f.path)), { section, key }); }}
       title="{verb} {node.path}/ ({n})"
       aria-label="{verb} folder {node.path}"
     /></label>
@@ -294,6 +321,11 @@
   }
   .wp-sec-danger:hover {
     color: var(--danger);
+  }
+  .wp-wait {
+    flex-shrink: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
   .wp-empty {
     padding: 8px 14px;

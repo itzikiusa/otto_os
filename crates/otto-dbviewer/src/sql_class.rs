@@ -80,7 +80,9 @@ struct RunPathKeywords {
 const RUN_PATH: &[RunPathKeywords] = &[
     RunPathKeywords {
         engine: Engine::Mysql,
-        reads: &["SELECT", "SHOW", "DESC", "DESCRIBE", "EXPLAIN"],
+        reads: &[
+            "SELECT", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "TABLE", "VALUES",
+        ],
         provable_reads: &["WITH"],
     },
     RunPathKeywords {
@@ -148,13 +150,13 @@ impl ReadClass {
         let Some(row) = RUN_PATH.iter().find(|r| r.engine == engine) else {
             return ReadClass::Unknown;
         };
-        let kw = if engine == Engine::Clickhouse {
-            match clickhouse_first_word(sql) {
+        let kw = match engine {
+            Engine::Clickhouse => match clickhouse_first_word(sql) {
                 Some(w) => w,
                 None => return ReadClass::Unknown,
-            }
-        } else {
-            first_keyword(sql)
+            },
+            Engine::Mysql => first_keyword(mysql_head(sql)),
+            _ => first_keyword(sql),
         };
         if kw.is_empty() {
             ReadClass::Unknown
@@ -172,6 +174,40 @@ impl ReadClass {
     /// Does the driver take its row-returning read path?
     pub(crate) fn returns_rows(self) -> bool {
         matches!(self, ReadClass::Read | ReadClass::ProvableRead)
+    }
+}
+
+/// Whether any statement of `sql` creates, alters, renames or drops an
+/// object, so cached schema metadata may be stale (SQL engines).
+pub(crate) fn changes_schema(engine: Engine, sql: &str) -> bool {
+    use crate::split::{split_statements, SqlDialect};
+    let dialect = match engine {
+        Engine::Mysql => SqlDialect::Mysql,
+        Engine::Postgres => SqlDialect::Postgres,
+        Engine::Clickhouse => SqlDialect::Clickhouse,
+        _ => return false,
+    };
+    split_statements(sql, dialect).iter().any(|s| {
+        matches!(
+            first_keyword(&s.text).as_str(),
+            "CREATE" | "ALTER" | "DROP" | "RENAME"
+        )
+    })
+}
+
+/// MySQL run path: also skip `#` line comments and leading `(`, so
+/// `(SELECT …) UNION (SELECT …)` and a `# header` query take the capped read
+/// path.
+fn mysql_head(sql: &str) -> &str {
+    let mut s = strip_leading_comments(sql);
+    loop {
+        s = if let Some(rest) = s.strip_prefix('#') {
+            strip_leading_comments(rest.split_once('\n').map_or("", |x| x.1))
+        } else if let Some(rest) = s.strip_prefix('(') {
+            strip_leading_comments(rest)
+        } else {
+            return s;
+        };
     }
 }
 
@@ -333,9 +369,16 @@ mod tests {
     #[test]
     fn matches_the_four_legacy_copies() {
         for sql in CORPUS {
+            // C-012 deliberately widened MySQL's run path.
+            let widened = [
+                "TABLE customers",
+                "VALUES (1),(2)",
+                "(SELECT 1)",
+                "((SELECT 1) UNION ALL (SELECT 2))",
+            ];
             assert_eq!(
                 ReadClass::of(Engine::Mysql, sql).returns_rows(),
-                legacy_mysql_is_read(sql),
+                legacy_mysql_is_read(sql) || widened.contains(sql),
                 "mysql: {sql:?}"
             );
             assert_eq!(
@@ -377,6 +420,32 @@ mod tests {
             ReadClass::Read
         );
         assert_eq!(ReadClass::of(Engine::Redis, "GET k"), ReadClass::Unknown);
+        assert!(changes_schema(
+            Engine::Postgres,
+            "SELECT 1; -- c\ndrop table t"
+        ));
+        assert!(!changes_schema(
+            Engine::Mysql,
+            "INSERT INTO t VALUES ('drop table x')"
+        ));
+        assert!(!changes_schema(Engine::Mongodb, "db.c.drop()"));
+        for sql in [
+            "(SELECT 1) UNION (SELECT 2)",
+            "# note\nSELECT 1",
+            "TABLE t",
+            "VALUES ROW(1, 2)",
+            "# a\n-- b\n( /* c */ SELECT 1)",
+        ] {
+            assert_eq!(ReadClass::of(Engine::Mysql, sql), ReadClass::Read, "{sql}");
+        }
+        assert_eq!(
+            ReadClass::of(Engine::Mysql, "# note\nDELETE FROM t"),
+            ReadClass::Write
+        );
+        assert_eq!(
+            ReadClass::of(Engine::Postgres, "# note\nSELECT 1"),
+            ReadClass::Unknown
+        );
         assert!(gate_engine_extra_read(Engine::Clickhouse, "EXISTS TABLE t"));
         assert!(!gate_engine_extra_read(Engine::Mysql, "EXISTS TABLE t"));
         assert!(!gate_keyword_is_read("SET GLOBAL x = 1"));

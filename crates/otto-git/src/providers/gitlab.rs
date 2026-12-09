@@ -58,6 +58,8 @@ impl Gitlab {
         let base = api_base_url
             .unwrap_or_else(|| "https://gitlab.com".to_string())
             .trim_end_matches('/')
+            // Every path adds `/api/v4`: a base typed with it doubled (G-351).
+            .trim_end_matches("/api/v4")
             .to_string();
         Self {
             // Custom `PRIVATE-TOKEN` header ⇒ never follow a cross-origin redirect.
@@ -229,24 +231,15 @@ impl Gitlab {
 
     /// Fetch the MR pipeline (latest) for `number` and map it to [`CiStatus`].
     /// GitLab exposes `GET /projects/:id/merge_requests/:iid/pipelines`.
-    /// Falls back to `CiStatus::none()` on any error.
+    /// A failed read is `CiStatus::unknown()`.
     pub async fn fetch_ci_status(&self, r: &RemoteRef, number: u64) -> CiStatus {
-        let path = Self::mr_path(r, &format!("/{number}/pipelines?per_page=5"));
-        let v = match self
-            .http
-            .get_cached_json(self.req(reqwest::Method::GET, &path))
-            .await
-        {
-            Ok(v) => v,
-            Err(_) => return CiStatus::none(),
+        let latest = match self.head_pipeline(r, number, true).await {
+            Ok(Some(p)) => p,
+            Ok(None) => return CiStatus::none(),
+            Err(_) => return CiStatus::unknown(),
         };
-        let pipelines = varr(&v, &[]);
-        // Take the most-recent pipeline (list is newest-first).
-        let Some(latest) = pipelines.first() else {
-            return CiStatus::none();
-        };
-        let gl_status = vstr(latest, &["status"]);
-        let url = vstr_opt(latest, &["web_url"]);
+        let gl_status = vstr(&latest, &["status"]);
+        let url = vstr_opt(&latest, &["web_url"]);
         // GitLab pipeline statuses: created, waiting_for_resource, preparing,
         // pending, running, success, failed, canceled, skipped, manual, scheduled.
         let (state, passed, failed) = match gl_status.as_str() {
@@ -325,6 +318,45 @@ fn summary_from(v: &Value) -> PrSummary {
     }
 }
 
+/// Approvers (the approvals read is best effort: unreadable → none; GitLab
+/// has no per-approver timestamp) plus the MR's requested `reviewers[]` who
+/// have not approved yet, so "who is this waiting on" has an answer.
+fn reviewers_from(
+    mr: &Value,
+    approvals: Option<&Value>,
+    me: Option<&Me>,
+) -> (Vec<String>, Vec<PrReviewer>) {
+    let approvers: Vec<&Value> = approvals
+        .map_or(&[][..], |ap| varr(ap, &["approved_by"]))
+        .iter()
+        .filter_map(|e| e.get("user"))
+        .filter(|u| !vstr(u, &["name"]).is_empty())
+        .collect();
+    let row = |u: &Value, approved: bool| PrReviewer {
+        name: vstr(u, &["name"]),
+        approved,
+        changes_requested: false,
+        avatar_url: vstr_opt(u, &["avatar_url"]),
+        reviewed_at: None,
+        is_me: identity::is_me(me, &user_keys(u)),
+    };
+    let same = |a: &Value, b: &Value| {
+        let id = vu64(a, &["id"]);
+        (id > 0 && id == vu64(b, &["id"])) || vstr(a, &["name"]) == vstr(b, &["name"])
+    };
+    let mut reviewers: Vec<PrReviewer> = approvers.iter().map(|u| row(u, true)).collect();
+    reviewers.extend(
+        varr(mr, &["reviewers"])
+            .iter()
+            .filter(|u| !vstr(u, &["name"]).is_empty() && !approvers.iter().any(|a| same(a, u)))
+            .map(|u| row(u, false)),
+    );
+    (
+        approvers.iter().map(|u| vstr(u, &["name"])).collect(),
+        reviewers,
+    )
+}
+
 /// [`summary_from`] with `is_mine` and `asks_me` (a listed reviewer: the
 /// list carries no approvals) set from the stable ids.
 fn summary_for(v: &Value, me: Option<&Me>) -> PrSummary {
@@ -373,7 +405,7 @@ pub(crate) fn text_position(c: &NewPrCommentReq, path: &str, line: u32, mr: &Val
         "base_sha": vstr(mr, &["diff_refs", "base_sha"]),
         "start_sha": vstr(mr, &["diff_refs", "start_sha"]),
         "head_sha": vstr(mr, &["diff_refs", "head_sha"]),
-        "old_path": path,
+        "old_path": c.old_path.as_deref().unwrap_or(path),
         "new_path": path,
     });
     match c.side.unwrap_or_default() {
@@ -645,34 +677,7 @@ impl super::GitProvider for Gitlab {
         self.fill_reactions(r, number, &mut comments, &note_ids, me)
             .await;
 
-        // Approvals (best effort — endpoint exists on CE and SaaS).
-        // GitLab exposes no per-approver timestamp, so reviewed_at is None and
-        // anyone in approved_by is, by definition, an approver.
-        let (approved_by, reviewers): (Vec<String>, Vec<PrReviewer>) = match approvals {
-            Ok(ap) => {
-                let approved_by = varr(&ap, &["approved_by"])
-                    .iter()
-                    .map(|e| vstr(e, &["user", "name"]))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let reviewers = varr(&ap, &["approved_by"])
-                    .iter()
-                    .filter(|e| !vstr(e, &["user", "name"]).is_empty())
-                    .map(|e| PrReviewer {
-                        name: vstr(e, &["user", "name"]),
-                        approved: true,
-                        changes_requested: false,
-                        avatar_url: vstr_opt(e, &["user", "avatar_url"]),
-                        reviewed_at: None,
-                        is_me: e
-                            .get("user")
-                            .is_some_and(|u| identity::is_me(me, &user_keys(u))),
-                    })
-                    .collect();
-                (approved_by, reviewers)
-            }
-            Err(_) => (Vec::new(), Vec::new()),
-        };
+        let (approved_by, reviewers) = reviewers_from(&mr, approvals.as_ref().ok(), me);
 
         let mergeable = match vstr(&mr, &["merge_status"]).as_str() {
             "can_be_merged" => Some(true),
@@ -711,31 +716,7 @@ impl super::GitProvider for Gitlab {
         );
         let mr = mr?;
         let me = me.as_ref();
-        let (approved_by, reviewers): (Vec<String>, Vec<PrReviewer>) = match approvals {
-            Ok(ap) => {
-                let approved_by = varr(&ap, &["approved_by"])
-                    .iter()
-                    .map(|e| vstr(e, &["user", "name"]))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let reviewers = varr(&ap, &["approved_by"])
-                    .iter()
-                    .filter(|e| !vstr(e, &["user", "name"]).is_empty())
-                    .map(|e| PrReviewer {
-                        name: vstr(e, &["user", "name"]),
-                        approved: true,
-                        changes_requested: false,
-                        avatar_url: vstr_opt(e, &["user", "avatar_url"]),
-                        reviewed_at: None,
-                        is_me: e
-                            .get("user")
-                            .is_some_and(|u| identity::is_me(me, &user_keys(u))),
-                    })
-                    .collect();
-                (approved_by, reviewers)
-            }
-            Err(_) => (Vec::new(), Vec::new()),
-        };
+        let (approved_by, reviewers) = reviewers_from(&mr, approvals.as_ref().ok(), me);
         let mergeable = match vstr(&mr, &["merge_status"]).as_str() {
             "can_be_merged" => Some(true),
             "cannot_be_merged" => Some(false),
@@ -906,6 +887,14 @@ impl super::GitProvider for Gitlab {
                     &Self::mr_path(r, &format!("/{number}")),
                 ))
                 .await?;
+            // The author pushed while the reviewer typed: line 40 of the diff
+            // they read is not line 40 of today's — refuse, never mis-anchor.
+            if let Some(sha) = c.commit_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                super::check_head(
+                    mr.pointer("/diff_refs/head_sha").and_then(Value::as_str),
+                    sha,
+                )?;
+            }
             let v = self
                 .http
                 .json(
@@ -923,7 +912,11 @@ impl super::GitProvider for Gitlab {
             let note = varr(&v, &["notes"]).first().cloned().unwrap_or(v.clone());
             return Ok(own(note_to_comment(&note, disc_id)));
         }
-        // General note.
+        // General note; a file comment (path, no line) names its file.
+        let body = match c.path.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) => format!("`{p}`\n\n{}", c.body),
+            None => c.body.clone(),
+        };
         let v = self
             .http
             .json(
@@ -931,7 +924,7 @@ impl super::GitProvider for Gitlab {
                     reqwest::Method::POST,
                     &Self::mr_path(r, &format!("/{number}/notes")),
                 )
-                .json(&json!({ "body": c.body })),
+                .json(&json!({ "body": body })),
             )
             .await?;
         Ok(own(note_to_comment(&v, None)))
@@ -1026,12 +1019,21 @@ impl super::GitProvider for Gitlab {
     }
 
     async fn approve(&self, r: &RemoteRef, number: u64) -> Result<()> {
-        self.http
-            .ok(self.req(
-                reqwest::Method::POST,
-                &Self::mr_path(r, &format!("/{number}/approve")),
-            ))
-            .await
+        self.approve_pinned(r, number, None).await
+    }
+
+    /// GitLab refuses (409 "SHA does not match HEAD") an approval whose `sha`
+    /// is no longer the MR head.
+    async fn approve_pinned(&self, r: &RemoteRef, number: u64, pin: Option<&str>) -> Result<()> {
+        let rb = self.req(
+            reqwest::Method::POST,
+            &Self::mr_path(r, &format!("/{number}/approve")),
+        );
+        let rb = match pin.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sha) => rb.json(&json!({ "sha": sha })),
+            None => rb,
+        };
+        self.http.ok(rb).await.map_err(super::pinned_merge_err)
     }
 
     /// `POST …/unapprove` withdraws the bound account's approval. (GitLab's
@@ -1195,14 +1197,30 @@ impl super::GitProvider for Gitlab {
 
     /// `GET /user` with the bound token: proves authentication. GitLab exposes
     /// no scopes header on this call — scopes stay empty.
+    /// `GET /user` proves the token; its scopes come from the PAT
+    /// introspection (best effort — an OAuth token has none to read).
     async fn verify_token(&self) -> Result<super::TokenCheck> {
-        let v = self
-            .http
-            .json(self.req(reqwest::Method::GET, "/user"))
-            .await?;
+        let (v, pat) = tokio::join!(
+            self.http.json(self.req(reqwest::Method::GET, "/user")),
+            self.http
+                .json(self.req(reqwest::Method::GET, "/personal_access_tokens/self")),
+        );
+        let scopes = pat.map_or_else(
+            |_| Vec::new(),
+            |p| {
+                varr(&p, &["scopes"])
+                    .iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            },
+        );
         Ok(super::TokenCheck {
-            login: vstr(&v, &["username"]),
-            scopes: Vec::new(),
+            login: vstr(&v?, &["username"]),
+            warning: super::write_scope_warning(
+                otto_core::domain::GitProviderKind::Gitlab,
+                &scopes,
+            ),
+            scopes,
         })
     }
 
@@ -1233,7 +1251,7 @@ impl super::GitProvider for Gitlab {
 
         let encoded_ns = urlencoding::encode(namespace).into_owned();
         let mut base_path =
-            format!("/groups/{encoded_ns}/projects?per_page=50&order_by=last_activity_at");
+            format!("/groups/{encoded_ns}/projects?per_page=50&order_by=last_activity_at&include_subgroups=true");
         if let Some(q) = query {
             if !q.is_empty() {
                 base_path.push_str(&format!("&search={}", percent_encode_query(q)));
@@ -1245,8 +1263,8 @@ impl super::GitProvider for Gitlab {
             .await
         {
             Ok(v) => Ok(varr(&v, &[]).iter().map(repo_from).collect()),
-            Err(_) => {
-                // 404 → try as a user namespace.
+            // Only a 404 means "not a group": a rate limit is not a missing user.
+            Err(otto_core::Error::NotFound(_)) => {
                 let mut user_path = format!("/users/{encoded_ns}/projects?per_page=50");
                 if let Some(q) = query {
                     if !q.is_empty() {
@@ -1259,6 +1277,7 @@ impl super::GitProvider for Gitlab {
                     .await?;
                 Ok(varr(&v, &[]).iter().map(repo_from).collect())
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -1266,31 +1285,33 @@ impl super::GitProvider for Gitlab {
         self.fetch_ci_status(r, number).await
     }
 
-    /// Jobs of the MR's latest pipeline — GitLab's per-check unit. Two hops:
-    /// `/merge_requests/:iid/pipelines` (newest-first) → `/pipelines/:id/jobs`.
-    /// An MR with no pipeline yields no rows rather than an error.
+    /// Jobs of the MR head's pipeline — GitLab's per-check unit — every page,
+    /// plus its bridges (downstream / child pipelines). An MR with no pipeline
+    /// for its head yields no rows rather than an error.
     async fn list_checks(&self, r: &RemoteRef, number: u64) -> Result<Vec<PrCheck>> {
-        let path = Self::mr_path(r, &format!("/{number}/pipelines?per_page=5"));
-        let v = self
-            .http
-            .json(self.req(reqwest::Method::GET, &path))
-            .await?;
-        let Some(pipeline_id) = varr(&v, &[])
-            .first()
-            .map(|p| vu64(p, &["id"]))
+        let Some(pipeline_id) = self
+            .head_pipeline(r, number, false)
+            .await?
+            .map(|p| vu64(&p, &["id"]))
             .filter(|id| *id > 0)
         else {
             return Ok(Vec::new());
         };
-        let jobs_path = format!(
-            "/projects/{}/pipelines/{pipeline_id}/jobs?per_page=100",
-            Self::project_id(r)
-        );
-        let jobs = self
-            .http
-            .json(self.req(reqwest::Method::GET, &jobs_path))
-            .await?;
-        Ok(checks_from_jobs(&jobs))
+        let rows = |kind: &str| {
+            let path = format!(
+                "/projects/{}/pipelines/{pipeline_id}/{kind}",
+                Self::project_id(r)
+            );
+            self.http.paginate_json(
+                self.req(reqwest::Method::GET, &path)
+                    .query(&[("per_page", "100")]),
+                self.http.client(),
+                self.auth_header(),
+            )
+        };
+        // A failing job on page 2 used to read green.
+        let (jobs, bridges) = tokio::try_join!(rows("jobs"), rows("bridges"))?;
+        Ok(checks_from_jobs(&Value::Array([jobs, bridges].concat())))
     }
 
     /// GitLab exposes the current PAT via `GET /personal_access_tokens/self`,
@@ -1302,6 +1323,38 @@ impl super::GitProvider for Gitlab {
             .json(self.req(reqwest::Method::GET, "/personal_access_tokens/self"))
             .await?;
         Ok(vstr_opt(&v, &["expires_at"]).and_then(|s| parse_gitlab_expiry(&s)))
+    }
+}
+
+impl Gitlab {
+    /// The newest pipeline of the MR's HEAD commit (its `sha`). The newest
+    /// pipeline overall may be the previous head's (`[skip ci]`, a `rules:`
+    /// miss, the seconds before GitLab creates one): green for unbuilt code.
+    async fn head_pipeline(
+        &self,
+        r: &RemoteRef,
+        number: u64,
+        cached: bool,
+    ) -> Result<Option<Value>> {
+        let get = |tail: String| {
+            let rb = self.req(reqwest::Method::GET, &Self::mr_path(r, &tail));
+            async move {
+                if cached {
+                    self.http.get_cached_json(rb).await
+                } else {
+                    self.http.json(rb).await
+                }
+            }
+        };
+        let (mr, list) = tokio::try_join!(
+            get(format!("/{number}")),
+            get(format!("/{number}/pipelines?per_page=20"))
+        )?;
+        let head = vstr(&mr, &["sha"]);
+        Ok(varr(&list, &[])
+            .iter()
+            .find(|p| !head.is_empty() && vstr(p, &["sha"]) == head)
+            .cloned())
     }
 }
 
@@ -1373,17 +1426,21 @@ fn parse_pipeline_fixture(json_str: &str) -> crate::types::CiStatus {
 use super::PrCheck;
 
 /// Pipeline `jobs[]` → one [`PrCheck`] per job. GitLab job statuses:
-/// `success` → success, `failed`/`canceled` → failure, `skipped` → skipped,
-/// everything still queued or running (`created`, `pending`, `running`,
-/// `manual`, `waiting_for_resource`, `preparing`, `scheduled`) → pending.
+/// `success` → success, `failed` with `allow_failure` → neutral, `failed`/
+/// `canceled` → failure, `skipped`/`manual` → skipped, everything still
+/// queued or running (`created`, `pending`, `running`,
+/// `waiting_for_resource`, `preparing`, `scheduled`) → pending.
 pub(crate) fn checks_from_jobs(v: &Value) -> Vec<PrCheck> {
     varr(v, &[])
         .iter()
         .map(|job| {
             let state = match vstr(job, &["status"]).as_str() {
                 "success" => "success",
+                // `allow_failure: true`: GitLab says "passed with warnings".
+                "failed" if job.get("allow_failure") == Some(&Value::Bool(true)) => "neutral",
                 "failed" | "canceled" => "failure",
-                "skipped" => "skipped",
+                // An optional manual job never runs on its own.
+                "skipped" | "manual" => "skipped",
                 _ => "pending",
             };
             PrCheck {
@@ -1412,6 +1469,16 @@ mod tests {
         create_mr_body, member_to_collaborator, note_to_comment, parse_gitlab_expiry,
         parse_pipeline_fixture, strip_draft_prefix, summary_from, Gitlab,
     };
+
+    /// G-351: a self-hosted base typed with `/api/v4` is not doubled.
+    #[test]
+    fn api_base_with_api_v4_is_not_doubled() {
+        for base in ["https://x/api/v4/", "https://x/api/v4", "https://x/"] {
+            let g = Gitlab::new("t".into(), Some(base.into()));
+            let req = g.req(reqwest::Method::GET, "/user").build().unwrap();
+            assert_eq!(req.url().as_str(), "https://x/api/v4/user", "{base}");
+        }
+    }
 
     /// S2-312: only a hex discussion id reaches the API path.
     #[test]
@@ -1571,6 +1638,7 @@ mod tests {
                 {"name":"build","status":"success","web_url":"https://gl.example.com/j/1",
                  "started_at":"2026-01-01T00:00:00Z","finished_at":"2026-01-01T00:02:00Z"},
                 {"name":"lint","status":"failed","web_url":null},
+                {"name":"lint-opt","status":"failed","allow_failure":true,"web_url":null},
                 {"name":"deploy","status":"manual","web_url":null},
                 {"name":"docs","status":"skipped","web_url":null},
                 {"name":"e2e","status":"running","web_url":null}
@@ -1587,7 +1655,8 @@ mod tests {
             vec![
                 ("build", "success"),
                 ("lint", "failure"),
-                ("deploy", "pending"),
+                ("lint-opt", "neutral"),
+                ("deploy", "skipped"),
                 ("docs", "skipped"),
                 ("e2e", "pending"),
             ]

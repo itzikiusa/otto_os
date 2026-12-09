@@ -8,7 +8,7 @@
 // variables" without touching the server. Kept dependency-free + pure so they're
 // trivially testable and reusable.
 
-import { escapeSqlText, pgSpanEnd, type SplitMode } from './sql-dialect.ts';
+import { escapeSqlText, obviousWriteVerb, pgSpanEnd, type SplitMode } from './sql-dialect.ts';
 
 export type { SplitMode } from './sql-dialect.ts';
 
@@ -249,6 +249,22 @@ export function countStatements(sql: string, mode: SplitMode = 'sql'): number {
   return segments(sql, mode).filter((s) => stripTrailingSemi(sql.slice(s.from, s.to))).length;
 }
 
+/** One statement that is not an obvious write: safe to repeat without a
+ *  question, as the released-result "Re-run" does (C-082). */
+export function isSingleRead(sql: string, mode: SplitMode = 'sql'): boolean {
+  return countStatements(sql, mode) === 1 && !obviousWriteVerb(sql);
+}
+
+/** The 1-based line where statement `i` of the batch `ran` starts in the
+ *  editor `buffer`, or null once the buffer no longer holds it (Messages). */
+export function statementLine(buffer: string, ran: string, i: number, mode: SplitMode = 'sql'): number | null {
+  const parts = codeStatements(ran, mode);
+  if (!parts[i]) return null;
+  let at = -1;
+  for (const s of parts.slice(0, i + 1)) if ((at = buffer.indexOf(s.text.slice(s.code.search(/\S/)).trim(), at + 1)) < 0) return null;
+  return buffer.slice(0, at).split('\n').length;
+}
+
 /** Each statement that holds code, as written (`text`) and with its strings,
  *  quoted names and comments blanked to spaces (`code`, same offsets) — what
  *  a keyword classifier reads, so `'… where …'` or `-- DROP …` never count.
@@ -378,7 +394,7 @@ export function analyzeStatement(
       const p = i > 0 ? sql.charCodeAt(i - 1) : -1;
       let e = i + 2;
       while (e < n && isWord(sql.charCodeAt(e))) e++;
-      if (!(isWord(p) || p === 58 || p === 125)) add(sql.slice(i + 1, e));
+      if (!(isWord(p) || p === 58 || p === 125 || p === 34 || p === 39 || p === 96 || p === 91)) add(sql.slice(i + 1, e));
     } else if (c === 123 && !line) {
       if (c2 === 123) {
         // {{name}}
@@ -414,30 +430,71 @@ export function analyzeStatement(
 }
 
 /**
- * The statement containing `cursor` (trimmed, no trailing `;`). With a single
- * statement, returns the whole thing. When the cursor sits in trailing
- * whitespace after the last delimiter, returns the nearest preceding statement.
- * A caret at the end of a line, right after its `;`, picks the statement that `;` ends.
+ * Where the statement containing `cursor` sits: `from`/`to` offsets in `sql`
+ * and its `text` (trimmed, no trailing `;`). With a single statement, that
+ * one. A statement owns the rest of the line its `;` ends on, a trailing
+ * comment included, so a caret there picks it. A segment holding only comments
+ * is never a statement. In trailing whitespace after the last statement it is
+ * the nearest preceding one; on a blank line between two statements there is
+ * none (null) — Run must not guess.
  */
-export function statementAtCursor(sql: string, cursor: number, mode: SplitMode = 'sql'): string {
-  if (hasMysqlDelimiter(sql, mode)) return sql.trim();
-  const segs = segments(sql, mode).map((s) => ({
-    ...s,
-    text: stripTrailingSemi(sql.slice(s.from, s.to)),
-  }));
-  const nonEmpty = segs.filter((s) => s.text);
-  if (nonEmpty.length <= 1) return sql.trim().length ? nonEmpty[0]?.text ?? sql.trim() : '';
-  const c = Math.max(0, Math.min(cursor, sql.length));
-  let hit = segs.find((s) => c >= s.from && c < s.to) ?? segs[segs.length - 1];
-  // A caret at the end of a line, just past its `;`, means that line's statement.
-  const prev = segs[segs.indexOf(hit) - 1];
-  const atLineEnd = /^[ \t]*$/.test(sql.slice(hit.from, c)) && /^[ \t]*(\r|\n|$)/.test(sql.slice(c));
-  if (mode !== 'line' && prev?.text && atLineEnd) hit = prev;
-  if (!hit.text) {
-    const before = nonEmpty.filter((s) => s.from <= c);
-    hit = before.length ? before[before.length - 1] : nonEmpty[0];
+export function statementRangeAtCursor(
+  sql: string,
+  cursor: number,
+  mode: SplitMode = 'sql',
+): { from: number; to: number; text: string } | null {
+  const mask = mode === 'line' ? null : codeMask(sql, mode);
+  /** No code in [a, b): only whitespace, comments and `;`. */
+  const blank = (a: number, b: number): boolean => {
+    for (let i = a; i < b; i++) if ((!mask || mask[i]) && !isWs(sql.charCodeAt(i)) && sql[i] !== ';') return false;
+    return true;
+  };
+  const span = (a: number, b: number) => {
+    // The rest of the line a `;` ends belongs to that statement, not this one.
+    const nl = sql.indexOf('\n', a);
+    if (mask && sql[a - 1] === ';' && nl >= 0 && nl < b && mask[nl] && blank(a, nl)) a = nl + 1;
+    while (a < b && isWs(sql.charCodeAt(a))) a++;
+    while (b > a && (isWs(sql.charCodeAt(b - 1)) || (sql[b - 1] === ';' && mask?.[b - 1] !== 0))) b--;
+    return { from: a, to: b, text: sql.slice(a, b) };
+  };
+  if (hasMysqlDelimiter(sql, mode)) {
+    const from = sql.search(/\S/);
+    return { from, to: sql.trimEnd().length, text: sql.trim() };
   }
-  return hit.text;
+  const all = segments(sql, mode);
+  const stmts = all.filter((s) => !blank(s.from, s.to));
+  if (stmts.length <= 1) return stmts[0] ? span(stmts[0].from, stmts[0].to) : null;
+  const c = Math.max(0, Math.min(cursor, sql.length));
+  const hit = all.find((s) => c >= s.from && c < s.to) ?? all[all.length - 1];
+  const prev = stmts.filter((s) => s.to <= hit.from).pop();
+  const lineStart = sql.lastIndexOf('\n', c - 1) + 1;
+  const lineEnd = sql.indexOf('\n', c) < 0 ? sql.length : sql.indexOf('\n', c);
+  if (mask && prev) {
+    const gap = sql.slice(hit.from, c);
+    const sameLine = !/\n/.test(gap.replace(/./gs, (ch, i: number) => (mask[hit.from + i] ? ch : ' ')));
+    if (sameLine && blank(hit.from, c) && blank(c, lineEnd)) return span(prev.from, prev.to);
+    if (!blank(hit.from, hit.to) && blank(hit.from, c) && !/\S/.test(sql.slice(lineStart, lineEnd))) return null;
+  }
+  if (blank(hit.from, hit.to)) {
+    const before = stmts.filter((s) => s.from <= c).pop() ?? stmts[0];
+    return span(before.from, before.to);
+  }
+  return span(hit.from, hit.to);
+}
+
+/** Offsets of the statement ⌘↵ would run, for the editor's quiet mark; null
+ *  when there is none or it spans more than 500 lines (marking costs per line). */
+export function runMarkRange(sql: string, cursor: number, mode: SplitMode = 'sql'): { from: number; to: number } | null {
+  const r = mode === 'line' ? null : statementRangeAtCursor(sql, cursor, mode);
+  if (!r) return null;
+  let lines = 0;
+  for (let i = sql.indexOf('\n', r.from); i >= 0 && i < r.to && lines <= 500; i = sql.indexOf('\n', i + 1)) lines++;
+  return lines > 500 ? null : { from: r.from, to: r.to };
+}
+
+/** The text of {@link statementRangeAtCursor} — `''` when there is none. */
+export function statementAtCursor(sql: string, cursor: number, mode: SplitMode = 'sql'): string {
+  return statementRangeAtCursor(sql, cursor, mode)?.text ?? '';
 }
 
 // `:name`, `{name}` and `{{name}}` at code positions. `:name` skips `::` casts
@@ -462,9 +519,10 @@ function matchVars(sql: string, mode: SplitMode = 'sql'): VarMatch[] {
   while ((m = VAR_COLON.exec(sql))) {
     // Only a STANDALONE `:name` is a variable. Skip when preceded by a word char,
     // ':' or '}', so Postgres `::casts` and redis keys (`user:123`,
-    // `user:profile`, `{tag}:field`) are never mistaken for variables.
+    // `user:profile`, `{tag}:field`) are never mistaken for variables; nor
+    // after a closing quote (compact JSON `{"active":true}`) or `[` (`arr[:n]`).
     const prev = m.index > 0 ? sql[m.index - 1] : '';
-    if (/[A-Za-z0-9_:}]/.test(prev)) continue;
+    if (/[A-Za-z0-9_:}"'`[]/.test(prev)) continue;
     if (mask[m.index]) out.push({ name: m[1], start: m.index, end: m.index + m[0].length });
   }
   // `{name}` / `{{name}}` variables don't apply to redis (line mode): `{...}`

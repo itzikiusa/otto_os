@@ -1,6 +1,7 @@
 //! Bitbucket Cloud 2.0 client (api.bitbucket.org/2.0).
 //!
-//! Auth: HTTP Basic with `username:app-password`. PR id is the provider-native
+//! Auth: HTTP Basic with `username:token` — Atlassian e-mail + API token
+//! (or a legacy app password with its Bitbucket username). PR id is the provider-native
 //! numeric id. Inline comments use `inline: {path, to: line}`; replies use
 //! `parent: {id}`. Merge strategies: merge_commit | squash | fast_forward
 //! (`rebase` is mapped to fast_forward — Bitbucket has no true rebase merge).
@@ -242,9 +243,24 @@ impl Bitbucket {
     }
 
     /// Send with the remembered auth mode (Basic by default, Bearer once
-    /// learned), retrying once with the opposite mode on 401/403 and
+    /// learned), retrying once with the opposite mode on a 401 and
     /// remembering the winning mode process-wide so Bearer tokens don't pay
-    /// an extra 401/403 RTT on every API call.
+    /// an extra 401 RTT on every API call. When the retry fails too, the
+    /// FIRST answer is the error.
+    /// Refuse (409 "PR changed — re-check") when the PR head, read UNCACHED
+    /// (a 15 s cached detail could hide the very push), is no longer `want`.
+    async fn check_head_now(&self, r: &RemoteRef, number: u64, want: Option<&str>) -> Result<()> {
+        let Some(want) = want.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let pr_path = Self::pr_path(r, &format!("/{number}"));
+        let pr = self.send_json(reqwest::Method::GET, &pr_path, None).await?;
+        super::check_head(
+            vstr_opt(&pr, &["source", "commit", "hash"]).as_deref(),
+            want,
+        )
+    }
+
     async fn send(
         &self,
         method: reqwest::Method,
@@ -257,8 +273,10 @@ impl Bitbucket {
             .http
             .send_raw(self.build(method.clone(), path, prefer_bearer, body))
             .await?;
-        let status = resp.status().as_u16();
-        if status == 401 || status == 403 {
+        // Only a 401 can be the wrong auth scheme. A 403 is the forge's
+        // answer (a branch restriction, a missing permission): re-sending it
+        // as Bearer drew a 401 that hid the real reason.
+        if resp.status().as_u16() == 401 {
             let alt = !prefer_bearer;
             let resp2 = self
                 .http
@@ -266,8 +284,8 @@ impl Bitbucket {
                 .await?;
             if resp2.status().is_success() {
                 set_bitbucket_prefers_bearer(key, alt);
+                return Ok(resp2);
             }
-            return self.http.into_result(resp2).await;
         }
         self.http.into_result(resp).await
     }
@@ -469,7 +487,7 @@ impl Bitbucket {
     /// Fetch Bitbucket Cloud commit build statuses for the source-branch HEAD
     /// commit of PR `number`. Aggregates all statuses into a [`CiStatus`].
     /// `GET /2.0/repositories/{workspace}/{repo_slug}/pullrequests/{id}/statuses`
-    /// Falls back to `CiStatus::none()` on any error. Follows `next`: a status
+    /// A failed read is `CiStatus::unknown()`. Follows `next`: a status
     /// past the first page used to be dropped, so a failing build there read
     /// as green.
     pub async fn fetch_ci_status(&self, r: &RemoteRef, number: u64) -> CiStatus {
@@ -488,7 +506,7 @@ impl Bitbucket {
         );
         let items = match self.paginate_values_with(&path, cached).await {
             Ok(v) => v,
-            Err(_) => return CiStatus::none(),
+            Err(_) => return CiStatus::unknown(),
         };
         if items.is_empty() {
             return CiStatus::none();
@@ -913,9 +931,11 @@ impl super::GitProvider for Bitbucket {
         // Build the path with query params manually because we need to add
         // multiple `state` values and we no longer have a raw RequestBuilder
         // at this layer. Encode them directly into the URL.
+        // Bitbucket caps a PR page at 50 (a larger `pagelen` is a 400).
         let mut path = format!(
-            "{}?pagelen={per_page}&page={page}&{LIST_FIELDS}",
-            Self::pr_path(r, "")
+            "{}?pagelen={}&page={page}&{LIST_FIELDS}",
+            Self::pr_path(r, ""),
+            per_page.min(50)
         );
         for s in states {
             path.push_str(&format!("&state={s}"));
@@ -1193,24 +1213,24 @@ impl super::GitProvider for Bitbucket {
     }
 
     async fn update_pr(&self, r: &RemoteRef, number: u64, req: &UpdatePrReq) -> Result<()> {
-        let mut body = serde_json::Map::new();
-        if let Some(t) = &req.title {
-            body.insert("title".into(), json!(t));
-        }
-        if let Some(d) = &req.description {
-            body.insert("description".into(), json!(d));
-        }
-        if body.is_empty() {
+        if req.title.is_none() && req.description.is_none() {
             return Ok(());
         }
-        let body_val = Value::Object(body);
-        self.send(
-            reqwest::Method::PUT,
-            &Self::pr_path(r, &format!("/{number}")),
-            Some(&body_val),
-        )
-        .await
-        .map(|_| ())
+        // Bitbucket's PUT replaces the PR: an omitted `reviewers` clears them
+        // and `title` is required, so the current values ride along.
+        let pr_path = Self::pr_path(r, &format!("/{number}"));
+        let pr = self.send_json(reqwest::Method::GET, &pr_path, None).await?;
+        let body = json!({
+            "title": req.title.clone().unwrap_or_else(|| vstr(&pr, &["title"])),
+            "description": req.description.clone().unwrap_or_else(|| vstr(&pr, &["description"])),
+            "reviewers": varr(&pr, &["reviewers"])
+                .iter()
+                .map(|u| json!({ "uuid": vstr(u, &["uuid"]) }))
+                .collect::<Vec<_>>(),
+        });
+        self.send(reqwest::Method::PUT, &pr_path, Some(&body))
+            .await
+            .map(|_| ())
     }
 
     async fn comment(&self, r: &RemoteRef, number: u64, c: &NewPrCommentReq) -> Result<PrComment> {
@@ -1368,20 +1388,14 @@ impl super::GitProvider for Bitbucket {
         delete_source_branch: bool,
         expected_head_sha: Option<&str>,
     ) -> Result<()> {
-        if let Some(want) = expected_head_sha.map(str::trim).filter(|s| !s.is_empty()) {
-            let pr = self
-                .send_json(
-                    reqwest::Method::GET,
-                    &Self::pr_path(r, &format!("/{number}")),
-                    None,
-                )
-                .await?;
-            super::check_head(
-                vstr_opt(&pr, &["source", "commit", "hash"]).as_deref(),
-                want,
-            )?;
-        }
+        self.check_head_now(r, number, expected_head_sha).await?;
         self.merge(r, number, strategy, delete_source_branch).await
+    }
+
+    /// No forge-side pin either: the same uncached head check as a merge.
+    async fn approve_pinned(&self, r: &RemoteRef, number: u64, pin: Option<&str>) -> Result<()> {
+        self.check_head_now(r, number, pin).await?;
+        self.approve(r, number).await
     }
 
     async fn decline(&self, r: &RemoteRef, number: u64) -> Result<()> {
@@ -1410,6 +1424,7 @@ impl super::GitProvider for Bitbucket {
                     side: None,
                     old_line: None,
                     commit_id: None,
+                    old_path: None,
                 },
             )
             .await?;
@@ -1508,6 +1523,7 @@ impl super::GitProvider for Bitbucket {
         Ok(super::TokenCheck {
             login: token_owner(&v),
             scopes,
+            warning: None,
         })
     }
 

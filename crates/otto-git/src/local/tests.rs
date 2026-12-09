@@ -90,7 +90,9 @@ async fn binary_and_marker_free_conflicts_preserve_exact_bytes() {
         if side == "keep" {
             std::fs::write(dir.join("blob"), b"manual resolution").unwrap();
         }
-        git.resolve_take_side("blob", side).await.unwrap();
+        git.resolve_take_side("blob", side, None, false)
+            .await
+            .unwrap();
         if side == "delete" {
             assert!(!dir.join("blob").exists());
         } else {
@@ -103,7 +105,9 @@ async fn binary_and_marker_free_conflicts_preserve_exact_bytes() {
         }
         assert!(git.conflicted_paths().await.unwrap().is_empty());
         assert!(
-            git.resolve_take_side("blob", "delete").await.is_err(),
+            git.resolve_take_side("blob", "delete", None, false)
+                .await
+                .is_err(),
             "stale action cannot delete a resolved file"
         );
     }
@@ -197,7 +201,7 @@ async fn resolve_deleted_side_removes_file_and_index_conflict() {
     write(&dir, "deleted.txt", "changed\n");
     sh_git(&dir, &["commit", "-am", "test: modify"]);
     let _ = git.run(&["merge", "remove"]).await;
-    git.resolve_take_side("deleted.txt", "theirs")
+    git.resolve_take_side("deleted.txt", "theirs", None, false)
         .await
         .unwrap();
     assert!(!dir.join("deleted.txt").exists());
@@ -501,7 +505,7 @@ async fn empty_cherry_pick_is_skipped_and_refused() {
     sh_git(&dir, &["checkout", "main"]);
     write(&dir, "f.txt", "same\n");
     sh_git(&dir, &["commit", "-am", "main, same change"]);
-    match git.cherry_pick(&side_sha).await {
+    match git.cherry_pick(&side_sha, None).await {
         Err(Error::Conflict(m)) => assert!(m.contains("already in HEAD"), "{m}"),
         other => panic!("expected Conflict, got {other:?}"),
     }
@@ -527,7 +531,7 @@ async fn conflicting_cherry_pick_is_visible_and_abortable() {
     sh_git(&dir, &["commit", "-am", "main change"]);
     let side_sha = git.rev_parse("side").await.unwrap();
 
-    git.cherry_pick(&side_sha).await.unwrap();
+    git.cherry_pick(&side_sha, None).await.unwrap();
     let st = git.status().await.unwrap();
     assert_eq!(st.op_in_progress.as_deref(), Some("cherry_pick"));
     assert!(st.changes.iter().any(|c| c.kind == "conflicted"));
@@ -1040,7 +1044,7 @@ async fn graph_context_ops_local() {
     git.stage(&["picked.txt".into()]).await.unwrap();
     let side_sha = git.commit("side change", false).await.unwrap();
     git.checkout("main", false).await.unwrap();
-    git.cherry_pick(&side_sha).await.unwrap();
+    git.cherry_pick(&side_sha, None).await.unwrap();
     assert!(dir.join("picked.txt").exists());
     assert_eq!(
         git.log(1, 0, false).await.unwrap()[0].subject,
@@ -1049,11 +1053,11 @@ async fn graph_context_ops_local() {
 
     // revert the cherry-picked commit → file removed again.
     let picked = git.log(1, 0, false).await.unwrap()[0].sha.clone();
-    git.revert(&picked).await.unwrap();
+    git.revert(&picked, None).await.unwrap();
     assert!(!dir.join("picked.txt").exists());
 
     // a bad cherry-pick ref surfaces as an Upstream error.
-    assert!(git.cherry_pick("deadbeefdeadbeef").await.is_err());
+    assert!(git.cherry_pick("deadbeefdeadbeef", None).await.is_err());
 }
 
 #[test]
@@ -3042,6 +3046,92 @@ async fn spawn_timeout_escalates_to_sigkill() {
     wait_dead(&pids, std::time::Duration::from_secs(5)).await;
 }
 
+/// G-026: a write whose request was dropped still holds the work tree: the
+/// next write waits for it instead of dying on `index.lock`.
+#[tokio::test]
+async fn next_write_waits_for_a_dropped_requests_git() {
+    let (_tmp, dir) = fixture_n_commits(1);
+    let hook = dir.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nsleep 2\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write(&dir, "late.txt", "committed under a dropped request\n");
+    sh_git(&dir, &["add", "late.txt"]);
+    write(&dir, "next.txt", "staged by the next click\n");
+    let git = LocalGit::new(&dir).person_initiated();
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        git.commit("feat: slow hook", false),
+    );
+    assert!(dropped.await.is_err(), "the request is dropped mid-hook");
+    git.stage(&["next.txt".to_string()]).await.unwrap();
+    // Read with plain git (no Otto lock): the stage ran only after the commit.
+    let log = std::process::Command::new("git")
+        .current_dir(&dir)
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&log.stdout).trim(),
+        "feat: slow hook"
+    );
+}
+
+/// G-028: a write Otto had to SIGKILL leaves no `index.lock` behind — the
+/// next stage just works.
+#[tokio::test]
+async fn a_killed_write_leaves_no_index_lock() {
+    let (tmp, dir) = fixture_n_commits(1);
+    write(&dir, "x.txt", "x\n");
+    let sh = shim(
+        tmp.path(),
+        "stubborn-add",
+        "if [ \"$1\" = add ] && [ ! -f done ]; then touch done; trap '' TERM; touch .git/index.lock; sleep 30; fi\nexec git \"$@\"",
+    );
+    let git = LocalGit::new(&dir)
+        .with_git_bin(&sh)
+        .with_budget(SHIM_BUDGET);
+    let err = git.run(&["add", "x.txt"]).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Upstream(m) if m.contains("timed out")),
+        "{err:?}"
+    );
+    git.stage(&["x.txt".to_string()]).await.unwrap();
+    assert!(!dir.join(".git/index.lock").exists());
+}
+
+/// G-027: a detached write whose caller is gone still has a deadline — the
+/// budget and the group kill belong to the task, not to the dropped waiter.
+#[tokio::test]
+async fn detached_write_is_killed_at_its_budget_after_the_caller_left() {
+    let (tmp, dir) = fixture_n_commits(1);
+    let sh = shim(
+        tmp.path(),
+        "hung-write",
+        "sleep 30 &\necho $! > shim-pids\necho $$ >> shim-pids\nwait",
+    );
+    let git = LocalGit::new(&dir)
+        .with_git_bin(&sh)
+        .with_budget(SHIM_BUDGET);
+    let caller = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        git.run(&["commit", "-m", "x"]),
+    );
+    assert!(caller.await.is_err(), "the caller gives up first");
+    // Under a loaded test run the shim may record its pids only now.
+    for _ in 0..50 {
+        let n = std::fs::read_to_string(dir.join("shim-pids")).map_or(0, |s| s.lines().count());
+        if n == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let pids = shim_pids(&dir.join("shim-pids"));
+    assert_eq!(pids.len(), 2);
+    wait_dead(&pids, SHIM_BUDGET + std::time::Duration::from_secs(4)).await;
+}
+
 /// The reason `LocalWrite` is detached: the UI aborts in-flight requests, and
 /// hyper drops the handler future with them. A commit that is already writing
 /// the index must survive that, or the repo is left with `index.lock`.
@@ -3290,7 +3380,7 @@ async fn unstage_and_branch_name_before_the_first_commit() {
 async fn merge_preview_lists_only_conflicted_file_names() {
     let (_tmp, dir) = conflicted_fixture("c.txt");
     let git = LocalGit::new(&dir);
-    let p = git.merge_preview("side", "main").await.unwrap();
+    let p = git.merge_preview("side", "main", None).await.unwrap();
     assert!(p.conflicts);
     assert_eq!(p.conflicted_files, vec!["c.txt".to_string()]);
 }
@@ -3492,4 +3582,189 @@ async fn working_diff_errors_on_a_broken_head_and_still_handles_an_unborn_one() 
     let git = LocalGit::new(&dir);
     let err = git.diff(DiffTarget::Working, None).await.unwrap_err();
     assert!(err.to_string().contains("bad object"), "{err}");
+}
+
+#[tokio::test]
+async fn reset_modes_refuse_a_moved_head_and_a_hard_reset_undoes_without_loss() {
+    let (_tmp, dir) = fixture();
+    let git = LocalGit::new(&dir);
+    let tip = git.rev_parse("HEAD").await.unwrap();
+    let parent = git.rev_parse("HEAD~1").await.unwrap();
+    let before = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+
+    // Stale view: HEAD is not what the person looked at.
+    let err = git
+        .reset_to(&parent, "hard", Some(&parent), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    assert_eq!(git.rev_parse("HEAD").await.unwrap(), tip);
+    assert!(matches!(
+        git.reset_to(&parent, "keep", None, None).await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Hard: uncommitted work (staged, unstaged, untracked) goes to a backup.
+    let (old, backup) = git
+        .reset_to(&parent, "hard", Some(&tip), None)
+        .await
+        .unwrap();
+    assert_eq!(old, tip);
+    let backup = backup.expect("dirty tree is backed up");
+    assert_eq!(git.rev_parse("HEAD").await.unwrap(), parent);
+    assert!(!dir.join("f.txt").exists());
+
+    // Undo: back to the old tip with every change restored.
+    git.reset_to(&tip, "hard", Some(&parent), Some(&backup))
+        .await
+        .unwrap();
+    assert_eq!(git.rev_parse("HEAD").await.unwrap(), tip);
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), before);
+    assert!(dir.join("f.txt").exists());
+    assert!(dir.join("d.txt").exists());
+
+    // Soft keeps the undone commit's change staged.
+    let (_, none) = git.reset_to(&parent, "soft", None, None).await.unwrap();
+    assert!(none.is_none());
+    let st = git.status().await.unwrap();
+    assert!(
+        st.changes.iter().any(|c| c.path == "a.txt" && c.staged),
+        "{:?}",
+        st.changes
+    );
+}
+
+/// G-164: `base = <sha>^` predicts a cherry-pick — the prediction matches
+/// what the real pick then does, clean and conflicting.
+#[tokio::test]
+async fn cherry_pick_prediction_matches_the_real_pick() {
+    let (_tmp, dir) = conflicted_fixture("c.txt");
+    sh_git(&dir, &["checkout", "-q", "side"]);
+    write(
+        &dir,
+        "clean.txt",
+        "only on side
+",
+    );
+    sh_git(&dir, &["add", "."]);
+    sh_git(&dir, &["commit", "-qm", "clean"]);
+    sh_git(&dir, &["checkout", "-q", "main"]);
+    let git = LocalGit::new(&dir);
+    let clean = git.rev_parse("side").await.unwrap();
+    let conflicting = git.rev_parse("side~1").await.unwrap();
+
+    let p = git
+        .merge_preview(&clean, "HEAD", Some(&format!("{clean}^")))
+        .await
+        .unwrap();
+    assert!(!p.conflicts, "{p:?}");
+    // Without the base the same commit "conflicts" (its whole branch merges).
+    assert!(
+        git.merge_preview(&clean, "HEAD", None)
+            .await
+            .unwrap()
+            .conflicts
+    );
+    let p = git
+        .merge_preview(&conflicting, "HEAD", Some(&format!("{conflicting}^")))
+        .await
+        .unwrap();
+    assert_eq!(p.conflicted_files, vec!["c.txt".to_string()]);
+
+    git.cherry_pick(&clean, None).await.unwrap();
+    assert!(dir.join("clean.txt").exists());
+    let _ = git.cherry_pick(&conflicting, None).await;
+    assert_eq!(git.conflicted_paths().await.unwrap(), vec!["c.txt"]);
+}
+
+/// G-191: local branches carry their tip's commit time and author.
+#[tokio::test]
+async fn refs_carry_each_local_tip_time_and_author() {
+    let (_tmp, dir) = fixture_on_branch("main");
+    sh_git(&dir, &["checkout", "-q", "-b", "old"]);
+    write(&dir, "old.txt", "old\n");
+    sh_git(&dir, &["add", "."]);
+    #[allow(clippy::disallowed_methods)] // fixture setup: blocking git is fine here
+    let out = std::process::Command::new("git")
+        .current_dir(&dir)
+        .env("GIT_COMMITTER_DATE", "2001-09-09T01:46:40Z")
+        .args(["-c", "user.name=Ada", "commit", "-qm", "old work"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    sh_git(&dir, &["checkout", "-q", "main"]);
+
+    let refs = LocalGit::new(&dir).refs_with_base(None).await.unwrap();
+    let old = refs.local.iter().find(|b| b.name == "old").unwrap();
+    assert_eq!(old.tip_time, 1_000_000_000);
+    assert_eq!(old.tip_author, "Ada");
+    let main = refs.local.iter().find(|b| b.name == "main").unwrap();
+    assert!(main.tip_time > old.tip_time);
+    assert!(refs.remote.iter().all(|b| b.tip_time == 0));
+}
+
+/// G-171: a merge commit is reverted and cherry-picked against its first
+/// parent; without `mainline` git refuses it.
+#[tokio::test]
+async fn merge_commits_revert_and_pick_with_mainline() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(d)
+            .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    run(&["checkout", "-q", "-b", "side"]);
+    std::fs::write(d.join("side.txt"), "s\n").unwrap();
+    run(&["add", "side.txt"]);
+    run(&["commit", "-q", "-m", "side"]);
+    run(&["checkout", "-q", "main"]);
+    run(&["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+    run(&["config", "user.name", "t"]);
+    run(&["config", "user.email", "t@e"]);
+    let git = LocalGit::new(d);
+    let merge = git.rev_parse("HEAD").await.unwrap();
+    assert!(
+        git.revert(&merge, None).await.is_err(),
+        "git needs -m for a merge"
+    );
+    git.revert(&merge, Some(1))
+        .await
+        .expect("revert with mainline");
+    assert!(!d.join("side.txt").exists());
+    git.cherry_pick(&merge, Some(1))
+        .await
+        .expect("pick with mainline");
+    assert!(d.join("side.txt").exists());
+}
+
+/// G-096: a changed file over 5 MiB is named in the status with its size;
+/// a small one is not.
+#[tokio::test]
+async fn status_names_large_changed_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = std::fs::canonicalize(dir.path()).unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&d)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(d.join("big.bin"), vec![0u8; 6 * 1024 * 1024]).unwrap();
+    std::fs::write(d.join("small.txt"), "x").unwrap();
+    let st = LocalGit::new(&d).status().await.unwrap();
+    assert_eq!(
+        st.large_files.into_iter().collect::<Vec<_>>(),
+        vec![("big.bin".to_string(), 6 * 1024 * 1024)]
+    );
 }

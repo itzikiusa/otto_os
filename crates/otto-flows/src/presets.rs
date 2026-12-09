@@ -16,67 +16,13 @@ const PLAN: Step = (
     "plan",
     "Plan & Architecture",
     Plan,
-    "Analyze requirements, inspect the repo digest, and produce a detailed plan.",
+    "Analyze requirements, inspect the repository, and produce a detailed plan.",
 );
 const PLAN_REVIEW: Step = (
     "plan_review",
     "Plan Review",
     PlanReview,
     "Challenge assumptions and verify the proposed plan against the code.",
-);
-const TASKS: Step = (
-    "task_list",
-    "Task List",
-    TaskList,
-    "Create verifiable tasks with disjoint, concrete file ownership.",
-);
-const IMPLEMENT: Step = (
-    "implement",
-    "Implement",
-    Implement,
-    "Implement the assigned slice and check its acceptance criteria.",
-);
-const TASK_REVIEW: Step = (
-    "task_review",
-    "Per-Task Review",
-    TaskReview,
-    "Validate the assigned changes and report any fixes or clarifications.",
-);
-const INTERMEDIATE: Step = (
-    "intermediate_summary",
-    "Intermediate Summary",
-    Summary,
-    "Summarize changes and surface deferred items before full review.",
-);
-const BUILD: Step = (
-    "build_gate",
-    "Build Gate",
-    VerifyGate,
-    "Run the repository's build and relevant test commands and record their outcomes.",
-);
-const REVIEW: Step = (
-    "full_review",
-    "Multi-Lens Review",
-    FullReview,
-    "Review repository evidence from the assigned lens.",
-);
-const VERIFY: Step = (
-    "verify_findings",
-    "Verify Findings",
-    VerifyFindings,
-    "Independently check each deduplicated claim against the code and available evidence.",
-);
-const LOOP: Step = (
-    "fix_iteration",
-    "Review & Fix Iterations",
-    FixLoop,
-    "Fix verified claims and rerun review and skeptic verification after each round.",
-);
-const FINAL: Step = (
-    "final_summary",
-    "Final Summary",
-    FinalSummary,
-    "Summarize work completed, checks run, remaining issues, and evidence.",
 );
 const PERF_SCAN: Step = (
     "perf_scan",
@@ -108,6 +54,12 @@ const SECURITY_SCAN: Step = (
     Scan,
     "Inspect source and configuration defensively. Identify trust boundaries and hardening opportunities with static evidence.",
 );
+const SKEPTIC: Step = (
+    "verify_findings",
+    "Verify Findings",
+    VerifyFindings,
+    "Independently check each scan finding against the code before it becomes a task.",
+);
 const DOC_SCAN: Step = (
     "repo_scan",
     "Repo & Contract Scan",
@@ -121,6 +73,47 @@ const RELEASE_SCAN: Step = (
     "Compare the release diff, changelog, and rollout assumptions.",
 );
 
+const MOONSHOT_SCAN: Step = (
+    "moonshot_scan",
+    "Cost & Target Scan",
+    Scan,
+    "Change nothing. Attribute the cost (where the time or memory goes) with what the repository already has, state what would have to be true to reach the target, and name the command that measures it, or specify the harness to write when there is none.",
+);
+
+/// The stages every built-in flow shares after its understanding steps.
+const PIPELINE: [Step; 5] = [
+    (
+        "task_list",
+        "Blueprint",
+        TaskList,
+        "Return the goal, the tasks, the verification checklist and the stages this run needs.",
+    ),
+    (
+        "implement",
+        "Build",
+        Implement,
+        "Implement each task in its worktree, run its linked checks, and integrate by ownership.",
+    ),
+    (
+        "verify",
+        "Verify",
+        VerifyGate,
+        "Verify the checklist with evidence; failing checks go back to fixers.",
+    ),
+    (
+        "review",
+        "Review",
+        FixLoop,
+        "Review the change through the chosen lenses, verify the findings, and fix them.",
+    ),
+    (
+        "final_summary",
+        "Summary",
+        FinalSummary,
+        "Report the goal, the changes, the checklist with evidence, findings and open risks.",
+    ),
+];
+
 struct Builtin {
     id: &'static str,
     name: &'static str,
@@ -128,6 +121,7 @@ struct Builtin {
     category: PresetCategory,
     icon: &'static str,
     shortcut: &'static str,
+    /// The Understand stage (and Plan review), before `PIPELINE`.
     steps: &'static [Step],
 }
 
@@ -136,41 +130,19 @@ const BUILTINS: &[Builtin] = &[
         id: "feature-implementation",
         name: "Feature Implementation",
         category: Feature,
-        description: "End-to-end feature delivery: multi-model plan & review, live task board, parallel worktree implementation with skill evals, per-task review, multi-lens review & verified fix loop.",
+        description: "End-to-end feature delivery: plan and plan review, a blueprint with a verification checklist, parallel worktree implementation, verification with evidence, lens review and a verified fix loop.",
         icon: "sparkle",
         shortcut: "/feat",
-        steps: &[
-            PLAN,
-            PLAN_REVIEW,
-            TASKS,
-            IMPLEMENT,
-            TASK_REVIEW,
-            INTERMEDIATE,
-            BUILD,
-            REVIEW,
-            VERIFY,
-            LOOP,
-            FINAL,
-        ],
+        steps: &[PLAN, PLAN_REVIEW],
     },
     Builtin {
         id: "performance-optimization",
         name: "Performance Optimization",
         category: Performance,
-        description: "Measure a baseline, optimize in parallel, and review measured before-and-after results.",
+        description: "Measure a baseline, optimize in parallel, and verify measured before-and-after results.",
         icon: "zap",
         shortcut: "/perf",
-        steps: &[
-            PERF_SCAN,
-            TASKS,
-            IMPLEMENT,
-            TASK_REVIEW,
-            BUILD,
-            REVIEW,
-            VERIFY,
-            LOOP,
-            FINAL,
-        ],
+        steps: &[PERF_SCAN],
     },
     Builtin {
         id: "pr-review-readonly",
@@ -179,7 +151,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Review a PR across multiple lenses and independently verify each finding.",
         icon: "pr",
         shortcut: "/review",
-        steps: &[BASELINE, BUILD, REVIEW, VERIFY, FINAL],
+        steps: &[BASELINE],
     },
     Builtin {
         id: "test-coverage",
@@ -188,16 +160,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Identify coverage gaps, author and run tests, and check assertions and flakiness.",
         icon: "check",
         shortcut: "/tests",
-        steps: &[
-            COVERAGE,
-            TASKS,
-            IMPLEMENT,
-            TASK_REVIEW,
-            BUILD,
-            REVIEW,
-            VERIFY,
-            FINAL,
-        ],
+        steps: &[COVERAGE],
     },
     Builtin {
         id: "bug-hunt-fix",
@@ -206,36 +169,16 @@ const BUILTINS: &[Builtin] = &[
         description: "Reproduce a bug, verify its root cause, implement a fix and regression test, and review both.",
         icon: "bug",
         shortcut: "/bugfix",
-        steps: &[
-            REPRO,
-            PLAN_REVIEW,
-            TASKS,
-            IMPLEMENT,
-            TASK_REVIEW,
-            BUILD,
-            REVIEW,
-            VERIFY,
-            FINAL,
-        ],
+        steps: &[REPRO, PLAN_REVIEW],
     },
     Builtin {
         id: "refactor-migration",
         name: "Refactor & Migration",
         category: Refactor,
-        description: "Review the blast radius, partition independent changes, and verify behavior through a compile and test gate.",
+        description: "Review the blast radius, partition independent changes, and verify behavior is unchanged.",
         icon: "split",
         shortcut: "/refactor",
-        steps: &[
-            PLAN,
-            PLAN_REVIEW,
-            TASKS,
-            IMPLEMENT,
-            BUILD,
-            REVIEW,
-            VERIFY,
-            LOOP,
-            FINAL,
-        ],
+        steps: &[PLAN, PLAN_REVIEW],
     },
     Builtin {
         id: "security-audit",
@@ -244,25 +187,16 @@ const BUILTINS: &[Builtin] = &[
         description: "Identify and verify security issues through defensive source review and recheck applied hardening.",
         icon: "shield",
         shortcut: "/security",
-        steps: &[
-            SECURITY_SCAN,
-            VERIFY,
-            TASKS,
-            IMPLEMENT,
-            BUILD,
-            REVIEW,
-            VERIFY_AUDIT,
-            FINAL,
-        ],
+        steps: &[SECURITY_SCAN, SKEPTIC],
     },
     Builtin {
         id: "review-fix-loop",
         name: "Review & Fix Loop",
         category: PresetCategory::Review,
-        description: "Run the build gate, verify review findings, fix them in parallel, and re-review each delta.",
+        description: "Verify the working copy, verify review findings, fix them in parallel, and re-review each delta.",
         icon: "repeat",
         shortcut: "/fixloop",
-        steps: &[BUILD, REVIEW, VERIFY, LOOP, FINAL],
+        steps: &[BASELINE],
     },
     Builtin {
         id: "architecture-docs",
@@ -271,7 +205,7 @@ const BUILTINS: &[Builtin] = &[
         description: "Scan repository contracts, draft documentation in parallel, and verify it against source evidence.",
         icon: "book",
         shortcut: "/docs",
-        steps: &[DOC_SCAN, TASKS, IMPLEMENT, TASK_REVIEW, FINAL],
+        steps: &[DOC_SCAN],
     },
     Builtin {
         id: "release-readiness",
@@ -280,16 +214,18 @@ const BUILTINS: &[Builtin] = &[
         description: "Audit release scope, run build, lint and tests, and verify fixes before writing the release checklist.",
         icon: "rocket",
         shortcut: "/release",
-        steps: &[RELEASE_SCAN, BUILD, REVIEW, VERIFY, LOOP, FINAL],
+        steps: &[RELEASE_SCAN],
+    },
+    Builtin {
+        id: "moonshot",
+        name: "Moonshot",
+        category: Performance,
+        description: "Chase a measured target ordinary tuning will not reach: attribute the cost, build ranked bets in parallel, keep only measured wins, and replan on a miss.",
+        icon: "target",
+        shortcut: "/moonshot",
+        steps: &[MOONSHOT_SCAN],
     },
 ];
-
-const VERIFY_AUDIT: Step = (
-    "verify_audit",
-    "Re-Verification Audit",
-    VerifyFindings,
-    "Recheck applied hardening and verify the remaining defensive findings.",
-);
 
 pub fn builtins() -> Vec<FlowPreset> {
     BUILTINS
@@ -298,6 +234,7 @@ pub fn builtins() -> Vec<FlowPreset> {
             let steps = b
                 .steps
                 .iter()
+                .chain(&PIPELINE)
                 .map(|&(key, title, kind, description)| FlowStepSpec {
                     key: key.into(),
                     title: title.into(),
@@ -305,19 +242,16 @@ pub fn builtins() -> Vec<FlowPreset> {
                     enabled: true,
                     skippable: kind != FinalSummary,
                     delegate_to_ai: false,
-                    multi_model: kind == Plan || matches!(key, "perf_scan" | "security_scan"),
+                    multi_model: kind == Plan
+                        || matches!(key, "perf_scan" | "security_scan" | "moonshot_scan"),
                     // 0 = unlimited (no hard active-time kill while the agent is working).
                     budget_secs: 0,
                     description: description.into(),
                 })
                 .collect();
             let read_only = b.id == "pr-review-readonly";
-            // Only a fix loop spends fix iterations.
-            let review_fix_iterations = match b.id {
-                _ if !b.steps.iter().any(|step| step.2 == FixLoop) => 0,
-                "review-fix-loop" => 3,
-                _ => 2,
-            };
+            let review_fix_iterations = if b.id == "review-fix-loop" { 3 } else { 2 };
+            let moonshot = b.id == "moonshot";
             FlowPreset {
                 id: b.id.into(),
                 workspace_id: None,
@@ -332,6 +266,8 @@ pub fn builtins() -> Vec<FlowPreset> {
                     read_only,
                     review_fix_iterations,
                     capture_before_after: b.id == "performance-optimization",
+                    explore_on_miss: moonshot,
+                    keep_only_measured_wins: moonshot,
                     ..FlowPresetConfig::default()
                 },
                 created_by: None,
@@ -346,6 +282,14 @@ pub(crate) fn is_builtin(id: &str) -> bool {
     BUILTINS.iter().any(|b| b.id == id)
 }
 
+/// A run's preset category: the built-in's, or `Custom`.
+pub(crate) fn category(id: &str) -> PresetCategory {
+    BUILTINS
+        .iter()
+        .find(|b| b.id == id)
+        .map_or(Custom, |b| b.category)
+}
+
 pub(crate) fn validate(config: &FlowPresetConfig) -> Result<()> {
     if config.steps.is_empty()
         || config.steps.len() > 100
@@ -358,6 +302,9 @@ pub(crate) fn validate(config: &FlowPresetConfig) -> Result<()> {
     if !(1..=32).contains(&config.max_parallel_agents)
         || !(1..=32).contains(&config.max_worktrees)
         || config.review_fix_iterations > 20
+        || config.verify_fix_rounds > 20
+        || config.explore_rounds > 20
+        || !(0.0..=1000.0).contains(&config.min_gain_pct)
         || config.extra_planners.len() > 16
         || config.review_lenses.len() > 32
         || config.default_step_budget_secs > 86_400 * 7
@@ -401,6 +348,12 @@ pub(crate) fn validate(config: &FlowPresetConfig) -> Result<()> {
         return Err(Error::Invalid(
             "review steps require at least one review lens".into(),
         ));
+    }
+    if config.checks.len() > 100 {
+        return Err(Error::Invalid("a preset holds at most 100 checks".into()));
+    }
+    for check in &config.checks {
+        crate::service::check_fields(&check.row("", 0, 0), true)?;
     }
     Ok(())
 }

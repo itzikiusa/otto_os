@@ -12,6 +12,7 @@ use otto_state::DbPool;
 use serde_json::json;
 use tokio::sync::{Mutex, OnceCell, broadcast};
 
+use crate::engine::RepoCheckpoint;
 use crate::executor::{FlowAgentExecutor, RuntimeFlowExecutor};
 use crate::heavy_lock::{AcquireHeavyLockReq, HeavyLockLease, HeavyLockManager, HeavyLockStatus};
 use crate::presets;
@@ -27,6 +28,8 @@ pub struct FlowsService {
     pub(crate) executor: Arc<dyn FlowAgentExecutor>,
     pub(crate) lock: Arc<HeavyLockManager>,
     pub(crate) worktrees: PathBuf,
+    /// Copied verification evidence: `<run>/<check>/<round>/<file>`.
+    pub(crate) evidence: PathBuf,
     presets_seeded: OnceCell<()>,
     ready: OnceCell<()>,
     jobs: Mutex<HashMap<Id, CancelSignal>>,
@@ -49,6 +52,7 @@ impl FlowsService {
             store: Store::new(pool, events),
             executor,
             lock: Arc::default(),
+            evidence: worktrees.with_file_name("thread-flow-evidence"),
             worktrees,
             presets_seeded: OnceCell::new(),
             ready: OnceCell::new(),
@@ -183,6 +187,16 @@ impl FlowsService {
                 // Retry cleanup for Completed/Cancelled runs and garbage-collect
                 // abandoned Failed runs' worktrees older than 7 days so disk
                 // space cannot grow unbounded.
+                // Evidence goes with its run.
+                if let Ok(mut dirs) = tokio::fs::read_dir(&self.evidence).await {
+                    while let Ok(Some(dir)) = dirs.next_entry().await {
+                        if let Some(id) = dir.file_name().to_str()
+                            && matches!(self.store.run(id).await, Err(Error::NotFound(_)))
+                        {
+                            let _ = tokio::fs::remove_dir_all(dir.path()).await;
+                        }
+                    }
+                }
                 let gc_cutoff = Utc::now() - chrono::Duration::days(7);
                 if let Ok(mut dirs) = tokio::fs::read_dir(&self.worktrees).await {
                     while let Ok(Some(dir)) = dirs.next_entry().await {
@@ -273,6 +287,17 @@ impl FlowsService {
         if preset.id == "pr-review-readonly" {
             config.read_only = true;
         }
+        if (config.keep_only_measured_wins || config.explore_on_miss)
+            && crate::token_opt::git_root(&cwd).await?.is_none()
+        {
+            let roots = crate::token_opt::nested_roots(&cwd, &self.worktrees).await?;
+            if !roots.is_empty() {
+                return Err(Error::Invalid(format!(
+                    "a Moonshot measures one repository; start it inside one of: {}",
+                    roots.join(", ")
+                )));
+            }
+        }
         let mut resolved = HashMap::new();
         for role in [
             &mut config.roles.planner,
@@ -334,6 +359,9 @@ impl FlowsService {
             created_at: now,
             updated_at: now,
             finished_at: None,
+            goal: None,
+            pull_requests: Vec::new(),
+            review_scores: Vec::new(),
         };
         // Once session creation begins, the run and its thread must settle
         // together even if the HTTP caller disconnects.
@@ -377,6 +405,10 @@ impl FlowsService {
                 finished_at: (!step.enabled).then_some(now),
             })
             .collect();
+        // The preset's standing checks, for every run whatever its steps.
+        let checks = (run.config.checks.iter().enumerate())
+            .map(|(n, c)| c.row(&run.id, n + 1, run.config.verify_fix_rounds))
+            .collect();
         let snap = FlowRunSnapshot {
             run,
             steps,
@@ -384,6 +416,7 @@ impl FlowsService {
             findings: Vec::new(),
             questions: Vec::new(),
             agents: Vec::new(),
+            checks,
         };
         if let Err(error) = self.store.insert(&snap).await {
             if created_root && let Some(id) = &snap.run.root_session_id {
@@ -492,6 +525,25 @@ impl FlowsService {
         }
     }
 
+    /// Remove checkout `path` of a run in `repo`: its worktree, or each
+    /// repository's worktree in it and then the folder with its loose files.
+    pub(crate) async fn remove_workspace(&self, repo: &RepoCheckpoint, path: &Path) {
+        if let Some(one) = repo.one() {
+            return self.remove_checkout(Path::new(&one.root), path).await;
+        }
+        for (rel, state) in &repo.repos {
+            let worktree = path.join(rel);
+            if worktree.is_dir() {
+                self.remove_checkout(Path::new(&state.root), &worktree)
+                    .await;
+            }
+        }
+        // A failed Git cleanup stays registered and visible for diagnosis.
+        if repo.repos.keys().all(|rel| !path.join(rel).exists()) {
+            let _ = tokio::fs::remove_dir_all(path).await;
+        }
+    }
+
     async fn cleanup_worktrees(&self, id: &str) -> Result<()> {
         let directory = self.worktrees.join(id);
         let mut entries = match tokio::fs::read_dir(&directory).await {
@@ -499,21 +551,20 @@ impl FlowsService {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(Error::Internal(error.to_string())),
         };
-        let repo = self.store.checkpoint(id, "repo").await?;
-        let Some(root) = repo
-            .as_ref()
-            .and_then(|r| r["root"].as_str())
-            .map(Path::new)
-        else {
-            return Ok(());
+        let repo: RepoCheckpoint = match self.store.checkpoint(id, "repo").await? {
+            Some(repo) => serde_json::from_value(repo)?,
+            None => return Ok(()),
         };
+        if repo.repos.is_empty() {
+            return Ok(());
+        }
         while let Some(entry) = entries
             .next_entry()
             .await
             .map_err(|e| Error::Internal(e.to_string()))?
         {
             if entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
-                self.remove_checkout(root, &entry.path()).await;
+                self.remove_workspace(&repo, &entry.path()).await;
             }
         }
         // Remove the run's empty container. A failed Git cleanup leaves the
@@ -983,19 +1034,7 @@ impl FlowsService {
                 )?;
                 let result = q.clone();
                 restore_answered_tasks(snap);
-                let resume =
-                    snap.run.status == RunStatus::WaitingInput && !blocking_questions(snap);
-                if resume {
-                    snap.run.status = RunStatus::Running;
-                    if let Some(step) = snap
-                        .steps
-                        .iter_mut()
-                        .find(|step| Some(&step.id) == snap.run.current_step_id.as_ref())
-                    {
-                        step.status = StepStatus::Running;
-                    }
-                }
-                Ok((result, resume))
+                Ok((result, resume_waiting(snap)))
             })
             .await?;
         if resume {
@@ -1052,6 +1091,225 @@ impl FlowsService {
                 Ok(task.clone())
             })
             .await
+    }
+
+    pub async fn add_check(&self, id: &str, req: AddFlowCheckReq) -> Result<ThreadFlowCheck> {
+        self.store
+            .change(id, |snap, _| {
+                ensure_open(snap)?;
+                let now = Utc::now();
+                let check = ThreadFlowCheck {
+                    id: new_id(),
+                    run_id: snap.run.id.clone(),
+                    seq: snap.checks.iter().map(|c| c.seq).max().unwrap_or(0) + 1,
+                    title: req.title,
+                    detail: req.detail,
+                    kind: req.kind,
+                    priority: req.priority,
+                    command: req.command,
+                    how: req.how,
+                    expect: req.expect,
+                    method: req.method.unwrap_or(CheckMethod::for_kind(req.kind)),
+                    metric: req.metric,
+                    requests: req.requests,
+                    source: "user".into(),
+                    task_ids: req.task_ids,
+                    status: CheckStatus::Pending,
+                    attempts: 0,
+                    rounds_allowed: snap.run.config.verify_fix_rounds,
+                    preexisting: false,
+                    evidence: Vec::new(),
+                    triage: None,
+                    decision: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                validate_check(snap, &check, true)?;
+                snap.checks.push(check.clone());
+                Ok(check)
+            })
+            .await
+    }
+
+    pub async fn update_check(
+        self: &Arc<Self>,
+        id: &str,
+        cid: &str,
+        actor: &str,
+        req: UpdateFlowCheckReq,
+    ) -> Result<ThreadFlowCheck> {
+        // Like an answer: a decision that resumes the run must relaunch it
+        // even if the HTTP caller disconnects after the commit.
+        let service = self.clone();
+        let (id, cid, actor) = (id.to_string(), cid.to_string(), actor.to_string());
+        tokio::spawn(async move { service.apply_check_update(&id, &cid, &actor, req).await })
+            .await
+            .map_err(|error| Error::Internal(format!("updating Thread Flow check: {error}")))?
+    }
+
+    async fn apply_check_update(
+        self: &Arc<Self>,
+        id: &str,
+        cid: &str,
+        actor: &str,
+        req: UpdateFlowCheckReq,
+    ) -> Result<ThreadFlowCheck> {
+        let req_status = req.status.is_some();
+        let (check, resume) = self
+            .store
+            .change(id, |snap, _| {
+                ensure_open(snap)?;
+                let config = &snap.run.config;
+                let (rounds, explore) = (config.verify_fix_rounds, config.explore_rounds);
+                let explores = config.explore_on_miss;
+                let check = snap
+                    .checks
+                    .iter_mut()
+                    .find(|c| c.id == cid)
+                    .ok_or_else(|| Error::NotFound("flow check".into()))?;
+                let now = Utc::now();
+                let reset = |check: &mut ThreadFlowCheck| {
+                    check.status = CheckStatus::Pending;
+                    check.triage = None;
+                    check.decision = None;
+                };
+                let edited = req.title.is_some()
+                    || req.detail.is_some()
+                    || req.kind.is_some()
+                    || req.command.is_some()
+                    || req.how.is_some()
+                    || req.expect.is_some()
+                    || req.metric.is_some()
+                    || req.requests.is_some();
+                // A check stored before the command rule still takes decisions.
+                let commanded =
+                    req.kind.is_some() || req.command.is_some() || req.requests.is_some();
+                macro_rules! set {
+                    ($($field:ident),+) => { $(if let Some(v) = req.$field { check.$field = v; })+ };
+                }
+                set!(title, detail, kind, priority, command, how, expect, metric, requests, method, task_ids);
+                if edited {
+                    reset(check);
+                }
+                match req.status {
+                    None => {}
+                    Some(CheckStatus::NotRelevant) => check.status = CheckStatus::NotRelevant,
+                    Some(CheckStatus::Pending) => reset(check),
+                    Some(_) => {
+                        return Err(Error::Invalid(
+                            "a check's status can only be set to not_relevant, or pending to reopen"
+                                .into(),
+                        ));
+                    }
+                }
+                let decided = req.decision.is_some();
+                if let Some(decision) = req.decision {
+                    let human = check.kind == CheckKind::Human;
+                    let open = matches!(
+                        check.status,
+                        CheckStatus::Pending | CheckStatus::Failed | CheckStatus::NeedsDecision
+                    );
+                    if !(check.status == CheckStatus::NeedsDecision || human && open) {
+                        return Err(Error::Conflict(
+                            "only a check that needs a decision, or an open human check, takes one"
+                                .into(),
+                        ));
+                    }
+                    let note = req.note.unwrap_or_default();
+                    let round = check.attempts;
+                    let verdict = |passed: bool, summary: &str| CheckEvidence {
+                        round,
+                        kind: EvidenceKind::Note,
+                        passed,
+                        summary: summary.into(),
+                        command: None,
+                        exit_code: None,
+                        output_tail: String::new(),
+                        value: None,
+                        files: Vec::new(),
+                        session_id: None,
+                        at: now,
+                        api: None,
+                    };
+                    match decision {
+                        CheckDecisionKind::Passed | CheckDecisionKind::Fails if !human => {
+                            return Err(Error::Invalid(
+                                "only a person's own (human) check is passed or failed by decision"
+                                    .into(),
+                            ));
+                        }
+                        CheckDecisionKind::Fails if note.trim().is_empty() => {
+                            return Err(Error::Invalid("say what fails in the note".into()));
+                        }
+                        CheckDecisionKind::Fix => {
+                            check.status = CheckStatus::Failed;
+                            // Continuing a Moonshot target grants explore rounds.
+                            check.rounds_allowed += if explores && check.kind == CheckKind::Metric {
+                                explore
+                            } else {
+                                rounds
+                            };
+                        }
+                        CheckDecisionKind::Skip => check.status = CheckStatus::Skipped,
+                        CheckDecisionKind::NotRelevant => check.status = CheckStatus::NotRelevant,
+                        CheckDecisionKind::Passed => {
+                            check.status = CheckStatus::Passed;
+                            let summary = if note.trim().is_empty() { "Passed by a person" } else { &note };
+                            record_evidence(check, verdict(true, summary));
+                        }
+                        CheckDecisionKind::Fails => {
+                            check.status = CheckStatus::Failed;
+                            record_evidence(check, verdict(false, &note));
+                        }
+                    }
+                    check.decision = Some(CheckDecision {
+                        decision,
+                        note,
+                        by: actor.into(),
+                        at: now,
+                    });
+                }
+                check.updated_at = now;
+                let check = check.clone();
+                validate_check(snap, &check, commanded)?;
+                // A not-relevant mark or an edit that reopens the check can
+                // release the wait as a decision does.
+                Ok((check, (decided || req_status || edited) && resume_waiting(snap)))
+            })
+            .await?;
+        if resume {
+            self.launch(id).await;
+        }
+        Ok(check)
+    }
+
+    pub(crate) fn evidence_dir(&self, run: &str, check: &str, round: u32) -> PathBuf {
+        self.evidence.join(run).join(check).join(round.to_string())
+    }
+
+    /// One copied evidence file of a check and its content type.
+    pub async fn evidence_file(
+        &self,
+        id: &str,
+        cid: &str,
+        round: u32,
+        name: &str,
+    ) -> Result<(Vec<u8>, &'static str)> {
+        let snap = self.store.snapshot(id).await?;
+        let known = snap.checks.iter().any(|c| {
+            c.id == cid
+                && c.evidence
+                    .iter()
+                    .any(|e| e.round == round && e.files.iter().any(|f| f == name))
+        });
+        let kind = crate::engine::evidence_type(name);
+        let (true, Some(kind)) = (known, kind) else {
+            return Err(Error::NotFound("evidence file".into()));
+        };
+        let bytes = tokio::fs::read(self.evidence_dir(id, cid, round).join(name))
+            .await
+            .map_err(|_| Error::NotFound("evidence file".into()))?;
+        Ok((bytes, kind))
     }
 
     pub async fn report_finding(
@@ -1404,6 +1662,111 @@ pub(crate) fn blocking_questions(snap: &FlowRunSnapshot) -> bool {
     snap.questions
         .iter()
         .any(|q| q.blocking && q.status == QuestionStatus::Open)
+}
+
+/// Move a waiting run back to running once nothing needs the person: no
+/// blocking question open and no check waiting for a decision.
+fn resume_waiting(snap: &mut FlowRunSnapshot) -> bool {
+    // Summary waits until every human check has its verdict.
+    let at_summary = snap
+        .steps
+        .iter()
+        .find(|step| Some(&step.id) == snap.run.current_step_id.as_ref())
+        .and_then(|step| snap.run.config.steps.get(step.step_order))
+        .is_some_and(|spec| spec.kind == StepKind::FinalSummary);
+    let resume = snap.run.status == RunStatus::WaitingInput
+        && !blocking_questions(snap)
+        && !snap.checks.iter().any(|c| {
+            c.status == CheckStatus::NeedsDecision
+                || (at_summary && c.kind == CheckKind::Human && c.status == CheckStatus::Pending)
+        });
+    if resume {
+        snap.run.status = RunStatus::Running;
+        if let Some(step) = snap
+            .steps
+            .iter_mut()
+            .find(|step| Some(&step.id) == snap.run.current_step_id.as_ref())
+        {
+            step.status = StepStatus::Running;
+        }
+    }
+    resume
+}
+
+/// `commanded`: whether the command rule applies (a new check, or an edit
+/// of its kind or command).
+fn validate_check(snap: &FlowRunSnapshot, check: &ThreadFlowCheck, commanded: bool) -> Result<()> {
+    check_fields(check, commanded)?;
+    if check
+        .task_ids
+        .iter()
+        .any(|id| !snap.tasks.iter().any(|task| &task.id == id))
+    {
+        return Err(Error::Invalid("a linked task is outside this flow".into()));
+    }
+    Ok(())
+}
+
+/// The rules on a check's own fields (also a preset's standing checks).
+pub(crate) fn check_fields(check: &ThreadFlowCheck, commanded: bool) -> Result<()> {
+    if check.title.trim().is_empty() {
+        return Err(Error::Invalid("a check needs a title".into()));
+    }
+    if check.kind == CheckKind::Metric && check.metric.is_none() {
+        return Err(Error::Invalid("a metric check needs its metric".into()));
+    }
+    if !check.requests.is_empty() {
+        if check.kind != CheckKind::Api {
+            return Err(Error::Invalid("only an api check carries requests".into()));
+        }
+        if check.requests.len() > 20 {
+            return Err(Error::Invalid(
+                "an api check runs at most 20 requests".into(),
+            ));
+        }
+        let valid = |r: &CheckRequest| {
+            !r.name.trim().is_empty()
+                && crate::api_checks::on_base_url(&r.url)
+                && !r.assertions.is_empty()
+                && r.assertions.iter().all(|a| {
+                    matches!(a.kind.as_str(), "status" | "duration_ms")
+                        || a.kind == "json_path" && a.path.is_some()
+                })
+        };
+        if !check.requests.iter().all(valid) {
+            return Err(Error::Invalid(
+                "each request needs a name, a url on {{base_url}} (followed by a path, query or \
+                 fragment) and at least one assertion; \
+                 assertions are status, duration_ms or json_path with a path"
+                    .into(),
+            ));
+        }
+    }
+    if commanded
+        && matches!(
+            check.kind,
+            CheckKind::Command | CheckKind::Api | CheckKind::Metric
+        )
+        && check.requests.is_empty()
+        && check.command.as_deref().is_none_or(|c| c.trim().is_empty())
+    {
+        return Err(Error::Invalid(
+            "a command or metric check needs the command that decides it; an api check its \
+             command or its requests"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Append an evidence entry, keeping only the last three rounds.
+pub(crate) fn record_evidence(check: &mut ThreadFlowCheck, entry: CheckEvidence) {
+    check.evidence.push(entry);
+    let newest = check.evidence.iter().map(|e| e.round).max().unwrap_or(0);
+    // A task's own verification (round 0) is kept beside the last three rounds.
+    check
+        .evidence
+        .retain(|e| e.round == 0 || e.round + 3 > newest);
 }
 
 fn restore_answered_tasks(snap: &mut FlowRunSnapshot) {

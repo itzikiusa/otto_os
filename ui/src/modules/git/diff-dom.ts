@@ -137,8 +137,8 @@ export function dispatchDiffKeydown(
     case '{': e.preventDefault(); h.navHunk(-1); break;
     case 'c': if (h.prMode) { e.preventDefault(); h.navComment(); } break;
     case 's': if (!h.isMobile) { e.preventDefault(); h.toggleSplit(); } break;
-    case 'w': if (h.prMode && !h.isMobile) { e.preventDefault(); h.toggleWrap(); } break;
-    case 'i': if (h.prMode && h.canIgnoreWs) { e.preventDefault(); h.toggleWs(); } break;
+    case 'w': if (!h.isMobile) { e.preventDefault(); h.toggleWrap(); } break;
+    case 'i': if (h.canIgnoreWs) { e.preventDefault(); h.toggleWs(); } break;
     case 'v': if (h.prMode && h.currentPath) { e.preventDefault(); h.toggleViewed(h.currentPath); } break;
   }
 }

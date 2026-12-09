@@ -54,6 +54,25 @@ export function readStartPick(
   };
 }
 
+/** The account a person started a provider's agent on last ('' = its
+ *  default login), per provider across scopes. Never throws. */
+export function readStartAccount(store: PickStore | null | undefined, provider: string): string {
+  try {
+    return store?.getItem(`otto_start_account:${provider}`) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/** Keep a provider's last account (storage blocked: not remembered). */
+export function writeStartAccount(store: PickStore | null | undefined, provider: string, id: string): void {
+  try {
+    store?.setItem(`otto_start_account:${provider}`, id);
+  } catch {
+    /* not remembered: the default login applies next time */
+  }
+}
+
 /** Keep the scope's pick (storage full or blocked: not remembered). */
 export function writeStartPick(store: PickStore | null | undefined, scope: string, pick: StartPick): void {
   try {

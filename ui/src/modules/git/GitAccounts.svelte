@@ -48,7 +48,7 @@
   function testLabel(r: GitAccountTestResp): string {
     if (!r.ok) return `Couldn’t connect: ${r.error ?? 'the provider refused the token'}`;
     const scopes = r.scopes?.length ? ` · scopes: ${r.scopes.join(', ')}` : '';
-    return `Connected as ${r.login ?? 'an unknown user'}${scopes}`;
+    return `Connected as ${r.login ?? 'an unknown user'}${scopes}${r.warning ? ` — ${r.warning}` : ''}`;
   }
 
   /** Provider ids → their proper names (GitHub, not "github"). */
@@ -124,7 +124,7 @@
 
   const providerHints: Record<GitProviderKind, string> = {
     github: 'Personal access token (classic or fine-grained) with repo scope.',
-    bitbucket: 'App password with pullrequest read/write scopes.',
+    bitbucket: 'API token with pull request read/write scopes (Atlassian account → Security → API tokens); username = your Atlassian e-mail.',
     gitlab: 'Personal access token with api scope. Set API base URL for self-hosted.',
   };
 
@@ -306,7 +306,7 @@
               <!-- Inserted with its text: spoken by announceShown (a failure
                    interrupts), never a role="status" mounted with its words. -->
               <div class="test-result" use:announceShown={{ text: r === 'busy' ? 'Testing…' : testLabel(r), assertive: r !== 'busy' && !r.ok }} class:ok={r !== 'busy' && r.ok} class:bad={r !== 'busy' && !r.ok}>
-                {#if r !== 'busy'}<Icon name={r.ok ? 'check' : 'warning'} size={12} />{/if}
+                {#if r !== 'busy'}<Icon name={r.ok && !r.warning ? 'check' : 'warning'} size={12} />{/if}
                 {r === 'busy' ? 'Testing…' : testLabel(r)}
               </div>
             {/if}
@@ -379,7 +379,7 @@
     {#if provider === 'gitlab'}
       <div class="field">
         <label for="ga-base">API base URL <span class="dim">(optional, self-hosted)</span></label>
-        <input dir="ltr" id="ga-base" class="input mono" bind:value={apiBaseUrl} placeholder="https://gitlab.example.com/api/v4" spellcheck="false" />
+        <input dir="ltr" id="ga-base" class="input mono" bind:value={apiBaseUrl} placeholder="https://gitlab.example.com" spellcheck="false" />
       </div>
     {/if}
     <div class="field">
@@ -396,7 +396,7 @@
 
     {#if formTest}
       <div class="test-result form-test" use:announceShown={{ text: formTest === 'busy' ? 'Testing…' : testLabel(formTest), assertive: formTest !== 'busy' && !formTest.ok }} class:ok={formTest !== 'busy' && formTest.ok} class:bad={formTest !== 'busy' && !formTest.ok}>
-        {#if formTest !== 'busy'}<Icon name={formTest.ok ? 'check' : 'warning'} size={12} />{/if}
+        {#if formTest !== 'busy'}<Icon name={formTest.ok && !formTest.warning ? 'check' : 'warning'} size={12} />{/if}
         {formTest === 'busy' ? 'Testing…' : testLabel(formTest)}
       </div>
     {/if}

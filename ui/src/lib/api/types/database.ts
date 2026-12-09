@@ -203,6 +203,9 @@ export interface RunQueryReq {
   timeout_ms?: number | null;
   /** Redact cell values server-side before they leave the daemon. */
   mask?: boolean | null;
+  /** Run every statement of a script and list each failure, instead of
+   *  stopping at the first (C-102). Omitted = stop. */
+  continue_on_error?: boolean;
   /** Zero-based row offset — applied only to an auto-limited single statement. */
   offset?: number | null;
   /** Keyset cursor: the previous page's {@link QueryResult.next_cursor} echoed
@@ -251,6 +254,9 @@ export interface QueryResult {
   /** A ≤80-char single-line preview of the statement that produced THIS result —
    *  set only for the entries of a multi-statement batch (labels the switcher). */
   statement?: string | null;
+  /** The whole statement of a batch entry that returned a result set (C-290),
+   *  so its grid can be edited and refreshed; absent otherwise. */
+  full_statement?: string | null;
   /** True when this batch entry is the statement that FAILED: execution stopped
    *  here and `message` holds the engine error. A single-statement failure is an
    *  HTTP error instead, never this flag. */
@@ -391,16 +397,43 @@ export interface ImportReq {
   batch_size?: number;
   /** Typed-confirmation acknowledgement for a Prod connection (Read-only refuses regardless). */
   confirm_write?: boolean;
+  /** Target column per file column, in file order; `null` skips that column.
+   *  Absent: the header names the columns. Not for ClickHouse over HTTP. */
+  columns?: (string | null)[];
+  /** `skip`: leave rows whose key exists (MySQL/PostgreSQL only). Default `fail`. */
+  on_conflict?: ImportOnConflict;
 }
 
-/** One streamed NDJSON line from `POST …/db/import`. The final line carries
- *  `done` (with `rows`/`batches`) or `error` (text starting `write_blocked:`
- *  means a guarded connection needs the typed confirmation). */
+export type ImportOnConflict = 'fail' | 'skip';
+
+/** One streamed NDJSON line from `POST …/db/import` (and `…/import-upload?stream=true`).
+ *  Lines with only `rows`/`batches` are progress after each committed batch;
+ *  the final line carries `done` (with `rows`/`batches`) or `error` (text
+ *  starting `write_blocked:` means a guarded connection needs the typed
+ *  confirmation). */
 export interface ImportResult {
   done?: boolean;
   rows?: number;
   batches?: number;
+  /** File columns left out because the table generates them. */
+  skipped_columns?: string[];
   error?: string;
+}
+
+/** A target table column as the import preview reports it. */
+export interface ImportTargetColumn {
+  name: string;
+  /** Computed by the table (generated / MATERIALIZED / ALIAS): never imported. */
+  generated: boolean;
+}
+
+/** `POST /connections/{id}/db/import-preview?format=&table=&node?=` (body: the
+ *  file's first 64 KiB) — the first 20 rows as the import reads them, and the
+ *  table's columns (empty when unknown, and for MongoDB). Writes nothing. */
+export interface ImportPreview {
+  columns: string[];
+  rows: unknown[][];
+  target_columns: ImportTargetColumn[];
 }
 
 /**
@@ -531,6 +564,9 @@ export interface DbCapabilities {
   default_port: number;
   schema_levels: string[];
   query_language: 'sql' | 'redis' | 'mongo';
+  /** MySQL only: the session runs with `NO_BACKSLASH_ESCAPES`, so literals keep
+   *  `\` single. Absent when unknown (older daemons, other engines). */
+  no_backslash_escapes?: boolean;
 }
 
 export interface DbTestResult {
@@ -548,6 +584,9 @@ export interface DbSavedQuery {
   statement: string;
   created_by: string;
   created_at: string;
+  /** The visual builder's canvas (opaque; builder/canvas-model.ts BuilderDoc).
+   *  Absent from older daemons; ignored when its `sql` differs from `statement`. */
+  builder?: { v: 1; sql: string } | null;
 }
 
 export interface DbHistoryEntry {
@@ -562,6 +601,9 @@ export interface DbHistoryEntry {
   /** Present when a history LIST clipped `statement` to a 16 KiB preview: the
    *  full length (chars). Fetch `GET …/db/history/{id}` for the whole text. */
   statement_len?: number;
+  /** What ran it: `agent` (an agent's read-only query), `import`, `export`
+   *  or `multirun`. Absent for the person's own run and for older rows. */
+  origin?: 'agent' | 'import' | 'export' | 'multirun';
 }
 
 /** `POST …/db/completion` reply. `truncated` (omitted when false) means the

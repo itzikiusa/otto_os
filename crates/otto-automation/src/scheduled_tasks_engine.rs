@@ -1733,6 +1733,16 @@ fn plan_cwd(sandbox: &str, base_dir_present: bool) -> CwdPlan {
 }
 
 /// Provision a fresh, task-scoped worktree before launching isolated work.
+/// The commit a task worktree is cut from: the repository's default branch,
+/// not whatever the person has checked out right now (G-308); the checked-out
+/// branch when there is no local default branch.
+async fn worktree_base(git: &otto_git::LocalGit) -> String {
+    match git.default_branch().await {
+        Some(b) if git.rev_parse(&b).await.is_ok() => b,
+        _ => git.current_branch().await.unwrap_or_else(|_| "HEAD".into()),
+    }
+}
+
 async fn make_worktree(
     ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
@@ -1749,7 +1759,7 @@ async fn make_worktree(
         .strip_prefix(&repo_root)
         .map_err(|e| Error::Invalid(format!("working folder is outside its repository: {e}")))?;
     let git = otto_git::LocalGit::new(&repo_root);
-    let base = git.current_branch().await.unwrap_or_else(|_| "HEAD".into());
+    let base = worktree_base(&git).await;
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
     let branch = format!("otto/scheduled/{}/{stamp}", task.id);
     let worktrees_dir = task_data_dir(ctx, &task.id).join("worktrees");
@@ -1832,16 +1842,32 @@ async fn gc_old_worktrees(
         if !path.starts_with(worktrees_dir) {
             continue;
         }
-        let branch = otto_git::LocalGit::new(&path).current_branch().await.ok();
-        let removed = git.worktree_remove(&path.to_string_lossy()).await.is_ok();
-        if let Some(branch) = branch.filter(|b| {
-            removed
-                && (b == &format!("otto/scheduled/{task_id}/{stamp}")
-                    || b == &format!("otto/scheduled/{}/{stamp}", short(task_id)))
-        }) {
-            let _ = git.delete_branch(&branch, true).await;
+        // Never lose a run's work (the workflow reaper's policy): sweep
+        // leftovers into a commit, remove only a clean tree, and delete the
+        // branch only when it is merged into HEAD. Anything else is kept.
+        let wt = otto_git::LocalGit::new(&path);
+        let branch = wt.current_branch().await.ok();
+        let preserve = format!("chore: preserve scheduled-run leftovers ({stamp})");
+        if wt.commit_all_if_dirty(&preserve).await.is_err()
+            || git
+                .worktree_remove_checked(&path.to_string_lossy(), false)
+                .await
+                .is_err()
+        {
+            continue;
         }
-        // worktree_remove --force usually deletes the dir; ensure it (best-effort).
+        if let Some(branch) = branch.filter(|b| {
+            b == &format!("otto/scheduled/{task_id}/{stamp}")
+                || b == &format!("otto/scheduled/{}/{stamp}", short(task_id))
+        }) {
+            let merged = git
+                .run(&["merge-base", "--is-ancestor", &branch, "HEAD"])
+                .await
+                .is_ok();
+            if merged {
+                let _ = git.delete_branch(&branch, true).await;
+            }
+        }
         let _ = tokio::fs::remove_dir_all(&path).await;
     }
 }
@@ -1933,6 +1959,28 @@ async fn deliver(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// G-308: a task worktree starts at the default branch even while the
+    /// person has a feature branch checked out.
+    #[tokio::test]
+    async fn task_worktree_base_is_the_default_branch_not_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(tmp.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(ok.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(&["checkout", "-qb", "feat/x"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "half-done"]);
+        let repo = otto_git::LocalGit::new(tmp.path().to_str().unwrap());
+        assert_eq!(worktree_base(&repo).await, "main");
+    }
 
     #[tokio::test]
     async fn conversion_refuses_a_destination_it_cannot_preserve() {
@@ -2840,6 +2888,9 @@ mod tests {
                 .unwrap();
         }
 
+        // G-294: the oldest run left an uncommitted file — GC must keep it.
+        std::fs::write(wtdir.join(stamps[0]).join("wip.txt"), "unsaved").unwrap();
+
         gc_old_worktrees(&git, task_id, &wtdir, 3).await;
 
         let mut remaining: Vec<String> = std::fs::read_dir(&wtdir)
@@ -2854,7 +2905,12 @@ mod tests {
             vec!["20260101T000003Z", "20260101T000004Z", "20260101T000005Z"]
         );
         let b = |s: &str| format!("otto/scheduled/{}/{s}", short(task_id));
-        assert!(!git.branch_exists(&b("20260101T000001Z")).await);
+        assert!(git.branch_exists(&b("20260101T000001Z")).await);
+        let kept = git
+            .run(&["show", &format!("{}:wip.txt", b("20260101T000001Z"))])
+            .await
+            .unwrap();
+        assert_eq!(kept.trim(), "unsaved");
         assert!(!git.branch_exists(&b("20260101T000002Z")).await);
         assert!(git.branch_exists(&b("20260101T000005Z")).await);
 

@@ -3,7 +3,7 @@
 //! fixture text, exercised end-to-end from `local.rs`.
 
 use otto_core::api::{
-    BranchInfo, CommitInfo, ConflictSegment, DiffLine, DiffResp, FileChange, FileChangeStatus,
+    BranchInfo, CommitInfo, ConflictSegment, DiffLine, DiffResp, Eol, FileChange, FileChangeStatus,
     FileDiff, Hunk, LineOrigin, RepoStatusResp, StashInfo, SubmoduleInfo, WorktreeInfo,
 };
 use otto_core::{Error, Result};
@@ -92,6 +92,9 @@ pub fn parse_status_capped(out: &str, cap: usize) -> RepoStatusResp {
         op_in_progress: None,
         untracked_total: truncated.then(|| u32::try_from(untracked).unwrap_or(u32::MAX)),
         untracked_truncated: truncated,
+        status_error: None,
+        backup_stash: None,
+        large_files: Default::default(),
     }
 }
 
@@ -112,13 +115,16 @@ fn parse_status_entry(line: &str) -> Option<FileChange> {
         }
         'u' => {
             // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
-            let path = line.splitn(11, ' ').nth(10)?;
+            let mut it = line.splitn(11, ' ');
+            let xy = it.nth(1)?;
+            let path = it.nth(8)?;
             Some(FileChange {
                 path: path.to_string(),
                 orig_path: None,
                 kind: "conflicted".into(),
                 staged: false,
                 unstaged: true,
+                xy: Some(xy.to_string()),
             })
         }
         '?' => {
@@ -129,6 +135,7 @@ fn parse_status_entry(line: &str) -> Option<FileChange> {
                 kind: "untracked".into(),
                 staged: false,
                 unstaged: true,
+                xy: None,
             })
         }
         _ => None, // '!' ignored entries, headers
@@ -177,6 +184,7 @@ fn change_from_xy(xy: &str, path: String, orig_path: Option<String>) -> FileChan
         kind: kind.into(),
         staged: x != '.',
         unstaged: y != '.',
+        xy: Some(xy.to_string()),
     }
 }
 
@@ -783,6 +791,7 @@ pub fn parse_diff_bytes_capped(
                 g.update(raw_line);
             }
         }
+        state.line_cr = text.trim_end_matches('\n').ends_with('\r');
         state.feed(line);
     }
     finish(&mut resp, &mut budget, &mut cur, &group);
@@ -1153,6 +1162,40 @@ struct FileState {
     store: bool,
     too_large: bool,
     budget_omitted: bool,
+    /// The line being fed ended in CRLF.
+    line_cr: bool,
+}
+
+/// Keep `eol` only on a removed line and the added line paired with it (in
+/// order, within one run of removals then additions) when both have an
+/// ending and the endings differ.
+fn keep_differing_eols(lines: &mut [DiffLine]) {
+    let mut i = 0;
+    while i < lines.len() {
+        let dels = i;
+        while i < lines.len() && lines[i].origin == LineOrigin::Del {
+            i += 1;
+        }
+        let adds = i;
+        while i < lines.len() && lines[i].origin == LineOrigin::Add {
+            i += 1;
+        }
+        let (n_del, n_add) = (adds - dels, i - adds);
+        for k in 0..n_del.max(n_add) {
+            let pair = (k < n_del && k < n_add).then(|| (lines[dels + k].eol, lines[adds + k].eol));
+            if !matches!(pair, Some((Some(a), Some(b))) if a != b) {
+                if k < n_del {
+                    lines[dels + k].eol = None;
+                }
+                if k < n_add {
+                    lines[adds + k].eol = None;
+                }
+            }
+        }
+        if i == dels {
+            i += 1;
+        }
+    }
 }
 
 impl FileState {
@@ -1181,6 +1224,7 @@ impl FileState {
             store: true,
             too_large: false,
             budget_omitted: false,
+            line_cr: false,
         }
     }
 
@@ -1228,7 +1272,12 @@ impl FileState {
                 ' ' => self.push_line(LineOrigin::Context, &line[1..]),
                 '+' => self.push_line(LineOrigin::Add, &line[1..]),
                 '-' => self.push_line(LineOrigin::Del, &line[1..]),
-                '\\' => {} // "\ No newline at end of file"
+                // "\ No newline at end of file": the line before has no ending.
+                '\\' => {
+                    if let Some(l) = self.hunks.last_mut().and_then(|h| h.lines.last_mut()) {
+                        l.eol = None;
+                    }
+                }
                 _ => self.in_hunk = false,
             }
             if self.in_hunk {
@@ -1284,11 +1333,17 @@ impl FileState {
             return;
         }
         if let Some(h) = self.hunks.last_mut() {
+            let eol = match origin {
+                LineOrigin::Context => None,
+                _ if self.line_cr => Some(Eol::Crlf),
+                _ => Some(Eol::Lf),
+            };
             h.lines.push(DiffLine {
                 origin,
                 content: content.to_string(),
                 old_line,
                 new_line,
+                eol,
             });
             self.kept_lines += 1;
             self.kept_bytes += content.len() + 1;
@@ -1304,7 +1359,10 @@ impl FileState {
         }
     }
 
-    fn finish(self) -> FileDiff {
+    fn finish(mut self) -> FileDiff {
+        for h in &mut self.hunks {
+            keep_differing_eols(&mut h.lines);
+        }
         // Current path: prefer "+++ b/…", then rename-to, then diff --git's b side.
         let path = self
             .plus_path
@@ -2301,6 +2359,32 @@ submodule.other.url=https://example.com/other.git
         assert!(d.files.iter().all(|f| f.hunks_omitted == Some(true)));
         assert_eq!((d.total_added, d.total_deleted), (Some(4), Some(3)));
         assert!(parse_raw_numstat(b"").files.is_empty());
+    }
+
+    #[test]
+    fn a_line_ending_change_is_marked_on_its_pairs_only() {
+        let text = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n ctx\r\n-one\r\n-two\r\n+one\n+TWO\r\n";
+        let d = parse_diff(text);
+        let l = &d.files[0].hunks[0].lines;
+        let eols: Vec<_> = l.iter().map(|x| x.eol).collect();
+        // one\r\n → one\n differs; two\r\n → TWO\r\n keeps CRLF; context unset.
+        assert_eq!(eols, [None, Some(Eol::Crlf), None, Some(Eol::Lf), None]);
+        assert_eq!(l[1].content, "one");
+    }
+
+    #[test]
+    fn status_keeps_both_letters_and_the_conflict_kind() {
+        let row = |l: &str| parse_status_entry(l).unwrap();
+        let u = row("u DU N... 100644 100644 000000 100644 a b c conf.txt");
+        assert_eq!((u.path.as_str(), u.xy.as_deref()), ("conf.txt", Some("DU")));
+        let am = row("1 AM N... 000000 100644 100644 0 a new file.rs");
+        assert_eq!(
+            (am.path.as_str(), am.xy.as_deref()),
+            ("new file.rs", Some("AM"))
+        );
+        let t = row("1 .T N... 100644 100644 120000 a a link");
+        assert_eq!((t.kind.as_str(), t.xy.as_deref()), ("modified", Some(".T")));
+        assert_eq!(row("? x").xy, None);
     }
 
     #[test]

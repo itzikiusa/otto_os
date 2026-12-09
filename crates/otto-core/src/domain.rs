@@ -3161,6 +3161,8 @@ mod tests {
             // Cloudflare GraphQL `firewallEventsAdaptive` test fixtures (otto-security/cloudflare.rs), not a session.
             "firewallCustom",
             "firewallManaged",
+            // A Thread Flow check's origin (`ThreadFlowCheck.source`, otto-flows), not a session.
+            "plan",
         ];
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()

@@ -196,6 +196,8 @@ export interface QueryTab {
    * the active database since. Transient, like `ran_statement`.
    */
   ran_node: string | null;
+  /** Auto-refresh period in seconds (query settings, C-214). Transient. */
+  refreshEvery?: number | null;
   running: boolean;
   error: string | null;
   /**
@@ -219,6 +221,8 @@ export interface QueryTab {
    * so the toggle survives statement changes.
    */
   mask: boolean;
+  /** A script keeps running past a failed statement (C-102); persisted per tab. */
+  continue_on_error?: boolean;
   /**
    * Query-level variables (`:name` / `{name}`) the editor substitutes into the
    * statement before running. Each holds a value + type (`string` default →
@@ -232,6 +236,10 @@ export interface QueryTab {
    * fresh one. Cleared when the tab's origin no longer applies.
    */
   savedQueryId?: Id;
+  /** The saved query's statement as this tab last loaded or saved it (C-144):
+   *  dirty means "differs from this", and ⌘S asks before overwriting a newer
+   *  version saved elsewhere. Persisted with the draft. */
+  savedBase?: string;
   /**
    * Zero-based row offset for the footer pager. Only meaningful when the last
    * result was auto-limited (a single paginatable SELECT / Mongo find). Reset to
@@ -267,6 +275,17 @@ export interface QueryTab {
    * Persisted with the tab; absent = a tab the person opened.
    */
   agent?: QueryTabAgent | null;
+  /**
+   * How the tab edits its statement: as text, or on the visual builder's canvas
+   * (visual-builder.md 2.1). Absent = 'sql'. Persisted.
+   */
+  mode?: 'sql' | 'visual';
+  /**
+   * The visual builder's canvas (builder/canvas-model.ts `BuilderDoc`; opaque
+   * here). `sql` is the text it last matched: when the statement differs the
+   * doc is stale and Visual re-reads the statement instead. Persisted.
+   */
+  builder?: { v: 1; sql: string } | null;
   /**
    * Stable identity of this tab across reloads (`id` is renumbered on every
    * restore). Keys the editor's per-tab undo history (lib/editor-history.ts)
@@ -395,14 +414,13 @@ export function blankTab(statement = ''): QueryTab {
 /** True when a query tab is linked to an existing saved query and its
  *  current statement differs from the saved copy. */
 export function isSavedQueryDirty(
-  tab: Pick<QueryTab, 'savedQueryId' | 'statement'>,
+  tab: Pick<QueryTab, 'savedQueryId' | 'statement' | 'savedBase'>,
   savedById: ReadonlyMap<Id, string>,
 ): boolean {
   if (!tab.savedQueryId) return false;
   const saved = savedById.get(tab.savedQueryId);
-  return saved !== undefined && tab.statement !== saved;
+  return saved !== undefined && tab.statement !== (tab.savedBase ?? saved);
 }
-
 /**
  * Pinned tabs first (stable within each group), the way the strip shows them —
  * shared by pin/unpin and the reload restore so the order never changes across a
@@ -418,7 +436,8 @@ export function orderPinnedFirst(
   return { tabs: ordered, activeTab };
 }
 
-/** Main-pane tabs of the DB page. */
+/** Main-pane tabs of the DB page. 'builder' is the old Builder view's name:
+ *  `setMainTab` turns it into the query tab's Visual mode (C-491). */
 export type DbMainTab = 'query' | 'builder' | 'structure' | 'diagram' | 'dashboards';
 /** Sidebar tab switch. `connections` is the global connection picker; the
  *  others are per-connection views of the active connection. */

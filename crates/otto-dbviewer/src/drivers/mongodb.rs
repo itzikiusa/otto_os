@@ -18,8 +18,8 @@ use mongodb::bson::{
     Document, Regex as BsonRegex, Timestamp as BsonTimestamp, Uuid as BsonUuid,
 };
 use mongodb::options::{ClientOptions, Compressor, Credential, ServerAddress, Socks5Proxy};
-use mongodb::{Client, Collection};
-use otto_core::Result;
+use mongodb::{action::Action, Client, Collection};
+use otto_core::{Error, Result};
 use serde_json::{json, Map, Value};
 
 use crate::driver::Driver;
@@ -135,6 +135,7 @@ impl Driver for MongoDriver {
             default_port: 27017,
             schema_levels: vec!["Database".into(), "Collection".into(), "Field".into()],
             query_language: "mongo".into(),
+            no_backslash_escapes: None,
         }
     }
 
@@ -509,13 +510,12 @@ impl Driver for MongoDriver {
         self.run_tracked(cfg, req, &CancelToken::new()).await
     }
 
-    /// Tracked run: when the request carries a `query_id`, stamp every read
-    /// (find/aggregate/count/distinct) with `comment: "otto:<execution_id>"` and publish that
-    /// tag through `token`, so a concurrent [`Driver::cancel`] can find the op in
-    /// `$currentOp` and `killOp` it. Writes, index ops and `mongosh` scripts run
-    /// untagged: the write option types carry no `comment`, a script is a
-    /// separate process (its `timeout_ms` bound is client-side), and none of
-    /// them is a long-running read the Stop button targets.
+    /// Tracked run: stamp every read, write and createIndex with
+    /// `comment: "otto:<execution_id>"` and publish that tag through `token`, so a
+    /// concurrent [`Driver::cancel`] can find the op in `$currentOp` and `killOp`
+    /// it — Stop on a mistaken updateMany must stop the server. `mongosh` scripts
+    /// run untagged: a script is a separate process (its `timeout_ms` bound is
+    /// client-side).
     async fn run_tracked(
         &self,
         cfg: &ResolvedConfig,
@@ -787,8 +787,19 @@ impl Driver for MongoDriver {
         let batch = batch_size.clamp(1, 5000);
         let mut inserted = 0u64;
         let mut batches = 0u64;
-        for chunk in rows.chunks(batch) {
-            let docs: Vec<Document> = chunk.iter().map(|row| row_to_doc(columns, row)).collect();
+        for (c, chunk) in rows.chunks(batch).enumerate() {
+            let docs = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    row_to_doc(columns, row).map_err(|e| match e {
+                        Error::Invalid(m) => {
+                            types::invalid(format!("row {}, {m}", c * batch + i + 1))
+                        }
+                        other => other,
+                    })
+                })
+                .collect::<Result<Vec<Document>>>()?;
             if docs.is_empty() {
                 continue;
             }
@@ -804,10 +815,11 @@ impl Driver for MongoDriver {
     /// `Vec`, so daemon memory stays bounded for an arbitrarily large result.
     ///
     /// Only the row-returning ops (`find` / `aggregate`) are exportable. For the
-    /// delimited formats (CSV/TSV) the column set is fixed from the FIRST document
-    /// (Mongo is schemaless and we can't pre-scan the whole result without
-    /// buffering it); later documents are projected onto those columns and any
-    /// extra fields are dropped. JSON / NDJSON carry each document's full shape.
+    /// delimited formats (CSV/TSV) the column set is the union of the first
+    /// [`EXPORT_HEADER_SAMPLE`] documents (Mongo is schemaless and we can't
+    /// pre-scan the whole result without buffering it); later documents are
+    /// projected onto those columns and a field first seen after the sample is
+    /// dropped. JSON / NDJSON carry each document's full shape.
     async fn export_to_writer(
         &self,
         cfg: &ResolvedConfig,
@@ -857,20 +869,43 @@ impl Driver for MongoDriver {
 
         let mut sink = ExportSink::for_writer(w, format);
 
+        let json = matches!(format, ExportFormat::Json | ExportFormat::Ndjson);
+        // Delimited exports fix one header: the union of the first documents'
+        // fields, so a field the first document lacks is not dropped.
+        let mut sample = Vec::new();
+        if !json {
+            while sample.len() < EXPORT_HEADER_SAMPLE && max_rows.is_none_or(|c| sample.len() < c) {
+                match cursor.next().await {
+                    Some(doc) => sample.push(doc.map_err(types::upstream)?),
+                    None => break,
+                }
+            }
+        }
+        let mut sample = sample.into_iter();
         let mut columns: Vec<String> = Vec::new();
         let mut header_written = false;
         let mut n: usize = 0;
-        while let Some(next) = cursor.next().await {
+        loop {
             if let Some(cap) = max_rows {
                 if n >= cap {
                     break;
                 }
             }
-            let doc = next.map_err(types::upstream)?;
-            if !header_written || matches!(format, ExportFormat::Json | ExportFormat::Ndjson) {
+            if !header_written && !json {
+                columns = doc_columns(sample.as_slice());
+            }
+            let doc = match sample.next() {
+                Some(doc) => doc,
+                None => match cursor.next().await {
+                    Some(next) => next.map_err(types::upstream)?,
+                    None => break,
+                },
+            };
+            if !header_written || json {
                 // JSON has no fixed header: preserve sparse fields per document.
-                // Delimited exports retain the first document's column order.
-                columns = first_doc_columns(&doc);
+                if json {
+                    columns = doc_columns(std::slice::from_ref(&doc));
+                }
                 let cols: Vec<Column> = columns.iter().cloned().map(Column::new).collect();
                 sink.write_header(&cols)
                     .map_err(|e| otto_core::Error::Internal(format!("write export header: {e}")))?;
@@ -910,15 +945,18 @@ impl Driver for MongoDriver {
     }
 }
 
-/// Column order for the streaming Mongo export, taken from the first document:
-/// `_id` first (when present), then the remaining keys in document order.
-fn first_doc_columns(doc: &Document) -> Vec<String> {
-    let mut cols: Vec<String> = Vec::with_capacity(doc.len());
-    if doc.contains_key("_id") {
+/// Documents a delimited Mongo export reads ahead to build its header.
+const EXPORT_HEADER_SAMPLE: usize = 200;
+
+/// Column order for the streaming Mongo export: the union of the documents'
+/// keys, `_id` first (when present), then each new key in first-seen order.
+fn doc_columns(docs: &[Document]) -> Vec<String> {
+    let mut cols: Vec<String> = Vec::new();
+    if docs.iter().any(|d| d.contains_key("_id")) {
         cols.push("_id".to_string());
     }
-    for key in doc.keys() {
-        if key != "_id" {
+    for key in docs.iter().flat_map(Document::keys) {
+        if !cols.contains(key) {
             cols.push(key.clone());
         }
     }
@@ -1000,7 +1038,9 @@ impl MongoDriver {
                 }
                 Err(e) => {
                     results.push(types::errored_batch_entry(preview, e.to_string()));
-                    break;
+                    if !req.continue_on_error {
+                        break;
+                    }
                 }
             }
         }
@@ -1192,7 +1232,14 @@ impl MongoDriver {
                 // Bound the result on the SERVER (DB-07): a trailing `$limit` of
                 // the +1 probe and a matching first batch, so a huge aggregate
                 // doesn't stream batches we'd only discard.
-                let pipeline = bound_pipeline(parsed.pipeline.unwrap_or_default(), max_rows);
+                // Pages like a find: the pager's offset applies unless the pipeline
+                // limits itself or writes (`$limit`, `$out`, `$merge`).
+                let pipeline = parsed.pipeline.unwrap_or_default();
+                let pageable = !pipeline.iter().any(|s| {
+                    s.contains_key("$limit") || s.contains_key("$out") || s.contains_key("$merge")
+                });
+                let offset = req.offset.filter(|_| pageable).unwrap_or(0);
+                let pipeline = bound_pipeline(pipeline, max_rows, offset);
                 let mut agg_opts = mongodb::options::AggregateOptions::default();
                 agg_opts.batch_size = Some(agg_batch_size(max_rows));
                 if let Some(ms) = max_time_ms {
@@ -1204,7 +1251,10 @@ impl MongoDriver {
                     .with_options(agg_opts)
                     .await
                     .map_err(types::upstream)?;
-                collect_docs(cursor, max_rows, started).await
+                collect_docs(cursor, max_rows, started).await.map(|mut r| {
+                    r.auto_limited = pageable.then_some(max_rows as u64);
+                    r
+                })
             }
             MongoOp::UpdateOne | MongoOp::UpdateMany => {
                 let filter = parsed.filter.unwrap_or_default();
@@ -1213,9 +1263,13 @@ impl MongoDriver {
                     .ok_or_else(|| types::invalid("update requires an update document"))?;
                 let res = write_with_timeout(max_time_ms, async {
                     if matches!(parsed.op, MongoOp::UpdateOne) {
-                        coll.update_one(filter, update).await
+                        coll.update_one(filter, update)
+                            .optional(comment_bson.clone(), |a, c| a.comment(c))
+                            .await
                     } else {
-                        coll.update_many(filter, update).await
+                        coll.update_many(filter, update)
+                            .optional(comment_bson.clone(), |a, c| a.comment(c))
+                            .await
                     }
                 })
                 .await?;
@@ -1234,7 +1288,9 @@ impl MongoDriver {
                     .update
                     .ok_or_else(|| types::invalid("replaceOne requires a replacement document"))?;
                 let res = write_with_timeout(max_time_ms, async {
-                    coll.replace_one(filter, replacement).await
+                    coll.replace_one(filter, replacement)
+                        .optional(comment_bson.clone(), |a, c| a.comment(c))
+                        .await
                 })
                 .await?;
                 Ok(write_result(
@@ -1253,13 +1309,19 @@ impl MongoDriver {
                 }
                 let n = if matches!(parsed.op, MongoOp::InsertOne) {
                     write_with_timeout(max_time_ms, async {
-                        coll.insert_one(docs.into_iter().next().unwrap()).await
+                        coll.insert_one(docs.into_iter().next().unwrap())
+                            .optional(comment_bson.clone(), |a, c| a.comment(c))
+                            .await
                     })
                     .await?;
                     1
                 } else {
-                    write_with_timeout(max_time_ms, async { coll.insert_many(&docs).await })
-                        .await?;
+                    write_with_timeout(max_time_ms, async {
+                        coll.insert_many(&docs)
+                            .optional(comment_bson.clone(), |a, c| a.comment(c))
+                            .await
+                    })
+                    .await?;
                     docs.len() as u64
                 };
                 Ok(write_result(n, format!("inserted {n}"), started))
@@ -1268,9 +1330,13 @@ impl MongoDriver {
                 let filter = parsed.filter.unwrap_or_default();
                 let res = write_with_timeout(max_time_ms, async {
                     if matches!(parsed.op, MongoOp::DeleteOne) {
-                        coll.delete_one(filter).await
+                        coll.delete_one(filter)
+                            .optional(comment_bson.clone(), |a, c| a.comment(c))
+                            .await
                     } else {
-                        coll.delete_many(filter).await
+                        coll.delete_many(filter)
+                            .optional(comment_bson.clone(), |a, c| a.comment(c))
+                            .await
                     }
                 })
                 .await?;
@@ -1291,11 +1357,11 @@ impl MongoDriver {
                         spec.insert(k, v);
                     }
                 }
-                write_with_timeout(max_time_ms, async {
-                    db.run_command(doc! { "createIndexes": &parsed.collection, "indexes": [spec] })
-                        .await
-                })
-                .await?;
+                let mut command = doc! { "createIndexes": &parsed.collection, "indexes": [spec] };
+                if let Some(c) = comment_bson {
+                    command.insert("comment", c);
+                }
+                write_with_timeout(max_time_ms, async { db.run_command(command).await }).await?;
                 Ok(write_result(1, format!("created index {name}"), started))
             }
             MongoOp::DropIndex => {
@@ -1894,8 +1960,10 @@ impl MongoDriver {
         if !status.success() {
             // The script's own prints ARE the diagnostic (e.g. a "[FAIL] idx…"
             // line before an assertion throws) — surface the tail of both
-            // streams, not just stderr.
+            // streams, not just stderr. A syntax error's code frame can echo
+            // the connect prelude, so the credential-bearing URI is scrubbed.
             let clip = |s: &str| -> String {
+                let s = scrub_uri(s, &uri);
                 let t = s.trim();
                 let start = t
                     .char_indices()
@@ -2225,6 +2293,14 @@ fn mongosh_invocation(cfg: &ResolvedConfig, node: Option<&str>) -> Result<String
     Ok(uri)
 }
 
+/// Replaces the connection URI (raw or as the prelude's JSON literal) in mongosh output.
+fn scrub_uri(text: &str, uri: &str) -> String {
+    let literal = Value::String(uri.to_string()).to_string();
+    let literal = &literal[1..literal.len() - 1];
+    text.replace(uri, "<connection uri>")
+        .replace(literal, "<connection uri>")
+}
+
 /// The one-line prelude prepended to a mongosh script so the 0600 temp FILE —
 /// not argv — carries the credential-bearing URI: the shell starts `--nodb` and
 /// the script itself connects. JSON-encoding the URI yields a valid JS string
@@ -2337,6 +2413,8 @@ struct ParsedCommand {
     distinct_field: Option<String>,
     /// True when `.explain()` was chained — return the query plan, don't execute.
     explain: bool,
+    /// `.explain("executionStats")`'s verbosity; `None` is queryPlanner.
+    explain_verbosity: Option<String>,
 }
 
 /// A fully-resolved command (op is known). [`ParsedCommand`] is the mutable
@@ -2360,6 +2438,7 @@ struct Parsed {
     /// Field path whose distinct values are requested.
     distinct_field: Option<String>,
     explain: bool,
+    explain_verbosity: Option<String>,
 }
 
 /// Split a pasted script into individual statements on top-level `;`,
@@ -2510,6 +2589,7 @@ fn parse_command(statement: &str) -> Result<Parsed> {
         index_name: parsed.index_name,
         distinct_field: parsed.distinct_field,
         explain: parsed.explain,
+        explain_verbosity: parsed.explain_verbosity,
     })
 }
 
@@ -3534,7 +3614,7 @@ async fn collection_validator(db: &mongodb::Database, coll_name: &str) -> Option
         .cloned()
 }
 
-/// Run the server `explain` command (queryPlanner verbosity) for a find/aggregate
+/// Run the server `explain` command for a find/aggregate
 /// and return the plan document as a single JSON cell.
 async fn explain_plan(
     db: &mongodb::Database,
@@ -3552,8 +3632,19 @@ async fn explain_plan(
         row_count: 1,
         bytes_read: None,
     };
-    result.message = Some("Query plan (explain · queryPlanner)".into());
+    result.message = Some(format!(
+        "Query plan (explain · {})",
+        explain_verbosity(parsed)
+    ));
     Ok(result)
+}
+
+/// The verbosity a chained `.explain(…)` asked for; queryPlanner by default.
+fn explain_verbosity(parsed: &Parsed) -> &str {
+    parsed
+        .explain_verbosity
+        .as_deref()
+        .unwrap_or("queryPlanner")
 }
 
 /// The `explain` inner command doc for a find/aggregate.
@@ -3594,7 +3685,7 @@ fn explain_inner(parsed: &Parsed) -> Result<Document> {
     }
 }
 
-/// Run the server `explain` command (queryPlanner verbosity) and return the plan
+/// Run the server `explain` command (queryPlanner unless `.explain(…)` named one) and return the plan
 /// document as JSON — shared by the interactive explain and the query-plan endpoint.
 async fn mongo_explain_value(
     db: &mongodb::Database,
@@ -3603,7 +3694,7 @@ async fn mongo_explain_value(
     comment: Option<&str>,
 ) -> Result<Value> {
     let inner = explain_inner(parsed)?;
-    let mut command = doc! { "explain": inner, "verbosity": "queryPlanner" };
+    let mut command = doc! { "explain": inner, "verbosity": explain_verbosity(parsed) };
     if let Some(ms) = max_time_ms {
         command.insert("maxTimeMS", ms);
     }
@@ -3633,15 +3724,19 @@ fn resolve_db(cfg: &ResolvedConfig, node: Option<&str>) -> Result<String> {
 
 /// Build a BSON document from a parsed import row: each column → its coerced
 /// value mapped to BSON (numbers/bools/null preserved). A missing/short cell
-/// becomes null.
-fn row_to_doc(columns: &[String], row: &[Value]) -> Document {
+/// becomes null; an invalid typed value (`{"$date": "nope"}`) is an error naming
+/// its column, never a silent null.
+fn row_to_doc(columns: &[String], row: &[Value]) -> Result<Document> {
     let mut doc = Document::new();
     for (i, col) in columns.iter().enumerate() {
         let v = row.get(i).cloned().unwrap_or(Value::Null);
-        let bson = json_to_bson(&v).unwrap_or(Bson::Null);
+        let bson = json_to_bson(&v).map_err(|e| match e {
+            Error::Invalid(m) => types::invalid(format!("column {col}: {m}")),
+            other => other,
+        })?;
         doc.insert(col.clone(), bson);
     }
-    doc
+    Ok(doc)
 }
 
 /// Build a `QueryResult` for a write op (no rows, just affected count + note).
@@ -4037,56 +4132,62 @@ mod sql_e2e {
         let (_c, client) = start_container("otto-mongo-cancel-e2e", CANCEL_PORT).await;
         seed(&client).await;
         let d = std::sync::Arc::new(MongoDriver::default());
-        let token = CancelToken::new();
-        let req = QueryRequest {
-            statement: r#"db.players.find({"$where": "sleep(5000) || true"})"#.into(),
-            query_id: Some("e2e-cancel".into()),
-            max_rows: Some(10),
-            ..Default::default()
-        };
-        let started = Instant::now();
-        let run = {
-            let (d, token) = (std::sync::Arc::clone(&d), token.clone());
-            tokio::spawn(async move { d.run_tracked(&cfg_on(CANCEL_PORT), &req, &token).await })
-        };
-        // The tag is published before the find is issued…
-        let handle = loop {
-            if let Some(h) = token.handle() {
-                break h;
+        // Stop must reach a mass write too, not only a read.
+        for statement in [
+            r#"db.players.find({"$where": "sleep(5000) || true"})"#,
+            r#"db.players.updateMany({"$where": "sleep(5000) || true"}, {"$set": {"x": 1}})"#,
+        ] {
+            let token = CancelToken::new();
+            let req = QueryRequest {
+                statement: statement.into(),
+                query_id: Some("e2e-cancel".into()),
+                max_rows: Some(10),
+                ..Default::default()
+            };
+            let started = Instant::now();
+            let run = {
+                let (d, token) = (std::sync::Arc::clone(&d), token.clone());
+                tokio::spawn(async move { d.run_tracked(&cfg_on(CANCEL_PORT), &req, &token).await })
+            };
+            // The tag is published before the find is issued…
+            let handle = loop {
+                if let Some(h) = token.handle() {
+                    break h;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let QueryHandle::MongoComment(tag) = &handle else {
+                panic!("expected a MongoComment handle, got {handle:?}")
+            };
+            assert!(tag.starts_with("otto:"));
+            assert_ne!(tag, "otto:e2e-cancel");
+            // …and the op is visible in `$currentOp` under it once the server
+            // starts evaluating the `$where`.
+            let admin = client.database("admin");
+            let mut seen = Vec::new();
+            for _ in 0..100 {
+                seen = current_ops(&admin, current_op_pipeline(tag)).await.unwrap();
+                if !seen.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        let QueryHandle::MongoComment(tag) = &handle else {
-            panic!("expected a MongoComment handle, got {handle:?}")
-        };
-        assert!(tag.starts_with("otto:"));
-        assert_ne!(tag, "otto:e2e-cancel");
-        // …and the op is visible in `$currentOp` under it once the server
-        // starts evaluating the `$where`.
-        let admin = client.database("admin");
-        let mut seen = Vec::new();
-        for _ in 0..100 {
-            seen = current_ops(&admin, current_op_pipeline(tag)).await.unwrap();
-            if !seen.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(!seen.is_empty(), "tagged op never appeared in $currentOp");
+            assert!(!seen.is_empty(), "tagged op never appeared in $currentOp");
 
-        d.cancel(&cfg_on(CANCEL_PORT), &handle).await.unwrap();
-        let outcome = run.await.unwrap();
-        assert!(
-            outcome.is_err(),
-            "a killed find must surface the interruption, got {outcome:?}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "cancel took {:?} — the sleep ran to completion",
-            started.elapsed()
-        );
-        // Cancelling an already-finished op is a successful no-op.
-        d.cancel(&cfg_on(CANCEL_PORT), &handle).await.unwrap();
+            d.cancel(&cfg_on(CANCEL_PORT), &handle).await.unwrap();
+            let outcome = run.await.unwrap();
+            assert!(
+                outcome.is_err(),
+                "a killed find must surface the interruption, got {outcome:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "cancel took {:?} — the sleep ran to completion",
+                started.elapsed()
+            );
+            // Cancelling an already-finished op is a successful no-op.
+            d.cancel(&cfg_on(CANCEL_PORT), &handle).await.unwrap();
+        }
     }
 
     /// Keyset walk over 2,500 documents at 1,000 rows/page: `next_cursor` on the
@@ -4157,6 +4258,33 @@ mod sql_e2e {
             .unwrap();
         assert_eq!(id_cells(&prev), id_cells(&p2));
         assert_eq!(prev.next_cursor, p2.next_cursor);
+
+        // `.explain("executionStats")` returns the executed plan's numbers.
+        let plan = d
+            .run(
+                &cfg,
+                &page(
+                    None,
+                    None,
+                    r#"db.keyset.find({even: true}).explain("executionStats")"#,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.rows[0][0]["executionStats"]["totalDocsExamined"],
+            json!(2500)
+        );
+
+        // An aggregate pages by offset too, unless it limits itself.
+        let agg = r#"db.keyset.aggregate([{"$sort": {"n": 1}}, {"$project": {"_id": 0, "n": 1}}])"#;
+        let a2 = d.run(&cfg, &page(None, Some(1000), agg)).await.unwrap();
+        assert_eq!(a2.auto_limited, Some(1000));
+        assert!(a2.truncated);
+        assert_eq!(a2.rows.first().unwrap()[0], json!(1000));
+        let limited = r#"db.keyset.aggregate([{"$limit": 5}])"#;
+        let l = d.run(&cfg, &page(None, Some(1000), limited)).await.unwrap();
+        assert_eq!((l.rows.len(), l.auto_limited), (5, None));
 
         // A filter + cursor keeps the filter (`$and`) — the even half only.
         let e1 = d
@@ -4492,18 +4620,24 @@ mod perf_tests {
 
     #[test]
     fn bound_pipeline_appends_the_probe_limit_but_never_after_a_write_stage() {
-        let p = bound_pipeline(vec![doc! { "$match": { "a": 1 } }], 50);
+        let p = bound_pipeline(vec![doc! { "$match": { "a": 1 } }], 50, 0);
         assert_eq!(p.len(), 2);
         assert_eq!(p[1], doc! { "$limit": 51_i64 });
+        // The pager's offset skips before the probe limit.
+        let p = bound_pipeline(vec![doc! { "$match": { "a": 1 } }], 50, 50);
+        assert_eq!(
+            &p[1..],
+            [doc! { "$skip": 50_i64 }, doc! { "$limit": 51_i64 }]
+        );
         // Empty pipeline still gets bounded.
         assert_eq!(
-            bound_pipeline(Vec::new(), 0),
+            bound_pipeline(Vec::new(), 0, 0),
             vec![doc! { "$limit": 1_i64 }]
         );
         for stage in ["$out", "$merge"] {
             let mut last = Document::new();
             last.insert(stage, "target");
-            let p = bound_pipeline(vec![doc! { "$match": {} }, last.clone()], 50);
+            let p = bound_pipeline(vec![doc! { "$match": {} }, last.clone()], 50, 50);
             assert_eq!(p.len(), 2, "{stage} must stay the last stage");
             assert_eq!(p[1], last);
         }

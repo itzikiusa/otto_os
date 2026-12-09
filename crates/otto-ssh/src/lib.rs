@@ -575,6 +575,22 @@ pub async fn free_local_port() -> Result<u16> {
     Ok(port)
 }
 
+/// macOS: a key passphrase saved once with `ssh-add --apple-use-keychain`
+/// unlocks a passphrase-protected key without a prompt (every tunnel, mux
+/// master and SFTP session runs with `BatchMode=yes`, so ssh cannot ask).
+pub(crate) const KEYCHAIN_OPTS: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        "-o",
+        "IgnoreUnknown=UseKeychain",
+        "-o",
+        "UseKeychain=yes",
+        "-o",
+        "AddKeysToAgent=yes",
+    ]
+} else {
+    &[]
+};
+
 /// The shared `ssh` options every tunnel uses: no remote command (`-N`),
 /// non-interactive auth (`BatchMode`), trust-on-first-use host keys
 /// (`StrictHostKeyChecking=accept-new`), fail fast if the forward can't bind
@@ -624,6 +640,7 @@ fn base_args(cfg: &SshTunnelConfig) -> Vec<String> {
         "-p".into(),
         cfg.port.to_string(),
     ];
+    args.extend(KEYCHAIN_OPTS.iter().map(|s| s.to_string()));
     let identity = cfg.identity_file.as_deref().filter(|s| !s.is_empty());
     if let Some(identity) = identity {
         args.push("-i".into());
@@ -782,6 +799,14 @@ mod tests {
         assert!(args.iter().any(|a| a == "ExitOnForwardFailure=yes"));
         assert!(args.iter().any(|a| a == "ServerAliveCountMax=2"));
         assert!(args.iter().any(|a| a == "IdentitiesOnly=yes"));
+        #[cfg(target_os = "macos")]
+        for opt in [
+            "IgnoreUnknown=UseKeychain",
+            "UseKeychain=yes",
+            "AddKeysToAgent=yes",
+        ] {
+            assert!(args.iter().any(|a| a == opt), "{opt}");
+        }
         assert_no_multiplexing(&args);
         assert_eq!(
             args[args.iter().position(|a| a == "-p").unwrap() + 1],
@@ -1025,6 +1050,31 @@ mod tests {
         assert!(margs.iter().any(|a| a == "ControlPersist=no"));
         let s_idx = margs.iter().position(|a| a == "-S").unwrap();
         assert_eq!(margs[s_idx + 1], sample_sock.to_string_lossy());
+    }
+
+    /// A dead daemon's `omux-<pid>` dir (and its stale sockets) is swept; a
+    /// live process's dir, and anything not named `omux-<pid>`, is kept.
+    #[test]
+    fn sweep_removes_only_dead_daemons_mux_dirs() {
+        let base = std::env::temp_dir().join(format!("omux-sweep-test-{}", std::process::id()));
+        let mut live = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let dead = base.join("omux-999999");
+        let alive = base.join(format!("omux-{}", live.id()));
+        let other = base.join("omux-test-1");
+        for d in [&dead, &alive, &other] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("x.s"), b"").unwrap();
+        }
+        mux::sweep_dead_mux_dirs(&base);
+        let _ = live.kill();
+        let _ = live.wait();
+        assert!(!dead.exists(), "dead daemon's dir must go");
+        assert!(alive.join("x.s").exists(), "a live pid's dir is kept");
+        assert!(other.exists(), "not an omux-<pid> dir");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Write a mock executable `ssh` script in a unique temp dir for deterministic

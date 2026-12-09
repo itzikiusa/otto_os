@@ -39,7 +39,13 @@ impl AgentRuntime {
         match res {
             // A turn started first: this one waits for its end.
             Err(Error::Conflict(m)) if m == TURN_RUNNING => return,
-            Ok(_) => st.proj.queue.retain(|q| q.id != rec.id),
+            Ok(resp) => {
+                if rec.wake.is_some() {
+                    let mut wakes = live.wake_turns.lock().unwrap_or_else(|e| e.into_inner());
+                    wakes.insert(resp.turn_id);
+                }
+                st.proj.queue.retain(|q| q.id != rec.id);
+            }
             Err(e) => {
                 // Never lost: it stays queued, marked, for Retry / Edit.
                 if let Some(q) = st.proj.queue.iter_mut().find(|q| q.id == rec.id) {

@@ -2627,6 +2627,12 @@ impl AcpDriver {
         self.state.pending_steer_ids.clear();
         self.state.superseded_prompt_ids.clear();
         self.state.sideband.finish_prompted_turn();
+        let quota = self
+            .state
+            .segment
+            .as_ref()
+            .filter(|s| self.state.segments == 1 && s.kind == SegmentKind::Message)
+            .and_then(|s| quota_notice(&s.text));
         self.close_segment(step);
         let ev = match (result, error) {
             (_, Some(e)) => DriverEvent::Terminal {
@@ -2702,6 +2708,20 @@ impl AcpDriver {
                 reason: None,
             },
         };
+        let ev = match (quota, ev) {
+            (
+                Some(f),
+                DriverEvent::Terminal {
+                    status: TurnTerminalStatus::Completed,
+                    ..
+                },
+            ) => DriverEvent::Terminal {
+                status: TurnTerminalStatus::Failed,
+                failure: Some(f),
+                reason: None,
+            },
+            (_, ev) => ev,
+        };
         let DriverEvent::Terminal { status, .. } = &ev else {
             unreachable!("prompt response always yields a terminal event");
         };
@@ -2721,6 +2741,20 @@ impl AcpDriver {
             self.state.finished_bg_ids.pop_front();
         }
     }
+}
+
+/// agy ends a turn on an exhausted quota normally, its only text a notice
+/// ("⚠ Individual quota reached. … Resets in 110h49m43s."): that notice,
+/// when the shared classifier reads it as a usage limit, is the failure.
+fn quota_notice(text: &str) -> Option<ProviderFailure> {
+    let f = ProviderFailure {
+        class: "provider_error".into(),
+        message: text.trim().strip_prefix('⚠')?.trim().to_string(),
+        code: None,
+        retryable: None,
+    };
+    (otto_core::agent_runtime::error_class(&f) == otto_core::agent_runtime::ERROR_CLASS_USAGE_LIMIT)
+        .then_some(f)
 }
 
 /// The agent's levels low → high (what the effort picker lists); a tier Otto
@@ -5768,6 +5802,62 @@ mod tests {
             } else {
                 assert_eq!(*status, TurnTerminalStatus::Completed);
                 assert!(failure.is_none() && reason.is_none());
+            }
+        }
+    }
+
+    /// agy reports an exhausted quota as the turn's only text and ends it
+    /// with `end_turn` (live run 2026-12-08): that turn failed on a usage
+    /// limit; an ordinary reply, even one that starts with a warning sign,
+    /// still completes.
+    #[test]
+    fn an_in_band_quota_notice_fails_the_turn_as_a_usage_limit() {
+        let quota = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 110h49m43s.\n";
+        for (text, failed) in [
+            (quota, true),
+            ("Done.", false),
+            ("⚠ The tests are flaky; I reran them.", false),
+        ] {
+            let mut d = AcpDriver::agy("agy");
+            d.start(&ctx(None));
+            d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+            d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+            let start = d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+            d.on_line(
+                &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1",
+                    "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})
+                .to_string(),
+            );
+            let end = d.on_line(
+                &json!({"jsonrpc":"2.0","id":sent(&start, 0)["id"],"result":{"stopReason":"end_turn"}})
+                    .to_string(),
+            );
+            let Some(DriverEvent::Terminal {
+                status, failure, ..
+            }) = end.events.last()
+            else {
+                panic!("{text}: no terminal")
+            };
+            if failed {
+                assert_eq!(*status, TurnTerminalStatus::Failed);
+                let f = failure.as_ref().expect("a failure");
+                assert!(
+                    f.message.starts_with("Individual quota reached."),
+                    "{}",
+                    f.message
+                );
+                assert_eq!(
+                    otto_core::agent_runtime::error_class(f),
+                    otto_core::agent_runtime::ERROR_CLASS_USAGE_LIMIT
+                );
+                // A plan limit, not a per-minute one: no backoff retries.
+                assert!(matches!(
+                    otto_core::agent_runtime::limit_kind(f),
+                    Some(otto_core::agent_runtime::LimitKind::Plan { .. })
+                ));
+            } else {
+                assert_eq!(*status, TurnTerminalStatus::Completed, "{text}");
+                assert!(failure.is_none(), "{text}");
             }
         }
     }

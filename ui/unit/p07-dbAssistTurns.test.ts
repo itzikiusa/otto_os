@@ -8,9 +8,11 @@ import { deferred, loadSource } from './sourceHarness.ts';
 // reopened panel adopted the old turn's answer. These drive the real sub-store
 // against a scripted transport.
 
-function setup() {
+function setup(selected = 'c1') {
   const posts: Array<ReturnType<typeof deferred<unknown>>> = [];
   const closed: string[] = [];
+  const inserted: string[] = [];
+  const ran: string[] = [];
   const { DbAssistStore } = loadSource(new URL('../src/lib/stores/database/assist.svelte.ts', import.meta.url), {
     '../../toast.svelte': { toasts: { error: () => {}, success: () => {} } },
     '../../toastError': { toastError: () => {} },
@@ -29,13 +31,14 @@ function setup() {
     '../../components/exporters': { downloadText: () => {} },
   });
   const a = new DbAssistStore({
-    selectedConnId: () => 'c1',
+    selectedConnId: () => selected,
+    connName: (id: string) => `conn ${id}`,
     activeDb: () => null,
     currentStatement: () => '',
-    insertIntoQuery: () => {},
-    runReadOnly: async () => {},
+    insertIntoQuery: (sql: string) => { inserted.push(sql); },
+    runReadOnly: async () => { ran.push('run'); },
   });
-  return { a, posts, closed };
+  return { a, posts, closed, inserted, ran };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -117,4 +120,22 @@ test('Stop keeps the panel able to adopt the turn’s session (and Close then DE
   assert.equal(h.a.assistSessionId, 's-1');
   await h.a.closeAssist();
   assert.deepEqual(h.closed, ['c1/a-1']);
+});
+
+// C-605: the panel stays open across a connection switch; its draft must not
+// land in (or run on) the tab of the connection the person switched to.
+test('Insert / Run refuse while another connection than the assistant’s is selected', async () => {
+  const h = setup('c2');
+  h.a.assistConnId = 'c1';
+  h.a.assistProposedSql = 'SELECT 1';
+  assert.equal(await h.a.insertAssistSql(), false);
+  await h.a.runAssistSql();
+  assert.deepEqual(h.inserted, []);
+  assert.deepEqual(h.ran, []);
+  const same = setup('c1');
+  same.a.assistConnId = 'c1';
+  same.a.assistProposedSql = 'SELECT 1';
+  await same.a.runAssistSql();
+  assert.deepEqual(same.inserted, ['SELECT 1']);
+  assert.deepEqual(same.ran, ['run']);
 });

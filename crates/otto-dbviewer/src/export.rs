@@ -209,10 +209,19 @@ impl<W: Write> ExportSink<W> {
     pub fn write_header(&mut self, columns: &[Column]) -> std::io::Result<()> {
         self.columns = columns.iter().map(|c| c.name.clone()).collect();
         self.json_keys = if matches!(self.format, ExportFormat::Json | ExportFormat::Ndjson) {
+            // Repeated names (`SELECT a.id, b.id`) get the grid's `id (2)` so no
+            // key is lost to a parser that keeps the last duplicate (C-409).
+            let mut used = std::collections::HashSet::new();
             self.columns
                 .iter()
                 .map(|name| {
-                    let mut buf = serde_json::to_vec(name).unwrap_or_default();
+                    let mut key = name.clone();
+                    let mut n = 2;
+                    while !used.insert(key.clone()) {
+                        key = format!("{name} ({n})");
+                        n += 1;
+                    }
+                    let mut buf = serde_json::to_vec(&key).unwrap_or_default();
                     buf.push(b':');
                     buf
                 })
@@ -366,12 +375,15 @@ fn write_escaped_str(out: &mut Vec<u8>, s: &str, format: ExportFormat) {
                 out.push(b'"');
             }
         }
+        // TabSeparated escapes, as ClickHouse writes them; the import reads them back.
         ExportFormat::Tsv | ExportFormat::TsvWithNames => {
             for &b in s.as_bytes() {
-                if matches!(b, b'\t' | b'\n' | b'\r') {
-                    out.push(b' ');
-                } else {
-                    out.push(b);
+                match b {
+                    b'\t' => out.extend_from_slice(b"\\t"),
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    b'\r' => out.extend_from_slice(b"\\r"),
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    _ => out.push(b),
                 }
             }
         }
@@ -743,40 +755,35 @@ pub async fn finalize_staged_export_with_overwrite(
     overwrite: bool,
 ) -> otto_core::Result<ExportCounts> {
     match result {
-        Ok(counts) if overwrite => match tokio::fs::rename(stage, dest).await {
-            Ok(()) => Ok(counts),
-            Err(e) => {
-                let _ = tokio::fs::remove_file(stage).await;
-                Err(otto_core::Error::Internal(format!(
-                    "finalize export '{}': {e}",
-                    dest.display()
-                )))
-            }
-        },
         Ok(counts) => {
-            let stage_pb = stage.to_path_buf();
-            let dest_pb = dest.to_path_buf();
-            let res =
-                tokio::task::spawn_blocking(move || publish_no_clobber_sync(&stage_pb, &dest_pb))
-                    .await
-                    .map_err(|e| {
-                        otto_core::Error::Internal(format!("finalize export task: {e}"))
-                    })?;
+            let (stage_pb, dest_pb) = (stage.to_path_buf(), dest.to_path_buf());
+            let res = tokio::task::spawn_blocking(move || {
+                flush_stage_sync(&stage_pb, &dest_pb)?;
+                if overwrite {
+                    std::fs::rename(&stage_pb, &dest_pb)
+                } else {
+                    publish_no_clobber_sync(&stage_pb, &dest_pb)
+                }
+            })
+            .await
+            .map_err(|e| otto_core::Error::Internal(format!("finalize export task: {e}")))?;
             match res {
                 Ok(()) => Ok(counts),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = tokio::fs::remove_file(stage).await;
-                    Err(otto_core::Error::Conflict(format!(
-                        "file_exists: '{}' already exists",
-                        dest.display()
-                    )))
-                }
                 Err(e) => {
                     let _ = tokio::fs::remove_file(stage).await;
-                    Err(otto_core::Error::Internal(format!(
-                        "finalize export '{}': {e}",
-                        dest.display()
-                    )))
+                    Err(
+                        if e.kind() == std::io::ErrorKind::AlreadyExists && !overwrite {
+                            otto_core::Error::Conflict(format!(
+                                "file_exists: '{}' already exists",
+                                dest.display()
+                            ))
+                        } else {
+                            otto_core::Error::Internal(format!(
+                                "finalize export '{}': {e}",
+                                dest.display()
+                            ))
+                        },
+                    )
                 }
             }
         }
@@ -785,6 +792,16 @@ pub async fn finalize_staged_export_with_overwrite(
             Err(e)
         }
     }
+}
+
+/// Before publishing: give the stage the permissions of the file it replaces
+/// and flush it to disk, so a crash after the rename never leaves a short file.
+fn flush_stage_sync(stage: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    let f = std::fs::OpenOptions::new().write(true).open(stage)?;
+    if let Ok(meta) = std::fs::metadata(dest) {
+        f.set_permissions(meta.permissions())?;
+    }
+    f.sync_all()
 }
 
 /// Drain an export channel into a fresh file at `dest` on the BLOCKING pool:
@@ -866,6 +883,26 @@ mod tests {
             sink.finish().unwrap()
         };
         (String::from_utf8(buf).unwrap(), counts)
+    }
+
+    #[test]
+    fn json_keys_of_repeated_columns_stay_distinct() {
+        let columns = cols(&["id", "id", "id (2)"]);
+        let rows = vec![vec![json!(1), json!(7), json!(9)]];
+        for format in [ExportFormat::Ndjson, ExportFormat::Json] {
+            let (text, _) = render(format, &columns, &rows);
+            let v: Value = serde_json::from_str(text.trim()).unwrap();
+            let obj = if format == ExportFormat::Json {
+                v[0].clone()
+            } else {
+                v
+            };
+            assert_eq!(
+                obj,
+                json!({"id": 1, "id (2)": 7, "id (2) (2)": 9}),
+                "{text}"
+            );
+        }
     }
 
     // --- format → extension / ClickHouse FORMAT mapping ----------------------
@@ -950,15 +987,22 @@ mod tests {
     // --- TSV ------------------------------------------------------------------
 
     #[test]
-    fn tsv_no_header_replaces_control_chars() {
+    fn tsv_no_header_escapes_control_chars() {
         let (out, counts) = render(
             ExportFormat::Tsv,
             &cols(&["a", "b"]),
-            &[vec![json!("with\ttab"), json!("with\nnewline")]],
+            &[vec![json!("a\tb\nc"), json!("C:\\x\r")]],
         );
-        // TSV has no quoting: tabs/newlines collapse to spaces so structure holds.
-        assert_eq!(out, "with tab\twith newline\n");
+        // TSV has no quoting: TabSeparated escapes keep the row on one line.
+        assert_eq!(out, "a\\tb\\nc\tC:\\\\x\\r\n");
         assert_eq!(counts.rows, 1);
+        // And the import reads the original values back.
+        let back = crate::import::parse_rows(
+            crate::import::ImportFormat::Tsv,
+            format!("a\tb\n{out}").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(back.rows, vec![vec![json!("a\tb\nc"), json!("C:\\x\r")]]);
     }
 
     #[test]
@@ -1137,6 +1181,38 @@ mod tests {
         drop(w); // simulates query failing before any bytes are written
         drain_to_file(dest.clone(), rx).await.unwrap();
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "keep,me\n1,2\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finalize_staged_export_keeps_the_replaced_files_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("otto-exp-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.csv");
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let stage = export_staging_path(&dest);
+        std::fs::write(&stage, b"new").unwrap();
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o644)).unwrap();
+        finalize_staged_export_with_overwrite(Ok(ExportCounts::default()), &stage, &dest, true)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // A stage that cannot be flushed leaves the destination untouched.
+        let missing = dir.join(".gone.tmp");
+        let err = finalize_staged_export_with_overwrite(
+            Ok(ExportCounts::default()),
+            &missing,
+            &dest,
+            true,
+        )
+        .await;
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

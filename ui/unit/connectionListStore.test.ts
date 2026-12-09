@@ -8,8 +8,8 @@ import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
 
 function store(ws = { currentId: 'w1' }) {
-  const calls: { path: string; response: ReturnType<typeof deferred<any>> }[] = [];
-  const get = (path: string) => { const response = deferred<any>(); calls.push({ path, response }); return response.promise; };
+  const calls: { path: string; opts?: { noDedupe?: boolean }; response: ReturnType<typeof deferred<any>> }[] = [];
+  const get = (path: string, _signal?: AbortSignal, opts?: { noDedupe?: boolean }) => { const response = deferred<any>(); calls.push({ path, opts, response }); return response.promise; };
   const { connectionList } = loadSource(new URL('../src/lib/stores/connectionList.svelte.ts', import.meta.url), {
     '../api/client': { api: { get } },
     './workspace.svelte': { ws },
@@ -41,6 +41,13 @@ test('a refresh asked for during an in-flight read reads again, and the older an
   await second;
   assert.deepEqual(Array.from(connectionList.rows, (r: { id: string }) => r.id), ['old', 'new']);
   assert.ok(seen.every((ids) => ids.includes('new')), 'no listener ever saw the list without the saved row');
+});
+
+test('a re-read never joins a GET already on the wire (the client coalesces identical GETs), so an import or save is always read', async () => {
+  const { connectionList, calls } = store();
+  void connectionList.refresh();
+  void connectionList.refresh();
+  assert.ok(calls.length > 0 && calls.every((c) => c.opts?.noDedupe === true), 'every list read opts out of GET coalescing');
 });
 
 test('a saved edit drops the connection\'s old health verdict; a move keeps it', () => {
@@ -114,4 +121,23 @@ test('stampOpened records last_opened_at even before rows load and survives a re
   await p;
   assert.ok(connectionList.rows.find((r: { id: string; last_opened_at?: string | null }) => r.id === 'a')?.last_opened_at, 'stamped before load survives refresh');
   assert.equal(connectionList.rows.find((r: { id: string; last_opened_at?: string | null }) => r.id === 'b')?.last_opened_at, null);
+});
+
+// C-130: deleting a connection removes its drafts from both storages.
+test('removing a connection drops every draft key of that connection only', () => {
+  const fake = (keys: string[]) => {
+    const m = new Map(keys.map((k) => [k, 'x']));
+    return { m, get length() { return m.size; }, key: (i: number) => [...m.keys()][i] ?? null, removeItem: (k: string) => m.delete(k) };
+  };
+  const local = fake(['otto_db_tabs:c1', 'otto_db_tabs:user:u1:c1', 'otto_db_view:w1:c1', 'otto_db_pipeline:c1', 'otto_db_tabs:c12', 'otto_db_open', 'other:c1']);
+  const session = fake(['otto_db_tabs:c1']);
+  const { connectionList } = loadSource(new URL('../src/lib/stores/connectionList.svelte.ts', import.meta.url), {
+    '../api/client': { api: {} },
+    './workspace.svelte': { ws: { currentId: 'w1' } },
+    '../live': { appLive: { on() {}, onResync() {} } },
+    '../storage': { lsGet: () => null, lsSet() {} },
+  }, { localStorage: local, sessionStorage: session });
+  connectionList.remove('c1');
+  assert.deepEqual([...local.m.keys()], ['otto_db_tabs:c12', 'otto_db_open', 'other:c1']);
+  assert.equal(session.m.size, 0);
 });

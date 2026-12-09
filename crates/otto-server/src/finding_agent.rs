@@ -7,7 +7,6 @@
 //! functions below (unit-tested against a real temp git repo), so attribution is
 //! unambiguous and deterministic.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,117 +16,9 @@ use otto_core::finding::Finding;
 
 use crate::state::ServerCtx;
 
-/// `git -C <dir> rev-parse HEAD` → the current commit sha, if `dir` is a repo.
-#[allow(clippy::disallowed_methods)] // sync helper: async callers run it via spawn_blocking / offload::blocking
-pub fn head_of(dir: &Path) -> Option<String> {
-    let out = otto_git::hardened_std_command()
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if sha.is_empty() {
-        None
-    } else {
-        Some(sha)
-    }
-}
-
-/// The set of tracked test files in a worktree (paths whose name suggests a
-/// test, across common languages).
-#[allow(clippy::disallowed_methods)] // sync helper: async callers run it via spawn_blocking / offload::blocking
-pub fn list_test_files(dir: &Path) -> HashSet<String> {
-    let out = match otto_git::hardened_std_command()
-        .arg("-C")
-        .arg(dir)
-        .args(["ls-files"])
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return HashSet::new(),
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|p| is_test_path(p))
-        .collect()
-}
-
-/// Heuristic: does this path look like a test file?
-fn is_test_path(p: &str) -> bool {
-    let lower = p.to_ascii_lowercase();
-    let is_code = lower.ends_with(".rs")
-        || lower.ends_with(".ts")
-        || lower.ends_with(".tsx")
-        || lower.ends_with(".js")
-        || lower.ends_with(".py")
-        || lower.ends_with(".go")
-        || lower.ends_with(".java");
-    is_code && (lower.contains("test") || lower.contains("spec") || lower.contains("__tests__"))
-}
-
-/// Stamp a fix: returns the new HEAD sha iff it advanced past `before_head`.
-pub fn stamp_fix(before_head: Option<&str>, worktree: &Path) -> Option<String> {
-    let now = head_of(worktree)?;
-    match before_head {
-        Some(b) if b == now => None,
-        _ => Some(now),
-    }
-}
-
-/// Detect a regression test the agent added: the first test file present now
-/// that wasn't present in `before`.
-pub fn detect_new_test(before: &HashSet<String>, worktree: &Path) -> Option<String> {
-    let now = list_test_files(worktree);
-    now.difference(before).min().cloned()
-}
-
-// ── async wrappers (perf U4) ─────────────────────────────────────────────────
-// The fix / regression watchers poll these every 5 s for up to 6 min, and
-// `git ls-files` on a large repo is tens of ms of blocking I/O — run them on
-// the blocking pool, never on a runtime worker. The sync functions above stay
-// the pure, unit-tested core.
-
-/// [`head_of`] off the runtime.
-pub async fn head_of_async(dir: std::path::PathBuf) -> Option<String> {
-    tokio::task::spawn_blocking(move || head_of(&dir))
-        .await
-        .ok()
-        .flatten()
-}
-
-/// [`list_test_files`] off the runtime.
-pub async fn list_test_files_async(dir: std::path::PathBuf) -> HashSet<String> {
-    tokio::task::spawn_blocking(move || list_test_files(&dir))
-        .await
-        .unwrap_or_default()
-}
-
-/// [`stamp_fix`] off the runtime.
-pub async fn stamp_fix_async(
-    before_head: Option<String>,
-    worktree: std::path::PathBuf,
-) -> Option<String> {
-    tokio::task::spawn_blocking(move || stamp_fix(before_head.as_deref(), &worktree))
-        .await
-        .ok()
-        .flatten()
-}
-
-/// [`detect_new_test`] off the runtime (`before` is shared, not re-cloned per poll).
-pub async fn detect_new_test_async(
-    before: std::sync::Arc<HashSet<String>>,
-    worktree: std::path::PathBuf,
-) -> Option<String> {
-    tokio::task::spawn_blocking(move || detect_new_test(&before, &worktree))
-        .await
-        .ok()
-        .flatten()
-}
+// Repo-state stamping (head, test files, new commit / new test) lives in
+// otto-review (LOC ratchet); re-exported so callers keep these paths.
+pub use otto_review::fix_stamp::*;
 
 /// Upper bound on a verify run's linked-test execution (compile included).
 const VERIFY_TEST_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -287,10 +178,13 @@ async fn run_linked_test(worktree: &Path, test: &str) -> Result<String, String> 
     }
 }
 
-/// Provision an isolated worktree off the repo HEAD on `otto/fix/<finding_id>`.
+/// Provision an isolated worktree off the repo HEAD on `otto/fix/<finding_id>`,
+/// under `<data_dir>/finding-fixes/` (G-307: the OS may clear the temp folder,
+/// and a fix's uncommitted work with it; an older temp worktree is reused).
 /// Returns `(worktree_path, base_head)`. Best-effort: `Err` if `repo_path` isn't a
 /// git repo or the worktree can't be created.
 pub async fn provision_worktree(
+    data_dir: &std::path::Path,
     repo_path: &str,
     finding_id: &str,
 ) -> otto_core::Result<(String, String)> {
@@ -300,10 +194,14 @@ pub async fn provision_worktree(
         .await
         .unwrap_or_else(|_| "HEAD".to_string());
     let branch = format!("otto/fix/{finding_id}");
-    let wt = std::env::temp_dir()
-        .join(format!("otto-fix-{finding_id}"))
-        .to_string_lossy()
-        .into_owned();
+    let legacy = std::env::temp_dir().join(format!("otto-fix-{finding_id}"));
+    let legacy = legacy.to_string_lossy().into_owned();
+    let wt = if git.worktree_exists(&legacy).await {
+        legacy
+    } else {
+        let dir = data_dir.join("finding-fixes").join(finding_id);
+        dir.to_string_lossy().into_owned()
+    };
     // Reuse the finding's worktree when a previous action (Fix → Verify /
     // Regression) already created it: re-running `worktree add --force` onto
     // the existing, non-empty path failed, so every follow-up action silently
@@ -391,6 +289,40 @@ mod tests {
             .status
             .success();
         assert!(ok, "git {args:?} failed");
+    }
+
+    /// G-307: a fix worktree lives under the data dir and is reused.
+    #[tokio::test]
+    async fn fix_worktrees_live_under_the_data_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@e.x",
+                "-c",
+                "user.name=T",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        );
+        let data = tmp.path().join("data");
+        let repo = repo.to_string_lossy();
+        let (wt, _) = provision_worktree(&data, &repo, "f-g307").await.unwrap();
+        assert!(
+            Path::new(&wt).starts_with(data.join("finding-fixes")),
+            "{wt}"
+        );
+        assert_eq!(
+            provision_worktree(&data, &repo, "f-g307").await.unwrap().0,
+            wt
+        );
     }
 
     fn init_repo() -> tempfile::TempDir {

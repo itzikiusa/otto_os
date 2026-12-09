@@ -168,7 +168,8 @@ test.describe('query-filter (pure)', () => {
         merge: m.applyMongoFilter('db.coll.find({ "a": "b" })', 'b', 'c', 'and'),
         replace: m.applyMongoFilter('db.coll.find({ "a": "b" })', 'a', 'x', 'set'),
         num: m.applyMongoFilter('db.coll.find({})', 'age', 30, 'set'),
-        oid: m.applyMongoFilter('db.coll.find({})', '_id', '507f1f77bcf86cd799439011', 'set'),
+        oid: m.applyMongoFilter('db.coll.find({})', '_id', { $oid: '507f1f77bcf86cd799439011' }, 'set'),
+        hexString: m.applyMongoFilter('db.coll.find({})', '_id', '507f1f77bcf86cd799439011', 'set'),
         regex: m.applyMongoFilter('db.coll.find({ a: /}/ })', 'b', 'c', 'and'),
         notFind: m.applyMongoFilter('db.coll.aggregate([])', 'a', 'b', 'set'),
       };
@@ -176,11 +177,13 @@ test.describe('query-filter (pure)', () => {
     expect(out.emptySet).toBe('db.coll.find({ "a": "b" })');
     expect(out.emptyAnd).toBe('db.coll.find({ "a": "b" })');
     expect(out.noArg).toBe('db.coll.find({ "a": "b" })');
-    expect(out.merge).toBe('db.coll.find({ "a": "b", "b": "c" })');
+    expect(out.merge).toBe('db.coll.find({ "$and": [{ "a": "b" }, { "b": "c" }] })');
     expect(out.replace).toBe('db.coll.find({ "a": "x" })');
     expect(out.num).toBe('db.coll.find({ "age": 30 })');
-    expect(out.oid).toBe('db.coll.find({ "_id": {"$oid": "507f1f77bcf86cd799439011"} })');
-    expect(out.regex).toBe('db.coll.find({ a: /}/, "b": "c" })');
+    expect(out.oid).toBe('db.coll.find({ "_id": {"$oid":"507f1f77bcf86cd799439011"} })');
+    // C-206: a string _id of 24 hex characters is searched as the string, not an ObjectId.
+    expect(out.hexString).toBe('db.coll.find({ "_id": "507f1f77bcf86cd799439011" })');
+    expect(out.regex).toBe('db.coll.find({ "$and": [{ a: /}/ }, { "b": "c" }] })');
     expect(out.notFind).toBeNull();
   });
 
@@ -203,7 +206,7 @@ test.describe('query-filter (pure)', () => {
     }, MOD);
     expect(out.setEmpty).toBe('db.c.find({ a: 1 })');
     expect(out.setChain).toBe('db.c.find({ b: 2 }).limit(5)');
-    expect(out.and).toBe('db.c.find({ a:1, b:2 })');
+    expect(out.and).toBe('db.c.find({ "$and": [{a:1}, {b:2}] })');
     expect(out.andOntoEmpty).toBe('db.c.find({a:1})');
     expect(out.projectionKept).toBe('db.c.find({a:1}, {x:1})');
     expect(out.aggregate).toBeNull();

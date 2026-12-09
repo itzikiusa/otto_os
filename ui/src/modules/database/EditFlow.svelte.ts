@@ -1,6 +1,6 @@
 // Inline-edit flow for results views (drafts, delete/duplicate, CellViewer, DocEditor, ReviewModal).
 // Plain prototype methods only — call as `() => flow.method()`.
-import type { QueryResult, DbForeignKey, DbEngine } from '../../lib/api/types';
+import type { QueryResult, DbForeignKey, DbEngine, DbColumnDef } from '../../lib/api/types';
 import { loadErrorText } from '../../lib/loadError';
 import { toasts } from '../../lib/toast.svelte';
 import { database } from '../../lib/stores/database.svelte';
@@ -23,10 +23,12 @@ import {
   type RowPatch,
   type TypedValue,
 } from './edit-types';
-import { parseSimpleSelect, qid, scopeDatabase, typedCellDraft, valueLiteral, whereByPk } from './edit-sql';
+import { editKey, parseSimpleSelect, qid, scopeDatabase, typedCellDraft, valueLiteral, whereByPk } from './edit-sql';
 import { mongoCollectionForEdit, mongoStatementId } from './edit-mongo';
 import { InsertFlow } from './insert-flow.svelte';
 import { applyPatchAtPath, flattenPaths, valueKind } from '../../lib/jsonTree/expansion-plan';
+import { cellDraftTyped, typedRaw, typedToJs } from './edit-typed';
+import { draftError, emptyIsText, engineOwned, enumValues, isGenerated } from './edit-check';
 import { toastError } from '../../lib/toastError';
 import { affectedCheck, batchFailure, completedRows, reviewBatchSql, unmatchedReport, type BatchFailure } from './review-batch';
 import { reconcileReviewDrafts, type ReviewTargetInfo } from './review-reconcile';
@@ -35,6 +37,7 @@ import { plural } from '../../lib/plural';
 
 export type { TypedKind, TypedValue, RowPatch, DiffLine } from './edit-types';
 export { SET_NULL, SET_EMPTY } from './results-format';
+export { typedRaw } from './edit-typed';
 
 /** Everything the flow needs from ResultsGrid, pushed on every change. The
  *  arrays are replaced wholesale (never mutated in place), so they are held as
@@ -92,10 +95,13 @@ export class EditFlow {
   editDb: string | null = $state(null);
   editTable: string | null = $state(null);
   editPkCols: string[] = $state([]); // pk column name(s) (when editable)
+  editByUniqueKey: boolean = $state(false); // editPkCols is a unique NOT NULL index, not the PK
   editReason: string | null = $state(null); // why editing is unavailable
   // Foreign keys of the resolved single-table result (0003a in-grid FK nav).
   // Populated alongside the PK in resolveTarget; reused (no extra fetch).
   editFks: DbForeignKey[] = $state([]);
+  /** The edited table's schema columns (type, nullability, enum members) — SQL only. */
+  editSchema: DbColumnDef[] = $state.raw([]);
   /** Generation counter for `resolveTarget` — a stale `fetchObject` reply must
    *  never overwrite a newer target. */
   private targetGen = 0;
@@ -170,6 +176,7 @@ export class EditFlow {
     this.editPkCols = [];
     this.editReason = null;
     this.editFks = [];
+    this.editSchema = [];
     if (!sql || !conn || !cols || cols.length === 0) return;
 
     // A multi-statement batch is never editable — the shown result set can't be
@@ -235,22 +242,15 @@ export class EditFlow {
     const path = `db:${dbName}/table:${table}`;
     const detail = database.objects?.peekObject?.(path, conn) ?? (await database.fetchObject(path));
     if (gen !== this.targetGen || !detail) return;
-    // Need a primary key (one or more columns), all present in the result so
-    // we can target the exact row. Composite keys are supported.
-    if (detail.primary_key.length === 0) {
-      this.editReason = `“${table}” has no primary key, so rows can’t be safely targeted for edits.`;
-      return;
-    }
-    const missing = detail.primary_key.filter((pk) => !cols.some((c) => c.name === pk));
-    if (missing.length > 0) {
-      const pkWord = detail.primary_key.length > 1 ? 'columns' : 'column';
-      this.editReason = `Include the primary key ${pkWord} (${detail.primary_key.join(', ')}) in your SELECT to enable editing.`;
-      return;
-    }
+    // The row key (`editKey`): the primary key, else a unique NOT NULL index.
+    const key = editKey(detail, cols, table);
+    if ('reason' in key) return void (this.editReason = key.reason);
     this.editDb = dbName;
     this.editTable = table;
-    this.editPkCols = detail.primary_key;
+    this.editPkCols = key.cols;
+    this.editByUniqueKey = key.unique;
     this.editFks = detail.foreign_keys ?? [];
+    this.editSchema = detail.columns ?? [];
     this.editReason = null;
   }
 
@@ -304,7 +304,15 @@ export class EditFlow {
   pendingValue(rowIdx: number, colIdx: number): string | undefined {
     return this.pending.get(rowIdx)?.cells.get(colIdx);
   }
-  discardPending(): void { this.pending = new Map(); }
+  discardPending(): void { this.setPending(new Map()); }
+  // ⌘Z / ⇧⌘Z: every draft change replaces `pending` wholesale, so one step back is the Map before it.
+  private undoStack: Map<number, RowPatch>[] = []; private redoStack: Map<number, RowPatch>[] = []; private batching = false;
+  private record(before: Map<number, RowPatch>): void { this.undoStack = [...this.undoStack.slice(-99), before]; this.redoStack = []; }
+  private setPending(next: Map<number, RowPatch>): void { if (!this.batching) this.record(this.pending); this.pending = next; }
+  /** Step back (-1) or forward (1) through the drafts; false when there is no step. */
+  undoRedo(dir: -1 | 1): boolean { const [from, to] = dir < 0 ? [this.undoStack, this.redoStack] : [this.redoStack, this.undoStack]; const m = from.pop(); if (m) { to.push(this.pending); this.pending = m; } return !!m; }
+  /** Run `fn` as ONE undo step (a paste parks many cells). */
+  batchEdits(fn: () => void): void { const before = this.pending; this.batching = true; try { fn(); } finally { this.batching = false; } if (this.pending !== before) this.record(before); }
   /** The grid's view state is being parked (tab/view switch, unmount): a
    *  half-typed, changed cell draft becomes a pending change, not lost. */
   parkDraft(): Map<number, RowPatch> { const e = this.editing; if (e && this.liveRows[e.rowIdx]) this.commitEdit(); this.editing = null; return this.pending; }
@@ -322,7 +330,7 @@ export class EditFlow {
     const next = new Map(this.pending);
     if (p.cells.size + p.set.size + p.unset.size + p.rename.size === 0) next.delete(rowIdx);
     else next.set(rowIdx, p);
-    this.pending = next;
+    this.setPending(next);
   }
 
   /** Park a value directly (context menu Set NULL / Set empty) — review-gated like a typed draft. */
@@ -344,35 +352,46 @@ export class EditFlow {
   isEditableCell(colIdx: number): boolean {
     if (!this.editable) return false;
     const col = this.result?.columns[colIdx]; // PK column(s) — but Mongo's `_id`, a reviewed rename (mongoRenameId) — and base64 bytes (no faithful text box) read-only
+    if (col?.name && this.editSchema.some((s) => s.name === col.name && isGenerated(s))) return false; // the engine computes it (C-275)
     return !!col?.name && !col.binary && (!this.editPkCols.includes(col.name) || (this.engine === 'mongodb' && col.name === '_id'));
   }
 
-  beginEdit(rowIdx: number, colIdx: number): void {
+  beginEdit(rowIdx: number, colIdx: number, seed?: string, bulk: { rowIdx: number; colIdx: number }[] | null = null): void {
+    this.bulk = null;
     if (!this.isEditableCell(colIdx) || this.reviewSql) return;
     // Re-editing a parked cell resumes its draft, not the stored value; the
     // Set-NULL/empty sentinels resume as an empty input.
     const parked = this.pendingValue(rowIdx, colIdx);
     const draft = parked === SET_NULL || parked === SET_EMPTY ? '' : parked;
     const v = this.liveRows[rowIdx]?.[colIdx];
-    this.editing = {
-      rowIdx,
-      colIdx,
-      value: draft ?? (v === null || v === undefined ? '' : cellStr(v)),
-    };
+    const value = seed ?? draft ?? (v === null || v === undefined ? '' : cellStr(v)); // seed: type-to-edit
+    if (!/[\r\n]/.test(value)) return void ([this.editing, this.bulk] = [{ rowIdx, colIdx, value }, bulk]);
+    this.openCell(v, rowIdx, colIdx); // a one-line <input> strips line breaks: edit in the viewer
+    this.startViewerEdit(value);
   }
-  cancelEdit(): void { this.editing = null; }
+  cancelEdit(): void { [this.editing, this.editError, this.bulk] = [null, null, null]; }
 
   /** Park the in-progress cell edit as a pending change. A draft that matches
    * the stored value again un-parks the cell. The statement is built later, in
-   * `reviewPending` — every parked column of a row in ONE UPDATE / updateOne. */
-  commitEdit(): void {
+   * `reviewPending` — every parked column of a row in ONE UPDATE / updateOne.
+   * A value the column can't hold keeps the editor open (`editError`) and
+   * returns false; an emptied NOT NULL text cell parks '' (C-273, C-274). */
+  commitEdit(): boolean {
     if (!this.editing || !this.result || !this.editTable || this.editPkCols.length === 0 || !this.isEditableCell(this.editing.colIdx)) {
       this.editing = null;
-      return;
+      return false;
     }
-    const { rowIdx, colIdx, value } = this.editing;
+    const bulk = this.bulk;
+    this.bulk = null;
+    if (bulk && bulk.length > 1) { const v = this.editing.value; return this.parkCells(bulk.map((c) => ({ ...c, value: v || null }))) < bulk.length; }
+    const { rowIdx, colIdx } = this.editing;
+    const col = this.result.columns[colIdx];
+    const def = this.editSchema.find((c) => c.name === col.name);
+    this.editError = draftError(this.editing.value, col.type_hint, def);
+    if (this.editError) { if (!this.batching) toasts.warn(`${col.name}: ${this.editError}`, 'Fix the value or press Esc to cancel.'); return false; }
     const prev = this.liveRows[rowIdx][colIdx];
     const prevStr = prev === null || prev === undefined ? '' : cellStr(prev);
+    const value = this.editing.value === '' && prevStr !== '' && emptyIsText(col.type_hint, def) ? SET_EMPTY : this.editing.value;
     this.withRow(rowIdx, (p) => {
       // A whole-cell draft supersedes any path op parked inside that column.
       const replaced = this.dropOverlapping(p, this.columnPath(colIdx) ?? '');
@@ -381,7 +400,24 @@ export class EditFlow {
       else p.cells.set(colIdx, value);
     });
     this.editing = null;
+    return true;
   }
+  editError: string | null = $state(null);
+  /** Cells an edit opened over a range writes to (C-279): the committed value lands in all of them. */
+  bulk: { rowIdx: number; colIdx: number }[] | null = null;
+  /** Park one value per cell (paste, bulk edit, fill, Delete) as ONE undo step — null is NULL, '' the empty string
+   *  (a NOT NULL text column takes ''). Each goes through commitEdit's checks; returns how many were refused. */
+  parkCells(cells: readonly { rowIdx: number; colIdx: number; value: string | null }[]): number {
+    let bad = 0;
+    this.batchEdits(() => { for (const c of cells) { this.editing = { rowIdx: c.rowIdx, colIdx: c.colIdx, value: c.value === null ? '' : c.value || SET_EMPTY }; if (!this.commitEdit()) bad++; } });
+    [this.editing, this.editError] = [null, null];
+    if (bad) toasts.warn(`${bad} of ${plural(cells.length, 'cell')} left unchanged`, 'Their column refused the value (type, NOT NULL, key or read-only).');
+    return bad;
+  }
+  /** What a cell shows now as text: its parked draft, else the stored value (null = NULL). */
+  shownText(c: { rowIdx: number; colIdx: number }): string | null { const d = this.pendingValue(c.rowIdx, c.colIdx), v = this.liveRows[c.rowIdx]?.[c.colIdx]; return d === SET_NULL || d === '' ? null : d === SET_EMPTY ? '' : (d ?? (v === null || v === undefined ? null : cellStr(v))); }
+  /** Members of an ENUM / SET column — the inline editor offers them (C-282). */
+  enumOf(colIdx: number): string[] | null { const n = this.result?.columns[colIdx]?.name; return enumValues(this.editSchema.find((c) => c.name === n)?.data_type); }
 
   // ── Path-level editing (Vertical view) ─────────────────────────────────────
   // Paths are dotted and relative to the row (`items.0.qty`); a top-level path
@@ -663,7 +699,7 @@ export class EditFlow {
       .sort((a, b) => a[0] - b[0])
       .map(([rowIdx, patch]) => ({ rowIdx, patch }));
     const built = adapterFor(this.engine).buildUpdate(rows, ctx);
-    if (built) this.openReview(built.title, built.sql, built.diff, this.pending, built.stmtRows);
+    if (built) this.openReview(built.title, built.sql, built.diff, this.pending, built.stmtRows, built.undoSql);
   }
 
   /** Build an INSERT / insertOne cloning a row (identity omitted so it
@@ -672,7 +708,7 @@ export class EditFlow {
     if (!this.result || !this.editTable || this.editPkCols.length === 0) return;
     const ctx = this.editCtx();
     if (!ctx) return;
-    const built = adapterFor(this.engine).buildDuplicate(rowIdx, ctx);
+    const built = adapterFor(this.engine).buildDuplicate(rowIdx, this.editSchema.length ? { ...ctx, owned: engineOwned(this.editSchema) } : ctx);
     if (built) this.openReview(built.title, built.sql);
   }
 
@@ -688,8 +724,11 @@ export class EditFlow {
 
   // ── Review-SQL modal (shared by cell edits + row duplication) ──────────────
   // The textarea is the source of truth for what runs.
-  reviewSql: { title: string; sql: string; diff?: DiffLine[]; target?: ReviewTargetInfo } | null = $state(null);
+  /** `undo`: the statement that puts the loaded values back (C-286) — offered for copying, never run by itself. */
+  reviewSql: { title: string; sql: string; diff?: DiffLine[]; target?: ReviewTargetInfo; undo?: string } | null = $state(null);
   runningReview: boolean = $state(false);
+  /** Drafts already written, shown until the refresh lands (see runReview). */
+  applied: ReadonlySet<RowPatch> | null = null;
   private reviewCovers: ReadonlyMap<number, RowPatch> | null = null;
   private reviewStmtRows: { sql: string; rows: readonly number[] } | null = null;
   reviewError: string | null = $state(null);
@@ -700,6 +739,7 @@ export class EditFlow {
     diff?: DiffLine[],
     covers: ReadonlyMap<number, RowPatch> | null = null,
     stmtRows: readonly number[] | null = null,
+    undo?: string | null,
   ): void {
     const conn = database.connections?.find((c) => c.id === this.connectionId) ?? database.selectedConn;
     const target: ReviewTargetInfo = {
@@ -709,7 +749,7 @@ export class EditFlow {
       readOnly: conn?.read_only ?? false,
       scope: this.scopeNode() ?? null,
     };
-    this.reviewSql = { title, sql, diff, target };
+    this.reviewSql = { title, sql, diff, target, undo: undo || undefined };
     this.reviewCovers = covers;
     this.reviewStmtRows = covers && stmtRows ? { sql, rows: stmtRows } : null;
     this.reviewError = null;
@@ -737,7 +777,7 @@ export class EditFlow {
       if (only && !only.has(row)) continue;
       if (next.get(row) === patch) next.delete(row);
     }
-    if (next.size !== this.pending.size) this.pending = next;
+    if (next.size !== this.pending.size) [this.pending, this.undoStack, this.redoStack] = [next, [], []]; // undo must not re-park written drafts
   }
 
   /** A batch that stopped on an error answered 200: name the statement, say
@@ -804,16 +844,25 @@ export class EditFlow {
       }
       if (miss?.multi.length) toasts.warn('An edit changed more than one row', `${plural(miss.multi.length, 'UPDATE')} matched several rows — the key may not be unique.`);
       const rec = reconcileReviewDrafts(this.engine, this.reviewStmtRows?.sql, this.reviewStmtRows?.rows, sql);
-      this.clearCoveredDrafts(rec.appliedRows ?? undefined, true);
+      const clear = () => this.clearCoveredDrafts(rec.appliedRows ?? undefined, true);
       if (rec.keptRows > 0) {
         toasts.info('Kept un-applied edits', `${plural(rec.keptRows, 'edited row')} stayed pending because its SQL was modified or removed.`);
       }
       this.reviewSql = null;
       if (database.tab?.id !== tabId || database.selectedConnId !== connId) {
+        clear();
         toasts.info('Applied in another tab', 'Re-run that tab to see the change.');
         return;
       }
-      await database.runQuery(this.statement ?? undefined, scope, { transient: true, keepOffset: true });
+      // C-292: the written drafts stay on screen until the re-query's rows replace them (no flash of
+      // the old value); the carry to the new result leaves them out, and they are cleared after it.
+      this.applied = new Set([...(this.reviewCovers ?? [])].filter(([r]) => !rec.appliedRows || rec.appliedRows.has(r)).map(([, p]) => p));
+      try {
+        await database.runQuery(this.statement ?? undefined, scope, { transient: true, keepOffset: true });
+      } finally {
+        this.applied = null;
+        clear();
+      }
     } catch (e) {
       toastError('Couldn’t run the statement', e);
       // keep the modal open so the user can fix the SQL and retry
@@ -836,7 +885,7 @@ export class EditFlow {
   resetForResult(): void {
     this.selected = new Set();
     this.lastClickedIdx = null;
-    this.pending = new Map(); this.editing = null; // an open editor's index means another row now (pending-carry parks it first)
+    [this.pending, this.undoStack, this.redoStack] = [new Map(), [], []]; this.editing = null; // an open editor's index means another row now (pending-carry parks it first)
   }
 
   readonly allInViewSelected: boolean = $derived(
@@ -889,7 +938,9 @@ export class EditFlow {
   deleteRows(indices: number[]): void {
     if (!this.result || !this.editable || indices.length === 0) return;
     const built = this.buildDelete(indices);
-    if (built) this.openReview(built.title, built.sql);
+    // Undo of a DELETE = INSERT of the rows — only when the statement loaded every column (`SELECT *`).
+    const undo = built && this.engine !== 'mongodb' && /^\s*select\s+\*\s+from\b/i.test(this.statement ?? '') ? adapterFor(this.engine).buildInsert(indices, this.editCtx()!) : null;
+    if (built) this.openReview(built.title, built.sql, undefined, null, null, undo);
     else toasts.info('Row deletion unavailable', 'These rows cannot be deleted safely from the results editor. You can still edit values.');
   }
   deleteSelected(visibleSet?: ReadonlySet<number>): void {
@@ -979,6 +1030,7 @@ export class EditFlow {
   } | null = $state(null);
   viewerEditing: boolean = $state(false);
   viewerDraft: string = $state('');
+  private viewerSeed = '';
   viewerErr: string | null = $state(null);
   readonly viewerText: string = $derived(
     this.viewer?.formatted && this.viewer.sql ? formatSql(this.viewer.raw) : (this.viewer?.raw ?? ''),
@@ -1011,17 +1063,22 @@ export class EditFlow {
     }
   }
 
-  startViewerEdit(): void {
+  startViewerEdit(draft?: string): void {
     if (!this.viewer?.edit) return;
     const prev = this.liveRows[this.viewer.edit.rowIdx]?.[this.viewer.edit.colIdx];
     // Seed the draft with what the cell actually holds: pretty JSON for
     // complex values, the raw string for scalars, empty for NULL.
-    this.viewerDraft =
-      prev === null || prev === undefined ? '' : isComplex(prev) ? prettyJson(prev) : cellStr(prev);
+    this.viewerDraft = this.viewerSeed =
+      draft ?? (prev === null || prev === undefined ? '' : isComplex(prev) ? prettyJson(prev) : cellStr(prev));
     this.viewerErr = null;
     this.viewerEditing = true;
   }
 
+  /** Leaving the viewer (Esc, close): a changed draft is parked as a pending change, not thrown away (C-277). */
+  closeViewer(): void {
+    if (this.viewerEditing && this.viewer?.edit && this.viewerDraft !== this.viewerSeed) return this.saveViewerEdit();
+    [this.viewer, this.viewerEditing] = [null, false];
+  }
   /** Validate + hand the viewer draft to the normal cell-edit review flow
    *  (commitEdit builds the engine-correct UPDATE / updateOne). */
   saveViewerEdit(): void {
@@ -1122,82 +1179,4 @@ export class EditFlow {
     this.docEditor = null;
     if (built) this.openReview(built.title, built.sql, built.diff);
   }
-}
-
-// ── Typed-value helpers (module-private) ─────────────────────────────────────
-
-/** The editor text a stored value pre-fills for its `valueKind`. */
-export function typedRaw(v: unknown): string {
-  switch (valueKind(v)) {
-    case 'null':
-      return '';
-    case 'objectId':
-      return String((v as Record<string, unknown>).$oid);
-    case 'date': {
-      const d = (v as Record<string, unknown>).$date;
-      if (typeof d === 'string') return d;
-      if (typeof d === 'number') return new Date(d).toISOString();
-      if (d && typeof d === 'object' && '$numberLong' in d) {
-        const ms = Number((d as Record<string, unknown>).$numberLong);
-        return Number.isFinite(ms) ? new Date(ms).toISOString() : String(d);
-      }
-      return String(d);
-    }
-    case 'long':
-      return String((v as Record<string, unknown>).$numberLong);
-    case 'decimal':
-      return String((v as Record<string, unknown>).$numberDecimal);
-    case 'json':
-      return compactJson(v);
-    default:
-      return String(v);
-  }
-}
-
-/** A typed value as the JS value it denotes (BSON kinds as their EJSON
- *  sentinel) — what a SQL JSON column receives via `applyPatchAtPath`. */
-function typedToJs(tv: TypedValue): unknown {
-  switch (tv.kind) {
-    case 'null':
-      return null;
-    case 'bool':
-      return tv.raw === 'true';
-    case 'number':
-      return Number(tv.raw);
-    case 'json':
-      try {
-        return JSON.parse(tv.raw);
-      } catch {
-        return tv.raw;
-      }
-    case 'objectId':
-      return { $oid: tv.raw };
-    case 'date':
-      return { $date: tv.raw };
-    case 'long':
-      return { $numberLong: tv.raw };
-    case 'decimal':
-      return { $numberDecimal: tv.raw };
-    default:
-      return tv.raw;
-  }
-}
-
-/** A parked cell draft in typed form (the Vertical view shows cell drafts the
- *  grid parked): the sentinels map to null / '', otherwise the kind follows
- *  the stored value the way `sqlLiteral` / `mongoLiteral` will type it. */
-function cellDraftTyped(raw: string, live: unknown): TypedValue {
-  if (raw === SET_NULL || raw === '') return { kind: 'null', raw: '' };
-  if (raw === SET_EMPTY) return { kind: 'string', raw: '' };
-  if (typeof live === 'number' && /^-?\d+(\.\d+)?$/.test(raw)) return { kind: 'number', raw };
-  if (typeof live === 'boolean' && (raw === 'true' || raw === 'false')) return { kind: 'bool', raw };
-  if (isComplex(live)) {
-    try {
-      JSON.parse(raw);
-      return { kind: 'json', raw };
-    } catch {
-      /* not JSON — a string */
-    }
-  }
-  return { kind: 'string', raw };
 }

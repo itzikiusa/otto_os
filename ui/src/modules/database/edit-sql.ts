@@ -2,7 +2,7 @@
 // plus the UPDATE / DELETE / INSERT builders the edit flow used to inline. The
 // literal/identifier helpers are exported on their own because ResultsGrid's
 // FK navigation and the "WHERE pk IN (…)" copy build predicates with them too.
-import type { DbEngine } from '../../lib/api/types';
+import type { DbEngine, ObjectDetail } from '../../lib/api/types';
 import { backslashEscapes, binaryLiteral, boolLiteral, escapeSqlText, isBinaryType, quoteIdent } from '../../lib/database/sql-dialect.ts';
 import { cellStr, compactJson, isComplex, SET_EMPTY, SET_NULL } from './results-format';
 import type { DiffLine, EditAdapter, EditCtx, TypedValue } from './edit-types';
@@ -69,7 +69,9 @@ export function typedCellDraft(engine: DbEngine | null, tv: TypedValue): string 
       return boolLiteral(engine, tv.raw === 'true');
     case 'number':
       // Keep integer digits verbatim — `Number()` rounds beyond 2^53.
-      return /^\s*-?\d+\s*$/.test(tv.raw) ? tv.raw.trim() : String(Number(tv.raw));
+      // Keep plain decimal digits verbatim — `Number()` rounds past 2^53 and
+      // past ~17 significant digits (a DECIMAL(38,20)); exponents go through it.
+      return /^\s*-?\d+(\.\d+)?\s*$/.test(tv.raw) ? tv.raw.trim() : String(Number(tv.raw));
     default:
       return tv.raw === '' ? SET_EMPTY : tv.raw;
   }
@@ -102,21 +104,50 @@ export function scopeDatabase(node: string | null | undefined): string | null {
   return n;
 }
 
+/** The columns that identify one row of `table` for edits, all present in
+ *  the result: its primary key (composite allowed), else the first unique
+ *  index over NOT NULL columns (a Postgres partial `… WHERE …` index does not
+ *  qualify) — or why there are none. */
+export function editKey(
+  detail: Pick<ObjectDetail, 'primary_key' | 'columns' | 'indexes'>,
+  cols: readonly { name: string }[],
+  table: string,
+): { cols: string[]; unique: boolean } | { reason: string } {
+  const has = (n: string) => cols.some((c) => c.name === n);
+  const pk = detail.primary_key;
+  if (pk.length > 0) {
+    if (pk.every(has)) return { cols: pk, unique: false };
+    return { reason: `Include the primary key ${pk.length > 1 ? 'columns' : 'column'} (${pk.join(', ')}) in your SELECT to enable editing.` };
+  }
+  const notNull = new Set(detail.columns.filter((c) => !c.nullable).map((c) => c.name));
+  const ix = detail.indexes.find((i) =>
+    i.unique && i.columns.length > 0 && !(typeof i.definition === 'string' && /\bwhere\b/i.test(i.definition))
+    && i.columns.every((n) => notNull.has(n) && has(n)));
+  if (ix) return { cols: ix.columns, unique: true };
+  return { reason: `“${table}” has no primary key or unique NOT NULL key in this result, so rows can’t be safely targeted for edits.` };
+}
+
 /** Parse a simple SELECT … FROM <table>. Returns {db, table} or null. */
 export function parseSimpleSelect(sql: string, engine: DbEngine | null = null): { db: string | null; table: string } | null {
-  const s = sql.trim().replace(/;\s*$/, '');
+  // Comments go (strings and quoted names kept as written, C-263); string
+  // bodies are blanked for the keyword test, so `'a--b'` or `-- JOIN` count for nothing.
+  const lit = backslashEscapes(engine) ? "'(?:[^'\\\\]|\\\\.|'')*'" : "'(?:[^']|'')*'";
+  const s = sql
+    .replace(new RegExp(`(${lit}|"(?:[^"]|"")*"|\`(?:[^\`]|\`\`)*\`)|--[^\\n]*|/\\*[\\s\\S]*?\\*/`, 'g'), (_m, q) => q ?? ' ')
+    .trim().replace(/;\s*$/, '');
   // This is a deliberately small grammar, not a general SQL parser. Editing
   // requires a proven base-column name for BOTH SET and the primary-key WHERE.
-  // Aliases, expressions, comments and table modifiers remain read-only.
-  if (/;|--|\/\*|\bjoin\b|\bgroup\s+by\b|\bunion\b|\bdistinct\b|\bhaving\b/i.test(s)) return null;
+  // Aliases, expressions and table modifiers remain read-only.
+  if (/;|\bjoin\b|\bgroup\s+by\b|\bunion\b|\bdistinct\b|\bhaving\b/i.test(s.replace(new RegExp(lit, 'g'), "''"))) return null;
+  // A quoted name holds any character but its quote, which it doubles (C-285).
   const ident = engine === 'postgres'
-    ? '(?:[A-Za-z_$][\\w$]*|"[\\w$]+")'
-    : '(?:[A-Za-z_$][\\w$]*|`[\\w$]+`|"[\\w$]+")';
+    ? '(?:[A-Za-z_$][\\w$]*|"(?:[^"]|"")+")'
+    : '(?:[A-Za-z_$][\\w$]*|`(?:[^`]|``)+`|"(?:[^"]|"")+")';
   const match = s.match(new RegExp(`^select\\s+(.+?)\\s+from\\s+(${ident})(?:\\s*\\.\\s*(${ident}))?(?=\\s|$)([\\s\\S]*)$`, 'i'));
   if (!match) return null;
   const unquote = (v: string) => engine === 'postgres' && !v.startsWith('"')
     ? v.toLowerCase()
-    : v.replace(/^[`"]|[`"]$/g, '');
+    : /^[`"]/.test(v) ? v.slice(1, -1).replaceAll(v[0] + v[0], v[0]) : v;
   const projection = match[1].trim();
   // MySQL's default mode treats "id" as a string literal, whose result
   // column is also named id. Only PostgreSQL proves identifier semantics.
@@ -134,6 +165,18 @@ export function parseSimpleSelect(sql: string, engine: DbEngine | null = null): 
   return match[3]
     ? { db: unquote(match[2]), table: unquote(match[3]) }
     : { db: null, table: unquote(match[2]) };
+}
+
+/** `col = <loaded value>` (or `IS NULL`), or null for a value whose shown
+ *  text may not compare equal to what is stored (floats, temporals in a session
+ *  time zone, JSON, binary) — those columns stay last-write-wins. */
+function loadedGuard(ctx: EditCtx, rowIdx: number, ci: number): string | null {
+  const v = ctx.liveRows[rowIdx][ci];
+  const c = ctx.columns[ci];
+  if (v === null || v === undefined) return `${ctx.qid(c.name)} IS NULL`;
+  if (isBinaryType(c.type_hint) || isComplex(v) || (typeof v === 'number' && !Number.isInteger(v))) return null;
+  if (/float|double|real|time|date|json|xml|money|geo|point|interval|bit/i.test(c.type_hint ?? '')) return null;
+  return `${ctx.qid(c.name)} = ${valueLiteral(ctx.engine, v, c.type_hint)}`;
 }
 
 /** Display form of a stored value for a diff line. */
@@ -165,16 +208,23 @@ export const sqlAdapter: EditAdapter = {
   buildUpdate(rows, ctx) {
     if (ctx.engine === 'clickhouse') return null; // Sorting keys do not enforce row uniqueness.
     const stmts: string[] = [];
+    const undo: string[] = [];
     const stmtRows: number[] = [];
     const diff: DiffLine[] = [];
     for (const { rowIdx, patch } of rows) {
       const entries = [...patch.cells.entries()].sort((a, b) => a[0] - b[0]);
       if (entries.length === 0) continue;
+      // The inverse (C-286): the loaded values back, by the same key (key columns are never edited).
+      const back = entries.map(([ci]) => `${ctx.qid(ctx.columns[ci].name)} = ${valueLiteral(ctx.engine, ctx.liveRows[rowIdx][ci], ctx.columns[ci].type_hint)}`);
+      undo.push(`UPDATE ${tableRef(ctx)} SET ${back.join(', ')} WHERE ${whereByPk(ctx, rowIdx)};`);
       const sets = entries
         .map(([ci, value]) =>
           `${ctx.qid(ctx.columns[ci].name)} = ${sqlLiteral(ctx.engine, value, isNumericCell(ctx.liveRows[rowIdx][ci], ctx.columns[ci].type_hint))}`)
         .join(', ');
-      const where = whereByPk(ctx, rowIdx);
+      // Each edited column must still hold the loaded value: a row changed
+      // since then matches nothing and lands in the "did not match" path,
+      // which keeps the draft instead of overwriting the newer value.
+      const where = [whereByPk(ctx, rowIdx), ...entries.map(([ci]) => loadedGuard(ctx, rowIdx, ci)).filter(Boolean)].join(' AND ');
       stmts.push(`UPDATE ${tableRef(ctx)} SET ${sets} WHERE ${where};`);
       stmtRows.push(rowIdx);
       for (const [ci, value] of entries) {
@@ -193,6 +243,7 @@ export const sqlAdapter: EditAdapter = {
       sql: stmts.join('\n'),
       diff,
       stmtRows,
+      undoSql: undo.join('\n'),
     };
   },
 
@@ -233,15 +284,16 @@ export const sqlAdapter: EditAdapter = {
       .join('\n');
   },
 
-  /** Build an INSERT cloning a row. With a single (likely auto-increment) PK we
-   * omit it so identity regenerates; with a composite key we include every
-   * column so the user can adjust the key in the review SQL. */
+  /** Build an INSERT cloning a row. The engine-filled columns (`ctx.owned`:
+   * auto-increment, generated) are left out so they regenerate; without the
+   * schema a single PK is assumed to be one. Everything else — a composite or
+   * natural key included — is copied for the user to adjust in the review SQL. */
   buildDuplicate(rowIdx, ctx) {
-    const omitPk = ctx.target.pkCols.length === 1;
+    const omit = ctx.owned ?? new Set(ctx.target.pkCols.length === 1 ? ctx.target.pkCols : []);
     const cols: string[] = [];
     const vals: string[] = [];
     ctx.columns.forEach((c, i) => {
-      if (omitPk && ctx.target.pkCols.includes(c.name)) return; // single PK → regenerate
+      if (omit.has(c.name)) return; // the engine fills it
       cols.push(ctx.qid(c.name));
       vals.push(valueLiteral(ctx.engine, ctx.liveRows[rowIdx][i], c.type_hint));
     });

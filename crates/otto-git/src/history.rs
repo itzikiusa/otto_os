@@ -12,7 +12,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Extension, Router};
-use otto_core::api::CommitInfo;
+use otto_core::api::{CommitDetail, CommitInfo};
 use otto_core::auth::AuthUser;
 use otto_core::domain::WorkspaceRole;
 use otto_core::{Error, Id, Result};
@@ -48,7 +48,7 @@ pub(crate) async fn log_page_cached(
 ) -> Result<Bytes> {
     let gen = crate::status_cache::ref_generation(repo_id);
     let key = format!(
-        "{repo_id}\0{gen}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        "{repo_id}\0{gen}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
         opts.limit,
         opts.skip,
         u8::from(opts.all),
@@ -57,6 +57,7 @@ pub(crate) async fn log_page_cached(
         opts.grep.as_deref().unwrap_or(""),
         opts.author.as_deref().unwrap_or(""),
         opts.until.as_deref().unwrap_or(""),
+        opts.pickaxe.as_deref().unwrap_or(""),
     );
     if let Some(hit) = log_pages_cache()
         .lock()
@@ -113,6 +114,8 @@ pub struct LogOpts {
     /// `max(limit, position of the target + 1)` records; a target that is not
     /// in the walk reads to the end (bounded by the stdout ceiling).
     pub until: Option<String>,
+    /// `-S<text>`: only commits that add or remove that literal text (G-336).
+    pub pickaxe: Option<String>,
 }
 
 /// Blame of a file bigger than this is refused rather than buffered: the
@@ -221,6 +224,7 @@ impl LocalGit {
             && o.path.is_none()
             && o.grep.is_none()
             && o.author.is_none()
+            && o.pickaxe.is_none()
         {
             if let Some(res) = crate::plumbing::log_fast(
                 self.path().to_path_buf(),
@@ -234,10 +238,23 @@ impl LocalGit {
                 return res;
             }
         }
-        let limit_s = o.limit.to_string();
-        let skip_s = o.skip.to_string();
+        // `--follow` stops git pruning the walk by path, so `--skip` would
+        // count every walked commit, not this file's (G-330): read
+        // skip + limit (≤ 10,000) from the tip and drop the first `skip`.
+        let follow_skip = if o.follow && o.until.is_none() {
+            o.skip
+        } else {
+            0
+        };
+        let n = match follow_skip {
+            0 => o.limit,
+            s => o.limit.saturating_add(s).min(10_000),
+        };
+        let limit_s = n.to_string();
+        let skip_s = (o.skip - follow_skip).to_string();
         let grep_arg = o.grep.as_deref().map(|g| format!("--grep={g}"));
         let author_arg = o.author.as_deref().map(|a| format!("--author={a}"));
+        let pickaxe_arg = o.pickaxe.as_deref().map(|p| format!("-S{p}"));
 
         // `--no-show-signature`: `log.showSignature=true` would put gpg output
         // ahead of each record and corrupt the parsed SHAs (see `LocalGit::log`).
@@ -246,10 +263,13 @@ impl LocalGit {
             // The graph path: `--date-order` guarantees no parent is printed
             // before all of its children (clock skew would otherwise open a
             // phantom tip lane). Filtered/path logs keep git's order.
+            // Otto's own refs (Recovery's kept tips, PR review heads) are not
+            // history; `--exclude` applies to the `--all` after it.
+            args.push("--exclude=refs/otto/*");
             args.push("--all");
             args.push("--date-order");
         }
-        if o.limit > 0 && o.until.is_none() {
+        if n > 0 && o.until.is_none() {
             args.push("-n");
             args.push(&limit_s);
         }
@@ -261,6 +281,9 @@ impl LocalGit {
         }
         if let Some(a) = &author_arg {
             args.push(a);
+        }
+        if let Some(p) = &pickaxe_arg {
+            args.push(p);
         }
         if grep_arg.is_some() || author_arg.is_some() {
             args.push("--regexp-ignore-case");
@@ -299,7 +322,10 @@ impl LocalGit {
             self.seed_commit_graph();
         }
         // A 10k-commit page is ~2.5 MB of records — parsed off the workers.
-        crate::local::off_runtime(out.len(), move || crate::parse::parse_log(&out)).await?
+        let mut page =
+            crate::local::off_runtime(out.len(), move || crate::parse::parse_log(&out)).await??;
+        page.drain(..page.len().min(follow_skip as usize));
+        Ok(page)
     }
 
     /// `git blame --porcelain <rev> -- <path>` grouped into runs.
@@ -485,9 +511,64 @@ async fn repo_blame(
     Ok(crate::http::json_off_runtime(resp, est).await?)
 }
 
+/// One commit's full message, author and committer (G-159), read in-process.
+/// `sha` is 4–64 hex chars; anything else is a 400, a miss a 404.
+pub(crate) async fn commit_detail(root: std::path::PathBuf, sha: String) -> Result<CommitDetail> {
+    if !(4..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Invalid(format!("not a commit sha: {sha}")));
+    }
+    crate::local::off_runtime(usize::MAX, move || {
+        let repo = git2::Repository::open(&root)
+            .map_err(|e| Error::Upstream(format!("open git repo: {e}")))?;
+        let c = repo
+            .revparse_single(&sha)
+            .and_then(|o| o.peel_to_commit())
+            .map_err(|_| Error::NotFound(format!("commit {sha}")))?;
+        let msg = String::from_utf8_lossy(c.message_bytes()).into_owned();
+        let (subject, body) = msg.split_once('\n').unwrap_or((msg.as_str(), ""));
+        let when =
+            |t: git2::Time| chrono::DateTime::from_timestamp(t.seconds(), 0).unwrap_or_default();
+        let who = |s: git2::Signature| {
+            let name = String::from_utf8_lossy(s.name_bytes()).into_owned();
+            let email = String::from_utf8_lossy(s.email_bytes()).into_owned();
+            (name, email, when(s.when()))
+        };
+        let (author_name, author_email, author_date) = who(c.author());
+        let (committer_name, committer_email, committer_date) = who(c.committer());
+        Ok(CommitDetail {
+            sha: c.id().to_string(),
+            subject: subject.trim_end().to_string(),
+            body: body.trim().to_string(),
+            author_name,
+            author_email,
+            author_date,
+            committer_name,
+            committer_email,
+            committer_date,
+            parents: c.parent_ids().map(|p| p.to_string()).collect(),
+        })
+    })
+    .await?
+}
+
+async fn repo_commit_detail(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path((id, sha)): Path<(Id, String)>,
+) -> ApiResult<axum::Json<CommitDetail>> {
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
+    Ok(axum::Json(commit_detail(git.repo_path.clone(), sha).await?))
+}
+
 /// Routes owned by this module (merged into `crate::http::router`).
 pub fn router() -> Router<Arc<dyn GitCtx>> {
-    Router::new().route("/repos/{id}/blame", get(repo_blame))
+    Router::new()
+        .route("/repos/{id}/blame", get(repo_blame))
+        .route("/repos/{id}/commits/{sha}", get(repo_commit_detail))
+        .route(
+            "/repos/{id}/file/raw",
+            get(crate::http::file_routes::repo_file_raw),
+        )
 }
 
 /// The validated `until` target: 4–64 hex chars (a sha or a prefix), lower-
@@ -509,7 +590,7 @@ mod tests {
 
     /// Run `git` synchronously for fixture setup.
     fn sh_git(dir: &FsPath, args: &[&str]) {
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .current_dir(dir)
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(args)
@@ -542,6 +623,48 @@ mod tests {
         sh_git(&dir, &["config", "user.name", "Otto Test"]);
         sh_git(&dir, &["config", "commit.gpgsign", "false"]);
         (tmp, dir)
+    }
+
+    #[tokio::test]
+    async fn commit_detail_returns_the_whole_message_and_both_people() {
+        let (_tmp, dir) = repo();
+        let msg = "Subject line\n\nFirst paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n";
+        let out = otto_git_cmd::test_git()
+            .current_dir(&dir)
+            .env("GIT_COMMITTER_NAME", "Rebaser")
+            .env("GIT_COMMITTER_EMAIL", "rebaser@test.local")
+            .args(["commit", "-q", "--allow-empty", "-m", msg])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let d = commit_detail(dir.clone(), "HEAD".into()).await;
+        assert!(matches!(d, Err(Error::Invalid(_))), "only a hex sha: {d:?}");
+        let sha = String::from_utf8(
+            otto_git_cmd::test_git()
+                .current_dir(&dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let d = commit_detail(dir.clone(), sha[..10].to_string())
+            .await
+            .unwrap();
+        assert_eq!(d.sha, sha.trim());
+        assert_eq!(d.subject, "Subject line");
+        assert_eq!(
+            d.body,
+            "First paragraph.\n\nSecond paragraph.\n\nThird paragraph."
+        );
+        assert_eq!(
+            (d.author_name.as_str(), d.author_email.as_str()),
+            ("Otto Test", "otto@test.local")
+        );
+        assert_eq!(d.committer_name, "Rebaser");
+        assert!(d.parents.is_empty());
+        let miss = commit_detail(dir, "deadbeef".into()).await;
+        assert!(matches!(miss, Err(Error::NotFound(_))), "{miss:?}");
     }
 
     /// `--follow` must walk THROUGH a rename: the file's pre-rename commits are
@@ -583,6 +706,118 @@ mod tests {
             ..opts.clone()
         };
         assert_eq!(git.log_with(&no_follow).await.unwrap().len(), 1);
+    }
+
+    /// G-330: with `--follow` git's `--skip` counts every walked commit, not
+    /// the file's — page 2 must continue after page 1, not repeat it.
+    #[tokio::test]
+    async fn log_follow_pages_continue_past_the_first_page() {
+        let (_tmp, dir) = repo();
+        for n in 1..=30 {
+            let file = if [1, 11, 21].contains(&n) {
+                "f.txt"
+            } else {
+                "other.txt"
+            };
+            write(&dir, file, &format!("{n}\n"));
+            sh_git(&dir, &["add", "."]);
+            sh_git(&dir, &["commit", "-q", "-m", &format!("c{n}")]);
+        }
+        let git = LocalGit::new(&dir);
+        let page = |skip| LogOpts {
+            limit: 2,
+            skip,
+            path: Some("f.txt".into()),
+            follow: true,
+            ..Default::default()
+        };
+        let subjects = |v: Vec<CommitInfo>| v.into_iter().map(|c| c.subject).collect::<Vec<_>>();
+        assert_eq!(
+            subjects(git.log_with(&page(0)).await.unwrap()),
+            ["c21", "c11"]
+        );
+        assert_eq!(subjects(git.log_with(&page(2)).await.unwrap()), ["c1"]);
+    }
+
+    /// `pickaxe` (G-336): exactly the commits that add or remove the text.
+    #[tokio::test]
+    async fn log_pickaxe_finds_the_commits_that_add_and_remove_text() {
+        let (_tmp, dir) = repo();
+        write(
+            &dir, "a.txt", "keep
+",
+        );
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "base"]);
+        write(
+            &dir,
+            "a.txt",
+            "keep
+call_foo()
+",
+        );
+        sh_git(&dir, &["commit", "-am", "add the call"]);
+        write(
+            &dir, "b.txt", "other
+",
+        );
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "unrelated"]);
+        write(
+            &dir, "a.txt", "keep
+",
+        );
+        sh_git(&dir, &["commit", "-am", "drop the call"]);
+
+        let git = LocalGit::new(&dir);
+        let found: Vec<String> = git
+            .log_with(&LogOpts {
+                limit: 50,
+                pickaxe: Some("call_foo".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.subject)
+            .collect();
+        assert_eq!(found, ["drop the call", "add the call"]);
+    }
+
+    /// Recovery keeps old tips under refs/otto/ for 30 days; the graph's
+    /// all-branches log must not draw them as live history.
+    #[tokio::test]
+    async fn all_branch_logs_skip_otto_internal_refs() {
+        let (_tmp, dir) = repo();
+        write(&dir, "a.txt", "1\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "base"]);
+        write(&dir, "a.txt", "2\n");
+        sh_git(&dir, &["commit", "-am", "old tip"]);
+        let git = LocalGit::new(&dir);
+        let old = git.rev_parse("HEAD").await.unwrap();
+        sh_git(&dir, &["reset", "-q", "--hard", "HEAD~1"]);
+        sh_git(
+            &dir,
+            &["update-ref", "refs/otto/recovery/reset/1-HEAD", &old],
+        );
+        let all = LogOpts {
+            limit: 50,
+            all: true,
+            ..Default::default()
+        };
+        assert!(!git
+            .log_with(&all)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.sha == old));
+        assert!(!git
+            .log(50, 0, true)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.sha == old));
     }
 
     /// `--grep` / `--author` are literal + case-insensitive, and a value that
@@ -656,7 +891,7 @@ mod tests {
             stream.push('\n');
         }
         stream.push_str("reset refs/heads/old\nfrom :1\n\n");
-        let mut child = std::process::Command::new("git")
+        let mut child = otto_git_cmd::test_git()
             .current_dir(&dir)
             .args(["fast-import", "--quiet"])
             .stdin(std::process::Stdio::piped())
@@ -949,7 +1184,7 @@ mod tests {
         sh_git(&dir, &["add", "."]);
         sh_git(&dir, &["commit", "-m", "custom-ref-only"]);
         let custom_sha = String::from_utf8(
-            std::process::Command::new("git")
+            otto_git_cmd::test_git()
                 .current_dir(&dir)
                 .args(["rev-parse", "HEAD"])
                 .output()
@@ -967,7 +1202,7 @@ mod tests {
         write(&dir, "base.txt", "stashed-edit\n");
         sh_git(&dir, &["stash", "push", "-m", "wip-stash"]);
         let stash_sha = String::from_utf8(
-            std::process::Command::new("git")
+            otto_git_cmd::test_git()
                 .current_dir(&dir)
                 .args(["rev-parse", "refs/stash"])
                 .output()
@@ -994,7 +1229,7 @@ mod tests {
             .await
             .unwrap();
         let cli_raw = String::from_utf8(
-            std::process::Command::new("git")
+            otto_git_cmd::test_git()
                 .current_dir(&dir)
                 .args(["log", "--all", "--date-order", "--format=%H"])
                 .output()

@@ -8,10 +8,11 @@ import type { RuntimeEvent, TurnItem } from '../src/lib/api/types';
 
 // Thread Flows (v0.7.7) + IDE GA. The last test runs against the REAL daemon
 // (no mocks). The others mock the flow API at the route boundary and
-// /ws/events with a mock socket, so nothing launches: the 10
+// /ws/events with a mock socket, so nothing launches: the 11
 // presets & shortcuts on the new-thread stage, creating and editing a custom
 // preset + shortcut, launching a flow by typing its shortcut, and live task /
-// question / finding updates arriving over the socket with no refetch.
+// question / finding updates arriving over the socket with no refetch, a
+// checklist run (a stuck check, decisions, evidence) and the pull request.
 
 const TS = '2026-12-04T08:00:00Z';
 const BUILTINS: [string, string, string, string][] = [
@@ -25,20 +26,28 @@ const BUILTINS: [string, string, string, string][] = [
   ['review-fix-loop', 'Review + Fix Loop', '/fixloop', 'repeat'],
   ['architecture-docs', 'Architecture Docs', '/docs', 'book'],
   ['release-readiness', 'Release Readiness', '/release', 'rocket'],
+  ['moonshot', 'Moonshot', '/moonshot', 'target'],
 ];
 const role = { provider: null, model: null, effort: null };
+// The built-in pipeline: Understand → Blueprint → Build → Verify → Review → Summary.
+const STEPS: [string, string, string][] = [
+  ['plan', 'Plan & Architecture', 'plan'],
+  ['task_list', 'Blueprint', 'task_list'],
+  ['implement', 'Build', 'implement'],
+  ['verify', 'Verify', 'verify_gate'],
+  ['review', 'Review', 'fix_loop'],
+  ['final_summary', 'Summary', 'final_summary'],
+];
 function config() {
   return {
-    steps: [
-      { key: 'plan', title: 'Plan & Architecture', kind: 'plan', enabled: true, skippable: true, delegate_to_ai: false, multi_model: true, budget_secs: 600, description: 'Plan' },
-      { key: 'implement', title: 'Implement', kind: 'implement', enabled: true, skippable: false, delegate_to_ai: false, multi_model: false, budget_secs: 900, description: 'Build' },
-      { key: 'full_review', title: 'Full Review', kind: 'full_review', enabled: true, skippable: true, delegate_to_ai: false, multi_model: false, budget_secs: 600, description: 'Review' },
-    ],
-    roles: Object.fromEntries(['planner', 'plan_reviewer', 'implementer', 'task_reviewer', 'lens_reviewer', 'skeptic', 'fixer', 'summarizer'].map((r) => [r, role])),
+    steps: STEPS.map(([key, title, kind]) => ({ key, title, kind, enabled: true, skippable: kind !== 'final_summary', delegate_to_ai: false, multi_model: kind === 'plan', budget_secs: 0, description: title })),
+    roles: Object.fromEntries(['planner', 'plan_reviewer', 'implementer', 'task_reviewer', 'lens_reviewer', 'skeptic', 'verifier', 'fixer', 'summarizer'].map((r) => [r, role])),
     extra_planners: [], review_lenses: ['correctness', 'security'], max_parallel_agents: 3, max_worktrees: 3, session_mode: 'new',
     review_fix_iterations: 2, delegate_questions_to_ai: false, require_build_gate_before_review: true, delta_only_rereviews: true,
     shared_context_digest: true, enforce_skill_evals: true, use_heavy_lock: true, default_step_budget_secs: 600, max_total_tokens: null,
     min_free_disk_gb: 20, max_ram_percent: 92, read_only: false, capture_before_after: false, skills: [], instructions: '',
+    verify_fix_rounds: 3, pause_after_planning: false, explore_on_miss: false, keep_only_measured_wins: false, min_gain_pct: 5, explore_rounds: 4,
+    checks: [],
   };
 }
 
@@ -56,6 +65,12 @@ interface Mock {
   starts: Record<string, any>[];
   answers: Record<string, any>[];
   snapshotGets: number;
+  /** Fields laid over the mocked run (a finished run, its report). */
+  runPatch: Record<string, unknown>;
+  /** The run's checklist (empty: an older run, or one still planning). */
+  checks: Record<string, unknown>[];
+  /** The run's tasks, when not the one default task. */
+  tasks?: Record<string, unknown>[];
   send(ev: Record<string, unknown>): void;
   workspaceId: string;
 }
@@ -67,20 +82,18 @@ async function setup(page: Page, fixture?: 'inbox' | 'replies'): Promise<Mock> {
   const sockets: { send(d: string): void }[] = [];
   const m: Mock = {
     presets: BUILTINS.map(([id, name, shortcut, icon]) => ({ id, workspace_id: null, name, description: `${name} flow`, category: 'feature', icon, shortcut, builtin: true, config: config(), created_at: TS, updated_at: TS })),
-    creates: [], updates: [], starts: [], answers: [], snapshotGets: 0, workspaceId,
+    creates: [], updates: [], starts: [], answers: [], snapshotGets: 0, runPatch: {}, checks: [], workspaceId,
     send: (ev) => sockets.forEach((s) => s.send(JSON.stringify({ type: 'thread_flow_updated', workspace_id: workspaceId, run_id: 'run1', root_session_id: 'flow-root', ...ev }))),
   };
   await page.routeWebSocket('**/ws/events*', (socket) => { sockets.push(socket); });
   let started = Boolean(fixture);
   const session = { id: 'flow-root', workspace_id: workspaceId, provider: fixture === 'replies' ? 'codex' : 'claude', title: 'Ship the release notes', cwd: '/tmp/flows', status: 'idle', access_mode: 'approval-required', created_by: 'root', created_at: TS, last_active_at: TS, last_sequence: 1, parent_id: null, meta: fixture ? { flow_root: true, flow_preset: 'Ship it', run_id: 'run1' } : {}, model: null };
   const snapshot = () => ({
-    run: { id: 'run1', workspace_id: workspaceId, root_session_id: 'flow-root', preset_id: 'custom-1', preset_name: 'Ship it', title: 'Ship the release notes', prompt: 'build the release notes', cwd: '/tmp/flows', status: fixture === 'inbox' ? 'paused' : 'running', current_step_id: 's2', current_iteration: 0, config: config(), external_links: [], skills: [], instructions: '', metrics: { tokens_in: 1200, tokens_out: 300, tokens_cached: 800, tokens_saved_estimate: 500, lock_wait_secs: 12, heavy_lock_holder: null, heavy_lock_queue_depth: 0, resources: { free_disk_gb: 140, cpu_load_pct: 40, ram_used_pct: 60, warning: null, sampled_at: TS } }, summary_markdown: null, comparison: null, error_message: null, created_by: 'root', created_at: TS, updated_at: TS, finished_at: null },
-    steps: [
-      { id: 's1', run_id: 'run1', step_key: 'plan', title: 'Plan & Architecture', step_order: 1, status: 'completed', delegated_to_ai: false, iteration: 0, budget_secs: 600, active_secs: 60, lock_wait_secs: 0, output_summary: null, started_at: TS, finished_at: TS },
-      { id: 's2', run_id: 'run1', step_key: 'implement', title: 'Implement', step_order: 2, status: 'running', delegated_to_ai: false, iteration: 0, budget_secs: 900, active_secs: 30, lock_wait_secs: 12, output_summary: null, started_at: TS, finished_at: null },
-    ],
-    tasks: [{ id: 't1', run_id: 'run1', seq: 1, title: 'Draft the changelog', description: 'From merged PRs', owned_files: ['docs/CHANGELOG.md'], status: 'pending', assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: null, worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 0, created_at: TS, updated_at: TS }],
-    questions: [], findings: [], agents: [],
+    run: { id: 'run1', workspace_id: workspaceId, root_session_id: 'flow-root', preset_id: 'custom-1', preset_name: 'Ship it', title: 'Ship the release notes', prompt: 'build the release notes', cwd: '/tmp/flows', status: fixture === 'inbox' ? 'paused' : 'running', current_step_id: 's3', current_iteration: 0, config: config(), external_links: [], skills: [], instructions: '', metrics: { tokens_in: 1200, tokens_out: 300, tokens_cached: 800, tokens_saved_estimate: 500, lock_wait_secs: 12, heavy_lock_holder: null, heavy_lock_queue_depth: 0, resources: { free_disk_gb: 140, cpu_load_pct: 40, ram_used_pct: 60, warning: null, sampled_at: TS } }, summary_markdown: null, comparison: null, error_message: null, created_by: 'root', created_at: TS, updated_at: TS, finished_at: null, goal: null, pull_requests: [], ...m.runPatch },
+    // Understand and Blueprint done, Build running, the rest still to come.
+    steps: STEPS.map(([key, title], i) => ({ id: `s${i + 1}`, run_id: 'run1', step_key: key, title, step_order: i + 1, status: i < 2 ? 'completed' : i === 2 ? 'running' : 'pending', delegated_to_ai: false, iteration: 0, budget_secs: 0, active_secs: i <= 2 ? 30 : 0, lock_wait_secs: 0, output_summary: null, started_at: i <= 2 ? TS : null, finished_at: i < 2 ? TS : null })),
+    tasks: m.tasks ?? [{ id: 't1', run_id: 'run1', seq: 1, title: 'Draft the changelog', description: 'From merged PRs', owned_files: ['docs/CHANGELOG.md'], status: 'pending', assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: null, worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 0, created_at: TS, updated_at: TS }],
+    questions: [], findings: [], agents: [], checks: m.checks,
   });
   const json = (r: Route, body: unknown, status = 200) => r.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
   await page.route(/\/api\/v1\/thread-flows\/presets(\?.*)?$/, (r) => {
@@ -193,7 +206,7 @@ test('presets & shortcuts: create + edit a custom preset, launch it by shortcut,
   await expect(page.getByRole('menuitem', { name: /Feature Implementation/ })).toContainText('/feat');
   await page.keyboard.press('Escape');
 
-  // All 10 presets & shortcuts.
+  // All 11 presets & shortcuts.
   await bar.getByTestId('flow-presets-all').click();
   const modal = page.getByTestId('flow-preset-modal');
   await expect(modal).toBeVisible();
@@ -214,11 +227,11 @@ test('presets & shortcuts: create + edit a custom preset, launch it by shortcut,
   await page.getByTestId('flow-edit-advanced').locator('summary').click();
   await page.getByTestId('flow-edit-parallel').fill('5');
   await page.getByTestId('flow-edit-parallel').blur();
-  await page.getByTestId('flow-step-full_review').uncheck();
+  await page.getByTestId('flow-step-review').uncheck();
   await page.getByTestId('flow-preset-save').click();
   await expect.poll(() => m.updates.length).toBe(1);
   expect(m.updates[0].config.max_parallel_agents).toBe(5);
-  expect(m.updates[0].config.steps.find((s: { key: string }) => s.key === 'full_review').enabled).toBe(false);
+  expect(m.updates[0].config.steps.find((s: { key: string }) => s.key === 'review').enabled).toBe(false);
   // Saved (nothing left to discard) before closing.
   await expect(page.getByTestId('flow-preset-use')).toBeVisible();
   await page.keyboard.press('Escape');
@@ -434,8 +447,9 @@ test('a working Flow family rises above Pinned, then a Flow question stays visib
 
   await root.click();
   const thread = page.getByTestId('runtime-thread-flow-root');
-  // A lifecycle notice exists in the snapshot, but no chat messages yet.
-  await expect(thread.getByTestId('thread-flow-inline-monitor').getByTestId('flow-monitor-status')).toHaveText('Paused');
+  // A lifecycle notice exists in the snapshot, but no chat messages yet: the body is the flow's story.
+  await expect(thread.getByTestId('flow-story')).toBeVisible();
+  await expect(page.getByTestId('thread-flow-banner').getByTestId('thread-flow-status')).toHaveText('Paused');
   const ts = '2026-12-04T08:01:00Z';
   for (const id of ['flow-worker', 'waiting-worker']) {
     const event: RuntimeEvent = {
@@ -494,7 +508,427 @@ test('Flow replies show Markdown with raw JSON and copy, and only qualified refe
   await expect(plain.getByRole('heading', { name: 'Tasks' })).toHaveCount(0);
 });
 
-test('real daemon: 10 built-in presets, a custom preset + shortcut and a built-in override persist across reloads, reset and delete', async ({ page }) => {
+test('Summary: Create pull request previews the PR, refuses a file you had edited, then links the PR', async ({ page }) => {
+  const m = await setup(page, 'replies');
+  m.runPatch = { status: 'completed', current_step_id: null, finished_at: TS, goal: 'Release notes for 0.8', summary_markdown: '## Goal\nRelease notes for 0.8.\n\n## What changed\nThe changelog lists every merged PR.' };
+  const preview = {
+    repo_id: 'flow-repo', repository: 'flow-fixture', target_branch: 'main', branch: 'flow/ship-the-release-notes-a1b2c3',
+    commit_message: 'Ship the release notes', title: 'Ship the release notes', description: 'Release notes for 0.8\n\n## What changed\nThe changelog lists every merged PR.',
+    draft: false, files: ['docs/CHANGELOG.md', 'docs/release/0.8.md'], commits_ahead: ['3f2a9c1 Bump version to 0.8'], blocked_files: [] as string[],
+    head: '3f2a9c1e0b7d4a5c6f8e9d0a1b2c3d4e5f6a7b8c', target_missing: false,
+  };
+  const posts: Record<string, any>[] = [];
+  await page.route(/\/api\/v1\/thread-flows\/run1\/pull-request$/, (r) => {
+    const body = r.request().postDataJSON();
+    posts.push(body);
+    if (body.dry_run) {
+      // First a file you had edited, then an unregistered repository, then the real preview.
+      const n = posts.filter((p) => p.dry_run).length;
+      const body = n === 1 ? { ...preview, blocked_files: ['docs/CHANGELOG.md'] } : n === 2 ? { ...preview, repo_id: null, repository: null } : preview;
+      return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+    }
+    return r.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ repo_id: 'flow-repo', number: 42, url: 'https://github.com/otto-fixture/flow-fixture/pull/42', branch: preview.branch, title: body.title, created_at: TS }) });
+  });
+  await page.goto('/#/threads/flow-root');
+  await expect(page.getByTestId('thread-flow-banner')).toBeVisible({ timeout: 45_000 });
+  await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+  const monitor = page.getByTestId('thread-flow-monitor');
+  await expect(monitor.getByTestId('flow-monitor-status')).toHaveText('Completed');
+  await monitor.getByTestId('flow-tab-summary').click();
+  const action = monitor.getByTestId('flow-create-pr');
+  await expect(action).toBeVisible();
+  await shoot(page, 'flow-summary-pr-action');
+
+  // A file you had edited before the run refuses the PR, with the file named.
+  await action.click();
+  const sheet = page.getByTestId('flow-pr-sheet');
+  await expect(sheet.getByTestId('flow-pr-blocked')).toContainText('docs/CHANGELOG.md');
+  await expect(page.getByTestId('flow-pr-create')).toHaveCount(0);
+  await shoot(page, 'flow-pr-blocked');
+  await page.getByText('Close', { exact: true }).click();
+  await expect(sheet).toBeHidden();
+
+  // A repository Otto does not know: a plain line and the changed files.
+  await action.click();
+  await expect(sheet.getByTestId('flow-pr-unregistered')).toContainText('not registered in Otto');
+  await expect(sheet.getByTestId('flow-pr-files')).toContainText('docs/CHANGELOG.md');
+  await expect(page.getByTestId('flow-pr-create')).toHaveCount(0);
+  await shoot(page, 'flow-pr-unregistered');
+  await page.keyboard.press('Escape');
+  await expect(sheet).toBeHidden();
+
+  // The preview: destination, files, the commit that rides along; then create.
+  await action.click();
+  await expect(sheet.getByTestId('flow-pr-destination')).toContainText('flow/ship-the-release-notes-a1b2c3');
+  await expect(sheet.getByTestId('flow-pr-destination')).toContainText('flow-fixture');
+  await expect(sheet.getByTestId('flow-pr-files')).toContainText('docs/release/0.8.md');
+  await expect(sheet.getByTestId('flow-pr-ahead')).toContainText('Bump version to 0.8');
+  await shoot(page, 'flow-pr-preview');
+  await page.getByLabel('Title').fill('Release notes for 0.8');
+  await page.getByTestId('flow-pr-create').click();
+  await expect(sheet).toBeHidden();
+  expect(posts.at(-1)).toMatchObject({ dry_run: false, title: 'Release notes for 0.8', draft: false, head: preview.head });
+  const link = monitor.getByTestId('flow-pr-link');
+  await expect(link).toContainText('#42 Release notes for 0.8');
+  await expect(link).toContainText('flow/ship-the-release-notes-a1b2c3');
+  await expect(action).toHaveCount(0);
+  await shoot(page, 'flow-summary-pr-linked');
+  await page.setViewportSize({ width: 390, height: 900 });
+  await expectNoHorizontalOverflow(page);
+});
+
+test('Summary: a run over two repositories offers one pull request each; one failing leaves the other', async ({ page }) => {
+  const m = await setup(page, 'replies');
+  const repos = ['svc-ledger', 'svc-wallet'];
+  m.runPatch = { status: 'completed', current_step_id: null, finished_at: TS, goal: 'Payouts settle across services', summary_markdown: '## Goal\nPayouts settle across services.', context_digest: { repos: repos.map((folder) => ({ folder, branch: 'main' })) } };
+  m.tasks = repos.map((group, i) => ({
+    id: `t${i + 1}`, run_id: 'run1', seq: i + 1, title: `${group}: settle payouts`, description: '', owned_files: [`${group}/src`], status: 'done',
+    assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: null, worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 0, created_at: TS, updated_at: TS, group,
+  }));
+  const posts: Record<string, any>[] = [];
+  let failOnce = true;
+  await page.route(/\/api\/v1\/thread-flows\/run1\/pull-request$/, (r) => {
+    const body = r.request().postDataJSON();
+    posts.push(body);
+    const repo = body.repo as string;
+    if (body.dry_run) {
+      return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+        repo, repos, repo_id: `id-${repo}`, repository: repo, target_branch: 'main', branch: 'flow/payouts-settle-a1b2c3', commit_message: 'Payouts settle',
+        title: 'Payouts settle', description: 'Payouts settle across services', draft: false, files: [`src/${repo}.rs`], commits_ahead: [], blocked_files: [], head: 'abc', target_missing: false,
+      }) });
+    }
+    if (repo === 'svc-ledger' && failOnce) {
+      failOnce = false;
+      return r.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: 'the forge is down' }) });
+    }
+    return r.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ repo, repo_id: `id-${repo}`, number: repo === 'svc-ledger' ? 12 : 7, url: `https://forge.invalid/${repo}/pull/1`, branch: 'flow/payouts-settle-a1b2c3', title: body.title, created_at: TS }) });
+  });
+  await page.goto('/#/threads/flow-root');
+  await expect(page.getByTestId('thread-flow-banner')).toBeVisible({ timeout: 45_000 });
+  await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+  const monitor = page.getByTestId('thread-flow-monitor');
+  await monitor.getByTestId('flow-tab-summary').click();
+  const rows = monitor.getByTestId('flow-pr-repo');
+  await expect(rows).toHaveText([/^svc-ledger\s*Create pull request/, /^svc-wallet\s*Create pull request/]);
+  await shoot(page, 'flow-summary-prs-by-repo');
+
+  // The ledger's pull request fails to open; its row still offers it.
+  await rows.nth(0).getByTestId('flow-create-pr').click();
+  const sheet = page.getByTestId('flow-pr-sheet');
+  await expect(sheet.getByTestId('flow-pr-files')).toContainText('src/svc-ledger.rs');
+  await expect(page.getByText('Create pull request · svc-ledger')).toBeVisible();
+  await shoot(page, 'flow-pr-preview-repo');
+  await page.getByTestId('flow-pr-create').click();
+  await expect(sheet).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(rows.nth(0).getByTestId('flow-create-pr')).toBeVisible();
+
+  // The wallet's opens; then the ledger's retry does.
+  await rows.nth(1).getByTestId('flow-create-pr').click();
+  await expect(sheet.getByTestId('flow-pr-files')).toContainText('src/svc-wallet.rs');
+  await page.getByTestId('flow-pr-create').click();
+  await expect(sheet).toBeHidden();
+  await expect(rows.nth(1)).toContainText('#7 Payouts settle');
+  await expect(rows.nth(0).getByTestId('flow-create-pr')).toBeVisible();
+  await rows.nth(0).getByTestId('flow-create-pr').click();
+  await page.getByTestId('flow-pr-create').click();
+  await expect(sheet).toBeHidden();
+  await expect(rows.nth(0)).toContainText('#12 Payouts settle');
+  expect(posts.filter((p) => !p.dry_run).map((p) => p.repo)).toEqual(['svc-ledger', 'svc-wallet', 'svc-ledger']);
+  await shoot(page, 'flow-summary-prs-linked');
+  await page.setViewportSize({ width: 390, height: 900 });
+  await expectNoHorizontalOverflow(page);
+  await shoot(page, 'flow-summary-prs-390');
+});
+
+test('Summary: a page open since before the repositories were found refetches and offers one pull request each', async ({ page }) => {
+  const m = await setup(page, 'replies');
+  const repos = ['svc-ledger', 'svc-wallet'];
+  m.tasks = repos.map((group, i) => ({
+    id: `t${i + 1}`, run_id: 'run1', seq: i + 1, title: `${group}: settle payouts`, description: '', owned_files: [`${group}/src`], status: 'done',
+    assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: null, worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 0, created_at: TS, updated_at: TS, group,
+  }));
+  await page.goto('/#/threads/flow-root');
+  await expect(page.getByTestId('thread-flow-banner')).toBeVisible({ timeout: 45_000 });
+  await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+  const monitor = page.getByTestId('thread-flow-monitor');
+  await monitor.getByTestId('flow-tab-summary').click();
+  await expect(monitor.getByTestId('flow-summary')).toBeVisible();
+  const rows = monitor.getByTestId('flow-pr-repo');
+  await expect(rows).toHaveCount(0);
+  const gets = m.snapshotGets;
+
+  // The digest lands: its run event leaves the digest out and asks for a refetch.
+  m.runPatch = { context_digest: { repos: repos.map((folder) => ({ folder, branch: 'main' })) } };
+  m.send({ kind: 'run', payload: { id: 'run1', status: 'running', updated_at: '2026-12-04T08:01:00Z', _clipped: true } });
+  await expect(rows).toHaveText([/^svc-ledger\s*Pull request once the flow finishes/, /^svc-wallet\s*Pull request once the flow finishes/]);
+  expect(m.snapshotGets).toBe(gets + 1);
+
+  // The run finishes: a plain header, and each repository offers its own pull request.
+  m.send({ kind: 'run', payload: { id: 'run1', status: 'completed', current_step_id: null, finished_at: TS, updated_at: '2026-12-04T08:02:00Z' } });
+  await expect(rows).toHaveText([/^svc-ledger\s*Create pull request/, /^svc-wallet\s*Create pull request/]);
+  await expect(monitor.getByTestId('flow-create-pr')).toHaveCount(2);
+  expect(m.snapshotGets).toBe(gets + 1);
+});
+
+/** A check row as the daemon sends it. */
+function check(id: string, seq: number, fields: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id, run_id: 'run1', seq, title: id, detail: '', kind: 'command', priority: 'medium', command: null, how: '', expect: '', metric: null,
+    source: 'plan', task_ids: ['t1'], status: 'pending', attempts: 0, rounds_allowed: 3, preexisting: false, evidence: [], triage: null, decision: null,
+    created_at: TS, updated_at: TS, ...fields,
+  };
+}
+const evidence = (fields: Record<string, unknown>) => ({ round: 1, kind: 'command', passed: false, summary: '', command: null, exit_code: null, output_tail: '', value: null, files: [], session_id: null, at: TS, ...fields });
+// A 4×3 red PNG: the screenshot a ui check's verifier captured.
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGO4YGAARww4OQAdlg5BDW5a6gAAAABJRU5ErkJggg==', 'base64');
+
+test('Checklist: a stuck check waits for a decision, evidence opens, checks change live, then the PR preview', async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const m = await setup(page, 'replies');
+  m.runPatch = { status: 'waiting_input', current_step_id: 's4', goal: 'Release notes for 0.8 render on the release page' };
+  m.checks = [
+    check('c1', 1, {
+      title: 'p95 of GET /notes at or under 40 ms', kind: 'metric', priority: 'high', command: 'npm run bench', status: 'needs_decision', attempts: 3,
+      metric: { name: 'p95_ms', baseline: 90, target: 40, unit: 'ms', direction: 'lower', best: 61 },
+      evidence: [evidence({ round: 3, kind: 'metric', summary: 'p95_ms=61', command: 'npm run bench', exit_code: 0, output_tail: 'OTTO_METRIC p95_ms=61', value: 61 })],
+      triage: { why: 'The remaining time is one synchronous ledger read.', to_fix: 'Move the read behind the cache', effort: 'large', risk: 'medium' },
+    }),
+    check('c2', 2, {
+      title: 'The release page shows the 0.8 notes', kind: 'ui', status: 'failed', attempts: 1, how: 'npm run e2e -- release-page',
+      evidence: [evidence({ kind: 'image', summary: 'The 0.8 heading is missing', files: ['release-page.png'] })],
+    }),
+    check('c3', 3, { title: 'npm test passes', priority: 'high', command: 'npm test', status: 'passed', attempts: 1, evidence: [evidence({ passed: true, summary: 'exit 0', command: 'npm test', exit_code: 0, output_tail: '42 passing' })] }),
+    check('c4', 4, { title: 'The notes read well', kind: 'human', priority: 'low', how: 'Read docs/release/0.8.md' }),
+    check('c5', 5, { title: 'Bundle stays under 400 KB', kind: 'inspect', priority: 'low', status: 'not_relevant' }),
+  ];
+  const patches: Record<string, any>[] = [];
+  const posts: Record<string, any>[] = [];
+  const files: string[] = [];
+  await page.route(/\/api\/v1\/thread-flows\/run1\/checks(\/[^/]+)?$/, (r) => {
+    const body = r.request().postDataJSON();
+    const id = /checks\/([^/]+)$/.exec(r.request().url())?.[1];
+    if (!id) {
+      posts.push(body);
+      return r.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(check('c6', 6, { ...body, source: 'user', task_ids: [] })) });
+    }
+    patches.push({ id, ...body });
+    const row = m.checks.find((c) => c.id === id)!;
+    const next = body.decision === 'fix' ? { status: 'failed', rounds_allowed: 6 } : body.decision === 'passed' ? { status: 'passed' } : {};
+    return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ...row, ...next, decision: { decision: body.decision, note: '', by: 'root', at: TS } }) });
+  });
+  await page.route(/\/api\/v1\/thread-flows\/run1\/checks\/[^/]+\/evidence\//, (r) => {
+    files.push(new URL(r.request().url()).pathname);
+    return r.fulfill({ status: 200, contentType: 'image/png', body: PNG });
+  });
+
+  await page.goto('/#/threads/flow-root');
+  const banner = page.getByTestId('thread-flow-banner');
+  await expect(banner).toBeVisible({ timeout: 45_000 });
+  await expect(page.getByTestId('thread-flow-counts')).toHaveText(/1\/5 checks passed · \d+\/\d+ tasks done/);
+  // One alert for the stuck check and the unanswered human check; it lands on the checklist.
+  await expect(page.getByTestId('thread-flow-questions-alert')).toContainText('2');
+  // A live run with checks opens on its Checklist.
+  await banner.getByRole('button', { name: 'Monitor' }).click();
+  const monitor = page.getByTestId('thread-flow-monitor');
+  const list = monitor.getByTestId('flow-checklist');
+  await expect(list).toContainText('Release notes for 0.8 render on the release page');
+  await expect(monitor.getByTestId('flow-tab-checklist')).toContainText('2 need you');
+  await expect(list.getByTestId('flow-checklist-counts')).toContainText('1 of 5 passed · 1 failing');
+
+  // The stuck check: its measurement, why it is stuck and what fixing it costs.
+  const stuck = list.getByTestId('flow-check-c1');
+  await expect(stuck).toHaveAttribute('data-status', 'needs_decision');
+  await expect(list.getByTestId('flow-check-line-c1')).toHaveText('61ms after 3 rounds');
+  await expect(stuck).toContainText('one synchronous ledger read');
+  await expect(stuck).toContainText('effort large · risk medium');
+  await expect(list.getByTestId('flow-check-c2')).toContainText('Round 1 of 3');
+  await shoot(page, 'flow-checklist-needs-you');
+
+  // Decide: Fix it grants another set of rounds; the human check is passed by you.
+  await list.getByTestId('flow-check-fix-c1').click();
+  await expect(stuck).toHaveAttribute('data-status', 'failed');
+  await expect(stuck).toContainText('Round 3 of 6');
+  await expect(list.getByTestId('flow-checklist-counts')).toContainText('1 of 5 passed · 2 failing');
+  await list.getByTestId('flow-check-pass-c4').click();
+  await expect(list.getByTestId('flow-check-c4')).toHaveAttribute('data-status', 'passed');
+  expect(patches).toEqual([{ id: 'c1', decision: 'fix' }, { id: 'c4', decision: 'passed' }]);
+  await expect(page.getByTestId('thread-flow-questions-alert')).toBeHidden();
+  await expect(monitor.getByTestId('flow-tab-checklist')).toContainText('2/5');
+
+  // Evidence: the screenshot the verifier captured, fetched with auth, opens large.
+  await list.getByTestId('flow-check-c2').locator('.fcl-toggle').click();
+  const thumb = list.getByTestId('flow-check-c2').getByRole('img', { name: 'release-page.png' });
+  await expect.poll(() => thumb.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(4);
+  expect(files).toEqual(['/api/v1/thread-flows/run1/checks/c2/evidence/1/release-page.png']);
+  await shoot(page, 'flow-checklist-evidence');
+  await thumb.click();
+  await expect(page.getByTestId('image-lightbox')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('image-lightbox')).toBeHidden();
+
+  // Add a check of your own.
+  await list.getByTestId('flow-check-add').click();
+  await page.getByTestId('flow-check-form-title').fill('The changelog links every PR');
+  await page.getByTestId('flow-check-form-save').click();
+  await expect(list.getByTestId('flow-check-c6')).toContainText('The changelog links every PR');
+  expect(posts[0]).toMatchObject({ title: 'The changelog links every PR', kind: 'command', priority: 'medium' });
+
+  // A verification round lands over the socket: the failing ui check passes.
+  m.send({ kind: 'check', payload: { ...m.checks[1], status: 'passed', attempts: 2, evidence: [evidence({ round: 2, kind: 'image', passed: true, summary: '2 images', files: ['release-page.png'] })] } });
+  await expect(list.getByTestId('flow-check-c2')).toHaveAttribute('data-status', 'passed');
+  await expect(list.getByTestId('flow-checklist-counts')).toContainText('3 of 6 passed · 1 failing');
+
+  // Long lists scroll inside the tab; a narrow inspector wraps instead of clipping.
+  await page.setViewportSize({ width: 820, height: 900 });
+  await expectNoHorizontalOverflow(page);
+  await shoot(page, 'flow-checklist-820');
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  // The run finishes: Summary offers the pull request, previewed before anything is sent.
+  await page.route(/\/api\/v1\/thread-flows\/run1\/pull-request$/, (r) => r.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ repo_id: 'flow-repo', repository: 'flow-fixture', target_branch: 'main', branch: 'flow/ship-the-release-notes-a1b2c3', commit_message: 'Ship the release notes', title: 'Ship the release notes', description: 'Release notes for 0.8', draft: false, files: ['docs/CHANGELOG.md'], commits_ahead: [], blocked_files: [] }),
+  }));
+  m.send({ kind: 'summary', payload: { summary_markdown: '## Checklist\n5 of 6 passed.', comparison: null } });
+  m.send({ kind: 'run', payload: { status: 'completed', current_step_id: null, finished_at: TS } });
+  await expect(monitor.getByTestId('flow-monitor-status')).toHaveText('Completed');
+  await expect(list.getByTestId('flow-check-add')).toHaveCount(0);
+  await monitor.getByTestId('flow-tab-summary').click();
+  await monitor.getByTestId('flow-create-pr').click();
+  const sheet = page.getByTestId('flow-pr-sheet');
+  await expect(sheet.getByTestId('flow-pr-destination')).toContainText('flow/ship-the-release-notes-a1b2c3');
+  await expect(sheet.getByTestId('flow-pr-files')).toContainText('docs/CHANGELOG.md');
+  await shoot(page, 'flow-checklist-pr-preview');
+  await page.keyboard.press('Escape');
+  await expect(sheet).toBeHidden();
+  expect(errors, 'no page errors').toEqual([]);
+});
+
+test('Checklist: 64 checks by task group with the ladder mix and one filter; Tasks by group', async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const m = await setup(page, 'replies');
+  m.runPatch = { status: 'running', current_step_id: 's4', goal: 'Payouts settle across four services' };
+  const services = ['api', 'ledger', 'notifier', 'wallet'];
+  m.tasks = services.flatMap((group, g) => [0, 1].map((k) => ({
+    id: `t${g * 2 + k + 1}`, run_id: 'run1', seq: g * 2 + k + 1, title: `${group}: part ${k + 1}`, description: '', owned_files: [`${group}/${k}`], status: g === 1 ? 'done' : 'in_progress',
+    assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: null, worktree_path: null, required_skills: [], skill_checks: [], review_notes: null, fix_attempts: 0, tokens_used: 0, created_at: TS, updated_at: TS, group,
+  })));
+  const methods = ['test', 'test', 'test', 'static', 'test', 'runtime', 'judgment', 'test'];
+  m.checks = Array.from({ length: 64 }, (_, i) => {
+    const task = i < 56 ? `t${(i % 8) + 1}` : null;
+    const ledger = task === 't3' || task === 't4';
+    const status = ledger ? 'passed' : i % 9 === 0 ? 'failed' : i % 4 === 0 ? 'passed' : 'pending';
+    return check(`c${i + 1}`, i + 1, {
+      title: `Check ${i + 1}: ${i % 5 === 0 ? 'the settlement batch stays idempotent when the same payout arrives twice' : 'behaves'}`,
+      command: 'npm test', method: methods[i % 8], priority: i % 7 === 0 ? 'high' : 'medium', status,
+      task_ids: task ? [task] : i < 60 ? ['t1', 't7'] : [],
+      evidence: status === 'pending' ? [] : [evidence({ round: 0, passed: status === 'passed', summary: status === 'passed' ? 'The command passed.' : 'The command failed with exit 1.', command: 'npm test', exit_code: status === 'passed' ? 0 : 1 })],
+    });
+  });
+  await page.goto('/#/threads/flow-root');
+  const banner = page.getByTestId('thread-flow-banner');
+  await expect(banner).toBeVisible({ timeout: 45_000 });
+  await banner.getByRole('button', { name: 'Monitor' }).click();
+  const monitor = page.getByTestId('thread-flow-monitor');
+  const list = monitor.getByTestId('flow-checklist');
+  await expect(list.getByTestId('flow-checklist-mix')).toHaveText('64 checks · 8 static · 40 tests · 8 runtime · 8 judgment');
+  const groups = list.getByTestId('flow-check-group');
+  await expect(groups).toHaveCount(5);
+  await expect(groups.locator('summary')).toHaveText([/^api/, /^ledger 14 of 14 passed/, /^notifier/, /^wallet/, /^Whole change/]);
+  // Every check of ledger passed: the group starts collapsed; Enter opens it.
+  await expect(groups.nth(1)).not.toHaveAttribute('open', '');
+  await expect(groups.nth(0)).toHaveAttribute('open', '');
+  await groups.nth(1).locator('summary').focus();
+  await page.keyboard.press('Enter');
+  await expect(groups.nth(1)).toHaveAttribute('open', '');
+  // The ladder rung on each row; a task's own verification is labelled as such.
+  await expect(list.getByTestId('flow-check-c4').locator('.fcl-rung')).toHaveText('Static');
+  await list.getByTestId('flow-check-c10').locator('.fcl-toggle').click();
+  await expect(list.getByTestId('flow-check-c10')).toContainText('Task check · The command failed with exit 1.');
+  await shoot(page, 'flow-checklist-groups');
+  // One filter: failing only.
+  await list.getByTestId('flow-check-filter').selectOption('failing');
+  await expect(list.locator('.fcl-row')).toHaveCount(m.checks.filter((c) => c.status === 'failed').length);
+  await shoot(page, 'flow-checklist-groups-failing');
+  await list.getByTestId('flow-check-filter').selectOption('');
+  // Tasks: by group, each with its checks' state.
+  await monitor.getByTestId('flow-tab-tasks').click();
+  const taskGroups = monitor.getByTestId('flow-task-group');
+  await expect(taskGroups).toHaveCount(4);
+  await expect(taskGroups.nth(1).locator('h4')).toHaveText(/ledger\s+2/);
+  await expect(monitor.getByTestId('flow-task-checks-t3')).toHaveText('7 of 7 checks passed');
+  await expect(monitor.getByTestId('flow-task-checks-t1')).toContainText('failing');
+  await shoot(page, 'flow-tasks-groups');
+  // 390 px: nothing spills sideways.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+  await expect(page.getByTestId('flow-task-group')).toHaveCount(4);
+  await expectNoHorizontalOverflow(page);
+  await shoot(page, 'flow-tasks-groups-390');
+  await page.getByTestId('flow-tab-checklist').click();
+  await expect(page.getByTestId('flow-checklist').getByTestId('flow-check-group')).toHaveCount(5);
+  await expectNoHorizontalOverflow(page);
+  await shoot(page, 'flow-checklist-groups-390');
+  expect(errors).toEqual([]);
+});
+
+test('Checklist: an api check shows the daemon\'s API client run, step by step, and opens its automation', async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const m = await setup(page, 'replies');
+  m.runPatch = { status: 'running', current_step_id: 's4', goal: 'The notes API serves the 0.8 notes' };
+  const steps = [
+    { name: 'health', method: 'GET', url: 'http://127.0.0.1:8080/health', status: 200, duration_ms: 4, ok: true, assertions: [{ desc: 'status eq 200', passed: true }], response_excerpt: '{"ok":true}', error: null },
+    { name: 'notes', method: 'GET', url: 'http://127.0.0.1:8080/notes/0.8', status: 200, duration_ms: 31, ok: false,
+      assertions: [{ desc: 'status eq 200', passed: true }, { desc: '$.title eq "0.8"', passed: false }], response_excerpt: '{"title":"0.7","items":[]}', error: null },
+  ];
+  m.checks = [
+    check('c1', 1, {
+      title: 'GET /notes/0.8 returns the 0.8 notes', kind: 'api', priority: 'high', status: 'failed', attempts: 1, how: 'npm start, port 8080',
+      requests: [{ name: 'health', url: '{{base_url}}/health' }, { name: 'notes', method: 'GET', url: '{{base_url}}/notes/0.8' }],
+      evidence: [evidence({ kind: 'http', summary: 'Failed: notes.', session_id: null, api: { automation_id: 'auto1', run_id: 'run9', passed: false, session_id: 's1', at: TS, steps } })],
+    }),
+  ];
+  await page.goto('/#/threads/flow-root');
+  const banner = page.getByTestId('thread-flow-banner');
+  await expect(banner).toBeVisible({ timeout: 45_000 });
+  await banner.getByRole('button', { name: 'Monitor' }).click();
+  const list = page.getByTestId('thread-flow-monitor').getByTestId('flow-checklist');
+  const row = list.getByTestId('flow-check-c1');
+  await row.locator('.fcl-toggle').click();
+  await expect(row).toContainText('Requests GET {{base_url}}/health · GET {{base_url}}/notes/0.8');
+  const run = row.getByTestId('flow-api-steps');
+  await expect(run.locator('li')).toHaveCount(2);
+  await expect(run.locator('li').nth(1)).toContainText('GET http://127.0.0.1:8080/notes/0.8 · 200 · 31 ms');
+  await expect(run.locator('li').nth(1)).toContainText('$.title eq "0.8"');
+  await expect(run.locator('li').nth(1)).toContainText('{"title":"0.7","items":[]}');
+  await shoot(page, 'flow-checklist-api-run');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+  const narrow = page.getByTestId('flow-checklist').getByTestId('flow-check-c1');
+  if (!(await narrow.getByTestId('flow-api-steps').isVisible())) await narrow.locator('.fcl-toggle').click();
+  await narrow.getByTestId('flow-api-steps').scrollIntoViewIfNeeded();
+  await expect(narrow.getByTestId('flow-api-steps')).toBeVisible();
+  expect(await narrow.getByTestId('flow-api-steps').evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await shoot(page, 'flow-checklist-api-run-narrow');
+  // Keyboard: the link is reachable and opens the automation in the API client.
+  const open = narrow.getByTestId('flow-api-open');
+  await open.focus();
+  await expect(open).toBeFocused();
+  await expect(open).toHaveAttribute('href', '#/api/automation/auto1');
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/#\/api\/automation\/auto1/);
+  expect(errors).toEqual([]);
+});
+
+test('real daemon: 11 built-in presets, a custom preset + shortcut and a built-in override persist across reloads, reset and delete', async ({ page }) => {
   test.setTimeout(180_000);
   const { ctx, base } = await apiCtx();
   // A git repo, like a real project (a plain folder fails the stage's repo detection).

@@ -38,7 +38,6 @@
   import PrMergeModal from './PrMergeModal.svelte';
   import PrRequestChanges from './PrRequestChanges.svelte';
   import { checkoutPrBranch } from './pr-checkout-run';
-  import { strategyMenuLabel } from './pr-merge-strategy';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import { invalidatePr, prCommitsCache, prDetailCache, prKey } from './pr-cache';
@@ -47,7 +46,7 @@
   import PrAvatar from './PrAvatar.svelte';
   import PrHeadPill from './PrHeadPill.svelte';
   import { headMoved, headMovedLabel, newCommitCount } from './pr-head-follow';
-  import { pickLabel, pickTarget, rememberReviewedHead, reviewedHead, sinceReviewItems, sinceReviewPick } from './pr-since-review';
+  import { pickLabel, pickTarget, pinQuery, rememberReviewedHead, reviewedHead, sinceReviewItems, sinceReviewPick } from './pr-since-review';
   import { withComment } from './pr-comments';
   import { handleEditKeydown, isCompactPrHeaderTab, prCloseLabels, type PrTabId } from './gitUiHelpers';
   import { createPrAiOverlay } from './prAiOverlay.svelte';
@@ -141,7 +140,8 @@
   let requestChangesBody = $state(untrack(() => initialDraft?.requestChangesBody ?? ''));
   const hasUnsavedDraft = (): boolean => (editMode && (!pr || editTitle !== pr.title || editDesc !== pr.description_md)) || newComment.trim() !== '' || requestChangesBody.trim() !== '';
   $effect(() => guardUnsaved(hasUnsavedDraft, { what: `pull request #${number}` }));
-  $effect(() => { ondraft?.(hasUnsavedDraft() ? { editMode, editTitle, editDesc, newComment, showRequestChanges, requestChangesBody } : null); });
+  // untrack: the host's setDraft reads its own draft map; tracking it looped the effect.
+  $effect(() => { const d = hasUnsavedDraft() ? { editMode, editTitle, editDesc, newComment, showRequestChanges, requestChangesBody } : null; untrack(() => ondraft?.(d)); });
 
   const inlineComments = $derived.by(() => (pr?.comments ?? []).filter((c) => c.path !== null));
   const generalComments = $derived.by(() => (pr?.comments ?? []).filter((c) => c.path === null));
@@ -401,7 +401,7 @@
     path?: string,
     line?: number,
     inReplyTo?: string,
-    anchor?: { side: 'old' | 'new'; oldLine: number | null },
+    anchor?: { side: 'old' | 'new'; oldLine: number | null; oldPath?: string | null },
   ): Promise<void> {
     const rid = repoId;
     const num = number;
@@ -409,6 +409,7 @@
     if (path && line != null) {
       req.side = anchor?.side ?? 'new';
       req.old_line = anchor?.oldLine ?? null;
+      if (anchor?.oldPath) req.old_path = anchor.oldPath;
       if (diffHead) req.commit_id = diffHead;
     }
     invalidatePr(rid, num);
@@ -495,7 +496,7 @@
     busy = kind;
     try {
       invalidatePr(repoId, number);
-      await api.post(`/repos/${repoId}/prs/${number}/${kind}`);
+      await api.post(`/repos/${repoId}/prs/${number}/${kind}${approve ? pinQuery(diffHead || pr?.head_sha) : ''}`);
       if (approve) { rememberReviewedHead(repoId, number, diffHead || pr?.head_sha || ''); reviewReconciler.note(repoId, number, 'approved'); }
       if (disposed) return;
       toasts.success(`PR ${approve ? 'approved' : closeCopy.toastDone}`, `#${number}`);
@@ -571,20 +572,18 @@
       { label: 'Fix findings with the agent…', icon: 'zap', hint: 'agent', disabled: !open, action: () => openAgent('fix') },
       { label: 'Tell the author on Slack…', icon: 'send', action: () => pr && openReviewDoneSlack(pr, repoSlug) },
       { separator: true },
-      ...(['merge', 'squash', 'rebase'] as const).map((st, i): MenuItem => ({
-        label: strategyMenuLabel(prRepo?.provider, st), icon: 'merge', disabled: !open,
-        hint: i === 0 && open ? (status?.blocked ?? undefined) : undefined, title: status?.blocked ?? undefined, action: () => openMerge(st),
-      })),
+      // One Merge: the dialog picks the strategy (last used in this repo);
+      // Edit sits beside the title; the copies share one flyout (G-375).
+      { label: 'Merge', icon: 'merge', disabled: !open, hint: open ? (status?.blocked ?? undefined) : undefined, title: status?.blocked ?? undefined, action: () => openMerge() },
       { separator: true },
-      { label: 'Copy checkout command', icon: 'copy', action: () => void copyWithToast(checkoutCmd, 'Checkout command') },
-      { label: 'Copy branch name', icon: 'copy', action: () => void copyWithToast(pr?.source_branch ?? '', 'Branch name') },
+      { label: 'Copy', icon: 'copy', children: [
+        { label: 'Checkout command', icon: 'copy', action: () => void copyWithToast(checkoutCmd, 'Checkout command') },
+        { label: 'Branch name', icon: 'copy', action: () => void copyWithToast(pr?.source_branch ?? '', 'Branch name') },
+        { label: 'Link', icon: 'link', action: () => void copyWithToast(pr?.url ?? '', 'Link') },
+        { label: 'PR number', icon: 'copy', action: () => void copyWithToast(`#${pr?.number}`, 'PR number') },
+      ] },
       ...(previewUrls.length > 0 ? [{ label: 'Preview in Browser', icon: 'globe', action: () => openPreview(e) } as MenuItem] : []),
-      { separator: true },
-      { label: 'Edit title and description', icon: 'edit', action: startEdit },
-      { separator: true },
       { label: `Open on ${providerName}`, icon: 'external', action: () => openExternal(pr?.url) },
-      { label: 'Copy link', icon: 'link', action: () => void copyWithToast(pr?.url ?? '', 'Link') },
-      { label: 'Copy PR number', icon: 'copy', action: () => void copyWithToast(`#${pr?.number}`, 'PR number') },
     ];
     if (open) {
       items.push({ separator: true }, { label: closeCopy.menu, icon: 'x', danger: true, action: () => void action('decline') });

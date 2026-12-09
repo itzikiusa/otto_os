@@ -245,6 +245,9 @@ struct NewSavedQueryReq {
     connection_id: Option<Id>,
     name: String,
     statement: String,
+    /// The visual builder's canvas, stored as opaque JSON (C-489).
+    #[serde(default)]
+    builder: Option<Value>,
 }
 
 /// Partial update for a saved query: rename, re-statement, or both. Absent fields
@@ -255,6 +258,8 @@ struct UpdateSavedQueryReq {
     name: Option<String>,
     #[serde(default)]
     statement: Option<String>,
+    #[serde(default)]
+    builder: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -326,6 +331,7 @@ pub fn api_router(ctx: Arc<dyn DbViewerCtx>) -> Router {
         .route("/connections/{id}/db/search-objects", post(search_objects))
         .route("/connections/{id}/db/object", post(object_detail))
         .route("/connections/{id}/db/schema-graph", post(schema_graph))
+        .route("/connections/{id}/db/schema-context", get(schema_context))
         .route("/connections/{id}/db/query", post(run_query))
         .route("/connections/{id}/db/query-plan", post(query_plan))
         .route("/connections/{id}/db/mcp-query", post(mcp_query))
@@ -346,6 +352,7 @@ pub fn api_router(ctx: Arc<dyn DbViewerCtx>) -> Router {
             "/connections/{id}/db/import-upload",
             post(import_upload).layer(axum::extract::DefaultBodyLimit::disable()),
         )
+        .route("/connections/{id}/db/import-preview", post(import_preview))
         .route("/connections/{id}/db/nl-to-sql", post(nl_to_sql))
         .route("/connections/{id}/db/history", get(history))
         .route("/connections/{id}/db/history/{entry}", get(history_entry))
@@ -780,6 +787,19 @@ async fn search_objects(
     Ok(Json(ctx.db().search_objects(&id, &user.id, &req).await?).into_response())
 }
 
+/// An agent's object detail lands in a transcript, so its real data (the
+/// Mongo sample document, the Redis value preview in `extra`) is masked as
+/// agent query rows are; a person sees it raw.
+fn mask_for_agent(
+    mut detail: crate::types::ObjectDetail,
+    agent: bool,
+) -> crate::types::ObjectDetail {
+    if agent {
+        detail.extra = otto_core::redact::redact_data_json(&detail.extra).value;
+    }
+    detail
+}
+
 async fn object_detail(
     State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -852,7 +872,7 @@ async fn object_detail(
                 )
                 .await;
             }
-            Ok(Json(detail).into_response())
+            Ok(Json(mask_for_agent(detail, track)).into_response())
         }
         Err(e) => {
             if let Some((aid, started)) = activity_id {
@@ -898,6 +918,28 @@ async fn schema_graph(
             .await?,
     )
     .into_response())
+}
+
+#[derive(Deserialize)]
+struct SchemaContextQuery {
+    node: Option<String>,
+}
+
+/// One-call markdown schema of a database — tables, columns, keys, foreign
+/// keys — for agents (C-612). Gated at `Viewer` like the graph above.
+async fn schema_context(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Query(q): Query<SchemaContextQuery>,
+) -> ApiResult<Response> {
+    let conn = ctx.db().get_connection(&id).await?;
+    check_conn_role(&ctx, &user, &conn, WorkspaceRole::Viewer).await?;
+    let markdown = ctx
+        .db()
+        .schema_context(&id, &user.id, q.node.as_deref())
+        .await?;
+    Ok(Json(serde_json::json!({ "markdown": markdown })).into_response())
 }
 
 async fn run_query(
@@ -1103,6 +1145,37 @@ struct McpQueryReq {
     node: Option<String>,
 }
 
+/// JSON budget of one agent query response, well under the MCP bridge's
+/// 1 MiB body cap (crates/ottod/src/mcp_tools.rs `MAX_BODY_BYTES`), which
+/// otherwise rejects a wide result outright.
+const MCP_RESULT_BYTES: usize = 256 * 1024;
+
+/// Drop the rows past [`MCP_RESULT_BYTES`] (shared by every result set),
+/// flagged `truncated_reason: bytes` with what to do about it.
+fn fit_agent_budget(res: &mut crate::types::QueryResult) {
+    fn cut(set: &mut crate::types::QueryResult, budget: &mut crate::types::ByteBudget) {
+        let total = set.rows.len();
+        let keep = set
+            .rows
+            .iter()
+            .take_while(|row| budget.charge_row(serde_json::to_string(row).map_or(0, |s| s.len())))
+            .count();
+        if keep < total {
+            set.rows.truncate(keep);
+            set.truncated = true;
+            set.truncated_reason = Some(crate::types::TruncatedReason::Bytes);
+            set.message.get_or_insert_with(|| {
+                format!("Showing {keep} of {total} rows (response size limit): select fewer columns or add LIMIT.")
+            });
+        }
+    }
+    let mut budget = crate::types::ByteBudget::new(MCP_RESULT_BYTES);
+    cut(res, &mut budget);
+    for set in &mut res.more_results {
+        cut(set, &mut budget);
+    }
+}
+
 /// Read-only DB query for an agent over MCP (used by `ottod mcp-tools`). Gated at
 /// `Viewer` (read-only; global connections: root only). Writes/DDL are refused by
 /// [`DbViewerService::run_read_only`] **before** any driver call, independent of
@@ -1145,7 +1218,8 @@ async fn mcp_query(
         ..Default::default()
     };
     match ctx.db().run_read_only(&id, &user.id, &qreq).await {
-        Ok(res) => {
+        Ok(mut res) => {
+            fit_agent_budget(&mut res);
             let (row_count, duration_ms, columns, rows_preview) = query_result_preview(&res);
             ctx.on_mcp_activity(
                 auth_ctx,
@@ -1607,6 +1681,9 @@ struct ImportReq {
     /// Typed-confirmation acknowledgement for a guarded (Prod/read-only) connection.
     #[serde(default)]
     confirm_write: bool,
+    /// Column mapping and duplicate-key choice (optional).
+    #[serde(flatten)]
+    opts: crate::import::ImportOptions,
 }
 
 /// Cancels a [`tokio_util::sync::CancellationToken`] when dropped so aborting
@@ -1652,10 +1729,11 @@ async fn import_query(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     // An agent credential's `confirm_write` is not a person's (S6-304).
-    let (table, format, confirm) = (
+    let (table, format, confirm, opts) = (
         req.table.clone(),
         req.format,
         crate::service::person_confirmed(req.confirm_write),
+        req.opts,
     );
 
     // Wire cooperative cancellation from the HTTP response body stream to the
@@ -1668,7 +1746,8 @@ async fn import_query(
     // Carry the request credential into the task: the export / import
     // re-checks `confirm_write` there (S6-304).
     tokio::spawn(otto_core::auth::carry_request_credential(async move {
-        let line = match db
+        let report = import_progress(tx.clone());
+        let result = db
             .import_from_path(
                 &conn_id,
                 &uid,
@@ -1678,27 +1757,56 @@ async fn import_query(
                 node.as_deref(),
                 batch_size,
                 confirm,
+                &opts,
+                Some(&report),
                 Some(cancel_task),
             )
-            .await
-        {
-            Ok(c) => serde_json::json!({ "done": true, "rows": c.rows, "batches": c.batches }),
-            Err(e) => serde_json::json!({ "error": e.to_string() }),
-        };
-        let _ = tx.send(Ok(ndjson_line(&line))).await;
+            .await;
+        let _ = tx.send(Ok(ndjson_line(&import_line(result)))).await;
     }));
+    Ok(ndjson_import_response(rx, cancel_guard))
+}
 
-    let stream = futures_util::stream::unfold((rx, cancel_guard), |(mut rx, guard)| async move {
+type ImportTx = tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::convert::Infallible>>;
+
+/// A `{rows, batches}` line after each committed batch (dropped, never
+/// waited for, when the client reads slower than the import writes).
+fn import_progress(tx: ImportTx) -> impl Fn(&crate::service::ImportCounts) + Send + Sync {
+    move |c| {
+        let _ = tx.try_send(Ok(ndjson_line(
+            &serde_json::json!({ "rows": c.rows, "batches": c.batches }),
+        )));
+    }
+}
+
+/// The import's final line: `{done, rows, batches, skipped_columns?}` or `{error}`.
+fn import_line(result: otto_core::Result<crate::service::ImportCounts>) -> serde_json::Value {
+    match result {
+        Ok(c) => {
+            let mut v = serde_json::to_value(&c).unwrap_or_default();
+            v["done"] = true.into();
+            v
+        }
+        Err(e) => serde_json::json!({ "error": e.to_string() }),
+    }
+}
+
+/// Stream an import's NDJSON lines; dropping the response cancels the import.
+fn ndjson_import_response(
+    rx: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::convert::Infallible>>,
+    guard: CancelOnDrop,
+) -> Response {
+    let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
         rx.recv().await.map(|i| (i, (rx, guard)))
     });
-    Ok((
+    (
         [
             (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
         axum::body::Body::from_stream(stream),
     )
-        .into_response())
+        .into_response()
 }
 
 /// Query string of `POST …/db/import-upload` (the body is the file itself).
@@ -1715,43 +1823,121 @@ struct ImportUploadQuery {
     batch_size: Option<usize>,
     #[serde(default)]
     confirm_write: bool,
+    /// JSON array: the target column per file column (`null` skips one).
+    #[serde(default)]
+    columns: Option<String>,
+    #[serde(default)]
+    on_conflict: crate::import::OnConflict,
+    /// Answer an NDJSON stream (progress lines, then the final line) instead of
+    /// one JSON object.
+    #[serde(default)]
+    stream: bool,
 }
 
 /// Import a file uploaded from the caller's computer (the browser's "From my
 /// computer"). Unlike `import_query` it reads no daemon-host path, so it is not
 /// root-only: `Editor` on the connection plus every write gate in
-/// `DbViewerService::import_upload`. Answers `{done,rows,batches}` JSON.
+/// `DbViewerService::import_upload`. Answers `{done,rows,batches}` JSON. The
+/// import runs in its own task: a dropped request cancels it at the next
+/// batch, and its summary history row is still written.
 async fn import_upload(
     State(ctx): State<Arc<dyn DbViewerCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     axum::extract::Query(q): axum::extract::Query<ImportUploadQuery>,
     body: axum::body::Body,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Response> {
     let conn = ctx.db().get_connection(&id).await?;
     check_conn_role(&ctx, &user, &conn, WorkspaceRole::Editor).await?;
     if q.table.trim().is_empty() {
         return Err(ApiErr(Error::Invalid("table is required".into())));
     }
-    let node = q.node.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let opts = crate::import::ImportOptions {
+        columns: match q.columns.as_deref() {
+            Some(json) => Some(serde_json::from_str(json).map_err(|e| {
+                Error::Invalid(format!(
+                    "columns must be a JSON array of names or nulls: {e}"
+                ))
+            })?),
+            None => None,
+        },
+        on_conflict: q.on_conflict,
+    };
+    let node = q
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     use futures_util::TryStreamExt as _;
     let stream = body.into_data_stream().map_err(std::io::Error::other);
-    let counts = ctx
-        .db()
-        .import_upload(
-            &id,
-            &user.id,
-            q.format,
-            q.table.trim(),
-            node,
-            q.batch_size.unwrap_or(500).clamp(1, 5000),
-            // An agent credential's `confirm_write` is not a person's (S6-304).
-            crate::service::person_confirmed(q.confirm_write),
-            stream,
-        )
-        .await?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let _cancel_on_drop = CancelOnDrop(cancel);
+    let db = ctx.db().clone();
+    // An agent credential's `confirm_write` is not a person's (S6-304).
+    let confirm = crate::service::person_confirmed(q.confirm_write);
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let streamed = q.stream;
+    let task = tokio::spawn(otto_core::auth::carry_request_credential(async move {
+        let report = import_progress(tx.clone());
+        let result = db
+            .import_upload(
+                &id,
+                &user.id,
+                q.format,
+                q.table.trim(),
+                node.as_deref(),
+                q.batch_size.unwrap_or(500).clamp(1, 5000),
+                confirm,
+                &opts,
+                streamed.then_some(&report as &crate::service::ImportProgress<'_>),
+                stream,
+                Some(task_cancel),
+            )
+            .await;
+        if streamed {
+            let _ = tx.send(Ok(ndjson_line(&import_line(result)))).await;
+            return Ok(Default::default());
+        }
+        result
+    }));
+    if streamed {
+        return Ok(ndjson_import_response(rx, _cancel_on_drop));
+    }
+    let counts = task
+        .await
+        .map_err(|e| Error::Internal(format!("import task failed: {e}")))??;
+    Ok(Json(import_line(Ok(counts))).into_response())
+}
+
+/// Query string of `POST …/db/import-preview` (the body is the file's start).
+#[derive(Debug, Deserialize)]
+struct ImportPreviewQuery {
+    format: crate::import::ImportFormat,
+    table: String,
+    #[serde(default)]
+    node: Option<String>,
+}
+
+/// The import dialog's preview: the first 20 rows of the uploaded leading
+/// bytes (at most 64 KiB) as the import reads them, and the target table's
+/// columns. Writes nothing; gated like the import.
+async fn import_preview(
+    State(ctx): State<Arc<dyn DbViewerCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    axum::extract::Query(q): axum::extract::Query<ImportPreviewQuery>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<crate::service::ImportPreview>> {
+    let conn = ctx.db().get_connection(&id).await?;
+    check_conn_role(&ctx, &user, &conn, WorkspaceRole::Editor).await?;
+    let node = q.node.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let bytes = &body[..body.len().min(crate::import::PREVIEW_MAX_BYTES)];
     Ok(Json(
-        serde_json::json!({ "done": true, "rows": counts.rows, "batches": counts.batches }),
+        ctx.db()
+            .import_preview(&id, &user.id, q.format, q.table.trim(), node, bytes)
+            .await?,
     ))
 }
 
@@ -1787,9 +1973,9 @@ async fn nl_to_sql(
         .drafter()
         .ok_or_else(|| Error::Invalid("NL-to-SQL is not configured on this server".into()))?;
 
-    let summary = ctx
+    let (summary, cut) = ctx
         .db()
-        .schema_summary(&id, &user.id, req.node.as_deref(), 40)
+        .schema_summary(&id, &user.id, req.node.as_deref(), NL_SCHEMA_TABLES)
         .await
         .unwrap_or_default();
 
@@ -1800,17 +1986,46 @@ async fn nl_to_sql(
         node: req.node.clone(),
     };
 
-    let outcome = crate::nl::drive_nl_to_sql(
+    let draft = crate::nl::drive_nl_to_sql(
         engine,
         &req.question,
         &summary,
         drafter.as_ref(),
         &validator,
         req.max_attempts.unwrap_or(3),
-    )
-    .await?;
-
+    );
+    let mut outcome = draft_within(draft, !summary.trim().is_empty(), NL_TO_SQL_DEADLINE).await?;
+    if cut {
+        outcome.warnings.push(format!(
+            "Only the first {NL_SCHEMA_TABLES} tables were shown to the model: name the table in your question if it isn't among them."
+        ));
+    }
     Ok(Json(outcome).into_response())
+}
+
+/// Tables of the schema summary an NL-to-SQL draft sees.
+const NL_SCHEMA_TABLES: usize = 40;
+
+/// Wall-clock cap on one NL-to-SQL request (every draft and validation): the
+/// drafter's own watchdog only catches a model that stops making progress.
+const NL_TO_SQL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Run `draft` within `deadline`, and warn when it ran without the schema.
+async fn draft_within(
+    draft: impl std::future::Future<Output = otto_core::Result<crate::nl::NlToSqlOutcome>>,
+    schema_known: bool,
+    deadline: std::time::Duration,
+) -> otto_core::Result<crate::nl::NlToSqlOutcome> {
+    let mut outcome = tokio::time::timeout(deadline, draft).await.map_err(|_| {
+        Error::Upstream(format!("NL-to-SQL gave up after {} s", deadline.as_secs()))
+    })??;
+    if !schema_known {
+        outcome.warnings.push(
+            "The schema could not be read, so table and column names were guessed: check them."
+                .into(),
+        );
+    }
+    Ok(outcome)
 }
 
 async fn completion(
@@ -2120,6 +2335,7 @@ async fn create_saved(
             name: req.name,
             statement: req.statement,
             created_by: user.id,
+            builder: req.builder,
         })
         .await?;
     Ok(Json(saved).into_response())
@@ -2144,7 +2360,12 @@ async fn update_saved(
     require_owner_or_ws_admin(&ctx, &user, &saved.created_by, &saved.workspace_id).await?;
     let updated = ctx
         .db()
-        .update_saved(&qid, req.name.as_deref(), req.statement.as_deref())
+        .update_saved(
+            &qid,
+            req.name.as_deref(),
+            req.statement.as_deref(),
+            req.builder.as_ref(),
+        )
         .await?;
     Ok(Json(updated).into_response())
 }
@@ -2715,5 +2936,70 @@ mod tests {
             None,
             "root short-circuits"
         );
+    }
+
+    /// An agent never sees the real data in an object's sample (C-606).
+    #[test]
+    fn agent_object_detail_masks_the_sample() {
+        use crate::types::{NodeKind, ObjectDetail};
+        let mut detail = ObjectDetail::new("users", NodeKind::Collection);
+        detail.extra = serde_json::json!({"sample": {"password": "x", "plan": "pro"}});
+        let agent = super::mask_for_agent(detail.clone(), true);
+        assert_eq!(agent.extra["sample"]["password"], "[redacted]");
+        assert_eq!(agent.extra["sample"]["plan"], "pro");
+        let person = super::mask_for_agent(detail, false);
+        assert_eq!(person.extra["sample"]["password"], "x");
+    }
+
+    /// A wide agent result is cut to the budget instead of failing at the
+    /// bridge; a narrow one is untouched (C-609).
+    #[test]
+    fn agent_results_fit_the_byte_budget() {
+        use crate::types::{QueryResult, TruncatedReason};
+        let mut wide = QueryResult::empty();
+        wide.rows = vec![vec![serde_json::json!("x".repeat(10 * 1024))]; 200];
+        super::fit_agent_budget(&mut wide);
+        assert!(wide.rows.len() < 200 && !wide.rows.is_empty());
+        assert!(wide.truncated);
+        assert_eq!(wide.truncated_reason, Some(TruncatedReason::Bytes));
+        assert!(serde_json::to_vec(&wide).unwrap().len() < 1024 * 1024);
+        assert!(wide.message.unwrap().contains("add LIMIT"));
+        let mut narrow = QueryResult::empty();
+        narrow.rows = vec![vec![serde_json::json!(1)]; 200];
+        narrow.truncated = true;
+        super::fit_agent_budget(&mut narrow);
+        assert_eq!(narrow.rows.len(), 200);
+        assert_eq!(narrow.truncated_reason, None);
+    }
+
+    /// NL-to-SQL has a wall-clock cap and says when it ran without the
+    /// schema (C-615).
+    #[tokio::test]
+    async fn nl_to_sql_is_bounded_and_warns_without_schema() {
+        use std::time::Duration;
+        let hung = std::future::pending::<otto_core::Result<crate::nl::NlToSqlOutcome>>();
+        let err = super::draft_within(hung, true, Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("gave up"), "{err}");
+        let done = |sql: &str| crate::nl::NlToSqlOutcome {
+            sql: sql.into(),
+            plan: String::new(),
+            attempts: 1,
+            warnings: vec![],
+        };
+        let blind = super::draft_within(
+            async { Ok(done("SELECT 1")) },
+            false,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(blind.warnings[0].contains("schema could not be read"));
+        let seen =
+            super::draft_within(async { Ok(done("SELECT 1")) }, true, Duration::from_secs(1))
+                .await
+                .unwrap();
+        assert!(seen.warnings.is_empty());
     }
 }

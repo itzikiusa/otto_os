@@ -110,3 +110,36 @@ test('the open diff learns which paths a change touched, unioned across a coales
   await flush();
   assert.equal(f.git.liveTouches('r1', 'anything.ts'), true);
 });
+
+// G-072 / G-450: the daemon's `refs` flag decides the refs re-read; an
+// outside edit or a stage never starts a /refs (and so a history) read.
+test('edits and index-only changes leave refs alone; a refs burst is kept across a merge', async () => {
+  const f = fixture();
+  f.git.openRepoIds = ['r1'];
+  for (let i = 0; i < 20; i++) {
+    f.git.applyRepoChanged('r1', ['src/a.ts'], false);
+    f.gets.at(-1)?.result.resolve(status(1));
+    await flush();
+  }
+  f.git.applyRepoChanged('r1', undefined, false); // a stage: index only
+  f.gets.at(-1)?.result.resolve(status(1));
+  await flush();
+  assert.equal(f.git.refsRev.r1 ?? 0, 0, 'no refs bump for edits or a stage');
+  assert.ok(f.gets.every((g) => g.url === '/repos/r1/status'), 'only status reads');
+
+  // A remote-ref move ([]) merged with a file edit while a read is in flight.
+  f.git.applyRepoChanged('r1', ['x.ts'], false);
+  f.git.applyRepoChanged('r1', [], true);
+  f.git.applyRepoChanged('r1', ['src/b.ts'], false);
+  f.gets.at(-1)?.result.resolve(status(1));
+  await flush();
+  f.gets.at(-1)?.result.resolve(status(1));
+  await flush();
+  assert.equal(f.git.refsRev.r1, 1, 'the refs move survives the merge');
+
+  // An older daemon (no flag) keeps today's guess: unknown paths bump refs.
+  f.git.applyRepoChanged('r1');
+  f.gets.at(-1)?.result.resolve(status(1));
+  await flush();
+  assert.equal(f.git.refsRev.r1, 2);
+});

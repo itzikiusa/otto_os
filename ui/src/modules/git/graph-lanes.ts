@@ -31,6 +31,9 @@ export interface LaneRow {
    *  branch ref (a merged branch whose ref was deleted is genuinely unnamed —
    *  we never guess one). Drives the hover tooltip on the lane. */
   branch: string | null;
+  /** Active lanes past the drawable columns on this row (G-167): the gutter
+   *  says "+N" instead of silently dropping them. */
+  hiddenLanes: number;
 }
 
 export interface LaneLine {
@@ -308,6 +311,9 @@ export function layoutLanes(
       }
     }
 
+    let hiddenLanes = 0;
+    for (let i = MAX_DRAW_COLS; i < lanes.length; i++) if (lanes[i] !== null) hiddenLanes++;
+
     // Now update lanes: replace this lane with first parent
     const [firstParent, ...extraParents] = commit.parents;
     if (firstParent) {
@@ -348,7 +354,7 @@ export function layoutLanes(
     // A root commit (or the end of loaded history with no parent recorded) has
     // nothing below it — without this the gutter trailed a stub off the oldest
     // commit into empty space.
-    rows.push({ commit, col, lines, color, hasAbove, hasBelow: !!firstParent, branch });
+    rows.push({ commit, col, lines, color, hasAbove, hasBelow: !!firstParent, branch, hiddenLanes });
   }
 
   const next: LaneMemo = {

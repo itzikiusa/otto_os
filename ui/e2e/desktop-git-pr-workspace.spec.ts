@@ -294,18 +294,19 @@ test('select several PRs in the list and open them together as tabs', async ({ p
   await expect(page.locator('.pr-row')).toHaveCount(1);
 });
 
-test('⋯ menu offers merge strategies, agent sessions and copy actions', async ({ page }) => {
+test('⋯ menu offers merge, agent sessions and copy actions', async ({ page }) => {
   await page.goto('/#/git/rep_otto/pr/51');
   await expect(page.locator('.prd-title')).toBeVisible({ timeout: 15_000 });
   await page.getByRole('button', { name: 'More pull request actions' }).click();
   const menu = page.locator('.ctx-menu');
-  for (const label of ['Ask a question', 'Explain this PR', 'Squash and merge', 'Rebase and merge', 'Copy link', 'Open on GitHub']) {
+  for (const label of ['Ask a question', 'Explain this PR', 'Merge', 'Copy', 'Open on GitHub']) {
     await expect(menu.getByText(label, { exact: true })).toBeVisible();
   }
-  await menu.getByText('Squash and merge', { exact: true }).click();
+  // One Merge entry (G-375): the dialog's select picks the strategy.
+  await menu.getByText('Merge', { exact: true }).click();
   const modal = page.getByRole('dialog', { name: 'Merge pull request' });
   await expect(modal).toBeVisible();
-  await expect(modal.locator('select')).toHaveValue('squash');
+  await expect(modal.locator('select option')).toHaveCount(3);
 });
 
 test('your review status withdraws from its own menu', async ({ page }) => {

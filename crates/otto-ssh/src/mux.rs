@@ -132,6 +132,43 @@ impl BastionKey {
     }
 }
 
+/// Remove the `omux-<pid>` dirs of daemons that are gone (each restart left one
+/// full of dead sockets), first asking any master a crash orphaned to exit.
+pub(crate) fn sweep_dead_mux_dirs(parent: &Path) {
+    let quiet = || std::process::Stdio::null();
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.strip_prefix("omux-")) else {
+            continue;
+        };
+        let alive = pid.parse::<u32>().is_err()
+            || pid == std::process::id().to_string()
+            || std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(quiet())
+                .status()
+                .is_ok_and(|s| s.success());
+        if alive {
+            continue;
+        }
+        for sock in std::fs::read_dir(entry.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let _ = std::process::Command::new("ssh")
+                .arg("-o")
+                .arg(format!("ControlPath={}", sock.path().display()))
+                .args(["-O", "exit", "omux-sweep"])
+                .stdin(quiet())
+                .stdout(quiet())
+                .stderr(quiet())
+                .status();
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
 /// Ensure a `0700` temp directory for Otto's private ControlMaster sockets,
 /// choosing a short path so `<dir>/<hash16>-<seq>.s` never exceeds macOS's
 /// 104-byte `sun_path` limit.
@@ -141,11 +178,16 @@ pub(crate) fn ensure_mux_dir(base_override: Option<&Path>) -> Result<PathBuf> {
         None => {
             let pid = std::process::id();
             let candidate = std::env::temp_dir().join(format!("omux-{pid}"));
-            if candidate.as_os_str().len() <= 72 {
+            let dir = if candidate.as_os_str().len() <= 72 {
                 candidate
             } else {
                 PathBuf::from(format!("/tmp/omux-{pid}"))
+            };
+            static SWEPT: std::sync::Once = std::sync::Once::new();
+            if !cfg!(test) {
+                SWEPT.call_once(|| sweep_dead_mux_dirs(dir.parent().unwrap_or(Path::new("/tmp"))));
             }
+            dir
         }
     };
     std::fs::create_dir_all(&dir)
@@ -447,6 +489,7 @@ pub(crate) fn master_args(cfg: &SshTunnelConfig, ctl_path: &Path) -> Vec<String>
         "-p".into(),
         cfg.port.to_string(),
     ];
+    args.extend(crate::KEYCHAIN_OPTS.iter().map(|s| s.to_string()));
     let identity = cfg.identity_file.as_deref().filter(|s| !s.is_empty());
     if let Some(identity) = identity {
         args.push("-i".into());

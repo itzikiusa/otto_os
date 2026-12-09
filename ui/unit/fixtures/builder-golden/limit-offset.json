@@ -1,0 +1,54 @@
+{
+  "model": {
+    "distinct": false,
+    "from": {
+      "alias": "orders",
+      "schema": null,
+      "table": "orders"
+    },
+    "joins": [],
+    "select": [],
+    "where": {
+      "kind": "group",
+      "id": "g1",
+      "conj": "AND",
+      "items": []
+    },
+    "groupBy": [],
+    "having": {
+      "kind": "group",
+      "id": "g2",
+      "conj": "AND",
+      "items": []
+    },
+    "orderBy": [
+      {
+        "id": "o1",
+        "target": {
+          "kind": "column",
+          "ref": {
+            "alias": "orders",
+            "column": "id"
+          }
+        },
+        "dir": "ASC",
+        "nulls": "default"
+      }
+    ],
+    "limit": 20,
+    "offset": 40,
+    "types": {
+      "orders.id": "bigint",
+      "orders.status": "varchar(20)",
+      "orders.total": "decimal(10,2)",
+      "orders.region": "varchar(32)",
+      "orders.is_gift": "boolean",
+      "orders.created_at": "datetime",
+      "orders.customer_id": "int",
+      "orders.note": "text"
+    }
+  },
+  "mysql": "SELECT *\nFROM `orders`\nORDER BY `id` ASC\nLIMIT 20 OFFSET 40;",
+  "postgres": "SELECT *\nFROM \"orders\"\nORDER BY \"id\" ASC\nLIMIT 20 OFFSET 40;",
+  "clickhouse": "SELECT *\nFROM `orders`\nORDER BY `id` ASC\nLIMIT 20 OFFSET 40;"
+}

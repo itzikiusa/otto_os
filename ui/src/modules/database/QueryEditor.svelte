@@ -6,9 +6,10 @@
   // has Run / Save / Ask AI / Format + ⋯. Results render in the ResultsGrid below.
   import { onDestroy, tick, untrack } from 'svelte';
   import { plural } from '../../lib/plural';
-  import type { Completion, CompletionContext, CompletionResult } from '@codemirror/autocomplete';
+  import type { CompletionContext, CompletionResult } from '@codemirror/autocomplete';
   import { syntaxTree } from '@codemirror/language';
-  import { isInertAt } from './completion-gate';
+  import { isInertAt, snippetCompletions, toCompletions } from './completion-gate';
+  import { STAR_RE, expandStarAt, tableHover } from './sqlColumns';
   import type { EditorState } from '@codemirror/state';
   import CodeEditor from '../../lib/components/CodeEditor.svelte';
   import { loadCmLang } from '../../lib/components/cm-langs';
@@ -20,6 +21,7 @@
   // Dialogs & on-demand panels: off the workbench's first paint.
   const MultiRunLazy = lazyComponent(() => import('./MultiRunDialog.svelte'));
   const PlanViewLazy = lazyComponent(() => import('./PlanView.svelte'));
+  const QueryBuilderLazy = lazyComponent(() => import('./QueryBuilder.svelte'));
   const VarsPromptLazy = lazyComponent(() => import('./VarsPrompt.svelte'));
   import { dbHandoff, prefillVarType } from './handoff.svelte';
   import { databaseAccessChild } from '../../lib/access-options';
@@ -35,14 +37,14 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { editorBar, type EditorBar } from './workbenchBar.svelte';
   import { confirmRun, settingsMenuItems, settingsSummary as querySettingsSummary, setMask } from './query-settings';
-  import { discardConfirmPrompt } from './queryTabClose';
+  import { closedTabCount, discardConfirmPrompt, moveTab, popClosedTab, pushClosedTabs, tabDrag } from './queryTabClose';
   import { clipHistory } from '../../lib/stores/clipHistory.svelte';
   import { parkedEditCount } from '../../lib/database/grid-tab-state';
   import { confirmer } from '../../lib/confirm.svelte';
-  import type { DbCompletionKind, MongoshInfo } from '../../lib/api/types';
+  import type { MongoshInfo } from '../../lib/api/types';
   import TxSessionNotice from './TxSessionNotice.svelte';
   import {
-    statementAtCursor,
+    statementAtCursor, runMarkRange,
     analyzeStatement,
     extractVars,
     substituteVars,
@@ -57,8 +59,10 @@
   import { loadErrorText } from '../../lib/loadError';
   import { api } from '../../lib/api/client';
   import { paneResizer } from '../../lib/paneResizer';
+  import { openTableAtPoint } from './sql-table-link';
 
   const tab = $derived(database.tab);
+  const visual = $derived(tab.mode === 'visual' && database.supportsBuilder); // the builder edits the statement
 
   // The result view the grid renders, resolved here (not in ResultsGrid, which
   // is also mounted without a tab): the tab's own pick → the auto-Vertical
@@ -86,10 +90,11 @@
         ? 'js'
         : 'sql',
   );
-  // SQL / Redis packs are static in cm-langs.ts; the Mongo editor's JS pack and
-  // the document editors' JSON pack load on demand. Warm both as soon as a
-  // Mongo connection is active so the workbench doesn't open them plain.
+  // The SQL pack is static in cm-langs.ts; Redis, the Mongo editor's JS pack
+  // and the document editors' JSON pack load on demand. Warm them as soon as
+  // such a connection is active so the workbench doesn't open them plain.
   $effect(() => {
+    if (lang === 'redis') void loadCmLang('redis').catch(() => {});
     if (lang !== 'js') return;
     for (const ext of ['js', 'json']) void loadCmLang(ext).catch(() => {});
   });
@@ -149,7 +154,7 @@
   // only run() reads it, and `text` is a lazy getter — nothing re-renders or
   // copies the selection per cursor move. CodeEditor re-announces it whenever
   // it switches documents (tab switch), so it never describes another tab.
-  let editorSel: { readonly text: string; cursor: number } = { text: '', cursor: 0 };
+  let editorSel = $state.raw<{ readonly text: string; cursor: number }>({ text: '', cursor: 0 });
   let hasSelection = $state(false);
 
   // ── Buffer analysis (statement count, variables, mongosh-script) ─────────
@@ -191,6 +196,8 @@
     const h = setTimeout(apply, ANALYZE_IDLE_MS);
     return () => clearTimeout(h);
   });
+  // Mark the statement ⌘↵ will run when there is a choice (a scan per caret move, so not in huge buffers).
+  const runMark = $derived(analysis.count > 1 && !analysis.script && !hasSelection && tab.statement.length <= 65_536 ? runMarkRange(tab.statement, editorSel.cursor, splitMode) : null);
   function sameList(a: string[], b: string[]): boolean {
     return a.length === b.length && a.every((v, i) => v === b[i]);
   }
@@ -267,21 +274,8 @@
   }
 
   // ── Reopen closed tab (⇧⌥⌘W) ─────────────────────────────────────────────
-  // ⌥⌘W / ✕ discard an unsaved buffer instantly; keep the last few closed tab
-  // payloads in memory so a mis-close is recoverable for the session.
-  interface ClosedTabPayload {
-    name: string;
-    statement: string;
-    vars: QueryTab['vars'];
-    timeout_ms: number | null;
-    mask: boolean;
-    savedQueryId?: string;
-    viewMode: QueryTab['viewMode'];
-    agent: QueryTab['agent'];
-    uid: string;
-  }
-  const MAX_CLOSED = 10;
-  let closedTabs = $state<ClosedTabPayload[]>([]);
+  // ⌥⌘W / ✕ discard an unsaved buffer instantly; the last few closed tabs of
+  // each connection stay reopenable for the session (closedTabStacks).
   /** Push the non-empty buffers among `tabs` onto the reopen stack (oldest out). */
   function rememberClosed(tabs: QueryTab[]): void {
     const worth = tabs
@@ -297,7 +291,7 @@
         agent: t.agent ? { ...t.agent } : null,
         uid: t.uid,
       }));
-    if (worth.length) closedTabs = [...closedTabs, ...worth].slice(-MAX_CLOSED);
+    pushClosedTabs(database.selectedConnId ?? '', worth);
   }
   const savedStatementById = $derived(new Map(database.savedQueries.map((q) => [q.id, q.statement])));
   const isSavedDirty = (t: QueryTab): boolean => isSavedQueryDirty(t, savedStatementById);
@@ -311,8 +305,8 @@
   }
   /** Ask before a close throws away un-applied cell edits or unsaved saved-query changes. */
   async function okToDiscard(closing: QueryTab[]): Promise<boolean> {
-    const prompt = discardConfirmPrompt(unappliedEdits(closing), closing.filter(isSavedDirty).map((t) => t.name));
-    return prompt ? confirmer.ask(prompt.body, { title: prompt.title, confirmLabel: 'Discard', danger: true }) : true;
+    const prompt = discardConfirmPrompt(unappliedEdits(closing), closing.filter(isSavedDirty).map((t) => t.name), closing.filter((t) => t.running).length);
+    return prompt ? confirmer.ask(prompt.body, { title: prompt.title, confirmLabel: prompt.confirmLabel ?? 'Discard', danger: true }) : true;
   }
   async function closeTabAt(i: number): Promise<void> {
     const t = database.tabs[i];
@@ -348,9 +342,8 @@
     database.closeAllTabs();
   }
   function reopenClosedTab(): void {
-    const payload = closedTabs[closedTabs.length - 1];
+    const payload = popClosedTab(database.selectedConnId ?? '');
     if (!payload) return;
-    closedTabs = closedTabs.slice(0, -1);
     database.newTab(payload.statement);
     const nt = database.tab;
     nt.name = payload.name;
@@ -373,38 +366,15 @@
     ctxMenu.show(e, [
       { label: t.pinned ? 'Unpin tab' : 'Pin tab', icon: 'pin', action: () => database.togglePinTab(i) },
       { label: 'Rename', icon: 'edit', action: () => startRename(i, t) },
-      ...(database.supportsBuilder ? [{ label: 'Open in Builder', icon: 'layers' as const, disabled: !t.statement.trim(), action: () => database.openInBuilder(t.statement) }] : []),
+      ...[['Move left', i - 1], ['Move right', i + 1]].map(([label, to]) => ({ label: label as string, disabled: to === -1 || to === database.tabs.length, action: () => moveTab(database, i, to as number) })),
+      ...(database.supportsBuilder ? [{ label: 'Open in Builder', icon: 'layers' as const, disabled: t.mode === 'visual', action: () => { database.switchTab(i); database.setTabMode('visual', i); } }] : []),
       { separator: true },
       { label: 'Close', icon: 'x', disabled: !!t.pinned, action: () => void closeTabAt(i) },
       { label: `Close others${keeps}`, disabled: others === 0, action: () => void closeOthersAt(i) },
       { label: `Close to the right${keeps}`, disabled: toRight === 0, action: () => void closeRightAt(i) },
       { label: `Close all${keeps}`, icon: 'x', action: () => void closeAll() },
+      { label: 'Reopen closed tab', hint: '⇧⌥⌘W', disabled: closedTabCount(database.selectedConnId ?? '') === 0, action: reopenClosedTab },
     ]);
-  }
-
-  // Map server completion kinds → CodeMirror completion "type" (drives the icon).
-  function cmType(kind: DbCompletionKind): string {
-    switch (kind) {
-      case 'keyword':
-        return 'keyword';
-      case 'function':
-        return 'function';
-      case 'table':
-      case 'view':
-      case 'collection':
-        return 'class';
-      case 'column':
-      case 'field':
-        return 'property';
-      case 'database':
-        return 'namespace';
-      case 'command':
-        return 'method';
-      case 'operator':
-        return 'operator';
-      default:
-        return 'variable';
-    }
   }
 
   // Word boundary the completion replaces (identifiers, incl. dotted prefixes).
@@ -519,20 +489,12 @@
         const suffix = state.sliceDoc(pos, span.to);
         const { items, truncated } = await database.complete(prefix, suffix, undefined, ac.signal);
         if (inflight === ac) inflight = null;
-        if (ac.signal.aborted || items.length === 0) {
+        const options = [...(word ? snippetCompletions(database.savedQueries) : []), ...toCompletions(items)];
+        if (ac.signal.aborted || options.length === 0) {
           resolve(null);
           return;
         }
         if (database.selectedConnId) database.conn?.touchActivity?.(database.selectedConnId);
-        const options: Completion[] = items.map((it) => ({
-          label: it.label,
-          type: cmType(it.kind),
-          detail: it.detail ?? undefined,
-          apply: it.insert_text ?? undefined,
-          // Index columns/fields and in-scope tables carry a higher score, so
-          // they sort above plain columns / keywords among matching options.
-          boost: it.score ?? undefined,
-        }));
         resolve(truncated ? { from, options } : { from, options, validFor: TOKEN_RE });
       }, COMPLETION_DELAY_MS);
       ac.signal.addEventListener('abort', () => {
@@ -568,7 +530,7 @@
     const rendered = Object.fromEntries(names.map((n) => [n, renderVar(tab.vars[n] ?? defaultVarSpec(), splitMode)]));
     const finalSql = names.length > 0 ? substituteVars(base, rendered, splitMode) : base;
     const target = { connId: database.selectedConnId, tabUid: tab.uid, activeDb: database.activeDb, conn: database.selectedConn ? { ...database.selectedConn } : null };
-    void confirmRun(finalSql, target.conn).then((ok) => {
+    void confirmRun(finalSql, target.conn, target.connId).then((ok) => {
       if (!ok) return;
       if (database.selectedConnId !== target.connId || tab.uid !== target.tabUid || database.activeDb !== target.activeDb) {
         toasts.info('Target changed while confirming', 'Run canceled so it doesn’t execute against a different tab or database.');
@@ -602,13 +564,11 @@
       execBase(tab.statement);
       return;
     }
-    // Run the selection if there is one, else the statement under the cursor.
-    execBase(
-      editorSel.text.trim()
-        ? editorSel.text
-        : statementAtCursor(tab.statement, editorSel.cursor, splitMode),
-    );
+    const stmt = currentStatement(); // never execBase(''): that runs the whole buffer
+    if (!stmt.trim()) return void toasts.info('No statement at the cursor', 'Put the cursor in a statement, or use Run all.');
+    execBase(stmt);
   }
+  const currentStatement = (): string => visual ? tab.statement : editorSel.text.trim() ? editorSel.text : statementAtCursor(tab.statement, editorSel.cursor, splitMode);
 
   // Run the WHOLE buffer as one multi-statement batch (the backend splits it and
   // returns one result set per statement — the grid shows a result switcher).
@@ -673,12 +633,13 @@
   // results area up by a third of the window at the exact moment the rows
   // appeared (the "table jumps when I open it" bug); shrinking at Run time
   // lets the results frame (loading skeleton → rows) sit still.
+  const planShown = $derived(database.planOpen && !!database.queryPlan && database.runs.planTabUid === tab?.uid);
   let lastTabId = -1;
   let lastHadResult = false;
   $effect(() => {
     const id = tab?.id ?? -1;
     // Explain also needs the output pane before this tab has run a query.
-    const hasResult = !!(tab?.result || tab?.running || tab?.error || database.planOpen);
+    const hasResult = !!(tab?.result || tab?.running || tab?.error || planShown);
     if (id !== lastTabId) {
       lastTabId = id;
       lastHadResult = hasResult;
@@ -703,6 +664,7 @@
       return defaultEditorH(true);
     }
   }
+  const minEditorH = $derived(visual ? Math.min(560, maxEditorH()) : 100); // the canvas gets most of it; clause tabs below
   function maxEditorH(): number {
     const vh = typeof window !== 'undefined' ? window.innerHeight : 1000;
     return Math.max(180, vh - 260);
@@ -752,7 +714,7 @@
       if (raf) return;
       raf = requestAnimationFrame(() => {
         raf = 0;
-        editorH = Math.max(100, Math.min(maxEditorH(), startH + (pendingY - startY)));
+        editorH = Math.max(minEditorH, Math.min(maxEditorH(), startH + (pendingY - startY)));
       });
     };
     const onUp = (): void => {
@@ -874,6 +836,13 @@
   }
   /** The Query group of the workbench header's ⋯ (workbenchBar.svelte.ts):
    *  everything the old editor toolbar held besides Run. */
+  /** Replace the statement's SELECT * with its columns (C-135). */
+  async function expandStarNow(): Promise<void> {
+    const before = tab.statement;
+    const r = await expandStarAt(before, editorSel.cursor, splitMode);
+    if (!r) toasts.info('Nothing to expand', 'The columns of these tables aren’t known — check the FROM list.');
+    else if (tab.statement === before) codeEditor?.replaceBufferContent(before.slice(0, r.from) + r.text + before.slice(r.to));
+  }
   function queryMenu(trigger: HTMLElement | null): MenuItem[] {
     const runOnTitle = !canQuery ? noQueryReason : !hasStatement ? 'Write a query first' : undefined;
     const items: MenuItem[] = [
@@ -892,7 +861,7 @@
         hint: '⌥⌘E',
         disabled: !hasStatement || tab.running,
         title: 'Show the query plan (EXPLAIN) — a normalized tree with cost warnings (⌥⌘E)',
-        action: () => void database.explainPlan(),
+        action: () => void database.runs.explainPlan({ statement: currentStatement() }),
       });
     }
     items.push(
@@ -906,6 +875,7 @@
     if (stmtCount > 1 && !isMongoshScript) lead.push({ label: `Run all ${stmtCount} statements`, icon: 'play', hint: '⇧⌘↵', disabled: !canQuery || tab.running, action: runAll });
     const edit: MenuItem[] = [];
     if (database.queryLanguage !== 'redis') edit.push({ label: 'Format', icon: 'format', hint: '⇧⌘F', disabled: !hasStatement || tab.running || isMongoshScript, action: formatNow });
+    if (database.capabilities?.sql) edit.push({ label: 'Expand * into columns', icon: 'columns', disabled: !STAR_RE.test(currentStatement()) || tab.running, action: () => void expandStarNow() });
     if (canEdit) edit.push(...(savedLinked ? [
       { label: 'Save query', icon: 'file', hint: '⌘S', disabled: !hasStatement || savePending, action: () => void saveInPlace() },
       { label: 'Save as new…', icon: 'file', hint: '⇧⌘S', disabled: !hasStatement, action: () => void openSave() },
@@ -916,6 +886,7 @@
     );
     return [...lead, ...items.slice(0, -5), { separator: true }, ...edit, ...items.slice(-5)];
   }
+  $effect(() => { if (visual) untrack(() => { editorSel = { text: '', cursor: 0 }; hasSelection = false; }); }); // a hidden selection must not narrow Run
   const runLabel = $derived(
     hasSelection ? 'Run selection' : isMongoshScript ? 'Run script' : stmtCount > 1 ? 'Run statement' : 'Run',
   );
@@ -970,7 +941,7 @@
   const hasResult = $derived(!!tab.result || !!tab.error);
   // A first Explain is itself the output. The idle grid's empty-state sizing
   // must not compete with it; real rows/errors/loading still share the pane.
-  const planOnly = $derived(database.planOpen && !!database.queryPlan && !tab.result && !tab.error && !tab.running);
+  const planOnly = $derived(planShown && !tab.result && !tab.error && !tab.running);
 
   // ── Keyboard shortcuts (active only while the DB query view owns focus) ───────
   // Registered on window but gated to fire only when focus is inside this editor
@@ -1028,7 +999,7 @@
       return;
     }
     // ⌘S saves linked saved query in place; unlinked ⌘S or ⇧⌘S opens the Save bar.
-    if (cmd && !e.altKey && e.code === 'KeyS') {
+    if (cmd && !e.altKey && e.code === 'KeyS' && !(database.livePendingEdits > 0 && document.activeElement?.closest('[data-grid-frame]'))) { // in the grid with edits, GridView reviews them (C-291)
       e.preventDefault();
       if (!canEdit || !hasStatement) return;
       if (!e.shiftKey && savedLinked) void saveInPlace(); else void openSave();
@@ -1052,7 +1023,7 @@
     // ⌥⌘E — show query plan (EXPLAIN).
     if (cmd && e.altKey && !e.shiftKey && e.code === 'KeyE') {
       e.preventDefault();
-      if (database.capabilities?.explain !== false && hasStatement && !tab.running) void database.explainPlan();
+      if (database.capabilities?.explain !== false && hasStatement && !tab.running) void database.runs.explainPlan({ statement: currentStatement() });
       return;
     }
     // ⇧⌘V — cycle the results view Grid → Vertical → JSON (stored as the tab's
@@ -1186,7 +1157,7 @@
         class:active={i === database.activeTab}
         class:agent={!!t.agent}
         class:dirty={isSavedDirty(t) || pendingEdits > 0}
-        data-db-tab-id={t.id}
+        data-db-tab-id={t.id} {...tabDrag(i, (from, to) => moveTab(database, from, to))} draggable={renaming !== i}
         role="presentation"
         onclick={() => database.switchTab(i)}
         onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
@@ -1397,7 +1368,7 @@
     <div class="save-bar">
       <input dir="auto" aria-label="Query name"
         class="input grow"
-        placeholder={savedLinked ? 'Name (blank = keep current)' : 'Query name'}
+        placeholder={savedLinked ? 'Name (blank = keep current)' : 'Name, e.g. reports/daily or snippets/sel'}
         bind:value={saveName}
         use:focusOnMount
         onkeydown={(e) => {
@@ -1423,7 +1394,10 @@
       <span class="qe-acc-title ellipsis">{editorOpen ? 'Editor' : (tab.statement.trim().split('\n')[0] || 'Editor')}</span>
     </button>
   {/if}
-  <div class="qe-edit" class:qe-collapsed={viewport.isPhone && !editorOpen} style="height: {editorH}px" bind:this={editHostEl}>
+  <div class="qe-edit" class:visual class:qe-collapsed={viewport.isPhone && !editorOpen} style="height: {Math.max(editorH, minEditorH)}px" bind:this={editHostEl} onmousedowncapture={openTableAtPoint}>
+    {#if visual}{#key tab.uid}<LazyMount lazy={QueryBuilderLazy} what="the visual builder" variant="panel" props={{ tab, onsql: () => database.setTabMode('sql') }} />{/key}{/if}
+    <!-- Kept mounted (hidden) in Visual mode, so ⌘Z in SQL mode reaches the builder's text. -->
+    <div class="qe-cm" hidden={visual}>
     <CodeEditor
       path={editorPath}
       content={tab.statement}
@@ -1441,12 +1415,13 @@
       bind:this={codeEditor}
       {sqlDialect}
       placeholder={(lang === 'redis' ? 'Write a command' : 'Write a query') + (isTouchFirst() ? '' : ' — ⌘↵ to run')}
-      completionSource={database.selectedConnId ? completionSource : null}
+      completionSource={database.selectedConnId ? completionSource : null} hover={tableHover}
       autoTriggerGate={(s, pos) => !inInertNode(s, pos)}
       onchange={(v) => database.setStatement(v)}
       onsubmit={run}
-      onselect={(s) => { editorSel = s; hasSelection = s.text.trim().length > 0; }}
+      onselect={(s) => { editorSel = s; hasSelection = s.text.trim().length > 0; }} {runMark}
     />
+    </div>
   </div>
 
   <!-- A focusable separator is the ARIA window-splitter widget (paneResizer adds ↑/↓, Home/End). -->
@@ -1459,7 +1434,7 @@
     title="Drag or use ↑/↓ to resize · double-click or Enter to expand"
     onpointerdown={startResize}
     ondblclick={toggleExpand}
-    use:paneResizer={{ value: editorH, min: 100, max: maxEditorH(), orientation: 'horizontal', onChange: setEditorH, onReset: toggleExpand, text: (v) => `Editor ${Math.round(v)} pixels tall` }}
+    use:paneResizer={{ value: editorH, min: minEditorH, max: maxEditorH(), orientation: 'horizontal', onChange: setEditorH, onReset: toggleExpand, text: (v) => `Editor ${Math.round(v)} pixels tall` }}
   ><span class="qe-grip"></span></div>
 
   {#if viewport.isPhone}
@@ -1471,7 +1446,7 @@
     </button>
   {/if}
   <div class="qe-results" class:qe-collapsed={viewport.isPhone && !resultsOpen}>
-    {#if database.planOpen && database.queryPlan}
+    {#if planShown && database.queryPlan}
       <div class="qe-plan" class:standalone={planOnly}>
         <LazyMount lazy={PlanViewLazy} what="the query plan" variant="panel" props={{ plan: database.queryPlan, onclose: () => database.closePlan() }} />
       </div>
@@ -1494,7 +1469,7 @@
         {viewMode}
         {viewReason}
         tabPick={tab.viewMode ?? null}
-        onviewmode={(m) => database.setViewMode(m)}
+        onviewmode={(m) => database.setViewMode(m)} onrevealline={(l) => codeEditor?.goToLine(l)}
       />
     {/if}
   </div>
@@ -1898,6 +1873,7 @@
     border-radius: 0;
     overflow: hidden;
   }
+  .qe-cm { height: 100%; }
   /* Draggable divider between editor and results. */
   .qe-splitter {
     flex: 0 0 auto;
@@ -1968,6 +1944,7 @@
     .qe-edit {
       height: 200px !important;
     }
+    .qe-edit.visual { height: 70vh !important; }
     .qe-tab {
       height: 44px;
       font-size: var(--fs-m);

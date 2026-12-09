@@ -10,16 +10,23 @@ use otto_core::api::{
 use otto_core::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+mod askpass;
+pub(crate) mod cancel;
 pub(crate) mod diff_flags;
 mod errors;
+mod spawn_io;
+pub(crate) use spawn_io::*;
+mod branch_tag;
 mod identity;
 mod labels;
 mod status;
+pub(crate) use askpass::AskPass;
 use diff_flags::note_renames;
-pub(crate) use errors::{is_missing_remote_ref, push_err, unborn_or_err, upstream_err};
+pub(crate) use errors::{
+    is_missing_remote_ref, local_write_err, push_err, unborn_or_err, upstream_err,
+};
 pub use errors::{PUSH_LEASE_REFUSED, PUSH_REJECTED};
 
 /// Result of a pull that may have merged with conflicts. `conflicted_files` is
@@ -136,6 +143,10 @@ pub(crate) enum SpawnClass {
     Remote,
 }
 
+/// Bumped when a write/remote git exits: a status read keyed on it never
+/// joins a walk that started before the write (G-060).
+pub(crate) static WRITE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Seconds a local spawn may run before it is signalled. `OTTO_GIT_TIMEOUT_SECS`
 /// overrides it; `0`/unparsable → the default (a budget is never disabled).
 fn local_budget_secs() -> u64 {
@@ -143,11 +154,12 @@ fn local_budget_secs() -> u64 {
     *V.get_or_init(|| env_secs("OTTO_GIT_TIMEOUT_SECS", 30))
 }
 
-/// Same for remote spawns (`OTTO_GIT_REMOTE_TIMEOUT_SECS`, default 180 s) —
-/// a fetch over a slow VPN legitimately takes minutes.
+/// Same for remote spawns (`OTTO_GIT_REMOTE_TIMEOUT_SECS`, default 900 s) —
+/// only a backstop now: a dead HTTP transfer ends at [`stall_secs`], so a
+/// slow but live fetch over a VPN may take its minutes (G-031).
 fn remote_budget_secs() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_secs("OTTO_GIT_REMOTE_TIMEOUT_SECS", 180))
+    *V.get_or_init(|| env_secs("OTTO_GIT_REMOTE_TIMEOUT_SECS", 900))
 }
 
 pub(crate) fn env_secs(key: &str, default: u64) -> u64 {
@@ -158,9 +170,13 @@ pub(crate) fn env_secs(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn budget_for(class: SpawnClass) -> std::time::Duration {
+fn budget_for(class: SpawnClass, verb: &str) -> std::time::Duration {
     let secs = match class {
         SpawnClass::Remote => remote_budget_secs(),
+        // `worktree add` checks out a whole tree: a large repo passes 30 s (G-293).
+        SpawnClass::LocalWrite if HOOK_VERBS.contains(&verb) || verb == "worktree" => {
+            hook_budget_secs()
+        }
         SpawnClass::LocalRead | SpawnClass::LocalWrite => local_budget_secs(),
     };
     std::time::Duration::from_secs(secs)
@@ -230,7 +246,8 @@ fn commit_graph_enabled() -> bool {
 /// `.git/config` instead.
 pub(crate) use otto_git_cmd::HARDENED_GIT_CONFIG;
 /// [`HARDENED_GIT_CONFIG`] for a [`HOOK_VERBS`] spawn: the repo's hooks run.
-pub(crate) const HOOKED_GIT_CONFIG: &str = "'core.fsmonitor=false' 'protocol.ext.allow=never'";
+pub(crate) const HOOKED_GIT_CONFIG: &str =
+    "'core.fsmonitor=false' 'protocol.ext.allow=never' 'gc.auto=0' 'maintenance.auto=false'";
 
 /// Verbs a person runs deliberately (commit / merge / push / branch switch…)
 /// whose hooks (pre-commit, commit-msg, pre-push, LFS post-checkout) they
@@ -373,151 +390,15 @@ const REVIEW_UNTRACKED_FILE_CAP: usize = 1024 * 1024;
 /// otto-review); `diff_is_partial` keys on it to block auto-resolution.
 pub const UNTRACKED_OMITTED_MARKER: &str = "(diff omitted: ";
 
-/// Ceiling on the stdout ANY single git spawn may buffer. Nothing Otto asks
-/// for legitimately comes close (a full 100k-line commit diff is ~10 MB, a
-/// 100k-commit `log` page ~25 MB); it exists so `log limit=0` on a monorepo, a
-/// blame of a generated file or a runaway `show` fails fast instead of growing
-/// the daemon without bound. A read is killed the moment it crosses; a
-/// write/remote spawn is never killed mid-flight (index.lock) — its surplus is
-/// drained and dropped.
-pub(crate) const GIT_STDOUT_CAP: usize = 128 * 1024 * 1024;
-
-/// stderr retained for error text; anything past it is drained and dropped.
-pub(crate) const GIT_STDERR_CAP: usize = 1024 * 1024;
-
-/// What a spawn does when stdout crosses its limit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Overflow {
-    /// `Error::Upstream` (a read is killed first).
-    Error,
-    /// Keep the first `limit` bytes and report success with `cut`.
-    Truncate,
-}
-
-/// Early-stop hook for a streamed read: called after every chunk with the
-/// buffer so far and where the new bytes start; `Some(n)` keeps `buf[..n]`
-/// and kills git (reads only).
-pub(crate) type StopFn = Box<dyn FnMut(&[u8], usize) -> Option<usize> + Send>;
-
-/// How a spawn's stdout is bounded ([`LocalGit::spawn_capture`]).
-pub(crate) struct StdoutLimit {
-    pub(crate) max: usize,
-    pub(crate) overflow: Overflow,
-    pub(crate) stop: Option<StopFn>,
-}
-
-impl StdoutLimit {
-    /// The crate-wide ceiling, failing on overflow.
-    pub(crate) fn ceiling() -> Self {
-        Self {
-            max: GIT_STDOUT_CAP,
-            overflow: Overflow::Error,
-            stop: None,
-        }
-    }
-
-    fn of(c: &GitCmd) -> Self {
-        match c.limit {
-            Some((max, overflow)) => Self {
-                max: max.min(GIT_STDOUT_CAP),
-                overflow,
-                stop: None,
-            },
-            None => Self::ceiling(),
-        }
-    }
-}
-
-/// Why a capped read ended before EOF.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cut {
-    None,
-    /// The [`StopFn`] asked for it.
-    Stopped,
-    /// stdout crossed [`StdoutLimit::max`].
-    Overflow,
-}
-
-/// Read `stdout` in chunks up to `limit`. On a stop/overflow of a READ the
-/// whole process group is SIGKILLed right here — a read writes nothing, and
-/// killing before returning is what lets the concurrent stderr drain see EOF.
-/// Any other class keeps draining (and dropping) so git finishes normally.
-async fn read_stdout_capped(
-    mut stdout: tokio::process::ChildStdout,
-    limit: &mut StdoutLimit,
-    kill_pid: Option<libc::pid_t>,
-) -> std::io::Result<(Vec<u8>, Cut)> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; 64 * 1024];
-    let mut cut = Cut::None;
-    loop {
-        let n = stdout.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        if cut != Cut::None {
-            continue; // non-read class: drain to EOF, keep nothing more
-        }
-        let start = buf.len();
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(stop) = limit.stop.as_mut() {
-            if let Some(keep) = stop(&buf, start) {
-                buf.truncate(keep);
-                cut = Cut::Stopped;
-            }
-        }
-        if cut == Cut::None && buf.len() > limit.max {
-            buf.truncate(limit.max);
-            cut = Cut::Overflow;
-        }
-        if cut != Cut::None {
-            if let Some(pid) = kill_pid {
-                // SAFETY: signalling the process group we created with
-                // `process_group(0)`; ESRCH (already gone) is ignored.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-                break;
-            }
-        }
-    }
-    Ok((buf, cut))
-}
-
-/// Drain stderr, keeping the first [`GIT_STDERR_CAP`] bytes.
-async fn read_stderr_capped(mut stderr: tokio::process::ChildStderr) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut chunk = vec![0u8; 16 * 1024];
-    loop {
-        let n = stderr.read(&mut chunk).await?;
-        if n == 0 {
-            return Ok(buf);
-        }
-        let room = GIT_STDERR_CAP.saturating_sub(buf.len());
-        buf.extend_from_slice(&chunk[..n.min(room)]);
-    }
-}
-
-/// SIGTERM the whole process group (git plus the `ssh` / `git-remote-https`
-/// children it forked), give it 2 s to unwind — git removes `index.lock` on
-/// SIGTERM — then SIGKILL whatever is left.
 /// Why [`LocalGit::spawn_capture`]'s task failed: the spawn itself (mapped to
 /// `Internal("spawn git: …")`) or I/O while collecting (`io_err`).
 enum SpawnErr {
     Spawn(String),
+    /// The git binary itself is missing (G-051).
+    NoGit,
+    /// Stopped by [`cancel::cancel`] (G-032).
+    Cancelled,
     Io(std::io::Error),
-}
-
-pub(crate) async fn kill_group(pid: libc::pid_t) {
-    // SAFETY: signalling a process group we created ourselves with
-    // `process_group(0)`; ESRCH (already gone and reaped) is ignored.
-    unsafe {
-        libc::kill(-pid, libc::SIGTERM);
-    }
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -926,6 +807,9 @@ pub struct LocalGit {
     /// there can edit; daemon-initiated commits / merges / pushes (workflows,
     /// Run with Otto, swarm, scheduled tasks) run with hooks off in that case.
     pub(crate) person_initiated: bool,
+    /// `repo_path` is a registered work-tree root ([`Self::at_root`]): git
+    /// must not walk up into an enclosing repository when it lost its `.git`.
+    at_root: bool,
 }
 
 impl LocalGit {
@@ -935,6 +819,7 @@ impl LocalGit {
             git_bin: PathBuf::from("git"),
             budget_override: None,
             person_initiated: false,
+            at_root: false,
         }
     }
 
@@ -985,6 +870,7 @@ impl LocalGit {
 
     pub(crate) fn base_cmd(&self) -> Command {
         let mut cmd = Command::new(&self.git_bin);
+        otto_git_cmd::scrub_inherited_env(cmd.as_std_mut());
         cmd.current_dir(&self.repo_path)
             .env("GIT_TERMINAL_PROMPT", "0")
             // The repo's `.git` is writable by the (sandboxed) agent working in
@@ -996,9 +882,14 @@ impl LocalGit {
             // (`local_refusal`, "CONFLICT", "has no upstream branch", …) matches
             // git's English wording, which a non-English LANG silently breaks.
             .env("LC_ALL", "C")
+            .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+            .env("GIT_HTTP_LOW_SPEED_TIME", stall_secs().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(parent) = self.repo_path.parent().filter(|_| self.at_root) {
+            cmd.env("GIT_CEILING_DIRECTORIES", parent);
+        }
         test_hermetic(cmd.as_std_mut());
         cmd
     }
@@ -1119,7 +1010,7 @@ impl LocalGit {
             // record WHAT failed here so the daemon log is diagnosable.
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?args,
+                verb = verb_of(args),
                 code = out.status.code(),
                 "git failed: {err}"
             );
@@ -1233,7 +1124,7 @@ impl LocalGit {
             );
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?c.args,
+                verb = verb_of(&c.argv()),
                 code = out.status.code(),
                 "git failed: {err}"
             );
@@ -1251,7 +1142,7 @@ impl LocalGit {
             let err = upstream_err(&stderr, &String::from_utf8_lossy(&stdout), code);
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?c.args,
+                verb = verb_of(&c.argv()),
                 code = code,
                 "git failed: {err}"
             );
@@ -1276,7 +1167,7 @@ impl LocalGit {
             let err = upstream_err(&stderr, &String::from_utf8_lossy(&stdout), code);
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?c.args,
+                verb = verb_of(&c.argv()),
                 code = code,
                 "git failed: {err}"
             );
@@ -1302,7 +1193,7 @@ impl LocalGit {
             let err = upstream_err(&stderr, &String::from_utf8_lossy(&stdout), code);
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?c.args,
+                verb = verb_of(&c.argv()),
                 code = code,
                 "git failed: {err}"
             );
@@ -1400,7 +1291,12 @@ impl LocalGit {
         // The spawned git's pid, for the timeout's group kill (0 = not yet).
         let pid_cell = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
         let pid_seen = pid_cell.clone();
+        let serialize = class == SpawnClass::LocalWrite || verb == "pull";
         let collect = async move {
+            let _write = match serialize {
+                true => Some(engine_safety::WRITE_LOCKS.lock(&repo).await),
+                false => None,
+            };
             let in_worktree = match probe {
                 Some(p) => p.await,
                 None => false,
@@ -1416,6 +1312,16 @@ impl LocalGit {
                 base_config
             };
             cmd.env("GIT_CONFIG_PARAMETERS", config);
+            if HOOK_VERBS.contains(&verb_owned.as_str()) {
+                // Hooks and ssh keep the person's character set; only git's
+                // own messages (which the error mapping matches) stay
+                // English (G-048). `LC_ALL` would override both: it moves to
+                // `LANG`.
+                cmd.env_remove("LC_ALL").env("LC_MESSAGES", "C");
+                if let Some(all) = std::env::var_os("LC_ALL").filter(|v| !v.is_empty()) {
+                    cmd.env("LANG", all);
+                }
+            }
             if class == SpawnClass::LocalRead {
                 // A read must never take `index.lock`: `git status` otherwise
                 // refreshes the index opportunistically, and an agent's concurrent
@@ -1426,7 +1332,10 @@ impl LocalGit {
             if stdin.is_some() {
                 cmd.stdin(Stdio::piped());
             }
-            let mut child = cmd.spawn().map_err(|e| SpawnErr::Spawn(e.to_string()))?;
+            let mut child = cmd.spawn().map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound if repo.is_dir() => SpawnErr::NoGit,
+                _ => SpawnErr::Spawn(e.to_string()),
+            })?;
             // stdin is written INSIDE `collect`, concurrently with the readers and
             // under the time budget: written up front, a large patch could block
             // forever on a full pipe (git waiting on its own full stdout), and an
@@ -1434,6 +1343,7 @@ impl LocalGit {
             let stdin_pipe = stdin.map(|bytes| (child.stdin.take().expect("piped stdin"), bytes));
             let pid = child.id().expect("spawned") as libc::pid_t;
             pid_cell.store(pid, std::sync::atomic::Ordering::SeqCst);
+            let tracked = (class == SpawnClass::Remote).then(|| cancel::Tracked::new(&repo, pid));
             let kill_pid = (class == SpawnClass::LocalRead).then_some(pid);
             let stdout = child.stdout.take().expect("piped stdout");
             let stderr = child.stderr.take().expect("piped stderr");
@@ -1450,15 +1360,44 @@ impl LocalGit {
                 }
                 // `si` drops here → EOF; git blocks reading otherwise.
             };
-            let (fed, so, se) = tokio::join!(
-                feed,
-                read_stdout_capped(stdout, &mut limit, kill_pid),
-                read_stderr_capped(stderr)
-            );
+            let readers = async {
+                tokio::join!(
+                    feed,
+                    read_stdout_capped(stdout, &mut limit, kill_pid),
+                    read_stderr_capped(stderr)
+                )
+            };
+            let mut readers = std::pin::pin!(readers);
+            // A helper git (or its hook) left running in the background can
+            // hold the pipes open after git exited: once git is gone, give
+            // the pipes a moment, then end its group (G-049) instead of
+            // reporting a finished commit as a timeout.
+            let (waited, (fed, so, se)) = tokio::select! {
+                r = &mut readers => (child.wait().await, r),
+                st = child.wait() => {
+                    let r = match tokio::time::timeout(PIPE_GRACE, &mut readers).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            // SAFETY: our own process group (`process_group(0)`).
+                            unsafe {
+                                libc::kill(-pid, libc::SIGKILL);
+                            }
+                            readers.await
+                        }
+                    };
+                    (st, r)
+                }
+            };
             let (stdout, cut) = so.map_err(SpawnErr::Io)?;
             let stderr = se.map_err(SpawnErr::Io)?;
             fed.map_err(SpawnErr::Io)?;
-            let mut status = child.wait().await.map_err(SpawnErr::Io)?;
+            let mut status = waited.map_err(SpawnErr::Io)?;
+            if tracked.is_some_and(|t| t.cancelled()) {
+                return Err(SpawnErr::Cancelled);
+            }
+            if class != SpawnClass::LocalRead {
+                WRITE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             if cut != Cut::None && kill_pid.is_some() {
                 use std::os::unix::process::ExitStatusExt;
                 status = std::process::ExitStatus::from_raw(0);
@@ -1475,41 +1414,71 @@ impl LocalGit {
         let lift = |r: std::result::Result<_, SpawnErr>| {
             r.map_err(|e| match e {
                 SpawnErr::Spawn(m) => Error::Internal(format!("spawn git: {m}")),
+                SpawnErr::Cancelled => {
+                    Error::Conflict("cancelled: the git operation was stopped".into())
+                }
+                SpawnErr::NoGit => Error::Conflict(
+                    "git was not found: install Git (on macOS: xcode-select --install) and make \
+                     sure it is on PATH"
+                        .into(),
+                ),
                 SpawnErr::Io(e) => io_err(e),
             })
         };
-        let budget = self.budget_override.unwrap_or_else(|| budget_for(class));
+        let budget = self
+            .budget_override
+            .unwrap_or_else(|| budget_for(class, verb));
         let secs = budget.as_secs();
+        // `None` = the budget ran out.
         let waited = match class {
-            SpawnClass::LocalRead => tokio::time::timeout(budget, collect).await.map(lift),
+            SpawnClass::LocalRead => {
+                // One machine-wide cap on concurrent reads (G-033): N windows
+                // × M repos refreshing at once queue here instead of starting
+                // dozens of tree walks. Writes and network verbs — what a
+                // person is waiting on — never queue behind it.
+                let _slot = read_slots().acquire().await;
+                tokio::time::timeout(budget, collect).await.ok().map(lift)
+            }
             SpawnClass::LocalWrite | SpawnClass::Remote => {
                 // Detached: dropping the request future stops the WAIT, not
                 // the probe + git (a commit already started must finish).
-                let jh = tokio::spawn(collect);
-                tokio::time::timeout(budget, async move {
-                    match jh.await {
-                        Ok(r) => lift(r),
-                        Err(e) => Err(Error::Internal(format!("git task: {e}"))),
+                // The budget and the group kill live IN the task, so a git
+                // whose caller is gone still stops at its deadline (G-027);
+                // `collect` is not dropped first — that SIGKILLs git before
+                // the SIGTERM that lets it remove `index.lock`.
+                let pid_task = pid_seen.clone();
+                let me = self.clone();
+                let started = std::time::SystemTime::now();
+                let jh = tokio::spawn(async move {
+                    tokio::pin!(collect);
+                    tokio::select! {
+                        r = &mut collect => Some(lift(r)),
+                        () = tokio::time::sleep(budget) => {
+                            let pid = pid_task.load(std::sync::atomic::Ordering::SeqCst);
+                            if pid > 0 {
+                                kill_group(pid).await;
+                                me.remove_own_index_lock(started).await;
+                            }
+                            None
+                        }
                     }
-                })
-                .await
+                });
+                match jh.await {
+                    Ok(r) => r,
+                    Err(e) => Some(Err(Error::Internal(format!("git task: {e}")))),
+                }
             }
         };
         match waited {
-            Ok(r) => r,
-            Err(_) => {
+            Some(r) => r,
+            None => {
                 let pid = pid_seen.load(std::sync::atomic::Ordering::SeqCst);
-                if pid > 0 {
-                    // For LocalRead, dropping `collect` already SIGKILLed the
-                    // child via `kill_on_drop(true)` — immediately SIGKILL any
-                    // remaining process-group descendants instead of sleeping 2s.
-                    if matches!(class, SpawnClass::LocalRead) {
-                        // SAFETY: signalling a process group created by `process_group(0)`.
-                        unsafe {
-                            libc::kill(-pid, libc::SIGKILL);
-                        }
-                    } else {
-                        kill_group(pid).await;
+                // A read's `collect` was dropped, which SIGKILLed the child via
+                // `kill_on_drop(true)`: SIGKILL its group's descendants now.
+                if pid > 0 && class == SpawnClass::LocalRead {
+                    // SAFETY: signalling a process group created by `process_group(0)`.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
                     }
                 }
                 Err(Error::Upstream(format!(
@@ -2276,7 +2245,8 @@ impl LocalGit {
             // `--date-order`: never a parent before ALL of its children, even
             // with clock skew / rewritten committer dates — the graph's lane
             // layout assumes children come first.
-            args.splice(1..1, ["--all", "--date-order"]);
+            // Otto's own refs (Recovery, PR review heads) are not history.
+            args.splice(1..1, ["--exclude=refs/otto/*", "--all", "--date-order"]);
         }
         let out = match self.run_read(&args).await {
             Ok(out) => out,
@@ -2834,10 +2804,18 @@ impl LocalGit {
                 .verify_commit_ref(&format!("refs/remotes/{remote}"))
                 .await
             {
-                self.run(&["checkout", "-b", branch, "--track", &remote])
-                    .await?;
+                self.run(&[
+                    "checkout",
+                    "--no-overwrite-ignore",
+                    "-b",
+                    branch,
+                    "--track",
+                    &remote,
+                ])
+                .await?;
             } else {
-                self.run(&["checkout", "-b", branch]).await?;
+                self.run(&["checkout", "--no-overwrite-ignore", "-b", branch])
+                    .await?;
             }
         } else {
             // The trailing `--` makes `branch` a REVISION, never a path: a bare
@@ -2846,10 +2824,68 @@ impl LocalGit {
             // docs" in the UI, the user's uncommitted edits gone. With `--` git
             // refuses ("invalid reference: docs"). Tags/SHAs still detach and
             // an origin-only name still DWIM-creates its tracking branch.
-            self.run(&["checkout", "--end-of-options", branch, "--"])
-                .await?;
+            // `--no-overwrite-ignore` everywhere here: an ignored `.env` that
+            // the target tracks is refused, never silently replaced.
+            self.run(&[
+                "checkout",
+                "--no-overwrite-ignore",
+                "--end-of-options",
+                branch,
+                "--",
+            ])
+            .await?;
         }
         Ok(())
+    }
+
+    /// Move the checked-out branch (or detached HEAD) to `target` (G-163):
+    /// `soft` keeps index and tree, `mixed` keeps the tree, `hard` matches
+    /// the commit — after saving every uncommitted change (untracked too) as a
+    /// recovery stash, so nothing is lost. `expected_head` (the HEAD the
+    /// person looked at) turns a HEAD that moved meanwhile into a 409.
+    /// `restore` re-applies such a backup afterwards (Undo of a hard reset).
+    /// Returns the old HEAD and the backup stash, if one was made.
+    pub async fn reset_to(
+        &self,
+        target: &str,
+        mode: &str,
+        expected_head: Option<&str>,
+        restore: Option<&str>,
+    ) -> Result<(String, Option<String>)> {
+        let flag = match mode {
+            "soft" => "--soft",
+            "mixed" => "--mixed",
+            "hard" => "--hard",
+            _ => return Err(Error::Invalid(format!("unknown reset mode: {mode}"))),
+        };
+        Self::guard_ref(target)?;
+        let old = self.rev_parse("HEAD").await?;
+        if expected_head.is_some_and(|e| e != old) {
+            return Err(Error::Conflict(
+                "HEAD moved since you looked: refresh and try again".into(),
+            ));
+        }
+        let spec = format!("{target}^{{commit}}");
+        let commit = self
+            .run_read(&["rev-parse", "--verify", "--end-of-options", &spec])
+            .await?;
+        self.keep_tips("reset", &[("HEAD", &old)]).await?;
+        let backup = if mode == "hard" {
+            self.stash_save_unique("otto: reset recovery backup")
+                .await?
+        } else {
+            None
+        };
+        if let Err(e) = self.run(&["reset", "-q", flag, commit.trim()]).await {
+            if let Some(sha) = &backup {
+                self.pop_stash_sha(sha).await?;
+            }
+            return Err(e);
+        }
+        if let Some(sha) = restore {
+            self.pop_stash_sha(sha).await?;
+        }
+        Ok((old, backup))
     }
 
     /// Switch with an automatic stash around a dirty tree: stash -u → checkout
@@ -3213,14 +3249,19 @@ impl LocalGit {
         // — secret env) and `.env*` are never swept in. Each exclude opens with
         // a class (`[.]env` = `.env`): an exclude naming an IGNORED path literally
         // fails `add` ("paths are ignored", exit 1), and the reaper kept the tree.
+        // `.env*` at any depth (a monorepo package's `apps/api/.env`): with
+        // `glob` magic only `**/` crosses `/`, and it also matches the root.
         let excludes: Vec<String> = otto_core::paths::LAUNCHER_ARTIFACTS
             .iter()
-            .chain(&[".env", ".env.*"])
             .map(|p| format!(":(exclude,glob)[{}]{}", &p[..1], &p[1..]))
             .collect();
         let mut args = vec!["add", "-A", "--", "."];
         args.extend(excludes.iter().map(String::as_str));
-        args.push(":(exclude,glob)**/.DS_Store");
+        args.extend([
+            ":(exclude,glob)**/[.]env",
+            ":(exclude,glob)**/[.]env.*",
+            ":(exclude,glob)**/.DS_Store",
+        ]);
         self.run(&args).await?;
         let staged = self.run(&["diff", "--cached", "--name-only"]).await?;
         if staged.trim().is_empty() {
@@ -3298,6 +3339,13 @@ impl LocalGit {
         };
         let mut args = vec!["push"];
         args.extend_from_slice(force);
+        if branch.is_none() {
+            // A plain push is what the confirm and the safety check described:
+            // this one branch — no matching branches, tags or submodules.
+            self.refuse_multi_ref_push().await?;
+            // `check`: a submodule commit not on its remote refuses the push (G-103).
+            args.extend_from_slice(&["--no-follow-tags", "--recurse-submodules=check"]);
+        }
         // `branch: Some(b)` pushes THAT branch explicitly regardless of what's
         // checked out; `None` is a plain `git push` of the current branch to
         // its configured upstream. The explicit form names `refs/heads/b` (a
@@ -3307,6 +3355,7 @@ impl LocalGit {
         // Create-PR flow published was left untracked (no ahead/behind, and
         // Pull died "no tracking information").
         let full_ref = branch.map(|b| format!("refs/heads/{b}"));
+        let push_remote: String;
         if let (Some(b), Some(full)) = (branch, full_ref.as_deref()) {
             let has_upstream = self
                 .run_raw_class(
@@ -3324,7 +3373,8 @@ impl LocalGit {
             if !has_upstream && self.branch_exists(b).await {
                 args.push("--set-upstream");
             }
-            args.extend_from_slice(&["origin", full]);
+            push_remote = self.push_remote_for(b).await;
+            args.extend_from_slice(&["--recurse-submodules=check", &push_remote, full]);
         }
         let (ok, stdout, stderr, code) =
             self.run_raw_class(&args, &envs, SpawnClass::Remote).await?;
@@ -3337,9 +3387,10 @@ impl LocalGit {
                 Some(b) => b.to_string(),
                 None => self.current_branch().await?,
             };
+            let remote = self.push_remote_for(&b).await;
             let mut args2 = vec!["push"];
             args2.extend_from_slice(force);
-            args2.extend_from_slice(&["--set-upstream", "origin", &b]);
+            args2.extend_from_slice(&["--set-upstream", &remote, &b]);
             let (ok2, stdout2, stderr2, code2) = self
                 .run_raw_class(&args2, &envs, SpawnClass::Remote)
                 .await?;
@@ -3628,16 +3679,27 @@ impl LocalGit {
     /// the conflicted files, and the UI routes into the resolver. (Previously a
     /// conflicting pick surfaced as a bare 502 AND stranded the sequencer state
     /// with no way to continue or abort it from the app.)
-    pub async fn cherry_pick(&self, sha: &str) -> Result<()> {
-        self.op_conflict_as_result(&["cherry-pick", "--end-of-options", sha])
-            .await
+    ///
+    /// `mainline` picks a MERGE commit's changes relative to that parent
+    /// (`-m N`, 1 = the branch it was merged into); git refuses a merge
+    /// without it (G-171).
+    pub async fn cherry_pick(&self, sha: &str, mainline: Option<u32>) -> Result<()> {
+        let m = mainline.map(|n| n.to_string());
+        let mut args = vec!["cherry-pick"];
+        args.extend(m.as_deref().map(|m| ["-m", m]).into_iter().flatten());
+        args.extend(["--end-of-options", sha]);
+        self.op_conflict_as_result(&args).await
     }
 
     /// Revert a single commit, committing the inverse with `--no-edit`. A
     /// conflicting revert is a normal outcome (see [`Self::cherry_pick`]).
-    pub async fn revert(&self, sha: &str) -> Result<()> {
-        self.op_conflict_as_result(&["revert", "--no-edit", "--end-of-options", sha])
-            .await
+    /// `mainline` as [`Self::cherry_pick`].
+    pub async fn revert(&self, sha: &str, mainline: Option<u32>) -> Result<()> {
+        let m = mainline.map(|n| n.to_string());
+        let mut args = vec!["revert", "--no-edit"];
+        args.extend(m.as_deref().map(|m| ["-m", m]).into_iter().flatten());
+        args.extend(["--end-of-options", sha]);
+        self.op_conflict_as_result(&args).await
     }
 
     /// Run a sequencer op (cherry-pick/revert) treating a conflict as success —
@@ -3669,255 +3731,6 @@ impl LocalGit {
         Err(upstream_err(&stderr, &stdout, code))
     }
 
-    /// Create a branch `name`, optionally based at `start_point` (a commit/branch
-    /// /tag; HEAD when None). `checkout=true` switches to it (`checkout -b`),
-    /// otherwise it's created in place (`git branch`).
-    pub async fn create_branch(
-        &self,
-        name: &str,
-        start_point: Option<&str>,
-        checkout: bool,
-    ) -> Result<()> {
-        Self::guard_ref(name)?;
-        let sp = start_point.filter(|s| !s.is_empty());
-        if let Some(sp) = sp {
-            Self::guard_ref(sp)?;
-        }
-        // No explicit start point + the name exists on origin ⇒ the caller
-        // means THAT branch: base it at the remote tip with tracking, not at a
-        // possibly-stale HEAD with no upstream (see `checkout`).
-        let remote = format!("origin/{name}");
-        if sp.is_none()
-            && self
-                .verify_commit_ref(&format!("refs/remotes/{remote}"))
-                .await
-        {
-            let args: &[&str] = if checkout {
-                &["checkout", "-b", name, "--track", &remote]
-            } else {
-                &["branch", "--track", "--end-of-options", name, &remote]
-            };
-            self.run(args).await?;
-            return Ok(());
-        }
-        let mut args: Vec<&str> = if checkout {
-            vec!["checkout", "-b", name, "--end-of-options"]
-        } else {
-            vec!["branch", "--end-of-options", name]
-        };
-        if let Some(sp) = sp {
-            args.push(sp);
-        }
-        self.run(&args).await?;
-        Ok(())
-    }
-
-    /// Delete a local branch. `force=true` → `-D` (drops unmerged work), else
-    /// `-d` (refuses to delete an unmerged branch).
-    pub async fn delete_branch(&self, name: &str, force: bool) -> Result<()> {
-        self.run(&[
-            "branch",
-            if force { "-D" } else { "-d" },
-            "--end-of-options",
-            name,
-        ])
-        .await?;
-        Ok(())
-    }
-
-    /// Delete several local branches in ONE `git branch -d|-D a b c` — a bulk
-    /// delete paid a process per branch. git deletes what it can and names
-    /// each one on stdout (read under `LC_ALL=C`); only a branch it didn't
-    /// delete is retried alone, so its own error (unmerged, not found…) comes
-    /// back. Results are in `names` order.
-    pub async fn delete_branches(&self, names: &[String], force: bool) -> Vec<Result<()>> {
-        let mut args = vec![
-            "branch",
-            if force { "-D" } else { "-d" },
-            "--end-of-options",
-        ];
-        args.extend(names.iter().map(String::as_str));
-        let c = [("LC_ALL".to_string(), "C".to_string())];
-        let deleted = match self.run_raw(&args, &c).await {
-            Ok((_, out, ..)) => out,
-            Err(_) => String::new(),
-        };
-        let mut results = Vec::with_capacity(names.len());
-        for name in names {
-            if deleted.contains(&format!("Deleted branch {name} (")) {
-                results.push(Ok(()));
-            } else {
-                results.push(self.delete_branch(name, force).await);
-            }
-        }
-        results
-    }
-
-    /// Delete branch `name` on `origin` (`git push origin --delete <name>`).
-    /// Returns the combined push output.
-    ///
-    /// Idempotent: a stale local remote-tracking ref (`refs/remotes/origin/
-    /// <name>`) can outlive the real branch when it was deleted elsewhere
-    /// without a local `fetch --prune`. The UI trusts that tracking ref and
-    /// offers a remote delete, which git then rejects with "remote ref does not
-    /// exist". That isn't a real failure — the desired end state (no such branch
-    /// on origin) already holds — so we swallow it and fall through to prune the
-    /// stale ref, which is what actually clears the phantom from the UI. Without
-    /// this the request errored *before* the prune ran, so the bad menu entry
-    /// persisted and every retry failed.
-    pub async fn delete_remote_branch(
-        &self,
-        name: &str,
-        token: Option<TransportCredential>,
-    ) -> Result<String> {
-        self.delete_remote_branch_on("origin", name, token).await
-    }
-
-    /// Delete several branches on `remote` in ONE push (`git push <remote>
-    /// --delete a b c`): one connection to the remote instead of one per
-    /// branch — a bulk delete of 8 branches spent ~3.7 s per push (31 s).
-    /// An error means at least one ref failed: the caller retries those one
-    /// by one with [`Self::delete_remote_branch_on`], which also treats an
-    /// already-gone ref as done.
-    pub async fn delete_remote_branches_on(
-        &self,
-        remote: &str,
-        names: &[String],
-        token: Option<TransportCredential>,
-    ) -> Result<()> {
-        Self::guard_ref(remote)?;
-        for name in names {
-            Self::guard_ref(name)?;
-        }
-        if !self.remotes().await?.iter().any(|r| r.name == remote) {
-            return Err(Error::Invalid(format!("no remote named '{remote}'")));
-        }
-        // Qualify `refs/heads/<name>` so same-named remote tags never collide.
-        let mut left: Vec<&str> = names.iter().map(String::as_str).collect();
-        for retry in [false, true] {
-            let refspecs: Vec<String> = left.iter().map(|n| format!("refs/heads/{n}")).collect();
-            let mut args = vec!["push", remote, "--delete"];
-            args.extend(refspecs.iter().map(String::as_str));
-            let (ok, stdout, stderr, code) = self.run_remote_raw(&args, token.clone()).await?;
-            if ok {
-                break;
-            }
-            let gone: Vec<&str> = stderr.lines().filter_map(absent_delete_ref).collect();
-            if retry || gone.is_empty() {
-                return Err(upstream_err(&stderr, &stdout, code));
-            }
-            left.retain(|n| !gone.contains(n));
-            if left.is_empty() {
-                break;
-            }
-        }
-        // Prune the tracking refs in one go too (best-effort: push may have).
-        let tracking: Vec<String> = names.iter().map(|n| format!("{remote}/{n}")).collect();
-        let mut args = vec!["branch", "-r", "-D", "--end-of-options"];
-        args.extend(tracking.iter().map(String::as_str));
-        let _ = self.run_raw(&args, &[]).await;
-        Ok(())
-    }
-
-    /// [`Self::delete_remote_branch`] against the NAMED remote
-    /// (`git push <remote> --delete <name>`). The remote-ref row for
-    /// `upstream/feature-x` must delete `feature-x` on `upstream` — routing it
-    /// to origin destroyed the wrong branch. `remote` must be a configured
-    /// remote (an unknown name is a 400, never a guess); the caller decides
-    /// whether the account token may be offered to that remote's host.
-    pub async fn delete_remote_branch_on(
-        &self,
-        remote: &str,
-        name: &str,
-        token: Option<TransportCredential>,
-    ) -> Result<String> {
-        Self::guard_ref(remote)?;
-        Self::guard_ref(name)?;
-        if !self.remotes().await?.iter().any(|r| r.name == remote) {
-            return Err(Error::Invalid(format!("no remote named '{remote}'")));
-        }
-        // Qualify `refs/heads/<name>` so same-named remote tags never collide.
-        let refspec = format!("refs/heads/{name}");
-        let (ok, stdout, stderr, code) = self
-            .run_remote_raw(&["push", remote, "--delete", &refspec], token)
-            .await?;
-        let already_gone = !ok && remote_ref_absent(&stderr);
-        if !ok && !already_gone {
-            let err = upstream_err(&stderr, &stdout, code);
-            tracing::warn!(repo = %self.repo_path.display(), remote, branch = name, "delete_remote_branch_on: {err}");
-            return Err(err);
-        }
-        // Explicitly prune the local remote-tracking ref so deletion appears immediately.
-        let _ = self
-            .run(&["update-ref", "-d", &format!("refs/remotes/{remote}/{name}")])
-            .await;
-        if already_gone {
-            return Ok(format!(
-                "{remote}/{name} was already absent on {remote}; pruned the stale local tracking ref"
-            ));
-        }
-        // Happy path: surface git's own summary (stdout + stderr, minus noise),
-        // mirroring `run_remote`.
-        let mut combined = strip_noise(&stdout);
-        let err = strip_noise(&stderr);
-        if !err.is_empty() {
-            if !combined.is_empty() {
-                combined.push('\n');
-            }
-            combined.push_str(&err);
-        }
-        Ok(combined)
-    }
-
-    /// Rename local branch `from` → `to` (`git branch -m`).
-    pub async fn rename_branch(&self, from: &str, to: &str) -> Result<()> {
-        self.run(&["branch", "-m", "--end-of-options", from, to])
-            .await?;
-        Ok(())
-    }
-
-    /// Create a tag at `sha`: annotated (`-a … -m <msg>`) when `message` is
-    /// present, lightweight otherwise.
-    pub async fn create_tag(&self, name: &str, sha: &str, message: Option<&str>) -> Result<()> {
-        match message.filter(|m| !m.is_empty()) {
-            Some(msg) => {
-                self.run(&["tag", "-a", "-m", msg, "--end-of-options", name, sha])
-                    .await?;
-            }
-            None => {
-                self.run(&["tag", "--end-of-options", name, sha]).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Push a single tag to `origin` (`git push origin refs/tags/<name>`).
-    /// Returns the combined push output.
-    pub async fn push_tag(&self, name: &str, token: Option<TransportCredential>) -> Result<String> {
-        Self::guard_ref(name)?;
-        let refspec = format!("refs/tags/{name}");
-        self.run_remote(&["push", "origin", &refspec], token).await
-    }
-
-    /// Delete a local tag (`git tag -d <name>`).
-    pub async fn delete_tag(&self, name: &str) -> Result<()> {
-        self.run(&["tag", "-d", "--end-of-options", name]).await?;
-        Ok(())
-    }
-
-    /// Delete a tag on `origin` (`git push origin --delete refs/tags/<name>`).
-    /// Returns the combined push output.
-    pub async fn delete_remote_tag(
-        &self,
-        name: &str,
-        token: Option<TransportCredential>,
-    ) -> Result<String> {
-        Self::guard_ref(name)?;
-        let refspec = format!("refs/tags/{name}");
-        self.run_remote(&["push", "origin", "--delete", &refspec], token)
-            .await
-    }
-
     /// Run a mutating git command with a short bounded retry when the index is
     /// locked by a CONCURRENT git process. Agent sessions run git in the same
     /// repos the user clicks around in, so "Unable to create '….git/index.lock':
@@ -3944,10 +3757,10 @@ impl LocalGit {
     pub(crate) async fn run_locked(&self, args: &[&str]) -> Result<()> {
         let (ok, out, err, code) = self.run_raw_retry_lock(args).await?;
         if !ok {
-            let e = upstream_err(&err, &out, code);
+            let e = local_write_err(&err, &out, code, verb_of(args));
             tracing::warn!(
                 repo = %self.repo_path.display(),
-                args = ?args,
+                verb = verb_of(args),
                 code = code,
                 "git failed: {e}"
             );
@@ -3963,9 +3776,20 @@ impl LocalGit {
     /// 0 with "No local changes to save", and swallowing that toasted a
     /// success that did nothing.
     pub async fn stash_save(&self) -> Result<String> {
-        let (ok, out, err, code) = self
-            .run_raw_retry_lock(&["stash", "push", "--include-untracked"])
-            .await?;
+        self.stash_save_with(None, true).await
+    }
+
+    /// [`Self::stash_save`] with a message (G-241) and the choice to leave
+    /// untracked files in place.
+    pub async fn stash_save_with(&self, message: Option<&str>, untracked: bool) -> Result<String> {
+        let mut args = vec!["stash", "push"];
+        if untracked {
+            args.push("--include-untracked");
+        }
+        if let Some(m) = message.map(str::trim).filter(|m| !m.is_empty()) {
+            args.extend(["-m", m]);
+        }
+        let (ok, out, err, code) = self.run_raw_retry_lock(&args).await?;
         if !ok {
             return Err(upstream_err(&err, &out, code));
         }
@@ -4059,7 +3883,10 @@ impl LocalGit {
     /// Apply the stash with commit `sha` onto the working tree, keeping it in the
     /// list. A resulting merge conflict is a normal outcome (see `stash_pop`).
     pub async fn stash_apply(&self, sha: &str) -> Result<String> {
-        self.resolve_stash_selector(sha).await?;
+        // A discard backup Otto kept in Recovery (G-243) applies the same way.
+        if !self.is_kept_tip(sha).await {
+            self.resolve_stash_selector(sha).await?;
+        }
         // Validate membership above, but apply the immutable object ID: another
         // process can renumber stash selectors before this command executes.
         let (ok, out, err, code) = self.run_raw_retry_lock(&["stash", "apply", sha]).await?;
@@ -4073,6 +3900,36 @@ impl LocalGit {
     pub async fn stash_drop(&self, sha: &str) -> Result<String> {
         self.resolve_stash_selector(sha).await?;
         crate::stash_identity::drop_selected(self, &self.repo_path, sha).await
+    }
+
+    /// Overwrite one file in the working tree with its content at `rev` (the
+    /// index when `None`); the index is left alone.
+    pub async fn restore_file(&self, path: &str, rev: Option<&str>) -> Result<()> {
+        Self::guard_path(path)?;
+        let source = rev
+            .map(|r| Self::guard_ref(r).map(|()| format!("--source={r}")))
+            .transpose()?;
+        let mut args = vec!["restore", "--worktree"];
+        args.extend(source.as_deref());
+        args.extend(["--", path]);
+        self.run(&args).await.map(drop)
+    }
+
+    /// Put a dropped stash commit back at `stash@{0}` under `message` (its
+    /// old reflog subject) — the Undo of [`Self::stash_drop`].
+    pub async fn stash_store(&self, sha: &str, message: &str) -> Result<String> {
+        if !is_full_oid(sha) {
+            return Err(Error::Invalid(
+                "stash restore needs a full commit id".into(),
+            ));
+        }
+        let (ok, out, err, code) = self
+            .run_raw_retry_lock(&["stash", "store", "-m", message, sha])
+            .await?;
+        if ok {
+            return Ok(out.trim().to_string());
+        }
+        Err(upstream_err(&err, &out, code))
     }
 
     // -- merge + conflict resolution ----------------------------------------
@@ -4229,50 +4086,62 @@ impl LocalGit {
     /// Dry-run a merge of `source` into `target` via `git merge-tree --write-tree`
     /// (writes only to the object DB — the index and working tree are NEVER
     /// touched). Lets callers warn about conflicts BEFORE starting a real merge.
-    pub async fn merge_preview(&self, source: &str, target: &str) -> Result<MergePreview> {
+    /// `base` replaces the computed merge base: `<sha>^` with `source = <sha>`
+    /// predicts a cherry-pick of that commit onto `target` (G-164).
+    pub async fn merge_preview(
+        &self,
+        source: &str,
+        target: &str,
+        base: Option<&str>,
+    ) -> Result<MergePreview> {
         Self::guard_ref(source)?;
         Self::guard_ref(target)?;
+        if let Some(b) = base {
+            Self::guard_ref(b)?;
+        }
+        let base_arg = base.map(|b| format!("--merge-base={b}"));
         // No-op merge: source already contained in target.
         if self.is_ancestor_of(source, target).await.unwrap_or(false) {
             return Ok(MergePreview {
                 conflicts: false,
                 conflicted_files: Vec::new(),
                 up_to_date: true,
+                unknown: None,
             });
         }
         // `--no-messages -z`: without them the "Auto-merging x" / "CONFLICT
         // (content): …" message block that follows the name list was read as
         // more conflicted FILE names, and a quoted name never matched.
-        let (ok, stdout, _stderr, code) = self
-            .run_raw_class(
-                &[
-                    "merge-tree",
-                    "--write-tree",
-                    "--name-only",
-                    "--no-messages",
-                    "-z",
-                    target,
-                    source,
-                ],
-                &[],
-                SpawnClass::LocalRead,
-            )
+        let mut args = vec![
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+        ];
+        args.extend(base_arg.as_deref());
+        args.extend([target, source]);
+        let (ok, stdout, stderr, code) = self
+            .run_raw_class(&args, &[], SpawnClass::LocalRead)
             .await?;
         if ok {
             return Ok(MergePreview {
                 conflicts: false,
                 conflicted_files: Vec::new(),
                 up_to_date: false,
+                unknown: None,
             });
         }
         // `merge-tree` exits exactly 1 for "conflicts". Any other non-zero code is
-        // a usage/ref error (e.g. an older git) — don't block; let the real merge
-        // surface it.
+        // a usage/ref error (an older git, unrelated histories): "couldn't
+        // tell", never a green "no conflicts". The real merge stays possible.
         if code != Some(1) {
+            let why = stderr.lines().map(str::trim).find(|l| !l.is_empty());
             return Ok(MergePreview {
                 conflicts: false,
                 conflicted_files: Vec::new(),
                 up_to_date: false,
+                unknown: Some(why.unwrap_or("git merge-tree failed").to_string()),
             });
         }
         // Output: the tree OID record, then one record per conflicted file.
@@ -4286,6 +4155,7 @@ impl LocalGit {
             conflicts: true,
             conflicted_files,
             up_to_date: false,
+            unknown: None,
         })
     }
 
@@ -4348,6 +4218,11 @@ impl LocalGit {
             .merge_branch_inner(source, target, strategy, Some(&sha))
             .await
         {
+            Ok(mut r) if r.status == "conflicts" => {
+                self.park_autostash(&sha, &origin).await;
+                r.note = Some(crate::ops::PARKED_NOTE.into());
+                Ok(r)
+            }
             Ok(r) => Ok(r),
             Err(e) => Err(self.restore_autostash(e, &sha, &origin).await),
         }
@@ -4417,6 +4292,7 @@ impl LocalGit {
                 ]
             }
         };
+        self.refuse_ignored_in_the_way(source).await?;
         let envs = vec![("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())];
         let (success, stdout, stderr, code) = self.run_raw(&args, &envs).await?;
         let combined = format!("{stdout}\n{stderr}");
@@ -4545,6 +4421,7 @@ impl LocalGit {
                 source: None,
                 ours: None,
                 conflicted_files: Vec::new(),
+                step: None,
             });
         }
         let (rebase_theirs, ours) = match op.as_deref() {
@@ -4566,12 +4443,20 @@ impl LocalGit {
             Some("rebase") => rebase_theirs.or_else(|| Some("rebase".to_string())),
             _ => None,
         };
+        let step = match op.as_deref() {
+            Some("rebase") => {
+                let conflicted = !conflicted_files.is_empty();
+                crate::plumbing::rebase_step(self.repo_path.clone(), conflicted).await
+            }
+            _ => None,
+        };
         Ok(MergeConflictStatus {
             merging: true,
             op,
             source,
             ours,
             conflicted_files,
+            step,
         })
     }
 
@@ -4635,6 +4520,7 @@ impl LocalGit {
                 } else {
                     crate::parse::parse_conflict_segments(&String::from_utf8_lossy(&bytes))
                 },
+                stages: crate::plumbing::conflict_stages(self.repo_path.clone(), path.into()).await,
             },
             fingerprint,
         ))
@@ -4667,8 +4553,21 @@ impl LocalGit {
 
     /// Explicit whole-file actions preserve binary bytes and represent deletion
     /// as removal, never as an empty replacement file.
-    pub async fn resolve_take_side(&self, path: &str, side: &str) -> Result<()> {
+    ///
+    /// G-262: `expected_fingerprint` (from `GET /conflict`) refuses a file
+    /// rewritten since the view loaded, and "keep" refuses a file that still
+    /// holds `<<<<<<<` / `>>>>>>>` lines unless `allow_markers` (a file that
+    /// documents markers).
+    pub async fn resolve_take_side(
+        &self,
+        path: &str,
+        side: &str,
+        expected_fingerprint: Option<&str>,
+        allow_markers: bool,
+    ) -> Result<()> {
         let (ours, theirs) = self.conflict_sides(path).await?;
+        self.refuse_stale_or_marked(path, side, expected_fingerprint, allow_markers)
+            .await?;
         let delete = match side {
             "ours" => !ours,
             "theirs" => !theirs,
@@ -4852,6 +4751,14 @@ impl LocalGit {
                 // None = a staged squash (or nothing): require actual staged
                 // changes so this can't produce a confusing git error.
                 if self.op_in_progress().await.is_none() {
+                    // Staged changes alone are not a squash: the merge was
+                    // finished elsewhere and these are the next commit's.
+                    if !self.squash_pending().await {
+                        return Err(Error::Conflict(
+                            "no merge in progress — it was already finished; nothing to conclude"
+                                .into(),
+                        ));
+                    }
                     let (staged_empty, ..) =
                         self.run_raw(&["diff", "--cached", "--quiet"], &[]).await?;
                     if staged_empty {
@@ -4907,12 +4814,13 @@ impl LocalGit {
             });
         }
         let commit = self.run(&["rev-parse", "HEAD"]).await?.trim().to_string();
+        let note = self.restore_parked(false).await;
         Ok(MergeResult {
             status: "merged".into(),
             commit: Some(commit),
             conflicted_files: Vec::new(),
             repo_status: self.status().await?,
-            note: None,
+            note,
         })
     }
 
@@ -4962,6 +4870,7 @@ impl LocalGit {
                 }
             }
         }
+        self.restore_parked(true).await;
         self.status().await
     }
 
@@ -5011,22 +4920,6 @@ fn combine_push_output(stdout: &str, stderr: &str) -> String {
     c
 }
 
-/// True when `git push origin --delete <ref>` failed only because the ref is
-/// already gone on origin. Git's wording is stable: "remote ref does not
-/// exist". Lets [`LocalGit::delete_remote_branch`] treat that as a no-op
-/// success (the branch is absent either way) rather than a hard error.
-fn remote_ref_absent(stderr: &str) -> bool {
-    stderr.contains("remote ref does not exist")
-}
-
-/// The branch an `error: unable to delete '<name>': remote ref does not exist` line names.
-fn absent_delete_ref(line: &str) -> Option<&str> {
-    let raw = line
-        .strip_prefix("error: unable to delete '")?
-        .strip_suffix("': remote ref does not exist")?;
-    Some(raw.strip_prefix("refs/heads/").unwrap_or(raw))
-}
-
 /// The private ref [`LocalGit::fetch_pr_head`] fetches a PR head into:
 /// `refs/otto/pr-review/<n>-<first 12 of head_sha>`, or `<n>` when the head
 /// is unknown. A sibling name (not `<n>/<sha>`) so it never D/F-conflicts with
@@ -5051,90 +4944,6 @@ pub(crate) fn pr_review_ref(pr_number: u64, head_sha: Option<&str>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Askpass helper for https remotes
-// ---------------------------------------------------------------------------
-
-/// Temp executable script handed to git via GIT_ASKPASS. Echoes a placeholder
-/// username or token only for an HTTP(S) prompt matching the credential's
-/// approved authority. The token lives in OTTO_GIT_TOKEN, never on disk.
-/// Generic/SSH prompts and rewritten unrelated destinations are refused. Works for
-/// GitHub (any username + PAT), Bitbucket (see [`AskPass::envs`] — API tokens
-/// need the magic `x-bitbucket-api-token-auth` username; access tokens use
-/// `x-token-auth`) and GitLab (any username + PAT).
-pub(crate) struct AskPass {
-    // Held to keep the temp file alive for the duration of the command.
-    _file: tempfile::TempPath,
-    path: PathBuf,
-    credential: TransportCredential,
-}
-
-impl AskPass {
-    pub(crate) fn new(credential: &TransportCredential) -> Result<Self> {
-        use std::io::Write;
-        let mut f = tempfile::Builder::new()
-            .prefix("otto-askpass-")
-            .suffix(".sh")
-            .tempfile()
-            .map_err(|e| Error::Internal(format!("askpass tmp: {e}")))?;
-        f.write_all(include_bytes!("askpass.sh"))
-            .map_err(|e| Error::Internal(format!("askpass write: {e}")))?;
-        f.flush().ok();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(f.path(), std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| Error::Internal(format!("askpass chmod: {e}")))?;
-        }
-        let path = f.path().to_path_buf();
-        Ok(Self {
-            _file: f.into_temp_path(),
-            path,
-            credential: credential.clone(),
-        })
-    }
-
-    pub(crate) fn envs(&self) -> Vec<(String, String)> {
-        let mut envs = vec![
-            (
-                "GIT_ASKPASS".to_string(),
-                self.path.to_string_lossy().into_owned(),
-            ),
-            ("OTTO_GIT_TOKEN".to_string(), self.credential.token.clone()),
-            (
-                "OTTO_GIT_ORIGINS".to_string(),
-                self.credential.origins.join("\n"),
-            ),
-            ("OTTO_GIT_USERNAME".to_string(), "x-token-auth".to_string()),
-            // System credential helpers (osxkeychain) run BEFORE askpass, and
-            // a stale credential they serve (e.g. a dying Bitbucket app
-            // password) draws a 410 — a HARD error git never retries with the
-            // next credential source, so the account token below is never
-            // consulted. When Otto supplies the credential it must be
-            // authoritative: reset the helper list via config-env (the
-            // equivalent of `git -c credential.helper=`).
-            ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
-            (
-                "GIT_CONFIG_KEY_0".to_string(),
-                "credential.helper".to_string(),
-            ),
-            ("GIT_CONFIG_VALUE_0".to_string(), String::new()),
-        ];
-        // Atlassian API tokens (the app-password replacement, prefix ATATT)
-        // authenticate git-over-HTTPS only under this exact magic username —
-        // `x-token-auth` (the default) gets 410 Gone from bitbucket.org. The
-        // prefix is Atlassian-specific, so this never misfires for GitHub
-        // (ghp_/github_pat_) or GitLab (glpat-) tokens.
-        if self.credential.token.starts_with("ATATT") {
-            envs.push((
-                "OTTO_GIT_USERNAME".to_string(),
-                "x-bitbucket-api-token-auth".to_string(),
-            ));
-        }
-        envs
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Clone
 // ---------------------------------------------------------------------------
 
@@ -5151,6 +4960,15 @@ mod tests;
 #[cfg(test)]
 #[path = "local/sweep_ignored_tests.rs"]
 mod sweep_ignored_tests;
+
+#[path = "local/engine_safety.rs"]
+mod engine_safety;
+use engine_safety::hook_budget_secs;
+pub(crate) use engine_safety::stall_secs;
+
+#[cfg(test)]
+#[path = "local/engine_safety_tests.rs"]
+mod engine_safety_tests;
 
 /// Merged marks, the up-to-date merge guard and the launcher-file sweep.
 /// Kept beside the code (not in `local/tests.rs`) so each fix carries the
@@ -5338,6 +5156,11 @@ mod merge_and_marks_tests {
         std::fs::write(dir.join(".agents/mcp_config.json"), "{\"secret\":1}").unwrap();
         std::fs::write(dir.join(".grok/config.toml"), "secret = 1").unwrap();
         std::fs::write(dir.join(".mcp.json"), "{}").unwrap();
+        // G-012: `.env*` at the root AND nested in a package.
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        for f in [".env", ".env.local", "pkg/.env", "pkg/.env.local"] {
+            std::fs::write(dir.join(f), "TOKEN=secret").unwrap();
+        }
         let git = LocalGit::new(&dir);
         assert!(git.commit_all_if_dirty("noop").await.unwrap().is_none());
         std::fs::write(dir.join("work.txt"), "w").unwrap();

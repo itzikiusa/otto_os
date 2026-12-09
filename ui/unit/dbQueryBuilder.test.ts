@@ -5,6 +5,7 @@ import {
   emptyGroup,
   emptyQuery,
   escapeLike,
+  findTable,
   literal,
   mergeGroupBy,
   opsFor,
@@ -198,10 +199,15 @@ test('joins qualify every column; multi-column ON; aliases only when they differ
     {
       type: 'LEFT',
       table: { alias: 'customers', schema: 'public', table: 'customers' },
-      on: [
-        { left: col('customer_id', 'o'), right: col('id', 'customers') },
-        { left: col('region', 'o'), right: col('region', 'customers') },
-      ],
+      on: {
+        kind: 'group',
+        id: 'on',
+        conj: 'AND',
+        items: [
+          cond({ target: { ref: col('customer_id', 'o') }, op: '=', right: col('id', 'customers') }),
+          cond({ target: { ref: col('region', 'o') }, op: '=', right: col('region', 'customers') }),
+        ],
+      },
     },
   ];
   q.select = [
@@ -342,7 +348,8 @@ test('parse: hand-written SQL the builder can hold', () => {
   if (!r.ok) return;
   assert.equal(r.query.from?.alias, 'o');
   assert.equal(r.query.joins[0].table.alias, 'c');
-  assert.deepEqual(r.query.joins[0].on[0], { left: col('customer_id', 'o'), right: col('id', 'c') });
+  // ON is kept as written (no side swap), so the text reopens unchanged.
+  assert.deepEqual({ ...r.query.joins[0].on?.items[0], id: '' }, { kind: 'cond', id: '', target: { ref: col('id', 'c') }, op: '=', right: col('customer_id', 'o') });
   assert.equal(r.query.where.conj, 'AND');
   assert.equal(r.query.where.items[1].kind, 'group');
   assert.equal(r.query.groupBy.length, 1);
@@ -356,9 +363,9 @@ test('parse: what the builder cannot hold is refused with a reason', () => {
   for (const sql of [
     'SELECT * FROM a UNION SELECT * FROM b',
     'SELECT * FROM (SELECT 1) t',
-    'SELECT * FROM t WHERE lower(name) = 1',
+    'SELECT * FROM t WHERE id IN (SELECT 1)',
     'WITH x AS (SELECT 1) SELECT * FROM x',
-    'SELECT id FROM a JOIN b ON a.id = b.id WHERE id = 1',
+    'SELECT * FROM a JOIN b',
   ]) {
     const r = parseSelect(sql, 'mysql');
     assert.equal(r.ok, false, sql);
@@ -371,4 +378,218 @@ test('parse: what the builder cannot hold is refused with a reason', () => {
     assert.equal(r.query.select[0].as, 'full_name');
     assert.match(buildSelect(r.query), /CONCAT\(first, ' ', last\) AS `full_name`, `id`/);
   }
+});
+
+// ── C-476: forms the parser refused to rewrite, and ordinals / name case ────
+
+test('parse: IS NOT TRUE / IS NOT FALSE stay verbatim, never rewritten to IS FALSE / IS TRUE (#155)', () => {
+  for (const d of DIALECTS) {
+    for (const w of ['TRUE', 'FALSE', 'true']) {
+      const r = parseSelect(`SELECT * FROM t WHERE a IS NOT ${w}`, d);
+      assert.ok(r.ok, `${d} IS NOT ${w}`);
+      if (r.ok) assert.deepEqual({ ...r.query.where.items[0], id: '' }, { kind: 'raw', id: '', sql: `a IS NOT ${w}` });
+    }
+    assert.ok(parseSelect('SELECT * FROM t WHERE a IS TRUE AND b IS FALSE', d).ok, d);
+  }
+});
+
+test('parse: ClickHouse FINAL and ANY/ALL/ASOF/GLOBAL joins are refused, not read as aliases (#156)', () => {
+  for (const sql of [
+    'SELECT * FROM events FINAL',
+    'SELECT * FROM events FINAL WHERE id = 1',
+    'SELECT * FROM events SAMPLE 0.1',
+    'SELECT * FROM a ANY LEFT JOIN b ON a.id = b.id',
+    'SELECT * FROM a ALL INNER JOIN b ON a.id = b.id',
+    'SELECT * FROM a ASOF JOIN b ON a.id = b.id',
+    'SELECT * FROM a GLOBAL JOIN b ON a.id = b.id',
+    'SELECT * FROM a AS x GLOBAL INNER JOIN b ON x.id = b.id',
+    'SELECT * FROM a ARRAY JOIN tags',
+  ]) {
+    const r = parseSelect(sql, 'clickhouse');
+    assert.equal(r.ok, false, sql);
+  }
+  const r = parseSelect('SELECT * FROM events FINAL', 'clickhouse');
+  if (!r.ok) assert.match(r.error, /“FINAL” is beyond what the builder can edit/);
+  // A real alias still parses.
+  const ok = parseSelect('SELECT e.id FROM events e', 'clickhouse');
+  assert.ok(ok.ok && ok.query.from?.alias === 'e');
+});
+
+test('parse: = TRUE stays a comparison on MySQL/Postgres (x = 1 is not x IS TRUE); ClickHouse = true is IS TRUE', () => {
+  for (const d of ['mysql', 'postgres'] as const) {
+    const r = parseSelect('SELECT * FROM orders WHERE is_gift = TRUE AND x != false', d);
+    assert.ok(r.ok, d);
+    if (!r.ok) continue;
+    const [a, b] = r.query.where.items as Condition[];
+    assert.deepEqual([a.op, a.value, b.op, b.value], ['=', 'true', '!=', 'false'], d);
+    r.query.types = { 'orders.is_gift': 'boolean', 'orders.x': 'boolean' };
+    assert.match(buildSelect(r.query), d === 'mysql' ? /WHERE `is_gift` = TRUE\n  AND `x` <> FALSE/ : /WHERE "is_gift" = TRUE/);
+  }
+  const ch = parseSelect('SELECT * FROM t WHERE a = true', 'clickhouse');
+  assert.ok(ch.ok && (ch.query.where.items[0] as Condition).op === 'IS_TRUE');
+});
+
+test('parse: GROUP BY / ORDER BY ordinals point at the output columns (#166)', () => {
+  const r = parseSelect('SELECT status, COUNT(*) AS n FROM t GROUP BY 1 ORDER BY 2 DESC', 'mysql');
+  assert.ok(r.ok, r.ok ? '' : r.error);
+  if (!r.ok) return;
+  assert.deepEqual(r.query.groupBy, [{ kind: 'ordinal', n: 1 }]);
+  assert.deepEqual(r.query.orderBy[0].target, { kind: 'select', id: r.query.select[1].id });
+  const sql = buildSelect(r.query);
+  assert.match(sql, /GROUP BY 1\nORDER BY `n` DESC;$/);
+  assert.deepEqual(validate(r.query), [], 'the ordinal groups status');
+  for (const bad of [
+    'SELECT status FROM t GROUP BY 2',
+    'SELECT status FROM t GROUP BY 0',
+    'SELECT * FROM t GROUP BY 1',
+    'SELECT *, status FROM t ORDER BY 2',
+    'SELECT t.*, status FROM t ORDER BY 2',
+    'SELECT status FROM t ORDER BY 1.5',
+  ]) {
+    assert.equal(parseSelect(bad, 'mysql').ok, false, bad);
+  }
+});
+
+test('validate: a GROUP BY ordinal that points at an aggregate or past the list is an error', () => {
+  const q = ordersQuery('postgres');
+  q.select = [
+    { kind: 'column', id: 'a', ref: col('region') },
+    { kind: 'aggregate', id: 'b', fn: 'COUNT', ref: null },
+  ];
+  q.groupBy = [{ kind: 'ordinal', n: 2 }];
+  assert.match(validate(q).map((i) => i.message).join('\n'), /GROUP BY 2 doesn’t point at a column/);
+  q.groupBy = [{ kind: 'ordinal', n: 1 }];
+  assert.deepEqual(validate(q), []);
+  assert.deepEqual(suggestGroupBy(q), []);
+  assert.deepEqual(mergeGroupBy(q.groupBy, [col('status')]), [{ kind: 'ordinal', n: 1 }, col('status')]);
+});
+
+test('parse: unquoted names fold to lower case on Postgres only; quoted names are kept (#164)', () => {
+  const pg = parseSelect('SELECT Status, COUNT(*) AS Total FROM Shop.Orders O ORDER BY Total', 'postgres');
+  assert.ok(pg.ok, pg.ok ? '' : pg.error);
+  if (pg.ok) {
+    assert.deepEqual(pg.query.from, { alias: 'o', schema: 'shop', table: 'orders' });
+    assert.deepEqual((pg.query.select[0] as { ref: unknown }).ref, { alias: 'o', column: 'status' });
+    assert.equal(pg.query.select[1].as, 'total');
+    assert.equal(pg.query.orderBy[0].target.kind, 'select');
+  }
+  const quoted = parseSelect('SELECT "Status" FROM "Orders"', 'postgres');
+  assert.ok(quoted.ok && quoted.query.from?.table === 'Orders');
+  const my = parseSelect('SELECT Status FROM Orders', 'mysql');
+  assert.ok(my.ok && my.query.from?.table === 'Orders');
+});
+
+test('findTable: MySQL falls back to the one case-insensitive match; Postgres and ClickHouse are exact (#164)', () => {
+  const list = [{ label: 'orders' }, { label: 'Users' }, { label: 'users' }];
+  assert.equal(findTable(list, 'Orders', 'mysql'), list[0]);
+  assert.equal(findTable(list, 'users', 'mysql'), list[2], 'an exact hit wins');
+  assert.equal(findTable(list, 'USERS', 'mysql'), undefined, 'two case-insensitive hits: ambiguous');
+  assert.equal(findTable(list, 'Orders', 'postgres'), undefined);
+  assert.equal(findTable(list, 'Orders', 'clickhouse'), undefined);
+});
+
+test('round trip: what the property test found — aggregate NULLS emulation, STRING_AGG in ORDER BY, LIKE ending in a backslash, MySQL no-limit', () => {
+  const my = ordersQuery('mysql');
+  my.select = [{ kind: 'column', id: 'a', ref: col('region') }, { kind: 'aggregate', id: 'b', fn: 'MAX', ref: col('total') }];
+  my.groupBy = [col('region')];
+  my.orderBy = [{ id: 'o', target: { kind: 'select', id: 'b' }, dir: 'DESC', nulls: 'first' }];
+  my.where.items.push(cond({ target: { ref: col('status') }, op: 'CONTAINS', value: 'a\\' }));
+  my.limit = null;
+  my.offset = 5;
+  const pg = ordersQuery('postgres');
+  pg.select = [{ kind: 'aggregate', id: 'b', fn: 'STRING_AGG', ref: col('status') }];
+  pg.orderBy = [{ id: 'o', target: { kind: 'select', id: 'b' }, dir: 'ASC', nulls: 'default' }];
+  for (const q of [my, pg]) {
+    const sql = buildSelect(q);
+    const back = parseSelect(sql, q.dialect);
+    assert.ok(back.ok, `${q.dialect}: ${back.ok ? '' : back.error}\n${sql}`);
+    if (!back.ok) continue;
+    back.query.types = q.types;
+    assert.equal(buildSelect(back.query), sql, q.dialect);
+  }
+  const back = parseSelect(buildSelect(my), 'mysql');
+  assert.ok(back.ok && back.query.limit === null && (back.query.where.items[0] as Condition).op === 'CONTAINS');
+});
+
+// ── C-481 / C-482: joins and filters beyond equality pairs ──────────────────
+
+const roundTrip = (sql: string, d: Dialect): string => {
+  const r = parseSelect(sql, d);
+  assert.ok(r.ok, `${d}: ${r.ok ? '' : r.error}\n${sql}`);
+  return r.ok ? buildSelect(r.query) : '';
+};
+
+test('joins: an ON tree with a range pair and a constant round-trips on every dialect (#313)', () => {
+  for (const d of DIALECTS) {
+    const q = (n: string) => quoteIdent(d, n);
+    const sql = `SELECT *\nFROM ${q('a')}\nLEFT JOIN ${q('b')} ON ${q('a')}.${q('x')} >= ${q('b')}.${q('y')} AND ${q('b')}.${q('kind')} = 'k';`;
+    assert.equal(roundTrip(sql, d), sql, d);
+    const r = parseSelect(sql, d);
+    if (r.ok) assert.deepEqual(r.query.joins[0].on?.items.map((it) => (it.kind === 'cond' ? [it.op, it.right?.column ?? it.value] : it.kind)), [['>=', 'y'], ['=', 'k']]);
+  }
+});
+
+test('joins: CROSS JOIN and USING are read and written back as such (#314)', () => {
+  for (const d of DIALECTS) {
+    const q = (n: string) => quoteIdent(d, n);
+    const sql = `SELECT *\nFROM ${q('a')}\nCROSS JOIN ${q('b')}\nINNER JOIN ${q('c')} USING (${q('id')}, ${q('k')});`;
+    assert.equal(roundTrip(sql, d), sql, d);
+    const r = parseSelect(sql, d);
+    if (r.ok) {
+      assert.deepEqual(r.query.joins.map((j) => [j.type, j.on, j.using ?? null]), [['CROSS', null, null], ['INNER', null, ['id', 'k']]]);
+    }
+  }
+});
+
+test('validate: FULL JOIN is an error on MySQL only (#153)', () => {
+  for (const d of DIALECTS) {
+    const q = ordersQuery(d);
+    q.joins = [{ type: 'FULL', table: { alias: 'c', table: 'customers' }, on: { kind: 'group', id: 'g', conj: 'AND', items: [cond({ target: { ref: col('customer_id') }, op: '=', right: col('id', 'c') })] } }];
+    assert.equal(validate(q).some((i) => i.level === 'error' && /FULL OUTER JOIN/.test(i.message)), d === 'mysql', d);
+  }
+});
+
+test('filters: NOT groups and verbatim predicates round-trip; a typed OR gets parentheses beside siblings (#317, #157)', () => {
+  for (const d of DIALECTS) {
+    const q = (n: string) => quoteIdent(d, n);
+    for (const where of [
+      `NOT (${q('status')} = 'a' OR ${q('region')} > 'b')`,
+      `NOT (${q('status')} = 'a')`,
+      `${q('created_at')} > now() - INTERVAL 7 DAY\n  AND NOT (lower(${q('status')}) = 'x')`,
+    ]) {
+      const sql = `SELECT *\nFROM ${q('orders')}\nWHERE ${where};`;
+      assert.equal(roundTrip(sql, d), sql, `${d}: ${where}`);
+    }
+  }
+  const q = ordersQuery('mysql');
+  q.where.items.push({ kind: 'raw', id: 'r1', sql: "status = 'a' OR status = 'b'" }, cond({ target: { ref: col('total') }, op: '>', value: '1' }));
+  assert.match(buildSelect(q), /WHERE \(status = 'a' OR status = 'b'\)\n  AND `total` > 1\n/);
+  q.where.items = [{ kind: 'raw', id: 'r2', sql: "status BETWEEN 'a' AND 'b'" }, cond({ target: { ref: col('total') }, op: '>', value: '1' })];
+  assert.match(buildSelect(q), /WHERE status BETWEEN 'a' AND 'b'\n  AND/, 'BETWEEN … AND needs no parentheses');
+});
+
+test('filters: verbatim parts keep their exact text; value words never become quoted columns', () => {
+  const pg = parseSelect("SELECT data->>'k' AS k FROM t WHERE data->>'k' = 'v' AND created_at > current_date", 'postgres');
+  assert.ok(pg.ok);
+  if (pg.ok) {
+    assert.deepEqual(pg.query.where.items.map((it) => (it.kind === 'raw' ? it.sql : it.kind)), ["data->>'k' = 'v'", 'created_at > current_date']);
+    assert.equal(pg.query.select[0].kind === 'expr' && pg.query.select[0].sql, "data->>'k'");
+  }
+  // CURRENT_DATE and the like are values: quoting them would make them a column.
+  const vw = parseSelect("SELECT current_date FROM t WHERE current_date > '2020-01-01'", 'mysql');
+  assert.ok(vw.ok && !buildSelect(vw.query).includes('`current_date`'));
+  // MySQL reads "…" as a string, not a name.
+  const my = parseSelect('SELECT * FROM t WHERE name = "bob"', 'mysql');
+  assert.ok(my.ok && buildSelect(my.query).includes("WHERE `name` = 'bob'"));
+  // A column on the right only when qualified or quoted.
+  const cmp = parseSelect('SELECT * FROM t WHERE t.a > t.b', 'mysql');
+  assert.ok(cmp.ok && buildSelect(cmp.query).includes('WHERE `a` > `b`'));
+});
+
+test('validate: a number column compared with text is flagged (#165)', () => {
+  const q = ordersQuery('postgres');
+  q.where.items.push(cond({ target: { ref: col('total') }, op: '=', value: 'abc' }), cond({ target: { ref: col('id') }, op: 'IN', values: ['1', '2'] }));
+  q.having.items.push(cond({ target: { ref: col('id', 'orders'), fn: 'COUNT' }, op: '>', value: 'x' }));
+  const warns = validate(q).filter((i) => /is a number/.test(i.message)).map((i) => i.message);
+  assert.deepEqual(warns, ['total is a number, but “abc” is not — it is sent as text.', 'COUNT(id) is a number, but “x” is not — it is sent as text.']);
 });

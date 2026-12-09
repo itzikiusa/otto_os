@@ -80,7 +80,44 @@ impl GitConfigMap {
     }
 }
 
+/// The remote a plain `git push` of `branch` goes to (and its upstream
+/// remote), or a 409 when the configuration makes that push publish more
+/// than this one branch: `push.default=matching`, a `remote.<r>.push`
+/// refspec or a mirror remote (G-014).
+fn single_push_remote(cfg: &GitConfigMap, branch: &str) -> Result<(String, Option<String>)> {
+    let upstream_remote = cfg
+        .get(&format!("branch.{branch}.remote"))
+        .map(|s| s.trim().to_string());
+    let remote = cfg
+        .get(&format!("branch.{branch}.pushremote"))
+        .or_else(|| cfg.get("remote.pushdefault"))
+        .map(|s| s.trim().to_string())
+        .or_else(|| upstream_remote.clone())
+        .unwrap_or_else(|| "origin".into());
+    let mode = cfg.get("push.default").map(str::trim).unwrap_or("simple");
+    if cfg.get(&format!("remote.{remote}.push")).is_some()
+        || !matches!(mode, "simple" | "current" | "upstream")
+        || cfg
+            .get(&format!("remote.{remote}.mirror"))
+            .is_some_and(|s| !s.trim().eq_ignore_ascii_case("false"))
+    {
+        return Err(Error::Conflict(format!(
+            "this push would publish more than '{branch}' (push.default={mode}, a \
+             remote.{remote}.push refspec or a mirror remote) — review the remote push \
+             configuration or push from your Git client"
+        )));
+    }
+    Ok((remote, upstream_remote))
+}
+
 impl LocalGit {
+    /// A plain push of the checked-out branch sends only that branch, or
+    /// fails with [`single_push_remote`]'s 409.
+    pub(crate) async fn refuse_multi_ref_push(&self) -> Result<()> {
+        let (cfg, branch) = tokio::join!(self.read_config(), self.current_branch());
+        single_push_remote(&cfg?, &branch?).map(drop)
+    }
+
     /// Publish only the revision covered by evidence. Branch movement while
     /// credentials are loaded cannot substitute an unverified commit. Explicit
     /// destination and flags suppress configured extra refs/tags/submodules;
@@ -125,6 +162,25 @@ impl LocalGit {
         }
     }
 
+    /// Where a push of `branch` goes, in git's own order (G-196):
+    /// `branch.<b>.pushRemote`, `remote.pushDefault`, the branch's remote,
+    /// then `origin`. Tag pushes use it with an empty branch.
+    pub async fn push_remote_for(&self, branch: &str) -> String {
+        let Ok(cfg) = self.read_config().await else {
+            return "origin".into();
+        };
+        [
+            format!("branch.{branch}.pushremote"),
+            "remote.pushdefault".to_string(),
+            format!("branch.{branch}.remote"),
+        ]
+        .iter()
+        .filter_map(|k| cfg.get(k).map(str::trim))
+        .find(|r| !r.is_empty() && *r != ".")
+        .unwrap_or("origin")
+        .to_string()
+    }
+
     async fn read_config(&self) -> Result<GitConfigMap> {
         let (ok, out, err, _) = self
             .run_raw_class(&["config", "--list", "--null"], &[], SpawnClass::LocalRead)
@@ -160,24 +216,8 @@ impl LocalGit {
             .await?
             .trim()
             .to_string();
-        let upstream_remote = cfg
-            .get(&format!("branch.{branch}.remote"))
-            .map(|s| s.trim().to_string());
-        let remote = cfg
-            .get(&format!("branch.{branch}.pushremote"))
-            .or_else(|| cfg.get("remote.pushdefault"))
-            .map(|s| s.trim().to_string())
-            .or_else(|| upstream_remote.clone())
-            .unwrap_or_else(|| "origin".into());
+        let (remote, upstream_remote) = single_push_remote(&cfg, &branch)?;
         let mode = cfg.get("push.default").map(str::trim).unwrap_or("simple");
-        if cfg.get(&format!("remote.{remote}.push")).is_some()
-            || !matches!(mode, "simple" | "current" | "upstream")
-            || cfg
-                .get(&format!("remote.{remote}.mirror"))
-                .is_some_and(|s| !s.trim().eq_ignore_ascii_case("false"))
-        {
-            return Err(Error::Conflict("force retry requires a single branch push destination; review the remote push configuration".into()));
-        }
         let merge = cfg
             .get(&format!("branch.{branch}.merge"))
             .map(|s| s.trim().to_string());

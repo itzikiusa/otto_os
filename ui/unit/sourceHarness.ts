@@ -125,7 +125,7 @@ export function loadSource(
     },
     $state: state,
     $derived: Object.assign((v: unknown) => v, { by: (fn: () => unknown) => fn() }),
-    $effect: () => {},
+    $effect: Object.assign(() => {}, { root: () => () => {} }),
     localStorage: {
       getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => storage.set(key, value),

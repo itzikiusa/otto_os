@@ -1,0 +1,66 @@
+{
+  "model": {
+    "distinct": false,
+    "from": {
+      "alias": "we\"ird`t",
+      "schema": "my schema",
+      "table": "we\"ird`t"
+    },
+    "joins": [],
+    "select": [
+      {
+        "kind": "column",
+        "id": "s1",
+        "ref": {
+          "alias": "we\"ird`t",
+          "column": "order"
+        }
+      },
+      {
+        "kind": "column",
+        "id": "s2",
+        "ref": {
+          "alias": "we\"ird`t",
+          "column": "back\\slash"
+        }
+      },
+      {
+        "kind": "column",
+        "id": "s3",
+        "ref": {
+          "alias": "we\"ird`t",
+          "column": "名前 ünï"
+        }
+      },
+      {
+        "kind": "column",
+        "id": "s4",
+        "ref": {
+          "alias": "we\"ird`t",
+          "column": "1st"
+        },
+        "as": "select"
+      }
+    ],
+    "where": {
+      "kind": "group",
+      "id": "g1",
+      "conj": "AND",
+      "items": []
+    },
+    "groupBy": [],
+    "having": {
+      "kind": "group",
+      "id": "g2",
+      "conj": "AND",
+      "items": []
+    },
+    "orderBy": [],
+    "limit": null,
+    "offset": null,
+    "types": {}
+  },
+  "mysql": "SELECT \n  `order`,\n  `back\\slash`,\n  `名前 ünï`,\n  `1st` AS `select`\nFROM `my schema`.`we\"ird``t`;",
+  "postgres": "SELECT \n  \"order\",\n  \"back\\slash\",\n  \"名前 ünï\",\n  \"1st\" AS \"select\"\nFROM \"my schema\".\"we\"\"ird`t\";",
+  "clickhouse": "SELECT \n  `order`,\n  `back\\\\slash`,\n  `名前 ünï`,\n  `1st` AS `select`\nFROM `my schema`.`we\"ird``t`;"
+}

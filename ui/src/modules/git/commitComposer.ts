@@ -2,8 +2,9 @@
 // panel so they survive navigation: leaving the Git page (or picking a commit)
 // unmounts WipPanel, which used to throw away a typed summary/description and
 // — worse — the agent draft the person asked for (its reply landed in a dead
-// component). Per repo, per window: sessionStorage for the text (a reload
-// keeps it, another window doesn't share it), module memory for the request.
+// component). Per repo: localStorage for the text, so a quit, an update or a
+// second window keeps it (G-137; entries untouched for DRAFT_TTL_MS go),
+// module memory for the request.
 // A draft starts only on the person's press, and ends with Cancel or when its
 // purpose does: the repo's tab closes, a commit lands, or nothing is left to
 // draft (lib/wipEnd.ts) — a tab switch never throws it away.
@@ -11,9 +12,10 @@
 // Kept apart from the git store on purpose: this is composer state, not
 // repo/fetch state.
 
-import { postNdjsonStream } from '../../lib/api/client';
+import { api, postNdjsonStream } from '../../lib/api/client';
+import { toasts } from '../../lib/toast.svelte';
 import { onWipEnd } from '../../lib/wipEnd';
-import type { DraftCommitMessageResp, DraftCommitStreamLine } from '../../lib/api/types';
+import type { DraftCommitMessageResp, DraftCommitStreamLine, RepoStatusResp, ResetResp } from '../../lib/api/types';
 
 export interface ComposerText {
   subject: string;
@@ -32,12 +34,15 @@ interface Stored extends ComposerText {
 
 const EMPTY: ComposerText = { subject: '', body: '', draftedAt: null };
 const key = (repoId: string): string => `otto_commit_composer:${repoId}`;
+const DRAFT_TTL_MS = 14 * 24 * 3600_000;
 
 function read(repoId: string): Stored {
   try {
-    const raw = sessionStorage.getItem(key(repoId));
+    // sessionStorage: a draft saved before G-137 moved it.
+    const raw = localStorage.getItem(key(repoId)) ?? sessionStorage.getItem(key(repoId));
     if (!raw) return { ...EMPTY };
-    const v = JSON.parse(raw) as Partial<Stored>;
+    const v = JSON.parse(raw) as Partial<Stored> & { at?: number };
+    if (typeof v.at === 'number' && Date.now() - v.at > DRAFT_TTL_MS) return { ...EMPTY };
     return {
       subject: typeof v.subject === 'string' ? v.subject : '',
       body: typeof v.body === 'string' ? v.body : '',
@@ -52,8 +57,9 @@ function read(repoId: string): Stored {
 
 function write(repoId: string, s: Stored): void {
   try {
-    if (!s.subject && !s.body && !s.pending) sessionStorage.removeItem(key(repoId));
-    else sessionStorage.setItem(key(repoId), JSON.stringify(s));
+    sessionStorage.removeItem(key(repoId));
+    if (!s.subject && !s.body && !s.pending) localStorage.removeItem(key(repoId));
+    else localStorage.setItem(key(repoId), JSON.stringify({ ...s, at: Date.now() }));
   } catch {
     /* blocked / over quota — the composer still works, it just won't persist */
   }
@@ -180,4 +186,13 @@ export function watchComposer(repoId: string): () => void {
     if (n <= 0) watchers.delete(repoId);
     else watchers.set(repoId, n);
   };
+}
+
+/** G-139: Undo of a commit just made — a soft reset to its parent that keeps
+ *  the changes staged; the daemon refuses (409) once the commit is on a
+ *  remote or when HEAD moved since. */
+export async function undoCommit(repoId: string, sha: string): Promise<RepoStatusResp> {
+  const r = await api.post<ResetResp>(`/repos/${repoId}/reset`, { sha: `${sha}~1`, mode: 'soft', expected_head: sha, unpublished_only: true });
+  toasts.info('Commit undone', 'Its changes are staged again.');
+  return r.status;
 }

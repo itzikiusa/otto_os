@@ -129,6 +129,38 @@ pub const READ_ONLY_PREFIX: &str = "read_only: ";
 /// agent's context.
 pub const MCP_MAX_ROWS: usize = 200;
 
+tokio::task_local! {
+    /// What a recorded run is, for its history row's `origin` (an agent's
+    /// read-only query, a multi-run item); unset = the person's own run.
+    static HISTORY_ORIGIN: &'static str;
+}
+
+/// Characters of one cell an agent receives; a longer value (text, or JSON
+/// serialized) is cut there with a marker naming its true length, so one
+/// TEXT / JSON column cannot fill the model's context. The agent reads the
+/// rest with `SUBSTRING`.
+pub const MCP_CELL_CHARS: usize = 500;
+
+fn clip_cells(res: &mut QueryResult, cap: usize) {
+    let sets =
+        std::iter::once(&mut res.rows).chain(res.more_results.iter_mut().map(|r| &mut r.rows));
+    for cell in sets.flatten().flatten() {
+        let text = match cell {
+            Value::String(s) if s.len() > cap => std::mem::take(s),
+            Value::Array(_) | Value::Object(_) => match cell.to_string() {
+                json if json.len() > cap => json,
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let total = text.chars().count();
+        *cell = Value::String(match text.char_indices().nth(cap) {
+            Some((cut, _)) => format!("{}… [{total} chars total]", &text[..cut]),
+            None => text,
+        });
+    }
+}
+
 /// Server-side time limit of an agent's read-only query (`/db/mcp-query`),
 /// below the MCP bridge's own call budget (≥ 20 s): the engine stops the
 /// statement itself (MySQL `MAX_EXECUTION_TIME`, Postgres `statement_timeout`,
@@ -368,6 +400,7 @@ pub struct CancelOutcome {
 
 mod export_ops;
 mod finished;
+mod import_ops;
 use finished::{ensure_finished_janitor, FinishedStore};
 #[cfg(test)]
 use finished::{FINISHED_MAX, FINISHED_MAX_BYTES, FINISHED_TTL};
@@ -534,12 +567,16 @@ fn cancel_handle_for(
 
 use crate::export::race_import_cancel;
 pub use crate::export::SharedQueryStatus;
+pub use import_ops::{ImportPreview, ImportProgress};
 
 /// What an import produced — returned to the HTTP handler for its final line.
-#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ImportCounts {
     pub rows: u64,
     pub batches: u64,
+    /// File columns left out because the table generates them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_columns: Vec<String>,
 }
 
 /// A driver + endpoint resolved for one operation. The `_tunnel` clone, when
@@ -595,17 +632,33 @@ impl DbViewerService {
     /// Live Database Explorer SSH tunnels a daemon restart closes (queries
     /// through them fail; the next one opens a new tunnel).
     pub fn restart_impact(&self) -> Vec<otto_core::restart::ImpactItem> {
+        use otto_core::restart::ImpactItem;
         let labels = (
             "Database Explorer SSH tunnel",
             "Database Explorer SSH tunnels",
         );
-        vec![otto_core::restart::ImpactItem::new(
-            false,
-            "db_tunnels",
-            labels,
-            self.tunnels.live_len(),
-            vec![],
-        )]
+        let queries = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        vec![
+            ImpactItem::new(false, "db_tunnels", labels, self.tunnels.live_len(), vec![]),
+            ImpactItem::new(
+                false,
+                "db_queries",
+                ("running database query", "running database queries"),
+                queries,
+                vec![],
+            ),
+            ImpactItem::new(
+                false,
+                "db_multi_runs",
+                ("running multi-run", "running multi-runs"),
+                self.running_multi_runs(),
+                vec![],
+            ),
+        ]
     }
 
     pub fn new(
@@ -1219,7 +1272,35 @@ impl DbViewerService {
                 conn.kind.as_str()
             ))
         })?;
-        Ok(self.registry.get(engine).capabilities())
+        let mut caps = self.registry.get(engine).capabilities();
+        if engine == Engine::Mysql {
+            caps.no_backslash_escapes = self.mysql_no_backslash_escapes(conn_id, user_id).await;
+        }
+        Ok(caps)
+    }
+
+    /// Whether the MySQL session runs with `NO_BACKSLASH_ESCAPES` (C-269), so
+    /// the UI's literals stop doubling `\`. Best effort: None when the server
+    /// cannot be asked within 3 s.
+    async fn mysql_no_backslash_escapes(&self, conn_id: &Id, user_id: &Id) -> Option<bool> {
+        let child = crate::access::child(None);
+        let r = self
+            .resolve(conn_id, user_id, child.as_deref(), "discover")
+            .await
+            .ok()?;
+        let req = crate::types::QueryRequest {
+            statement: "SELECT @@SESSION.sql_mode".into(),
+            ..Default::default()
+        };
+        let run = r.with_lifecycle(r.driver.run(&r.config, &req));
+        let result = tokio::time::timeout(Duration::from_secs(3), run)
+            .await
+            .ok()?
+            .ok()?;
+        let mode = result.rows.first()?.first()?.as_str()?;
+        Some(crate::drivers::mysql::sql_mode_has_no_backslash_escapes(
+            mode,
+        ))
     }
 
     async fn resolve(
@@ -2609,11 +2690,14 @@ impl DbViewerService {
                 SecretRead::CompletionCached,
             )
             .await?;
+        // A form restricted SQL can't prove got here only for an unrestricted
+        // caller (`execution_access_snap`), on the lexer's classification.
         if snap.enforced()
-            && !crate::access::only_reads(&crate::access::operations(
-                r.config.engine,
-                &req.statement,
-            )?)
+            && !crate::access::only_reads(
+                &crate::access::operations(r.config.engine, &req.statement).or_else(|_| {
+                    crate::access::lexer_operations(r.config.engine, &req.statement)
+                })?,
+            )
         {
             // Direct nonproduction mutations passed their separate resource gate.
             // Approved changes use another resolver operation entirely.
@@ -2875,6 +2959,7 @@ impl DbViewerService {
                         elapsed,
                         res.stats.row_count as i64,
                         None,
+                        HISTORY_ORIGIN.try_with(|o| *o).ok(),
                     )
                     .await;
             }
@@ -2889,9 +2974,15 @@ impl DbViewerService {
                         elapsed,
                         0,
                         Some(&e.to_string()),
+                        HISTORY_ORIGIN.try_with(|o| *o).ok(),
                     )
                     .await;
             }
+        }
+        // Whoever ran it (agent, multi-run, workflow, another tab), and even
+        // when it failed part-way: the cached schema may no longer be true.
+        if crate::sql_class::changes_schema(r.config.engine, &req.statement) {
+            self.drop_cached_metadata(&r, conn_id).await;
         }
         result
     }
@@ -3050,6 +3141,7 @@ impl DbViewerService {
             cursor: None,
             // This path forces native read-only itself (below).
             read_only: false,
+            continue_on_error: false,
         };
         // Second barrier: execute in the engine's native read-only mode —
         // MySQL `START TRANSACTION READ ONLY` / PostgreSQL `BEGIN READ ONLY`
@@ -3057,430 +3149,11 @@ impl DbViewerService {
         // and Redis have no such mode; their gate is a positive allow-list of
         // read operations (Mongo: find/count/countDocuments/distinct/getIndexes
         // and aggregations without `$out`/`$merge`; Redis: known read commands only).
-        self.run_inner(conn_id, user_id, &safe, true).await
-    }
-
-    /// Export a (potentially huge) **uncapped** read result to a local file, in
-    /// the chosen `ExportFormat`, **streaming** through the driver's native
-    /// cursor/stream so daemon memory stays bounded regardless of result size.
-    ///
-    /// Resolves the connection + SSH tunnel exactly like [`Self::run`] (the
-    /// driver receives the resolved endpoint), then dispatches to
-    /// [`crate::driver::Driver::export_to_path`]. The write-guard still applies —
-    /// a write statement on a guarded connection is refused (export is for reads)
-    /// — but here `confirm_write` is implicitly false (no UI confirmation path),
-    /// so a guarded write is always blocked. Returns the rows/bytes written and
-    /// the wall-clock duration.
-    ///
-    /// `user_id` is recorded in history like a normal run.
-    /// Import a local file into an existing table/collection. Parses the file,
-    /// then imports per engine — respecting the write guard + `confirm_write` on
-    /// every engine:
-    /// - **SQL (MySQL/ClickHouse):** builds batched `INSERT`s and runs each batch
-    ///   through the guarded `run` path (so guard/history/masking all apply).
-    /// - **MongoDB:** guards once (an `insertMany` is a write), coerces CSV/TSV
-    ///   string cells to inferred types (Mongo is schemaless), then `insertMany`s
-    ///   in batches via the driver.
-    ///
-    /// Redis has no bulk-load surface (documented out).
-    async fn prepare_import(
-        &self,
-        conn_id: &Id,
-        user_id: &Id,
-        node: Option<&str>,
-    ) -> Result<(Engine, Option<String>)> {
-        let conn = self.connections.get(conn_id).await?;
-        let engine = Engine::from_kind(conn.kind)
-            .ok_or_else(|| Error::Invalid("connection is not a browsable database".into()))?;
-        if matches!(engine, Engine::Redis) {
-            return Err(Error::Invalid(
-                "file import is not supported for redis".into(),
-            ));
-        }
-        let canonical = crate::access::canonical_node(node);
-        self.authorize(conn_id, user_id, canonical.as_deref(), "db_data")
+        let mut res = HISTORY_ORIGIN
+            .scope("agent", self.run_inner(conn_id, user_id, &safe, true))
             .await?;
-        if self.is_enforced(conn_id).await? && !matches!(engine, Engine::Mysql | Engine::Postgres) {
-            return Err(crate::native_access::setup_error(
-                "restricted imports are unsupported for this engine",
-            ));
-        }
-        Ok((engine, canonical))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn import_from_path(
-        &self,
-        conn_id: &Id,
-        user_id: &Id,
-        local_path: &str,
-        format: crate::import::ImportFormat,
-        table: &str,
-        node: Option<&str>,
-        batch_size: usize,
-        confirm_write: bool,
-        cancel: Option<tokio_util::sync::CancellationToken>,
-    ) -> Result<ImportCounts> {
-        self.require_local_path_access(conn_id, user_id).await?;
-        let (engine, canonical) = self.prepare_import(conn_id, user_id, node).await?;
-        let node = canonical.as_deref();
-        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-            return Err(Error::Conflict("import was canceled".into()));
-        }
-        if matches!(engine, Engine::Clickhouse) {
-            let statement = clickhouse_insert(table, format);
-            if let Some(r) = self
-                .clickhouse_stream_target(conn_id, user_id, &statement, node, confirm_write)
-                .await?
-            {
-                let file = tokio::fs::File::open(local_path)
-                    .await
-                    .map_err(|e| Error::Invalid(format!("read import file: {e}")))?;
-                let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
-                return self
-                    .clickhouse_stream_import(
-                        conn_id,
-                        user_id,
-                        &r,
-                        &statement,
-                        table,
-                        node,
-                        body,
-                        cancel.as_ref(),
-                    )
-                    .await;
-            }
-            if format.is_binary() {
-                return Err(Error::Invalid(
-                    "Parquet, Arrow and ORC imports need the ClickHouse HTTP port (8123/8443)"
-                        .into(),
-                ));
-            }
-        }
-        let meta = tokio::fs::metadata(local_path)
-            .await
-            .map_err(|e| Error::Invalid(format!("read import file: {e}")))?;
-        if meta.len() > IMPORT_MAX_BYTES {
-            return Err(Error::Invalid(format!(
-                "import file is {} bytes — larger than the {} MiB import cap; split the file or load it with the engine's native bulk loader",
-                meta.len(), IMPORT_MAX_BYTES / (1024 * 1024)
-            )));
-        }
-        let bytes = tokio::fs::read(local_path)
-            .await
-            .map_err(|e| Error::Invalid(format!("read import file: {e}")))?;
-        self.import_bytes(
-            conn_id,
-            user_id,
-            engine,
-            bytes,
-            format,
-            table,
-            node,
-            batch_size,
-            confirm_write,
-            cancel,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn import_upload<B>(
-        &self,
-        conn_id: &Id,
-        user_id: &Id,
-        format: crate::import::ImportFormat,
-        table: &str,
-        node: Option<&str>,
-        batch_size: usize,
-        confirm_write: bool,
-        body: B,
-    ) -> Result<ImportCounts>
-    where
-        B: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
-    {
-        use futures_util::StreamExt as _;
-        let (engine, canonical) = self.prepare_import(conn_id, user_id, node).await?;
-        let node = canonical.as_deref();
-        if matches!(engine, Engine::Clickhouse) {
-            let statement = clickhouse_insert(table, format);
-            if let Some(r) = self
-                .clickhouse_stream_target(conn_id, user_id, &statement, node, confirm_write)
-                .await?
-            {
-                let body = reqwest::Body::wrap_stream(body);
-                return self
-                    .clickhouse_stream_import(
-                        conn_id, user_id, &r, &statement, table, node, body, None,
-                    )
-                    .await;
-            }
-        }
-        if format.is_binary() {
-            return Err(Error::Invalid(
-                "Parquet, Arrow and ORC imports are supported for ClickHouse (HTTP) only".into(),
-            ));
-        }
-        let mut bytes = Vec::new();
-        let mut body = std::pin::pin!(body);
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| Error::Invalid(format!("read upload: {e}")))?;
-            if (bytes.len() + chunk.len()) as u64 > IMPORT_MAX_BYTES {
-                return Err(Error::Invalid(format!(
-                    "upload is larger than the {} MiB import cap for this engine",
-                    IMPORT_MAX_BYTES / (1024 * 1024)
-                )));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        self.import_bytes(
-            conn_id,
-            user_id,
-            engine,
-            bytes,
-            format,
-            table,
-            node,
-            batch_size,
-            confirm_write,
-            None,
-        )
-        .await
-    }
-
-    /// Run the write gates for a streamed ClickHouse `INSERT … FORMAT X` —
-    /// the same sequence as `run_with` (access snapshot + execution access,
-    /// write guard with the person's confirmation, resolution, native
-    /// verification) — and return the target when it speaks HTTP. `None`:
-    /// a native-protocol connection, which takes the parsed-rows path.
-    async fn clickhouse_stream_target(
-        &self,
-        conn_id: &Id,
-        user_id: &Id,
-        statement: &str,
-        node: Option<&str>,
-        confirm_write: bool,
-    ) -> Result<Option<Resolved>> {
-        let req = QueryRequest {
-            statement: statement.to_string(),
-            node: node.map(str::to_owned),
-            confirm_write,
-            ..QueryRequest::default()
-        };
-        let snap = self.access_snapshot(conn_id).await?;
-        self.execution_access_snap(&snap, user_id, &req).await?;
-        Self::guard_write_conn(&snap.conn, &req)?;
-        let child = crate::access::child(node);
-        let r = self
-            .resolve_snap(
-                &snap,
-                conn_id,
-                user_id,
-                child.as_deref(),
-                "db_data",
-                SecretRead::CompletionCached,
-            )
-            .await?;
-        self.verify_native_snap(&snap, conn_id, user_id, &r).await?;
-        Ok(crate::drivers::clickhouse::uses_http(&r.config).then_some(r))
-    }
-
-    /// Stream `body` into `statement` and record ONE history row.
-    #[allow(clippy::too_many_arguments)]
-    async fn clickhouse_stream_import(
-        &self,
-        conn_id: &Id,
-        user_id: &Id,
-        r: &Resolved,
-        statement: &str,
-        table: &str,
-        node: Option<&str>,
-        body: reqwest::Body,
-        cancel: Option<&tokio_util::sync::CancellationToken>,
-    ) -> Result<ImportCounts> {
-        let started = Instant::now();
-        let fut = r.with_lifecycle(r.driver.insert_formatted(&r.config, statement, body, node));
-        let result = race_import_cancel(cancel, fut).await;
-        let rows = *result.as_ref().unwrap_or(&0);
-        let _ = self
-            .repo
-            .add_history(
-                conn_id,
-                user_id,
-                &format!("import {rows} row(s) → {table} ({statement})"),
-                result.is_ok(),
-                started.elapsed().as_millis() as i64,
-                rows as i64,
-                result.as_ref().err().map(|e| e.to_string()).as_deref(),
-            )
-            .await;
-        result.map(|rows| ImportCounts { rows, batches: 1 })
-    }
-
-    /// The parse + batched-insert import shared by the path and upload entry
-    /// points (MySQL/PostgreSQL/MongoDB, and ClickHouse over native TCP).
-    #[allow(clippy::too_many_arguments)]
-    async fn import_bytes(
-        &self,
-        conn_id: &Id,
-        user_id: &Id,
-        engine: Engine,
-        bytes: Vec<u8>,
-        format: crate::import::ImportFormat,
-        table: &str,
-        node: Option<&str>,
-        batch_size: usize,
-        confirm_write: bool,
-        cancel: Option<tokio_util::sync::CancellationToken>,
-    ) -> Result<ImportCounts> {
-        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-            return Err(Error::Conflict("import was canceled".into()));
-        }
-        // Parsing up to IMPORT_MAX_BYTES of CSV/JSON is up to a second of CPU:
-        // run it on the blocking pool, and let the raw bytes go with it.
-        let mut parsed =
-            tokio::task::spawn_blocking(move || crate::import::parse_rows(format, &bytes))
-                .await
-                .map_err(|e| Error::Internal(format!("import parse task failed: {e}")))??;
-
-        match engine {
-            // SQL engines import as batched INSERTs through the guarded `run`
-            // path; identifier quoting AND literal escaping are engine-aware
-            // (see `import::SqlFlavor`).
-            Engine::Mysql | Engine::Clickhouse | Engine::Postgres => {
-                let flavor = match engine {
-                    Engine::Postgres => crate::import::SqlFlavor::Postgres,
-                    Engine::Clickhouse => crate::import::SqlFlavor::Clickhouse,
-                    _ => crate::import::SqlFlavor::Mysql,
-                };
-                // One batch statement at a time (never the whole file's SQL at
-                // once), each through the guarded run path — but recorded as
-                // ONE summary history row for the import, not a full INSERT
-                // text per batch.
-                let started = Instant::now();
-                let mut counts = ImportCounts::default();
-                let mut failure: Option<Error> = None;
-                let batch_sz = batch_size.max(1);
-                if !parsed.columns.is_empty() {
-                    let mut rows = std::mem::take(&mut parsed.rows);
-                    let mut start = 0usize;
-                    while start < rows.len() {
-                        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-                            failure = Some(Error::Conflict("import was canceled".into()));
-                            break;
-                        }
-                        let end = (start + batch_sz).min(rows.len());
-                        let req = QueryRequest {
-                            statement: crate::import::build_insert_batch(
-                                table,
-                                &parsed.columns,
-                                &rows[start..end],
-                                flavor,
-                            ),
-                            node: node.map(str::to_owned),
-                            confirm_write,
-                            ..QueryRequest::default()
-                        };
-                        // Free consumed rows in place once encoded into SQL so memory drops per batch.
-                        for row in &mut rows[start..end] {
-                            *row = Vec::new();
-                        }
-                        start = end;
-                        // Routes through guard_write. A guarded connection
-                        // without confirm_write fails here with write_blocked: 409.
-                        let step = self.run_with(conn_id, user_id, &req, false, false);
-                        match race_import_cancel(cancel.as_ref(), step).await {
-                            Ok(res) => {
-                                counts.rows += res.rows_affected.unwrap_or(0);
-                                counts.batches += 1;
-                            }
-                            Err(e) => {
-                                failure = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                }
-                // Best-effort summary row. A batch the write guard refused
-                // never ran, so (like a guarded single statement) it isn't
-                // recorded.
-                let refused = matches!(&failure, Some(e) if [WRITE_BLOCKED_PREFIX, READ_ONLY_CONNECTION_PREFIX].iter().any(|p| e.to_string().contains(p.trim_end())));
-                if counts.batches > 0 || (failure.is_some() && !refused) {
-                    let _ = self
-                        .repo
-                        .add_history(
-                            conn_id,
-                            user_id,
-                            &format!(
-                                "import {} row(s) in {} batch(es) → {table}",
-                                counts.rows, counts.batches
-                            ),
-                            failure.is_none(),
-                            started.elapsed().as_millis() as i64,
-                            counts.rows as i64,
-                            failure.as_ref().map(|e| e.to_string()).as_deref(),
-                        )
-                        .await;
-                }
-                match failure {
-                    Some(e) => Err(e),
-                    None => Ok(counts),
-                }
-            }
-            Engine::Mongodb => {
-                // An insertMany is a write — guard once (a `db.<c>.insertMany`
-                // shape classifies as a write) with the caller's confirmation.
-                let guard_req = QueryRequest {
-                    statement: format!("db.{table}.insertMany([])"),
-                    node: node.map(str::to_owned),
-                    confirm_write,
-                    ..QueryRequest::default()
-                };
-                self.guard_write(conn_id, &guard_req).await?;
-                // Mongo is schemaless: coerce CSV/TSV string cells to inferred
-                // types (numbers/bools/null) in place to avoid duplicating the table.
-                if matches!(
-                    format,
-                    crate::import::ImportFormat::Csv | crate::import::ImportFormat::Tsv
-                ) {
-                    crate::import::coerce_rows_in_place(&mut parsed.rows);
-                }
-                let rows = std::mem::take(&mut parsed.rows);
-                self.authorize(conn_id, user_id, node, "db_data").await?;
-                let child = crate::access::child(node);
-                let r = self
-                    .resolve(conn_id, user_id, child.as_deref(), "db_data")
-                    .await?;
-                self.verify_native(conn_id, user_id, &r).await?;
-                let fut = r.with_lifecycle(r.driver.import_rows(
-                    &r.config,
-                    table,
-                    &parsed.columns,
-                    &rows,
-                    batch_size,
-                    node,
-                ));
-                let (inserted, batches) = race_import_cancel(cancel.as_ref(), fut).await?;
-                // Best-effort history entry (one row for the whole import).
-                let _ = self
-                    .repo
-                    .add_history(
-                        conn_id,
-                        user_id,
-                        &format!("import {inserted} document(s) → {table}"),
-                        true,
-                        0,
-                        inserted as i64,
-                        None,
-                    )
-                    .await;
-                Ok(ImportCounts {
-                    rows: inserted,
-                    batches,
-                })
-            }
-            Engine::Redis => unreachable!("redis rejected above"),
-        }
+        clip_cells(&mut res, MCP_CELL_CHARS);
+        Ok(res)
     }
 
     /// Produce a structured [`DbQueryPlan`] for `statement`, dispatching to the
@@ -3564,14 +3237,15 @@ impl DbViewerService {
     /// connection's default): up to `max_tables` tables, each as
     /// `table(col type, col type, …)`. Built from the same lazy tree the UI
     /// browses, so it's engine-agnostic. Best-effort — an object that fails to
-    /// introspect is skipped.
+    /// introspect is skipped. The flag is true when the schema has more tables
+    /// than `max_tables` (C-615: the caller tells the user).
     pub async fn schema_summary(
         &self,
         conn_id: &Id,
         user_id: &Id,
         node: Option<&str>,
         max_tables: usize,
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         let schema = node_to_schema(node);
         let graph = self
             .schema_graph(conn_id, user_id, &schema, max_tables)
@@ -3587,8 +3261,12 @@ impl DbViewerService {
         }
         if out.is_empty() {
             out.push_str("(no tables introspected)");
+        } else if graph.truncated {
+            out.push_str(&format!(
+                "(more tables exist; only the first {max_tables} are listed)\n"
+            ));
         }
-        Ok(out)
+        Ok((out, graph.truncated))
     }
 
     /// A COMPLETE, model-grounding markdown schema for the active database — the
@@ -3874,6 +3552,9 @@ mod tests {
     #[test]
     fn widgets_run_read_only_and_refuse_writes_at_save() {
         assert!(widget_request("SELECT 1".into()).read_only);
+        assert!(widget_request("SELECT 1".into())
+            .timeout_ms
+            .is_some_and(|ms| ms > 0 && ms <= 30_000));
         for sql in [
             "UPDATE counters SET n = n + 1",
             "DELETE FROM sessions WHERE expired",
@@ -4369,6 +4050,8 @@ mod tests {
 }
 
 #[cfg(test)]
+mod http_handler_tests;
+#[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
 mod native_owner_tests;
@@ -4378,3 +4061,5 @@ mod perf_budget_tests;
 mod read_only_execution_tests;
 #[cfg(test)]
 mod scoped_metadata_tests;
+#[cfg(test)]
+mod stub_run_tests;

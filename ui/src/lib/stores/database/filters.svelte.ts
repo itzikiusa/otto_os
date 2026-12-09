@@ -35,12 +35,18 @@ export class DbFiltersStore {
     return this.host.activeTab()?.filters ?? [];
   }
 
-  /** On the first chip, fold any hand-written WHERE into a removable raw chip
-   * so chips can safely own the WHERE from then on. */
+  /** Fold a hand-written WHERE into a removable raw chip so chips can own the
+   * WHERE: on the first chip, and again when the WHERE was edited by hand since
+   * the chips wrote it — rebuilding from the chips alone would drop the edit (C-203). */
   private absorbExistingWhere(t: QueryTab): void {
-    if (t.filters.length > 0) return;
-    const existing = extractWhereBody(t.statement);
-    if (existing && existing.trim()) t.filters.push({ kind: 'raw', text: existing.trim() });
+    const existing = extractWhereBody(t.statement)?.trim() ?? '';
+    if (t.filters.length > 0 && existing === this.whereBody(t)) return;
+    t.filters = existing ? [{ kind: 'raw', text: existing }] : [];
+  }
+  /** The WHERE body the chips render for the connection's engine. */
+  private whereBody(t: QueryTab): string {
+    const engine = this.host.engine();
+    return t.filters.map((c) => condToSql(c, engine)).filter((s) => s.trim()).join(' AND ');
   }
 
   /** Add a value-based filter from a cell (include = equals, exclude = not). */
@@ -62,6 +68,16 @@ export class DbFiltersStore {
     this.applyFilters();
   }
 
+  /** A hand-written condition (`status = 'paid'`) as a raw chip: part of the
+   *  WHERE the server filters on when the tab runs (C-195). */
+  addRawFilter(text: string): void {
+    const t = this.host.activeTab();
+    if (!t || !text.trim()) return;
+    this.absorbExistingWhere(t);
+    t.filters.push({ kind: 'raw', text: text.trim() });
+    this.applyFilters();
+  }
+
   /** Add an empty (value-less) filter on a column, to be filled in the bar. */
   addColumnFilter(column: string): void {
     const t = this.host.activeTab();
@@ -73,12 +89,13 @@ export class DbFiltersStore {
     this.applyFilters();
   }
 
-  /** Add a typed value to an existing column chip. */
-  addFilterValue(condIndex: number, text: string): void {
+  /** Add a typed value to an existing column chip; `typeHint` (the column's
+   *  type) decides whether digits are a number or a string (C-131). */
+  addFilterValue(condIndex: number, text: string, typeHint?: string | null): void {
     const t = this.host.activeTab();
     const c = t?.filters[condIndex];
     if (!t || !c || c.kind !== 'col' || !text.trim()) return;
-    const fv = parseFilterValText(text);
+    const fv = parseFilterValText(text, typeHint);
     if (!c.values.some((v) => v.raw === fv.raw && v.isNull === fv.isNull)) c.values.push(fv);
     this.applyFilters();
   }
@@ -134,12 +151,7 @@ export class DbFiltersStore {
     // Identifier quoting, string escaping and boolean literals follow the
     // connection's engine (`sql-dialect.ts`) — Postgres gets `"col"`, no
     // backslash doubling and TRUE/FALSE.
-    const engine = this.host.engine();
-    const body = t.filters
-      .map((c) => condToSql(c, engine))
-      .filter((s) => s.trim())
-      .join(' AND ');
-    t.statement = rewriteWhere(t.statement, body);
+    t.statement = rewriteWhere(t.statement, this.whereBody(t));
     this.host.persistTabs();
   }
 }

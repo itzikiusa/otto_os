@@ -16,16 +16,14 @@
     coreThemeMod = themeMod;
     if (histMod) coreHistMod = histMod;
     if (smartMod) coreSmartMod = smartMod;
-    for (const fn of [...coreReadyListeners]) {
-      try { fn(); } catch { /* ignore */ }
-    }
+    for (const fn of [...coreReadyListeners]) try { fn(); } catch { /* ignore */ }
   }
 </script>
 
 <script lang="ts">
   // CodeMirror 6 editor with LSP, multi-cursor, 1-click gutter breakpoints, 6 IDE color schemes & durable ⌘Z undo.
   import { onDestroy, untrack } from 'svelte';
-  import { EditorView, lineNumbers, keymap, drawSelection, placeholder as cmPlaceholder } from '@codemirror/view';
+  import { EditorView, lineNumbers, keymap, drawSelection, placeholder as cmPlaceholder, hoverTooltip, type HoverTooltipSource } from '@codemirror/view';
   import { EditorSelection, EditorState, Compartment, Prec, type Text, type StateEffect, type Extension } from '@codemirror/state';
   import { defaultKeymap, selectAll } from '@codemirror/commands';
   import { registerLiveParker, PERSIST_MAX_BYTES } from '../editor-history';
@@ -48,7 +46,7 @@
     foldMarkerGutter, hasLongLine, langExtOf, langGutters,
     lightEditorTheme, parkEditorHistory, placeholderEditorTheme,
     replaceBufferContentSync, restoreOrCreateEditorState, revealEditorLine,
-    securityFindingsKey, splitSelectionIntoLinesSync, type CursorChangeInfo, outsideText,
+    securityFindingsKey, splitSelectionIntoLinesSync, type CursorChangeInfo, outsideText, runMarkField, setRunMark,
   } from './cm-editor-helpers';
   import { isIdeManifestPath } from './cm-ide-manifest';
   import { ui } from '../stores/ui.svelte';
@@ -59,7 +57,7 @@
   const themeCompartment = new Compartment(), securityCompartment = new Compartment(), coverageCompartment = new Compartment();
   interface Props {
     path: string; content: string; root: string; language?: string; readOnly?: boolean;
-    onchange?: (value: string) => void; completionSource?: CompletionSource | null;
+    onchange?: (value: string) => void; completionSource?: CompletionSource | null; hover?: HoverTooltipSource | null;
     autoTriggerGate?: ((state: EditorState, pos: number) => boolean) | null;
     minimal?: boolean; onsubmit?: () => void; onselect?: (s: { text: string; cursor: number }) => void;
     gotoLine?: number | null; gotoCol?: number | null; findOwner?: boolean; placeholder?: string;
@@ -87,11 +85,11 @@
     onGoToLine?: (() => void) | null; onPasteFromHistory?: (() => void) | null;
     onOpenLocalHistory?: (() => void) | null; onOpenDepAnalyzer?: (() => void) | null;
     onOpenManifestIntention?: ((line: number, dep: CmIdeDepsMod.IdeDepItem | null) => void) | null;
-    onManifestDepsUpdated?: ((items: CmIdeDepsMod.IdeDepItem[]) => void) | null;
+    onManifestDepsUpdated?: ((items: CmIdeDepsMod.IdeDepItem[]) => void) | null; runMark?: { from: number; to: number } | null;
   }
 
   let {
-    path, content, root, language, readOnly = true, onchange, completionSource = null, autoTriggerGate = null,
+    path, content, root, language, readOnly = true, onchange, completionSource = null, autoTriggerGate = null, hover = null,
     minimal = false, onsubmit, onselect, gotoLine = null, gotoCol = null, findOwner = true, placeholder = '',
     wrap = false, keepStates = false, historyKey = null, oncopy = null, lsp = false, sqlDialect = 'standard',
     highlightLineLimit = 0, ideMode = false, mdAssist = false, connectionId = null, projectFolders = [], savedContent = null, gitBaseContent = undefined,
@@ -102,7 +100,7 @@
     onFindUsages = null, onFileStructure = null, onJumpSymbol = null, onNavigateBack = null, onNavigateForward = null,
     onQuickFix = null, onRenameSymbol = null, onFormat = null, onToggleBlame = null,
     securityFindings = [], coverage = null, onDiagnostics = null, onAgentAction = null, onGoToLine = null, onPasteFromHistory = null,
-    onOpenLocalHistory = null, onOpenDepAnalyzer = null, onOpenManifestIntention = null, onManifestDepsUpdated = null, onSave = null, onConsoleAction = null,
+    onOpenLocalHistory = null, onOpenDepAnalyzer = null, onOpenManifestIntention = null, onManifestDepsUpdated = null, onSave = null, onConsoleAction = null, runMark = null,
   }: Props = $props();
 
   let idePrefs = $state<CmIdeThemeType.IdeEditorPreferences | null>(coreThemeMod ? coreThemeMod.readIdeEditorPreferences() : null);
@@ -499,12 +497,12 @@
       ideCompartment.of(buildIdeExtIfLoaded(filePath)),
       ideDepsCompartment.of(ideMode && isIdeManifestPath(filePath) ? coldGutters.deps : []),
       drawSelection(),
-      readOnlyCompartment.of(readOnlyExt(readOnly, hk)), completionCompartment.of(completionExt()),
+      readOnlyCompartment.of(readOnlyExt(readOnly, hk)), completionCompartment.of(completionExt()), ...(hover ? [hoverTooltip(hover)] : []),
       placeholderCompartment.of(placeholderExt((appliedPlaceholder = placeholder))),
       wrapCompartment.of(wrapExt((appliedWrap = wrap || Boolean(ideMode && idePrefs?.wordWrap)))),
       placeholderEditorTheme, search({ top: false }),
       themeCompartment.of(themeExt(ui.resolvedScheme, appliedPlain)),
-      lspCompartment.of([]), selectionListener, changeListener,
+      lspCompartment.of([]), selectionListener, changeListener, runMarkField,
       ...(limit > 0 ? [plainWatcher.extension] : []),
       changeFlushHandlers, submitKeymap,
       ...(findOwner
@@ -793,6 +791,7 @@
   $effect(() => { const v = blameByLine; syncIdeEffect('blame', v != null, (m) => m.setBlameLinesEffect.of(v)); });
   $effect(() => { const b = breakpoints, mu = breakpointsMuted; syncIdeEffect('bp', b.length > 0 || !!onToggleBreakpoint, (m) => m.setBreakpointsEffect.of({ breakpoints: b, muted: mu })); });
   $effect(() => { const items = securityFindings; untrack(() => { const key = securityFindingsKey(items); if (view && key !== appliedSecurityKey) { appliedSecurityKey = key; refreshSecurityGutter(view, securityCompartment, items); } }); });
+  $effect(() => { const m = runMark; untrack(() => view?.dispatch({ effects: setRunMark.of(m) })); });
   $effect(() => { const lines = coverage; untrack(() => { if (view && lines !== appliedCoverage) { appliedCoverage = lines; refreshCoverageGutter(view, coverageCompartment, lines); } }); });
   $effect(() => { const v = gutterItems; syncIdeEffect('gutter', v.length > 0, (m) => m.setGutterItemsEffect.of(v)); });
   $effect(() => {

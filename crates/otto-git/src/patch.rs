@@ -36,7 +36,7 @@ use crate::local::{upstream_err, DiffTarget, GitCmd, LocalGit};
 
 /// Message of the stash `discard` leaves behind. Listed (not just created), so
 /// `GET /repos/{id}/stashes` shows it and the user can pop it back.
-const DISCARD_BACKUP_MSG: &str = "otto: backup before hunk discard";
+const DISCARD_FILES_MSG: &str = "otto: backup before discard";
 
 /// The 409 text for a request built against a diff that no longer describes the
 /// file. The only way it is ever reached (see the module doc).
@@ -587,18 +587,110 @@ impl LocalGit {
         unreachable!("loop returns on its final attempt")
     }
 
-    /// Snapshot the working tree into a stash commit and LIST it, so a discard
-    /// is recoverable from `GET /repos/{id}/stashes`. `Ok(None)` when there was
-    /// nothing to snapshot (clean tree). `stash create` records tracked changes
-    /// only — which is exactly the scope `discard` can touch, since its diff
-    /// target is `worktree`.
-    pub async fn stash_backup(&self, message: &str) -> Result<Option<String>> {
+    /// Snapshot the working tree into a stash commit and keep it in Recovery
+    /// (`refs/otto/recovery/<kind>/`), out of the person's own stash list
+    /// (G-243); `stash apply <sha>` still restores it. `Ok(None)` when there
+    /// was nothing to snapshot (clean tree). `stash create` records tracked
+    /// changes only — which is exactly the scope `discard` can touch, since
+    /// its diff target is `worktree`.
+    pub async fn stash_backup(&self, kind: &str) -> Result<Option<String>> {
         let sha = self.run(&["stash", "create"]).await?.trim().to_string();
         if sha.is_empty() {
             return Ok(None);
         }
-        self.run(&["stash", "store", "-m", message, &sha]).await?;
+        self.keep_tips(kind, &[("changes", &sha)]).await?;
         Ok(Some(sha))
+    }
+
+    /// G-001: snapshot `paths` — index, tracked work tree and untracked files
+    /// — into a listed stash without touching the work tree, so a whole-file
+    /// discard is undone by `stash apply`. `None` when there is nothing it
+    /// can record (unborn HEAD, an unmerged index).
+    pub async fn discard_backup(&self, paths: &[String]) -> Result<Option<String>> {
+        let (Ok(head), Ok(i_tree), Some(gd)) = (
+            self.run(&["rev-parse", "--verify", "HEAD"]).await,
+            self.run(&["write-tree"]).await,
+            self.git_dir().await,
+        ) else {
+            return Ok(None);
+        };
+        let (head, i_tree) = (head.trim().to_owned(), i_tree.trim().to_owned());
+        let tmp = gd.join("otto-discard-backup.index");
+        let env = [(
+            "GIT_INDEX_FILE".to_owned(),
+            tmp.to_string_lossy().into_owned(),
+        )];
+        let argv = |pre: &[&str], rest: &[String]| -> Vec<String> {
+            pre.iter()
+                .map(|s| (*s).to_owned())
+                .chain(rest.iter().cloned())
+                .collect()
+        };
+        let mut lists = Vec::new();
+        for pre in [
+            &["ls-files", "-c", "-z", "--"][..],
+            &["ls-files", "-o", "--exclude-standard", "-z", "--"],
+        ] {
+            let a = argv(pre, paths);
+            let out = self
+                .run(&a.iter().map(String::as_str).collect::<Vec<_>>())
+                .await?;
+            lists.push(
+                out.split('\0')
+                    .filter(|f| !f.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        // Tracked: the index plus their work-tree bytes; untracked: alone.
+        let mut trees = Vec::new();
+        for (seed, files) in [(true, &lists[0]), (false, &lists[1])] {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            if files.is_empty() {
+                trees.push(None);
+                continue;
+            }
+            if seed {
+                tokio::fs::copy(gd.join("index"), &tmp)
+                    .await
+                    .map_err(|e| Error::Internal(format!("discard backup index: {e}")))?;
+            }
+            let a = argv(
+                if seed {
+                    &["add", "-u", "--"]
+                } else {
+                    &["add", "--"]
+                },
+                files,
+            );
+            let r = self
+                .run_env(&a.iter().map(String::as_str).collect::<Vec<_>>(), &env)
+                .await;
+            let tree = match r {
+                Ok(_) => self
+                    .run_env(&["write-tree"], &env)
+                    .await
+                    .map(|(t, _)| t.trim().to_owned()),
+                Err(e) => Err(e),
+            };
+            let _ = tokio::fs::remove_file(&tmp).await;
+            trees.push(Some(tree?));
+        }
+        let i = self
+            .run(&["commit-tree", &i_tree, "-p", &head, "-m", "index"])
+            .await?;
+        let w_tree = trees[0].clone().unwrap_or_else(|| i_tree.clone());
+        let mut a = argv(&["commit-tree", &w_tree, "-p", &head, "-p", i.trim()], &[]);
+        if let Some(u) = &trees[1] {
+            let u = self.run(&["commit-tree", u, "-m", "untracked"]).await?;
+            a.extend(["-p".to_owned(), u.trim().to_owned()]);
+        }
+        a.extend(["-m".to_owned(), DISCARD_FILES_MSG.to_owned()]);
+        let w = self
+            .run(&a.iter().map(String::as_str).collect::<Vec<_>>())
+            .await?;
+        self.keep_tips("discard", &[("changes", w.trim())]).await?;
+        Ok(Some(w.trim().to_owned()))
     }
 }
 
@@ -700,7 +792,7 @@ async fn mutate_hunk_op(
         HunkOp::Discard => {
             // Backed up BEFORE the rewrite, and only once the patch is known to
             // be buildable — a stale request must not leave a stray stash.
-            let backup = git.stash_backup(DISCARD_BACKUP_MSG).await?;
+            let backup = git.stash_backup("hunk-discard").await?;
             git.apply_patch(&patch, false, true).await?;
             backup
         }
@@ -1648,13 +1740,21 @@ index 1111111..2222222 100644
         assert!(content.contains("line 2\n"), "hunk 1 reverted: {content}");
         assert!(content.contains("LINE FIFTEEN\n"), "hunk 2 kept: {content}");
 
-        let stashes = git.stash_list().await.unwrap();
-        assert_eq!(stashes.len(), 1);
+        // G-243: kept in Recovery, not in the person's stash list.
+        assert!(git.stash_list().await.unwrap().is_empty());
+        let kept = git.recovery_log(10, 0).await.unwrap();
         assert!(
-            stashes[0].message.contains(DISCARD_BACKUP_MSG),
-            "{}",
-            stashes[0].message
+            kept.iter()
+                .any(|e| e.kept && Some(&e.sha) == resp.backup_stash.as_ref()),
+            "{kept:?}"
         );
+        // Undo still applies it (onto a clean file: the backup holds both hunks).
+        sh_git(&dir, &["checkout", "--", "two.txt"]);
+        git.stash_apply(resp.backup_stash.as_ref().unwrap())
+            .await
+            .unwrap();
+        let content = std::fs::read_to_string(dir.join("two.txt")).unwrap();
+        assert!(content.contains("LINE TWO\n"), "{content}");
     }
 
     #[tokio::test]

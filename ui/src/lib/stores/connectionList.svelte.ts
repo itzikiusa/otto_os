@@ -17,6 +17,19 @@ import { loadErrorText } from '../loadError';
 import { appLive, type LiveEvent } from '../live';
 import { lsGet, lsSet } from '../storage';
 
+/** Drop a deleted connection's saved drafts: every `otto_db_*:…:<id>` key
+ *  (tabs and variable values, view, pipeline, pins — any user / workspace
+ *  scope, and the session-storage quota fallback). Drafts can hold secrets
+ *  the delete dialog says are gone (C-130). */
+export function forgetConnectionDrafts(connId: Id): void {
+  for (const store of [localStorage, sessionStorage]) {
+    for (let i = store.length - 1; i >= 0; i--) {
+      const key = store.key(i);
+      if (key?.startsWith('otto_db_') && key.endsWith(`:${connId}`)) store.removeItem(key);
+    }
+  }
+}
+
 /** What the UI last learned about a connection's health. */
 export interface ConnCheck {
   ok: boolean;
@@ -91,10 +104,12 @@ class ConnectionListStore {
   private async fetch(wid: Id, seq: number): Promise<void> {
     this.loading = true;
     try {
+      // noDedupe: the client folds identical GETs into one, so a re-read after
+      // a write (an import, a save) would otherwise get a pre-write answer.
       const [rows, sections] = await Promise.all([
-        api.get<Connection[]>(`/workspaces/${wid}/connections`),
+        api.get<Connection[]>(`/workspaces/${wid}/connections`, undefined, { noDedupe: true }),
         // Sections are optional: a failure leaves a flat list, never an error.
-        api.get<ConnectionSection[]>(`/workspaces/${wid}/connection-sections`).catch(() => null),
+        api.get<ConnectionSection[]>(`/workspaces/${wid}/connection-sections`, undefined, { noDedupe: true }).catch(() => null),
       ]);
       if (seq !== this.seq) return;
       this.rows = rows.map((c) => this.withLocalOpened(c));
@@ -146,7 +161,9 @@ class ConnectionListStore {
     this.notify();
   }
 
+  /** A deleted connection: drop it, its open stamp and its saved drafts (C-130). */
   remove(id: Id): void {
+    forgetConnectionDrafts(id);
     if (id in this.openedAt) {
       const { [id]: _, ...rest } = this.openedAt;
       this.openedAt = rest;

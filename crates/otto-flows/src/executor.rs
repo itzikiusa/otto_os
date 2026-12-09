@@ -59,12 +59,28 @@ pub struct AgentOutput {
     pub model: Option<String>,
     pub usage: TurnTokenUsage,
     pub reply: String,
+    /// A person's message ran as its own turn after the flow's prompt, so
+    /// `reply` may answer them instead of being the report.
+    #[serde(default)]
+    pub person_turn: bool,
     pub error: Option<String>,
     /// The step runner's error class (`rate_limit`, `provider`, `spawn`, …).
     #[serde(default)]
     pub error_class: Option<String>,
     pub question: Option<String>,
-    pub completed_commands: Vec<String>,
+    /// Commands the thread ran in this turn (collected for gate turns).
+    pub commands: Vec<ObservedCommand>,
+}
+
+/// A command the daemon saw a thread run, with its outcome.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObservedCommand {
+    pub command: String,
+    pub exit_code: Option<i32>,
+    /// Exit 0, or settled in the foreground when the provider gives no code.
+    pub passed: bool,
+    /// The last 2 KiB of output; `None` when the provider gave none.
+    pub output_tail: Option<String>,
 }
 
 #[async_trait]
@@ -85,6 +101,11 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
     ) -> Result<AgentOutput>;
 
     async fn discard_root(&self, _id: &Id) {}
+
+    /// The flow run whose worker thread `id` is, from the thread's metadata.
+    async fn flow_run_of(&self, _id: &Id) -> Option<Id> {
+        None
+    }
 
     async fn stop(&self, _id: &Id) -> Result<()> {
         Ok(())
@@ -449,11 +470,11 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             .map(|o| o.thread_id.clone())
             .filter(|id| !id.is_empty())
             .or(thread);
-        let mut completed_commands = Vec::new();
+        let mut observed = Vec::new();
         if let Some(id) = &settled {
             if t.collect_commands && outcome.as_ref().is_ok_and(|o| o.error.is_none()) {
                 match self.runtime.replay(id, start_sequence).await {
-                    Ok(replay) => completed_commands = commands(replay, start_ordinal),
+                    Ok(replay) => observed = commands(replay, start_ordinal),
                     Err(error) => tracing::warn!(%id, %error, "reading Thread Flow gate evidence"),
                 }
             }
@@ -473,11 +494,20 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             model: outcome.model,
             usage: outcome.usage,
             reply: outcome.reply,
+            person_turn: outcome.person_turn,
             error_class: error.as_ref().map(|e| e.class.as_str().to_string()),
             error: error.map(|e| e.message),
             question: native_question,
-            completed_commands,
+            commands: observed,
         })
+    }
+
+    async fn flow_run_of(&self, id: &Id) -> Option<Id> {
+        let session = self.runtime.get(id).await.ok()?;
+        let meta = session.meta.as_ref()?;
+        (meta["source"] == "thread_flow")
+            .then(|| meta["run_id"].as_str().map(str::to_string))
+            .flatten()
     }
 
     async fn stop(&self, id: &Id) -> Result<()> {
@@ -629,19 +659,20 @@ fn flagship_model<'a>(models: impl Iterator<Item = &'a str>) -> Option<&'a str> 
     flagship.or_else(|| models.first().copied())
 }
 
-fn commands(replay: RuntimeReplay, start_ordinal: u32) -> Vec<String> {
+fn commands(replay: RuntimeReplay, start_ordinal: u32) -> Vec<ObservedCommand> {
     let completed = |item: TurnItem| match item.kind {
         TurnItemKind::CommandExecution {
             input,
             output,
             exit_code,
-            ..
-        } if item.status == TurnItemStatus::Completed
-            && item.error.is_none()
-            && succeeded(exit_code, output.as_deref()) =>
-        {
-            Some(input)
-        }
+        } if !item.status.is_open() => Some(ObservedCommand {
+            passed: item.status == TurnItemStatus::Completed
+                && item.error.is_none()
+                && succeeded(exit_code, output.as_deref()),
+            command: input,
+            exit_code,
+            output_tail: output.map(|out| tail(&out, 2048).to_string()),
+        }),
         _ => None,
     };
     match replay {
@@ -671,6 +702,15 @@ fn commands(replay: RuntimeReplay, start_ordinal: u32) -> Vec<String> {
                 .collect()
         }
     }
+}
+
+/// The last `max` bytes of `text`, starting on a character boundary.
+pub(crate) fn tail(text: &str, max: usize) -> &str {
+    let mut start = text.len().saturating_sub(max);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
 }
 
 /// Gate evidence: an explicit exit 0. Claude, ACP and Pi never report exit

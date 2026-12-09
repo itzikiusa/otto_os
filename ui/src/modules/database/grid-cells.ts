@@ -18,6 +18,7 @@ import {
   previewJson,
 } from './results-format';
 import { highlightParts, type ColumnKind } from './grid-format';
+import type { EditFlow } from './EditFlow.svelte';
 
 export interface CellOpts {
   kind: ColumnKind;
@@ -54,6 +55,11 @@ function expandButton(): Node {
     expandProto.setAttribute('aria-label', 'Expand value');
   }
   return expandProto.cloneNode(false);
+}
+
+/** Text with each line break shown as a dim ↵, so a multi-line value stays one visible line. */
+function withBreaks(s: string): (string | HTMLSpanElement)[] {
+  return s.split(/\r\n|\r|\n/).flatMap((p, i) => (i ? [glyph('↵', 'nl-glyph'), p] : [p]));
 }
 
 function glyph(text: string, cls = 'null-glyph'): HTMLSpanElement {
@@ -108,11 +114,11 @@ export function buildCell(v: unknown, idx: number, ci: number, pos: number, o: C
       for (const part of highlightParts(text, o.needle)) {
         if (part.hit) {
           const m = document.createElement('mark');
-          m.textContent = part.t;
+          m.append(...withBreaks(part.t));
           td.append(m);
-        } else td.append(part.t);
+        } else td.append(...withBreaks(part.t));
       }
-    } else td.append(text);
+    } else td.append(...withBreaks(text));
     td.append(expandButton());
   }
   if (o.pinLeftCh != null) cls += ' pinned';
@@ -123,5 +129,58 @@ export function buildCell(v: unknown, idx: number, ci: number, pos: number, o: C
   td.dataset.c = String(ci);
   td.dataset.p = String(pos);
   td.dataset.k = k;
+  return td;
+}
+
+/** Whether two row signatures hold the same values, element by element. */
+export function sameSig(a: unknown[], b: unknown[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/** A spacer cell standing for `span` columns outside the column window. */
+export function hpadCell(span: number): HTMLTableCellElement {
+  const td = document.createElement('td');
+  td.className = 'hpad';
+  td.colSpan = span;
+  td.setAttribute('aria-hidden', 'true');
+  td.dataset.findSkip = '';
+  return td;
+}
+
+/** The open inline editor (an `<input>` over the cell): typing writes
+ *  `flow.editing`, Tab / Shift+Tab hand over to `onTab` after committing,
+ *  other keys go to `flow.onEditKeydown`, and leaving it commits this cell
+ *  only (after Tab the next cell's editor is already open). */
+export function editorCell(flow: EditFlow, ci: number, pos: number, style: string, onTab: (rowIdx: number, step: 1 | -1) => void, focus: (input: HTMLInputElement) => void): HTMLTableCellElement {
+  const td = document.createElement('td');
+  td.className = 'cell editing';
+  td.dataset.p = String(pos);
+  td.setAttribute('style', style);
+  const input = document.createElement('input');
+  input.className = 'cell-input mono';
+  input.value = flow.editing?.value ?? '';
+  const members = flow.enumOf(ci); // C-282: ENUM / SET members as suggestions (a value outside them is refused on commit)
+  if (members) {
+    const list = td.appendChild(document.createElement('datalist'));
+    list.id = `cell-enum-${ci}`;
+    list.append(...members.map((v) => new Option(v)));
+    input.setAttribute('list', list.id);
+  }
+  input.addEventListener('input', () => {
+    if (flow.editing) flow.editing.value = input.value;
+  });
+  const mine = flow.editing;
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab' && mine) {
+      e.preventDefault();
+      if (flow.commitEdit()) onTab(mine.rowIdx, e.shiftKey ? -1 : 1);
+    } else flow.onEditKeydown(e);
+    input.toggleAttribute('aria-invalid', !!flow.editError && flow.editing === mine);
+  });
+  input.addEventListener('blur', () => { if (flow.editing?.rowIdx === mine?.rowIdx && flow.editing?.colIdx === ci) flow.commitEdit(); });
+  td.append(input);
+  focus(input);
   return td;
 }

@@ -31,6 +31,8 @@ export interface PushPreflightResp {
   secrets?: PreflightFinding[];
   control_paths?: PreflightFinding[];
   large_blobs?: PreflightFinding[];
+  /** Some outgoing commits or blob sizes could not be checked (G-010). */
+  incomplete?: boolean;
 }
 
 export type PushPreflightResult =
@@ -117,6 +119,7 @@ export function formatPreflightSummary(
     formatBucket('Sensitive control paths', resp.control_paths),
     formatBucket('Large files (> 5 MiB)', resp.large_blobs),
   ].filter((s): s is string => s !== null);
+  if (resp.incomplete) sections.push('• Part of this push could not be checked.');
 
   const lead = `Review these findings before pushing to ${target}${ahead}:`;
   if (sections.length === 0) {

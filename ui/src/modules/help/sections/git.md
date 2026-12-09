@@ -40,7 +40,7 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 **Working tree (WIP panel)**
 - Stage, unstage or discard a file, a whole folder, or a whole section.
 - Stage, unstage or discard a single hunk. Select lines in the gutter (shift-click for a range) to stage only those lines.
-- Every discard asks first. Discarding a hunk records a backup stash.
+- Every discard asks first. Discarding a hunk keeps a backup in Recovery for 30 days.
 - Commit with **Amend** and **Sign** options. **Draft** writes the message from your staged changes, and **Watch agent** shows the drafting session live.
 - Toolbar: **Fetch**, **Pull** (choose fast-forward only, merge or rebase), **Push** (sets the upstream for a new branch), **Stash**, **Pop stash** and create a branch.
 - When a dirty working tree blocks a pull or a branch switch, Otto offers to stash, retry and restore your changes.
@@ -81,7 +81,13 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 | `Esc` | Close the search results, then clear the search |
 | `]` or `n` | Next file in a diff |
 | `[` or `⇧N` | Previous file in a diff |
+| `⌥S` | Stage (in the Staged view: unstage) the hunk at the top of a working-tree diff |
+| `w` / `i` | Wrap long lines / hide whitespace changes in a diff (hunk staging is off while whitespace is hidden) |
 | `Esc` | Cancel the new-branch box |
+| `⌘⇧F` / `⌘⇧L` / `⌘⇧P` | Fetch / pull / push the open repository |
+| `⌥⌘S` | Stash the working changes (⋯ → **Stash with message…** names it) |
+| `⌘⇧O` | Switch branch: type to filter, `Enter` to switch |
+| `⌘K` | Every Git verb of the open repository; one that can't run now says why |
 
 ## Tips and limits
 

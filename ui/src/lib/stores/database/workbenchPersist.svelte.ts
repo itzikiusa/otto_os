@@ -8,7 +8,8 @@ import { auth } from '../auth.svelte';
 import type { Connection, Id } from '../../api/types';
 import { ws } from '../workspace.svelte';
 import { toasts } from '../../toast.svelte';
-import { hydrateEditorHistory } from '../../editor-history';
+import { PERSIST_MAX_BYTES, hydrateEditorHistory } from '../../editor-history';
+import { tabLabel } from './statement';
 import { PENDING_SQL_MAX, blankTab, isDbKind, isViewMode, normalizeVars, orderPinnedFirst } from './model';
 import type { DbMainTab, DbSideTab, QueryTab, ViewMode } from './model';
 import type { DatabaseStore } from '../database.svelte';
@@ -106,14 +107,18 @@ export class DbWorkbenchPersistStore {
     if (!state) return;
     const key = this.tabsKey(connId);
     let json: string;
+    let payload: { tabs: { statement: string; name?: string }[] };
     try {
-      json = JSON.stringify({
+      payload = {
           tabs: state.tabs.map((t) => ({
             uid: t.uid,
             name: t.name,
             statement: t.statement,
             vars: t.vars,
             savedQueryId: t.savedQueryId,
+            // `true` = same as the statement (keeps a large draft from doubling).
+            savedBase: t.savedBase === t.statement ? true : t.savedBase,
+            continue_on_error: t.continue_on_error || undefined,
             // The marker keeps the issued statement when it's small enough —
             // a re-attach after reload then still knows what ran.
             pending: t.pending
@@ -135,10 +140,13 @@ export class DbWorkbenchPersistStore {
             pinned: t.pinned || undefined,
             // An agent-opened tab keeps its attribution chip across a reload.
             agent: t.agent ?? undefined,
+            mode: t.mode === 'visual' ? 'visual' : undefined,
+            builder: t.builder ?? undefined,
           })),
           activeTab: state.activeTab,
           activeDb: state.activeDb,
-      });
+      } as typeof payload;
+      json = JSON.stringify(payload);
     } catch {
       return;
     }
@@ -154,9 +162,20 @@ export class DbWorkbenchPersistStore {
       }
     } catch (e) {
       if (!isQuotaError(e)) return; // storage unavailable — non-fatal
-      // Over the origin quota (large drafts across connections): keep the
-      // drafts in sessionStorage so at least a reload restores them, and say
-      // so ONCE instead of silently dropping every later write.
+      // Over the origin quota: first drop only the oversized drafts (the
+      // editor-history cap) so every other tab still survives a restart.
+      const big = payload.tabs.map((t, i) => (t.statement.length > PERSIST_MAX_BYTES ? tabLabel(t, i) : '')).filter(Boolean);
+      let slim = false;
+      if (big.length) {
+        try {
+          localStorage.setItem(key, JSON.stringify({ ...payload, tabs: payload.tabs.map((t) => (t.statement.length > PERSIST_MAX_BYTES ? { ...t, statement: '', tooLarge: true } : t)) }));
+          slim = true;
+        } catch {
+          /* still over quota */
+        }
+      }
+      // Keep the full drafts in sessionStorage so at least a reload restores
+      // them, and say so ONCE instead of silently dropping every later write.
       let kept = false;
       try {
         sessionStorage.setItem(key, json);
@@ -169,7 +188,9 @@ export class DbWorkbenchPersistStore {
         this.tabsQuotaWarned = true;
         toasts.warn(
           'Query drafts are too large to save',
-          kept
+          slim
+            ? `${big.join(', ')} ${big.length > 1 ? 'are' : 'is'} too large to keep across a restart — save ${big.length > 1 ? 'them' : 'it'}.`
+            : kept
             ? 'Browser storage is full — open tabs survive a reload but not a restart. Save important queries.'
             : 'Browser storage is full — open query tabs will not survive a reload. Save important queries.',
         );
@@ -199,8 +220,11 @@ export class DbWorkbenchPersistStore {
           uid?: unknown;
           name?: string;
           statement?: string;
+          tooLarge?: boolean;
           vars?: unknown;
           savedQueryId?: string;
+          savedBase?: unknown;
+          continue_on_error?: unknown;
           pending?: {
             queryId?: string;
             connId?: string;
@@ -213,13 +237,15 @@ export class DbWorkbenchPersistStore {
           viewMode?: unknown;
           pinned?: unknown;
           agent?: { session_id?: unknown; label?: unknown } | null;
+          mode?: unknown;
+          builder?: { v?: unknown; sql?: unknown } | null;
         }[];
         activeTab?: number;
         activeDb?: string | null;
       };
       const seenUids = new Set<string>();
       const tabs = (p.tabs ?? []).map((t) => ({
-        ...blankTab(t.statement ?? ''),
+        ...blankTab(t.tooLarge ? '-- This query was over 512 KB and was not kept across the restart.\n' : t.statement ?? ''),
         // Keep the persisted uid (its undo history is keyed on it); a missing
         // or duplicated one (older payload, copied tab) gets a fresh uid.
         ...(typeof t.uid === 'string' && t.uid && !seenUids.has(t.uid)
@@ -228,6 +254,8 @@ export class DbWorkbenchPersistStore {
         name: t.name || 'Query',
         vars: normalizeVars(t.vars),
         savedQueryId: t.savedQueryId,
+        savedBase: t.savedBase === true ? t.statement : typeof t.savedBase === 'string' ? t.savedBase : undefined,
+        continue_on_error: t.continue_on_error === true,
         timeout_ms: typeof t.timeout_ms === 'number' && t.timeout_ms > 0 ? t.timeout_ms : null,
         mask: t.mask === true,
         // Revive a pending run marker only when it's complete and belongs to
@@ -255,8 +283,11 @@ export class DbWorkbenchPersistStore {
           t.agent && typeof t.agent.session_id === 'string' && typeof t.agent.label === 'string'
             ? { session_id: t.agent.session_id, label: t.agent.label }
             : null,
+        mode: t.mode === 'visual' ? ('visual' as const) : undefined,
+        builder: t.builder?.v === 1 && typeof t.builder.sql === 'string' ? (t.builder as { v: 1; sql: string }) : null,
       }));
       if (!tabs.length) return null;
+      this.migrateBuilderView(connId, tabs[Math.min(Math.max(0, p.activeTab ?? 0), tabs.length - 1)]);
       // Pinned tabs are never dropped and always lead the strip.
       const ordered = orderPinnedFirst(
         tabs,
@@ -325,6 +356,21 @@ export class DbWorkbenchPersistStore {
     }
   }
 
+  /** The old Builder view (`main: 'builder'`) reopens as the active query tab
+   *  in Visual mode, once: the stored view becomes 'query'. */
+  private migrateBuilderView(connId: Id, active: QueryTab | undefined): void {
+    const key = this.viewKey(connId);
+    try {
+      const raw = localStorage.getItem(key);
+      const p = raw ? (JSON.parse(raw) as { main?: unknown }) : null;
+      if (p?.main !== 'builder') return;
+      if (active) active.mode = 'visual';
+      localStorage.setItem(key, JSON.stringify({ ...p, main: 'query' }));
+    } catch {
+      /* non-fatal */
+    }
+  }
+
   /** Read a connection's persisted main/side view (validated to the known tab
    *  ids) and remembered result view (validated, else null). Returns null when
    *  absent/invalid so the caller falls back to defaults. */
@@ -338,7 +384,7 @@ export class DbWorkbenchPersistStore {
     if (!raw) return null;
     try {
       const p = JSON.parse(raw) as { main?: string; side?: string; view?: unknown };
-      const mains: DbMainTab[] = ['query', 'builder', 'structure', 'diagram', 'dashboards'];
+      const mains: DbMainTab[] = ['query', 'structure', 'diagram', 'dashboards'];
       const sides: DbSideTab[] = ['schema', 'saved', 'history'];
       const main = mains.includes(p.main as DbMainTab) ? (p.main as DbMainTab) : 'query';
       const side = sides.includes(p.side as DbSideTab) ? (p.side as DbSideTab) : 'schema';

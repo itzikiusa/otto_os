@@ -45,6 +45,7 @@
         cwd: draft.cwd,
         title: draft.title,
         model: req.model,
+        accountId: req.accountId,
         effort: req.effort ?? undefined,
         plan: req.plan,
         prompt: text,

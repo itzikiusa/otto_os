@@ -17,7 +17,7 @@ function el(tagName: string, inside: string[] = []) {
 }
 
 function load() {
-  const mod = loadSource(new URL('../src/lib/undoredo.ts', import.meta.url), {});
+  const mod = loadSource(new URL('../src/lib/undoredo.ts', import.meta.url), {}, { CustomEvent });
   mod.resetUndoGuard();
   const calls: string[] = [];
   const deps = {
@@ -146,4 +146,16 @@ test('the menu route lets the app\'s own undo (a thread action\'s Undo) run firs
   assert.equal(mod.undoRedoInFocus('undo', body, deps, 9000), 'native');
   assert.deepEqual(calls, ['exec:redo', 'exec:undo']);
   mod.setAppUndo(null);
+});
+
+test('a [data-undo-host] surface (the visual builder) gets its own undo/redo, except in its text fields', () => {
+  const { mod, calls, deps } = load();
+  const got: string[] = [];
+  const host = { dispatchEvent: (e: CustomEvent) => (got.push(`${e.type}:${e.detail}`), true) };
+  const inHost = (tagName: string, text: boolean) => ({ tagName, closest: (s: string) => (s === '[data-undo-host]' ? host : null), matches: () => text });
+  assert.equal(mod.undoRedoInFocus('undo', inHost('BUTTON', false), deps, 1000), 'app');
+  assert.equal(mod.undoRedoInFocus('redo', inHost('INPUT', false), deps, 5000), 'app');
+  assert.equal(mod.undoRedoInFocus('undo', inHost('INPUT', true), deps, 9000), 'native');
+  assert.deepEqual(got, ['undohost:undo', 'undohost:redo']);
+  assert.deepEqual(calls, ['exec:undo']);
 });

@@ -389,14 +389,22 @@ pub struct NodePath {
 
 impl NodePath {
     pub fn parse(raw: &str) -> NodePath {
-        let segments = raw
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(|seg| match seg.split_once(':') {
-                Some((k, v)) => (k.to_string(), v.to_string()),
-                None => (seg.to_string(), String::new()),
-            })
-            .collect();
+        let mut segments = Vec::new();
+        let mut rest = raw;
+        while !rest.is_empty() {
+            // A Redis key or namespace may contain `/`: it runs to the end of the id.
+            let (seg, tail) = match rest.split_once('/') {
+                Some((s, t)) if !s.starts_with("key:") && !s.starts_with("ns:") => (s, t),
+                _ => (rest, ""),
+            };
+            rest = tail;
+            if !seg.is_empty() {
+                segments.push(match seg.split_once(':') {
+                    Some((k, v)) => (k.to_string(), v.to_string()),
+                    None => (seg.to_string(), String::new()),
+                });
+            }
+        }
         NodePath { segments }
     }
 
@@ -714,6 +722,10 @@ pub struct QueryRequest {
     /// No migration needed; this is a request-level flag only.
     #[serde(default)]
     pub mask: Option<bool>,
+    /// A multi-statement run keeps going after a failed statement, listing each
+    /// failure, instead of stopping at the first (C-102). Default false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_on_error: bool,
     /// Zero-based row offset for server-side pagination. Applied only to an
     /// auto-limited *single* SELECT (SQL engines append `OFFSET`; Mongo `find`
     /// maps it to `skip`). Ignored for multi-statement batches and for
@@ -925,6 +937,10 @@ pub struct QueryResult {
     /// run (and thus omitted from the wire).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement: Option<String>,
+    /// The whole statement of a batch entry that returned a result set, so its
+    /// grid can be edited and refreshed like a single run's (C-290).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_statement: Option<String>,
     /// True when this batch entry is the statement that FAILED: batch execution
     /// stops here and `message` carries the engine error text. A **single**-statement
     /// failure is still surfaced as an HTTP error (unchanged), never this flag.
@@ -961,6 +977,7 @@ impl QueryResult {
             cells_truncated: false,
             more_results: Vec::new(),
             statement: None,
+            full_statement: None,
             errored: false,
             auto_limited: None,
             next_cursor: None,
@@ -1004,6 +1021,15 @@ pub fn errored_batch_entry(statement_preview: String, message: impl Into<String>
         statement: Some(statement_preview),
         message: Some(message.into()),
         ..QueryResult::empty()
+    }
+}
+
+/// Label a successful batch entry: the switcher preview and, for a result
+/// set, the full statement (C-290).
+pub fn label_batch_entry(result: &mut QueryResult, statement: &str) {
+    result.statement = Some(statement_preview(statement));
+    if !result.columns.is_empty() {
+        result.full_statement = Some(statement.to_owned());
     }
 }
 
@@ -1156,6 +1182,10 @@ pub struct Capabilities {
     pub schema_levels: Vec<String>,
     /// Hint for the editor language mode: "sql" | "redis" | "mongo".
     pub query_language: String,
+    /// MySQL only: the connection's session runs with `NO_BACKSLASH_ESCAPES`, so
+    /// a literal must not double `\` (C-269). Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_backslash_escapes: Option<bool>,
 }
 
 // --- Query plan (structured EXPLAIN) ----------------------------------------
@@ -1460,6 +1490,11 @@ fn sql_is_write_for(engine: Engine, statement: &str) -> bool {
         Engine::Clickhouse => SqlDialect::Clickhouse,
         Engine::Redis | Engine::Mongodb => SqlDialect::Generic,
     };
+    // MySQL runs the body of an executable comment (`/*!50000 DROP … */`,
+    // MariaDB `/*M! … */`) while the splitter sees only a comment.
+    if engine == Engine::Mysql && mysql_executable_comment(statement) {
+        return true;
+    }
     let spans = split_statements(statement, dialect);
     if spans.iter().any(|span| {
         !sql_first_keyword_is_read(&span.text) && !gate_engine_extra_read(engine, &span.text)
@@ -1477,6 +1512,12 @@ fn sql_is_write_for(engine: Engine, statement: &str) -> bool {
     false
 }
 
+/// True when `statement` holds a MySQL/MariaDB executable comment, whose
+/// body the server runs as code.
+fn mysql_executable_comment(statement: &str) -> bool {
+    statement.contains("/*!") || statement.contains("/*M!")
+}
+
 /// True when a user SQL statement can leave state on its SESSION — a default
 /// database or `search_path`, session variables, an open transaction, locks,
 /// temporary tables, prepared statements, a changed role. The MySQL and
@@ -1485,6 +1526,9 @@ fn sql_is_write_for(engine: Engine, statement: &str) -> bool {
 /// (unrelated) request — another tab, a widget, an agent — would inherit it.
 /// Conservative: routines (`CALL`, `DO`) may do any of these.
 pub(crate) fn sql_leaves_session_state(statement: &str) -> bool {
+    if mysql_executable_comment(statement) {
+        return true;
+    }
     let kw = sql_first_keyword(statement);
     if matches!(
         kw.as_str(),
@@ -2678,6 +2722,23 @@ mod tests {
 
     // --- batch helpers ---------------------------------------------------------
 
+    /// C-290: a result set of a batch carries its whole statement; a write's
+    /// entry only the preview.
+    #[test]
+    fn batch_result_sets_carry_their_full_statement() {
+        let long = format!("SELECT a\nFROM t WHERE x = '{}'", "y".repeat(100));
+        let mut set = QueryResult {
+            columns: vec![Column::new("a")],
+            ..QueryResult::empty()
+        };
+        label_batch_entry(&mut set, &long);
+        assert_eq!(set.full_statement.as_deref(), Some(long.as_str()));
+        assert!(set.statement.unwrap().chars().count() <= 80);
+        let mut write = QueryResult::empty();
+        label_batch_entry(&mut write, "UPDATE t SET a = 1");
+        assert!(write.full_statement.is_none());
+    }
+
     #[test]
     fn statement_preview_collapses_and_clips() {
         assert_eq!(statement_preview("  SELECT\n  1  "), "SELECT 1");
@@ -2789,6 +2850,9 @@ mod tests {
             (Engine::Postgres, "EXPLAIN ANALYZE DELETE FROM t"),
             (Engine::Postgres, "EXPLAIN (ANALYZE) SELECT * FROM t"),
             (Engine::Mysql, "EXPLAIN ANALYZE DELETE FROM t"),
+            (Engine::Mysql, "/*!50000 DROP TABLE t */"),
+            (Engine::Mysql, "/*M!100100 DROP TABLE t */"),
+            (Engine::Mysql, "SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */"),
         ] {
             assert!(statement_is_write(engine, sql), "{engine:?}: {sql}");
         }
@@ -2828,6 +2892,7 @@ mod tests {
             "EXECUTE prepared_statement",
             "COMMIT AND CHAIN",
             "ROLLBACK AND CHAIN",
+            "/*!50000 SET autocommit=0 */",
         ] {
             assert!(sql_leaves_session_state(sql), "{sql}");
         }

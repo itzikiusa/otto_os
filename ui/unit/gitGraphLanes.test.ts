@@ -3,7 +3,7 @@
 // memo a "load more" page continues from instead of re-laying every row.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { layoutLanes, MAX_LANES, PALETTE } from '../src/modules/git/graph-lanes.ts';
+import { layoutLanes, MAX_DRAW_COLS, MAX_LANES, PALETTE } from '../src/modules/git/graph-lanes.ts';
 import type { CommitInfo } from '../src/lib/api/types';
 
 const c = (sha: string, parents: string[] = []): CommitInfo => ({
@@ -73,4 +73,13 @@ test('an octopus fan-out past MAX_LANES stays capped', () => {
 test('no commits lays out nothing and keeps no memo', () => {
   const out = layoutLanes([], new Map(), null);
   assert.deepEqual(out, { rows: [], widest: 1, memo: null, laidOut: 0 });
+});
+
+test('G-167: rows past the drawable columns say how many lanes they hide', () => {
+  const tips = Array.from({ length: 30 }, (_, i) => c(`t${i}`, ['base']));
+  const out = layoutLanes([...tips, c('base')], new Map(), null);
+  assert.equal(out.rows[0].hiddenLanes, 0);
+  const last = out.rows[29];
+  assert.ok(last.hiddenLanes > 0, 'the 30th tip row hides lanes');
+  assert.equal(last.hiddenLanes, 30 - MAX_DRAW_COLS, 'every lane past the cap is counted, the node’s own included');
 });

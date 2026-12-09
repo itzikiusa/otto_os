@@ -265,6 +265,10 @@
               <button class="btn small ar-clone" disabled={busy} onclick={() => cloneRemote(r)} title="Clone {r.full_name}">Clone</button>
             </div>
           {/each}
+          {#if remoteRepos.length >= 50}
+            <!-- G-373: the forge answers one page; say the list is partial. -->
+            <div class="dim pad">{browseQuery.trim() ? `The first ${remoteRepos.length} matches. Refine the search to find others.` : `The ${remoteRepos.length} most recently updated. Search to find others.`}</div>
+          {/if}
         {/if}
       </div>
     {/if}

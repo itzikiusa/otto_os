@@ -36,6 +36,8 @@ export interface MergeResult {
 export interface MergePreviewReq {
   source: string;
   target: string;
+  /** Merge base instead of the computed one: `<sha>^` predicts a cherry-pick of `<sha>`. */
+  base?: string;
 }
 
 /** Result of a merge dry-run. */
@@ -43,6 +45,9 @@ export interface MergePreview {
   conflicts: boolean;
   conflicted_files: string[];
   up_to_date: boolean;
+  /** Set when the dry-run could not tell (git's reason): `conflicts: false`
+   *  is then "unknown", not "merges cleanly". Absent from older daemons. */
+  unknown?: string;
 }
 
 /** `GET /repos/{id}/merge/status` */
@@ -57,6 +62,18 @@ export interface MergeConflictStatus {
   /** Ours side when it isn't the checked-out branch (what a rebase replays onto). */
   ours?: string | null;
   conflicted_files: string[];
+  /** Where a paused rebase is (G-253); absent for other operations and older daemons. */
+  step?: OpStep;
+}
+
+/** A paused rebase's position: commit `index` of `total` and why it stopped. */
+export interface OpStep {
+  index: number;
+  total: number;
+  sha?: string;
+  subject?: string;
+  /** 'conflict' | 'edit' (a planned edit stop) | 'stop' (break, exec, …). */
+  reason: string;
 }
 
 /** One segment of a conflicted file. */
@@ -73,6 +90,10 @@ export interface ConflictFile {
   path: string;
   is_binary: boolean;
   segments: ConflictSegment[];
+  /** The sides as git's index holds them (base/ours/theirs), independent of the
+   *  markers in the working file (G-254). A side is null when absent, binary or
+   *  over 1 MiB; the whole field is absent on older daemons. */
+  stages?: { base: string | null; ours: string | null; theirs: string | null };
 }
 
 /** `POST /repos/{id}/conflict/resolve` — send `content` (the rebuilt file), or
@@ -82,6 +103,10 @@ export interface ResolveConflictReq {
   path: string;
   content: string;
   side?: 'ours' | 'theirs' | 'keep' | 'delete';
+  /** `worktree_fingerprint` from `GET /conflict`: refuses (409) a file rewritten since. */
+  expected_fingerprint?: string;
+  /** `side:"keep"` of a file that still holds `<<<<<<<`/`>>>>>>>` lines on purpose. */
+  allow_markers?: boolean;
 }
 
 /** `GET /repos/{id}/head/remotes` — remote-tracking refs containing HEAD. */
@@ -305,6 +330,8 @@ export interface NewPrCommentReq {
   /** Head sha of the diff the reviewer saw (anchors the comment; GitHub
    *  skips a PR round-trip). */
   commit_id?: string | null;
+  /** A renamed file's origin path (default `path`; GitLab needs it). */
+  old_path?: string | null;
 }
 
 /** Body for PATCH /repos/{id}/prs/{number}/comments/{cid} — `{cid}` is the
@@ -364,6 +391,7 @@ export interface PrCheck {
 }
 
 export interface PrChecksResp {
+  /** `state`: 'success' | 'failure' | 'pending' | 'none' (no CI) | 'unknown' (the forge could not be read). */
   ci: { state: string; total: number; passed: number; failed: number; url: string | null };
   checks: PrCheck[];
 }

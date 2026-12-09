@@ -2,10 +2,13 @@
 // `Pull <branch>` menu entries. Pulling is now a DELIBERATE action everywhere —
 // a branch switch never pulls — so its reporting (conflicted merge, dirty-tree
 // retry, ff-only refusal) must read identically from all three call sites.
-import { isDirtyGitRefusal } from '../../lib/api/client';
+import { api, isDirtyGitRefusal } from '../../lib/api/client';
+import { gitApi } from '../../lib/api/git';
+import { lsGet, lsSet } from '../../lib/storage';
+import { plural } from '../../lib/plural';
 import { git } from '../../lib/stores/git.svelte';
 import { loadErrorText } from '../../lib/loadError';
-import type { PullMode, PullResp, RepoStatusResp } from '../../lib/api/types';
+import type { CommitBrief, PullMode, PullModeResp, PullResp, RepoStatusResp } from '../../lib/api/types';
 import { toasts } from '../../lib/toast.svelte';
 import { confirmer } from '../../lib/confirm.svelte';
 import { pullReport } from '../../lib/api/git';
@@ -20,6 +23,34 @@ export function reportPull(r: PullResp, onstatus: (s: RepoStatusResp) => void): 
   toasts[m.tone](m.title, m.body);
 }
 
+/** `• subject (author)` lines, with "…and N more" past the shown ones. */
+export function commitLines(list: CommitBrief[], total: number, author = false): string {
+  const more = total - list.length;
+  return list.map((c) => `• ${c.subject}${author ? ` (${c.author})` : ''}`).join('\n') + (more > 0 ? `\n…and ${more} more` : '');
+}
+
+/** A diverged branch with no `pull.rebase` / `pull.ff` asks once — merge or
+ *  rebase, with the incoming subjects — and keeps the answer per repo (G-197).
+ *  undefined: no question (fast-forward, configured, older daemon); null: canceled. */
+export async function divergedChoice(repoId: string): Promise<PullMode | undefined | null> {
+  const s = git.statusById[repoId];
+  if (!s?.upstream || !(s.ahead > 0 && s.behind > 0)) return undefined;
+  const kept = lsGet(`otto.git.pullChoice:${repoId}`);
+  if (kept === 'merge' || kept === 'rebase') return kept;
+  const cfg = await api.get<PullModeResp>(`/repos/${repoId}/pull-mode`).catch(() => null);
+  if (cfg?.configured !== false) return undefined;
+  const o = await gitApi.pushOutlook(repoId).catch(() => null);
+  const { value } = await confirmer.choose(
+    `${plural(s.behind, 'commit')} arrived on ${s.upstream}, and ${s.branch} has ${plural(s.ahead, 'commit')} it doesn’t.` +
+      (o?.removed.length ? `\n\n${commitLines(o.removed, o.removed_total, true)}` : '') +
+      '\n\nOtto remembers your answer for this repository; Pull’s menu picks another mode once.',
+    { title: 'Branches diverged', options: [{ label: 'Merge', value: 'merge', kind: 'primary' }, { label: 'Rebase mine on top', value: 'rebase' }] },
+  );
+  if (value !== 'merge' && value !== 'rebase') return null;
+  lsSet(`otto.git.pullChoice:${repoId}`, value);
+  return value;
+}
+
 /** `git pull` for `repoId`: POSTs `/pull`, offers "Stash, pull & restore" on a
  *  dirty-tree 409 and retries with `auto_stash:true`, and turns an `ff_only`
  *  refusal into an actionable toast instead of git's bare line. Never throws —
@@ -30,9 +61,11 @@ export async function runPull(
   opts?: { mode?: PullMode; autoStash?: boolean },
 ): Promise<void> {
   try {
+    const mode = opts?.mode ?? (await divergedChoice(repoId));
+    if (mode === null) return;
     // `git.pull` stores the status and bumps `refsRev` (the store's
     // post-mutation contract); `onstatus` lets the caller follow along.
-    reportPull(await git.pull(repoId, opts?.autoStash ?? false, opts?.mode), onstatus);
+    reportPull(await git.pull(repoId, opts?.autoStash ?? false, mode), onstatus);
   } catch (e) {
     const msg = loadErrorText(e);
     // `ff_only` on a diverged branch is a 409 the user can act on — say which

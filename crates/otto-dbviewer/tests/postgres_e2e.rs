@@ -121,6 +121,52 @@ async fn postgres_schema_tree() {
     );
 }
 
+/// C-102: with continue_on_error a batch runs past a failed statement.
+#[tokio::test]
+#[ignore]
+async fn postgres_continue_on_error_runs_past_a_failed_statement() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let mut req = query("SELECT 1 AS a; SELECT * FROM otto_no_such_table_c102; SELECT 3 AS c");
+    req.continue_on_error = true;
+    let r = PostgresDriver::default().run(&cfg(), &req).await.unwrap();
+    assert_eq!(r.more_results.len(), 2, "{r:?}");
+    assert!(r.more_results[0].errored);
+    assert_eq!(r.more_results[1].rows[0][0], json!(3));
+    req.continue_on_error = false;
+    let stopped = PostgresDriver::default().run(&cfg(), &req).await.unwrap();
+    assert_eq!(stopped.more_results.len(), 1, "the default still stops");
+}
+
+/// C-275: identity and generated columns name themselves in `extra`.
+#[tokio::test]
+#[ignore]
+async fn postgres_identity_and_generated_columns_carry_extra() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS otto_c275; CREATE TABLE otto_c275(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n int, twice int GENERATED ALWAYS AS (n * 2) STORED)"))
+        .await
+        .unwrap();
+    let detail = d
+        .object_detail(&cfg(), &NodePath::parse("db:public/table:otto_c275"))
+        .await
+        .expect("object_detail(otto_c275)");
+    let extra = |name: &str| {
+        detail
+            .columns
+            .iter()
+            .find(|c| c.name == name)
+            .and_then(|c| c.extra.clone())
+    };
+    assert_eq!(extra("id").as_deref(), Some("IDENTITY ALWAYS"));
+    assert_eq!(extra("n"), None);
+    assert_eq!(extra("twice").as_deref(), Some("STORED GENERATED"));
+    d.run(&cfg(), &query("DROP TABLE otto_c275")).await.unwrap();
+}
+
 /// object_detail of orders: customer_id column, PK id, FK → customers, and a DDL
 /// synthesized from the catalog (contains the FK constraint text).
 #[tokio::test]
@@ -691,4 +737,307 @@ async fn postgres_streaming_export_does_not_truncate_2_mib_cells() {
             .unwrap(),
         vec![0xab; 2_097_152],
     );
+}
+
+/// Every type reads as the server prints it (C-028) — 'infinity' timestamps
+/// no longer panic the decoder (C-024) — and timestamptz follows the session
+/// zone; bytea stays base64, numbers and booleans keep their JSON type.
+#[tokio::test]
+#[ignore]
+async fn postgres_types_render_as_the_server_prints_them() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let res = d
+        .run(
+            &cfg(),
+            &query(
+                "SELECT 'infinity'::timestamptz, '-infinity'::timestamp, 'infinity'::date, \
+                 16384::oid, 'pg_class'::regclass, int4range(1,5), ARRAY[1.5,2.25]::numeric[], \
+                 '12:00+02'::timetz, point(1,2), decode('abcd','hex'), 7::int8, true",
+            ),
+        )
+        .await
+        .expect("run");
+    assert_eq!(
+        res.rows[0],
+        vec![
+            json!("infinity"),
+            json!("-infinity"),
+            json!("infinity"),
+            json!("16384"),
+            json!("pg_class"),
+            json!("[1,5)"),
+            json!("{1.5,2.25}"),
+            json!("12:00:00+02"),
+            json!("(1,2)"),
+            json!("q80="),
+            json!(7),
+            json!(true),
+        ]
+    );
+    let mut ny = cfg();
+    ny.params = json!({ "timezone": "America/New_York" });
+    let res = d
+        .run(&ny, &query("SELECT '2024-01-15 12:00:00+00'::timestamptz"))
+        .await
+        .expect("run");
+    assert_eq!(res.rows[0][0], json!("2024-01-15 07:00:00-05"));
+}
+
+/// RETURNING / parenthesised SELECT rows come back with the affected count
+/// instead of only "N row(s) affected" (C-027).
+#[tokio::test]
+#[ignore]
+async fn postgres_returning_rows_reach_the_grid() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let res = d
+        .run(
+            &cfg(),
+            &query(
+                "CREATE TEMP TABLE otto_ret (id int, name text); \
+                 INSERT INTO otto_ret VALUES (1, 'a') RETURNING id, name",
+            ),
+        )
+        .await
+        .expect("run");
+    let ins = &res.more_results[0];
+    assert_eq!(ins.columns.len(), 2);
+    assert_eq!(ins.rows, vec![vec![json!(1), json!("a")]]);
+    assert_eq!(ins.rows_affected, Some(1));
+    let res = d
+        .run(&cfg(), &query("(SELECT 1) UNION (SELECT 2) ORDER BY 1"))
+        .await
+        .expect("run");
+    assert_eq!(res.rows, vec![vec![json!(1)], vec![json!(2)]]);
+}
+
+/// A schema-scoped tab still resolves objects in `public` (C-026).
+#[tokio::test]
+#[ignore]
+async fn postgres_schema_scope_keeps_public_on_the_path() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let scoped = |stmt: &str| QueryRequest {
+        node: Some("db:reporting".into()),
+        ..query(stmt)
+    };
+    let res = d
+        .run(&cfg(), &scoped("SHOW search_path"))
+        .await
+        .expect("run");
+    let path = res.rows[0][0].as_str().unwrap().to_string();
+    assert!(
+        path.starts_with("reporting") || path.starts_with("\"reporting\""),
+        "{path}"
+    );
+    assert!(path.contains("public"), "{path}");
+    d.run(&cfg(), &scoped("SELECT count(*) FROM customers"))
+        .await
+        .expect("a public table resolves from a schema-scoped tab");
+}
+
+/// A run that fails on its tab timeout leaves no statement_timeout on the
+/// pooled session for the next export (C-097).
+#[tokio::test]
+#[ignore]
+async fn postgres_failed_timed_run_clears_its_timeout() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let timed = QueryRequest {
+        timeout_ms: Some(200),
+        ..query("SELECT pg_sleep(2)")
+    };
+    assert!(d.run(&cfg(), &timed).await.is_err());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    d.export_to_writer(
+        &cfg(),
+        "SELECT pg_sleep(0.6)",
+        None,
+        otto_dbviewer::export::ExportFormat::CsvWithNames,
+        None,
+        otto_dbviewer::export::ExportWriter::Direct(Box::new(std::io::sink())),
+    )
+    .await
+    .expect("the export runs without the earlier tab timeout");
+}
+
+/// A lone write honours the tab timeout; a schema change is never cut by it
+/// (C-091).
+#[tokio::test]
+#[ignore]
+async fn postgres_tab_timeout_bounds_writes_not_schema_changes() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let timed = |s: &str| QueryRequest {
+        timeout_ms: Some(300),
+        ..query(s)
+    };
+    let started = std::time::Instant::now();
+    let err = d
+        .run(&cfg(), &timed("DO $$ BEGIN PERFORM pg_sleep(5); END $$"))
+        .await
+        .expect_err("the write is cut at the tab timeout");
+    assert!(started.elapsed() < Duration::from_secs(2), "{err}");
+    assert!(err.to_string().contains("statement timeout"), "{err}");
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS c091_slow_ddl"))
+        .await
+        .unwrap();
+    d.run(
+        &cfg(),
+        &timed("CREATE TABLE c091_slow_ddl AS SELECT 1 AS s FROM pg_sleep(1)"),
+    )
+    .await
+    .expect("a schema change runs past the tab timeout");
+    d.run(&cfg(), &query("DROP TABLE c091_slow_ddl"))
+        .await
+        .unwrap();
+}
+
+/// A qualified search (`schema.name`) filters by both parts and searches
+/// past a schema scope that names another schema (C-315).
+#[tokio::test]
+#[ignore]
+async fn postgres_search_accepts_qualified_names() {
+    if gated() {
+        return;
+    }
+    let req = otto_dbviewer::types::ObjectSearchReq {
+        q: "reporting.daily".into(),
+        schema: Some("public".into()),
+        scope: "schema".into(),
+        ..Default::default()
+    };
+    let res = PostgresDriver::default()
+        .search_objects(&cfg(), &req)
+        .await
+        .expect("search");
+    let hits: Vec<_> = res
+        .hits
+        .iter()
+        .map(|h| (h.schema.as_str(), h.name.as_str()))
+        .collect();
+    assert_eq!(hits, vec![("reporting", "daily_sales")]);
+}
+
+/// Search results come by relevance: names that start with the term, the
+/// shortest first, so an exact match leads and survives the cap (C-316).
+#[tokio::test]
+#[ignore]
+async fn postgres_search_ranks_by_relevance() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    let names = ["xc316", "c316_archive", "c316s", "c316"];
+    for n in names {
+        d.run(&cfg(), &query(&format!("DROP TABLE IF EXISTS {n}")))
+            .await
+            .unwrap();
+        d.run(&cfg(), &query(&format!("CREATE TABLE {n} (id int)")))
+            .await
+            .unwrap();
+    }
+    let req = otto_dbviewer::types::ObjectSearchReq {
+        q: "c316".into(),
+        schema: Some("public".into()),
+        scope: "schema".into(),
+        limit: 3,
+        ..Default::default()
+    };
+    let res = d.search_objects(&cfg(), &req).await.expect("search");
+    let hits: Vec<&str> = res.hits.iter().map(|h| h.name.as_str()).collect();
+    for n in names {
+        d.run(&cfg(), &query(&format!("DROP TABLE IF EXISTS {n}")))
+            .await
+            .unwrap();
+    }
+    assert_eq!(hits, ["c316", "c316s", "c316_archive"]);
+}
+
+/// Type zoo (C-714): every cell Otto renders equals what the server prints
+/// for the value cast to text, except the listed deliberate differences (char padding, which a text cast trims; JSON parsed; bytea as base64).
+#[tokio::test]
+#[ignore]
+async fn postgres_type_zoo_matches_server_text() {
+    if gated() {
+        return;
+    }
+    let exprs = [
+        "1::smallint",
+        "2147483647::int",
+        "9223372036854775807::bigint",
+        "12345678901234567890.123456789::numeric",
+        "1.5::real",
+        "1e300::float8",
+        "'NaN'::float8",
+        "true",
+        "'x'::char(3)",
+        "'abc'::varchar",
+        "'t'::text",
+        "'2026-12-09'::date",
+        "'23:59:58.5'::time",
+        "'12:00+02'::timetz",
+        "'2026-12-09 01:02:03.456'::timestamp",
+        "'2026-12-09 01:02:03+00'::timestamptz",
+        "'1 year 2 mons 3 days 04:05:06'::interval",
+        "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid",
+        "'{\"a\": 1}'::json",
+        "'{\"a\": 1}'::jsonb",
+        "'192.168.0.1/24'::inet",
+        "'10.0.0.0/8'::cidr",
+        "'08:00:2b:01:02:03'::macaddr",
+        "B'101'::bit(3)",
+        "B'1'::varbit",
+        "12.34::money",
+        "ARRAY[1,2,3]",
+        "ARRAY['a','b']",
+        "'[1,5)'::int4range",
+        "'(1,2)'::point",
+        "'a fat cat'::tsvector",
+        "'\\xdeadbeef'::bytea",
+        "NULL::int",
+    ];
+    // Deliberate differences: (expression, what Otto shows).
+    let allowed: &[(&str, &str)] = &[
+        ("'x'::char(3)", "x  "),
+        ("'{\"a\": 1}'::json", "{\"a\":1}"),
+        ("'{\"a\": 1}'::jsonb", "{\"a\":1}"),
+        ("'\\xdeadbeef'::bytea", "3q2+7w=="),
+    ];
+    let d = PostgresDriver::default();
+    let mut diffs = Vec::new();
+    for e in exprs {
+        let res = d
+            .run(
+                &cfg(),
+                &query(&format!("SELECT ({e}) AS v, ({e})::text AS t")),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{e}: {err}"));
+        let shown = match &res.rows[0][0] {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => "NULL".into(),
+            other => other.to_string(),
+        };
+        let printed = res.rows[0][1].as_str().unwrap_or("NULL");
+        let expected = allowed
+            .iter()
+            .find(|(a, _)| *a == e)
+            .map_or(printed, |(_, v)| *v);
+        if shown != expected {
+            diffs.push(format!("{e}: otto={shown:?} server={printed:?}"));
+        }
+    }
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
 }

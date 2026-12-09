@@ -191,6 +191,7 @@ async fn db_assist_query_needs_the_assist_key_and_stays_read_only() {
             provider: "claude".into(),
             user_id: root.id.clone(),
             node: None,
+            poll: None,
         },
     );
     let url = format!("{}/db-assist/aid-1/query", f.origin);
@@ -211,7 +212,8 @@ async fn db_assist_query_needs_the_assist_key_and_stays_read_only() {
         .await
         .unwrap();
     assert_eq!(r.status(), 404, "an unknown assist");
-    // The right key: a write is refused before any driver call.
+    // The right key: a write gets the agent read path's refusal (C-604)
+    // before any driver call.
     let r = f
         .client
         .post(&url)
@@ -226,7 +228,7 @@ async fn db_assist_query_needs_the_assist_key_and_stays_read_only() {
         body["error"]
             .as_str()
             .unwrap_or("")
-            .starts_with("read-only"),
+            .contains("mcp_read_only: "),
         "{body}"
     );
     f.server.abort();

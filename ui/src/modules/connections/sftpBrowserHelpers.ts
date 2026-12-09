@@ -123,6 +123,11 @@ export function scpSnippet(conn: Connection, remotePath: string): string {
   return `scp${port ? ` -P ${port}` : ''} ${user ? `${user}@` : ''}${host}:${quoted} .`;
 }
 
+/** The Modified cell: the parsed timestamp when the daemon sent one, else the listing's own words. */
+export function modifiedLabel(e: SftpEntry): string {
+  return e.modified?.replace('T', ' ') ?? e.mtime ?? '';
+}
+
 export function filterAndSortSftpEntries(
   entries: readonly SftpEntry[],
   opts: { query: string; showDotfiles: boolean; sortCol: SortCol; sortDir: 'asc' | 'desc' },
@@ -142,7 +147,7 @@ export function filterAndSortSftpEntries(
       return a.name.localeCompare(b.name) * dirMul;
     }
     if (opts.sortCol === 'size') return ((a.size ?? 0) - (b.size ?? 0)) * dirMul || a.name.localeCompare(b.name);
-    if (opts.sortCol === 'mtime') return (a.mtime ?? '').localeCompare(b.mtime ?? '') * dirMul || a.name.localeCompare(b.name);
+    if (opts.sortCol === 'mtime') return (a.modified ?? a.mtime ?? '').localeCompare(b.modified ?? b.mtime ?? '') * dirMul || a.name.localeCompare(b.name);
     return (a.perms ?? '').localeCompare(b.perms ?? '') * dirMul || a.name.localeCompare(b.name);
   });
 }

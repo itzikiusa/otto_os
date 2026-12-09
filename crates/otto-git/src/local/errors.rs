@@ -91,6 +91,24 @@ pub(crate) fn local_refusal(msg: &str) -> bool {
     MARKERS.iter().any(|m| lc.contains(m))
 }
 
+/// Local failures that are the person's setup, never the remote's (G-051):
+/// a 409 with the next step instead of a 502 "provider unavailable".
+const LOCAL_FAILURES: [(&str, &str); 4] = [
+    (
+        "please tell me who you are",
+        "set your name and email (git config user.name and user.email), then commit again",
+    ),
+    (
+        "gpg failed to sign the data",
+        "commit signing failed: unlock your signing key or check user.signingkey, then commit again",
+    ),
+    (
+        "is not fully merged",
+        "the branch has commits no other branch has; delete it with force to drop them",
+    ),
+    ("no such path", "the file does not exist in that revision"),
+];
+
 /// Stable prefix of the 409 a non-fast-forward push rejection maps to. The UI
 /// matches on it to offer "Pull" / "Force push with lease…" instead of a dead
 /// end — keep it in sync with `ui/src/modules/git/push-errors.ts`.
@@ -123,13 +141,83 @@ pub(crate) fn push_err(stderr: &str, stdout: &str, code: Option<i32>) -> Error {
             ));
         }
     }
+    // `--recurse-submodules=check` (G-103): git lists the paths under this line.
+    if let Some((_, rest)) = stderr.split_once("not be found on any remote:") {
+        let paths: Vec<&str> = rest
+            .lines()
+            .map(str::trim)
+            .skip_while(|l| l.is_empty())
+            .take_while(|l| !l.is_empty())
+            .collect();
+        return Error::Conflict(format!(
+            "push refused: submodule {} points at a commit that is not on its remote — push the submodule first, then push again",
+            paths.join(", ")
+        ));
+    }
     upstream_err(stderr, stdout, code)
 }
+
+/// A failed LOCAL write (commit, merge…): when git's message matches nothing
+/// known — typically a hook that refused — the person gets git's whole
+/// output (the last [`WRITE_ERR_LINES`] lines) as a 409, not one line under
+/// a 502 (G-138).
+pub(crate) fn local_write_err(stderr: &str, stdout: &str, code: Option<i32>, verb: &str) -> Error {
+    match upstream_err(stderr, stdout, code) {
+        Error::Upstream(_) => {
+            let lines: Vec<&str> = stderr
+                .lines()
+                .chain(stdout.lines())
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            let cut = lines.len().saturating_sub(WRITE_ERR_LINES);
+            let more = match cut {
+                0 => String::new(),
+                n => format!("… {n} earlier lines not shown\n"),
+            };
+            Error::Conflict(format!(
+                "git {verb} failed (exit {}):\n{more}{}",
+                code.map_or_else(|| "?".to_string(), |c| c.to_string()),
+                lines[cut..].join("\n")
+            ))
+        }
+        e => e,
+    }
+}
+
+/// Lines of output [`local_write_err`] keeps (a lint hook's report).
+const WRITE_ERR_LINES: usize = 200;
 
 /// A one-line next step for a remote op that failed on CREDENTIALS, appended
 /// to the error so "fatal: Authentication failed for …" says where to fix it.
 /// `None` for anything that isn't recognisably an auth failure.
 fn auth_hint(full_lc: &str) -> Option<&'static str> {
+    // Causes git's message names exactly (G-036): each gets its own next step
+    // instead of the generic "check the token".
+    const CAUSES: [(&str, &str); 5] = [
+        (
+            "saml sso",
+            "the organization enforces SAML single sign-on — authorize the token for it on the forge (token settings → Configure SSO), then retry",
+        ),
+        (
+            "without `workflow` scope",
+            "the token lacks the workflow scope needed to change .github/workflows — add it in the forge's token settings, then retry",
+        ),
+        (
+            "protected branch hook declined",
+            "the branch is protected on the remote — push to another branch and open a pull request",
+        ),
+        (
+            "write access to repository not granted",
+            "the account can read this repository but not write to it — ask for write access or push to a fork",
+        ),
+        (
+            "the requested url returned error: 403",
+            "the remote refused the account (no write access, or the token lacks a scope) — check the repository's git account token: Settings → Git Accounts",
+        ),
+    ];
+    if let Some((_, hint)) = CAUSES.iter().find(|(m, _)| full_lc.contains(m)) {
+        return Some(hint);
+    }
     const HTTPS: [&str; 5] = [
         "authentication failed",
         "could not read username",
@@ -189,8 +277,32 @@ pub(crate) fn upstream_err(stderr: &str, stdout: &str, code: Option<i32>) -> Err
     // ("Please commit your changes…") on a different line from the "error:" it
     // leads with.
     let full = meaningful.join("\n");
+    if full.contains("not a git repository") {
+        return Error::NotFound(format!(
+            "not a Git repository any more — the folder has no .git (moved or deleted?): {pick}"
+        ));
+    }
+    let lc = full.to_ascii_lowercase();
+    if let Some((_, next)) = LOCAL_FAILURES.iter().find(|(m, _)| lc.contains(m)) {
+        return Error::Conflict(format!("{pick} — {next}"));
+    }
     if local_refusal(&full) {
+        // git lists the files after "…would be overwritten by checkout:".
+        let files: Vec<&str> = stderr
+            .lines()
+            .filter_map(|l| l.strip_prefix('\t'))
+            .take(10)
+            .collect();
+        if pick.ends_with(':') && !files.is_empty() {
+            return Error::Conflict(format!("{pick} {}", files.join(", ")));
+        }
         return Error::Conflict(pick.to_string());
+    }
+    if full.contains("Operation too slow") {
+        return Error::Upstream(format!(
+            "connection stalled: the remote sent nothing for {}s (network or VPN down?)",
+            super::stall_secs()
+        ));
     }
     let hint = auth_hint(&full.to_ascii_lowercase())
         .map(|h| format!(" — {h}"))
@@ -219,6 +331,37 @@ mod tests {
                     .contains(broken.trim_start_matches("fatal: ")),
                 "{err}"
             );
+        }
+    }
+
+    /// G-051: identity, signing, unmerged-branch and missing-path failures
+    /// are 409s with a next step, never a 502.
+    #[test]
+    fn local_setup_failures_are_conflicts_with_a_next_step() {
+        for (stderr, next) in [
+            ("Author identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  git config --global user.email", "user.email"),
+            ("error: gpg failed to sign the data\nfatal: failed to write commit object", "signing"),
+            ("error: the branch 'x' is not fully merged.\nIf you are sure you want to delete it", "force"),
+            ("fatal: no such path 'gone.txt' in HEAD", "revision"),
+        ] {
+            let err = upstream_err(stderr, "", Some(128));
+            assert!(matches!(&err, Error::Conflict(m) if m.contains(next)), "{stderr}: {err:?}");
+        }
+    }
+
+    /// G-036: forge refusals with a named cause get that cause's next step.
+    #[test]
+    fn named_remote_refusals_get_their_own_next_step() {
+        for (stderr, want) in [
+            ("remote: The 'acme' organization has enabled or enforced SAML SSO. To access\nfatal: unable to access", "SAML"),
+            ("! [remote rejected] main -> main (refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope)", "workflow scope"),
+            ("remote: error: GH006: Protected branch update failed\n! [remote rejected] main -> main (protected branch hook declined)", "protected"),
+            ("remote: Write access to repository not granted.\nfatal: unable to access", "write access"),
+            ("fatal: unable to access 'https://x/r.git/': The requested URL returned error: 403", "no write access"),
+            ("fatal: Authentication failed for 'https://x/r.git/'", "Git Accounts"),
+        ] {
+            let err = upstream_err(stderr, "", Some(128)).to_string();
+            assert!(err.contains(want), "{stderr}: {err}");
         }
     }
 

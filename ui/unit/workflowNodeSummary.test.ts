@@ -52,6 +52,10 @@ test('flow and I/O steps', () => {
   assert.equal(nodeSummary(n('human_approval', { prompt: 'Publish to Confluence?' })), 'Asks: Publish to Confluence?');
   assert.equal(nodeSummary(n('http_request', { method: 'post', url: 'https://api.example.com/x' })), 'POST api.example.com');
   assert.equal(nodeSummary(n('db_query', { statement: 'SELECT  id\nFROM orders' })), 'SELECT id FROM orders');
+  assert.equal(nodeSummary(n('db_execute', { statement: 'DELETE FROM t', allow_write: { by: 'migrated from db_query', at: '2026-12-01' } })), 'DELETE FROM t · migrated from DB Query');
+  assert.equal(nodeSummary(n('db_execute', { statement: 'DELETE FROM t', allow_write: { by: 'Ann', at: '2026-12-08' } })), 'DELETE FROM t · writes allowed');
+  assert.equal(nodeSummary(n('db_execute', {})), 'No statement yet');
+  assert.equal(nodeIcon('db_execute'), 'db');
   assert.equal(nodeSummary(n('channel_notify', { channel: 'slack', message: 'Score {score}' })), 'Slack · Score {score}');
   assert.equal(nodeSummary(n('prepare_context', {})), 'Fetches the Jira ticket', 'no prompt: no agent, no model chip');
   assert.equal(nodeSummary(n('prepare_context', { prompt: 'Summarise', provider: 'codex' })), 'Codex · Default · Default');

@@ -24,6 +24,7 @@
   const c = $derived(preset.config);
   const perf = $derived(c.capture_before_after || preset.category === 'performance');
   const summary = $derived(presetSummary({ ...c, ...quick, skills: c.skills }));
+  const stages = $derived(c.steps.filter((s) => s.enabled).map((s) => s.title).join(' → '));
   // An unset role inherits: say so, so "Claude · Opus" is never mistaken for a pin.
   const who = (a: FlowRoleAssignment | null | undefined): string => `${roleLabel(a)}${a?.provider ? '' : ' (default)'}`;
 
@@ -74,6 +75,7 @@
         </p>
         <button type="button" class="btn small ghost" data-testid="flow-quick-edit" onclick={onedit}>Edit preset</button>
       </div>
+      <p class="fqc-models" data-testid="flow-quick-stages">{stages}</p>
       <div class="fqc-grid">
         <label class="fqc-field">
           <span>Skills</span>
@@ -91,6 +93,9 @@
           <label>Review rounds <input class="input fqc-num" type="number" min="0" max="10" value={quick.review_fix_iterations} onchange={(e) => knob(e, 'review_fix_iterations', 0, 10)} /></label>
         {/if}
         <label class="fqc-check"><input type="checkbox" bind:checked={quick.delegate_questions_to_ai} /> Let AI answer questions</label>
+        {#if !c.read_only}
+          <label class="fqc-check" title="Wait after planning so you can review the checklist before any code changes"><input type="checkbox" bind:checked={quick.pause_after_planning} data-testid="flow-quick-pause" /> Pause after planning</label>
+        {/if}
       </div>
     </div>
   {/if}

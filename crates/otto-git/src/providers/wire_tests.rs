@@ -125,6 +125,12 @@ mod github {
                 .respond_with(ResponseTemplate::new(204))
                 .mount(&server)
                 .await;
+            // No open PR is based on the branch (G-359).
+            Mock::given(method("GET"))
+                .and(path("/repos/acme/app/pulls"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                .mount(&server)
+                .await;
             gh.merge(&rr(), 7, otto_core::api::MergeStrategy::Merge, true)
                 .await
                 .unwrap();
@@ -270,9 +276,56 @@ mod github {
             .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
             .mount(&server)
             .await;
-        assert_eq!(gh.list_checks(&rr(), 7).await.unwrap().len(), 1);
+        let rows = gh.list_checks(&rr(), 7).await.unwrap();
+        assert_eq!(rows[1].name, "commit statuses (not read)");
         let ci = gh.fetch_ci_status(&rr(), 7).await;
-        assert_eq!((ci.state.as_str(), ci.total), ("pending", 1));
+        assert_eq!((ci.state.as_str(), ci.total), ("pending", 2));
+    }
+
+    /// A token without "Checks: read" gets 403 on check-runs; one green legacy
+    /// status used to make the rollup "success" while Actions jobs were red.
+    #[tokio::test]
+    async fn ci_with_unreadable_check_runs_is_pending_not_green() {
+        let server = MockServer::start().await;
+        let gh = Github::with_base("tok".into(), server.uri());
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/commits/deadbeef/check-runs"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(json!({"message": "Resource not accessible"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/commits/deadbeef/status"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"statuses": [
+                    {"context": "deploy", "state": "success"}
+                ]})),
+            )
+            .mount(&server)
+            .await;
+        let ci = gh.fetch_ci_status_for_sha(&rr(), "deadbeef").await;
+        assert_eq!((ci.state.as_str(), ci.total, ci.passed), ("pending", 2, 1));
+    }
+
+    /// Both CI reads fail: "unknown", never "none" (no CI) — a row must not
+    /// look calm when nothing is known.
+    #[tokio::test]
+    async fn ci_read_failure_is_unknown_not_none() {
+        let server = MockServer::start().await;
+        let gh = Github::with_base("tok".into(), server.uri());
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"^/repos/acme/app/commits/deadbeef/(check-runs|status)$",
+            ))
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!({"message": "boom"})))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            gh.fetch_ci_status_for_sha(&rr(), "deadbeef").await.state,
+            "unknown"
+        );
     }
 
     /// A matrix build past 100 check-runs: the failing run sits on page 2.
@@ -1040,6 +1093,21 @@ mod bitbucket {
         assert_eq!(p2.items[0].number, 2);
     }
 
+    /// G-394: Bitbucket caps a PR page at 50, so a larger `per_page` is clamped.
+    #[tokio::test]
+    async fn list_prs_clamps_pagelen_to_fifty() {
+        let server = MockServer::start().await;
+        let bb = Bitbucket::with_base("user".into(), "tok".into(), server.uri());
+        Mock::given(method("GET"))
+            .and(path("/repositories/acme/app/pullrequests"))
+            .and(query_param("pagelen", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "values": [pr(1)] })))
+            .mount(&server)
+            .await;
+        let p = bb.list_prs(&rr(), PrState::Open, 1, 100).await.unwrap();
+        assert_eq!(p.items[0].number, 1);
+    }
+
     /// The list asks for `participants` in the same call (`fields=+…`), and
     /// each row's verdict comes from them.
     #[tokio::test]
@@ -1431,6 +1499,7 @@ mod inline_anchors {
             side,
             old_line,
             commit_id: None,
+            old_path: None,
         }
     }
 
@@ -1473,6 +1542,21 @@ mod inline_anchors {
         assert_eq!(add["new_line"], 4);
         assert!(add.get("old_line").is_none());
         assert_eq!(add["head_sha"], "h");
+    }
+
+    /// G-388: a renamed file's note names its origin, so GitLab finds the diff file.
+    #[test]
+    fn gitlab_sends_the_renamed_files_old_path() {
+        let mr = json!({"diff_refs": {"base_sha": "b", "start_sha": "s", "head_sha": "h"}});
+        let mut c = req(4, None, None);
+        c.old_path = Some("a.rs".into());
+        let pos = crate::providers::gitlab::text_position(&c, "b.rs", 4, &mr);
+        assert_eq!(
+            (pos["old_path"].as_str(), pos["new_path"].as_str()),
+            (Some("a.rs"), Some("b.rs"))
+        );
+        let plain = crate::providers::gitlab::text_position(&req(4, None, None), "b.rs", 4, &mr);
+        assert_eq!(plain["old_path"], "b.rs");
     }
 
     #[test]

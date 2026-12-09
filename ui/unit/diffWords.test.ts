@@ -78,3 +78,20 @@ test('markWords composes with highlighted markup and entities', () => {
   // A range that ends mid-text closes there.
   assert.equal(markWords('abcdef', [[1, 3]]), 'a<span class="dw">bc</span>def');
 });
+
+test('G-124: a one-word edit in a 3,000-char line is marked; emoji and niqqud stay whole', () => {
+  const words = (n: number) => Array.from({ length: n }, (_, i) => `word${i}`).join(' ');
+  const a = words(400), b = a.replace('word200 ', 'changed ');
+  assert.ok(a.length > 3000);
+  const t0 = performance.now();
+  const d = wordDiff(a, b)!;
+  assert.ok(performance.now() - t0 < 50);
+  assert.equal(d.a.length, 1);
+  assert.equal(d.b.length, 1);
+  assert.equal(b.slice(...d.b[0]), 'changed');
+  assert.equal(wordDiff(words(400), 'x'.repeat(3000)), null, 'unrelated lines stay whole-line');
+  const e = wordDiff('dev 👩‍💻 ok', 'dev 👩‍🔬 ok')!;
+  assert.equal('dev 👩‍🔬 ok'.slice(...e.b[0]), '👩‍🔬');
+  const h = wordDiff('אמר שָׁלוֹם לכולם', 'אמר שָׁלוֹם לכם')!;
+  assert.equal('אמר שָׁלוֹם לכם'.slice(...h.b[0]), 'לכם');
+});

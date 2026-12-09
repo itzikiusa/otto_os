@@ -9,6 +9,7 @@
   import { rel } from '../../../lib/stores/now.svelte';
   import { git } from '../../../lib/stores/git.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
+  import { gitApi } from '../../../lib/api/git';
   import { forgeLabel, prStepPossible } from '../../../lib/gitNextStep';
   import { router } from '../../../lib/router.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
@@ -17,6 +18,8 @@
   import WipPanel from '../WipPanel.svelte';
   import GraphCommitDiff from '../graph-commit-diff.svelte';
   import RefChip from './RefChip.svelte';
+  import { forgeOf, linkIssues } from '../forgeLinks';
+  import { openExternal } from '../../../lib/external';
   import type { RefChip as Chip } from '../ref-menus';
 
   interface Props {
@@ -79,10 +82,22 @@
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
   }
 
+  // The list row carries only the subject; the body comes from the commit's
+  // own record (G-159), read once per sha.
+  let detail = $state<{ sha: string; body: string } | null>(null);
+  $effect(() => {
+    const sha = selectedCommit?.sha;
+    if (!sha) return;
+    void gitApi.commitDetail(repoId, sha).then(
+      (d) => { if (selectedCommit?.sha === sha) detail = { sha, body: d.body }; },
+      () => {},
+    );
+  });
+
   /** Split optional multi-line commit message/body from the subject. */
   const commitMessage = $derived.by(() => {
     if (!selectedCommit) return { subject: '', body: '' };
-    const extraBody = (selectedCommit as CommitInfo & { body?: string | null }).body?.trim() ?? '';
+    const extraBody = detail?.sha === selectedCommit.sha ? detail.body.trim() : '';
     const nl = selectedCommit.subject.indexOf('\n');
     if (nl === -1) return { subject: selectedCommit.subject, body: extraBody };
     const head = selectedCommit.subject.slice(0, nl).trim();
@@ -117,7 +132,7 @@
     {/if}
     <div class="detail-header">
       <div class="detail-header-main">
-        <h2 class="detail-subject" dir="auto">{commitMessage.subject}</h2>
+        <h2 class="detail-subject" dir="auto">{#each linkIssues(commitMessage.subject, forgeOf(repo?.remote_url, repo?.forge ?? repo?.provider)) as part, i (i)}{#if part.href}<a class="issue-link" href={part.href} title="Open {part.href}" onclick={(e) => { e.preventDefault(); void openExternal(part.href); }}>{part.text}</a>{:else}{part.text}{/if}{/each}</h2>
         {#if commitMessage.body}
           <pre class="detail-body">{commitMessage.body}</pre>
         {/if}
@@ -255,6 +270,7 @@
     flex-shrink: 1;
     min-width: 0;
   }
+  .issue-link { color: var(--accent-text); }
   .detail-subject {
     margin: 0;
     font-size: var(--fs-xl);

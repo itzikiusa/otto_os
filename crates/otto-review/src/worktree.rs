@@ -226,11 +226,14 @@ pub fn sha_matches(full: &str, head: &str) -> bool {
 }
 
 /// Tear down a [`PrWorktree`] (best-effort; leaves no litter in the user's
-/// branch list). The branch is review-only, so force-delete is safe.
+/// branch list). The branch is review-only, so force-delete is safe, and its
+/// tip is not kept in Recovery (`delete_branch` would list every review there).
 pub async fn teardown_pr_worktree(repo_path: &str, wt: PrWorktree) {
     let git = otto_git::LocalGit::new(repo_path);
     let _ = git.worktree_remove(&wt.path).await;
-    let _ = git.delete_branch(&wt.branch, true).await;
+    let _ = git
+        .run(&["branch", "-D", "--end-of-options", &wt.branch])
+        .await;
     if let Some(r) = wt.review_ref.as_deref() {
         let _ = git.delete_pr_review_ref(r).await;
     }
@@ -259,6 +262,17 @@ fn matches_active_review(rest: &str, active_review_ids: &HashSet<String>) -> boo
                 || rest
                     .strip_prefix(id.as_str())
                     .is_some_and(|suffix| suffix.starts_with('-')))
+    })
+}
+
+/// Is `rest` (after `otto-review-`) a review id (a 26-character ULID),
+/// optionally with a `-<suffix>`? A person's own `otto-review-polish` branch
+/// is not, and the sweep must never force-delete it (G-296).
+fn looks_like_review_id(rest: &str) -> bool {
+    rest.split_at_checked(26).is_some_and(|(id, tail)| {
+        id.bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+            && (tail.is_empty() || tail.starts_with('-'))
     })
 }
 
@@ -461,7 +475,8 @@ async fn prune_repo_review_refs(
                     return false;
                 };
                 let expected_dir = format!("{WT_DIR_PREFIX}{rest}");
-                !live_snapshot.contains_key(&expected_dir)
+                looks_like_review_id(rest)
+                    && !live_snapshot.contains_key(&expected_dir)
                     && !matches_active_review(rest, active_review_ids)
             })
             .collect();
@@ -651,7 +666,7 @@ mod tests {
         let head = sh(&repo_dir, &["rev-parse", "HEAD"]);
 
         // 1. Orphaned linked worktree + branch
-        let orphan_wt = sweep_base.join("otto-review-wt-orphan1");
+        let orphan_wt = sweep_base.join("otto-review-wt-01JAAAAAAAAAAAAAAAAAAAAAA1");
         sh(
             &repo_dir,
             &[
@@ -659,15 +674,25 @@ mod tests {
                 "add",
                 "-q",
                 "-b",
-                "otto-review-orphan1",
+                "otto-review-01JAAAAAAAAAAAAAAAAAAAAAA1",
                 orphan_wt.to_str().unwrap(),
                 "HEAD",
             ],
         );
         // 2. Stale orphan branch whose worktree dir is already gone
-        sh(&repo_dir, &["branch", "otto-review-orphan2", "HEAD"]);
+        sh(
+            &repo_dir,
+            &["branch", "otto-review-01JAAAAAAAAAAAAAAAAAAAAAA2", "HEAD"],
+        );
+        // 2b. A person's own branch that merely shares the prefix, with an
+        // unmerged commit: never Otto's to delete (G-296).
+        sh(&repo_dir, &["checkout", "-qb", "otto-review-polish"]);
+        std::fs::write(repo_dir.join("mine.txt"), "mine\n").unwrap();
+        sh(&repo_dir, &["add", "."]);
+        sh(&repo_dir, &["commit", "-qm", "mine"]);
+        sh(&repo_dir, &["checkout", "-q", "main"]);
         // 3. Active review's linked worktree + branch (with retry suffix)
-        let active_wt = sweep_base.join("otto-review-wt-active1-r1");
+        let active_wt = sweep_base.join("otto-review-wt-01JAAAAAAAAAAAAAAAAAAAAAA3-r1");
         sh(
             &repo_dir,
             &[
@@ -675,7 +700,7 @@ mod tests {
                 "add",
                 "-q",
                 "-b",
-                "otto-review-active1-r1",
+                "otto-review-01JAAAAAAAAAAAAAAAAAAAAAA3-r1",
                 active_wt.to_str().unwrap(),
                 "HEAD",
             ],
@@ -693,9 +718,11 @@ mod tests {
             &["update-ref", "refs/otto/pr-review/42-deadbeef1234", &head],
         );
 
-        // First sweep with `active1` still running: orphans are removed, active
+        // First sweep with `01JAAAAAAAAAAAAAAAAAAAAAA3` still running: orphans are removed, active
         // worktree/branch and PR review ref are preserved.
-        let active: HashSet<String> = ["active1".to_string()].into_iter().collect();
+        let active: HashSet<String> = ["01JAAAAAAAAAAAAAAAAAAAAAA3".to_string()]
+            .into_iter()
+            .collect();
         let report = sweep_orphaned_worktrees_in(&sweep_base, &active, &[]).await;
         assert_eq!(report.worktrees_removed, 2, "{report:?}");
         assert_eq!(report.branches_deleted, 2, "{report:?}");
@@ -710,11 +737,17 @@ mod tests {
         );
         assert!(branches.contains("main"), "{branches}");
         assert!(
-            branches.contains("otto-review-active1-r1"),
+            branches.contains("otto-review-01JAAAAAAAAAAAAAAAAAAAAAA3-r1"),
             "active branch must be preserved: {branches}"
         );
-        assert!(!branches.contains("otto-review-orphan1"), "{branches}");
-        assert!(!branches.contains("otto-review-orphan2"), "{branches}");
+        assert!(
+            !branches.contains("otto-review-01JAAAAAAAAAAAAAAAAAAAAAA1"),
+            "{branches}"
+        );
+        assert!(
+            !branches.contains("otto-review-01JAAAAAAAAAAAAAAAAAAAAAA2"),
+            "{branches}"
+        );
         let refs = sh(&repo_dir, &["for-each-ref", "refs/otto/pr-review/"]);
         assert!(
             refs.contains("refs/otto/pr-review/42-deadbeef1234"),
@@ -734,7 +767,10 @@ mod tests {
             &repo_dir,
             &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
         );
-        assert_eq!(branches2, "main");
+        assert_eq!(
+            branches2, "main\notto-review-polish",
+            "the person's branch stays"
+        );
         let refs2 = sh(&repo_dir, &["for-each-ref", "refs/otto/pr-review/"]);
         assert!(refs2.is_empty(), "stale ref left behind: {refs2}");
     }

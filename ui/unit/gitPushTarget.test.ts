@@ -14,7 +14,7 @@ test('force retry carries the source and destination captured before the initial
     Error, ApiError, pushRefusal, runPull: async () => {},
     // runPush reads the target through the typed client and pushes through
     // the git store (which owns the status + refsRev follow-up).
-    gitApi: { pushTarget: async () => target },
+    gitApi: { pushTarget: async () => target, pushOutlook: async () => null },
     git: {
       push: async (_repoId: string, body: Record<string, unknown>) => {
         requests.push(JSON.parse(JSON.stringify(body)));
@@ -31,5 +31,6 @@ test('force retry carries the source and destination captured before the initial
   runInNewContext(ts.transpileModule(functions, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
   await ctx.runPush('repo', { branch: 'feature-a', upstream: 'upstream/review-a' }, () => {});
   assert.equal(requests.length, 2);
-  assert.deepEqual(requests[1], { force_with_lease: true, expected_target: target });
+  assert.deepEqual(requests[0], { preflight_ack: true });
+  assert.deepEqual(requests[1], { preflight_ack: true, force_with_lease: true, expected_target: target });
 });

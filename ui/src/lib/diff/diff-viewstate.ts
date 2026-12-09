@@ -8,16 +8,20 @@ export interface CarriedState {
   full: Set<string>;
 }
 
-export function carryViewState(prev: CarriedState, paths: ReadonlySet<string>): CarriedState {
+/** `paths`: files whose content is unchanged — line-anchored state (uncapped
+ *  hunks, the composer) carries only for them. `present`: files still in the
+ *  diff — a working-tree reload keeps their open/folded and "Load anyway"
+ *  choices even when their content moved (G-111). */
+export function carryViewState(prev: CarriedState, paths: ReadonlySet<string>, present: Pick<ReadonlySet<string>, 'has'> = paths): CarriedState {
   const overrides: Record<string, boolean> = {};
-  for (const [p, v] of Object.entries(prev.overrides)) if (paths.has(p)) overrides[p] = v;
+  for (const [p, v] of Object.entries(prev.overrides)) if (present.has(p)) overrides[p] = v;
   const uncapped = new Map<string, Set<number>>();
   for (const [p, v] of prev.uncapped) if (paths.has(p)) uncapped.set(p, v);
   return {
     overrides,
     composer: prev.composer && paths.has(prev.composer.path) ? prev.composer : null,
     uncapped,
-    full: new Set([...prev.full].filter((p) => paths.has(p))),
+    full: new Set([...prev.full].filter((p) => present.has(p))),
   };
 }
 

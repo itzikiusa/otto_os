@@ -280,9 +280,39 @@ export function mockPrChecks(num: string): PrChecksResp {
   return { ci: { state: 'failure', total: 2, passed: 1, failed: 1, url: 'https://ci.example.com/run/9' }, checks: [run('build', 'success'), run('lint', 'failure')] };
 }
 
-/** PR #51's diff (one file with `path`). */
-export function mockBigPrDiff(path: string | null): DiffResp {
-  return path ? { files: bigPrDiff.files.filter((f) => f.path === path) } : bigPrDiff;
+/** #52's extra files: what a real forge diff has that the text sample lacks. */
+const PR52_EXTRA: FileDiff[] = [
+  { path: 'assets/logo.png', old_path: null, is_binary: true, hunks: [], added: null, deleted: null, status: 'modified' },
+  {
+    ...fdiff('data/fixtures/players.json', Array.from({ length: 6000 }, (_, i): ['add', string] => ['add', `  { "id": ${i}, "level": ${i % 7} },`])),
+    added: 6000,
+    deleted: 0,
+    status: 'added',
+  },
+];
+const OVER_CAP = new Set(['data/fixtures/players.json']);
+
+/** A PR's diff as the daemon serves it (G-584): `summary=true` is the file
+ *  list without hunks (`hunks_omitted`), `path` (+`old_path`) one file, an
+ *  over-cap file comes back `too_large` until `full=true` ("Load anyway"),
+ *  and after a simulated push the first file differs at the new `rev`. #51
+ *  is the T3-sized PR; #52 adds a binary and an over-cap file to `sample`
+ *  (which has a rename). */
+export function mockPrDiff(num: string, q: URLSearchParams, sample: DiffResp): DiffResp {
+  const base = num === '51' ? bigPrDiff : num === '52' ? { files: [...sample.files, ...PR52_EXTRA] } : sample;
+  const path = q.get('path');
+  const oldPath = q.get('old_path');
+  let files = base.files.map((f, i): FileDiff => {
+    if (i === 0 && q.get('rev') === PUSHED_SHA) {
+      const [h, ...rest] = f.hunks;
+      return h ? { ...f, hunks: [{ ...h, lines: [...h.lines, { origin: 'add', content: '// late push after review', old_line: null, new_line: null }] }, ...rest] } : f;
+    }
+    if (OVER_CAP.has(f.path) && q.get('full') !== 'true') return { ...f, hunks: [], too_large: true };
+    return f;
+  });
+  if (path) files = files.filter((f) => f.path === path || (oldPath != null && f.old_path === oldPath));
+  if (q.get('summary') === 'true') files = files.map((f) => ({ ...f, hunks: [], too_large: null, hunks_omitted: f.is_binary ? null : true }));
+  return { ...base, files };
 }
 
 /** A PR's commits: #51 has six, any other PR two. */

@@ -545,6 +545,44 @@ async fn sub_threads_and_their_sub_threads_keep_the_step_open() {
     assert_eq!(out.ended, Ended::Settled);
     assert!(out.turns >= 1, "the child's answer woke the step");
     assert!(out.sub_threads.len() >= 2, "{:?}", out.sub_threads);
+    // The child's reply woke the step for a turn of its own: not a person's.
+    let all = rig.rt.settled_since(&step, 0).await.unwrap();
+    assert!(all.turns >= 2 && !all.person_turn, "{all:?}");
+    rig.rt.shutdown().await;
+}
+
+/// A person's message queued while the turn runs goes out as a turn of its
+/// own: the settled answer is the reply to them, and it says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_queued_message_is_its_own_turn_and_is_flagged() {
+    let rig = Rig::new(false).await;
+    let id = rig.thread(RuntimeProvider::Claude).await;
+    let alone = rig
+        .rt
+        .run_turn(&id, &script(&["reply first"]), opts(), |_| {})
+        .await
+        .unwrap();
+    assert!(!alone.person_turn);
+    let rt = rig.rt.clone();
+    let tid = id.clone();
+    let step = tokio::spawn(async move {
+        rt.run_turn(
+            &tid,
+            &script(&["sleep 400", "reply the report"]),
+            opts(),
+            |_| {},
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut req = script(&["reply hello person"]);
+    req.delivery = Some(otto_core::agent_runtime::PromptDelivery::Queue);
+    let sent = rig.rt.prompt_with(&id, &req).await.unwrap();
+    assert!(sent.queued_id.is_some());
+    let out = step.await.unwrap().unwrap();
+    assert_eq!(out.turns, 2);
+    assert!(out.person_turn);
+    assert!(out.answer.contains("hello person"), "{}", out.answer);
     rig.rt.shutdown().await;
 }
 

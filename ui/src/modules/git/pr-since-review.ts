@@ -70,3 +70,9 @@ export function sinceReviewItems(pick: string | null, current: string | null, ch
   const from = pick.slice('range:'.length).split('..')[0].slice(0, 7);
   return [{ label: 'Changes since your review', icon: 'clock', hint: from, checked: current === pick, pinned: true, title: `What changed after you reviewed at ${from}`, action: () => choose(pick) }];
 }
+
+/** `?expected_head_sha=` for an approval of the head that was read: a push
+ *  since is a 409 (GitHub records the review on that commit). */
+export function pinQuery(head: string | null | undefined): string {
+  return head ? `?expected_head_sha=${encodeURIComponent(head)}` : '';
+}

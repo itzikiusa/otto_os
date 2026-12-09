@@ -19,7 +19,7 @@ import { splitModeFor } from '../../lib/database/sql-dialect.ts';
 const TRANSACTIONAL: ReadonlySet<DbEngine> = new Set(['mysql', 'postgres']);
 
 /** A statement that opens / ends / marks a transaction itself. */
-const TX_CONTROL = /(^|;)\s*(begin|start\s+transaction|commit|rollback|end|savepoint|release)\b/i;
+const TX_CONTROL = /^\s*(begin|start\s+transaction|commit|rollback|end|savepoint|release)\b/i;
 
 /**
  * The text to send for a review: on a transactional SQL engine a
@@ -29,7 +29,9 @@ const TX_CONTROL = /(^|;)\s*(begin|start\s+transaction|commit|rollback|end|savep
  * one ran, so a failure can tell "nothing was written" from "the first k were".
  */
 export function reviewBatchSql(engine: DbEngine | null, sql: string): { sql: string; atomic: boolean } {
-  if (!engine || !TRANSACTIONAL.has(engine) || TX_CONTROL.test(sql)) return { sql, atomic: false };
+  if (!engine || !TRANSACTIONAL.has(engine)) return { sql, atomic: false };
+  // Each statement's code with strings blanked: a value like 'done; end' is data.
+  if (codeStatements(sql, splitModeFor(engine)).some((s) => TX_CONTROL.test(s.code))) return { sql, atomic: false };
   if (countStatements(sql, splitModeFor(engine)) < 2) return { sql, atomic: false };
   const body = /;\s*$/.test(sql) ? sql : `${sql};`;
   return { sql: `BEGIN;\n${body}\nCOMMIT;`, atomic: true };
@@ -112,7 +114,7 @@ export function unmatchedReport(
   const ids = mongoIds.filter((id) => id !== undefined).map((id) => JSON.stringify(id));
   const lead = ids.length
     ? `No document matched _id ${ids.join(', ')}; it may have been changed or deleted.`
-    : `${n === 1 ? 'A statement' : `${n} statements`} did not match any row — the row was deleted or its key changed since this result loaded.`;
+    : `${n === 1 ? 'A statement' : `${n} statements`} did not match any row — the row was deleted or changed since this result loaded.`;
   if (!stmtRows) return { written: null, message: `${lead} Nothing else was rolled back; every draft is kept. Re-run the query to see the current rows.` };
   const missed = new Set(unmatched.map((i) => stmtRows[i]));
   const written = new Set(stmtRows.filter((row) => !missed.has(row)));

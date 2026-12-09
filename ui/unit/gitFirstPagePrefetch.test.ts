@@ -23,6 +23,7 @@ function load() {
     '../graph-cache': { graphCache: { get: () => undefined } },
     '../graph-splice': { spliceHistory() {} },
     '../ref-menus': { headShaOf() {}, withoutRemoteHeads: (r: unknown) => r },
+    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), {}),
     './graphSync.svelte': { createGraphSync() {} },
   }, { Date: { now: () => now }, setTimeout: (f: () => void) => { timers.push(f); return timers.length; }, clearTimeout() {} });
   return { mod, calls, git, timers, advance: (ms: number) => { now += ms; }, flush: async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); } };

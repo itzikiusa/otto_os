@@ -56,6 +56,7 @@ function snapshot(runId = 'run1', sid: string | null = 'sess1') {
     questions: [],
     findings: [],
     agents: [],
+    checks: [],
   };
 }
 
@@ -119,6 +120,25 @@ test('applyFlowEvent upserts entities into a NEW snapshot, ordered, without touc
   assert.equal(q.questions.length, 1);
   const f = model.applyFlowEvent(s, { run_id: 'run1', kind: 'finding', payload: { id: 'f1', title: 'Leak', severity: 'major', status: 'verified' } });
   assert.equal(f.findings[0].status, 'verified');
+});
+
+test('applyFlowEvent inserts and replaces checks in seq order', () => {
+  const s = snapshot();
+  const row = (id: string, seq: number, extra: Record<string, unknown> = {}) => ({
+    id, run_id: 'run1', seq, title: `Check ${seq}`, detail: '', kind: 'command', priority: 'high', command: 'cargo test', how: '', expect: '',
+    metric: null, source: 'plan', task_ids: [], status: 'pending', attempts: 0, rounds_allowed: 3, preexisting: false, evidence: [],
+    triage: null, decision: null, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z', ...extra,
+  });
+  const one = model.applyFlowEvent(s, { run_id: 'run1', kind: 'check', payload: row('c2', 2) })!;
+  const two = model.applyFlowEvent(one, { run_id: 'run1', kind: 'check', payload: row('c1', 1) })!;
+  assert.deepEqual(plainOf(two.checks.map((c: { id: string }) => c.id)), ['c1', 'c2'], 'checks sort by seq');
+  assert.equal(s.checks.length, 0, 'the previous snapshot is unchanged');
+  const failed = model.applyFlowEvent(two, { run_id: 'run1', kind: 'check', payload: row('c2', 2, { status: 'failed', attempts: 1, updated_at: '2026-12-01T00:00:05Z' }) })!;
+  assert.equal(failed.checks.length, 2, 'a known row is replaced, not appended');
+  assert.equal(failed.checks[1].status, 'failed');
+  assert.equal(failed.checks[1].attempts, 1);
+  assert.equal(model.applyFlowEvent(failed, { run_id: 'run1', kind: 'check', payload: row('c2', 2) }), failed, 'an older row is ignored');
+  assert.equal(model.applyFlowEvent(s, { run_id: 'run1', kind: 'check', payload: { id: 'c9', seq: 9, title: 'X', status: 'pending' } }), null, 'a partial new check refetches');
 });
 
 test('applyFlowEvent: a NEW row missing what the views read unguarded asks for a refetch (null)', () => {
@@ -477,12 +497,118 @@ test('store + monitorAlerts: live tab alerts and thread isolation', async () => 
   emit({ run_id: 'run-A', root_session_id: 'A', kind: 'finding', payload: { id: 'fa', title: 'Leak', severity: 'minor', status: 'unverified' } });
   const a = model.monitorAlerts(store.snapshotFor('A'), store.seenFindings['run-A']);
   const b = model.monitorAlerts(store.snapshotFor('B'), store.seenFindings['run-B']);
-  assert.deepEqual(plainOf(a), { questions: 0, newFindings: 1, ended: false }, "B's question never shows on A");
-  assert.deepEqual(plainOf(b), { questions: 1, newFindings: 0, ended: false });
+  assert.deepEqual(plainOf(a), { checks: 0, questions: 0, newFindings: 1, ended: false }, "B's question never shows on A");
+  assert.deepEqual(plainOf(b), { checks: 0, questions: 1, newFindings: 0, ended: false });
   store.markFindingsSeen('run-A', 1);
   assert.equal(model.monitorAlerts(store.snapshotFor('A'), store.seenFindings['run-A']).newFindings, 0, 'looking at Review clears it');
   emit({ run_id: 'run-A', root_session_id: 'A', kind: 'run', payload: { status: 'completed' } });
   assert.equal(model.monitorAlerts(store.snapshotFor('A'), 1).ended, true);
+});
+
+function check(id: string, seq: number, extra: Record<string, unknown> = {}) {
+  return { id, run_id: 'run1', seq, title: id, detail: '', kind: 'command', priority: 'medium', command: 'cargo test', how: '', expect: '', metric: null, source: 'plan', task_ids: [], status: 'pending', attempts: 0, rounds_allowed: 3, preexisting: false, evidence: [], triage: null, decision: null, created_at: 't', updated_at: 't', ...extra };
+}
+
+test('checkGroups: grouped by what each check needs, high → low priority, then plan order', () => {
+  const checks = [
+    check('p-low', 1, { priority: 'low' }),
+    check('p-high', 5, { priority: 'high' }),
+    check('p-high-early', 2, { priority: 'high' }),
+    check('stuck', 3, { status: 'needs_decision', priority: 'low' }),
+    check('human', 4, { kind: 'human', priority: 'high' }),
+    check('human-answered', 6, { kind: 'human', decision: { decision: 'fails', note: 'x', by: 'u', at: 't' } }),
+    check('fail', 7, { status: 'failed' }),
+    check('ok', 8, { status: 'passed' }),
+    check('skip', 9, { status: 'skipped' }),
+    check('nr', 10, { status: 'not_relevant', priority: 'high' }),
+  ];
+  const ids = (g: { id: string }[]) => plainOf(g.map((c) => c.id));
+  const g = model.checkGroups(checks);
+  assert.deepEqual(ids(g.needsYou), ['human', 'stuck'], 'an unanswered human check needs you from the start; priority orders the group');
+  assert.deepEqual(ids(g.pending), ['p-high-early', 'p-high', 'human-answered', 'p-low']);
+  assert.deepEqual(ids(g.failing), ['fail']);
+  assert.deepEqual(ids(g.passed), ['ok']);
+  assert.deepEqual(ids(g.closed), ['nr', 'skip']);
+  assert.deepEqual(plainOf(model.checkCounts(checks)), { total: 10, needsYou: 2, failing: 1, pending: 4, passed: 1, closed: 2 });
+  assert.deepEqual(plainOf(model.checkCounts([])), { total: 0, needsYou: 0, failing: 0, pending: 0, passed: 0, closed: 0 });
+});
+
+test('checksByTaskGroup, checkMix, checkFilter: groups by task group, the ladder mix, one filter', () => {
+  const tasks = [{ id: 'a1', group: 'api' }, { id: 'a2', group: 'api' }, { id: 'l1', group: 'ledger' }];
+  const checks = [
+    check('x', 1, { task_ids: ['a1'], status: 'failed', method: 'static' }),
+    check('y', 2, { task_ids: ['a1', 'a2'], status: 'passed' }),
+    check('z', 3, { task_ids: ['l1'], status: 'passed', priority: 'high', method: 'judgment' }),
+    check('w', 4, { task_ids: ['a1', 'l1'] }),
+    check('v', 5, { task_ids: [] }),
+  ];
+  const g = plainOf(model.checksByTaskGroup(checks, tasks).map((g: { name: string; checks: { id: string }[]; passed: number; failing: number }) => [g.name, g.checks.map((c) => c.id), g.passed, g.failing]));
+  assert.deepEqual(g, [['api', ['x', 'y'], 1, 1], ['ledger', ['z'], 1, 0], ['Whole change', ['w', 'v'], 0, 0]], 'one group when every linked task shares it; spanning or unlinked is the whole change, last');
+  assert.deepEqual(plainOf(model.checksByTaskGroup(checks, [{ id: 'a1', group: 'api' }])), [], 'one group: no grouping');
+  assert.equal(model.checkMix(checks), '5 checks · 1 static · 3 tests · 1 judgment');
+  assert.deepEqual(plainOf(model.checkFilter(checks, 'high').map((c: { id: string }) => c.id)), ['z']);
+  assert.deepEqual(plainOf(model.checkFilter(checks, 'failing').map((c: { id: string }) => c.id)), ['x']);
+  assert.equal(model.checkFilter(checks, '').length, 5);
+  assert.deepEqual(plainOf(model.taskCheckState(checks, 'a1')), { total: 3, passed: 1, failing: 1 });
+  assert.equal(model.evidenceRound({ kind: 'command' }, 0), 'Task check');
+  assert.equal(model.evidenceRound({ kind: 'human' }, 0), 'Round 0');
+  assert.equal(model.evidenceRound({ kind: 'command' }, 2), 'Round 2');
+});
+
+test('runRepos, writtenRepos: the repositories of a run over several, and those it wrote to', () => {
+  const run = { context_digest: { repos: [{ folder: 'svc-a', branch: 'main' }, { folder: 'svc-b', branch: 'main' }] } };
+  assert.deepEqual(plainOf(model.runRepos(run)), ['svc-a', 'svc-b']);
+  assert.deepEqual(plainOf(model.runRepos({ context_digest: { repo_tree: [] } })), [], 'a run inside one repository');
+  assert.deepEqual(plainOf(model.runRepos({ context_digest: null })), []);
+  const tasks = [{ status: 'done', group: 'svc-b' }, { status: 'skipped', group: 'svc-a' }];
+  assert.deepEqual(plainOf(model.writtenRepos({ run, tasks })), ['svc-b'], 'only repositories with a finished task');
+});
+
+test('agentRole: the checklist verifier reads as the verifier, a finding skeptic stays the skeptic', () => {
+  const a = (role: string, label: string) => ({ role, label });
+  for (const job of ['verifier-task-01ABC-0-checks-0-0-ffdb', 'verifier-verify-3-0-1a2b', 'triage-1-f846', 'baseline-2', 'bet-3-measure', 'bet-3-combined']) {
+    assert.equal(model.agentRole(a('skeptic', `Build · ${job}`)), 'Verifier', job);
+    assert.equal(model.isVerifierAgent(a('skeptic', `Build · ${job}`)), true, job);
+  }
+  for (const job of ['verify-2-0-2826c9eb', 'pre-fix-1-0-9f81', 'verify-3-0-6666-repair']) {
+    assert.equal(model.agentRole(a('skeptic', `Review · ${job}`)), 'Skeptic', job);
+  }
+  assert.equal(model.agentRole(a('lens_reviewer', 'Review · verifier-x')), 'Lens reviewer');
+  assert.equal(model.agentRole(a('conductor', 'Flow')), 'Conductor');
+  assert.equal(model.agentRole(a('new_role', 'X · y')), 'new role');
+});
+
+test('stagesShown: skipped stages are "not needed", the rest keep their order', () => {
+  const step = (id: string, status: string, output_summary: string | null = null) => ({ id, step_key: id, title: id, step_order: 0, status, output_summary, iteration: 0 });
+  const r = model.stagesShown([step('plan', 'completed'), step('build', 'skipped', 'Read-only'), step('verify', 'running'), step('review', 'skipped', 'Docs only'), step('summary', 'pending')]);
+  assert.deepEqual(plainOf(r.shown.map((s: { id: string }) => s.id)), ['plan', 'verify', 'summary']);
+  assert.deepEqual(plainOf(r.dropped.map((s: { output_summary: string }) => s.output_summary)), ['Read-only', 'Docs only']);
+});
+
+test('monitorAlerts + default tab: a stuck check and an unanswered human check need you; a live run with checks opens on the checklist', () => {
+  const s = snapshot();
+  assert.equal(model.defaultMonitorTab(s), 'tasks', 'no checks (older runs): Tasks');
+  s.checks = [check('a', 1, { status: 'needs_decision' }), check('b', 2, { kind: 'human' }), check('c', 3, { status: 'failed' }), check('d', 4, { kind: 'human', status: 'skipped' })] as never;
+  assert.equal(model.monitorAlerts(s, 0).checks, 2);
+  assert.equal(model.defaultMonitorTab(s), 'checklist');
+  s.run.status = 'completed';
+  assert.equal(model.defaultMonitorTab(s), 'tasks');
+});
+
+test('evidencePath encodes every part', () => {
+  assert.equal(model.evidencePath({ run_id: 'r 1', id: 'c/1' }, 2, 'shot a.png'), '/thread-flows/r%201/checks/c%2F1/evidence/2/shot%20a.png');
+  // A task verification's `folder/name` stays one segment.
+  assert.equal(model.evidencePath({ run_id: 'r', id: 'c' }, 0, '6fbe88f6/shot.png'), '/thread-flows/r/checks/c/evidence/0/6fbe88f6%2Fshot.png');
+});
+
+test('evidenceView: images are thumbnails, HTML pages render sandboxed, the rest open as files', () => {
+  assert.equal(model.evidenceView('shot.PNG'), 'image');
+  assert.equal(model.evidenceView('a.jpeg'), 'image');
+  assert.equal(model.evidenceView('page.html'), 'html');
+  assert.equal(model.evidenceView('page.HTM'), 'html');
+  assert.equal(model.evidenceView('page.html.txt'), 'file');
+  assert.equal(model.evidenceView('body.json'), 'file');
+  assert.equal(model.evidenceView('html'), 'file');
 });
 
 test('comparisonTrend: improved / unchanged / regressed', () => {
@@ -838,4 +964,82 @@ test('store: a run event of an unheld run still updates its thread\'s flow statu
   resync();
   await settle();
   assert.deepEqual(lists, ['ws1::20', 'ws1::20'], 'a reconnect re-seeds');
+});
+
+test('a Moonshot ledger reads bets against the first metric check', () => {
+  const metric = { name: 'p95', baseline: 100, target: 50, unit: 'ms', direction: 'lower', best: 60 };
+  const bet = (measured: number | null, kept: boolean | null) => ({ hypothesis: 'h', expected: '2x', cost: 's', kill_if: '', measured, kept, note: '' });
+  const snap = {
+    checks: [{ seq: 2, metric: { ...metric, baseline: 1 } }, { seq: 1, metric }, { seq: 0, metric: null }],
+    tasks: [{ id: 'h', bet: null }, { id: 'a', bet: bet(60, true) }, { id: 'c', bet: bet(98, false) }],
+  };
+  const ledger = plainOf(model.betLedger(snap));
+  assert.equal(ledger.metric.baseline, 100);
+  assert.deepEqual(ledger.bets.map((b: { task: { id: string } }) => b.task.id), ['a', 'c']);
+  assert.equal(model.timesLabel(60, metric), '1.67×');
+  assert.equal(model.timesLabel(400, { baseline: 100, direction: 'higher' }), '4×');
+  assert.equal(model.timesLabel(5, { baseline: 100, direction: 'lower' }), '20×');
+  assert.equal(model.timesLabel(null, metric), '');
+  assert.equal(model.timesLabel(60, { baseline: null, direction: 'lower' }), '');
+  assert.deepEqual([true, false, null].map((k) => model.betOutcome(k)), ['kept', 'discarded', 'open']);
+});
+
+test('review rounds: latest first, average of the given scores, a missing score stays none', () => {
+  const run = { review_scores: [
+    { round: 1, lens: 'correctness', score: 8, note: '' },
+    { round: 1, lens: 'tests', score: null, note: '' },
+    { round: 2, lens: 'correctness', score: 9.5, note: 'ok' },
+    { round: 2, lens: 'tests', score: 9.0, note: '' },
+    { round: 2, lens: 'performance', score: 9.4, note: '' },
+  ] };
+  const rounds = plainOf(model.reviewRounds(run));
+  assert.deepEqual(rounds.map((r: { round: number; average: number | null }) => [r.round, r.average]), [[2, 9.3], [1, 8]]);
+  assert.equal(model.reviewRoundLabel(rounds[0]), 'Review round 2 · 9.3 — correctness 9.5 · tests 9.0 · performance 9.4');
+  assert.equal(model.reviewRoundLabel(rounds[1]), 'Review round 1 · 8.0 — correctness 8.0 · tests —');
+  assert.deepEqual(plainOf(model.reviewRounds({})), []);
+});
+
+test('review stop: the fix step\'s closing line, nothing before it', () => {
+  const run = { config: { steps: [{ kind: 'full_review' }, { kind: 'fix_loop' }] } };
+  const line = 'Stopped after review round 1: no confirmed blocker or major findings.';
+  const steps = [
+    { step_order: 0, output_summary: 'Review round 1 recorded.' },
+    { step_order: 1, output_summary: line },
+  ];
+  assert.equal(model.reviewStop({ run, steps }), line);
+  assert.equal(model.reviewStop({ run, steps: [steps[0], { step_order: 1, output_summary: null }] }), null);
+});
+
+test('presetCheckProblem applies the daemon\'s rules to a preset check', () => {
+  const ok = { title: 'Lint passes', kind: 'command', priority: 'high', command: 'cargo clippy' };
+  assert.equal(model.presetCheckProblem(ok), null);
+  assert.equal(model.presetCheckProblem({ ...ok, title: '  ' }), 'Say what must be true.');
+  assert.match(model.presetCheckProblem({ ...ok, command: ' ' }), /needs the command/);
+  assert.match(model.presetCheckProblem({ ...ok, kind: 'api', command: null }), /needs the command/);
+  assert.equal(model.presetCheckProblem({ ...ok, kind: 'inspect', command: null }), null);
+  const metric = { ...ok, kind: 'metric', metric: { name: 'p95_ms', target: 40, unit: 'ms', direction: 'lower', baseline: null, best: null } };
+  assert.equal(model.presetCheckProblem(metric), null);
+  assert.match(model.presetCheckProblem({ ...metric, metric: { ...metric.metric, target: NaN } }), /numeric target/);
+  assert.match(model.presetCheckProblem({ ...metric, metric: null }), /numeric target/);
+});
+
+test('apiEvidence turns the daemon\'s API client run into step rows and an automation link', () => {
+  const ev = { round: 1, kind: 'http', passed: false, summary: '', command: null, exit_code: null, output_tail: '', value: null, files: [], session_id: 's1', at: '',
+    api: { automation_id: 'a/1', run_id: 'r1', passed: false, session_id: 's1', at: '', steps: [
+      { name: 'health', method: 'GET', url: 'http://127.0.0.1:8080/health', status: 200, duration_ms: 12, ok: true, assertions: [{ desc: 'status eq 200', passed: true }], response_excerpt: '{"ok":true}', error: null },
+      { name: 'broken', method: 'POST', url: 'http://127.0.0.1:8080/x', status: null, duration_ms: 3, ok: false, assertions: [], response_excerpt: null, error: 'connection refused' },
+    ] } };
+  const v = plainOf(model.apiEvidence(ev));
+  assert.equal(v.href, '#/api/automation/a%2F1');
+  assert.deepEqual(v.steps.map((s: { status: string; time: string; ok: boolean }) => [s.status, s.time, s.ok]), [['200', '12 ms', true], ['no response', '3 ms', false]]);
+  assert.deepEqual(v.steps[0].checks, [{ desc: 'status eq 200', passed: true }]);
+  assert.equal(v.steps[1].error, 'connection refused');
+  assert.equal(model.apiEvidence({ ...ev, api: undefined }), null);
+  const api = { title: 'Health', kind: 'api', priority: 'high' };
+  assert.match(model.presetCheckProblem(api), /command/);
+  const health = { name: 'health', url: '{{base_url}}/health' };
+  assert.match(model.presetCheckProblem({ ...api, requests: [health] }), /assertion/);
+  const status = { kind: 'status', op: 'eq', value: 200 };
+  assert.equal(model.presetCheckProblem({ ...api, requests: [{ ...health, assertions: [status] }] }), null);
+  assert.match(model.presetCheckProblem({ ...api, requests: [{ ...health, url: 'http://127.0.0.1:3000/health', assertions: [status] }] }), /base_url/);
 });

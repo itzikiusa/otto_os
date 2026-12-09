@@ -89,13 +89,13 @@ export interface Collaborator {
   display_name: string;
 }
 
-/** `POST /git/accounts/{id}/test` / `POST /git/accounts/test` result. Auth
- *  failures come back ok:false + error (HTTP 200) for inline rendering. */
+/** `POST /git/accounts/{id}/test` / `POST /git/accounts/test` result. Auth failures come back ok:false + error (HTTP 200) for inline rendering. */
 export interface GitAccountTestResp {
   ok: boolean;
   login?: string | null;
   scopes?: string[];
   error?: string | null;
+  warning?: string | null; // connected, but the scopes cannot write (no `repo` / `api`)
 }
 
 // ---------------------------------------------------------------------------
@@ -263,73 +263,6 @@ export interface PageComment {
   created: string;
 }
 
-/** Daemon-side directory listing for the folder picker (GET /fs/browse). */
-export interface FsEntry {
-  name: string;
-  path: string;
-  is_dir: boolean;
-  is_git_repo: boolean;
-}
-
-/** Canonical daemon-host listing; access follows the daemon OS account permissions. */
-export interface FsBrowse {
-  path: string;
-  parent: string | null;
-  /** True when the browsed directory is itself a git repo. */
-  is_git_repo: boolean;
-  entries: FsEntry[];
-}
-
-/** `GET /fs/stat` — one path's existence and kind, without a listing. */
-export interface FsStat {
-  /** Whether the path exists on disk (always `true` unless `allow_missing=1`). */
-  exists?: boolean;
-  /** Canonical path (symlinks, `..` and `~` resolved). */
-  path: string;
-  is_dir: boolean;
-  /** True when the directory is itself a git repo. */
-  is_git_repo: boolean;
-}
-
-/** `POST /fs/resolve` — batched path verification for terminal/chat links. */
-export interface FsResolveRequest {
-  candidates: string[];
-  cwd?: string;
-  roots?: string[];
-}
-
-export interface FsResolveResult {
-  candidate: string;
-  exists: boolean;
-  path?: string;
-  is_dir: boolean;
-}
-
-export interface FsResolveResponse {
-  results: FsResolveResult[];
-}
-
-export interface LogFileEntry {
-  name: string;
-  size: number;
-  modified_ms: number;
-}
-
-export interface DaemonLogs {
-  log_dir: string;
-  files: LogFileEntry[];
-  selected: string;
-  mode: 'all' | 'tail' | 'since';
-  content: string;
-  /** Byte offset in the live file where `content` starts. */
-  offset: number;
-  /** Pass back as `offset` with `mode=since`. Refers to the live file: the
-   *  selected one, or for `__all__` the newest (`files[last]`). */
-  next_offset: number;
-  /** Older content was dropped to honour the daemon's per-response byte cap. */
-  truncated: boolean;
-}
-
 export interface AddRepoReq {
   path?: string | null;
   clone_url?: string | null;
@@ -352,11 +285,14 @@ export interface FileChange {
   orig_path: string | null;
   kind: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflicted';
   staged: boolean;
-  unstaged: boolean;
+  unstaged: boolean; xy?: string; // git's index+worktree letters: "AM", ".T", "UD" (absent: untracked, older daemons)
 }
 
 /** Multi-step git operation a worktree can be in the middle of. */
 export type GitOpInProgress = 'merge' | 'rebase' | 'cherry_pick' | 'revert';
+
+/** POST /repos/{id}/reset (G-163): status, the HEAD before, a hard reset's recovery stash. */
+export interface ResetResp { status: RepoStatusResp; old_head: string; backup?: string }
 
 export interface RepoStatusResp {
   branch: string;
@@ -373,6 +309,13 @@ export interface RepoStatusResp {
   /** True when `changes` carries only the first 5,000 untracked rows (tracked,
    *  staged and conflicted rows are never capped). Absent/false otherwise. */
   untracked_truncated?: boolean;
+  /** On a write's answer only: the write succeeded but the status read after
+   *  it failed — the other fields are empty, keep the last status and re-read. */
+  status_error?: string;
+  /** Changed files on disk over 5 MiB, path → bytes (G-096); absent when none. */
+  large_files?: Record<string, number>;
+  /** On a discard's answer: the stash sha holding what was discarded (apply it to undo). */
+  backup_stash?: string;
 }
 
 /** `POST /repos/{id}/pull` response: the fresh status plus an optional human
@@ -403,6 +346,7 @@ export interface PushReq {
   force_with_lease?: boolean;
   /** Required for force: source/destination captured before the original push. */
   expected_target?: PushTarget;
+  /** Safety check seen (Push anyway on findings); absent → a potential secret is a 409. */ preflight_ack?: boolean;
 }
 
 /** Local-only snapshot from `GET /repos/{id}/push-target`; URLs stay secret. */
@@ -415,6 +359,18 @@ export interface PushTarget {
   remote_sha: string | null;
 }
 
+/** `GET /repos/{id}/push-outlook` (G-194, G-195): up to 20 commits each way, newest first. */
+export interface CommitBrief { sha: string; author: string; subject: string }
+export interface PushOutlook {
+  target: PushTarget;
+  /** What a push sends (a new branch: what no remote branch has). */
+  outgoing: CommitBrief[];
+  outgoing_total: number;
+  /** Only on the remote branch — a force push drops them. */
+  removed: CommitBrief[];
+  removed_total: number;
+}
+
 /** `POST /repos/{id}/discard` body. `keep_staged` reverts only the unstaged
  *  side (worktree → index), keeping staged hunks; absent = revert to HEAD. */
 export interface DiscardReq {
@@ -425,6 +381,8 @@ export interface DiscardReq {
 /** `GET /repos/{id}/pull-mode` — the mode a plain pull would use. */
 export interface PullModeResp {
   mode: PullMode;
+  /** False when neither pull.rebase nor pull.ff is set (G-197; absent: older daemon). */
+  configured?: boolean;
 }
 
 /** `POST /repos/{id}/rebase` — replay the current branch onto `onto`. */
@@ -437,6 +395,7 @@ export interface RebaseReq {
 export interface RebasePreview {
   commits: number;
   onto_sha: string;
+  /** Predicted conflicts (G-256); `unknown` = couldn't check. Absent from older daemons. */ conflicted_files?: string[]; unknown?: string;
 }
 
 export interface BranchInfo {
@@ -497,18 +456,22 @@ export interface RemoteInfo {
 }
 
 export interface RemoteOpReq {
-  op: 'add' | 'set_url' | 'remove';
+  op: 'add' | 'set_url' | 'set_push_url' | 'rename' | 'remove';
   name: string;
   url?: string;
+  /** `op: "rename"` only (G-206). */
+  new_name?: string;
 }
+/** POST /repos/{id}/remote-check (G-207). */
+export interface RemoteCheckResp { result: 'reachable' | 'auth' | 'not_found' | 'unreachable' | 'error'; message: string }
 
 export interface RefBranch {
   name: string;
   is_current: boolean;
   upstream: string | null;
+  upstream_gone?: boolean; // upstream deleted on the remote: 0/0 is not "in sync" (absent when false)
   remote: boolean;
-  /** Commits relative to this local branch's upstream; zero without a live
-   *  upstream and for remote refs. Optional for older daemon responses. */
+  /** Commits vs this local branch's upstream; 0 without a live upstream, for remote refs, older daemons. */
   ahead?: number;
   behind?: number;
   /** True when this branch's tip is already contained in the repo's cleanup base
@@ -524,6 +487,10 @@ export interface RefBranch {
    *  its tip is outside the currently loaded page of history. Absent on responses
    *  that predate the field. */
   sha?: string;
+  /** Local branch tip's commit time, unix seconds (G-191); 0/absent for remote refs and older daemons. */
+  tip_time?: number;
+  /** Local branch tip's author; absent for remote refs and older daemons. */
+  tip_author?: string;
 }
 
 export interface RefTag {
@@ -610,6 +577,8 @@ export interface BranchDeleteResult {
   error: string | null;
   /** Refused as not fully merged — retry with `force` after consent. */
   needs_force: boolean;
+  /** The deleted local branch's tip (recreate it there to undo). Absent otherwise. */
+  tip?: string;
 }
 
 export interface BranchDeleteResp {
@@ -698,7 +667,7 @@ export interface DiffLine {
   origin: LineOrigin;
   content: string;
   old_line: number | null;
-  new_line: number | null;
+  new_line: number | null; eol?: 'crlf' | 'lf'; // set only on a -/+ pair whose line endings differ (G-122)
 }
 
 export interface Hunk {
@@ -775,6 +744,7 @@ export interface CommitConfig {
   gpgsign: boolean;
   format: 'openpgp' | 'ssh' | 'x509' | null;
   signing_key: string | null;
+  /** Who commits here (G-140); commit.template text (G-143); null when unset. */ user_name?: string | null; user_email?: string | null; template?: string | null;
 }
 
 export interface CommitReq {
@@ -782,6 +752,7 @@ export interface CommitReq {
   amend: boolean;
   /** `true` → `-S`, `false` → `--no-gpg-sign`, absent → repo config. */
   sign?: boolean | null;
+  /** "Commit anyway" past a potential secret in the staged changes (else 409). */ allow_secrets?: boolean;
 }
 
 export interface CheckoutReq {

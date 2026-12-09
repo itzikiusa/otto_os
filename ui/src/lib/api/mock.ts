@@ -2,7 +2,7 @@
 // === '1'` or `localStorage.otto_mock === '1'`. It monkey-patches window.fetch (for /api/v1/*) and
 // window.WebSocket (for /ws/*) so client.ts stays untouched.
 
-import { MOCK_ME, mockBigPrDiff, mockCommitDiff, mockExtraPrs, mockIsMine, mockPrChecks, mockPrCommits, mockPrExtras, mockPrLive } from './mock-prs';
+import { MOCK_ME, mockCommitDiff, mockExtraPrs, mockIsMine, mockPrChecks, mockPrCommits, mockPrDiff, mockPrExtras, mockPrLive } from './mock-prs';
 import { prReviewMockRoutes, type MockPrRef } from './mock-pr-comments';
 import { slackMockRoutes } from './mock-slack';
 import { machineMockRoutes } from './mock-machine';
@@ -1857,7 +1857,7 @@ const routes: Route[] = [
       return { json: detail };
     },
   },
-  { method: 'GET', re: /^\/repos\/([^/]+)\/prs\/(\d+)\/diff$/, handle: (m, _b, q) => ({ json: { ...(m[2] === '51' ? mockBigPrDiff(q.get('path')) : sampleDiff), ...(q.get('ignore_whitespace') === 'true' ? { whitespace_ignored: false } : {}) } }) },
+  { method: 'GET', re: /^\/repos\/([^/]+)\/prs\/(\d+)\/diff$/, handle: (m, _b, q) => ({ json: { ...mockPrDiff(m[2], q, sampleDiff), ...(q.get('ignore_whitespace') === 'true' ? { whitespace_ignored: false } : {}) } }) },
   { method: 'GET', re: /^\/repos\/([^/]+)\/prs\/(\d+)\/commits$/, handle: (m) => ({ json: mockPrCommits(m[2]) }) },
   // The Git page is workspace-independent and reads every repo from here; the
   // mock had no handler, so a PR deep-link found no repo to render.

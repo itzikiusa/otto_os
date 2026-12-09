@@ -137,7 +137,7 @@ impl Driver for Stub {
         &self,
         _: &ResolvedConfig,
         schema: &str,
-        _: usize,
+        max_tables: usize,
     ) -> Result<Option<SchemaGraph>> {
         self.bulk_calls.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -152,7 +152,8 @@ impl Driver for Stub {
             }],
             edges: Vec::new(),
             relationships: true,
-            truncated: false,
+            // The schema has two tables; a cap of one cuts it.
+            truncated: max_tables < 2,
         }))
     }
 }
@@ -253,6 +254,23 @@ async fn schema_graph_is_single_flight_and_cached() {
         .await
         .unwrap();
     assert_eq!(driver.bulk_calls.load(Ordering::SeqCst), 2);
+}
+
+/// C-615: a summary cut at its table cap says so, to the model and the caller.
+#[tokio::test]
+async fn schema_summary_reports_a_cut_table_list() {
+    let (mut service, conn, user) = fixture().await;
+    service.registry.set_for_test(Engine::Mysql, stub(0));
+    let (text, cut) = service
+        .schema_summary(&conn, &user, Some("shop"), 1)
+        .await
+        .unwrap();
+    assert!(cut && text.contains("more tables exist"), "{text}");
+    let (text, cut) = service
+        .schema_summary(&conn, &user, Some("shop"), 300)
+        .await
+        .unwrap();
+    assert!(!cut && !text.contains("more tables"), "{text}");
 }
 
 // --- Driver round-trip counter (DB2-04) ---------------------------------------

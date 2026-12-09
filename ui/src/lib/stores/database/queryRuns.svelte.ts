@@ -4,11 +4,10 @@
 // lost, and the per-tab result memory budget. The DatabaseStore façade owns one
 // instance as `runs` and delegates its public methods here.
 
-import { api, ApiError, isAbortError, withDeadline, READ_DEADLINE_MS } from '../../api/client';
+import { api, ApiError, isAbortError } from '../../api/client';
 import { confirmer } from '../../confirm.svelte';
 import type {
   Connection,
-  DbCancelOutcome,
   DbQueryPlan,
   DbQueryStatus,
   Id,
@@ -17,11 +16,10 @@ import type {
 } from '../../api/types';
 import { toasts } from '../../toast.svelte';
 import { router } from '../../router.svelte';
-import { normalizeDbError } from '../../database/error-normalize';
 import { parkedEditCount, releaseGridResult } from '../../database/grid-tab-state';
 import { estimateResultBytes, evictGridCacheNow, isReleased, releasedStub, resultBudget } from '../db-result-budget';
 import { loadErrorText } from '../../loadError';
-import { toastError } from '../../toastError';
+import { sendQueryCancel } from './queryCancel';
 import { isReadOnlyRefusal, isWriteBlocked, newQueryId, rawResult } from './model';
 import type {
   GuardedWriteAnswer,
@@ -31,7 +29,8 @@ import type {
   RunOutcome,
 } from './model';
 import { parseExplicitLimit } from './statement';
-import { isDdl } from '../../database/sql-util';
+import { countStatements, isDdl, isSingleRead } from '../../database/sql-util';
+import { splitModeFor } from '../../database/sql-dialect';
 import type { DatabaseStore } from '../database.svelte';
 
 /** The DatabaseStore members this part reads and calls (its whole contract with the façade). */
@@ -39,6 +38,7 @@ export type QueryRunsHost = Pick<
   DatabaseStore,
   | 'accessEpoch'
   | 'activeDb'
+  | 'livePendingEdits'
   | 'activePane'
   | 'activeTab'
   | 'capabilities'
@@ -64,6 +64,9 @@ export class DbQueryRunsStore {
   constructor(db: QueryRunsHost) {
     this.db = db;
   }
+
+  /** The tab the open plan describes; the panel shows only beside that tab. */
+  planTabUid: string | null = $state(null);
 
   /**
    * In-flight runs, keyed by tab id. Non-reactive (plain Map): lets us cancel a
@@ -128,6 +131,8 @@ export class DbQueryRunsStore {
   rerunReleased(): Promise<QueryResult | null> {
     const t = this.db.tab;
     if (!t?.result || !isReleased(t.result) || !t.ran_statement) return Promise.resolve(null);
+    // A batch or a write repeats its writes without a question: run it again from the editor (C-082).
+    if (!isSingleRead(t.ran_statement, splitModeFor(this.db.selectedConn?.kind))) return Promise.resolve(null);
     return this.runQuery(t.ran_statement, t.ran_node, {
       keepOffset: true,
       transient: true,
@@ -183,6 +188,8 @@ export class DbQueryRunsStore {
       /** Row cap for THIS run instead of the persisted default (`rowLimit`) —
        *  an agent's `row_limit` must not rewrite the person's preference. */
       maxRows?: number;
+      /** Return the query plan instead of running it (Mongo's `explain`). */
+      explain?: boolean;
     },
   ): Promise<QueryResult | null> {
     const id = this.db.selectedConnId;
@@ -263,7 +270,9 @@ export class DbQueryRunsStore {
           // Server-side PII/prod masking: redacts cell values before they leave
           // the server. Only sent when the toggle is explicitly on.
           ...(tabMask ? { mask: true } : {}),
+          ...(this.db.tab?.continue_on_error ? { continue_on_error: true } : {}),
           ...(readOnly ? { read_only: true } : {}),
+          ...(opts?.explain ? { explain: true } : {}),
         };
         return api.post<QueryResult>(`${this.db.connBase(id)}/query`, body, controller.signal);
       };
@@ -348,7 +357,8 @@ export class DbQueryRunsStore {
         // Headline only (the normalised title) — the full error, cause and
         // hint wait in the tab's ErrorPanel.
         if (!this.isVisibleTab(id, t)) {
-          toasts.error('Couldn’t query', normalizeDbError(runEngine, loadErrorText(e), sql).title);
+          const msg = loadErrorText(e);
+          void import('../../database/error-normalize').then((m) => toasts.error('Couldn’t query', m.normalizeDbError(runEngine, msg, sql).title));
         }
         return null;
       }
@@ -369,14 +379,15 @@ export class DbQueryRunsStore {
   }
 
   /**
-   * Page the active tab's auto-limited result by `delta` pages (±1). The page
+   * Page the active tab's auto-limited result by `delta` pages (±1, or a jump). The page
    * size is the server's applied LIMIT (`auto_limited`); re-runs the same
    * statement with the new row offset (server appends OFFSET / Mongo skip).
    * "Next" on a keyset-eligible Mongo find also echoes the page's `next_cursor`
    * back as `cursor`, so the server pages by `_id > cursor` instead of `skip`;
    * "Prev" stays offset-based. No-op when the current result wasn't auto-paginated.
+   * The person's own pager asks first when this page holds un-applied edits (C-276).
    */
-  runPage(
+  async runPage(
     delta: number,
     extra?: Pick<
       NonNullable<Parameters<DatabaseStore['runQuery']>[2]>,
@@ -387,12 +398,19 @@ export class DbQueryRunsStore {
     const pageSize = t?.result?.auto_limited ?? 0;
     // No known producing statement (a re-attached run from an older marker):
     // never fall back to re-running the whole editor buffer.
-    if (!t || pageSize <= 0 || !t.ran_statement) return Promise.resolve(null);
-    const next = Math.max(0, t.offset + delta * pageSize);
-    if (next === t.offset) return Promise.resolve(null);
+    if (!t || pageSize <= 0 || !t.ran_statement) return null;
+    // A page the response-size budget cut short (C-190) continues at its first
+    // unseen row, not one LIMIT further on: rows it dropped were never shown.
+    const shown = t.result?.truncated_reason === 'bytes' ? t.result.rows.length : pageSize;
+    const step = delta === 1 && shown > 0 ? shown : delta * pageSize;
+    if (Math.max(0, t.offset + step) === t.offset) return null;
+    const edits = extra ? 0 : this.db.livePendingEdits;
+    if (edits > 0 && !(await confirmer.ask(`${edits === 1 ? 'An un-applied change' : `${edits} un-applied changes`} on this page will be lost: the next page is a new result.`, { title: 'Discard changes?', confirmLabel: 'Discard', danger: true }))) return null;
+    if (this.db.tab !== t) return null; // the tab changed while asking
+    const next = Math.max(0, t.offset + step);
     // The cursor belongs to the page the user is LEAVING — read it before the
-    // re-run replaces `t.result`.
-    const cursor = delta > 0 ? (t.result?.next_cursor ?? undefined) : undefined;
+    // re-run replaces `t.result`. It points at the very next page only.
+    const cursor = delta === 1 ? (t.result?.next_cursor ?? undefined) : undefined;
     const prev = t.offset;
     t.offset = next;
     // How the run ended — the caller's object when it passed one (an agent
@@ -515,49 +533,37 @@ export class DbQueryRunsStore {
     }
   }
 
-  /**
-   * Run a real query plan for the active tab's statement: SQL engines prepend
-   * `EXPLAIN`; Mongo sends the `explain` flag (server `explain` command). The
-   * plan replaces the tab's result.
-   */
-  async runExplain(opts?: { readOnly?: boolean }): Promise<QueryResult | null> {
-    const id = this.db.selectedConnId;
-    const t = this.db.tab;
-    if (!id) {
-      toasts.error('No connection selected');
-      return null;
-    }
-    const stmt = t.statement.trim();
+  /** The one statement Explain works on: `statement` (what Run would send —
+   *  the selection, else the statement at the caret) or the tab's buffer.
+   *  Null (with a toast) when it is empty or still holds several statements,
+   *  so a trailing `DELETE` never rides along behind an `EXPLAIN`. */
+  private explainTarget(statement?: string): string | null {
+    const stmt = (statement ?? this.db.tab.statement).trim();
     if (!stmt) {
       toasts.error('Statement is empty');
       return null;
     }
-    const isSql = this.db.capabilities?.sql === true;
-    const accessEpoch=this.db.accessEpoch;
-    t.running = true;
-    t.error = null;
-    t.err_statement = null;
-    try {
-      const body: Record<string, unknown> = isSql
-        ? { statement: `EXPLAIN ${stmt}`, max_rows: this.db.rowLimit, node: this.db.activeDb || null }
-        : { statement: stmt, max_rows: this.db.rowLimit, node: this.db.activeDb || null, explain: true };
-      // An agent's Explain can't smuggle a write through `EXPLAIN ANALYZE …`.
-      if (opts?.readOnly) body.read_only = true;
-      const result = await api.post<QueryResult>(`${this.db.connBase(id)}/query`, body);
-      if(accessEpoch!==this.db.accessEpoch)return null;
-      this.db.conn.touchActivity?.(id);
-      this.installResult(t, result);
-      t.ran_statement = stmt;
-      t.ran_node = this.db.activeDb || null;
-      return result;
-    } catch (e) {
-      t.error = loadErrorText(e);
-      t.err_statement = stmt;
-      toastError('Couldn’t explain', e);
+    const mode = this.db.capabilities?.query_language === 'redis' ? 'line' : splitModeFor(this.db.selectedConn?.kind);
+    if (countStatements(stmt, mode) > 1) {
+      toasts.error('Explain one statement at a time', 'Put the cursor in it or select it.');
       return null;
-    } finally {
-      t.running = false;
     }
+    return stmt;
+  }
+
+  /**
+   * Run a real query plan for one statement as an ordinary tracked run (Stop
+   * cancels it server-side): SQL engines prepend `EXPLAIN`, so the grid's
+   * `ran_statement` names the plan; Mongo sends the `explain` flag. The plan
+   * replaces the tab's result.
+   */
+  async runExplain(opts?: { readOnly?: boolean; statement?: string }): Promise<QueryResult | null> {
+    const stmt = this.explainTarget(opts?.statement);
+    if (stmt === null) return null;
+    const run = { transient: true, readOnly: opts?.readOnly };
+    return this.db.capabilities?.sql === true
+      ? this.runQuery(`EXPLAIN ${stmt}`, undefined, run)
+      : this.runQuery(stmt, undefined, { ...run, explain: true });
   }
 
   /**
@@ -567,18 +573,16 @@ export class DbQueryRunsStore {
    * Explain always shows something. The statement is EXPLAIN-wrapped server-side
    * (never executed raw), so this is read-only even on a guarded connection.
    */
-  async explainPlan(opts?: { readOnly?: boolean }): Promise<void> {
+  async explainPlan(opts?: { readOnly?: boolean; statement?: string }): Promise<void> {
     const accessEpoch=this.db.accessEpoch;
     const id = this.db.selectedConnId;
-    const stmt = this.db.tab.statement.trim();
     if (!id) {
       toasts.error('No connection selected');
       return;
     }
-    if (!stmt) {
-      toasts.error('Statement is empty');
-      return;
-    }
+    const stmt = this.explainTarget(opts?.statement);
+    if (stmt === null) return;
+    const uid = this.db.tab?.uid ?? null;
     try {
       const plan = await api.post<DbQueryPlan>(`${this.db.connBase(id)}/query-plan`, {
         statement: stmt,
@@ -586,14 +590,17 @@ export class DbQueryRunsStore {
       });
       if(accessEpoch!==this.db.accessEpoch)return;
       this.db.conn.touchActivity?.(id);
+      // A plan that lands after the person moved to another tab or connection is dropped.
+      if ((this.db.tab?.uid ?? null) !== uid) return;
       this.db.queryPlan = plan;
       this.db.planOpen = true;
+      this.planTabUid = uid;
     } catch {
       // Engine can't produce a normalized plan (or the endpoint failed) — fall
       // back to the always-available raw EXPLAIN → grid path.
       if(accessEpoch!==this.db.accessEpoch)return;
       this.closePlan();
-      await this.runExplain(opts);
+      await this.runExplain({ ...opts, statement: stmt });
     }
   }
 
@@ -628,43 +635,7 @@ export class DbQueryRunsStore {
     const entry = this.runControllers.get(id);
     if (!entry) return;
     this.runControllers.delete(id);
-    void this.sendCancel(entry.connId, entry.queryId, report).finally(() => entry.controller.abort());
-  }
-
-  /** Ask the server to cancel a run (`POST …/db/cancel`). With `report`, toast
-   *  its outcome: only `cancelled` means the database stopped the work. */
-  private sendCancel(connId: Id, queryId: string, report: boolean): Promise<void> {
-    // Writes have no default transport deadline. Bound Stop so a lost cancel
-    // response still releases the original query wait. Never retry cancellation.
-    const deadline = withDeadline(READ_DEADLINE_MS);
-    return api
-      .post<DbCancelOutcome | undefined>(`${this.db.connBase(connId)}/cancel`, { query_id: queryId }, deadline.signal)
-      .then((out) => {
-        if (!report) return;
-        switch (out?.status) {
-          case 'aborted':
-            toasts.warn(
-              'Query stopped in Otto',
-              'No further statement will run, but a statement already sent may still finish on the server.',
-            );
-            break;
-          case 'not_stoppable':
-            toasts.warn(
-              'Query is still running',
-              'This engine cannot cancel it — it runs until it finishes or reaches its timeout.',
-            );
-            break;
-          case 'not_running':
-            toasts.info('Query had already finished');
-            break;
-          default:
-            toasts.info('Query stopped');
-        }
-      })
-      .catch((e) => {
-        if (report) toastError('Couldn’t stop the query', e);
-      })
-      .finally(deadline.done);
+    void sendQueryCancel(this.db.connBase(entry.connId), entry.queryId, report).finally(() => entry.controller.abort());
   }
 
   /**
@@ -683,7 +654,7 @@ export class DbQueryRunsStore {
     // Governed queries are owned by their HTTP request. Aborting that request
     // first removes the native cancellation handle before /cancel can use it.
     // Capture this controller: a new run may start before cancellation settles.
-    void this.sendCancel(target.connId, target.queryId, report).finally(() => entry?.controller.abort());
+    void sendQueryCancel(this.db.connBase(target.connId), target.queryId, report).finally(() => entry?.controller.abort());
     // The result on screen belongs to another statement than the one stopped:
     // drop it rather than show it under the new statement. A stopped page of
     // the same statement (the pager) keeps the page still on screen.
@@ -731,6 +702,8 @@ export class DbQueryRunsStore {
   ): Promise<void> {
     t.running = true;
     let failures = 0;
+    let lostSince = 0;
+    const LOST = 'Lost contact with Otto while this query ran — retrying';
     // Re-entrancy / staleness guard: stop when the tab moved on to a different
     // run (a new runQuery replaces `pending`) or the marker was cleared.
     while (t.pending && t.pending.queryId === pending.queryId) {
@@ -740,16 +713,17 @@ export class DbQueryRunsStore {
           query_id: pending.queryId,
         });
         failures = 0;
+        if (t.error === LOST) t.error = null;
       } catch {
-        // Daemon unreachable (sleep/restart in progress): retry a few times,
-        // then give up for now — the persisted marker lets a later visit retry.
-        if (++failures >= 5) {
-          t.running = false;
-          return;
-        }
-        await new Promise((r) => setTimeout(r, 2000));
+        // Daemon unreachable (laptop sleep, VPN, restart): back off (2 s → 30 s)
+        // for as long as the marker stands — giving up left a dead spinner
+        // over a query that may still run. After a minute, say so; Stop stays.
+        lostSince ||= Date.now();
+        if (Date.now() - lostSince >= 60_000 && t.pending?.queryId === pending.queryId) t.error = LOST;
+        await new Promise((r) => setTimeout(r, Math.min(30_000, 2000 * 2 ** failures++)));
         continue;
       }
+      lostSince = 0;
       if (st.status === 'running') {
         // A run this page didn't start (agent, other window, an old marker):
         // backfill its real start so the timer doesn't count from 0.
@@ -787,6 +761,7 @@ export class DbQueryRunsStore {
       this.clearPending(t);
       return;
     }
+    if (t.error === LOST) t.error = null; // stopped or superseded while out of contact
   }
 
   /** Kick off re-attach polling for every tab restored with a pending run. */

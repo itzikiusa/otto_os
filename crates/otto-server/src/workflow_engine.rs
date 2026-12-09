@@ -1617,6 +1617,9 @@ async fn run_workflow_with_budget(
     prior_nodes: Option<Vec<NodeRunState>>,
     active_budget: Duration,
 ) {
+    let mut workflow = workflow;
+    let at = workflow.updated_at.to_rfc3339();
+    migrate_db_writes(&ctx, &mut workflow.graph, Some(&at)).await;
     let repo = WorkflowsRepo::new(ctx.pool.clone());
     let Some(run::admission::Admitted {
         order,
@@ -2466,15 +2469,19 @@ async fn provision_wf_worktrees(
     let mut failures: Vec<String> = Vec::new();
     let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| std::path::PathBuf::from(p));
     for e in entries.iter_mut().filter(|e| e.error.is_none()) {
-        let (Some(repo_id), Some(base), Some(worktree)) = (&e.repo_id, &e.base, &e.worktree) else {
+        let (Some(repo_id), Some(worktree)) = (&e.repo_id, &e.worktree) else {
             continue;
         };
-        let base = base.trim();
+        let base = e.base.as_deref().unwrap_or_default().trim();
         let Ok(repo) = ctx.git_store.get_repo(repo_id).await else {
             continue;
         };
         // An entry already pointing at a dedicated worktree is left as-is.
-        if base.is_empty() || canon(worktree) != canon(&repo.path) {
+        if canon(worktree) != canon(&repo.path) {
+            continue;
+        }
+        if base.is_empty() {
+            failures.push(format!("no base branch for {}: name one", repo.name));
             continue;
         }
         if bases
@@ -2746,7 +2753,8 @@ async fn resolve_repo_entries(
 ///
 /// Order: (1) `path` canonically matches a registered repo (exact, or nested
 /// under it — deepest wins); (2) `path` is a `git worktree` checkout whose origin
-/// repo is registered; (3) the workspace has exactly one repo. `None` when
+/// repo is registered; (3) `path` is in no git work tree and the workspace has
+/// exactly one repo. `None` when
 /// nothing plausible matches.
 async fn resolve_repo_id_for_path(
     ctx: &ServerCtx,
@@ -2765,18 +2773,15 @@ async fn resolve_repo_id_for_path(
     if let Some(id) = match_repo_path(&expanded, &pairs) {
         return Some(id);
     }
-    if let Some(main) = git_main_worktree(&expanded).await {
-        if let Some(id) = match_repo_path(&main, &pairs) {
-            return Some(id);
-        }
+    let main = git_main_worktree(&expanded).await;
+    if let Some(id) = main.as_deref().and_then(|m| match_repo_path(m, &pairs)) {
+        return Some(id);
     }
-    // Last resort (unchanged): a run workspace with exactly one repo → use it.
-    if let Ok(ws_repos) = ctx.git_store.list_repos(workspace_id).await {
-        if ws_repos.len() == 1 {
-            return Some(ws_repos[0].id.clone());
-        }
+    // Last resort: the workspace's only repo, for a path in no repository (G-437).
+    match ctx.git_store.list_repos(workspace_id).await {
+        Ok(repos) if main.is_none() && repos.len() == 1 => Some(repos[0].id.clone()),
+        _ => None,
     }
-    None
 }
 
 /// The version id a `product_*` step with `persist: true` saved. A failed
@@ -2958,6 +2963,7 @@ mod budget;
 mod api_request;
 
 mod nodes;
+pub(crate) use nodes::db_query::legacy_writes as migrate_db_writes;
 
 mod run;
 mod step_pty;

@@ -7,9 +7,9 @@
 import { appLive, onLive, type LiveEvent } from '../../../lib/live';
 import { loadErrorText } from '../../../lib/loadError';
 import * as flowsApi from '../../../lib/api/thread-flows';
-import type { FlowControlAction, FlowPreset, FlowRunSnapshot, FlowRunStatus, StartThreadFlowReq, ThreadFlowRun } from '../../../lib/api/types';
+import type { AddFlowCheckReq, FlowControlAction, FlowPreset, FlowRunSnapshot, FlowRunStatus, StartThreadFlowReq, ThreadFlowCheck, ThreadFlowRun, UpdateFlowCheckReq } from '../../../lib/api/types';
 import { runtimeThreads } from '../runtime/runtimeThreads.svelte';
-import { applyFlowEvent, type FlowEvent, type MonitorTab } from './flowModel';
+import { applyFlowEvent, defaultMonitorTab, type FlowEvent, type MonitorTab } from './flowModel';
 import { flowRunState } from './flowRunState.svelte';
 
 const sessionRef = (r: ThreadFlowRun) => ({
@@ -64,7 +64,7 @@ class ThreadFlowsStore {
   }
 
   tabFor(runId: string | null | undefined): MonitorTab {
-    return (runId && this.monitorTabs[runId]) || 'tasks';
+    return (runId && this.monitorTabs[runId]) || defaultMonitorTab(runId ? this.snapshots[runId] : null);
   }
   setTab(runId: string, tab: MonitorTab): void {
     if (this.monitorTabs[runId] !== tab) this.monitorTabs = { ...this.monitorTabs, [runId]: tab };
@@ -311,6 +311,14 @@ class ThreadFlowsStore {
     const q = await flowsApi.answerFlowQuestion(runId, questionId, { answer, ...(dismiss ? { dismiss } : {}) });
     const cur = this.snapshots[runId];
     const next = cur && applyFlowEvent(cur, { run_id: runId, kind: 'question', payload: q as unknown as Record<string, unknown> });
+    if (next) this.put(next);
+  }
+
+  /** Add a check (no id) or change one; the returned row is applied at once. */
+  async saveCheck(runId: string, checkId: string | null, req: UpdateFlowCheckReq): Promise<void> {
+    const c: ThreadFlowCheck = checkId ? await flowsApi.updateFlowCheck(runId, checkId, req) : await flowsApi.addFlowCheck(runId, req as AddFlowCheckReq);
+    const cur = this.snapshots[runId];
+    const next = cur && applyFlowEvent(cur, { run_id: runId, kind: 'check', payload: c as unknown as Record<string, unknown> });
     if (next) this.put(next);
   }
 }

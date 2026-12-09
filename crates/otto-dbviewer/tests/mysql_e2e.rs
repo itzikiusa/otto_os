@@ -27,6 +27,14 @@ fn cfg() -> ResolvedConfig {
     }
 }
 
+/// MariaDB runs this suite nightly (C-713); a test of MySQL-only syntax skips it.
+async fn mariadb() -> bool {
+    MysqlDriver::default()
+        .run(&cfg(), &query("SELECT VERSION()"))
+        .await
+        .is_ok_and(|r| r.rows[0][0].as_str().unwrap_or("").contains("MariaDB"))
+}
+
 fn query(stmt: &str) -> QueryRequest {
     QueryRequest {
         statement: stmt.into(),
@@ -151,6 +159,12 @@ async fn mysql_object_detail() {
             .map(|fk| (&fk.name, &fk.ref_table))
             .collect::<Vec<_>>()
     );
+    // The row estimate decodes on MySQL and MariaDB alike (C-713).
+    let counted = d
+        .object_detail_with_opts(&cfg, &orders_path, true)
+        .await
+        .expect("object_detail with the row estimate");
+    assert!(counted.row_count.is_some(), "no row estimate");
 }
 
 /// run a SELECT against customers; first row email is ada@example.com.
@@ -595,6 +609,9 @@ async fn mysql_text_that_looks_like_json_stays_text() {
     if std::env::var("OTTO_DBV_E2E").is_err() {
         return;
     }
+    if mariadb().await {
+        return;
+    }
     let d = MysqlDriver::default();
     let cfg = cfg();
     let stmt = "SELECT v, CAST(v AS JSON) AS j FROM (\
@@ -783,6 +800,9 @@ async fn mysql_cte_write_affected_rows() {
     if std::env::var("OTTO_DBV_E2E").is_err() {
         return;
     }
+    if mariadb().await {
+        return;
+    }
     let driver = MysqlDriver::default();
     let result = driver.run(&cfg(), &query(
         "CREATE TEMPORARY TABLE otto_cte_parity (id INT); INSERT INTO otto_cte_parity VALUES (1), (2); WITH ids AS (SELECT 1 AS id) UPDATE otto_cte_parity t JOIN ids ON ids.id=t.id SET t.id=3; SELECT id FROM otto_cte_parity ORDER BY id"
@@ -906,7 +926,7 @@ async fn mysql_timeout_covers_lowercase_commands_and_batches() {
         "SELECT 1; DO SLEEP(10); SELECT 2",
     ] {
         let started = std::time::Instant::now();
-        let error = driver
+        let outcome = driver
             .run(
                 &cfg(),
                 &QueryRequest {
@@ -915,18 +935,127 @@ async fn mysql_timeout_covers_lowercase_commands_and_batches() {
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("timed out"), "{sql}: {error}");
+            .await;
+        // A script keeps what already ran (C-086): SELECT 1, then the timed-out
+        // statement, and nothing after it.
+        let error = match outcome {
+            Err(error) => error.to_string(),
+            Ok(result) => {
+                assert!(sql.contains(';'), "{sql}: a single statement must fail");
+                assert_eq!(result.rows[0][0], json!(1), "{sql}");
+                let last = result.more_results.last().expect("the timed-out entry");
+                assert!(last.errored, "{sql}");
+                assert!(
+                    last.rows.is_empty() || last.rows[0][0] != json!(2),
+                    "{sql}: SELECT 2 ran"
+                );
+                last.message.clone().unwrap_or_default()
+            }
+        };
+        assert!(error.contains("timed out"), "{sql}: {error}");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "{sql}"
         );
+        // The statement must be killed on the server, not only dropped by the
+        // client: a closed session also answers the SELECT 7 below (C-720).
+        let probe = query(
+            "SELECT COUNT(*) FROM information_schema.processlist \
+             WHERE info LIKE '%SLEEP(10)%' AND id <> CONNECTION_ID()",
+        );
+        let mut left = json!(null);
+        for _ in 0..20 {
+            left = driver.run(&cfg(), &probe).await.unwrap().rows[0][0].clone();
+            if left == json!(0) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(left, json!(0), "{sql} still runs on the server");
         assert_eq!(
             driver.run(&cfg(), &query("SELECT 7")).await.unwrap().rows[0][0],
             json!(7)
         );
     }
+}
+
+/// C-102: with continue_on_error a batch runs past a failed statement.
+#[tokio::test]
+#[ignore]
+async fn mysql_continue_on_error_runs_past_a_failed_statement() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let mut req = query("SELECT 1 AS a; SELECT * FROM otto_no_such_table_c102; SELECT 3 AS c");
+    req.continue_on_error = true;
+    let r = MysqlDriver::default().run(&cfg(), &req).await.unwrap();
+    assert_eq!(r.more_results.len(), 2, "{r:?}");
+    assert!(r.more_results[0].errored);
+    assert_eq!(r.more_results[1].rows[0][0], json!(3));
+    req.continue_on_error = false;
+    let stopped = MysqlDriver::default().run(&cfg(), &req).await.unwrap();
+    assert_eq!(stopped.more_results.len(), 1, "the default still stops");
+}
+
+/// C-269: the capabilities probe reads `@@SESSION.sql_mode` as text.
+#[tokio::test]
+#[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]
+async fn mysql_session_sql_mode_reads_as_text() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let r = MysqlDriver::default()
+        .run(&cfg(), &query("SELECT @@SESSION.sql_mode"))
+        .await
+        .unwrap();
+    let mode = r.rows[0][0].as_str().expect("sql_mode is a string");
+    assert!(
+        !otto_dbviewer::drivers::mysql::sql_mode_has_no_backslash_escapes(mode),
+        "{mode}"
+    );
+}
+
+/// C-086: after a timed-out migration the user can tell what was applied.
+#[tokio::test]
+#[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]
+async fn mysql_timed_out_script_reports_the_statements_that_ran() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let driver = MysqlDriver::default();
+    let cleanup = query("DROP TABLE IF EXISTS otto_c086_t1, otto_c086_t2");
+    driver.run(&cfg(), &cleanup).await.unwrap();
+    let result = driver
+        .run(
+            &cfg(),
+            &QueryRequest {
+                statement: "CREATE TABLE otto_c086_t1(id INT); SELECT SLEEP(5); CREATE TABLE otto_c086_t2(id INT)".into(),
+                timeout_ms: Some(500),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a batch result, not a bare timeout error");
+    assert!(!result.errored, "CREATE TABLE t1 ran");
+    let interrupted = result.more_results.last().expect("the timed-out entry");
+    assert!(interrupted.errored);
+    assert!(
+        interrupted
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out"),
+        "{interrupted:?}"
+    );
+    let probe = query(
+        "SELECT COUNT(*) FROM information_schema.tables \
+         WHERE table_schema = DATABASE() AND table_name IN ('otto_c086_t1', 'otto_c086_t2')",
+    );
+    assert_eq!(
+        driver.run(&cfg(), &probe).await.unwrap().rows[0][0],
+        json!(1)
+    );
+    driver.run(&cfg(), &cleanup).await.unwrap();
 }
 
 #[tokio::test]
@@ -1210,6 +1339,9 @@ async fn mysql_text_collated_varbinary_decodes_as_text() {
     if std::env::var("OTTO_DBV_E2E").is_err() {
         return;
     }
+    if mariadb().await {
+        return;
+    }
     let d = MysqlDriver::default();
     let cfg = cfg();
     let res = d
@@ -1372,4 +1504,186 @@ async fn mysql_dropped_sessions_fail_as_io_and_a_fresh_pool_answers() {
         d.schema_root(&cfg).await.unwrap();
         d.object_detail(&cfg, &path).await.unwrap();
     }
+}
+
+/// A qualified search (`db.name`) filters by both parts (C-315).
+#[tokio::test]
+#[ignore]
+async fn mysql_search_accepts_qualified_names() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let req = otto_dbviewer::types::ObjectSearchReq {
+        q: "shopdb.customer".into(),
+        scope: "all".into(),
+        ..Default::default()
+    };
+    let res = MysqlDriver::default()
+        .search_objects(&cfg(), &req)
+        .await
+        .expect("search");
+    assert!(!res.hits.is_empty());
+    assert!(res
+        .hits
+        .iter()
+        .all(|h| h.schema == "shopdb" && h.name.contains("customer")));
+    let miss = otto_dbviewer::types::ObjectSearchReq {
+        q: "nosuchdb.customer".into(),
+        scope: "all".into(),
+        ..Default::default()
+    };
+    let res = MysqlDriver::default()
+        .search_objects(&cfg(), &miss)
+        .await
+        .expect("search");
+    assert!(res.hits.is_empty());
+}
+
+/// Search results come by relevance: names that start with the term, the
+/// shortest first, so an exact match leads and survives the cap (C-316).
+#[tokio::test]
+#[ignore]
+async fn mysql_search_ranks_by_relevance() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let d = MysqlDriver::default();
+    let names = ["xc316", "c316_archive", "c316s", "c316"];
+    for n in names {
+        d.run(&cfg(), &query(&format!("DROP TABLE IF EXISTS {n}")))
+            .await
+            .unwrap();
+        d.run(&cfg(), &query(&format!("CREATE TABLE {n} (id INT)")))
+            .await
+            .unwrap();
+    }
+    let req = otto_dbviewer::types::ObjectSearchReq {
+        q: "c316".into(),
+        schema: Some("shopdb".into()),
+        scope: "schema".into(),
+        limit: 3,
+        ..Default::default()
+    };
+    let res = d.search_objects(&cfg(), &req).await.expect("search");
+    let hits: Vec<&str> = res.hits.iter().map(|h| h.name.as_str()).collect();
+    for n in names {
+        d.run(&cfg(), &query(&format!("DROP TABLE IF EXISTS {n}")))
+            .await
+            .unwrap();
+    }
+    assert_eq!(hits, ["c316", "c316s", "c316_archive"]);
+}
+
+/// Import literals survive the server's escaping rules: the INSERT the import
+/// builds reads back byte for byte (C-715).
+#[tokio::test]
+#[ignore]
+async fn mysql_import_literals_read_back_exactly() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let d = MysqlDriver::default();
+    let values = ["a\\b", "it's", "\\n", "\\'", "tab\there", "100%_"];
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS c715"))
+        .await
+        .unwrap();
+    d.run(&cfg(), &query("CREATE TABLE c715 (id INT, v TEXT)"))
+        .await
+        .unwrap();
+    let rows: Vec<Vec<serde_json::Value>> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| vec![json!(i), json!(v)])
+        .collect();
+    let cols = ["id".to_string(), "v".to_string()];
+    for stmt in otto_dbviewer::import::build_insert_statements(
+        "c715",
+        &cols,
+        &rows,
+        500,
+        otto_dbviewer::import::SqlFlavor::Mysql,
+    ) {
+        d.run(&cfg(), &query(&stmt)).await.unwrap();
+    }
+    let res = d
+        .run(&cfg(), &query("SELECT v FROM c715 ORDER BY id"))
+        .await
+        .unwrap();
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS c715"))
+        .await
+        .unwrap();
+    let got: Vec<&str> = res.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+    assert_eq!(got, values);
+}
+
+/// Type zoo (C-714): every cell Otto renders equals what the server prints
+/// for the value cast to text, except the listed deliberate differences (floats
+/// in exponent form as Postgres prints them, zero fractions of a DATETIME(6)
+/// dropped, binary as base64, JSON parsed).
+#[tokio::test]
+#[ignore]
+async fn mysql_type_zoo_matches_server_text() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let exprs = [
+        "CAST(1 AS SIGNED)",
+        "18446744073709551615",
+        "CAST(18446744073709551615 AS UNSIGNED)",
+        "12345678901234567890.123456789",
+        "CAST(1.5 AS FLOAT)",
+        "CAST(1e300 AS DOUBLE)",
+        "TRUE",
+        "CAST('x' AS CHAR(3))",
+        "'abc'",
+        "DATE '2026-12-09'",
+        "TIME '838:59:59'",
+        "TIME '-01:02:03.5'",
+        "TIMESTAMP '2026-12-09 01:02:03.456'",
+        "CAST('2026-12-09 01:02:03' AS DATETIME(6))",
+        "YEAR(DATE '2026-12-09')",
+        "b'101'",
+        "CAST('{\"a\": 1}' AS JSON)",
+        "CAST(12.5 AS DECIMAL(10,3))",
+        "NULL",
+    ];
+    // Deliberate differences: (expression, what Otto shows).
+    let allowed: &[(&str, &str)] = &[
+        ("CAST(1e300 AS DOUBLE)", "1e+300"),
+        (
+            "CAST('2026-12-09 01:02:03' AS DATETIME(6))",
+            "2026-12-09 01:02:03",
+        ),
+        ("b'101'", "BQ=="),
+        ("CAST('{\"a\": 1}' AS JSON)", "{\"a\":1}"),
+    ];
+    let d = MysqlDriver::default();
+    let maria = mariadb().await;
+    let mut diffs = Vec::new();
+    for e in exprs {
+        if maria && e.contains("AS JSON") {
+            continue;
+        }
+        let res = d
+            .run(
+                &cfg(),
+                &query(&format!("SELECT {e} AS v, CAST({e} AS CHAR) AS t")),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{e}: {err}"));
+        let shown = match &res.rows[0][0] {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => "NULL".into(),
+            other => other.to_string(),
+        };
+        let printed = res.rows[0][1].as_str().unwrap_or("NULL");
+        let expected = allowed
+            .iter()
+            .find(|(a, _)| *a == e)
+            .map_or(printed, |(_, v)| *v);
+        if shown != expected {
+            diffs.push(format!("{e}: otto={shown:?} server={printed:?}"));
+        }
+    }
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
 }

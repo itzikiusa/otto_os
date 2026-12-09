@@ -68,7 +68,7 @@ test('lossy results clear stale edit targets; row pagination and ordinary marker
     './results-format': {}, './edit-types': {adapterFor: () => mongo.mongoAdapter},
     './edit-sql': pureModule('edit-sql'), './edit-mongo': mongo, '../../lib/jsonTree/expansion-plan': {},
     // "Add row" (InsertFlow) is covered by dbInsertForm.test.ts.
-    './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } }, './review-batch': {},
+    './edit-typed': {}, './edit-check': loadSource(new URL('../src/modules/database/edit-check.ts', import.meta.url), {}, {}, { relative: true }), './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } }, './review-batch': {},
     './review-reconcile': {}, './delete-guard': {},
     '../../lib/toastError': {}, '../../lib/plural': {},
   });
@@ -116,6 +116,11 @@ test('typed grid literals keep booleans for null fields and ObjectIds as ObjectI
   assert.equal(mongoLiteral(`ObjectId("${oid}")`, {$oid:'0'.repeat(24)}), `{"$oid": "${oid}"}`);
   assert.equal(mongoLiteral(oid, {$oid:'0'.repeat(24)}), `{"$oid": "${oid}"}`);
   assert.equal(mongoLiteral(oid, 'text'), `"${oid}"`, 'a string _id stays a string');
+  // C-259: a Date / Long / Decimal cell keeps its BSON type, never becomes a string.
+  assert.equal(mongoLiteral('ISODate("2026-02-01T00:00:00.000Z")', {$date:'2026-01-01T00:00:00.000Z'}), '{"$date": "2026-02-01T00:00:00.000Z"}');
+  assert.equal(mongoLiteral('2026-02-01', {$date:{$numberLong:'0'}}), '{"$date": "2026-02-01"}');
+  assert.equal(mongoLiteral('NumberLong("9007199254740993")', {$numberLong:'1'}), '{"$numberLong": "9007199254740993"}');
+  assert.equal(mongoLiteral('0.10', {$numberDecimal:'1.5'}), '{"$numberDecimal": "0.10"}');
   assert.equal(mongoStatementId('db.c.updateOne({"_id": "a.b c"}, {"$set": {"x": 1}})'), 'a.b c');
   assert.equal(JSON.stringify(mongoStatementId('db.c.deleteOne({"_id": {"$oid": "' + oid + '"}})')), `{"$oid":"${oid}"}`);
   assert.equal(mongoStatementId('db.c.find({})'), undefined);

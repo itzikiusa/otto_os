@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::types::{ReportFlowFindingReq, ThreadFlowFinding, ThreadFlowRun, ThreadFlowTask};
+use crate::types::{
+    CheckStatus, ReportFlowFindingReq, ThreadFlowCheck, ThreadFlowFinding, ThreadFlowRun,
+    ThreadFlowTask,
+};
 
 fn command(cwd: &Path) -> tokio::process::Command {
     let mut cmd = otto_git_cmd::hardened_command();
@@ -54,7 +57,7 @@ fn checked(out: std::process::Output) -> Result<Vec<u8>> {
     }
 }
 
-async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     checked(output(command(cwd).args(args)).await?)
 }
 
@@ -66,6 +69,90 @@ pub(crate) async fn git_root(cwd: &Path) -> Result<Option<String>> {
     let root = String::from_utf8(out.stdout)
         .map_err(|_| Error::Invalid("Git root must be UTF-8".into()))?;
     Ok(Some(root.strip_suffix('\n').unwrap_or(&root).to_string()))
+}
+
+/// The Git repositories side by side under `cwd` (itself outside Git), as
+/// folders relative to it: at most three levels down, never inside a
+/// repository, a hidden or build folder, or `skip` (Otto's worktrees).
+pub(crate) async fn nested_roots(cwd: &Path, skip: &Path) -> Result<Vec<String>> {
+    let mut roots = Vec::new();
+    let mut level = vec![cwd.to_path_buf()];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for dir in level {
+            let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+                continue;
+            };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.')
+                    || matches!(&*name, "node_modules" | "target" | "vendor")
+                    || path.starts_with(skip)
+                    || !entry.file_type().await.is_ok_and(|t| t.is_dir())
+                {
+                    continue;
+                }
+                if tokio::fs::symlink_metadata(path.join(".git"))
+                    .await
+                    .is_err()
+                {
+                    next.push(path);
+                } else if git_root(&path).await?.as_deref() == path.to_str()
+                    && let Ok(rel) = path.strip_prefix(cwd)
+                {
+                    roots.push(rel.to_string_lossy().into_owned());
+                }
+            }
+        }
+        level = next;
+    }
+    roots.sort();
+    Ok(roots)
+}
+
+/// Copy the regular files of `cwd` that lie outside the repositories at
+/// `rels` into `mirror`, read-only, along the folders that lead to them;
+/// never a hidden file (`.env`) or one over 1 MB (a dump or an archive),
+/// since every checkout gets its own copy.
+pub(crate) async fn copy_loose(cwd: &Path, mirror: &Path, rels: &[&str]) -> Result<()> {
+    let internal = |e: std::io::Error| Error::Internal(format!("copying the flow folder: {e}"));
+    let mut dirs = vec![String::new()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(mut entries) = tokio::fs::read_dir(cwd.join(&dir)).await else {
+            continue;
+        };
+        while let Some(entry) = entries.next_entry().await.map_err(internal)? {
+            let rel = Path::new(&dir).join(entry.file_name());
+            let rel = rel.to_string_lossy();
+            let kind = entry.file_type().await.map_err(internal)?;
+            let target = mirror.join(&*rel);
+            if kind.is_dir() && rels.iter().any(|r| r.starts_with(&format!("{rel}/"))) {
+                dirs.push(rel.into_owned());
+            } else if kind.is_file()
+                && !target.exists()
+                && !entry.file_name().to_string_lossy().starts_with('.')
+                && entry.metadata().await.map_err(internal)?.len() <= 1 << 20
+            {
+                tokio::fs::create_dir_all(target.parent().unwrap_or(mirror))
+                    .await
+                    .map_err(internal)?;
+                tokio::fs::copy(entry.path(), &target)
+                    .await
+                    .map_err(internal)?;
+                let mut mode = tokio::fs::metadata(&target)
+                    .await
+                    .map_err(internal)?
+                    .permissions();
+                mode.set_readonly(true);
+                tokio::fs::set_permissions(&target, mode)
+                    .await
+                    .map_err(internal)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Bound retained output even for repositories with very large path lists or diffs.
@@ -124,7 +211,7 @@ fn digest_path(path: &str) -> bool {
             .any(|part| matches!(part, "node_modules" | "target" | ".git" | "vendor"))
 }
 
-const DIGEST_MAX_BYTES: usize = 8_192;
+const DIGEST_MAX_BYTES: usize = 32 * 1024;
 
 // Bound the JSON string on the wire, including quoting and escaping paths.
 fn digest_text(text: &str, limit: usize) -> &str {
@@ -143,8 +230,7 @@ fn digest_text(text: &str, limit: usize) -> &str {
 }
 
 pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Result<Value> {
-    let mut digest =
-        json!({"cwd":digest_text(cwd, 768), "branch":null, "repo_tree":[], "manifests":[]});
+    let mut digest = json!({"cwd":digest_text(cwd, 768), "branch":null, "repo_tree":[], "dirs":[], "manifests":[]});
     if let Some(root) = git_cwd {
         // Paths relative to the flow folder, as agents and task ownership see them.
         let path = Path::new(cwd);
@@ -163,7 +249,7 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
                     "--others",
                     "--exclude-standard"
                 ],
-                64_000
+                1_000_000
             ),
         )?;
         digest["branch"] = json!(digest_text(String::from_utf8_lossy(&branch).trim(), 160));
@@ -198,8 +284,22 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
         {
             push_digest(&mut digest, "manifests", path);
         }
-        for path in paths.into_iter().take(160) {
-            push_digest(&mut digest, "repo_tree", path);
+        // A directory-level tree (three levels deep) before the file list.
+        let mut dirs = std::collections::BTreeMap::<&str, usize>::new();
+        for path in &paths {
+            for (end, _) in path.match_indices('/').take(3) {
+                *dirs.entry(&path[..end]).or_default() += 1;
+            }
+        }
+        for (dir, files) in dirs {
+            if !push_digest(&mut digest, "dirs", &format!("{dir}/ ({files} files)")) {
+                break;
+            }
+        }
+        for path in paths {
+            if !push_digest(&mut digest, "repo_tree", path) {
+                break;
+            }
         }
     } else {
         let mut dirs = tokio::fs::read_dir(cwd)
@@ -227,13 +327,38 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
     Ok(digest)
 }
 
-fn push_digest(digest: &mut Value, field: &str, value: &str) {
+/// The digest of a folder holding several repositories (`(folder, root)`):
+/// its own entries, then each repository's manifests and folders as paths
+/// from the flow folder, and `repos` with each one's branch.
+pub(crate) async fn build_multi_digest(cwd: &str, repos: &[(&str, &str)]) -> Result<Value> {
+    let mut digest = build_context_digest(cwd, None).await?;
+    let mut listed = Vec::new();
+    for (rel, root) in repos {
+        let folder = Path::new(cwd).join(rel);
+        let one = build_context_digest(&folder.to_string_lossy(), Some(root)).await?;
+        listed.push(json!({"folder": rel, "branch": one["branch"]}));
+        for field in ["manifests", "dirs"] {
+            for item in one[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                push_digest(&mut digest, field, &format!("{rel}/{item}"));
+            }
+        }
+    }
+    digest["repos"] = json!(listed);
+    Ok(digest)
+}
+
+fn push_digest(digest: &mut Value, field: &str, value: &str) -> bool {
     let item = json!(clip(value, 240));
-    if digest.to_string().len() + item.to_string().len() < DIGEST_MAX_BYTES
-        && let Some(items) = digest.get_mut(field).and_then(Value::as_array_mut)
-    {
+    let fits = digest.to_string().len() + item.to_string().len() < DIGEST_MAX_BYTES;
+    if fits && let Some(items) = digest.get_mut(field).and_then(Value::as_array_mut) {
         items.push(item);
     }
+    fits
 }
 
 pub(crate) fn task_digest(digest: &Value) -> String {
@@ -241,23 +366,60 @@ pub(crate) fn task_digest(digest: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .take(5)
         .filter_map(Value::as_str)
         .map(|manifest| digest_text(manifest, 100))
         .collect();
-    json!({"branch":digest["branch"], "manifests":manifests}).to_string()
+    json!({"branch":digest["branch"], "manifests":manifests, "dirs":digest["dirs"]}).to_string()
 }
 
-pub(crate) fn slice_brief(run: &ThreadFlowRun, task: &ThreadFlowTask) -> String {
+/// A worker's brief: the whole request, its task with the blueprint's
+/// context, and the checks linked to it.
+pub(crate) fn slice_brief(
+    run: &ThreadFlowRun,
+    task: &ThreadFlowTask,
+    checks: &[ThreadFlowCheck],
+) -> String {
+    let linked: Vec<_> = checks
+        .iter()
+        .filter(|c| {
+            c.task_ids.contains(&task.id)
+                && !matches!(c.status, CheckStatus::NotRelevant | CheckStatus::Skipped)
+        })
+        .map(|c| {
+            json!({"title": c.title, "detail": c.detail, "kind": c.kind, "priority": c.priority,
+                "command": c.command, "how": c.how, "expect": c.expect})
+        })
+        .collect();
+    let linked = if linked.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nChecks this task must make pass (run them yourself and report the commands): {}",
+            json!(linked)
+        )
+    };
+    // A fix task owns the whole flow folder; a build task only its files.
+    let owned = if task.owned_files == ["."] {
+        "You may change any file in the flow folder the fix needs, including its tests; name every file you changed in your summary.".to_string()
+    } else {
+        format!(
+            "Owned files (only these may be changed): {}",
+            json!(task.owned_files)
+        )
+    };
+    let context = if task.context.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", task.context)
+    };
     format!(
-        "Shared context: thread flow {}. Overall request: {}\nExternal evidence links: {}\nTask {}: {}\n{}\nOwned files (only these may be changed): {}\n         Skills: {}. Enforce skill evaluations: {}. Report checks with skill, kind (skill or eval), passed (true, false, or null), and detail with concrete validation evidence.\n         User instructions: {}",
+        "Shared context: thread flow {}. Overall request: {}\nExternal evidence links: {}\nTask {}: {}\n{}{context}{linked}\n{owned}\n         Skills: {}. Enforce skill evaluations: {}. Report checks with skill, kind (skill or eval), passed (true, false, or null), and detail with concrete validation evidence.\n         User instructions: {}",
         run.id,
-        clip(&run.prompt, 4_000),
+        clip(&run.prompt, 32_000),
         clip(&json!(run.external_links).to_string(), 2_000),
         task.seq,
         task.title,
         task.description,
-        json!(task.owned_files),
         json!(task.required_skills),
         run.config.enforce_skill_evals,
         run.instructions,
@@ -353,6 +515,7 @@ fn private_excludes() -> Vec<String> {
             "*.key",
             "*.p12",
             "[.]DS_Store",
+            "[.]otto-flow-evidence/**",
         ])
         .map(|path| format!(":(exclude,glob)**/{path}"))
         .collect()
@@ -361,6 +524,7 @@ fn private_excludes() -> Vec<String> {
 fn private_artifact(path: &str) -> bool {
     let leaf = path.rsplit('/').next().unwrap_or_default();
     leaf == ".env"
+        || path.split('/').any(|part| part == ".otto-flow-evidence")
         || leaf.starts_with(".env.")
         || leaf == ".DS_Store"
         || Path::new(leaf)
@@ -490,13 +654,31 @@ pub(crate) async fn tree(cwd: &Path) -> Result<String> {
             .await?,
         )?;
     }
+    // An untracked file over 10 MB (a dump, a capture) stays out: it would be
+    // hashed into the person's object store and copied into every agent
+    // checkout, and can push the snapshot past its time budget (G-306).
+    let mut big = Vec::new();
+    for rel in git(cwd, &["ls-files", "-o", "--exclude-standard", "-z"])
+        .await?
+        .split(|b| *b == 0)
+    {
+        let rel = String::from_utf8_lossy(rel);
+        if !rel.is_empty()
+            && tokio::fs::symlink_metadata(cwd.join(&*rel))
+                .await
+                .is_ok_and(|m| m.len() > 10 << 20)
+        {
+            big.push(format!(":(exclude,literal){rel}"));
+        }
+    }
     checked(
         output(
             command(cwd)
                 .env("GIT_INDEX_FILE", &index)
                 .env_remove("GIT_LITERAL_PATHSPECS")
                 .args(["add", "-A", "--", "."])
-                .args(private_excludes()),
+                .args(private_excludes())
+                .args(big),
         )
         .await?,
     )?;
@@ -601,12 +783,47 @@ pub(crate) async fn diff_stat(cwd: &Path, from: &str, to: &str) -> Result<String
     Ok(String::from_utf8_lossy(&stat).into_owned())
 }
 
+/// A [`diff_stat`] taken inside repository folder `rel`, with each file
+/// named from the flow folder.
+pub(crate) fn stat_in(rel: &str, stat: &str) -> String {
+    if rel.is_empty() {
+        return stat.to_string();
+    }
+    stat.lines()
+        .map(|line| match line.contains(" | ") {
+            true => format!(" {rel}/{}\n", line.trim_start()),
+            false => format!("{line}\n"),
+        })
+        .collect()
+}
+
+/// The blob of each of `paths` in `tree`; a path the tree lacks is absent.
+pub(crate) async fn blobs(
+    root: &Path,
+    tree: &str,
+    paths: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    if paths.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut args = vec!["ls-tree", "-r", "-z", tree, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let out = git(root, &args).await?;
+    Ok(String::from_utf8_lossy(&out)
+        .split_terminator('\0')
+        .filter_map(|row| {
+            let (meta, path) = row.split_once('\t')?;
+            Some((path.to_string(), meta.rsplit(' ').next()?.to_string()))
+        })
+        .collect())
+}
+
 pub(crate) async fn apply_slice(
     cwd: &Path,
     worker: &Path,
     base: &str,
     paths: &[String],
-) -> Result<String> {
+) -> Result<(String, Vec<String>)> {
     let end = tree(worker).await?;
     let changed = git(
         worker,
@@ -632,14 +849,15 @@ pub(crate) async fn apply_slice(
             )));
         }
     }
+    let written = paths_changed.iter().map(|p| p.to_string()).collect();
     if end == base {
-        return Ok(end);
+        return Ok((end, written));
     }
     // Ignore index-only changes, but preserve all caller edits made after checkout.
     // An already integrated slice can be replayed after a crash before checkpoint.
     let current = tree(cwd).await?;
     if matching_paths(cwd, &current, &end, &paths_changed).await? {
-        return Ok(end);
+        return Ok((end, written));
     }
     // The worker started from `base`, which already holds the caller's
     // uncommitted edits, so the patch keeps them. Refuse only when the caller
@@ -664,8 +882,16 @@ pub(crate) async fn apply_slice(
         ],
     )
     .await?;
+    apply_patch(cwd, &[], patch).await?;
+    Ok((end, written))
+}
+
+/// `git apply` `patch` in `cwd` (`args` such as `--index` added).
+pub(crate) async fn apply_patch(cwd: &Path, args: &[&str], patch: Vec<u8>) -> Result<()> {
     let mut child = command(cwd)
-        .args(["apply", "--binary", "--whitespace=nowarn", "-"])
+        .args(["apply", "--binary", "--whitespace=nowarn"])
+        .args(args)
+        .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -690,7 +916,7 @@ pub(crate) async fn apply_slice(
         .await
         .map_err(|_| Error::Upstream("integrating flow slice timed out".into()))?;
     applied?;
-    Ok(end)
+    Ok(())
 }
 
 async fn matching_paths(cwd: &Path, a: &str, b: &str, paths: &[&str]) -> Result<bool> {
@@ -803,6 +1029,33 @@ pub(crate) fn clip(s: &str, max: usize) -> &str {
 mod tests {
     use super::*;
     use crate::types::Severity;
+
+    #[tokio::test]
+    async fn the_mirror_skips_hidden_and_large_loose_files() {
+        let (cwd, mirror) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(cwd.path().join("README.md"), "notes").unwrap();
+        std::fs::write(cwd.path().join(".env"), "SECRET=1").unwrap();
+        std::fs::write(cwd.path().join("dump.sql"), vec![b'x'; 2 << 20]).unwrap();
+        copy_loose(cwd.path(), mirror.path(), &[]).await.unwrap();
+        let copied = mirror.path().join("README.md");
+        assert!(std::fs::metadata(&copied).unwrap().permissions().readonly());
+        assert!(!mirror.path().join(".env").exists());
+        assert!(!mirror.path().join("dump.sql").exists());
+    }
+
+    /// G-306: a big untracked file stays out of the snapshot; a small one is in.
+    #[tokio::test]
+    async fn the_snapshot_skips_big_untracked_files() {
+        let cwd = tempfile::tempdir().unwrap();
+        git(cwd.path(), &["init", "-q"]).await.unwrap();
+        std::fs::write(cwd.path().join("notes.md"), "small").unwrap();
+        std::fs::write(cwd.path().join("dump.bin"), vec![b'x'; 20 << 20]).unwrap();
+        let snap = tree(cwd.path()).await.unwrap();
+        let listed = git(cwd.path(), &["ls-tree", "--name-only", "-r", &snap])
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&listed), "notes.md\n");
+    }
 
     #[tokio::test]
     async fn digest_caps_serialized_names_and_excludes_private_artifacts() {

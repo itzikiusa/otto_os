@@ -1,8 +1,7 @@
 <script lang="ts">
-  // Flow Monitor — the Threads inspector surface 'flow' (lazy), and inline in
-  // an empty Flow root thread: the thread's flow — its objective, why it
-  // stopped — in five views (Tasks · Agents · Questions · Review & findings ·
-  // Summary & health), all patched live from `thread_flow_updated`.
+  // Flow Monitor — the Threads inspector surface 'flow' (lazy): the thread's flow — its objective, why it
+  // stopped — in six views (Checklist · Tasks · Agents · Questions · Review &
+  // findings · Summary & health), all patched live from `thread_flow_updated`.
   import { untrack } from 'svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
@@ -10,25 +9,25 @@
   import Tabs from '../../../lib/components/Tabs.svelte';
   import FlowAgentsView from './FlowAgentsView.svelte';
   import FlowBadge from './FlowBadge.svelte';
+  import FlowChecklistView from './FlowChecklistView.svelte';
   import FlowFindingsView from './FlowFindingsView.svelte';
   import FlowQuestionsView from './FlowQuestionsView.svelte';
   import FlowSummaryView from './FlowSummaryView.svelte';
   import FlowTasksView from './FlowTasksView.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
+  import { plural } from '../../../lib/plural';
   import { controlFlow, flowControlsPending, hasFlowReply } from './flowControls.svelte';
-  import { monitorAlerts, runMeta, type MonitorTab } from './flowModel';
+  import { checkCounts, monitorAlerts, runMeta, type MonitorTab } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
 
   interface Props {
     sessionId: string | null;
     workspaceId: string | null;
-    /** In a thread's body (an empty Flow root) rather than the inspector: the host scrolls. */
-    inline?: boolean;
     /** False while off screen (a closed inspector): findings only count as seen when shown. */
     visible?: boolean;
   }
-  let { sessionId, workspaceId, inline = false, visible = true }: Props = $props();
+  let { sessionId, workspaceId, visible = true }: Props = $props();
 
   $effect(() => {
     const sid = sessionId;
@@ -66,9 +65,11 @@
     const id = snap.run.id;
     if ((visible && tab === 'review') || threadFlows.seenFindings[id] === undefined) threadFlows.markFindingsSeen(id, snap.findings.length);
   });
+  const checks = $derived(snap ? checkCounts(snap.checks ?? []) : null);
   const tabs = $derived([
+    { id: 'checklist' as const, label: 'Checklist', count: alerts?.checks ? `${alerts.checks} need you` : checks?.total ? `${checks.passed}/${checks.total}` : undefined, title: 'Goal, checks and evidence', testid: 'flow-tab-checklist' },
     { id: 'tasks' as const, label: 'Tasks', count: snap?.tasks.length || undefined, testid: 'flow-tab-tasks' },
-    { id: 'agents' as const, label: 'Agents', title: 'Steps & every agent', count: live ? `${live} live` : snap?.agents.length || undefined, testid: 'flow-tab-agents' },
+    { id: 'agents' as const, label: 'Steps', title: 'The stages and how each went', count: live ? `${live} live` : snap?.agents.length || undefined, testid: 'flow-tab-agents' },
     { id: 'questions' as const, label: 'Questions', count: alerts?.questions ? `${alerts.questions} open` : undefined, title: alerts?.questions ? 'Waiting for your answer' : undefined, testid: 'flow-tab-questions' },
     { id: 'review' as const, label: 'Findings', title: 'Review agents & findings', count: alerts?.newFindings ? `${alerts.newFindings} new` : snap?.findings.length || undefined, testid: 'flow-tab-review' },
     { id: 'summary' as const, label: 'Summary', title: 'Summary, before/after, tokens & machine health', count: alerts?.ended && snap?.run.summary_markdown ? 'ready' : undefined, testid: 'flow-tab-summary' },
@@ -79,7 +80,7 @@
   const uid = $props.id();
 </script>
 
-<div class="tfm" class:inline data-testid={inline ? 'thread-flow-inline-monitor' : 'thread-flow-monitor'}>
+<div class="tfm" data-testid="thread-flow-monitor">
   {#if !snap && lookup?.loading}
     <div class="tfm-pad"><Skeleton rows={4} height={24} /></div>
   {:else if !snap && lookup?.error}
@@ -103,8 +104,13 @@
     <header class="tfm-head">
       <strong class="tfm-title ellipsis" title={snap.run.title}>{snap.run.title}</strong>
       <FlowBadge meta={runMeta(snap.run.status)} testid="flow-monitor-status" />
-      {#if stopped || alerts?.questions}
+      {#if stopped || alerts?.questions || alerts?.checks}
         <span class="tfm-actions">
+          {#if alerts?.checks && tab !== 'checklist'}
+            <button type="button" class="btn small ghost tfm-alert" data-testid="flow-monitor-checks-alert" onclick={() => pick('checklist')}>
+              <Icon name="listCheck" size={12} />{plural(alerts.checks, 'needs', 'need')} you
+            </button>
+          {/if}
           {#if alerts?.questions && tab !== 'questions'}
             <button type="button" class="btn small ghost tfm-alert" data-testid="flow-monitor-questions-alert" onclick={() => pick('questions')}>
               <Icon name="help" size={12} />{alerts.questions} waiting
@@ -153,7 +159,9 @@
     <div class="tfm-body" role="tabpanel" id="{uid}-panel-{tab}" aria-labelledby="{uid}-tab-{tab}">
       <!-- Keyed by run: filters and open findings never carry from one thread's flow to another's (typed answers live in the store, per run). -->
       {#key runId}
-        {#if tab === 'tasks'}
+        {#if tab === 'checklist'}
+          <FlowChecklistView {snap} />
+        {:else if tab === 'tasks'}
           <FlowTasksView {snap} />
         {:else if tab === 'agents'}
           <FlowAgentsView {snap} />
@@ -176,9 +184,6 @@
     min-block-size: 0;
     display: flex;
     flex-direction: column;
-  }
-  .tfm.inline {
-    flex: none;
   }
   .tfm-pad {
     padding: 12px 14px;
@@ -282,8 +287,5 @@
     min-block-size: 0;
     overflow-y: auto;
     padding: 10px 12px;
-  }
-  .tfm.inline .tfm-body {
-    overflow-y: visible;
   }
 </style>

@@ -7,11 +7,46 @@
 import { api } from '../../api/client';
 import type { Id, ObjectDetail, SchemaNode } from '../../api/types';
 import { toasts } from '../../toast.svelte';
-import { tableRefFromNodeId } from '../../database/sql-dialect';
+import { qualifiedName, quoteIdent, tableRefFromNodeId, type EngineLike } from '../../database/sql-dialect';
 import { copyTextOrThrow } from '../../clipboard';
 import { loadErrorText } from '../../loadError';
 import { toastError } from '../../toastError';
+import { confirmer } from '../../confirm.svelte';
 import type { DatabaseStore } from '../database.svelte';
+
+// Schema tree DDL (prepared in a query tab, never run) — pure, unit-tested.
+
+/** Rename a table / view: MySQL and ClickHouse move it with RENAME TABLE
+ *  (kept in its database), Postgres renames in place (the name is unqualified). */
+export function renameTableSql(engine: EngineLike, ref: string, schema: string | null, name: string, view: boolean): string {
+  if (engine === 'postgres') return `ALTER ${view ? 'VIEW' : 'TABLE'} ${ref} RENAME TO ${quoteIdent(engine, name)};`;
+  return `RENAME TABLE ${ref} TO ${qualifiedName(engine, schema, name)};`;
+}
+
+/** The tree's table browse: `SELECT * FROM <ref>`, ordered by the primary key
+ *  on MySQL / PostgreSQL so offset pages never repeat or skip rows (C-192). */
+export function browseSql(engine: EngineLike, ref: string, pk: readonly string[] = []): string {
+  const order = (engine === 'mysql' || engine === 'postgres') && pk.length ? ` ORDER BY ${pk.map((c) => quoteIdent(engine, c)).join(', ')}` : '';
+  return `SELECT * FROM ${ref}${order}`;
+}
+
+/** Copy a table's structure (indexes, defaults, constraints where the engine
+ *  copies them), with the row copy as a commented line to opt into. */
+export function duplicateTableSql(engine: EngineLike, ref: string, schema: string | null, name: string): string {
+  const to = qualifiedName(engine, schema, name);
+  const create =
+    engine === 'postgres'
+      ? `CREATE TABLE ${to} (LIKE ${ref} INCLUDING ALL);`
+      : engine === 'clickhouse'
+        ? `CREATE TABLE ${to} AS ${ref};`
+        : `CREATE TABLE ${to} LIKE ${ref};`;
+  return `${create}\n-- Uncomment to copy the rows too:\n-- INSERT INTO ${to} SELECT * FROM ${ref};`;
+}
+
+/** CREATE / DROP of a database (a schema on Postgres, which cannot cross databases). */
+export function databaseSql(engine: EngineLike, name: string, drop: boolean): string {
+  return `${drop ? 'DROP' : 'CREATE'} ${engine === 'postgres' ? 'SCHEMA' : 'DATABASE'} ${quoteIdent(engine, name)};`;
+}
 
 const OBJECT_DETAIL_TTL_MS = 90_000;
 const OBJECT_DETAIL_MAX_PER_CONN = 200;
@@ -285,7 +320,7 @@ export class DbObjectOpsStore {
    *  in the node's `detail`). GET only works on strings — hashes need HGETALL,
    *  lists LRANGE, etc. (using GET on a hash is what returned `(nil)`). */
   redisReadCommand(type: string | undefined, key: string): string {
-    const k = /\s|"/.test(key) ? `"${key.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : key;
+    const k = key === '' || /[\s"'\\]/.test(key) ? `"${key.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : key;
     switch ((type ?? '').toLowerCase()) {
       case 'hash':
         return `HGETALL ${k}`;
@@ -315,7 +350,15 @@ export class DbObjectOpsStore {
   async selectRows(node: SchemaNode): Promise<void> {
     const r = this.tableRefFromNode(node);
     if (!r) return;
-    await this.openInNewTab(`SELECT * FROM ${r.ref}`, { run: true, name: r.table });
+    await this.openInNewTab(await this.browse(node, r.ref), { run: true, name: r.table });
+  }
+
+  /** `browseSql` with the table's key (cached detail, else one silent fetch). */
+  private async browse(node: SchemaNode, ref: string): Promise<string> {
+    const engine = this.db.selectedConn?.kind, id = this.db.selectedConnId;
+    const keyed = node.kind === 'table' && id && (engine === 'mysql' || engine === 'postgres');
+    const pk = keyed ? (await this.loadObjectDetail(id, node.id).catch(() => null))?.primary_key : [];
+    return browseSql(engine, ref, pk ?? []);
   }
 
   /** One click on a table in the tree: its rows — in the tab that already
@@ -323,8 +366,8 @@ export class DbObjectOpsStore {
   async previewRows(node: SchemaNode): Promise<void> {
     const r = this.tableRefFromNode(node);
     if (!r) return;
-    const sql = `SELECT * FROM ${r.ref}`;
-    const i = this.db.tabs.findIndex((t) => t.statement === sql);
+    const sql = await this.browse(node, r.ref);
+    const i = this.db.tabs.findIndex((t) => t.statement === sql || t.statement === `SELECT * FROM ${r.ref}`);
     if (i >= 0) {
       this.db.setMainTab('query');
       this.db.switchTab(i);
@@ -404,6 +447,48 @@ export class DbObjectOpsStore {
     if (!r) return;
     await this.openInNewTab(`TRUNCATE TABLE ${r.ref};`, { name: `TRUNCATE ${r.table}` });
     toasts.warn('Review before running', 'This will delete all rows. Press Run to apply.');
+  }
+
+  /** Ask for a name, then open the statement it makes in a new tab (NOT run). */
+  private async prepareNamed(title: string, initial: string, tab: string, sql: (name: string) => string): Promise<void> {
+    const name = (await confirmer.promptText(title, { title, confirmLabel: 'Open in editor', initial }))?.trim();
+    if (name) await this.openInNewTab(sql(name), { name: `${tab} ${name}` });
+  }
+
+  /** A Redis key as a command argument (quoted when it has spaces or quotes). */
+  redisArg(key: string): string {
+    return /\s|["']/.test(key) ? JSON.stringify(key) : key;
+  }
+
+  /** Tree "Set TTL…": prompt for seconds, then prepare EXPIRE (NOT run). */
+  async redisSetTtl(node: SchemaNode): Promise<void> {
+    const secs = Number(
+      (await confirmer.promptText(`Expiration in seconds for “${node.label}”`, { title: 'Prepare EXPIRE command', confirmLabel: 'Open in editor', placeholder: '3600' }))?.trim(),
+    );
+    if (Number.isInteger(secs) && secs > 0) await this.openInNewTab(`EXPIRE ${this.redisArg(node.label)} ${secs}`, { name: `EXPIRE ${node.label}` });
+  }
+
+  /** Tree "Rename…": the engine's rename for a table or view. */
+  async renameObject(node: SchemaNode): Promise<void> {
+    const r = this.tableRefFromNode(node);
+    const engine = this.db.selectedConn?.kind;
+    if (r) await this.prepareNamed(`Rename ${r.table}`, r.table, 'RENAME', (n) => renameTableSql(engine, r.ref, r.db, n, node.kind === 'view'));
+  }
+
+  /** Tree "Duplicate…": a copy of a table's structure (the row copy is opt-in). */
+  async duplicateTable(node: SchemaNode): Promise<void> {
+    const r = this.tableRefFromNode(node);
+    const engine = this.db.selectedConn?.kind;
+    if (r) await this.prepareNamed(`Duplicate ${r.table}`, `${r.table}_copy`, 'COPY', (n) => duplicateTableSql(engine, r.ref, r.db, n));
+  }
+
+  /** "New database…" (a schema on Postgres), or the DROP of `name` — NOT run. */
+  async databaseDdl(name: string | null): Promise<void> {
+    const engine = this.db.selectedConn?.kind;
+    const what = engine === 'postgres' ? 'schema' : 'database';
+    if (name === null) return this.prepareNamed(`New ${what}`, '', 'CREATE', (n) => databaseSql(engine, n, false));
+    await this.openInNewTab(databaseSql(engine, name, true), { name: `DROP ${name}` });
+    toasts.warn('Review before running', `This will drop the ${what} ${name} and everything in it. Press Run to apply.`);
   }
 
   /** New tab pre-filled with a DROP — NOT run; the user reviews + runs it. */

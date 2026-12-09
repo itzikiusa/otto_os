@@ -13,6 +13,9 @@ mod config_hardening_tests;
 mod diff_cache;
 #[cfg(test)]
 mod diff_tests;
+pub mod draft_prompt;
+#[cfg(test)]
+mod git_relay;
 pub mod gitops;
 pub mod history;
 mod hooks;
@@ -31,6 +34,7 @@ mod pr_ws;
 pub mod preflight;
 pub mod providers;
 pub mod push;
+mod push_outlook;
 pub mod recovery;
 mod remote_url;
 #[cfg(test)]

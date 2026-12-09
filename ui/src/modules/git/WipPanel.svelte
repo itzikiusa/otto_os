@@ -31,13 +31,14 @@
   import { wipRowNav } from './wip/wipRowNav';
   import { wipLineCounts } from './wip/wipLineCounts.svelte';
   import {
-    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, buildTree, listRows, splitCommitMessage, splitPath, treeRows, wipCountInputs,
+    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, conflictWord, buildTree, discardConfirm, filterChanges, optimisticStage, listRows, splitCommitMessage, splitPath, treeRows, wipCountInputs,
     type LineCounts, type Row, type TFolder, type WipSection as Section,
   } from './wip/wipTree';
   import { openWipFileMenu, openWipFolderMenu } from './wip/wipMenus';
+  import { takeSide } from './wip/wipConflict';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { cancelDraft, draftInFlight, draftText, liveDraftText, onDraftText, readComposer, startDraft, streamCommitDraft, takePendingDraft, watchComposer, writeComposer } from './commitComposer';
+  import { cancelDraft, draftInFlight, draftText, liveDraftText, onDraftText, readComposer, startDraft, streamCommitDraft, takePendingDraft, undoCommit, watchComposer, writeComposer } from './commitComposer';
   import { formatPushTargetLabel, runPush } from './pushFlow';
 
   interface Props {
@@ -69,11 +70,15 @@
   const untracked = $derived(changeBuckets.untracked);
   const staged = $derived(changeBuckets.staged);
   let materialized = $state(false);
+  let indexRev = $state(0); // bumped per hunk action: re-read the staged +/− (G-099)
   const virtualAll = $derived(includeAll && !materialized && staged.length === 0 && conflicted.length === 0 && unstaged.length + untracked.length > 0);
   // What the lists show: in the virtual "all included" state every open change sits under Included.
   const inStaged = $derived(virtualAll ? [...unstaged, ...untracked] : staged);
   const inUnstaged = $derived(virtualAll ? [] : unstaged);
   const inUntracked = $derived(virtualAll ? [] : untracked);
+  // The Changes filter (G-095, past 20 files): what the lists show; bulk actions take the shown rows, commit takes all.
+  let filter = $state('');
+  const [vStaged, vUnstaged, vUntracked] = $derived([inStaged, inUnstaged, inUntracked].map((l) => filterChanges(l, filter)));
   // The daemon caps untracked rows (a non-ignored build dir can hold 200k):
   // say how many were left out instead of pretending the list is complete.
   const hiddenUntracked = $derived(
@@ -85,27 +90,6 @@
   /** Partially staged: porcelain `MM` — the index and the worktree BOTH differ. */
   const partial = $derived(changeBuckets.partial);
 
-  /** Resolve one conflicted file by taking a whole side (`git checkout
-   *  --ours/--theirs` + stage). Confirmed — it discards the other side. */
-  async function takeSide(path: string, side: 'ours' | 'theirs'): Promise<void> {
-    const ok = await confirmer.ask(
-      `Resolve ${path} by keeping ${side === 'ours' ? 'YOUR version (ours)' : 'THEIR version (theirs)'}? If that side deleted the file, it will be deleted. The other side's changes are discarded.`,
-      { title: `Take ${side}`, confirmLabel: `Take ${side}`, danger: true },
-    );
-    if (!ok) return;
-    try {
-      const s = await api.post<RepoStatusResp>(`/repos/${repoId}/conflict/resolve`, {
-        path,
-        content: '',
-        side,
-      });
-      onstatus(s);
-      toasts.success('Resolved', `${path} — kept ${side}`);
-    } catch (e) {
-      toastError('Couldn’t resolve the conflict', e);
-    }
-  }
-
   // ── Commit composer (Summary + Description, joined "subject\n\nbody") ──────
   let subject = $state('');
   let body = $state('');
@@ -114,7 +98,7 @@
    *  — an explicit `sign` overrides the config without writing it. */
   let signOn = $state(false);
   let signCfg = $state<CommitConfig | null>(null);
-  let committing = $state(false);
+  let committing = $state(false), commitError = $state<string | null>(null);
   let drafting = $state(false);
   /** When the agent's message landed — drives the byline above the fields. */
   let draftedAt = $state<number | null>(null);
@@ -315,7 +299,8 @@
   function onapplied(r: StageHunkResp): void {
     onstatus(r.status);
     diff = r.diff;
-    if (r.backup_stash) toasts.info('Backup stash kept', r.backup_stash.slice(0, 8));
+    indexRev++;
+    if (r.backup_stash) toasts.info('Backup kept in Recovery', r.backup_stash.slice(0, 8));
   }
 
   // Agent UI control (lib/uiCommands/git.ts): a pending WIP request for this
@@ -381,25 +366,36 @@
 
   const pathsLabel = (paths: string[]): string => (paths.length === 1 ? paths[0] : plural(paths.length, 'file'));
 
+  /** Paths whose stage request is in flight (their boxes wait, G-091); `waiting`: it took over 400 ms (G-090). */
+  let busy = $state.raw(new Set<string>());
+  let waiting = $state(false);
   async function stagePaths(paths: string[], stage: boolean, origin?: Origin): Promise<void> {
-    if (paths.length === 0) return;
-    if (virtualAll && !stage) {
+    if (paths.length === 0 || paths.some((p) => busy.has(p))) return;
+    const virtual = virtualAll && !stage;
+    if (virtual) {
       // Leaving a file out of the virtual "all included" stages the rest (read before materializing empties inStaged).
       paths = inStaged.map((c) => c.path).filter((p) => !paths.includes(p));
+      if (paths.length === 0) return;
       materialized = true;
       stage = true;
-      if (paths.length === 0) return;
     }
-    const before = indexOf(origin);
+    const before = indexOf(origin), prev = status;
+    // The row moves now (G-088); the daemon's status replaces the guess, a failure restores the old one.
+    const guess = optimisticStage(status, paths, stage);
+    busy = new Set([...busy, ...paths]);
+    const slow = setTimeout(() => (waiting = true), 400);
+    onstatus(guess);
+    void settleFocus(origin, before, `${stage ? 'Staged' : 'Unstaged'} ${pathsLabel(paths)}`);
     try {
-      const s = await api.post<RepoStatusResp>(
-        `/repos/${repoId}/${stage ? 'stage' : 'unstage'}`,
-        { paths },
-      );
-      onstatus(s);
-      await settleFocus(origin, before, `${stage ? 'Staged' : 'Unstaged'} ${pathsLabel(paths)}`);
+      onstatus(await api.post<RepoStatusResp>(`/repos/${repoId}/${stage ? 'stage' : 'unstage'}`, { paths }));
     } catch (e) {
-      toastError('Couldn’t finish the operation', e);
+      if (virtual) materialized = false;
+      onstatus(await gitApi.status(repoId).catch(() => prev)); // the truth, not the guess
+      toastError(`Couldn’t ${stage ? 'stage' : 'unstage'} ${pathsLabel(paths)}`, e);
+    } finally {
+      clearTimeout(slow);
+      busy = new Set([...busy].filter((p) => !paths.includes(p)));
+      if (busy.size === 0) waiting = false;
     }
   }
 
@@ -416,19 +412,8 @@
     if (paths.length === 0) return;
     const before = indexOf(origin);
     const keepStaged = section !== 'staged';
-    const them = paths.length === 1 ? 'it' : 'them';
-    const ok = await confirmer.ask(
-      section === 'untracked'
-        ? `Delete ${label}? Untracked files aren’t in git yet, so deleting ${them} cannot be undone.`
-        : keepStaged
-          ? `Discard unstaged changes to ${label}? This reverts ${them} to the staged version (or the last commit) — staged changes are kept — and cannot be undone.`
-          : `Discard changes to ${label}? This reverts ${them} to the last commit (new files are deleted) and cannot be undone.`,
-      {
-        title: section === 'untracked' ? 'Delete untracked files' : keepStaged ? 'Discard unstaged changes' : 'Discard changes',
-        confirmLabel: section === 'untracked' ? 'Delete' : 'Discard',
-        danger: true,
-      },
-    );
+    const { message, ...ask } = discardConfirm(section, label, paths, status.changes);
+    const ok = await confirmer.ask(message, { ...ask, danger: true });
     if (!ok) return;
     try {
       const req: DiscardReq = keepStaged ? { paths, keep_staged: true } : { paths };
@@ -452,7 +437,7 @@
           `${left.length} file${left.length === 1 ? ' still has' : 's still have'} changes: ${left.slice(0, 3).join(', ')}${left.length > 3 ? '…' : ''}`,
         );
       } else {
-        toasts.info(`Discarded ${plural(paths.length, 'file')}`);
+        toasts.push('info', `Discarded ${plural(paths.length, 'file')}`, undefined, 8000, { action: s.backup_stash ? { label: 'Undo', run: () => api.post<RepoStatusResp>(`/repos/${repoId}/stash`, { op: 'apply', sha: s.backup_stash }).then(onstatus, (e) => void toastError('Couldn’t undo the discard', e)) } : undefined });
       }
     } catch (e) {
       toastError('Couldn’t discard the changes', e);
@@ -460,7 +445,7 @@
   }
 
   function fileMenu(e: MouseEvent, c: FileChange, section: Section): void {
-    openWipFileMenu(e, c, section, (p, s) => void stagePaths(p, s), (p, l, sec) => void discardPaths(p, l, sec));
+    openWipFileMenu(e, c, section, (p, s) => void stagePaths(p, s), (p, l, sec) => void discardPaths(p, l, sec), repoId);
   }
   function folderMenu(e: MouseEvent, node: TFolder, section: Section): void {
     openWipFolderMenu(e, node, section, (p, s) => void stagePaths(p, s), (p, l, sec) => void discardPaths(p, l, sec));
@@ -490,12 +475,12 @@
   }
   // Separate tree construction/sorting from collapse projection so folder toggles
   // only walk visible rows instead of rebuilding and re-sorting the tree.
-  const unstagedTree = $derived(treeView ? buildTree(inUnstaged) : []);
-  const untrackedTree = $derived(treeView ? buildTree(inUntracked) : []);
-  const stagedTree = $derived(treeView ? buildTree(inStaged) : []);
-  const unstagedList = $derived(!treeView ? listRows(inUnstaged) : []);
-  const untrackedList = $derived(!treeView ? listRows(inUntracked) : []);
-  const stagedList = $derived(!treeView ? listRows(inStaged) : []);
+  const unstagedTree = $derived(treeView ? buildTree(vUnstaged) : []);
+  const untrackedTree = $derived(treeView ? buildTree(vUntracked) : []);
+  const stagedTree = $derived(treeView ? buildTree(vStaged) : []);
+  const unstagedList = $derived(!treeView ? listRows(vUnstaged) : []);
+  const untrackedList = $derived(!treeView ? listRows(vUntracked) : []);
+  const stagedList = $derived(!treeView ? listRows(vStaged) : []);
   const unstagedRows = $derived(treeView ? treeRows(unstagedTree, (n) => isCollapsed(`unstaged:${n.path}`, n)) : unstagedList);
   const untrackedRows = $derived(treeView ? treeRows(untrackedTree, (n) => isCollapsed(`untracked:${n.path}`, n)) : untrackedList);
   const stagedRows = $derived(treeView ? treeRows(stagedTree, (n) => isCollapsed(`staged:${n.path}`, n)) : stagedList);
@@ -541,7 +526,7 @@
   }
 
   // +/− line counts per side (independent worktree vs index keys).
-  const counts = wipLineCounts(() => wipCountInputs(repoId, unstaged, staged, git.liveRev[repoId], status.branch, status.ahead));
+  const counts = wipLineCounts(() => wipCountInputs(repoId, unstaged, staged, git.liveRev[repoId], status.branch, status.ahead, indexRev));
   const totals = $derived(counts.totals);
 
   // Keyboard across the rows (wip/wipRowNav.ts).
@@ -759,31 +744,31 @@
     if (committing) return;
     committing = true;
     let pushed: { branch: string; upstream: string | null } | null = null;
-    const submittedSubject = subject, submittedBody = body;
+    const submittedSubject = subject, submittedBody = body, rewrote = amend && amendPublished !== null;
     try {
       const message = submittedSubject.trim() + (submittedBody.trim() ? `\n\n${submittedBody.trim()}` : '');
       if (virtualAll) await git.stage(repoId, inStaged.map((c) => c.path));
       const r = await git.commit(repoId, { message, amend, sign: signCfg || signOn ? signOn : undefined });
-      toasts.success('Committed', r.sha.slice(0, 8));
+      toasts.push('success', 'Committed', r.sha.slice(0, 8), 10_000, amend ? {} : { action: { label: 'Undo', run: async () => { onstatus(await undoCommit(repoId, r.sha)); if (!subject.trim() && !body.trim()) [subject, body] = [submittedSubject, submittedBody]; } } });
       if (subject === submittedSubject) subject = '';
       if (body === submittedBody) body = '';
-      draftedAt = null;
+      draftedAt = commitError = null;
       amend = false;
       onstatus(r.status);
       selectedPath = null;
       if (push && r.status.branch) pushed = { branch: r.status.branch, upstream: r.status.upstream };
       oncommitted(r.sha);
     } catch (e) {
-      toastError('Couldn’t commit the changes', e);
+      toasts.error('Couldn’t commit the changes', (commitError = loadErrorText(e)).split('\n')[0]);
     } finally {
       committing = false;
     }
-    if (pushed) await runPush(repoId, pushed, onstatus, { target: pushTarget ?? undefined });
+    if (pushed) await runPush(repoId, pushed, onstatus, { target: pushTarget ?? undefined, rewrote });
   }
 </script>
 
 {#snippet section(id: Section, title: string, changes: FileChange[], rows: Row[], lw: ListWindow, empty: string, counts: LineCounts | null)}
-  <WipSection section={id} {title} count={changes.length} lines={includeAll && id === 'staged'} {rows} {lw} {empty} tree={treeView} {partial} {counts} {diffId}
+  <WipSection section={id} {title} count={changes.length} lines={includeAll && id === 'staged'} {rows} {lw} {empty} tree={treeView} {partial} {counts} {diffId} {busy} {waiting}
     bind:open={() => sectionOpen[id], (v) => (sectionOpen[id] = v)}
     all={changes.map((c) => c.path)}
     selected={isSelected(id)}
@@ -794,7 +779,7 @@
     onselect={(path) => selectFile(path, id)}
     onfilemenu={(e, c) => fileMenu(e, c, id)}
     onfoldermenu={(e, n) => folderMenu(e, n, id)}
-    footer={id === 'untracked' ? untrackedCap : undefined}
+    footer={id === (virtualAll ? 'staged' : 'untracked') ? untrackedCap : undefined} large={status.large_files}
   />
 {/snippet}
 
@@ -803,7 +788,7 @@
     <p class="wp-untracked-cap" role="note">
       <Icon name="info" size={12} />
       <span
-        >{hiddenUntracked.toLocaleString()} more untracked {hiddenUntracked === 1 ? 'file' : 'files'} not shown. If they’re
+        >{hiddenUntracked.toLocaleString()} more untracked {hiddenUntracked === 1 ? 'file' : 'files'} not shown{virtualAll ? ' and not included' : ''}. If they’re
         build output or dependencies, add them to <code>.gitignore</code>.</span
       >
     </p>
@@ -822,13 +807,13 @@
   <WipComposer
     bind:subject bind:body bind:amend bind:signOn
     {amendSubject} {amendPublished} {drafting} {draftElapsed} {draftable} {draftedAt} draftPreview={previewShown ? draftPreview : ''} {draftError}
-    {committing} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length} {pushTo} {signCfg} {signError}
+    {committing} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} {signCfg} {signError} {repoId} {commitError} ondismisserror={() => (commitError = null)}
     onkey={commitKey} ondraft={draftMessage} onstopdraft={stopDraft} oncommit={(push) => void commit(push)}
     onoptions={() => (signCfg || signCfgLoading ? undefined : loadSignCfg(repoId))}
   />
   <!-- The Changes badge counts the files and the Included header carries the
        +/− totals; the row holds only what it can do here (never a lone icon). -->
-  {#if !includeAll || inUnstaged.length + inUntracked.length > 0 || folders > 1 || onclose}
+  {#if !includeAll || inUnstaged.length + inUntracked.length > 0 || folders > 1 || onclose || status.changes.length > 20}
   <div class="wp-head">
     {#if !includeAll}<span class="wp-count">{plural(status.changes.length, 'file')} changed</span>{/if}
     {#if totals && !includeAll}
@@ -837,14 +822,15 @@
         <span class="wp-del">−{totals.deleted.toLocaleString()}</span>
       </span>
     {/if}
+    {#if status.changes.length > 20}<div class="side-search wp-filter-box"><Icon name="search" size={12} /><input class="wp-filter" type="search" dir="ltr" placeholder="Filter" aria-label="Filter changed files by path or kind (untracked, deleted…)" aria-keyshortcuts="/" bind:value={filter} onkeydown={(e) => { if (e.key === 'Escape') filter = ''; }} /></div>{/if}
     <span class="grow"></span>
     {#if inUnstaged.length + inUntracked.length > 0}
       <button
         type="button"
         class="btn ghost small wp-stage-all"
         title="Include every changed and new file in the commit"
-        onclick={() => void stagePaths([...unstaged, ...untracked].map((c) => c.path), true)}
-      >Include all</button>
+        onclick={() => void stagePaths([...vUnstaged, ...vUntracked].map((c) => c.path), true)}
+      >{filter.trim() ? 'Include shown' : 'Include all'}</button>
     {/if}
     <!-- Grouping helps only when the changes span folders. -->
     {#if folders > 1}<button type="button" class="btn ghost small wp-view-btn" aria-pressed={treeView} onclick={toggleView} title={treeView ? 'Show the files as one list' : 'Group the files by folder'}>By folder</button>{/if}
@@ -872,22 +858,22 @@
               <span class="wp-ckind" title={KIND_WORD.conflicted} aria-hidden="true">!</span>
               <button class="wp-cname" onclick={() => onresolve?.()} title="Resolve {c.path} in the conflict resolver">
                 <span class="wp-cfile" dir="ltr">{parts.name}</span>
-                {#if parts.dir}<span class="wp-cdir" dir="ltr">{parts.dir}</span>{/if}
+                {#if parts.dir}<span class="wp-cdir" dir="ltr">{parts.dir}</span>{/if}{#if conflictWord(c.xy)}<span class="wp-cdir">{conflictWord(c.xy)}</span>{/if}
               </button>
-              <button class="btn small ghost" title="Keep your version (ours)" onclick={() => void takeSide(c.path, 'ours')}>Ours</button>
-              <button class="btn small ghost" title="Keep their version (theirs)" onclick={() => void takeSide(c.path, 'theirs')}>Theirs</button>
+              <button class="btn small ghost" title="Keep your version (ours)" onclick={() => void takeSide(repoId, c.path, 'ours', onstatus)}>Ours</button>
+              <button class="btn small ghost" title="Keep their version (theirs)" onclick={() => void takeSide(repoId, c.path, 'theirs', onstatus)}>Theirs</button>
             </div>
           {/each}
         </section>
       {/if}
 
       <!-- Checked = in the commit (staged); uncheck to leave a file out. -->
-      {@render section('staged', 'Included', inStaged, stagedRows, stagedWin, 'Nothing included yet — check a file below.', virtualAll ? counts.unstaged : counts.staged)}
+      {@render section('staged', 'Included', vStaged, stagedRows, stagedWin, filter.trim() ? 'No matching files.' : 'Nothing included yet — check a file below.', virtualAll ? counts.unstaged : counts.staged)}
       {#if inUnstaged.length > 0}
-        {@render section('unstaged', 'Not included', inUnstaged, unstagedRows, unstagedWin, 'Everything is included.', counts.unstaged)}
+        {@render section('unstaged', 'Not included', vUnstaged, unstagedRows, unstagedWin, filter.trim() ? 'No matching files.' : 'Everything is included.', counts.unstaged)}
       {/if}
       {#if inUntracked.length > 0 || (hiddenUntracked > 0 && !virtualAll)}
-        {@render section('untracked', 'New files, not included', inUntracked, untrackedRows, untrackedWin, 'No new files shown.', null)}
+        {@render section('untracked', 'New files, not included', vUntracked, untrackedRows, untrackedWin, filter.trim() ? 'No matching files.' : 'No new files shown.', null)}
       {/if}
     </div>
 
@@ -943,6 +929,8 @@
   .wp-add { color: var(--success); }
   .wp-del { color: var(--danger); }
   .wp-stage-all { flex-shrink: 0; }
+  /* The shared quiet field (app.css .side-search), compact in the header row. */
+  .wp-filter-box { flex: 0 1 180px; inline-size: auto; min-width: 80px; block-size: 26px; }
   .wp-view-btn[aria-pressed='true'] {
     color: var(--accent-text);
     background: var(--accent-soft);

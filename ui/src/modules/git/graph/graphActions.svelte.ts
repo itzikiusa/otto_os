@@ -8,7 +8,8 @@
 
 import { api, ApiError, isDirtyGitRefusal } from '../../../lib/api/client';
 import { worktreeName, worktreeRemovePlan } from '../gitopsPlan';
-import type { CommitInfo, RebasePreview, RefBranch, Repo, RepoStatusResp, StashInfo, SubmoduleInfo, WorktreeInfo } from '../../../lib/api/types';
+import { rebasePublishedNote } from '../operationState';
+import type { CommitInfo, MergePreview, RebasePreview, RefBranch, Repo, RepoStatusResp, ResetResp, StashInfo, SubmoduleInfo, WorktreeInfo } from '../../../lib/api/types';
 import { toasts } from '../../../lib/toast.svelte';
 import { confirmer } from '../../../lib/confirm.svelte';
 import { confirmOutward } from '../../../lib/confirmOutward';
@@ -18,6 +19,9 @@ import { copyTextOrThrow } from '../../../lib/clipboard';
 import { git } from '../../../lib/stores/git.svelte';
 import { ws } from '../../../lib/stores/workspace.svelte';
 import { runPull } from '../pullFlow';
+import { followSubmodules } from '../submoduleFollow';
+import { toastStashDropped } from '../stashUndo';
+import { refNameProblem } from '../../../lib/gitRefName';
 
 /** What the refs tree knows about branch names (GraphView's `refKnowledge`). */
 export interface RefKnowledge {
@@ -79,36 +83,50 @@ export function createGraphActions(h: GraphActionsHost) {
     startPoint: string,
   ): Promise<void> {
     const label = flow[0].toUpperCase() + flow.slice(1);
-    const raw = await confirmer.promptText(`New ${flow} branch name`, {
-      title: `Start ${flow}`,
-      confirmLabel: 'Start',
-      placeholder: 'short-name',
-    });
-    if (raw === null) return;
-    const norm = normalizeFlowName(raw);
-    if (norm === '') return;
-    const name = `${flow}/${norm}`;
-    await mutate('/branch', { name, start_point: startPoint, checkout: true }, `${label} branch created`, name);
+    const full = (raw: string): string => `${flow}/${normalizeFlowName(raw)}`;
+    // G-192: checked before the request; a refused name re-opens with what was typed.
+    await promptUntilDone(
+      `New ${flow} branch name`,
+      { title: `Start ${flow}`, confirmLabel: 'Start', placeholder: 'short-name', validate: (v) => refNameProblem(full(v), h.refKnowledge.localNames) },
+      (raw) => mutate('/branch', { name: full(raw), start_point: startPoint, checkout: true }, `${label} branch created`, full(raw)),
+    );
   }
 
-  async function cherryPick(c: CommitInfo): Promise<void> {
-    await mutate('/cherry-pick', { sha: c.sha }, 'Cherry-picked', c.short_sha);
+  /** G-164: look before the leap — a pick predicted to conflict asks first
+   *  (a clean one, or one the prediction can't judge, runs as before). */
+  async function cherryPick(c: CommitInfo, head?: string | null): Promise<void> {
+    const p = await api
+      .post<MergePreview>(`/repos/${h.repoId}/merge/preview`, { source: c.sha, target: 'HEAD', base: `${c.sha}^` })
+      .catch(() => null);
+    if (p?.conflicts) {
+      const files = p.conflicted_files;
+      const list = files.slice(0, 5).join(', ') + (files.length > 5 ? ', …' : '');
+      const ok = await confirmer.ask(
+        `Cherry-picking ${c.short_sha} will conflict in ${plural(files.length, 'file')}: ${list}. You can resolve or abort it afterwards.`,
+        { title: 'Cherry-pick will conflict', confirmLabel: 'Cherry-pick anyway' },
+      );
+      if (!ok) return;
+    }
+    // A merge commit's changes are taken against its first parent (G-171).
+    const mainline = c.parents.length > 1 ? 1 : undefined;
+    await mutate('/cherry-pick', { sha: c.sha, expected_head: head ?? undefined, mainline }, 'Cherry-picked', c.short_sha);
   }
 
-  async function revertCommit(c: CommitInfo): Promise<void> {
+  async function revertCommit(c: CommitInfo, head?: string | null): Promise<void> {
+    const merge = c.parents.length > 1; // reverted against its first parent (G-171)
     const ok = await confirmer.ask(
-      `Revert commit ${c.short_sha} — “${c.subject}”? This creates a new commit undoing its changes.`,
+      `Revert commit ${c.short_sha} — “${c.subject}”? This creates a new commit undoing its changes${merge ? ' (what the merge brought into its first parent)' : ''}.`,
       { title: 'Revert commit', confirmLabel: 'Revert', danger: false },
     );
     if (!ok) return;
-    await mutate('/revert', { sha: c.sha }, 'Reverted', c.short_sha);
+    await mutate('/revert', { sha: c.sha, expected_head: head ?? undefined, mainline: merge ? 1 : undefined }, 'Reverted', c.short_sha);
   }
 
   /** Ask for a name and run `submit`; a refusal (bad or taken name) re-opens
    *  the dialog with what was typed instead of losing it. */
   async function promptUntilDone(
     message: string,
-    opts: { title: string; confirmLabel: string; placeholder?: string; initial?: string },
+    opts: { title: string; confirmLabel: string; placeholder?: string; initial?: string; validate?: (v: string) => string | null },
     submit: (value: string) => Promise<boolean>,
   ): Promise<void> {
     let initial = opts.initial;
@@ -123,16 +141,18 @@ export function createGraphActions(h: GraphActionsHost) {
   async function createBranchAt(startPoint: string): Promise<void> {
     await promptUntilDone(
       'New branch name',
-      { title: 'Create branch', confirmLabel: 'Create', placeholder: 'feature/my-branch' },
+      { title: 'Create branch', confirmLabel: 'Create', placeholder: 'feature/my-branch', validate: (v) => refNameProblem(v, h.refKnowledge.localNames) },
       (name) => mutate('/branch', { name, start_point: startPoint, checkout: true }, 'Branch created', name),
     );
   }
 
-  async function createTagAt(sha: string, annotated: boolean): Promise<void> {
+  async function createTagAt(sha: string, annotated: boolean, initial?: { name: string; message: string | null }): Promise<void> {
     const name = await confirmer.promptText('Tag name', {
       title: annotated ? 'Create annotated tag' : 'Create tag',
       confirmLabel: 'Create',
       placeholder: 'v1.0.0',
+      initial: initial?.name,
+      validate: (v) => refNameProblem(v), // G-192
     });
     if (!name) return;
     let message: string | null = null;
@@ -141,6 +161,7 @@ export function createGraphActions(h: GraphActionsHost) {
         title: 'Annotated tag message',
         confirmLabel: 'Create',
         placeholder: 'Release notes…',
+        initial: initial?.message ?? undefined,
       });
       if (!message) return;
     }
@@ -152,18 +173,21 @@ export function createGraphActions(h: GraphActionsHost) {
       what: annotated ? `Annotated tag “${name}” (${message})` : `Lightweight tag “${name}” at ${sha.slice(0, 8)}`,
       who: 'Everyone with access to the remote sees the tag; CI or release jobs may react to it.',
     });
-    await mutate(
+    const ok = await mutate(
       '/tag',
-      annotated ? { name, sha, message, push } : { name, sha, push },
+      // The dialog named origin: push there whatever the push default is.
+      annotated ? { name, sha, message, push, remote: 'origin' } : { name, sha, push, remote: 'origin' },
       'Tag created',
       name,
     );
+    // G-192: a refused tag (taken name) re-opens with the name and message that were typed.
+    if (!ok) await createTagAt(sha, annotated, { name, message });
   }
 
   async function createBranchFrom(ref: string): Promise<void> {
     await promptUntilDone(
       `New branch from ${ref}`,
-      { title: 'Create branch', confirmLabel: 'Create', placeholder: 'feature/my-branch' },
+      { title: 'Create branch', confirmLabel: 'Create', placeholder: 'feature/my-branch', validate: (v) => refNameProblem(v, h.refKnowledge.localNames) },
       (name) => mutate('/branch', { name, start_point: ref, checkout: true }, 'Branch created', name),
     );
   }
@@ -171,9 +195,49 @@ export function createGraphActions(h: GraphActionsHost) {
   async function renameBranch(from: string): Promise<void> {
     await promptUntilDone(
       `Rename branch “${from}” to`,
-      { title: 'Rename branch', confirmLabel: 'Rename', initial: from },
+      { title: 'Rename branch', confirmLabel: 'Rename', initial: from, validate: (v) => refNameProblem(v, [...h.refKnowledge.localNames].filter((n) => n !== from)) },
       (to) => mutate('/branch/rename', { from, to }, 'Branch renamed', `${from} → ${to}`),
     );
+  }
+
+  /** Reset the checked-out branch to `c` (G-163). `head`: the HEAD the menu
+   *  was built on (a HEAD that moved since is refused). Hard first saves the
+   *  uncommitted changes as a recovery stash; the toast's Undo puts the old
+   *  tip — and those changes — back. */
+  async function resetTo(c: CommitInfo, head: string | null): Promise<void> {
+    const branch = h.refKnowledge.currentBranch ?? 'HEAD';
+    const { value: mode } = await confirmer.choose(
+      `Move ${branch} to ${c.short_sha} “${c.subject}”. Soft keeps the undone commits’ changes staged, Mixed keeps them unstaged, Hard matches the commit (uncommitted changes are saved to a recovery stash first).`,
+      {
+        title: `Reset ${branch}?`,
+        options: [
+          { label: 'Soft', value: 'soft', kind: 'normal' },
+          { label: 'Mixed', value: 'mixed', kind: 'primary' },
+          { label: 'Hard', value: 'hard', kind: 'danger' },
+        ],
+      },
+    );
+    if (!mode) return;
+    const reset = (body: Record<string, string | undefined>) => api.post<ResetResp>(`/repos/${h.repoId}/reset`, body);
+    try {
+      const r = await reset({ sha: c.sha, mode, expected_head: head ?? undefined });
+      await refreshAfter(r.status);
+      const undo = async () => {
+        const u = await reset({ sha: r.old_head, mode, expected_head: c.sha, restore: r.backup });
+        await refreshAfter(u.status);
+      };
+      const saved = r.backup ? 'Uncommitted changes were saved to a recovery stash.' : undefined;
+      toasts.push('success', `Reset ${branch} to ${c.short_sha}`, saved, 10_000, { action: { label: 'Undo', run: undo } });
+    } catch (e) {
+      toastError('Couldn’t reset the branch', e);
+      await refreshAfter().catch(() => {});
+    }
+  }
+
+  /** Move a branch you are not on up to its upstream (G-193); the daemon
+   *  refuses (with the reason) anything that is not a clean fast-forward. */
+  async function fastForward(name: string, upstream: string): Promise<void> {
+    await mutate('/branch/fast-forward', { name }, 'Branch fast-forwarded', `${name} → ${upstream}`);
   }
 
   /** `remote` names WHICH remote the `alsoRemote` half deletes on; it is sent
@@ -250,23 +314,23 @@ export function createGraphActions(h: GraphActionsHost) {
     );
   }
 
-  async function pushTag(name: string): Promise<void> {
+  async function pushTag(name: string, remote = 'origin'): Promise<void> {
     const ok = await confirmOutward({
       verb: 'Push tag',
-      where: `origin · tag ${name}`,
+      where: `${remote} · tag ${name}`,
       who: 'Everyone with access to the remote sees the tag; CI or release jobs may react to it.',
     });
     if (!ok) return;
-    await mutate('/tag/push', { name }, 'Tag pushed', name);
+    await mutate('/tag/push', { name, remote }, 'Tag pushed', name);
   }
 
-  async function deleteTag(name: string, remote: boolean): Promise<void> {
+  async function deleteTag(name: string, remote: boolean, remoteName = 'origin'): Promise<void> {
     const ok = remote // outward-facing like its push sibling: where + who (ux-design-5-15)
-      ? await confirmOutward({ verb: 'Delete tag', where: `origin · tag ${name}`, danger: true,
+      ? await confirmOutward({ verb: 'Delete tag', where: `${remoteName} · tag ${name}`, danger: true,
           who: 'Everyone with access to the remote loses the tag; CI or release jobs may react.' })
       : await confirmer.ask(`Delete local tag “${name}”?`, { title: 'Delete tag', confirmLabel: 'Delete', danger: true });
     if (!ok) return;
-    await mutate('/tag/delete', { name, remote }, remote ? 'Tag deleted on origin' : 'Tag deleted', name);
+    await mutate('/tag/delete', { name, remote, remote_name: remoteName }, remote ? `Tag deleted on ${remoteName}` : 'Tag deleted', name);
   }
 
   /** Shared stash apply/pop runner: SHA-anchored (not positional index) so a
@@ -284,12 +348,17 @@ export function createGraphActions(h: GraphActionsHost) {
 
   async function stashDrop(s: StashInfo): Promise<void> {
     const ok = await confirmer.ask(
-      `Drop ${s.ref} — “${stashShortMsg(s)}”? This discards the stash and cannot be undone.`,
+      `Drop ${s.ref} — “${stashShortMsg(s)}”? Its changes leave the stash list; the toast offers Undo.`,
       { title: 'Drop stash', confirmLabel: 'Drop', danger: true },
     );
     if (!ok) return;
-    // SHA-anchored drop — irreversible, so never trust a stale positional index.
-    await mutate('/stash', { op: 'drop', sha: s.sha }, 'Stash dropped', s.ref);
+    // SHA-anchored drop — never trust a stale positional index.
+    try {
+      await refreshAfter(await api.post<RepoStatusResp>(`/repos/${h.repoId}/stash`, { op: 'drop', sha: s.sha }));
+      toastStashDropped(h.repoId, s, refreshAfter);
+    } catch (e) {
+      toastError('Couldn’t drop the stash', e);
+    }
   }
 
   /** Display name for a worktree: the last path segment. */
@@ -466,6 +535,7 @@ export function createGraphActions(h: GraphActionsHost) {
       adoptRefsRev();
       toasts.success(create ? 'Branch created' : `Switched to ${branch}`, create ? branch : undefined);
       await refreshAfterCheckout(s, false);
+      void followSubmodules(h.repoId); // opt-in (G-102)
     } catch (e) {
       if (isDirtyGitRefusal(e)) {
         const ok = await confirmer.ask(
@@ -488,6 +558,7 @@ export function createGraphActions(h: GraphActionsHost) {
               );
             }
             await refreshAfterCheckout(s, true);
+            void followSubmodules(h.repoId);
           } catch (e2) {
             // The switch landed but the restore didn't — the daemon's message
             // already ends with "run `git stash pop`".
@@ -528,6 +599,7 @@ export function createGraphActions(h: GraphActionsHost) {
       });
       toasts.success('Branch created', `${localName} tracking ${remoteRef}`);
       await refreshAfterCheckout(s, false);
+      void followSubmodules(h.repoId); // opt-in (G-102)
     } catch (e) {
       toastError('Couldn’t check out the branch', e);
     } finally {
@@ -549,16 +621,23 @@ export function createGraphActions(h: GraphActionsHost) {
     const { currentBranch } = h.refKnowledge;
     if (!currentBranch) return;
     let commits: number | string = '?';
+    let risk = '';
     try {
       const p = await api.get<RebasePreview>(
         `/repos/${h.repoId}/rebase-preview?onto=${encodeURIComponent(onto)}`,
       );
       commits = p.commits;
+      const files = p.conflicted_files ?? [];
+      // G-256: say before the rebase what it is likely to conflict in.
+      if (files.length) risk = ` It will likely conflict in ${plural(files.length, 'file')}: ${files.slice(0, 5).join(', ')}${files.length > 5 ? ', …' : ''}.`;
+      else if (p.unknown) risk = ' Otto couldn’t check it for conflicts.';
     } catch {
       // Preview is advisory — a repo whose daemon predates it still rebases.
     }
+    const st = git.statusById[h.repoId];
+    const published = typeof commits === 'number' && st ? rebasePublishedNote(commits, st.upstream, st.ahead) : '';
     const ok = await confirmer.ask(
-      `Rebase \`${currentBranch}\` onto \`${onto}\`? ${typeof commits === 'number' ? plural(commits, 'commit') : '? commits'} will be replayed; conflicts open the resolver. Uncommitted changes are stashed and restored afterwards.`,
+      `Rebase \`${currentBranch}\` onto \`${onto}\`? ${typeof commits === 'number' ? plural(commits, 'commit') : '? commits'} will be replayed; conflicts open the resolver.${risk}${published} Uncommitted changes are stashed and restored afterwards.`,
       { title: 'Rebase', confirmLabel: 'Rebase', danger: false },
     );
     if (ok) await mutate('/rebase', { onto, auto_stash: true }, 'Rebased', onto);
@@ -574,6 +653,8 @@ export function createGraphActions(h: GraphActionsHost) {
     createTagAt,
     createBranchFrom,
     renameBranch,
+    fastForward,
+    resetTo,
     deleteLocalBranch,
     deleteRemoteBranch,
     pushTag,

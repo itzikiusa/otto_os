@@ -1,0 +1,63 @@
+{
+  "model": {
+    "distinct": false,
+    "from": {
+      "alias": "o",
+      "schema": null,
+      "table": "orders"
+    },
+    "joins": [
+      {
+        "type": "FULL",
+        "table": {
+          "alias": "c",
+          "schema": null,
+          "table": "customers"
+        },
+        "on": {
+          "kind": "group",
+          "id": "on8",
+          "conj": "AND",
+          "items": [
+            {
+              "kind": "cond",
+              "id": "j9",
+              "target": {
+                "ref": {
+                  "alias": "o",
+                  "column": "customer_id"
+                }
+              },
+              "op": "=",
+              "right": {
+                "alias": "c",
+                "column": "id"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "select": [],
+    "where": {
+      "kind": "group",
+      "id": "g1",
+      "conj": "AND",
+      "items": []
+    },
+    "groupBy": [],
+    "having": {
+      "kind": "group",
+      "id": "g2",
+      "conj": "AND",
+      "items": []
+    },
+    "orderBy": [],
+    "limit": null,
+    "offset": null,
+    "types": {}
+  },
+  "mysql": "unsupported: MySQL has no FULL JOIN",
+  "postgres": "SELECT *\nFROM \"orders\" AS \"o\"\nFULL OUTER JOIN \"customers\" AS \"c\" ON \"o\".\"customer_id\" = \"c\".\"id\";",
+  "clickhouse": "SELECT *\nFROM `orders` AS `o`\nFULL OUTER JOIN `customers` AS `c` ON `o`.`customer_id` = `c`.`id`;"
+}

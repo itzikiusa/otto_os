@@ -188,13 +188,19 @@ impl DbViewerService {
         let r = self
             .resolve(conn_id, user_id, child.as_deref(), "discover")
             .await?;
+        self.drop_cached_metadata(&r, conn_id).await;
+        Ok(())
+    }
+
+    /// Forget every cached schema view of a connection: completion snapshots,
+    /// graphs, schema roots and object details.
+    pub(super) async fn drop_cached_metadata(&self, r: &Resolved, conn_id: &Id) {
         r.driver.invalidate_completion_cache(&r.config).await;
         self.enforced_completions.invalidate(conn_id.as_str());
         let prefix = format!("{conn_id}\0");
         self.graphs.invalidate_prefix(&prefix);
         self.schema_roots.invalidate_prefix(&prefix);
         self.object_details.invalidate_prefix(&prefix);
-        Ok(())
     }
 }
 

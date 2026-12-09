@@ -147,3 +147,22 @@ test('schema unavailable: result-column fallback starts every field as default (
   Object.assign(by(f, 'note'), { mode: 'value', raw: 'hi' });
   assert.equal(sqlOf(buildFormInsert('mysql', '`t`', f)), "INSERT INTO `t` (`note`) VALUES ('hi');");
 });
+
+// C-275: a Postgres identity key is engine-assigned, not "required".
+test('a PostgreSQL identity column opens in default mode with the auto badge', () => {
+  const f = fieldsFromSchema([
+    col({ name: 'id', data_type: 'bigint', nullable: false, extra: 'IDENTITY ALWAYS' }),
+    col({ name: 'total2', data_type: 'numeric', extra: 'STORED GENERATED', default: '(total * 2)' }),
+  ], ['id']);
+  assert.equal(by(f, 'id').mode, 'default');
+  assert.deepEqual(fieldBadges(by(f, 'id')), ['PK', 'auto']);
+  assert.equal(by(f, 'total2').generated, true);
+});
+
+// C-278: an array / range / container column took {1,2} as "Not a number".
+test('fieldKind: arrays, ranges and ClickHouse containers are text', () => {
+  for (const t of ['integer[]', 'int4range', 'numeric(10,2)[]', 'Array(Int32)', 'Map(String, UInt64)', 'Tuple(Int32, String)']) {
+    assert.equal(fieldKind(t), 'text', t);
+  }
+  for (const t of ['Nullable(Int32)', 'bigint unsigned', 'numeric(10,2)']) assert.equal(fieldKind(t), 'number', t);
+});

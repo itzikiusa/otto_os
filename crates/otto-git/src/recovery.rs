@@ -21,6 +21,24 @@ pub struct RecoveryEntry {
     pub sha: String,
     pub selector: String,
     pub subject: String,
+    /// A tip Otto kept under [`KEPT_PREFIX`], listed ahead of the reflog page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
+}
+
+/// Where Otto keeps the tip a branch/tag delete, reset, amend or rebase moved
+/// away from: `<prefix><kind>/<unix seconds>.<oid prefix>-<name>`, dropped after
+/// 30 days (G-005). The oid keeps two keeps of one second apart (two quick
+/// discards overwrote the first backup); older refs lack `.<oid prefix>`.
+pub(crate) const KEPT_PREFIX: &str = "refs/otto/recovery/";
+const KEPT_SECS: i64 = 30 * 24 * 3600;
+
+/// `(kind, time, name)` of a kept-tip ref.
+fn kept_parts(refname: &str) -> Option<(&str, i64, &str)> {
+    let (kind, rest) = refname.strip_prefix(KEPT_PREFIX)?.split_once('/')?;
+    let (ts, name) = rest.split_once('-')?;
+    let ts = ts.split_once('.').map_or(ts, |(secs, _)| secs);
+    Some((kind, ts.parse().ok()?, name))
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +46,10 @@ pub enum RebaseAction {
     Pick,
     Squash,
     Edit,
+    /// Squash, keeping only the previous commit's message (G-258).
+    Fixup,
+    /// Leave the commit out (G-258).
+    Drop,
 }
 impl RebaseAction {
     fn word(self) -> &'static str {
@@ -35,6 +57,8 @@ impl RebaseAction {
             Self::Pick => "pick",
             Self::Squash => "squash",
             Self::Edit => "edit",
+            Self::Fixup => "fixup",
+            Self::Drop => "drop",
         }
     }
 }
@@ -80,6 +104,84 @@ pub struct BisectRequest {
 }
 
 impl LocalGit {
+    /// Keep each `(name, oid)` under [`KEPT_PREFIX`] before a write moves or
+    /// deletes the ref holding it, and drop kept tips older than 30 days, in
+    /// one transaction. A failure refuses the write: nothing goes unkept.
+    pub(crate) async fn keep_tips(&self, kind: &str, tips: &[(&str, &str)]) -> Result<()> {
+        if tips.is_empty() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp();
+        let mut stdin = String::new();
+        for (name, oid) in tips {
+            let short = &oid[..oid.len().min(12)];
+            stdin.push_str(&format!(
+                "update {KEPT_PREFIX}{kind}/{now}.{short}-{name} {oid}\n"
+            ));
+        }
+        let old = self
+            .run_read(&["for-each-ref", "--format=%(refname)", KEPT_PREFIX])
+            .await?;
+        for r in old.lines() {
+            if kept_parts(r).is_some_and(|(_, t, _)| now - t > KEPT_SECS) {
+                stdin.push_str(&format!("delete {r}\n"));
+            }
+        }
+        let (ok, out, err, code) = self
+            .run_raw_stdin(&["update-ref", "--stdin"], stdin.as_bytes())
+            .await?;
+        if ok {
+            Ok(())
+        } else {
+            Err(crate::local::upstream_err(&err, &out, code))
+        }
+    }
+
+    /// Is `sha` one of the tips kept under [`KEPT_PREFIX`]?
+    pub(crate) async fn is_kept_tip(&self, sha: &str) -> bool {
+        crate::local::is_full_oid(sha)
+            && self
+                .run_read(&[
+                    "for-each-ref",
+                    "--format=x",
+                    "--points-at",
+                    sha,
+                    KEPT_PREFIX,
+                ])
+                .await
+                .is_ok_and(|out| !out.trim().is_empty())
+    }
+
+    /// The kept tips, newest first (rows of the first recovery page).
+    async fn kept_tips(&self) -> Result<Vec<RecoveryEntry>> {
+        let text = self
+            .run_read(&[
+                "for-each-ref",
+                "--format=%(objectname)%09%(refname)",
+                KEPT_PREFIX,
+            ])
+            .await?;
+        let mut rows: Vec<(i64, RecoveryEntry)> = text
+            .lines()
+            .filter_map(|line| {
+                let (sha, refname) = line.split_once('\t')?;
+                let (kind, t, name) = kept_parts(refname)?;
+                let when = chrono::DateTime::from_timestamp(t, 0)?.format("%Y-%m-%d %H:%M UTC");
+                Some((
+                    t,
+                    RecoveryEntry {
+                        sha: sha.into(),
+                        selector: refname.trim_start_matches("refs/").into(),
+                        subject: format!("{name} before {} ({when})", kind.replace('-', " ")),
+                        kept: true,
+                    },
+                ))
+            })
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+        Ok(rows.into_iter().map(|(_, e)| e).collect())
+    }
+
     pub async fn recovery_log(&self, limit: usize, skip: usize) -> Result<Vec<RecoveryEntry>> {
         let text = self
             .run_read(&[
@@ -91,17 +193,21 @@ impl LocalGit {
                 "HEAD",
             ])
             .await?;
-        Ok(text
-            .lines()
-            .filter_map(|line| {
-                let mut cols = line.splitn(3, '\t');
-                Some(RecoveryEntry {
-                    sha: cols.next()?.into(),
-                    selector: cols.next()?.into(),
-                    subject: cols.next()?.into(),
-                })
+        let mut rows = if skip == 0 {
+            self.kept_tips().await?
+        } else {
+            Vec::new()
+        };
+        rows.extend(text.lines().filter_map(|line| {
+            let mut cols = line.splitn(3, '\t');
+            Some(RecoveryEntry {
+                sha: cols.next()?.into(),
+                selector: cols.next()?.into(),
+                subject: cols.next()?.into(),
+                kept: false,
             })
-            .collect())
+        }));
+        Ok(rows)
     }
     async fn commit_sha(&self, revision: &str) -> Result<String> {
         Self::guard_ref(revision)?;
@@ -205,9 +311,17 @@ impl LocalGit {
                 "the plan must contain every previewed commit exactly once".into(),
             ));
         }
-        if plan.commits[0].action == RebaseAction::Squash {
+        if matches!(
+            plan.commits[0].action,
+            RebaseAction::Squash | RebaseAction::Fixup
+        ) {
             return Err(Error::Invalid(
                 "the first commit cannot squash into a previous commit".into(),
+            ));
+        }
+        if plan.commits.iter().all(|c| c.action == RebaseAction::Drop) {
+            return Err(Error::Invalid(
+                "the plan must keep at least one commit".into(),
             ));
         }
         // Only validated SHA/action pairs enter the todo, never editable subjects
@@ -229,6 +343,8 @@ impl LocalGit {
             ),
             ("GIT_EDITOR".into(), "true".into()),
         ];
+        self.keep_tips("rebase", &[("HEAD", &fresh.head_sha)])
+            .await?;
         let result = self
             .run_env(
                 &[
@@ -258,7 +374,7 @@ impl LocalGit {
         // changes — the only kind the reset touches). `stash create` can't
         // snapshot an unmerged index, hence the conflict-free case only.
         if self.conflicted_paths().await?.is_empty() {
-            self.stash_backup("otto: backup before rebase skip").await?;
+            self.stash_backup("rebase-skip").await?;
         }
         if let Err(e) = self
             .run_env(
@@ -569,6 +685,121 @@ mod tests {
         let local = LocalGit::new(dir.path());
         (dir, local)
     }
+    /// G-005: every verb that moves or deletes a ref keeps the old tip under
+    /// refs/otto/recovery/, Recovery lists it first, and 30-day-old ones go.
+    #[tokio::test]
+    async fn ref_moving_verbs_keep_the_old_tip() {
+        let (dir, local) = fixture();
+        let d = dir.path();
+        let kept = |kind: &str| -> Vec<String> {
+            git(
+                d,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    &format!("refs/otto/recovery/{kind}/"),
+                ],
+            )
+            .lines()
+            .map(str::to_string)
+            .collect()
+        };
+        git(
+            d,
+            &["update-ref", "refs/otto/recovery/reset/1000-HEAD", "HEAD"],
+        );
+        let head = git(d, &["rev-parse", "HEAD"]);
+        git(d, &["branch", "one"]);
+        git(d, &["branch", "two", "HEAD~1"]);
+        git(d, &["branch", "three", "HEAD~2"]);
+        git(d, &["tag", "v1", "HEAD~3"]);
+        local.delete_branch("one", true).await.unwrap();
+        assert_eq!(kept("branch-delete"), vec![head.clone()]);
+        let res = local
+            .delete_branches(&["two".into(), "three".into()], true)
+            .await;
+        assert!(res.iter().all(Result::is_ok));
+        assert_eq!(kept("branch-delete").len(), 3);
+        local.delete_tag("v1").await.unwrap();
+        assert_eq!(kept("tag-delete"), vec![git(d, &["rev-parse", "HEAD~3"])]);
+
+        local.reset_to("HEAD~1", "hard", None, None).await.unwrap();
+        assert_eq!(
+            kept("reset"),
+            vec![head.clone()],
+            "the 30-day-old one is gone"
+        );
+        let before_amend = git(d, &["rev-parse", "HEAD"]);
+        local
+            .commit_signed("amended", true, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(kept("amend"), vec![before_amend]);
+        let before_rebase = git(d, &["rev-parse", "HEAD"]);
+        local.rebase("HEAD~2", false).await.unwrap();
+        assert_eq!(kept("rebase"), vec![before_rebase]);
+
+        let rows = local.recovery_log(50, 0).await.unwrap();
+        assert!(rows[0].kept && rows[0].selector.starts_with("otto/recovery/"));
+        assert!(rows
+            .iter()
+            .any(|r| r.kept && r.subject.starts_with("v1 before tag delete")));
+        assert!(local
+            .recovery_log(50, 1)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.kept));
+    }
+
+    /// Review4 compat #2: two discards in the same second keep two backups
+    /// (the ref name carries the kept oid), and both names still parse for
+    /// Recovery and the 30-day pruning.
+    #[tokio::test]
+    async fn two_backups_in_one_second_are_both_kept() {
+        assert_eq!(
+            kept_parts("refs/otto/recovery/discard/1700.0123abcd-changes"),
+            Some(("discard", 1700, "changes"))
+        );
+        assert_eq!(
+            kept_parts("refs/otto/recovery/branch-delete/1700-feat-x"),
+            Some(("branch-delete", 1700, "feat-x"))
+        );
+        for _ in 0..20 {
+            let (dir, local) = fixture();
+            let d = dir.path();
+            let t0 = chrono::Utc::now().timestamp();
+            std::fs::write(d.join("file1"), "a\n").unwrap();
+            let a = local.stash_backup("hunk-discard").await.unwrap().unwrap();
+            std::fs::write(d.join("file1"), "b\n").unwrap();
+            let b = local.stash_backup("hunk-discard").await.unwrap().unwrap();
+            if chrono::Utc::now().timestamp() != t0 {
+                continue; // crossed a second: try again
+            }
+            let kept = git(
+                d,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    "refs/otto/recovery/hunk-discard/",
+                ],
+            );
+            let mut kept: Vec<&str> = kept.lines().collect();
+            kept.sort();
+            let mut want = vec![a.as_str(), b.as_str()];
+            want.sort();
+            assert_eq!(kept, want);
+            let rows = local.recovery_log(50, 0).await.unwrap();
+            let listed = rows
+                .iter()
+                .filter(|r| r.kept && r.subject.starts_with("changes before hunk discard"))
+                .count();
+            assert_eq!(listed, 2, "{rows:?}");
+            return;
+        }
+        panic!("never ran two backups within one second");
+    }
+
     /// S2-22: GET /bisect on a repo with no commits reports inactive.
     #[tokio::test]
     async fn bisect_state_on_unborn_head_is_inactive() {
@@ -604,6 +835,46 @@ mod tests {
         assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "4");
         assert!(local.start_interactive_rebase(plan).await.is_err());
         assert!(local.op_in_progress().await.is_none());
+    }
+    /// G-258: fixup folds a commit into the previous one keeping its message,
+    /// drop leaves one out; an all-drop or fixup-first plan is refused.
+    #[tokio::test]
+    async fn rebase_plan_fixes_up_and_drops() {
+        let (dir, local) = fixture();
+        let d = dir.path();
+        let mut plan = local.interactive_plan("HEAD~4").await.unwrap();
+        plan.commits[0].action = RebaseAction::Fixup;
+        assert!(local.start_interactive_rebase(plan.clone()).await.is_err());
+        for c in plan.commits.iter_mut() {
+            c.action = RebaseAction::Drop;
+        }
+        assert!(local.start_interactive_rebase(plan.clone()).await.is_err());
+        for c in plan.commits.iter_mut() {
+            c.action = RebaseAction::Pick;
+        }
+        plan.commits[1].action = RebaseAction::Drop; // commit 2
+        plan.commits[3].action = RebaseAction::Fixup; // commit 4 into 3
+        local.start_interactive_rebase(plan).await.unwrap();
+        assert_eq!(
+            git(d, &["log", "--format=%s", "HEAD~2..HEAD"]),
+            "test: commit 3\ntest: commit 1"
+        );
+        assert!(!d.join("file2").exists());
+        assert!(d.join("file4").exists());
+        assert!(local.op_in_progress().await.is_none());
+    }
+    #[tokio::test]
+    async fn rebase_plan_fixup_folds_a_commit_and_keeps_the_previous_message() {
+        let (dir, local) = fixture();
+        let mut plan = local.interactive_plan("HEAD~2").await.unwrap();
+        let kept = plan.commits[0].subject.clone();
+        plan.commits[1].action = RebaseAction::Fixup;
+        local.start_interactive_rebase(plan.clone()).await.unwrap();
+        assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "4");
+        assert_eq!(git(dir.path(), &["log", "-1", "--format=%B"]).trim(), kept);
+        let mut first = local.interactive_plan("HEAD~2").await.unwrap();
+        first.commits[0].action = RebaseAction::Fixup;
+        assert!(local.start_interactive_rebase(first).await.is_err());
     }
     #[tokio::test]
     async fn interactive_edit_can_continue_and_abort() {
@@ -786,13 +1057,13 @@ mod tests {
         local.start_interactive_rebase(plan).await.unwrap();
         std::fs::write(dir.path().join("file0"), "half-done edit").unwrap();
         local.skip_rebase().await.unwrap();
-        let stashes = local.stash_list().await.unwrap();
+        let kept = local.recovery_log(10, 0).await.unwrap();
         assert!(
-            stashes
-                .iter()
-                .any(|s| s.message.contains("otto: backup before rebase skip")),
-            "{stashes:?}"
+            kept.iter()
+                .any(|e| e.kept && e.subject.contains("before rebase skip")),
+            "{kept:?}"
         );
+        assert!(local.stash_list().await.unwrap().is_empty());
     }
     #[tokio::test]
     async fn bisect_counts_candidates_and_rejects_stale_marks() {

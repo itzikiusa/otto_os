@@ -115,9 +115,14 @@ pub struct FileChange {
     pub kind: String,
     pub staged: bool,
     pub unstaged: bool,
+    /// Git's two status letters, index then worktree (`git status
+    /// --porcelain=v2`: "AM", ".T" for a type change, "UD" deleted by them…).
+    /// Absent for untracked files and older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xy: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RepoStatusResp {
     pub branch: String,
     pub upstream: Option<String>,
@@ -140,6 +145,31 @@ pub struct RepoStatusResp {
     /// rows (tracked/staged/conflicted rows are never capped).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub untracked_truncated: bool,
+    /// Set on a WRITE's answer when the write succeeded but the status read
+    /// after it failed: the other fields are empty, not the repo's state —
+    /// keep the last status and re-read it. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_error: Option<String>,
+    /// On a discard's answer: the stash sha holding what was discarded
+    /// (`POST /stash {op:"apply", sha}` undoes it). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_stash: Option<String>,
+    /// Changed files on disk over 5 MiB, path → bytes (G-096): warned while
+    /// they can still be left out, before a commit holds them. Only the
+    /// first 2,000 changes are measured. Absent when there are none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub large_files: std::collections::BTreeMap<String, u64>,
+}
+
+/// `POST /repos/{id}/reset` (G-163): the status after the reset plus what
+/// its Undo needs — the HEAD before it and the recovery stash a hard reset
+/// saved the uncommitted changes to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResetResp {
+    pub status: RepoStatusResp,
+    pub old_head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,11 +192,33 @@ pub struct CommitInfo {
     pub refs: Vec<String>,
 }
 
+/// One commit's full record (`GET /repos/{id}/commits/{sha}`): the list rows
+/// (`CommitInfo`) carry only the subject.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CommitDetail {
+    pub sha: String,
+    pub subject: String,
+    /// The message after the subject line and its blank separator ("" if none).
+    pub body: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub author_date: DateTime<Utc>,
+    pub committer_name: String,
+    pub committer_email: String,
+    pub committer_date: DateTime<Utc>,
+    pub parents: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefBranch {
     pub name: String,
     pub is_current: bool,
     pub upstream: Option<String>,
+    /// A local branch's configured upstream no longer exists (deleted on the
+    /// remote and pruned, typically after its PR merged): `ahead`/`behind`
+    /// are then 0 without meaning "in sync". Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upstream_gone: bool,
     pub remote: bool,
     /// Commits relative to this local branch's upstream (zero without a live
     /// upstream, and for remote refs). Computed without checking out the branch.
@@ -194,6 +246,15 @@ pub struct RefBranch {
     /// responses that predate the field.
     #[serde(default)]
     pub sha: String,
+    /// Commit time of a local branch's tip (unix seconds): sorts branches by
+    /// recent work and shows their age (G-191). 0 for remote refs and older
+    /// responses.
+    #[serde(default)]
+    pub tip_time: i64,
+    /// Author of a local branch's tip commit. Empty for remote refs and older
+    /// responses.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tip_author: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,6 +383,9 @@ pub struct BranchDeleteResult {
     /// retry with `force` after the user agrees to drop those commits.
     #[serde(default)]
     pub needs_force: bool,
+    /// The deleted local branch's tip: recreating it there undoes the delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -433,6 +497,19 @@ pub struct DiffLine {
     pub content: String,
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
+    /// This line's ending, set only on a removed line and the added line
+    /// paired with it when their endings differ (a CRLF↔LF conversion would
+    /// otherwise read as identical lines removed and re-added).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eol: Option<Eol>,
+}
+
+/// A line ending (`DiffLine.eol`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Eol {
+    Crlf,
+    Lf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -524,6 +601,10 @@ pub struct CommitReq {
     /// default per commit without writing config.
     #[serde(default)]
     pub sign: Option<bool>,
+    /// Commit even though the staged changes hold a potential secret (the
+    /// person chose "Commit anyway"); absent, that is a 409 (G-007).
+    #[serde(default)]
+    pub allow_secrets: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -581,6 +662,10 @@ pub struct MergeBranchReq {
 pub struct MergePreviewReq {
     pub source: String,
     pub target: String,
+    /// Merge base to use instead of the computed one: `<sha>^` with
+    /// `source = <sha>` predicts a cherry-pick of that commit (G-164).
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 /// Result of a merge dry-run.
@@ -594,6 +679,10 @@ pub struct MergePreview {
     /// True if the merge would be a no-op (source already in target).
     #[serde(default)]
     pub up_to_date: bool,
+    /// Set when the dry-run could not tell (git's reason): `conflicts: false`
+    /// then means "unknown", never "merges cleanly". Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
 }
 
 /// Outcome of a local merge or merge-completion. Conflicts are a NORMAL 200
@@ -636,6 +725,24 @@ pub struct MergeConflictStatus {
     pub ours: Option<String>,
     #[serde(default)]
     pub conflicted_files: Vec<String>,
+    /// Where a paused rebase is (G-253); absent for other operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<OpStep>,
+}
+
+/// A paused rebase's position: commit `index` of `total` (commit commands
+/// only; `exec` / `break` lines are not counted) and why it stopped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpStep {
+    pub index: u32,
+    pub total: u32,
+    /// The commit being replayed, when git recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// "conflict" | "edit" (a planned `edit` stop) | "stop" (break, exec, …).
+    pub reason: String,
 }
 
 /// One segment of a conflicted file: either shared context or a conflict region
@@ -669,6 +776,19 @@ pub struct ConflictFile {
     pub path: String,
     pub is_binary: bool,
     pub segments: Vec<ConflictSegment>,
+    /// The three sides as git's index holds them (stage 1 base, 2 ours,
+    /// 3 theirs), independent of the markers in the working file (G-254).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stages: Option<ConflictStages>,
+}
+
+/// One conflicted path's index stages as text. A side is `None` when that
+/// stage is absent (added/deleted on one side), binary or over 1 MiB.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ConflictStages {
+    pub base: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
 }
 
 /// `POST /repos/{id}/conflict/resolve` — resolve one conflicted file and stage
@@ -1044,7 +1164,7 @@ pub struct TestGitAccountReq {
 
 /// Result of a git-account connection test. Auth/provider failures come back
 /// as `ok: false` + `error` (HTTP 200) so the form can render them inline.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GitAccountTestResp {
     pub ok: bool,
     /// Login the provider authenticated us as (when `ok`).
@@ -1056,6 +1176,10 @@ pub struct GitAccountTestResp {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// Set when `ok` but the scopes show the token cannot write (no `repo`
+    /// on a classic GitHub token, no `api` on GitLab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// `POST /repos/{id}/prs/{number}/request-changes`
@@ -1162,6 +1286,10 @@ pub struct NewPrCommentReq {
     /// (GitHub); ignored by forges that don't need it.
     #[serde(default)]
     pub commit_id: Option<String>,
+    /// A renamed file's origin path (default `path`). GitLab matches an
+    /// inline note by the (old_path, new_path) pair.
+    #[serde(default)]
+    pub old_path: Option<String>,
 }
 
 /// `PATCH /repos/{id}/prs/{number}/comments/{cid}` — replace a comment's
@@ -1185,6 +1313,24 @@ pub enum MergeStrategy {
     Merge,
     Squash,
     Rebase,
+}
+
+/// `POST /repos/{id}/prs/{number}/approve?expected_head_sha=` — the head the
+/// reviewer read; a head pushed since is refused (see `approve_pinned`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApprovePrQuery {
+    #[serde(default)]
+    pub expected_head_sha: Option<String>,
+}
+
+impl ApprovePrQuery {
+    /// The pin, trimmed; blank ⇒ unpinned.
+    pub fn head(&self) -> Option<&str> {
+        self.expected_head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

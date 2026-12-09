@@ -71,6 +71,7 @@
     "otto_db_object",
     "otto_db_query",
     "otto_db_schema",
+    "otto_db_schema_summary",
     "otto_delete_personal_agent",
     "otto_delete_scheduled_task",
     "otto_delete_voice_clip",
@@ -172,6 +173,7 @@
     "otto_routine_delete",
     "otto_routine_list",
     "otto_routine_update",
+    "otto_run_flow_api_check",
     "otto_run_goal_loop",
     "otto_run_personal_agent",
     "otto_run_scheduled_task",
@@ -217,6 +219,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_check",
     "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_personal_agent",
@@ -270,6 +273,7 @@
     "otto_db_object",
     "otto_db_query",
     "otto_db_schema",
+    "otto_db_schema_summary",
     "otto_delete_scheduled_task",
     "otto_design_assist",
     "otto_design_link",
@@ -329,6 +333,7 @@
     "otto_rollback_improvement_edit",
     "otto_room_post",
     "otto_room_read",
+    "otto_run_flow_api_check",
     "otto_run_scheduled_task",
     "otto_run_self_improvement",
     "otto_run_workflow",
@@ -351,6 +356,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_check",
     "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_pr",
@@ -442,6 +448,7 @@
     "otto_db_object",
     "otto_db_query",
     "otto_db_schema",
+    "otto_db_schema_summary",
     "otto_delete_personal_agent",
     "otto_delete_scheduled_task",
     "otto_delete_voice_clip",
@@ -543,6 +550,7 @@
     "otto_routine_delete",
     "otto_routine_list",
     "otto_routine_update",
+    "otto_run_flow_api_check",
     "otto_run_goal_loop",
     "otto_run_personal_agent",
     "otto_run_scheduled_task",
@@ -588,6 +596,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_check",
     "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_personal_agent",
@@ -633,6 +642,7 @@
     "otto_create_pr",
     "otto_create_production",
     "otto_create_scheduled_task",
+    "otto_db_schema_summary",
     "otto_delete_personal_agent",
     "otto_delete_scheduled_task",
     "otto_delete_voice_clip",
@@ -700,6 +710,7 @@
     "otto_request_secret",
     "otto_revert_production",
     "otto_rollback_improvement_edit",
+    "otto_run_flow_api_check",
     "otto_run_goal_loop",
     "otto_run_personal_agent",
     "otto_run_scheduled_task",
@@ -735,6 +746,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_check",
     "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_personal_agent",
@@ -779,6 +791,7 @@
     "otto_db_object",
     "otto_db_query",
     "otto_db_schema",
+    "otto_db_schema_summary",
     "otto_delete_scheduled_task",
     "otto_design_assist",
     "otto_design_link",
@@ -838,6 +851,7 @@
     "otto_rollback_improvement_edit",
     "otto_room_post",
     "otto_room_read",
+    "otto_run_flow_api_check",
     "otto_run_scheduled_task",
     "otto_run_self_improvement",
     "otto_run_workflow",
@@ -860,6 +874,7 @@
     "otto_transition_issue",
     "otto_ui_request_control",
     "otto_update_confluence_page",
+    "otto_update_flow_check",
     "otto_update_flow_task",
     "otto_update_issue",
     "otto_update_pr",
@@ -897,7 +912,7 @@
       "properties": {
         "connection_id": {
           "type": "string",
-          "description": "Otto connection id or name (otto_list_connections)."
+          "description": "Connection id or name."
         },
         "path": {
           "type": "string",
@@ -918,7 +933,7 @@
       "properties": {
         "connection_id": {
           "type": "string",
-          "description": "Otto connection id or name (otto_list_connections)."
+          "description": "Connection id or name."
         },
         "path": {
           "type": "string",
@@ -935,7 +950,7 @@
       "properties": {
         "connection_id": {
           "type": "string",
-          "description": "Otto connection id or name (otto_list_connections)."
+          "description": "Connection id or name."
         },
         "statement": {
           "type": "string",
@@ -2143,8 +2158,7 @@
           "description": "Pull request number (otto_list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         }
       }
     },
@@ -2163,8 +2177,7 @@
           "description": "Pull request number (otto_list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         },
         "body": {
           "type": "string",
@@ -2177,6 +2190,19 @@
         "line": {
           "type": "integer",
           "description": "1-indexed line in `path` to anchor to."
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "old",
+            "new"
+          ]
+        },
+        "old_line": {
+          "type": "integer"
+        },
+        "commit_id": {
+          "type": "string"
         },
         "in_reply_to": {
           "type": "string",
@@ -2951,6 +2977,21 @@
         }
       }
     },
+    "otto_db_schema_summary": {
+      "type": "object",
+      "required": [
+        "connection_id"
+      ],
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "description": "Connection id or name (otto.list_connections)."
+        },
+        "node": {
+          "type": "string"
+        }
+      }
+    },
     "otto_query_db": {
       "type": "object",
       "required": [
@@ -3211,8 +3252,7 @@
           "description": "Pull request number (otto.list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         },
         "title": {
           "type": "string",
@@ -3262,8 +3302,7 @@
           "description": "Pull request number (otto.list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         }
       }
     },
@@ -3279,8 +3318,7 @@
           "description": "Pull request number (otto.list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         },
         "summary": {
           "type": "boolean",
@@ -3312,8 +3350,7 @@
           "description": "Pull request number (otto.list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         },
         "strategy": {
           "type": "string",
@@ -3325,6 +3362,9 @@
         },
         "delete_source_branch": {
           "type": "boolean"
+        },
+        "expected_head_sha": {
+          "type": "string"
         }
       }
     },
@@ -5379,6 +5419,99 @@
         }
       }
     },
+    "otto_update_flow_check": {
+      "type": "object",
+      "required": [
+        "run_id"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string",
+          "description": "Workspace constraint. Required for workspace-pinned MCP tokens."
+        },
+        "check_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "command",
+            "api",
+            "ui",
+            "metric",
+            "inspect",
+            "human"
+          ]
+        },
+        "priority": {
+          "type": "string",
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "how": {
+          "type": "string"
+        },
+        "expect": {
+          "type": "string"
+        },
+        "metric": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "method": {
+          "type": "string"
+        },
+        "requests": {
+          "type": "array"
+        },
+        "task_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "not_relevant",
+            "pending"
+          ]
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "fix",
+            "skip",
+            "not_relevant",
+            "passed",
+            "fails"
+          ]
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
     "otto_report_flow_finding": {
       "type": "object",
       "required": [
@@ -5501,6 +5634,21 @@
             "null"
           ],
           "description": "Required for deduped status. Must be a primary finding in this run."
+        }
+      }
+    },
+    "otto_run_flow_api_check": {
+      "type": "object",
+      "required": [
+        "check_id",
+        "base_url"
+      ],
+      "properties": {
+        "check_id": {
+          "type": "string"
+        },
+        "base_url": {
+          "type": "string"
         }
       }
     },

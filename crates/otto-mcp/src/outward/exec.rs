@@ -76,7 +76,7 @@ pub fn call_timeout(tool: &str, args: &Value) -> Duration {
                 .min(60_000);
             ms / 1000 + 15
         }
-        "api_run_automation" => 180,
+        "api_run_automation" | "run_flow_api_check" => 180,
         // The statement's own engine deadline (`QUERY_DB_TIMEOUT_MS`) + margin.
         "query_db" => QUERY_DB_TIMEOUT_MS / 1000 + 15,
         "k8s_logs" | "k8s_action" | "aws_athena_query" | "aws_athena_get_query" => 75,
@@ -564,6 +564,16 @@ const ISSUE_TOOLS: &[&str] = &[
     "update_issue",
     "transition_issue",
 ];
+
+/// `db_schema_summary`: the connection's schema as markdown.
+fn db_schema_call(args: &Value) -> Result<SelfCall, Error> {
+    let conn = arg_str(args, "connection_id")?;
+    let query = opt_query(args, &[("node", "node")]);
+    Ok(SelfCall::get(format!(
+        "/api/v1/connections/{}/db/schema-context?{query}",
+        seg(&conn)
+    )))
+}
 
 /// The two DB query tools' self-calls: `write = false` for
 /// `query_db_readonly`, `true` for the approval-gated `query_db`.
@@ -1222,6 +1232,23 @@ fn close_session_call(args: &Value) -> Result<SelfCall, Error> {
 /// the daemon's own REST API. Pure: no I/O, no token — every tool reuses its
 /// endpoint's native RBAC when the call is later executed as the user. `ask_human_approval`
 /// is handled earlier (in `execute_otto_tool`) and never reaches here.
+fn code_search_call(args: &Value) -> Result<SelfCall, Error> {
+    let ws = arg_str(args, "workspace_id")?;
+    let q = arg_str(args, "query")?;
+    let mut path = format!(
+        "/api/v1/workspaces/{}/mcp/code-search?q={}",
+        seg(&ws),
+        seg(&q)
+    );
+    if let Some(p) = args.get("path").and_then(Value::as_str) {
+        path.push_str(&format!("&path={}", seg(p)));
+    }
+    if let Some(m) = args.get("max_results").and_then(u64_lenient) {
+        path.push_str(&format!("&max={m}"));
+    }
+    Ok(SelfCall::get(path))
+}
+
 pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
     if let Some(call) = super::flows::route_for(tool, args) {
         return call;
@@ -1234,22 +1261,7 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
     }
     Ok(match tool {
         // ---- Code & context ----
-        "search_codebase" => {
-            let ws = arg_str(args, "workspace_id")?;
-            let q = arg_str(args, "query")?;
-            let mut path = format!(
-                "/api/v1/workspaces/{}/mcp/code-search?q={}",
-                seg(&ws),
-                seg(&q)
-            );
-            if let Some(p) = args.get("path").and_then(Value::as_str) {
-                path.push_str(&format!("&path={}", seg(p)));
-            }
-            if let Some(m) = args.get("max_results").and_then(u64_lenient) {
-                path.push_str(&format!("&max={m}"));
-            }
-            SelfCall::get(path)
-        }
+        "search_codebase" => code_search_call(args)?,
         "get_context_packet" => {
             let ws = arg_str(args, "workspace_id")?;
             SelfCall::post(
@@ -1260,6 +1272,7 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
         // ---- Database ----
         "query_db_readonly" => db_query_call(args, false)?,
         "query_db" => db_query_call(args, true)?,
+        "db_schema_summary" => db_schema_call(args)?,
         "list_connections" => {
             let ws = arg_str(args, "workspace_id")?;
             SelfCall::get(format!("/api/v1/workspaces/{}/connections", seg(&ws)))
@@ -1495,6 +1508,9 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
             if let Some(d) = args.get("delete_source_branch").and_then(Value::as_bool) {
                 body["delete_source_branch"] = json!(d);
             }
+            if let Some(sha) = args.get("expected_head_sha").and_then(Value::as_str) {
+                body["expected_head_sha"] = json!(sha);
+            }
             SelfCall::post(
                 format!("/api/v1/repos/{}/prs/{}/merge", seg(&repo), n),
                 body,
@@ -1530,6 +1546,9 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 "path": args.get("path").and_then(Value::as_str),
                 "line": args.get("line").and_then(u64_lenient),
                 "in_reply_to": args.get("in_reply_to").and_then(Value::as_str),
+                "side": args.get("side").and_then(Value::as_str),
+                "old_line": args.get("old_line").and_then(u64_lenient),
+                "commit_id": args.get("commit_id").and_then(Value::as_str),
             });
             SelfCall::post(
                 format!("/api/v1/repos/{}/prs/{}/comments", seg(&repo), n),

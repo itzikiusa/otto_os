@@ -102,6 +102,7 @@ impl Driver for MysqlDriver {
             default_port: 3306,
             schema_levels: vec!["Database".into(), "Table".into(), "Column".into()],
             query_language: "sql".into(),
+            no_backslash_escapes: None,
         }
     }
 
@@ -289,19 +290,30 @@ impl Driver for MysqlDriver {
              WHERE LOWER(CAST(table_name AS CHAR)) LIKE LOWER(?) \
              AND table_schema NOT IN ('information_schema','performance_schema','mysql','sys')",
         );
-        if !req.all_schemas() {
+        // A typed `db.name` names its database, so it searches past the scope.
+        let (schema_pattern, pattern) = super::sql_common::search_patterns(&req.q);
+        let scoped = !req.all_schemas() && schema_pattern.is_none();
+        if scoped {
             sql.push_str(" AND table_schema = ?");
         }
-        sql.push_str(" ORDER BY table_schema, table_name LIMIT ?");
-        let pattern = format!("%{}%", req.q);
+        if schema_pattern.is_some() {
+            sql.push_str(" AND LOWER(CAST(table_schema AS CHAR)) LIKE LOWER(?)");
+        }
+        // Relevance (C-316): names that start with the term, then the shortest
+        // (an exact match first), so the cap keeps the best hits.
+        sql.push_str(
+            " ORDER BY LOWER(CAST(table_name AS CHAR)) LIKE LOWER(?) DESC, \
+             CHAR_LENGTH(table_name), table_name, table_schema LIMIT ?",
+        );
         let q = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&pattern);
-        let q = if req.all_schemas() {
-            q
-        } else {
-            q.bind(req.schema.clone().unwrap_or_default())
+        let q = match schema_pattern {
+            Some(p) => q.bind(p),
+            None if scoped => q.bind(req.schema.clone().unwrap_or_default()),
+            None => q,
         };
         let rows = q
+            .bind(&pattern[1..])
             .bind((limit + 1) as i64)
             .fetch_all(&pool)
             .await
@@ -810,6 +822,7 @@ impl Driver for MysqlDriver {
         // if a timeout, cancellation, unread-row truncation, or session-state
         // mutation actually happens.
         let retire = local_infile;
+        let timed_out = std::sync::atomic::AtomicBool::new(false);
         let execution = async {
             if cfg
                 .params
@@ -854,6 +867,7 @@ impl Driver for MysqlDriver {
                 token,
                 retire,
                 local_infile,
+                &timed_out,
             )
             .await
         };
@@ -864,10 +878,30 @@ impl Driver for MysqlDriver {
                 _ = tokio::time::sleep(timeout) => {
                     // Keep the execution alive (and its session checked out)
                     // while cancelling, so KILL cannot target a reused session.
+                    timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
                     if let Some(handle) = token.handle() {
                         self.cancel(cfg, &handle).await?;
                     }
-                    Err(types::upstream("mysql query timed out"))
+                    // C-086: the killed statement returns through the script's
+                    // error path, so a batch still reports what already ran.
+                    match tokio::time::timeout(CANCEL_TIMEOUT, &mut execution).await {
+                        Ok(Ok(mut result)) if !result.more_results.is_empty() => {
+                            let note = format!(
+                                "timed out after {} s; later statements were not run",
+                                timeout.as_secs_f64()
+                            );
+                            // A killed SLEEP returns normally, so the interrupted
+                            // statement is not always an errored entry.
+                            match result.more_results.last_mut().filter(|r| r.errored) {
+                                Some(last) => last.message = Some(note),
+                                None => result
+                                    .more_results
+                                    .push(types::errored_batch_entry(String::new(), note)),
+                            }
+                            Ok(result)
+                        }
+                        _ => Err(types::upstream("mysql query timed out")),
+                    }
                 }
             }
         } else {
@@ -2130,6 +2164,10 @@ async fn build_pool(cfg: &ResolvedConfig) -> Result<sqlx::MySqlPool> {
                     }
                     ConnectSetupMode::None => {}
                 }
+                // Neither setup statement applies here: autocommit on its own.
+                if ConnectSetupMode::load(&setup_mode) == ConnectSetupMode::None {
+                    let _ = sqlx::raw_sql(AUTOCOMMIT_SQL).execute(&mut *conn).await;
+                }
                 Ok(())
             })
         })
@@ -2185,11 +2223,18 @@ fn escape_mysql_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "''")
 }
 
+/// Every setup statement also forces `autocommit = 1` (C-007): on a server
+/// whose default is `autocommit=0` a plain `UPDATE` otherwise opened a
+/// transaction nobody committed, and the pooled session kept its locks until
+/// the idle close rolled the change back. Connect time only, never on
+/// checkout (that could commit a user's open transaction).
+const AUTOCOMMIT_SQL: &str = "SET autocommit = 1";
+
 fn connect_setup_sql(tz: &str) -> String {
     // Versioned comment: MySQL 8.0+ sets both variables in 1 RTT; MySQL < 8.0
     // skips the comment and sets `time_zone` in 1 RTT without failing.
     format!(
-        "SET time_zone = '{}' /*!80000 , SESSION information_schema_stats_expiry = 86400 */",
+        "{AUTOCOMMIT_SQL}, time_zone = '{}' /*!80000 , SESSION information_schema_stats_expiry = 86400 */",
         escape_mysql_str(tz)
     )
 }
@@ -2198,8 +2243,8 @@ fn connect_setup_sql(tz: &str) -> String {
 /// failed (MySQL applies a multi-assignment `SET` all-or-nothing).
 fn connect_setup_fallback_sql(tz: &str) -> [String; 2] {
     [
-        format!("SET time_zone = '{}'", escape_mysql_str(tz)),
-        "SET SESSION information_schema_stats_expiry = 86400".to_string(),
+        format!("{AUTOCOMMIT_SQL}, time_zone = '{}'", escape_mysql_str(tz)),
+        format!("{AUTOCOMMIT_SQL}, SESSION information_schema_stats_expiry = 86400"),
     ]
 }
 
@@ -2502,6 +2547,12 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Whether a `@@sql_mode` value turns backslash escapes off (C-269).
+pub fn sql_mode_has_no_backslash_escapes(mode: &str) -> bool {
+    mode.split(',')
+        .any(|m| m.trim().eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"))
+}
+
 /// Execute on one physical session, parsing each next statement using the
 /// server's current SQL mode. SET/CALL/EXECUTE may change escaping mid-batch.
 #[allow(clippy::too_many_arguments)]
@@ -2514,6 +2565,7 @@ async fn run_script(
     token: &CancelToken,
     retire: bool,
     local_infile_authorized: bool,
+    timed_out: &std::sync::atomic::AtomicBool,
 ) -> Result<QueryResult> {
     let mut conn = SessionGuard::new(acquire_scoped(pool, active_db, Some(token)).await?);
     let mut dirty = retire;
@@ -2529,6 +2581,11 @@ async fn run_script(
     let mut results = Vec::new();
     let mut budget = types::ByteBudget::default();
     while let Some(stmt) = statement.take() {
+        // The deadline passed: run nothing more (C-086).
+        if timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+            dirty = true;
+            break;
+        }
         if types::sql_leaves_session_state(&stmt) {
             dirty = true;
         }
@@ -2576,17 +2633,19 @@ async fn run_script(
                     result.auto_limited = auto_limited;
                     return Ok(result);
                 }
-                result.statement = Some(types::statement_preview(&stmt));
+                types::label_batch_entry(&mut result, &stmt);
                 let failed = result.errored || result.more_results.iter().any(|r| r.errored);
                 let trailing = std::mem::take(&mut result.more_results);
                 results.push(result);
                 results.extend(trailing.into_iter().map(|mut result| {
-                    result.statement = Some(types::statement_preview(&stmt));
+                    types::label_batch_entry(&mut result, &stmt);
                     result
                 }));
                 if failed {
                     dirty = true;
-                    break;
+                    if !req.continue_on_error {
+                        break;
+                    }
                 }
             }
             Err(error) => {
@@ -2598,7 +2657,9 @@ async fn run_script(
                     types::statement_preview(&stmt),
                     error.to_string(),
                 ));
-                break;
+                if !req.continue_on_error {
+                    break;
+                }
             }
         }
         statement = scanner
@@ -3640,7 +3701,7 @@ async fn governed_read(
         if single {
             result.auto_limited = limited.limited.then_some(max_rows as u64)
         } else {
-            result.statement = Some(types::statement_preview(&span.text));
+            types::label_batch_entry(&mut result, &span.text);
         }
         results.push(result);
     }
@@ -3662,6 +3723,18 @@ async fn governed_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_mode_flag_is_read_from_the_mode_list() {
+        assert!(sql_mode_has_no_backslash_escapes(
+            "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES"
+        ));
+        assert!(sql_mode_has_no_backslash_escapes("no_backslash_escapes"));
+        assert!(!sql_mode_has_no_backslash_escapes(
+            "STRICT_TRANS_TABLES,ANSI_QUOTES"
+        ));
+        assert!(!sql_mode_has_no_backslash_escapes(""));
+    }
 
     #[test]
     fn local_infile_detection_and_filename_escaping() {
@@ -3895,7 +3968,7 @@ mod cache_isolation_tests {
         let sql = connect_setup_sql("Europe/O'X");
         assert_eq!(
             sql,
-            "SET time_zone = 'Europe/O''X' /*!80000 , SESSION information_schema_stats_expiry = 86400 */"
+            "SET autocommit = 1, time_zone = 'Europe/O''X' /*!80000 , SESSION information_schema_stats_expiry = 86400 */"
         );
         assert_eq!(sql.matches("SET ").count(), 1, "{sql}");
         assert!(
@@ -3903,8 +3976,11 @@ mod cache_isolation_tests {
             "one statement, no multi-statement batch"
         );
         let [tz, stats] = connect_setup_fallback_sql("+00:00");
-        assert_eq!(tz, "SET time_zone = '+00:00'");
-        assert!(stats.contains("information_schema_stats_expiry"));
+        assert_eq!(tz, "SET autocommit = 1, time_zone = '+00:00'");
+        assert_eq!(
+            stats,
+            "SET autocommit = 1, SESSION information_schema_stats_expiry = 86400"
+        );
 
         let slot = std::sync::atomic::AtomicU8::new(ConnectSetupMode::Combined as u8);
         assert_eq!(ConnectSetupMode::load(&slot), ConnectSetupMode::Combined);
@@ -3993,11 +4069,13 @@ mod cache_isolation_tests {
         // cannot break out of the quoted literal via `\'`.
         let sql = connect_setup_sql(r"UTC\', @@session.sql_mode='' -- ");
         assert!(
-            sql.starts_with(r"SET time_zone = 'UTC\\'', @@session.sql_mode='''' -- ' "),
+            sql.starts_with(
+                r"SET autocommit = 1, time_zone = 'UTC\\'', @@session.sql_mode='''' -- ' "
+            ),
             "{sql}"
         );
         let fb = connect_setup_fallback_sql(r"UTC\'");
-        assert_eq!(fb[0], r"SET time_zone = 'UTC\\'''");
+        assert_eq!(fb[0], r"SET autocommit = 1, time_zone = 'UTC\\'''");
 
         // Config resolver additionally allowlists valid timezone characters.
         let mut cfg = ResolvedConfig {

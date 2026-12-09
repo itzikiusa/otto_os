@@ -20,6 +20,9 @@ pub struct SavedQuery {
     pub statement: String,
     pub created_by: Id,
     pub created_at: DateTime<Utc>,
+    /// The visual builder's canvas (opaque to the daemon); None = a text query.
+    #[serde(default)]
+    pub builder: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +44,10 @@ pub struct HistoryEntry {
     /// The full text comes from [`DbExplorerRepo::get_history`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement_len: Option<i64>,
+    /// What ran it: `agent`, `import`, `export` or `multirun`; absent
+    /// for the person's own run in the editor and for rows before 0261.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// How much of each statement a history LIST returns. An import or a pasted
@@ -49,10 +56,39 @@ pub struct HistoryEntry {
 /// change); only the list payload is a preview.
 pub const HISTORY_PREVIEW_CHARS: i64 = 16 * 1024;
 
+/// History rows kept per connection and user; older rows are deleted on insert.
+const HISTORY_KEEP: i64 = if cfg!(test) { 10 } else { 5000 };
+
+/// Credential literals that must not reach history: MySQL `IDENTIFIED [WITH
+/// plugin] BY '…'` and `SET PASSWORD [FOR u] = '…'`, Postgres `PASSWORD '…'`,
+/// Redis `AUTH …` and `CONFIG SET requirepass|masterauth …`. A plain
+/// `password` column or `WHERE password = '…'` is left alone.
+fn redact_credentials(statement: &str) -> std::borrow::Cow<'_, str> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static SQL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)(\bIDENTIFIED\s+(?:WITH\s+\S+\s+)?BY\s*|\bSET\s+PASSWORD(?:\s+FOR\s+\S+)?\s*=\s*|\bPASSWORD\s+)(?:'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.)*")"#,
+        )
+        .expect("valid regex")
+    });
+    static REDIS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?im)^([ \t]*(?:AUTH|CONFIG[ \t]+SET[ \t]+(?:requirepass|masterauth))[ \t]+)\S.*$",
+        )
+        .expect("valid regex")
+    });
+    let sql = SQL.replace_all(statement, "${1}'***'");
+    if !REDIS.is_match(&sql) {
+        return sql;
+    }
+    std::borrow::Cow::Owned(REDIS.replace_all(&sql, "${1}***").into_owned())
+}
+
 /// Column list for history LIST queries: the statement is clipped in SQL so the
 /// full text never leaves SQLite.
 const HISTORY_LIST_COLS: &str = "id, connection_id, ok, duration_ms, row_count, error, user_id, \
-     created_at, substr(statement, 1, 16384) AS statement, length(statement) AS statement_len";
+     origin, created_at, substr(statement, 1, 16384) AS statement, length(statement) AS statement_len";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Dashboard {
@@ -93,6 +129,7 @@ pub struct NewSavedQuery {
     pub name: String,
     pub statement: String,
     pub created_by: Id,
+    pub builder: Option<Value>,
 }
 
 pub struct NewWidget {
@@ -123,6 +160,9 @@ fn row_to_saved(r: &sqlx::sqlite::SqliteRow) -> Result<SavedQuery> {
         statement: r.get("statement"),
         created_by: r.get("created_by"),
         created_at: ts(&r.get::<String, _>("created_at"))?,
+        builder: r
+            .get::<Option<String>, _>("builder_json")
+            .and_then(|s| json(&s).ok()),
     })
 }
 
@@ -136,6 +176,7 @@ fn row_to_history(r: &sqlx::sqlite::SqliteRow) -> Result<HistoryEntry> {
         row_count: r.get("row_count"),
         error: r.get("error"),
         user_id: r.get("user_id"),
+        origin: r.get("origin"),
         created_at: ts(&r.get::<String, _>("created_at"))?,
         // Only list queries select `statement_len`; set it only when clipped.
         statement_len: r
@@ -188,8 +229,8 @@ impl DbExplorerRepo {
         let now = fmt(Utc::now());
         sqlx::query(
             "INSERT INTO db_saved_queries (id, workspace_id, connection_id, name, statement,
-                                           created_by, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                           created_by, created_at, builder_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&q.workspace_id)
@@ -198,6 +239,7 @@ impl DbExplorerRepo {
         .bind(&q.statement)
         .bind(&q.created_by)
         .bind(&now)
+        .bind(q.builder.as_ref().map(Value::to_string))
         .execute(&self.pool)
         .await
         .map_err(dberr("create saved query"))?;
@@ -213,23 +255,28 @@ impl DbExplorerRepo {
         row_to_saved(&row)
     }
 
-    /// Update a saved query's name and/or statement in place. `None` fields are
-    /// left unchanged (COALESCE keeps the stored value), so a rename and a
-    /// statement update can be sent independently. Returns the updated row.
+    /// Update a saved query's name, statement and/or builder doc in place.
+    /// `None` fields are left unchanged (COALESCE keeps the stored value), so a
+    /// rename and a statement update can be sent independently. A kept doc
+    /// that no longer matches the statement is ignored by the UI. Returns the
+    /// updated row.
     pub async fn update_saved(
         &self,
         id: &Id,
         name: Option<&str>,
         statement: Option<&str>,
+        builder: Option<&Value>,
     ) -> Result<SavedQuery> {
         sqlx::query(
             "UPDATE db_saved_queries
                 SET name = COALESCE(?, name),
-                    statement = COALESCE(?, statement)
+                    statement = COALESCE(?, statement),
+                    builder_json = COALESCE(?, builder_json)
               WHERE id = ?",
         )
         .bind(name)
         .bind(statement)
+        .bind(builder.map(Value::to_string))
         .bind(id)
         .execute(&self.pool)
         .await
@@ -260,26 +307,41 @@ impl DbExplorerRepo {
         duration_ms: i64,
         row_count: i64,
         error: Option<&str>,
+        origin: Option<&str>,
     ) -> Result<()> {
         let id = new_id();
         let now = fmt(Utc::now());
         sqlx::query(
             "INSERT INTO db_query_history (id, connection_id, user_id, statement, ok, duration_ms,
-                                           row_count, error, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                           row_count, error, origin, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(connection_id)
         .bind(user_id)
-        .bind(statement)
+        .bind(redact_credentials(statement).as_ref())
         .bind(i64::from(ok))
         .bind(duration_ms)
         .bind(row_count)
         .bind(error)
+        .bind(origin)
         .bind(&now)
         .execute(&self.pool)
         .await
         .map_err(dberr("add history"))?;
+        // Retention (C-092): keep the newest HISTORY_KEEP rows per connection
+        // and user (the 0154 index serves the scan).
+        sqlx::query(
+            "DELETE FROM db_query_history WHERE id IN (
+                SELECT id FROM db_query_history WHERE connection_id = ? AND user_id = ?
+                ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
+        )
+        .bind(connection_id)
+        .bind(user_id)
+        .bind(HISTORY_KEEP)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("prune history"))?;
         Ok(())
     }
 
@@ -774,7 +836,7 @@ mod tests {
         let conn_id = seed_connection(&pool, &ws_id, &user_a).await;
 
         // A records a query.
-        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 10, 1, None)
+        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 10, 1, None, None)
             .await
             .unwrap();
 
@@ -801,10 +863,10 @@ mod tests {
         let ws_id = seed_workspace(&pool).await;
         let conn_id = seed_connection(&pool, &ws_id, &user_a).await;
 
-        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 5, 1, None)
+        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 5, 1, None, None)
             .await
             .unwrap();
-        repo.add_history(&conn_id, &user_b, "SELECT 2", true, 5, 1, None)
+        repo.add_history(&conn_id, &user_b, "SELECT 2", true, 5, 1, None, None)
             .await
             .unwrap();
 
@@ -827,15 +889,77 @@ mod tests {
         let ws_id = seed_workspace(&pool).await;
         let conn_id = seed_connection(&pool, &ws_id, &user_a).await;
 
-        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 5, 1, None)
+        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 5, 1, None, None)
             .await
             .unwrap();
-        repo.add_history(&conn_id, &user_b, "SELECT 2", true, 5, 1, None)
+        repo.add_history(&conn_id, &user_b, "SELECT 2", true, 5, 1, None, None)
             .await
             .unwrap();
 
         let all = repo.list_history(&conn_id, 100).await.unwrap();
         assert_eq!(all.len(), 2, "unfiltered view must return both entries");
+    }
+
+    #[test]
+    fn credentials_are_redacted_before_history() {
+        for (input, want) in [
+            (
+                "CREATE USER 'bob'@'%' IDENTIFIED BY 's3cr''et'",
+                "CREATE USER 'bob'@'%' IDENTIFIED BY '***'",
+            ),
+            (
+                "ALTER USER bob IDENTIFIED WITH caching_sha2_password BY \"pw\"",
+                "ALTER USER bob IDENTIFIED WITH caching_sha2_password BY '***'",
+            ),
+            (
+                "SET PASSWORD FOR 'bob'@'%' = 'pw'",
+                "SET PASSWORD FOR 'bob'@'%' = '***'",
+            ),
+            (
+                "ALTER ROLE bob WITH ENCRYPTED PASSWORD 'pw' VALID UNTIL 'infinity'",
+                "ALTER ROLE bob WITH ENCRYPTED PASSWORD '***' VALID UNTIL 'infinity'",
+            ),
+            ("AUTH default hunter2", "AUTH ***"),
+            ("GET k\nauth hunter2\nGET j", "GET k\nauth ***\nGET j"),
+            (
+                "CONFIG SET requirepass hunter2",
+                "CONFIG SET requirepass ***",
+            ),
+            (
+                "SELECT password FROM users WHERE password = 'x'",
+                "SELECT password FROM users WHERE password = 'x'",
+            ),
+            ("CONFIG SET maxmemory 1gb", "CONFIG SET maxmemory 1gb"),
+        ] {
+            assert_eq!(redact_credentials(input), want, "{input}");
+        }
+    }
+
+    /// C-092: history keeps the newest HISTORY_KEEP rows per connection and user.
+    #[tokio::test]
+    async fn history_keeps_the_newest_rows() {
+        let pool = mem_pool().await;
+        let repo = DbExplorerRepo::new(pool.clone());
+        let user = seed_user(&pool, "alice", false).await;
+        let ws_id = seed_workspace(&pool).await;
+        let conn_id = seed_connection(&pool, &ws_id, &user).await;
+        for i in 0..HISTORY_KEEP + 10 {
+            repo.add_history(
+                &conn_id,
+                &user,
+                &format!("SELECT {i}"),
+                true,
+                1,
+                1,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let all = repo.list_history(&conn_id, 100).await.unwrap();
+        assert_eq!(all.len() as i64, HISTORY_KEEP);
+        assert_eq!(all[0].statement, format!("SELECT {}", HISTORY_KEEP + 9));
     }
 
     /// `user_id` is stored in the row and visible via `list_history`.
@@ -848,11 +972,41 @@ mod tests {
         let ws_id = seed_workspace(&pool).await;
         let conn_id = seed_connection(&pool, &ws_id, &user_a).await;
 
-        repo.add_history(&conn_id, &user_a, "SELECT 42", true, 7, 1, None)
+        repo.add_history(&conn_id, &user_a, "SELECT 42", true, 7, 1, None, None)
             .await
             .unwrap();
+        repo.add_history(
+            &conn_id,
+            &user_a,
+            "AUTH hunter2",
+            true,
+            1,
+            0,
+            None,
+            Some("agent"),
+        )
+        .await
+        .unwrap();
+        // A row an older build wrote (no origin column in its INSERT).
+        sqlx::query(
+            "INSERT INTO db_query_history (id, connection_id, user_id, statement, ok, duration_ms,
+                                           row_count, created_at)
+             VALUES ('old', ?, ?, 'SELECT 0', 1, 1, 1, '2026-01-01T00:00:00Z')",
+        )
+        .bind(&conn_id)
+        .bind(&user_a)
+        .execute(&pool)
+        .await
+        .unwrap();
 
-        let all = repo.list_history(&conn_id, 100).await.unwrap();
+        let mut all = repo.list_history(&conn_id, 100).await.unwrap();
+        assert!(
+            all.iter()
+                .any(|e| e.statement == "AUTH ***" && e.origin.as_deref() == Some("agent")),
+            "a credential never reaches the history row; the origin is kept"
+        );
+        assert!(all.iter().any(|e| e.id == "old" && e.origin.is_none()));
+        all.retain(|e| e.statement == "SELECT 42");
         assert_eq!(all.len(), 1);
         assert_eq!(
             all[0].user_id.as_deref(),
@@ -872,10 +1026,10 @@ mod tests {
         let conn_id = seed_connection(&pool, &ws_id, &user_a).await;
 
         let big = format!("INSERT INTO t VALUES {}", "(1),".repeat(20_000));
-        repo.add_history(&conn_id, &user_a, &big, true, 7, 1, None)
+        repo.add_history(&conn_id, &user_a, &big, true, 7, 1, None, None)
             .await
             .unwrap();
-        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 7, 1, None)
+        repo.add_history(&conn_id, &user_a, "SELECT 1", true, 7, 1, None, None)
             .await
             .unwrap();
 
@@ -898,6 +1052,60 @@ mod tests {
         assert!(repo.get_history(&"missing".to_string()).await.is_err());
     }
 
+    /// C-489: the builder doc round-trips; a row the preceding build wrote
+    /// (no builder_json in its INSERT) reads as a text query; a statement-only
+    /// update keeps the doc (the UI ignores it once its sql differs).
+    #[tokio::test]
+    async fn saved_query_builder_doc_round_trips_and_old_rows_read_as_text() {
+        let pool = mem_pool().await;
+        let repo = DbExplorerRepo::new(pool.clone());
+        let user = seed_user(&pool, "alice", false).await;
+        let ws_id = seed_workspace(&pool).await;
+        let doc = serde_json::json!({ "v": 1, "sql": "SELECT 1", "tables": [{ "x": 40 }] });
+        let saved = repo
+            .create_saved(NewSavedQuery {
+                workspace_id: ws_id.clone(),
+                connection_id: None,
+                name: "visual".into(),
+                statement: "SELECT 1".into(),
+                created_by: user.clone(),
+                builder: Some(doc.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.get_saved(&saved.id).await.unwrap().builder,
+            Some(doc.clone())
+        );
+        let kept = repo
+            .update_saved(&saved.id, None, Some("SELECT 2"), None)
+            .await
+            .unwrap();
+        assert_eq!(kept.builder, Some(doc));
+        let doc2 = serde_json::json!({ "v": 1, "sql": "SELECT 3" });
+        let next = repo
+            .update_saved(&saved.id, None, Some("SELECT 3"), Some(&doc2))
+            .await
+            .unwrap();
+        assert_eq!(next.builder, Some(doc2));
+
+        // The preceding build's INSERT, verbatim.
+        sqlx::query(
+            "INSERT INTO db_saved_queries (id, workspace_id, connection_id, name, statement,
+                                           created_by, created_at)
+             VALUES ('old', ?, NULL, 'old', 'SELECT 9', ?, ?)",
+        )
+        .bind(&ws_id)
+        .bind(&user)
+        .bind(fmt(Utc::now()))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let old = repo.get_saved(&"old".to_string()).await.unwrap();
+        assert_eq!(old.builder, None);
+        assert!(serde_json::to_value(&old).unwrap()["builder"].is_null());
+    }
+
     // ── Saved-query isolation (#L12) ─────────────────────────────────────────
 
     /// A's saved query is invisible to B's per-user list.
@@ -917,6 +1125,7 @@ mod tests {
             name: "A query".into(),
             statement: "SELECT * FROM a".into(),
             created_by: user_a.clone(),
+            builder: None,
         })
         .await
         .unwrap();
@@ -944,13 +1153,14 @@ mod tests {
                 name: "orig".into(),
                 statement: "SELECT 1".into(),
                 created_by: user.clone(),
+                builder: None,
             })
             .await
             .unwrap();
 
         // Rename only — statement unchanged.
         let renamed = repo
-            .update_saved(&saved.id, Some("renamed"), None)
+            .update_saved(&saved.id, Some("renamed"), None, None)
             .await
             .unwrap();
         assert_eq!(renamed.name, "renamed");
@@ -958,7 +1168,7 @@ mod tests {
 
         // Update statement only — name unchanged.
         let restmt = repo
-            .update_saved(&saved.id, None, Some("SELECT 2"))
+            .update_saved(&saved.id, None, Some("SELECT 2"), None)
             .await
             .unwrap();
         assert_eq!(restmt.name, "renamed");
@@ -966,7 +1176,7 @@ mod tests {
 
         // Both at once.
         let both = repo
-            .update_saved(&saved.id, Some("final"), Some("SELECT 3"))
+            .update_saved(&saved.id, Some("final"), Some("SELECT 3"), None)
             .await
             .unwrap();
         assert_eq!(both.name, "final");
@@ -989,6 +1199,7 @@ mod tests {
             name: "A query".into(),
             statement: "SELECT * FROM a".into(),
             created_by: user_a.clone(),
+            builder: None,
         })
         .await
         .unwrap();
@@ -998,6 +1209,7 @@ mod tests {
             name: "B query".into(),
             statement: "SELECT * FROM b".into(),
             created_by: user_b.clone(),
+            builder: None,
         })
         .await
         .unwrap();
@@ -1024,6 +1236,7 @@ mod tests {
                 name: name.into(),
                 statement: "SELECT 1".into(),
                 created_by: by.clone(),
+                builder: None,
             })
             .await
             .unwrap();

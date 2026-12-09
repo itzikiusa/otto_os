@@ -11,7 +11,7 @@ use otto_core::Error;
 use crate::local::LocalGit;
 
 fn sh(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = otto_git_cmd::test_git()
         .current_dir(dir)
         .args(args)
         .output()
@@ -20,6 +20,32 @@ fn sh(dir: &Path, args: &[&str]) {
         out.status.success(),
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// G-573: fixtures run git through `otto_git_cmd::test_git()` (no inherited
+/// `GIT_*`, ssh or proxy settings, no user config, file transport only). The
+/// bare spawns left in this crate (production builders and older fixtures)
+/// may only become fewer: convert a fixture, then lower the number.
+#[test]
+fn bare_git_spawns_only_become_fewer() {
+    const MAX: usize = 45;
+    let needle = concat!("Command::new(", "\"git\")");
+    let mut stack = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut n = 0;
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                n += std::fs::read_to_string(&p).unwrap().matches(needle).count();
+            }
+        }
+    }
+    assert!(
+        n <= MAX,
+        "{n} bare git spawns (max {MAX}): use otto_git_cmd::test_git() in fixtures"
     );
 }
 

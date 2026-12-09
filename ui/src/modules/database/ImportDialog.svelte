@@ -3,11 +3,11 @@
   import { plural, pluralNoun } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
   // File → table import dialog (0002): the mirror of the export-to-path
-  // ("Export all rows…") dialog. Picks a local file on the daemon host, a
-  // format, a target table, and a batch size, then streams batched INSERTs
-  // through the same guarded write path a query uses — so a Prod/read-only
-  // connection refuses it until the user types the connection name (the
-  // identical typed-confirmation flow `runQuery` already uses). v1 is SQL-only.
+  // ("Export all rows…") dialog. Picks a file, a format, a target table and a
+  // batch size, previews the file's first rows and maps its columns to the
+  // table's, then streams batched INSERTs through the same guarded write path
+  // a query uses: a Prod connection asks for its typed name before anything is
+  // sent, and a Read-only one cannot import at all.
   import { databaseAccessChild } from '../../lib/access-options';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -20,7 +20,9 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { postNdjsonStream } from '../../lib/api/client';
   import { postFile } from '../../lib/api/files';
-  import type { ImportFormat, ImportReq, ImportResult } from '../../lib/api/types';
+  import { loadErrorText } from '../../lib/loadError';
+  import type { ImportFormat, ImportOnConflict, ImportPreview, ImportReq, ImportResult } from '../../lib/api/types';
+  import { autoMatch, mappingError, mappingParam } from './import-mapping';
   import { lsGet, lsSet } from '../../lib/storage';
 
   // Format select — text formats for every engine; ClickHouse also parses
@@ -58,6 +60,12 @@
   let filePath = $state('');
   let table = $state(database.importTable);
   let batchSize = $state('500');
+  let onConflict = $state<ImportOnConflict>('fail');
+  // The file's first rows as the import reads them, and the table's columns.
+  let preview = $state<ImportPreview | null>(null);
+  let previewError = $state<string | null>(null);
+  /** Table column per file column (`null` = skip), aligned with preview.columns. */
+  let mapping = $state<(string | null)[]>([]);
   let pickingFile = $state(false);
   let importing = $state(false);
   // Streamed result: the final {done…}/{error} line, surfaced in the live region.
@@ -78,11 +86,61 @@
   // Reading a daemon-host file is the host owner's power: root only (S6-302).
   // An uploaded file is the caller's own bytes: the connection's edit access.
   const canWrite = $derived(!!database.selectedConnId && resourceAccess.can('connection',database.selectedConnId,'db_data','database','edit',databaseAccessChild(targetNode)));
-  const canImport = $derived(canWrite && (source === 'upload' || auth.isRoot));
+  // A Read-only connection refuses every import; say so before any upload.
+  const readOnly = $derived(!!database.selectedConn?.read_only);
+  /** An editor of a writable connection may import; a host path is root's. */
+  function importAllowed(): boolean {
+    return canWrite && !database.selectedConn?.read_only && (source === 'upload' || auth.isRoot);
+  }
+  const canImport = $derived(importAllowed());
+  const engine = $derived(database.capabilities?.engine);
+  // Only MySQL/PostgreSQL have keys an INSERT can skip.
+  const keyedEngine = $derived(engine === 'mysql' || engine === 'postgres');
+  // ClickHouse matches the header itself, so mapping applies to SQL rows only.
+  const canMap = $derived(!!preview?.target_columns.length && !clickhouse);
+  const mappingProblem = $derived(canMap ? mappingError(mapping) : null);
   const hasSource = $derived(source === 'upload' ? !!file : !!filePath.trim());
   $effect(()=>{if(database.selectedConnId)void resourceAccess.load('connection',database.selectedConnId,databaseAccessChild(targetNode));});
   const connName = $derived(database.selectedConn?.name ?? 'this connection');
   const qualifiedTarget = $derived((targetNode ? `${targetNode}.` : '') + (table.trim() || 'target_table'));
+
+  const PREVIEW_BYTES = 64 * 1024;
+  // Re-read the preview when the file, format or target changes (debounced:
+  // the table name is typed).
+  $effect(() => {
+    const id = database.selectedConnId;
+    const f = source === 'upload' ? file : null;
+    const fmt = format;
+    const tbl = table.trim();
+    const node = targetNode;
+    preview = null;
+    previewError = null;
+    mapping = [];
+    if (!id || !f || !tbl || BINARY_FORMATS.some((b) => b.value === fmt)) return;
+    let live = true;
+    const timer = setTimeout(() => void loadPreview(id, f, fmt, tbl, node, () => live), 300);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  });
+
+  async function loadPreview(id: string, f: File, fmt: ImportFormat, tbl: string, node: string | null, live: () => boolean): Promise<void> {
+    const params = new URLSearchParams({ format: fmt, table: tbl, ...(node ? { node } : {}) });
+    try {
+      const p = await postFile<ImportPreview>(`/connections/${id}/db/import-preview?${params}`, f.slice(0, PREVIEW_BYTES), 'application/octet-stream');
+      if (!live()) return;
+      preview = p;
+      mapping = autoMatch(p.columns, p.target_columns);
+    } catch (e) {
+      if (live()) previewError = loadErrorText(e);
+    }
+  }
+
+  /** The first values of file column `i`, for the preview list. */
+  function sample(i: number): string {
+    return (preview?.rows ?? []).slice(0, 3).map((r) => (r[i] === null ? 'NULL' : String(r[i]))).join(' · ');
+  }
 
   /** `dbImport` with a cancel signal: stream the NDJSON lines into `progress`
    *  and resolve with the final {done…}/{error} line (mirrors api/client). */
@@ -101,22 +159,34 @@
     return last;
   }
 
-  /** Upload `file` as the request body (`POST …/db/import-upload`). Errors
-   *  come back as `{error}` like the host-path stream, so the typed write
-   *  confirmation flow below handles both sources alike. */
-  async function importUpload(id: string, upload: File, q: { format: ImportFormat; table: string; node?: string; batch_size: number; confirm_write?: boolean }): Promise<ImportResult> {
+  /** Upload `file` as the request body (`POST …/db/import-upload?stream=true`)
+   *  and read its NDJSON lines like the host-path stream. Errors come back as
+   *  `{error}`, so the typed write confirmation flow below handles both
+   *  sources alike. */
+  async function importUpload(id: string, upload: File, q: { format: ImportFormat; table: string; node?: string; batch_size: number; confirm_write?: boolean; columns?: (string | null)[]; on_conflict?: ImportOnConflict }): Promise<ImportResult> {
     importAbort = new AbortController();
     const params = new URLSearchParams({
       format: q.format,
       table: q.table,
       batch_size: String(q.batch_size),
       confirm_write: String(!!q.confirm_write),
+      stream: 'true',
       ...(q.node ? { node: q.node } : {}),
+      ...(q.columns ? { columns: JSON.stringify(q.columns) } : {}),
+      ...(q.on_conflict ? { on_conflict: q.on_conflict } : {}),
     });
+    let last: ImportResult = {};
     try {
-      const res = await postFile<ImportResult>(`/connections/${id}/db/import-upload?${params}`, upload, upload.type || 'application/octet-stream', importAbort.signal);
-      progress = res;
-      return res;
+      await postNdjsonStream(
+        `/connections/${id}/db/import-upload?${params}`,
+        upload,
+        (msg) => {
+          last = msg as ImportResult;
+          progress = last;
+        },
+        importAbort.signal,
+      );
+      return last;
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') throw e;
       const res: ImportResult = { error: (e as { message?: string }).message || 'The import failed.' };
@@ -156,19 +226,31 @@
     // Field problems are shown inline (and keep Import disabled) — these are
     // only guards for a call that slipped past the disabled button.
     if ((upload ? false : !path) || (source === 'upload' && !upload) || !tbl || batchSizeError(batchSize)) return;
+    if (mappingProblem) return;
     const rawSize = String(batchSize ?? '').trim();
     const size = rawSize ? Number(rawSize) : 500;
     const importNode = targetNode ?? undefined;
+    const columns = canMap && preview ? mappingParam(preview.columns, mapping) : undefined;
+    const on_conflict = keyedEngine && onConflict === 'skip' ? onConflict : undefined;
+    const targetLabel = importNode ? `${importNode}.${tbl}` : tbl;
+    // Production asks for the typed name first, so the file is sent once.
+    const prod = origin?.environment === 'prod';
+    if (prod) {
+      const answer = await confirmGuardedWrite(origin, targetLabel);
+      if (answer !== 'confirmed' || !current()) {
+        if (answer === 'declined') toasts.info('Import canceled');
+        return;
+      }
+    }
 
     importing = true;
     progress = null;
     try {
-      // First pass: no confirm. A guarded (Prod/read-only) connection comes back
-      // with a final {error} line starting `write_blocked:` — we then run the
-      // SAME typed-confirmation flow the query path uses and retry with confirm.
+      // A guard the client did not foresee still answers `write_blocked:`;
+      // then the SAME typed-confirmation flow runs and the import retries.
       const send = (confirm_write?: boolean) =>
         upload
-          ? importUpload(id, upload, { format: importFormat, table: tbl, node: importNode, batch_size: size, confirm_write })
+          ? importUpload(id, upload, { format: importFormat, table: tbl, node: importNode, batch_size: size, confirm_write, columns, on_conflict })
           : importStream(id, {
               local_path: path,
               format: importFormat,
@@ -176,12 +258,12 @@
               ...(importNode ? { node: importNode } : {}),
               batch_size: size,
               ...(confirm_write ? { confirm_write } : {}),
+              ...(on_conflict ? { on_conflict } : {}),
             });
-      let res = await send();
+      let res = await send(prod || undefined);
 
       if (typeof res.error === 'string' && res.error.startsWith('write_blocked:')) {
         if (!current() || importAbort?.signal.aborted) return;
-        const targetLabel = importNode ? `${importNode}.${tbl}` : tbl;
         const answer = await confirmGuardedWrite(origin, targetLabel);
         if (answer !== 'confirmed' || !current() || importAbort?.signal.aborted) {
           // A mistyped name was already explained by the gate.
@@ -205,9 +287,10 @@
         if (dir) lsSet(LS_DIR, dir);
         const rows = res.rows ?? 0;
         const batches = res.batches ?? 0;
+        const skipped = res.skipped_columns?.length ? `; left out generated ${res.skipped_columns.join(', ')}` : '';
         toasts.success(
           'Imported',
-          `${rows.toLocaleString()} ${pluralNoun(rows, 'row')} in ${plural(batches, 'batch', 'batches')} → ${tbl}`,
+          `${rows.toLocaleString()} ${pluralNoun(rows, 'row')} in ${plural(batches, 'batch', 'batches')} → ${tbl}${skipped}`,
         );
         if (current()) database.importDialogOpen = false;
         // Import never authorizes executing the editor's unsubmitted draft.
@@ -231,23 +314,20 @@
     }
   }
 
-  /** Typed confirmation for an import into a guarded connection — the store's
-   *  gate (`database.confirmGuardedWrite`) worded for an import: titled by what
-   *  the connection IS (a read-only dev connection is not "production"), no
+  /** Typed confirmation for an import into a production connection — the
+   *  store's gate (`database.confirmGuardedWrite`) worded for an import, no
    *  glyph, and a mistyped name is explained (`'mismatch'`) instead of reading
-   *  as a plain cancel. */
+   *  as a plain cancel. A Read-only connection never gets here: it cannot import. */
   async function confirmGuardedWrite(
     conn: { name: string; environment?: string | null } | null,
     targetLabel: string,
   ): Promise<'confirmed' | 'declined' | 'mismatch'> {
     if (!conn) return 'declined';
-    const prod = conn.environment === 'prod';
-    const label = prod ? 'PRODUCTION' : 'read-only';
     const typed = await confirmer.promptText(
-      `You are about to IMPORT rows into ${targetLabel} on the ${label} connection "${conn.name}". ` +
+      `You are about to IMPORT rows into ${targetLabel} on the PRODUCTION connection "${conn.name}". ` +
         `This writes data. Type the connection name to confirm.`,
       {
-        title: prod ? 'Confirm production import' : 'Confirm import on a read-only connection',
+        title: 'Confirm production import',
         confirmLabel: 'Run import',
         placeholder: conn.name,
         danger: true,
@@ -263,7 +343,7 @@
   // Spoken at the state edge through the shell's always-mounted announcer: a
   // live region inserted together with its text is not read (WebKit/VoiceOver).
   $effect(() => {
-    if (importing && !progress) announce('Importing…');
+    if (importing && !progress?.rows) announce('Importing…');
     else if (progress?.error) announce(`Couldn’t import. ${progress.error}`, { assertive: true });
     else if (progress?.done) announce(`Imported ${plural(progress.rows ?? 0, 'row')}`);
   });
@@ -354,6 +434,48 @@
     </label>
     {#if batchSizeError(batchSize)}<p class="imp-err" id="imp-batch-err">{batchSizeError(batchSize)}</p>{/if}
 
+    {#if keyedEngine}
+      <label class="imp-row">
+        <span class="imp-label">Existing rows</span>
+        <select class="imp-select" bind:value={onConflict}>
+          <option value="fail">Stop the import on a duplicate key</option>
+          <option value="skip">Skip rows whose key already exists</option>
+        </select>
+      </label>
+    {/if}
+
+    {#if preview}
+      <div class="imp-cols" role="group" aria-label="File columns">
+        <p class="imp-hint">
+          {plural(preview.columns.length, 'column')} · first {plural(preview.rows.length, 'row')}{#if format === 'csv' || format === 'tsv'} · an empty
+          unquoted cell imports as NULL, <span class="mono">""</span> as empty text{/if}
+        </p>
+        <ul class="imp-col-list">
+          {#each preview.columns as col, i (i)}
+            <li class="imp-col">
+              <span class="mono imp-col-name" title={col}>{col || '(no name)'}</span>
+              {#if canMap}
+                <select class="imp-select" aria-label={`Table column for ${col}`} bind:value={mapping[i]}>
+                  <option value={null}>Skip</option>
+                  {#each preview.target_columns as t (t.name)}
+                    <option value={t.name} disabled={t.generated}>{t.name}{t.generated ? ' (generated)' : ''}</option>
+                  {/each}
+                </select>
+              {/if}
+              <span class="imp-col-sample mono" title={sample(i)}>{sample(i)}</span>
+            </li>
+          {/each}
+        </ul>
+        {#if mappingProblem}<p class="imp-err">{mappingProblem}</p>{/if}
+      </div>
+    {:else if previewError}
+      <p class="imp-hint">Couldn’t preview the file: {previewError}</p>
+    {/if}
+
+    {#if readOnly}
+      <p class="imp-err">This connection is read-only, so it refuses imports.</p>
+    {/if}
+
     <div class="imp-dest" title="Where the rows are written">
       → <span class="mono">{qualifiedTarget}</span> on
       <span class="mono">{connName}</span>
@@ -364,9 +486,11 @@
 
     {#if importing || progress}
       <div class="imp-progress">
-        {#if importing && !progress}
+        {#if importing && !progress?.error && !progress?.done}
           <div class="indeterminate" role="progressbar" aria-label="Importing"></div>
-          <div class="imp-prog-text mono">Importing…</div>
+          <div class="imp-prog-text mono">
+            {progress?.rows != null ? `${progress.rows.toLocaleString()} ${pluralNoun(progress.rows, 'row')} written…` : 'Importing…'}
+          </div>
         {:else if progress?.error}
           <div class="imp-prog-text err mono">{progress.error}</div>
         {:else if progress?.done}
@@ -385,7 +509,7 @@
     <button
       class="btn primary"
       onclick={() => void runImport()}
-      disabled={!canImport || importing || !hasSource || !table.trim() || batchSizeError(batchSize) !== null}
+      disabled={!canImport || importing || !hasSource || !table.trim() || batchSizeError(batchSize) !== null || mappingProblem !== null}
     >
       {importing ? 'Importing…' : 'Import'}
     </button>
@@ -416,6 +540,40 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+  }
+  .imp-cols {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .imp-col-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    max-height: 180px;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+  }
+  .imp-col {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
+    gap: 8px;
+    align-items: center;
+    padding: 4px 8px;
+    font-size: var(--fs-s);
+  }
+  .imp-col + .imp-col {
+    border-top: 1px solid var(--border);
+  }
+  .imp-col-name,
+  .imp-col-sample {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .imp-col-sample {
+    color: var(--text-dim);
   }
   .imp-err {
     margin: -4px 0 0;

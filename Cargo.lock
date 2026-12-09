@@ -4124,9 +4124,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "sqlx",
  "tempfile",
  "tokio",
  "tonic",
+ "tracing",
  "uuid",
 ]
 
@@ -4320,9 +4322,12 @@ dependencies = [
 name = "otto-connections"
 version = "0.7.0"
 dependencies = [
+ "aes",
  "axum",
+ "cbc",
  "chrono",
  "futures-util",
+ "hex",
  "http-body-util",
  "otto-core",
  "otto-keychain",
@@ -4504,6 +4509,7 @@ dependencies = [
  "otto-agent-protocol",
  "otto-agent-run",
  "otto-core",
+ "otto-git",
  "otto-git-cmd",
  "otto-sessions",
  "otto-state",
@@ -4545,6 +4551,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "urlencoding",
  "wiremock",
 ]
@@ -5315,7 +5322,7 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.7.11"
+version = "0.7.12-rc.1"
 dependencies = [
  "axum",
  "axum-server",

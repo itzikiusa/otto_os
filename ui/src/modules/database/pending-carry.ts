@@ -14,6 +14,8 @@ export interface CarryFlow {
   liveRows: unknown[][];
   editPkCols: string[];
   pending: Map<number, RowPatch>;
+  /** Drafts already written (awaiting the refresh): never carried, never counted as dropped. */
+  applied?: ReadonlySet<RowPatch> | null;
   editing: { rowIdx: number; colIdx: number; value: string } | null;
   viewer: { edit: { rowIdx: number; colIdx: number } | null } | null;
   viewerEditing: boolean;
@@ -52,7 +54,7 @@ export function carryPending(flow: CarryFlow, rows: unknown[][]): Map<string, Ro
   const idx = pkIndexes(flow.result?.columns, flow.editPkCols);
   if (!idx || flow.pending.size === 0) return null;
   const out = new Map<string, RowPatch>();
-  for (const [r, patch] of flow.pending) if (rows[r]) out.set(rowKey(rows[r], idx), patch);
+  for (const [r, patch] of flow.pending) if (rows[r] && !flow.applied?.has(patch)) out.set(rowKey(rows[r], idx), patch);
   return out.size ? out : null;
 }
 
@@ -104,7 +106,7 @@ export function carryOrDrop(flow: CarryFlow, rows: unknown[][], same: boolean): 
   if (same) return { carry: carryPending(flow, rows), dropped: 0 };
   if (flow.liveRows === rows) parkOpenEditors(flow);
   else flow.editing = null;
-  return { carry: null, dropped: flow.pending.size };
+  return { carry: null, dropped: [...flow.pending.values()].filter((p) => !flow.applied?.has(p)).length };
 }
 
 /** After the re-seed: re-attach each carried draft to the row with the same

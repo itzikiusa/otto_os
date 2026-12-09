@@ -243,14 +243,18 @@ async fn run_gate_caps_parallel_runs_at_two() {
         return;
     }
     assert_eq!(max_parallel_runs(), 2);
+    // The gate is process-wide: under `cargo test` other tests' runs hold and
+    // queue on it too, so wait for each slot rather than expect it free now.
     let gate = otto_workflows::run_queue::run_gate();
-    let a = gate.try_acquire().expect("first run starts");
-    let b = gate.try_acquire().expect("second run starts");
+    let slot = || tokio::time::timeout(std::time::Duration::from_secs(30), gate.acquire());
+    let a = slot().await.expect("first run starts").unwrap();
+    let b = slot().await.expect("second run starts").unwrap();
     assert!(gate.try_acquire().is_err(), "third run must queue");
     drop(a);
-    let c = gate
-        .try_acquire()
-        .expect("a slot frees when a run finishes");
+    let c = slot()
+        .await
+        .expect("a slot frees when a run finishes")
+        .unwrap();
     drop(b);
     drop(c);
 }
@@ -571,6 +575,51 @@ fn match_repo_path_deepest_repo_wins() {
     assert_eq!(
         match_repo_path(target.to_string_lossy().as_ref(), &pairs).as_deref(),
         Some("INNER")
+    );
+}
+
+/// G-437: the one-repo fallback never claims a path inside another,
+/// unregistered repository; a folder in no repository still gets it.
+#[tokio::test]
+async fn single_repo_fallback_skips_an_unregistered_repository() {
+    use crate::routes::browser::tests::{mem_pool, seed_workspace, test_ctx};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pool = mem_pool().await;
+    seed_workspace(&pool, "ws").await;
+    let ctx = test_ctx(&pool, tmp.path().to_path_buf()).await;
+    let (a, b, plain) = (
+        tmp.path().join("a"),
+        tmp.path().join("b"),
+        tmp.path().join("plain"),
+    );
+    for d in [&a, &b, &plain] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for d in [&a, &b] {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(d)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+    sqlx::query(
+        "INSERT INTO repos (id, workspace_id, name, path, remote_url, provider, created_at)
+         VALUES ('repo-a', 'ws', 'a', ?, NULL, NULL, ?)",
+    )
+    .bind(a.to_string_lossy().to_string())
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ws: Id = "ws".into();
+    let b = b.to_string_lossy();
+    assert_eq!(resolve_repo_id_for_path(&ctx, &ws, &b).await, None);
+    let plain = plain.to_string_lossy();
+    assert_eq!(
+        resolve_repo_id_for_path(&ctx, &ws, &plain).await.as_deref(),
+        Some("repo-a")
     );
 }
 

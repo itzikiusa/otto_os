@@ -23,16 +23,11 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 fn strip_userinfo_token(tok: &str) -> String {
     if let Some(scheme_end) = tok.find("://") {
         let after = scheme_end + 3;
+        // The last `@`, not the first `/`: an unencoded `/` in a password
+        // (`u:p/w@h/db`) would otherwise end the authority early.
         let rest = &tok[after..];
-        let auth_end = rest.find('/').unwrap_or(rest.len());
-        let authority = &rest[..auth_end];
-        if let Some(at) = authority.rfind('@') {
-            return format!(
-                "{}{}{}",
-                &tok[..after],
-                &authority[at + 1..],
-                &rest[auth_end..]
-            );
+        if let Some(at) = rest.rfind('@') {
+            return format!("{}{}", &tok[..after], &rest[at + 1..]);
         }
     }
     tok.to_string()
@@ -43,24 +38,28 @@ fn strip_userinfo_token(tok: &str) -> String {
 /// scrubs `scheme://user:pass@host` userinfo and `--password <x>` / `-p <x>` /
 /// `--password=<x>` argv. Everything else (the actual error text) is preserved.
 pub(crate) fn redact_secrets(s: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(s.len());
     let mut redact_next = false;
-    for tok in s.split_whitespace() {
-        if redact_next {
-            out.push("<redacted>".into());
+    // Token by token, keeping the original separators (a client's hint lines).
+    for piece in s.split_inclusive(char::is_whitespace) {
+        let tok = piece.trim_end_matches(char::is_whitespace);
+        let sep = &piece[tok.len()..];
+        if tok.is_empty() {
+            // a run of separators: keep it, and keep waiting for the value
+        } else if redact_next {
+            out.push_str("<redacted>");
             redact_next = false;
-            continue;
-        }
-        if tok == "--password" || tok == "-p" {
-            out.push(tok.into());
+        } else if tok == "--password" || tok == "-p" {
+            out.push_str(tok);
             redact_next = true;
         } else if tok.starts_with("--password=") {
-            out.push("--password=<redacted>".into());
+            out.push_str("--password=<redacted>");
         } else {
-            out.push(strip_userinfo_token(tok));
+            out.push_str(&strip_userinfo_token(tok));
         }
+        out.push_str(sep);
     }
-    out.join(" ")
+    out
 }
 
 /// Resolve the SSH private-key path a connection authenticates with, if any.
@@ -564,7 +563,15 @@ impl ConnectionsService {
             .await?;
         if let Some(secret) = req.secret {
             let secret_ref = secret_ref_for(&conn.id);
-            otto_core::secrets::put_async(&self.secrets, &secret_ref, &secret).await?;
+            // A profile without the password it was created with is worse
+            // than none: a retry would leave a password-less twin behind.
+            if let Err(e) = otto_core::secrets::put_async(&self.secrets, &secret_ref, &secret).await
+            {
+                if let Err(error) = self.repo.delete(&conn.id).await {
+                    tracing::warn!(connection = %conn.id, %error, "failed to roll back a connection whose secret was not stored");
+                }
+                return Err(e);
+            }
             return self
                 .repo
                 .update(
@@ -1260,6 +1267,53 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("replacement")
+        );
+    }
+
+    /// A Keychain that refuses the write (locked, prompt denied) leaves no
+    /// password-less profile behind.
+    #[tokio::test]
+    async fn create_rolls_back_when_the_secret_write_fails() {
+        struct Refuse;
+        impl SecretStore for Refuse {
+            fn put(&self, _: &str, _: &str) -> Result<()> {
+                Err(Error::Internal("keychain locked".into()))
+            }
+            fn get(&self, _: &str) -> Result<Option<String>> {
+                Ok(None)
+            }
+            fn delete(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+        let f = fixture().await;
+        let svc = ConnectionsService::new(
+            ConnectionsRepo::new(f.repo.pool()),
+            ConnectionSectionsRepo::new(f.repo.pool()),
+            Arc::new(Refuse),
+        );
+        let req = UpsertConnectionReq {
+            secret: Some("pw".into()),
+            ..edit("needs-a-password")
+        };
+        assert!(svc.create(None, &f.root, req).await.is_err());
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connections")
+            .fetch_one(&f.repo.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    /// C-545: an unencoded `/` in a URL password is still scrubbed, and a
+    /// multi-line client error keeps its lines.
+    #[test]
+    fn redact_secrets_handles_slash_passwords_and_keeps_line_breaks() {
+        let out = redact_secrets("ERROR mysql://u:p/w@h:3306/db refused");
+        assert!(!out.contains("p/w"), "{out}");
+        assert_eq!(out, "ERROR mysql://h:3306/db refused");
+        assert_eq!(
+            redact_secrets("psql: error: failed\nHINT:  -p  s3cret --password=x"),
+            "psql: error: failed\nHINT:  -p  <redacted> --password=<redacted>"
         );
     }
 

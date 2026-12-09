@@ -27,12 +27,14 @@
     /** Why the last run stopped partway (statement, engine message, what was
      *  written) — the modal stays open so the SQL can be fixed and re-run. */
     error?: string | null;
+    /** The statement that puts the loaded values back (C-286): offered as "Copy undo SQL" while the statement is unedited. */
+    undoSql?: string | null;
     running: boolean;
     onsql: (sql: string) => void;
     onrun: () => void;
     onclose: () => void;
   }
-  let { title, sql, diff, target = null, error = null, running, onsql, onrun, onclose }: Props = $props();
+  let { title, sql, diff, target = null, error = null, undoSql = null, running, onsql, onrun, onclose }: Props = $props();
 
   const lines = $derived(diff ?? []);
   const shownLines = $derived(lines.slice(0, DIFF_MAX));
@@ -111,9 +113,16 @@
       {/if}
       <div class="review-hint-row">
         <p class="review-hint">Review and edit the statement before running. This will run against {target ? `${target.connName}${target.scope ? ` (${target.scope})` : ''}` : 'the connection'}.</p>
+        <span class="review-copy">
         <button type="button" class="btn small ghost" onclick={() => void copyWithToast(sql, 'SQL statement')} disabled={!sql.trim()} title="Copy statement">
           <Icon name="copy" size={12} /> Copy SQL
         </button>
+        {#if undoSql && !manuallyEdited}
+          <button type="button" class="btn small ghost" onclick={() => void copyWithToast(undoSql, 'Undo statement')} title="Copy the statement that puts the loaded values back — keep it before you run">
+            <Icon name="undo" size={12} /> Copy undo SQL
+          </button>
+        {/if}
+        </span>
       </div>
       {#if manuallyEdited}
         <div class="review-warn">
@@ -175,6 +184,11 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--sp-2);
+  }
+  .review-copy {
+    display: flex;
+    flex-shrink: 0;
+    gap: var(--sp-1);
   }
   .review-hint {
     margin: 0;

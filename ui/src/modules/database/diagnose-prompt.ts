@@ -90,10 +90,19 @@ function sshEndpoint(c: Pick<Connection, 'kind' | 'params'>): { host: string; po
 /** Shell-quote one argument (paths and hosts come from the profile). */
 const q = (s: string): string => (/^[\w@%+=:,./~-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
 
+/** A host, port, user or jump host (the tunnel's too) that starts with a dash
+ *  would be read by ssh or nc as an option (`-oProxyCommand=…`); such a
+ *  profile gets no checks. */
+function optionLike(c: Pick<Connection, 'kind' | 'params'>): boolean {
+  const t = diagnoseTarget(c);
+  return [t.host, t.port, t.user, t.jump, t.tunnel?.host, t.tunnel?.port, t.tunnel?.user, t.tunnel?.jump].some((v) => v?.startsWith('-'));
+}
+
 /** The exact local, read-only commands the agent may run — shown in the
  *  consent dialog's "Show the checks" and repeated in the prompt. */
 export function diagnoseChecks(c: Pick<Connection, 'kind' | 'params'>): string[] {
   const t = diagnoseTarget(c);
+  if (optionLike(c)) return [];
   const out: string[] = [];
   const reach = (host: string, port: string) => {
     if (!host) return;
@@ -114,7 +123,6 @@ export function diagnoseChecks(c: Pick<Connection, 'kind' | 'params'>): string[]
       'ssh-add -l',
     );
     if (ep.identityFile) out.push(`ls -l ${q(ep.identityFile)}`);
-    out.push('cat ~/.ssh/config');
   }
   // A DB kind: the database endpoint itself (direct, or as seen past the tunnel).
   if (c.kind !== 'ssh' && c.kind !== 'custom' && !ep) reach(t.host.split(',')[0].replace(/:\d+$/, ''), t.port || (t.host.match(/:(\d+)$/)?.[1] ?? ''));
@@ -132,6 +140,9 @@ function endpointLabel(c: Pick<Connection, 'kind' | 'params'>): string {
 /** The consent dialog's plain statement of what will happen. */
 export function diagnoseConsent(c: Pick<Connection, 'name' | 'kind' | 'params'>): string {
   const t = diagnoseTarget(c);
+  if (optionLike(c)) {
+    return `${c.name} has a host, port, user or jump host that starts with “-”, which ssh would read as an option. Fix the profile first: no checks will run.`;
+  }
   const host = sshEndpoint(c)?.host || t.host || 'its host';
   return (
     `An agent will run read-only checks ON THIS MAC to find out why ${c.name} (${c.kind}, ${host}) does not connect: ` +

@@ -39,7 +39,7 @@ test('the grid delete flow cannot open or execute a Redis list mutation', async 
     './edit-types': { adapterFor: () => adapter },
     './edit-sql': {}, './edit-mongo': {}, '../../lib/jsonTree/expansion-plan': {},
     // "Add row" (InsertFlow) is covered by dbInsertForm.test.ts.
-    './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } }, './review-batch': {},
+    './edit-typed': {}, './edit-check': loadSource(new URL('../src/modules/database/edit-check.ts', import.meta.url), {}, {}, { relative: true }), './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } }, './review-batch': {},
     './review-reconcile': {}, './delete-guard': { resolveDeleteTargets: async (s: ReadonlySet<number>, n: number) => [...s].filter((i) => i >= 0 && i < n) },
     '../../lib/toastError': {}, '../../lib/plural': plural,
   });
@@ -136,8 +136,55 @@ test('rename plus value edit of one hash field writes the new value under the ne
     [edit(0, 0, 'new'), edit(1, 0, 'v2')],
     ctx('HGETALL h', [['old'], ['v1']]),
   );
-  assert.equal(pairs.sql, 'HDEL h old\nHSET h new "v2"\nHSET h new "v2"');
+  assert.equal(pairs.sql, 'HSET h new "v2"\nHDEL h old\nHSET h new "v2"');
   const kvPatch = { cells: new Map([[0, 'new'], [1, 'v2']]), set: new Map(), unset: new Set(), rename: new Map() };
   const kv = adapter.buildUpdate([{ rowIdx: 0, patch: kvPatch }], ctx('HGETALL h', [['old', 'v1']], ['key', 'value']));
-  assert.equal(kv.sql, 'HDEL h old\nHSET h new "v2"\nHSET h new "v2"');
+  assert.equal(kv.sql, 'HSET h new "v2"\nHDEL h old\nHSET h new "v2"');
+});
+
+// C-257 / C-264: the new name is written before the old one is removed, and a
+// rename onto a loaded name is refused instead of overwriting that entry.
+test('a rename writes the new name first and never lands on an existing one', () => {
+  const rename = (rowIdx: number, v: string) => ({
+    rowIdx,
+    patch: { cells: new Map([[0, v]]), set: new Map(), unset: new Set(), rename: new Map() },
+  });
+  assert.equal(adapter.buildUpdate([rename(0, 'c')], ctx('HGETALL h', [['a'], ['1'], ['b'], ['2']])).sql, 'HSET h c "1"\nHDEL h a');
+  assert.equal(adapter.buildUpdate([rename(0, 'c')], ctx('ZRANGE z 0 -1 WITHSCORES', [['a'], ['1']])).sql, 'ZADD z 1 c\nZREM z a');
+  const onto = adapter.buildUpdate([rename(0, 'b')], ctx('HGETALL h', [['a'], ['1'], ['b'], ['2']]));
+  assert.deepEqual(commands(onto.sql), []);
+  assert.match(onto.sql, /"b" already exists/);
+  assert.deepEqual(commands(adapter.buildUpdate([rename(0, 'b')], ctx('HGETALL h', [['a', '1'], ['b', '2']], ['key', 'value'])).sql), []);
+  // A value row ('2') is not a name: renaming onto that text is fine.
+  assert.deepEqual(commands(adapter.buildUpdate([rename(0, '2')], ctx('HGETALL h', [['a'], ['1'], ['b'], ['2']])).sql), ['HSET', 'HDEL']);
+  // Swapping two names in one batch: each target is free once the other moved.
+  assert.deepEqual(commands(adapter.buildUpdate([rename(0, 'b'), rename(2, 'c')], ctx('HGETALL h', [['a'], ['1'], ['b'], ['2']])).sql), ['HSET', 'HDEL', 'HSET', 'HDEL']);
+});
+
+// C-287: a score edit never re-creates a member removed since the load.
+test('a sorted-set score edit is ZADD XX CH and the review shows the loaded score', () => {
+  const patch = { cells: new Map([[0, '15']]), set: new Map(), unset: new Set(), rename: new Map() };
+  const built = adapter.buildUpdate([{ rowIdx: 1, patch }], ctx('ZRANGE z 0 -1 WITHSCORES', [['m'], ['12.5']]));
+  assert.equal(built.sql, 'ZADD z XX CH 15 m');
+  assert.deepEqual([built.diff[0].before, built.diff[0].after], ['12.5', '15']);
+});
+
+// C-294: New key… prepares one creating command per type; a key with a line break is refused.
+test('newKeyCommand per type, never over an existing string', () => {
+  assert.equal(mod.newKeyCommand('string', 'user:1'), 'SET user:1 "value" NX');
+  assert.equal(mod.newKeyCommand('hash', 'my key'), 'HSETNX "my key" "field" "value"');
+  assert.equal(mod.newKeyCommand('list', 'q'), 'RPUSH q "value"');
+  assert.equal(mod.newKeyCommand('set', 's'), 'SADD s "member"');
+  assert.equal(mod.newKeyCommand('zset', 'z'), 'ZADD z NX 0 "member"');
+  assert.equal(mod.newKeyCommand('string', 'x\nFLUSHALL'), null);
+  assert.equal(mod.newKeyCommand('set', ''), null);
+});
+
+// C-261: the daemon opens a quoted span on `'`, so a bare `user:o'brien` fails
+// with "unclosed quote" and a bare `'tmp'` reads as the key tmp.
+test('redisQuote double-quotes names holding a single quote', () => {
+  assert.equal(mod.redisQuote("user:o'brien"), '"user:o\'brien"');
+  assert.equal(mod.redisQuote("'tmp'"), '"\'tmp\'"');
+  assert.equal(mod.redisQuote('#tmp'), '#tmp'); // `#` mid-line is an ordinary character
+  for (const name of ["user:o'brien", "'tmp'", '#tmp']) assert.deepEqual([...mod.splitArgs(`GET ${mod.redisQuote(name)}`)], ['GET', name]);
 });

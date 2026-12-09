@@ -272,6 +272,22 @@ export async function gridScrollCosts(
 
 // ── DOM ───────────────────────────────────────────────────────────────────────
 
+/** Resolves once the page has not changed for `quietMs` (lazy panels,
+ *  skeletons), or after `maxMs` — before a screenshot or a DOM count. */
+export async function settle(page: Page, quietMs = 400, maxMs = 5000): Promise<void> {
+  await page.evaluate(
+    ([quiet, max]) =>
+      new Promise<void>((done) => {
+        const finish = () => { mo.disconnect(); clearTimeout(cap); done(); };
+        let t = setTimeout(finish, quiet);
+        const mo = new MutationObserver(() => { clearTimeout(t); t = setTimeout(finish, quiet); });
+        const cap = setTimeout(finish, max);
+        mo.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+      }),
+    [quietMs, maxMs],
+  );
+}
+
 /** Elements matching `sel` right now (a DOM-size budget). */
 export async function domCount(page: Page, sel = '*'): Promise<number> {
   return page.evaluate((s) => document.querySelectorAll(s).length, sel);

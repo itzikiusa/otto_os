@@ -10,6 +10,15 @@ import { toasts } from '../../toast.svelte';
 import { toastError } from '../../toastError';
 import { loadErrorText } from '../../loadError';
 import type { QueryTab } from './model';
+import { confirmer } from '../../confirm.svelte';
+
+/** ⌘S on a tab linked to a saved query (C-144): `clean` when the stored text
+ *  already equals the tab's, `ask` when it changed since the tab loaded it
+ *  (`base`), else `save`. */
+export function savedQuerySaveDecision(base: string | undefined, current: string, mine: string): 'save' | 'ask' | 'clean' {
+  if (mine === current) return 'clean';
+  return base === undefined || base === current ? 'save' : 'ask';
+}
 
 /** What the saved-queries store reads from (and asks of) its DatabaseStore host. */
 export interface SavedQueriesHost {
@@ -31,6 +40,10 @@ export interface SavedQueriesHost {
   /** Open a fresh tab with `statement` (it becomes the active tab). */
   newTab(statement: string): void;
 }
+
+/** The canvas a tab's statement came from, or null (a stale doc is not saved). */
+const builderOf = (t: QueryTab | null, statement: string): QueryTab['builder'] =>
+  t?.builder?.sql === statement ? t.builder : null;
 
 export class DbSavedQueriesStore {
   private readonly host: SavedQueriesHost;
@@ -79,6 +92,7 @@ export class DbSavedQueriesStore {
         connection_id: this.host.selectedConnId(),
         name,
         statement,
+        builder: builderOf(tab, statement),
       });
       if (accessEpoch !== this.host.accessEpoch() || base !== this.host.wsBase()) return saved;
       this.savedQueries = [saved, ...this.savedQueries.filter((q) => q.id !== saved.id)];
@@ -87,6 +101,7 @@ export class DbSavedQueriesStore {
       const owner = tab ? this.host.locateTab(tab.id) : null;
       if (tab && owner?.tab === tab) {
         tab.savedQueryId = saved.id;
+        tab.savedBase = saved.statement;
         tab.name = saved.name;
         this.host.persistTabsNow(owner.connId);
       }
@@ -102,7 +117,7 @@ export class DbSavedQueriesStore {
    *  own the success toast; this only surfaces errors. */
   async updateSavedQuery(
     id: Id,
-    patch: { name?: string; statement?: string },
+    patch: { name?: string; statement?: string; builder?: QueryTab['builder'] },
   ): Promise<DbSavedQuery | null> {
     try {
       const updated = await api.patch<DbSavedQuery>(`/db/saved-queries/${id}`, patch);
@@ -140,12 +155,27 @@ export class DbSavedQueriesStore {
         ? t.savedQueryId
         : null;
     if (existing) {
+      // Re-read the list: a newer version saved elsewhere must not be
+      // overwritten by a tab that never saw it (C-144).
+      await this.loadSavedQueries();
+      const current = this.savedQueries.find((q) => q.id === existing)?.statement;
+      if (current !== undefined && savedQuerySaveDecision(t.savedBase, current, t.statement) === 'ask') {
+        const ok = await confirmer.ask('This saved query was changed elsewhere after this tab opened it. Saving replaces that newer version with this tab’s text.', {
+          title: 'Overwrite the newer version?',
+          confirmLabel: 'Overwrite',
+          cancelLabel: 'Keep theirs',
+          danger: true,
+        });
+        if (!ok) return null;
+      }
       const updated = await this.updateSavedQuery(existing, {
         name: name.trim() || undefined,
         statement: t.statement,
+        builder: builderOf(t, t.statement),
       });
       if (updated) {
         t.name = updated.name;
+        t.savedBase = updated.statement;
         this.host.persistTabs();
         toasts.success('Query updated', updated.name);
       }
@@ -178,6 +208,10 @@ export class DbSavedQueriesStore {
     if (t) {
       t.name = q.name;
       t.savedQueryId = q.id;
+      t.savedBase = q.statement;
+      // A saved visual query reopens on its canvas; the statement wins when
+      // the doc no longer matches it (visual-builder.md 2.10).
+      if (q.builder?.sql === q.statement) Object.assign(t, { mode: 'visual', builder: q.builder });
     }
     this.host.persistTabs();
   }

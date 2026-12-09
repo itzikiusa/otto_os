@@ -12,6 +12,7 @@ futures-util.workspace = true
 otto-agent-protocol.workspace = true
 otto-agent-run.workspace = true
 otto-core.workspace = true
+otto-git.workspace = true
 otto-git-cmd.workspace = true
 otto-sessions.workspace = true
 otto-state.workspace = true

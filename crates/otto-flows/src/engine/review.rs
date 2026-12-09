@@ -6,16 +6,22 @@ use futures_util::{StreamExt, stream};
 use otto_core::{Error, Id, Result};
 use serde_json::json;
 
-use super::{GateCheck, Stage, TaskDraft, Verification, agents::Call, sanitize_llm_finding};
-use crate::service::{checkpoint, record_finding};
-use crate::token_opt::{
-    clip, delta_review, diff_stat, is_owned, owned_path, prepare_worktree, tracked_changed, tree,
+use super::{
+    GateCheck, QuestionDraft, Stage, TaskDraft, Verification, agents::Call, at,
+    sanitize_llm_finding, split_stamp, stamp_tag,
 };
+use crate::service::{checkpoint, record_finding};
+use crate::token_opt::{clip, delta_review, diff_stat, owned_path};
 use crate::types::*;
 
 /// The checkpoint of build-gate checks that already failed on the working
 /// copy the flow started from: `{commands: [gate_key], summary}`.
 const PREEXISTING: &str = "preexisting-gate-failures";
+
+/// The checkpoint of findings the person accepted as known issues.
+const KNOWN_ISSUES: &str = "known-issues";
+const FIX_MORE: &str = "Fix more";
+const ACCEPT: &str = "Accept as known issue";
 
 /// A gate check command, whitespace-normalized, as one excused failure.
 fn gate_key(command: &str) -> String {
@@ -33,11 +39,7 @@ pub(super) enum GateOutcome {
 
 impl Stage<'_> {
     pub(super) async fn gate(&self, key: &str) -> Result<GateOutcome> {
-        let stamp = if let Some(root) = self.repo.root.as_deref() {
-            Some(tree(Path::new(root)).await?)
-        } else {
-            None
-        };
+        let stamp = self.stamp().await?;
         let existing = self
             .service
             .store
@@ -46,23 +48,22 @@ impl Stage<'_> {
         if stamp.is_some() && existing == Some(json!(stamp)) {
             return Ok(GateOutcome::Passed);
         }
-        let checkout: Option<PathBuf> =
-            if let (Some(root), Some(stamp)) = (self.repo.root.as_deref(), stamp.as_deref()) {
-                let path = self
-                    .service
-                    .worktrees
-                    .join(&self.run.id)
-                    .join(format!("gate-{stamp}"));
-                // Always start each unverified gate attempt from a clean worktree of
-                // `stamp` and never reuse a stale receipt from a discarded checkout.
-                if path.is_dir() {
-                    self.service.remove_checkout(Path::new(root), &path).await;
-                }
-                prepare_worktree(Path::new(root), &path, stamp).await?;
-                Some(path)
-            } else {
-                None
-            };
+        let checkout: Option<PathBuf> = if let Some(stamp) = stamp.as_deref() {
+            let path = self
+                .service
+                .worktrees
+                .join(&self.run.id)
+                .join(format!("gate-{}", stamp_tag(stamp)));
+            // Always start each unverified gate attempt from a clean worktree of
+            // `stamp` and never reuse a stale receipt from a discarded checkout.
+            if path.is_dir() {
+                self.remove_workspace(&path).await;
+            }
+            self.workspace(&path, stamp).await?;
+            Some(path)
+        } else {
+            None
+        };
         // The agent works in the flow's folder inside the checkout.
         let gate_cwd = checkout.as_deref().map(|path| self.subdir(path));
         // A read-only flow outside a Git checkout cannot spawn a shell-enabled
@@ -86,9 +87,10 @@ impl Stage<'_> {
             "its exit status, and concise output. Include at least one executed check on the current working copy. ",
             "Report failures of the current working copy as passed:false."
         );
-        let gate_job = stamp
-            .as_ref()
-            .map_or_else(|| key.to_string(), |stamp| format!("{key}-{stamp}"));
+        let gate_job = stamp.as_ref().map_or_else(
+            || key.to_string(),
+            |stamp| format!("{key}-{}", stamp_tag(stamp)),
+        );
         // Never reuse a cached worker receipt from a previously discarded gate checkout;
         // a validated pass already returned above via the `build-gate` tree checkpoint.
         self.mark(&gate_job, serde_json::Value::Null).await?;
@@ -129,8 +131,8 @@ impl Stage<'_> {
             // Clear the cached gate receipt and discard the checkout so Continue / retry
             // runs fresh against a clean worktree of `stamp`.
             self.mark(&gate_job, serde_json::Value::Null).await?;
-            if let (Some(root), Some(path)) = (self.repo.root.as_deref(), checkout.as_deref()) {
-                self.service.remove_checkout(Path::new(root), path).await;
+            if let Some(path) = checkout.as_deref() {
+                self.remove_workspace(path).await;
             }
             let reason = clip(&reason, 2000).to_string();
             if !self.untouched(stamp.as_deref()).await? {
@@ -166,16 +168,12 @@ impl Stage<'_> {
         }
         // Only tracked source counts: builds legitimately leave untracked output.
         if let (Some(checkout), Some(stamp)) = (&checkout, &stamp)
-            && tracked_changed(checkout, stamp).await?
+            && self.tracked_changed(checkout, stamp).await?
         {
             // Clear the cached receipt and remove the dirty checkout so
             // Continue re-runs the gate in a fresh worktree of `stamp`.
             self.mark(&gate_job, serde_json::Value::Null).await?;
-            if let Some(root) = self.repo.root.as_deref() {
-                self.service
-                    .remove_checkout(Path::new(root), checkout)
-                    .await;
-            }
+            self.remove_workspace(checkout).await;
             return Err(Error::Conflict(
                 "build gate changed source in its isolated checkout".into(),
             ));
@@ -189,8 +187,8 @@ impl Stage<'_> {
                 Ok(())
             })
             .await?;
-        if let (Some(root), Some(path)) = (self.repo.root.as_deref(), checkout.as_deref()) {
-            self.service.remove_checkout(Path::new(root), path).await;
+        if let Some(path) = checkout.as_deref() {
+            self.remove_workspace(path).await;
         }
         let excused: Vec<_> = failing.iter().filter(|key| known.contains(key)).collect();
         if !excused.is_empty() {
@@ -204,11 +202,11 @@ impl Stage<'_> {
 
     /// A flow whose working copy still matches its starting snapshot and
     /// that has completed no task. A read-only flow never changes it.
-    async fn untouched(&self, stamp: Option<&str>) -> Result<bool> {
+    pub(super) async fn untouched(&self, stamp: Option<&str>) -> Result<bool> {
         if self.run.config.read_only {
             return Ok(true);
         }
-        if stamp.is_none() || stamp != self.repo.baseline.as_deref() {
+        if stamp.is_none() || stamp != self.repo.baseline().as_deref() {
             return Ok(false);
         }
         let snap = self.service.store.snapshot(&self.run.id).await?;
@@ -245,15 +243,10 @@ impl Stage<'_> {
         let mut saved = 0;
         let mut review_tree = None;
         // Delta re-reviews need Git trees; outside a checkout every round is a full review.
-        let delta_only = self.run.config.delta_only_rereviews
-            && round > 1
-            && self.repo.root.is_some()
-            && self.repo.baseline.is_some();
-        if let (Some(root), Some(base)) = (self.repo.root.as_deref(), self.repo.baseline.as_deref())
-        {
-            let root = Path::new(root);
+        let delta_only =
+            self.run.config.delta_only_rereviews && round > 1 && !self.repo.repos.is_empty();
+        if let Some(current) = self.stamp().await? {
             let folder = Path::new(&self.run.cwd);
-            let current = tree(root).await?;
             if need_gate
                 && self
                     .service
@@ -280,12 +273,36 @@ impl Stage<'_> {
                             "the preceding review has no source checkpoint for delta review".into(),
                         )
                     })?;
-                (scope, saved) = delta_review(folder, prior, &current, base).await?;
-            } else if let Some(head) = self.repo.clean_head.as_deref() {
-                let stat = diff_stat(folder, head, &current).await?;
-                if !stat.trim().is_empty() {
-                    scope.push_str("\nWorking-copy changes against HEAD (git diff --stat):\n");
-                    scope.push_str(&stat);
+                let (prior, now) = (split_stamp(prior), split_stamp(&current));
+                let mut scopes = Vec::new();
+                for (rel, repo) in &self.repo.repos {
+                    let (Some(prior), Some(now)) = (prior.get(rel), now.get(rel)) else {
+                        continue;
+                    };
+                    let (part, part_saved) =
+                        delta_review(&at(folder, rel), prior, now, &repo.baseline).await?;
+                    saved += part_saved;
+                    scopes.push(if rel.is_empty() {
+                        part
+                    } else {
+                        format!("In {rel} (paths below are inside it):\n{part}")
+                    });
+                }
+                scope = scopes.join("\n\n");
+            } else {
+                let now = split_stamp(&current);
+                for (rel, repo) in &self.repo.repos {
+                    let (Some(head), Some(now)) = (repo.clean_head.as_deref(), now.get(rel)) else {
+                        continue;
+                    };
+                    let stat = diff_stat(&at(folder, rel), head, now).await?;
+                    if !stat.trim().is_empty() {
+                        scope.push_str("\nWorking-copy changes against HEAD (git diff --stat):\n");
+                        if !rel.is_empty() {
+                            scope.push_str(&format!("In {rel}:\n"));
+                        }
+                        scope.push_str(&stat);
+                    }
                 }
             }
             review_tree = Some(current);
@@ -296,6 +313,9 @@ impl Stage<'_> {
             .checkpoint(&self.run.id, PREEXISTING)
             .await?;
         let known = known.as_ref().and_then(|known| known["summary"].as_str());
+        if self.repo.multi() {
+            scope.push_str("\nEach fix task owns one repository: a problem that needs changes in several repositories is one finding per repository, each with its file_path in that repository, the same title, and a claim naming the part the other repository's finding covers.");
+        }
         if let Some(summary) = known {
             scope.push_str("\nChecks that already failed on the working copy this flow started from (not caused by this flow; report only new failures):\n");
             scope.push_str(clip(summary, 2_000));
@@ -339,7 +359,7 @@ impl Stage<'_> {
             let scope = &scope;
             async move {
                 let prompt = format!(
-                    "Review only the {lens} lens. {scope}\nReturn findings: [{{severity, title, file_path, line_start, symbol, claim, evidence, lens}}].                      Severity is blocker, major, minor or note. Include concrete evidence or return an empty array.",
+                    "Review only the {lens} lens. {scope}\nReturn findings: [{{severity, title, file_path, line_start, symbol, claim, evidence, lens}}].                      Severity is blocker, major, minor or note. Include concrete evidence or return an empty array.                      Also return score (0 to 10, one decimal: your judgement of the change through this lens, 10 = nothing to fix) and score_note (one line).",
                 );
                 let key = format!("lens-{round}-{lens}");
                 self.call(Call::new(AgentRole::LensReviewer, &key, &prompt).lens(&lens).delta(delta_only)).await
@@ -350,8 +370,8 @@ impl Stage<'_> {
         if receipts.iter().any(|(_, r)| r.is_none()) {
             return Ok(false);
         }
-        if let (Some(root), Some(expected)) = (&self.repo.root, &review_tree)
-            && tree(Path::new(root)).await? != *expected
+        if let Some(expected) = &review_tree
+            && self.stamp().await?.as_ref() != Some(expected)
         {
             return Err(Error::Conflict("the checkout changed during review".into()));
         }
@@ -361,6 +381,15 @@ impl Stage<'_> {
                 if self.live(snap) {
                     for (lens, receipt) in receipts {
                         if let Some(r) = receipt {
+                            snap.run
+                                .review_scores
+                                .retain(|s| s.round != round || s.lens != lens);
+                            snap.run.review_scores.push(ReviewScore {
+                                round,
+                                lens: lens.clone(),
+                                score: review_score(r.report.score.as_ref()),
+                                note: clip(r.report.score_note.trim(), 300).into(),
+                            });
                             for mut finding in r.report.findings {
                                 finding.lens.clone_from(&lens);
                                 finding.round = Some(round);
@@ -435,7 +464,7 @@ impl Stage<'_> {
                         Call::new(AgentRole::Skeptic, &job, &prompt).delta(
                             round > 1
                                 && self.run.config.delta_only_rereviews
-                                && self.repo.root.is_some(),
+                                && !self.repo.repos.is_empty(),
                         ),
                     )
                     .await?
@@ -511,12 +540,14 @@ impl Stage<'_> {
         };
         // Resume after the last finished iteration instead of replaying
         // earlier rounds (and their verifications) from the start round.
-        let (mut round, finished): (u32, u32) = match self.prior("fix-progress").await? {
+        let (mut round, mut finished): (u32, u32) = match self.prior("fix-progress").await? {
             Some(value) => serde_json::from_value(value)?,
             None => (start, 0),
         };
-        let prior_steps = self.service.store.snapshot(&self.run.id).await?.steps;
-        let need_gate = self.need_gate(&prior_steps);
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let need_gate = self.need_gate(&snap);
+        let checked = !snap.checks.is_empty();
+        let prior_steps = snap.steps;
         // Without a verification step, blocker and major claims are fixed
         // unverified (the loop's own re-review still verifies the result).
         let unverified = self.skipped_before(&prior_steps, StepKind::VerifyFindings);
@@ -544,33 +575,280 @@ impl Stage<'_> {
         if self.run.config.read_only {
             return Ok(Some(format!("Verified review round {round}.")));
         }
-        for iteration in finished..self.run.config.review_fix_iterations {
-            let tasks = self.split_fixes(round, unverified).await?;
-            if tasks.is_empty() {
-                break;
+        // A round with a confirmed blocker or major finding gets a fix round
+        // and a delta review while the preset allows, then one more each
+        // time the person asks to fix what still stands. A round without
+        // one ends the review: its confirmed minor findings get one fix pass
+        // and no further lens round.
+        let iterations = self.run.config.review_fix_iterations;
+        let (mut more, mut minor_fixed) = (false, false);
+        let why = loop {
+            // Kept per round: the fix marks the findings, so a resumed round
+            // would read as minor-only and skip its delta review.
+            let serious = match self.prior(&format!("fix-serious-{round}")).await? {
+                Some(serious) => serious.as_bool().unwrap_or(true),
+                None => {
+                    let serious = self.serious(round, unverified).await?;
+                    self.mark(&format!("fix-serious-{round}"), json!(serious))
+                        .await?;
+                    serious
+                }
+            };
+            if more || (serious && finished < iterations) || (!serious && iterations > 0) {
+                let Some(next) =
+                    Box::pin(self.fix_round(round, unverified, need_gate, checked, serious))
+                        .await?
+                else {
+                    return Ok(None);
+                };
+                match next {
+                    Some(next) if serious => {
+                        (round, finished, more) = (next, finished + 1, false);
+                        self.mark("fix-progress", json!([round, finished])).await?;
+                        continue;
+                    }
+                    Some(_) => minor_fixed = true,
+                    None if more => break "nothing the flow owns is left to fix",
+                    None => {}
+                }
             }
-            let snap = self.service.store.snapshot(&self.run.id).await?;
-            let tasks = snap
-                .tasks
-                .into_iter()
-                .filter(|t| tasks.contains(&t.id))
-                .collect();
-            if !self.fix_batch(tasks).await? {
-                return Ok(None);
+            if !serious {
+                break if minor_fixed {
+                    "no confirmed blocker or major findings; minor ones fixed without another round"
+                } else {
+                    "no confirmed blocker or major findings"
+                };
             }
-            if !self.record_fixed(round).await? {
-                return Ok(None);
+            match Box::pin(self.leftovers(round, unverified)).await? {
+                None => return Ok(None),
+                Some(true) => more = true,
+                Some(false) => {
+                    break "the open blocker or major findings were accepted as known issues";
+                }
             }
-            round += 1;
-            if !self.review_round(round, need_gate).await?
-                || !self.verify(round, &format!("verify-{round}")).await?
-            {
-                return Ok(None);
-            }
-            self.mark("fix-progress", json!([round, iteration + 1]))
+        };
+        // The fixes changed the tree Verify passed: verify the checklist
+        // again, reviewing each fix it needs on its own.
+        if checked
+            && (round > start || minor_fixed)
+            && !Box::pin(self.recheck("closing-verify", |c| c.kind != CheckKind::Human, true))
+                .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(format!("Stopped after review round {round}: {why}.")))
+    }
+
+    /// A confirmed blocker or major finding still standing after `round`:
+    /// verified by the skeptic, or reported when there is no skeptic step.
+    async fn serious(&self, round: u32, unverified: bool) -> Result<bool> {
+        let known = self.known_issues().await?;
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        Ok((snap.findings.iter()).any(|f| f.round <= round && standing(f, unverified, &known)))
+    }
+
+    /// One fix round on the round's verified findings, then (`serious`) the
+    /// command checks and a re-review. `Some(None)` = nothing to fix;
+    /// `None` = the run stopped.
+    async fn fix_round(
+        &self,
+        round: u32,
+        unverified: bool,
+        need_gate: bool,
+        checked: bool,
+        serious: bool,
+    ) -> Result<Option<Option<u32>>> {
+        let tasks = self.split_fixes(round, unverified).await?;
+        if tasks.is_empty() {
+            return Ok(Some(None));
+        }
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let tasks = snap
+            .tasks
+            .into_iter()
+            .filter(|t| tasks.contains(&t.id))
+            .collect();
+        if !Box::pin(self.fix_batch(tasks, false)).await? || !self.record_fixed(round).await? {
+            return Ok(None);
+        }
+        // Minor fixes only: the closing checklist verification covers them.
+        if !serious {
+            return Ok(Some(Some(round)));
+        }
+        let next = round + 1;
+        // A fix that breaks a command check goes to the verify fix path
+        // before the delta review sees it.
+        if (checked
+            && !Box::pin(self.recheck(
+                &format!("recheck-{next}"),
+                |c| c.kind == CheckKind::Command,
+                false,
+            ))
+            .await?)
+            || !Box::pin(self.review_round(next, need_gate)).await?
+            || !Box::pin(self.verify(next, &format!("verify-{next}"))).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(Some(next)))
+    }
+
+    /// Send the passed checks `which` selects back to verification (once
+    /// per `key`, with a fresh set of rounds) and run the verify loop.
+    async fn recheck(
+        &self,
+        key: &str,
+        which: impl Fn(&ThreadFlowCheck) -> bool + Send + Sync,
+        review: bool,
+    ) -> Result<bool> {
+        if self.prior(key).await?.is_none() {
+            let fresh = self.run.config.verify_fix_rounds;
+            self.service
+                .store
+                .change(&self.run.id, |snap, out| {
+                    if self.live(snap) {
+                        let now = Utc::now();
+                        for c in snap
+                            .checks
+                            .iter_mut()
+                            .filter(|c| c.status == CheckStatus::Passed && which(c))
+                        {
+                            c.status = CheckStatus::Pending;
+                            c.rounds_allowed = c.rounds_allowed.max(c.attempts + fresh);
+                            c.updated_at = now;
+                        }
+                        checkpoint(out, &self.key(key), true);
+                    }
+                    Ok(())
+                })
                 .await?;
         }
-        Ok(Some(format!("Finished on review round {round}.")))
+        Ok(Box::pin(self.verify_checks(review)).await?.is_some())
+    }
+
+    /// Ask the person about each blocker or major finding still standing
+    /// after the fix rounds: one blocking question per finding. `Some(true)`
+    /// = fix more, `Some(false)` = nothing left to fix, `None` = stopped.
+    async fn leftovers(&self, round: u32, unverified: bool) -> Result<Option<bool>> {
+        let key = format!("leftovers-{round}");
+        let asked: Vec<(Id, Id)> = match self.prior(&key).await? {
+            Some(value) => serde_json::from_value(value)?,
+            None => {
+                let known = self.known_issues().await?;
+                let asked: Vec<(Id, Id)> = self
+                    .service
+                    .store
+                    .change(&self.run.id, |snap, out| {
+                        if !self.live(snap) {
+                            return Ok(Vec::new());
+                        }
+                        let standing: Vec<_> = snap
+                            .findings
+                            .iter()
+                            .filter(|f| standing(f, unverified, &known))
+                            .cloned()
+                            .collect();
+                        let mut asked = Vec::new();
+                        for f in standing {
+                            let place = match f.line_start {
+                                Some(line) => format!("{}:{line}", f.file_path),
+                                None => f.file_path.clone(),
+                            };
+                            let q = self.question(
+                                None,
+                                QuestionDraft {
+                                    question: clip(
+                                        &format!(
+                                            "Still {} after the review rounds: {}. Fix more, or accept it as a known issue?",
+                                            json!(f.severity).as_str().unwrap_or("open"),
+                                            f.title
+                                        ),
+                                        500,
+                                    )
+                                    .to_string(),
+                                    context: clip(
+                                        &format!(
+                                            "{}\n{place}\nSkeptic: {}",
+                                            f.claim,
+                                            f.verifier_note.as_deref().unwrap_or_default()
+                                        ),
+                                        4000,
+                                    )
+                                    .to_string(),
+                                    options: vec![FIX_MORE.into(), ACCEPT.into()],
+                                },
+                            );
+                            asked.push((f.id.clone(), q.id.clone()));
+                            snap.questions.push(q);
+                        }
+                        if !asked.is_empty() && snap.run.status == RunStatus::Running {
+                            super::agents::wait_for_human(snap, &self.step.id, None);
+                        }
+                        checkpoint(out, &self.key(&key), &asked);
+                        Ok(asked)
+                    })
+                    .await?;
+                if !asked.is_empty() {
+                    self.service
+                        .notify_root(
+                            self.run,
+                            &format!(
+                                "❓ Thread Flow needs your decision on {} finding(s) still open after the review rounds: fix more, or accept as a known issue.",
+                                asked.len()
+                            ),
+                        )
+                        .await;
+                }
+                asked
+            }
+        };
+        if asked.is_empty() {
+            return Ok(Some(false));
+        }
+        let Some(snap) = Box::pin(self.when_runnable()).await? else {
+            return Ok(None);
+        };
+        let mut known = self.known_issues().await?;
+        let mut fix = false;
+        for (finding, question) in &asked {
+            let accepted = snap
+                .questions
+                .iter()
+                .find(|q| &q.id == question)
+                .is_none_or(|q| {
+                    q.status == QuestionStatus::Dismissed
+                        || q.answer
+                            .as_deref()
+                            .is_some_and(|a| a.to_lowercase().contains("accept"))
+                });
+            if !accepted {
+                fix = true;
+            } else if !known.contains(finding) {
+                known.push(finding.clone());
+            }
+        }
+        self.service
+            .store
+            .change(&self.run.id, |snap, out| {
+                if self.live(snap) {
+                    checkpoint(out, KNOWN_ISSUES, &known);
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(Some(fix))
+    }
+
+    /// Findings the person accepted as known issues.
+    pub(super) async fn known_issues(&self) -> Result<Vec<Id>> {
+        Ok(self
+            .service
+            .store
+            .checkpoint(&self.run.id, KNOWN_ISSUES)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default())
     }
 
     async fn split_fixes(&self, round: u32, unverified: bool) -> Result<Vec<Id>> {
@@ -578,29 +856,40 @@ impl Stage<'_> {
         if let Some(prior) = self.prior(&key).await? {
             return Ok(serde_json::from_value(prior)?);
         }
+        let known = self.known_issues().await?;
         self.service
             .store
             .change(&self.run.id, |snap, out| {
                 if !self.live(snap) {
                     return Ok(Vec::new());
                 }
-                let mut by_path: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+                // Findings are batched by folder; a path outside the flow is skipped.
+                let mut by_folder: BTreeMap<String, Vec<usize>> = BTreeMap::new();
                 for (index, f) in snap.findings.iter().enumerate() {
                     let fixable = f.status == FindingStatus::Verified
                         || (unverified
                             && f.status == FindingStatus::Unverified
                             && matches!(f.severity, Severity::Blocker | Severity::Major));
-                    if !fixable || f.round > round {
+                    let path = f.file_path.trim();
+                    if !fixable
+                        || f.round > round
+                        || known.contains(&f.id)
+                        || !(path.is_empty() || owned_path(path))
+                    {
                         continue;
                     }
-                    if let Some(owner) = fix_owner(&f.file_path) {
-                        by_path.entry(owner).or_default().push(index);
-                    }
+                    let folder = Path::new(path).parent().and_then(Path::to_str);
+                    by_folder
+                        .entry(folder.unwrap_or_default().into())
+                        .or_default()
+                        .push(index);
                 }
-                let groups = merge_overlaps(by_path);
                 let mut tasks = Vec::new();
-                for (path, indexes) in groups {
-                    let description = indexes
+                for (folder, indexes) in by_folder {
+                    let owner = self
+                        .fix_owners([std::slice::from_ref(&folder)])
+                        .swap_remove(0);
+                    let mut description = indexes
                         .iter()
                         .map(|&index| {
                             let f = &snap.findings[index];
@@ -614,17 +903,15 @@ impl Stage<'_> {
                         })
                         .collect::<Vec<_>>()
                         .join("\n\n");
-                    let place = if path == "." {
-                        "the flow folder"
-                    } else {
-                        path.as_str()
-                    };
+                    if self.repo.multi() {
+                        description.push_str(&format!("\n\nThis task owns {owner} only. A part of these findings in another repository is that repository's own finding and fix task: leave it, name it in your summary, and do not ask to widen this task."));
+                    }
                     let task = self.task(
                         snap.tasks.len() + 1,
                         TaskDraft {
-                            title: format!("Fix review findings in {place}"),
+                            title: fix_title("Fix review findings", &folder),
                             description,
-                            owned_files: vec![path],
+                            owned_files: vec![owner],
                         },
                     );
                     for index in indexes {
@@ -642,25 +929,18 @@ impl Stage<'_> {
             .await
     }
 
-    async fn fix_batch(&self, tasks: Vec<ThreadFlowTask>) -> Result<bool> {
-        let capacity = if self.repo.root.is_some() && self.run.config.max_worktrees > 1 {
-            self.run.config.max_worktrees.min(self.parallel_agents())
-        } else {
-            1
-        };
-        let results = stream::iter(
-            tasks
-                .into_iter()
-                .map(|task| async move { self.run_task(&task.id, true, false).await }),
-        )
-        .buffer_unordered(capacity)
-        .collect::<Vec<_>>()
-        .await;
-        Ok(results
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .all(|done| done))
+    /// Build fix tasks one at a time, each from the tree the previous one
+    /// integrated (a fix owns the whole flow folder); `review` reviews each
+    /// before the next starts.
+    pub(super) async fn fix_batch(&self, tasks: Vec<ThreadFlowTask>, review: bool) -> Result<bool> {
+        for task in tasks {
+            if !Box::pin(self.run_task(&task.id, true, review)).await?
+                || (review && !Box::pin(self.review_task(&task.id)).await?)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn record_fixed(&self, round: u32) -> Result<bool> {
@@ -689,45 +969,26 @@ impl Stage<'_> {
     }
 }
 
-/// What a fix task owns for a finding at `file_path`: the finding's folder,
-/// so the fix can reach its tests and siblings, or the whole flow folder
-/// (`.`) for a finding without a path. A path outside the flow is skipped.
-pub(super) fn fix_owner(file_path: &str) -> Option<String> {
-    if file_path.trim().is_empty() {
-        return Some(".".into());
-    }
-    owned_path(file_path).then(|| {
-        Path::new(file_path)
-            .parent()
-            .and_then(Path::to_str)
-            .filter(|parent| !parent.is_empty())
-            .unwrap_or(file_path)
-            .to_string()
-    })
+/// A reviewer's 0–10 score given as a number or text (`9.3`, `"9.3/10"`),
+/// to one decimal; anything else, or out of range, is none.
+pub(super) fn review_score(value: Option<&serde_json::Value>) -> Option<f32> {
+    let n = match value? {
+        serde_json::Value::Number(n) => n.as_f64()?,
+        serde_json::Value::String(s) => s.split('/').next()?.trim().parse().ok()?,
+        _ => return None,
+    };
+    (0.0..=10.0)
+        .contains(&n)
+        .then(|| ((n * 10.0).round() / 10.0) as f32)
 }
 
-pub(super) fn merge_overlaps(
-    mut by_path: BTreeMap<String, Vec<usize>>,
-) -> BTreeMap<String, Vec<usize>> {
-    // A folder-wide owner absorbs every other group.
-    if let Some(mut all) = by_path.remove(".") {
-        for (_, mut indexes) in by_path {
-            all.append(&mut indexes);
-        }
-        return BTreeMap::from([(".".to_string(), all)]);
+/// A fix task's title, naming the area its batch came from.
+pub(super) fn fix_title(what: &str, area: &str) -> String {
+    if area.is_empty() {
+        what.into()
+    } else {
+        clip(&format!("{what} in {area}"), 200).into()
     }
-    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (path, mut indexes) in by_path {
-        if let Some((_, owner)) = groups
-            .iter_mut()
-            .find(|(p, _)| is_owned(&path, std::slice::from_ref(*p)))
-        {
-            owner.append(&mut indexes);
-        } else {
-            groups.insert(path, indexes);
-        }
-    }
-    groups
 }
 
 fn validate_verifications(
@@ -847,6 +1108,16 @@ fn is_benign_gate_env(kv: &str) -> bool {
         .is_some_and(|(k, _)| BENIGN_GATE_ENV_KEYS.contains(&k))
 }
 
+/// A blocker or major finding still open: verified by the skeptic, or
+/// reported when there is no skeptic step, and not accepted as known.
+fn standing(f: &ThreadFlowFinding, unverified: bool, known: &[Id]) -> bool {
+    f.duplicate_of.is_none()
+        && !known.contains(&f.id)
+        && matches!(f.severity, Severity::Blocker | Severity::Major)
+        && (f.status == FindingStatus::Verified
+            || (unverified && f.status == FindingStatus::Unverified))
+}
+
 #[cfg(test)]
 pub(crate) fn command_matches_any_evidence(reported: &str, executed: &[String]) -> bool {
     command_matches_any_evidence_in(reported, executed, None, None)
@@ -894,6 +1165,12 @@ pub(crate) fn command_matches_any_evidence_in(
                     .all(|kv| rep.env.contains(kv) || is_benign_gate_env(kv))
         })
     })
+}
+
+/// The folder a command's leading `cd` names, as a path in the flow folder.
+pub(super) fn command_folder(command: &str) -> Option<String> {
+    let first = attested_commands(command).into_iter().next()?;
+    resolve_cd(first, None)?.cd
 }
 
 /// Resolve a leading `cd` to the folder it names so `cd ui`, `cd ./ui/` and

@@ -24,9 +24,94 @@ use crate::presets;
 use crate::service::FlowsService;
 use crate::types::*;
 
+#[async_trait::async_trait]
 pub trait FlowsCtx: Send + Sync + 'static {
     fn flows(&self) -> &Arc<FlowsService>;
     fn roles(&self) -> &Arc<dyn RoleChecker>;
+    /// The host's registered repositories; `None` turns pull requests off.
+    fn git(&self) -> Option<&dyn otto_git::GitCtx> {
+        None
+    }
+    /// The Otto repository registered at Git root `root` that `user` may
+    /// open pull requests in; `None` when there is none.
+    async fn flow_repo(&self, user: &User, root: &std::path::Path) -> Result<Option<FlowRepo>> {
+        let Some(git) = self.git() else {
+            return Ok(None);
+        };
+        let Some(repo) = git
+            .store()
+            .get_repo_by_path(&root.to_string_lossy())
+            .await?
+        else {
+            return Ok(None);
+        };
+        if self
+            .roles()
+            .check(user, &repo.workspace_id, WorkspaceRole::Editor)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let default_branch = otto_git::LocalGit::new(&repo.path)
+            .default_branch()
+            .await
+            .unwrap_or_else(|| "main".into());
+        Ok(Some(FlowRepo {
+            id: repo.id,
+            name: repo.name,
+            default_branch,
+        }))
+    }
+    /// Push `req.source_branch` from `checkout` and open the pull request:
+    /// its number and URL. `replace`: an earlier attempt pushed this
+    /// flow-owned branch, so push it with a lease.
+    async fn open_flow_pr(
+        &self,
+        user: &User,
+        repo_id: &Id,
+        checkout: &std::path::Path,
+        req: &otto_core::api::CreatePrReq,
+        replace: bool,
+    ) -> Result<(u64, String)> {
+        let Some(git) = self.git() else {
+            return Err(Error::Conflict(
+                "pull requests are not available here".into(),
+            ));
+        };
+        // flow_repo checked the Editor role in this request.
+        let repo = git.store().get_repo(repo_id).await?;
+        let user = AuthUser(user.clone());
+        let pr =
+            otto_git::http::push_and_create_pr(git, &user, &repo, checkout, req, replace).await?;
+        Ok((pr.number, pr.url))
+    }
+    /// Run a flow `api` check's `requests` through the API client against
+    /// `base_url` as `user`: saved as the automation `automation` (the check's
+    /// earlier `automation_id` when it has one) in the collection `collection`
+    /// and recorded as an automation run attributed
+    /// to flow run `flow_run`. Returns the run as stored.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_api_check(
+        &self,
+        _user: &User,
+        _wid: &Id,
+        _flow_run: &Id,
+        _collection: &str,
+        _automation: &str,
+        _automation_id: Option<&Id>,
+        _requests: &[CheckRequest],
+        _base_url: &str,
+    ) -> Result<otto_core::api::ApiAutomationRun> {
+        Err(Error::Conflict("API checks are not available here".into()))
+    }
+}
+
+/// A registered repository a flow's pull request can target.
+pub struct FlowRepo {
+    pub id: Id,
+    pub name: String,
+    pub default_branch: String,
 }
 
 pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
@@ -48,6 +133,14 @@ pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
             post(answer),
         )
         .route("/thread-flows/{run_id}/tasks/{tid}", patch(update_task))
+        .route("/thread-flows/{run_id}/checks", post(add_check))
+        .route("/thread-flows/{run_id}/checks/{cid}", patch(update_check))
+        .route(
+            "/thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}",
+            get(evidence_file),
+        )
+        .route("/thread-flows/checks/{cid}/api-run", post(run_api_check))
+        .route("/thread-flows/{run_id}/pull-request", post(pull_request))
         .route("/thread-flows/{run_id}/findings", post(report_finding))
         .route(
             "/thread-flows/{run_id}/findings/{fid}",
@@ -449,6 +542,140 @@ async fn update_task(
     )
     .await?;
     Ok(Json(ctx.flows().update_task(&run, &task, req).await?))
+}
+
+async fn add_check(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(run): Path<Id>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<AddFlowCheckReq>,
+) -> ApiResult<(StatusCode, Json<ThreadFlowCheck>)> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ctx.flows().add_check(&run, req).await?),
+    ))
+}
+
+#[derive(Deserialize)]
+struct RunApiCheckReq {
+    base_url: String,
+}
+
+/// The run's own worker thread asks the daemon to run a check's requests.
+async fn run_api_check(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(check): Path<Id>,
+    Json(req): Json<RunApiCheckReq>,
+) -> ApiResult<Json<ApiCheckRun>> {
+    let service = ctx.flows();
+    service.initialize().await?;
+    let run = service.store.run_for_check(&check).await?;
+    run_access(&*ctx, &user, auth.as_deref(), &run, WorkspaceRole::Editor).await?;
+    let session = auth.as_deref().and_then(|a| a.managed_session_id.as_ref());
+    Ok(Json(
+        service
+            .run_api_check(&*ctx, &user, session, &check, &req.base_url)
+            .await?,
+    ))
+}
+
+async fn update_check(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path((run, check)): Path<(Id, Id)>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<UpdateFlowCheckReq>,
+) -> ApiResult<Json<ThreadFlowCheck>> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    Ok(Json(
+        ctx.flows()
+            .update_check(&run, &check, &user.id, req)
+            .await?,
+    ))
+}
+
+/// The policy every evidence file is served with.
+const EVIDENCE_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:";
+
+async fn evidence_file(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path((run, check, round, name)): Path<(Id, Id, u32, String)>,
+    Query(scope): Query<WorkspaceQuery>,
+) -> ApiResult<Response> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Viewer,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    let (bytes, kind) = ctx
+        .flows()
+        .evidence_file(&run, &check, round, &name)
+        .await?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, kind),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (axum::http::header::CACHE_CONTROL, "private, max-age=3600"),
+            // A file opened directly (an agent's HTML snapshot) never runs
+            // script or reaches the daemon's origin.
+            (axum::http::header::CONTENT_SECURITY_POLICY, EVIDENCE_CSP),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn pull_request(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(run): Path<Id>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<FlowPullRequestReq>,
+) -> ApiResult<Response> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    Ok(if req.dry_run {
+        Json(crate::pull_request::preview(&*ctx, &user, &run, &req).await?).into_response()
+    } else {
+        let pr = crate::pull_request::create(&*ctx, &user, &run, &req).await?;
+        (StatusCode::CREATED, Json(pr)).into_response()
+    })
 }
 
 async fn report_finding(

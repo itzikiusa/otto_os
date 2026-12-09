@@ -1,6 +1,6 @@
 <script lang="ts">
   // Commit search above the graph. ⌘/Ctrl+F focuses the box; typing runs
-  // `log --all --grep=<q>` (or `--author=<q>`) on the daemon after a 250 ms
+  // `log --all --grep=<q>` (or `--author`, a path, `-S`) on the daemon after a 250 ms
   // debounce, and clicking a hit asks the graph to select that commit through
   // `gitBridge` (no prop path from here into GraphView).
   //
@@ -19,18 +19,28 @@
 
   interface Props {
     repoId: string;
+    /** History scope (G-160): every branch, or only the checked-out one. */
+    scope?: 'all' | 'head';
+    onscope?: (scope: 'all' | 'head') => void;
   }
-  let { repoId }: Props = $props();
+  let { repoId, scope = 'all', onscope }: Props = $props();
 
   let q = $state('');
-  /** Search the AUTHOR instead of the subject. */
-  let byAuthor = $state(false);
+  /** What the term matches: the message, the AUTHOR, a changed PATH, or
+   *  code a commit added or removed (`-S`, G-336). */
+  type Mode = 'grep' | 'author' | 'path' | 'pickaxe';
+  let mode = $state<Mode>('grep');
+  const byAuthor = $derived(mode === 'author');
+  const MODE_TEXT: Record<Mode, string> = { grep: 'commit messages', author: 'commits by author', path: 'commits by changed path', pickaxe: 'code added or removed' };
   let results = $state<CommitInfo[]>([]);
+  /** The last page came back full: older matches exist (no 200-hit stop). */
+  let moreHits = $state(false);
+  let loadingMoreHits = $state(false);
   let searching = $state(false);
   /** The query `results` belong to ('' = no active search). */
   let ran = $state('');
-  /** Which mode (`author` vs `grep`) produced `results`. */
-  let ranByAuthor = $state(false);
+  /** Which mode produced `results`. */
+  let ranMode = $state<Mode>('grep');
   /** Inline error when the last search failed (offers Retry instead of 0 matches). */
   let searchError = $state<string | null>(null);
   /** Keyboard-highlighted result SHA (↑/↓ navigation). */
@@ -60,7 +70,7 @@
   let inflight: AbortController | null = null;
 
   const queryComplete = $derived(
-    !searching && !searchError && ran !== '' && ran === q.trim() && ranByAuthor === byAuthor,
+    !searching && !searchError && ran !== '' && ran === q.trim() && ranMode === mode,
   );
 
   // Re-running a repo switch must not leave another repo's hits on screen.
@@ -125,26 +135,26 @@
     inflight?.abort();
     const ac = new AbortController();
     inflight = ac;
-    const modeAuthor = byAuthor;
-    const field = modeAuthor ? 'author' : 'grep';
+    const field = mode;
     searching = true;
     searchError = null;
     try {
       const rows = await api.get<CommitInfo[]>(
-        `/repos/${repoId}/log?all=true&limit=200&${field}=${encodeURIComponent(term)}`,
+        searchUrl(field, term, 0),
         ac.signal,
       );
       if (ac !== inflight) return; // a newer query already won
       results = rows;
+      moreHits = rows.length >= PAGE_HITS;
       ran = term;
-      ranByAuthor = modeAuthor;
+      ranMode = field;
       searchError = null;
       activeSha = rows[0]?.sha ?? null;
     } catch (e) {
       if (isAbortError(e)) return;
       results = [];
       ran = term;
-      ranByAuthor = modeAuthor;
+      ranMode = field;
       activeSha = null;
       searchError = loadErrorText(e);
     } finally {
@@ -155,8 +165,37 @@
     }
   }
 
+  const PAGE_HITS = 200;
+  const searchUrl = (field: string, term: string, skip: number): string =>
+    `/repos/${repoId}/log?all=${scope !== 'head'}&limit=${PAGE_HITS}&skip=${skip}&${field}=${encodeURIComponent(term)}`;
+
+  /** A pasted commit sha (7–64 hex) jumps straight to that commit (G-335). */
+  const SHA_RE = /^[0-9a-f]{7,64}$/i;
+
+  /** The next 200 matches of the settled query, appended. */
+  async function loadMoreHits(): Promise<void> {
+    if (!queryComplete || loadingMoreHits) return;
+    const term = ran;
+    const field = ranMode;
+    loadingMoreHits = true;
+    try {
+      const rows = await api.get<CommitInfo[]>(searchUrl(field, term, results.length));
+      if (term !== ran) return;
+      const seen = new Set(results.map((c) => c.sha));
+      results = results.concat(rows.filter((c) => !seen.has(c.sha)));
+      moreHits = rows.length >= PAGE_HITS;
+    } catch (e) {
+      searchError = loadErrorText(e);
+    } finally {
+      loadingMoreHits = false;
+    }
+  }
+
   function toggleAuthor(): void {
-    byAuthor = !byAuthor;
+    toggleMode('author');
+  }
+  function toggleMode(m: Mode): void {
+    mode = mode === m ? 'grep' : m;
     if (q.trim()) schedule();
   }
 
@@ -201,7 +240,11 @@
     } else if (e.key === 'Enter') {
       const term = q.trim();
       if (!term) return;
-      if (queryComplete && results.length > 0) {
+      if (mode === 'grep' && SHA_RE.test(term)) {
+        e.preventDefault();
+        listOpen = false;
+        gitBridge.focusCommit(repoId, term.toLowerCase());
+      } else if (queryComplete && results.length > 0) {
         e.preventDefault();
         const target = (activeSha ? results.find((c) => c.sha === activeSha) : null) ?? results[0];
         if (target) pick(target);
@@ -235,8 +278,8 @@
         aria-expanded={listOpen && results.length > 0}
         aria-controls={listId}
         aria-activedescendant={listOpen && activeIndex >= 0 ? `${listId}-opt-${activeIndex}` : undefined}
-        placeholder={byAuthor ? 'Search commits by author — ⌘F' : 'Search commit messages — ⌘F'}
-        aria-label={byAuthor ? 'Search commits by author' : 'Search commit messages'}
+        placeholder={mode === 'grep' ? 'Search messages, or paste a SHA — ⌘F' : `Search ${MODE_TEXT[mode]} — ⌘F`}
+        aria-label={`Search ${MODE_TEXT[mode]}`}
         spellcheck="false"
       />
       <button
@@ -247,12 +290,30 @@
       >
         Author
       </button>
+      <button class="chip gsb-author-toggle" aria-pressed={mode === 'path'} onclick={() => toggleMode('path')} title="Match commits that changed this path (a file or a folder)">Path</button>
+      <button class="chip gsb-author-toggle" aria-pressed={mode === 'pickaxe'} onclick={() => toggleMode('pickaxe')} title="Match commits that added or removed this exact text">Code</button>
       {#if q}
         <button class="gsb-x" onclick={clear} aria-label="Clear search" title="Clear search">
           <Icon name="x" size={12} />
         </button>
       {/if}
     </div>
+
+    {#if onscope}
+      <select
+        class="gsb-scope"
+        aria-label="History scope"
+        title="Which history the graph and search show"
+        value={scope}
+        onchange={(e) => {
+          onscope((e.currentTarget as HTMLSelectElement).value === 'head' ? 'head' : 'all');
+          if (q.trim()) schedule();
+        }}
+      >
+        <option value="all">All branches</option>
+        <option value="head">Current branch</option>
+      </select>
+    {/if}
 
     {#if ran || searching}
       <div class="gsb-banner" class:error={!!searchError}>
@@ -262,10 +323,13 @@
           <span title={searchError}>Search failed</span>
           <button type="button" class="gsb-link" onclick={() => void run(q.trim() || ran)}>Retry</button><!-- ui-guards: allow -->
         {:else}
-          <!-- The daemon caps a search at 200 hits — say so rather than
-               implying those are ALL the matches. -->
-          <Badge><span class="num">{results.length >= 200 ? '200+ matches' : `${results.length} match${results.length === 1 ? '' : 'es'}`}</span></Badge>
+          <!-- A search reads 200 hits a page: a full page says "N+" and
+               offers the next page instead of implying those are ALL. -->
+          <Badge><span class="num">{moreHits ? `${results.length}+ matches` : `${results.length} match${results.length === 1 ? '' : 'es'}`}</span></Badge>
           <span class="gsb-query" title={ran}>for "{ran}"</span>
+          {#if moreHits}
+            <button type="button" class="gsb-link" disabled={loadingMoreHits} onclick={() => void loadMoreHits()}>{loadingMoreHits ? 'Loading…' : 'Load more'}</button><!-- ui-guards: allow -->
+          {/if}
         {/if}
         <button type="button" class="gsb-link" onclick={clear}>Clear</button>
       </div>
@@ -317,7 +381,7 @@
     align-items: center;
     gap: 6px;
     flex: 1;
-    min-width: 180px;
+    min-width: min(100%, 300px); /* room for the input beside Author · Path · Code */
     max-width: 460px;
     padding: 2px 8px;
     border: 1px solid var(--border);
@@ -330,13 +394,21 @@
   }
   .gsb-input {
     flex: 1;
-    min-width: 0;
+    min-width: 80px;
     border: none;
     background: transparent;
     color: var(--text);
     font-size: var(--fs-s);
     padding: 2px 0;
     outline: none;
+  }
+  .gsb-scope {
+    font-size: var(--fs-xs);
+    padding: 2px 4px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text);
   }
   .gsb-x {
     border: none;

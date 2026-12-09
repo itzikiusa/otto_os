@@ -260,3 +260,156 @@ async fn confirmed_force_push_moves_the_tracking_ref() {
     assert_eq!(git(&bare, &["rev-parse", "main"]), head);
     assert_eq!(git(&work, &["rev-parse", "refs/remotes/origin/main"]), head);
 }
+
+/// G-014: a plain Push sends only the checked-out branch. `push.default=
+/// matching` is refused instead of publishing every matching branch, and a
+/// configured `push.followTags` does not ride along.
+#[tokio::test]
+async fn plain_push_sends_only_the_checked_out_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bare, work) = (dir.path().join("remote.git"), dir.path().join("work"));
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+    git(dir.path(), &["clone", "-q", bare.to_str().unwrap(), "work"]);
+    for (k, v) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.test"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&work, &["config", k, v]);
+    }
+    git(&work, &["commit", "--allow-empty", "-qm", "base"]);
+    git(&work, &["push", "-q", "-u", "origin", "main"]);
+    git(&work, &["branch", "other"]);
+    git(&work, &["push", "-q", "origin", "other"]);
+    git(&work, &["checkout", "-q", "other"]);
+    git(&work, &["commit", "--allow-empty", "-qm", "other work"]);
+    git(&work, &["checkout", "-q", "main"]);
+    git(&work, &["commit", "--allow-empty", "-qm", "main work"]);
+    git(&work, &["tag", "-a", "v1", "-m", "v1"]);
+    let remote_other = git(&bare, &["rev-parse", "refs/heads/other"]);
+    let remote_main = git(&bare, &["rev-parse", "refs/heads/main"]);
+    let local = LocalGit::new(&work);
+
+    git(&work, &["config", "push.default", "matching"]);
+    let err = local.push_with(None, None, false).await.unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/other"]), remote_other);
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), remote_main);
+
+    git(&work, &["config", "push.default", "simple"]);
+    git(&work, &["config", "push.followTags", "true"]);
+    local.push_with(None, None, false).await.unwrap();
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/heads/main"]),
+        git(&work, &["rev-parse", "main"])
+    );
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/other"]), remote_other);
+    assert_eq!(git(&bare, &["tag", "-l"]), "");
+}
+
+/// G-103: a push whose submodule commit is not on the submodule's remote is a
+/// typed 409 naming the path, and nothing is sent.
+#[tokio::test]
+async fn push_refuses_an_unpublished_submodule_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    git(d, &["init", "-q", "--bare", "-b", "main", "sub.git"]);
+    git(d, &["init", "-q", "--bare", "-b", "main", "super.git"]);
+    git(
+        d,
+        &["clone", "-q", d.join("sub.git").to_str().unwrap(), "sub"],
+    );
+    git(
+        d,
+        &["clone", "-q", d.join("super.git").to_str().unwrap(), "work"],
+    );
+    for repo in ["sub", "work"] {
+        for (k, v) in [
+            ("user.name", "F"),
+            ("user.email", "f@example.test"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&d.join(repo), &["config", k, v]);
+        }
+    }
+    let sub = d.join("sub");
+    git(&sub, &["commit", "--allow-empty", "-qm", "sub base"]);
+    git(&sub, &["push", "-q", "origin", "main"]);
+    let work = d.join("work");
+    git(
+        &work,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            d.join("sub.git").to_str().unwrap(),
+            "libs/sub",
+        ],
+    );
+    git(&work, &["commit", "-qm", "add sub"]);
+    git(&work, &["push", "-q", "-u", "origin", "main"]);
+    let inner = work.join("libs/sub");
+    for (k, v) in [
+        ("user.name", "F"),
+        ("user.email", "f@example.test"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&inner, &["config", k, v]);
+    }
+    git(&inner, &["commit", "--allow-empty", "-qm", "unpublished"]);
+    git(&work, &["commit", "-qam", "bump sub"]);
+    let before = git(&d.join("super.git"), &["rev-parse", "main"]);
+    let err = LocalGit::new(&work)
+        .push_with(None, None, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains("submodule libs/sub")),
+        "{err:?}"
+    );
+    assert_eq!(git(&d.join("super.git"), &["rev-parse", "main"]), before);
+}
+
+/// G-196: with `remote.pushDefault=fork`, publishing a branch and pushing a
+/// tag land on the fork, not on origin; an explicit remote wins for a tag.
+#[tokio::test]
+async fn branch_and_tag_pushes_follow_the_push_remote() {
+    let (dir, local) = fixture();
+    let root = dir.path();
+    for name in ["origin.git", "fork.git"] {
+        git(
+            root,
+            &["init", "-q", "--bare", root.join(name).to_str().unwrap()],
+        );
+        git(
+            root,
+            &[
+                "remote",
+                "add",
+                name.trim_end_matches(".git"),
+                root.join(name).to_str().unwrap(),
+            ],
+        );
+    }
+    git(root, &["config", "remote.pushDefault", "fork"]);
+    git(root, &["checkout", "-qb", "feat"]);
+    git(root, &["tag", "v1"]);
+    local.push_branch(None, Some("feat")).await.expect("push");
+    local
+        .push_tag("v1", &local.push_remote_for("").await, None)
+        .await
+        .expect("tag");
+    let refs = |r: &str| git(&root.join(r), &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(refs("fork.git"), "refs/heads/feat\nrefs/tags/v1");
+    assert_eq!(refs("origin.git"), "");
+    local
+        .push_tag("v1", "origin", None)
+        .await
+        .expect("tag to origin");
+    assert_eq!(refs("origin.git"), "refs/tags/v1");
+}

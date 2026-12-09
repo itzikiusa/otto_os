@@ -1,15 +1,34 @@
 <script lang="ts">
-  // Flow Monitor › Summary & health: the final summary, the before/after
-  // comparison (performance flows), the token breakdown with what the digest /
+  // Flow Monitor › Summary & health: the final summary with its one main
+  // action, Create pull request (the PR link once it exists), the
+  // before/after comparison, the token breakdown with what the digest /
   // delta re-reviews / dedup saved, the heavy-lock state and machine health.
-  import type { FlowRunSnapshot } from '../../../lib/api/types';
+  import type { FlowPullRequest, FlowRunSnapshot } from '../../../lib/api/types';
+  import Icon from '../../../lib/components/Icon.svelte';
+  import { openExternal } from '../../../lib/external';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import FlowBadge from './FlowBadge.svelte';
-  import { TREND, comparisonTrend, compactNumber, durationLabel } from './flowModel';
+  import FlowPrSheet from './FlowPrSheet.svelte';
+  import { BET, TREND, writtenRepos, betLedger, betOutcome, comparisonTrend, compactNumber, durationLabel, reviewRoundLabel, reviewRounds, reviewStop, timesLabel } from './flowModel';
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const run = $derived(snap.run);
   const m = $derived(run.metrics ?? {});
   const res = $derived(m.resources ?? null);
+  // The PR this run opened: from the run, or the one just created here
+  // until the live update lands.
+  // Over several repositories: one per repository the run wrote to.
+  let created = $state.raw<Record<string, FlowPullRequest>>({});
+  /** The open sheet's repository (`''` = the run's one repository). */
+  let sheet = $state<string | null>(null);
+  const repos = $derived(writtenRepos(snap));
+  const prFor = (repo: string): FlowPullRequest | null => run.pull_requests?.find((p) => (p.repo ?? '') === repo) ?? created[repo] ?? null;
+  const pr = $derived(repos.length ? null : prFor(''));
+  const finished = $derived(run.status === 'completed' && !run.config.read_only);
+  const canPr = $derived(finished && !repos.length && !pr);
+  const rounds = $derived(reviewRounds(run));
+  const stop = $derived(reviewStop(snap));
+  const ledger = $derived(betLedger(snap));
+  const kept = $derived(ledger.bets.filter((b) => b.bet.kept === true).length);
   const trends = $derived((run.comparison ?? []).map((c) => ({ c, t: comparisonTrend(c) })));
   const trendLine = $derived((['improved', 'unchanged', 'regressed'] as const).map((t) => `${trends.filter((x) => x.t === t).length} ${t}`).join(' · '));
   // What the run spent vs what the shared digest, dedup and delta re-reviews saved.
@@ -39,15 +58,77 @@
   );
 </script>
 
+{#if sheet !== null}
+  {@const repo = sheet}
+  <FlowPrSheet
+    runId={run.id}
+    repo={repo || undefined}
+    onclose={() => (sheet = null)}
+    oncreated={(row) => {
+      created = { ...created, [repo]: row };
+      sheet = null;
+    }}
+  />
+{/if}
+
 <div class="fsv" data-testid="flow-summary">
   <section>
-    <h4>Summary</h4>
+    <div class="fsv-head">
+      <h4>Summary</h4>
+      {#if canPr}
+        <button class="btn primary small" onclick={() => (sheet = '')} data-testid="flow-create-pr">
+          <Icon name="pr" size={13} /> Create pull request
+        </button>
+      {/if}
+    </div>
+    {#if pr}
+      <div class="fsv-pr" data-testid="flow-pr-link">
+        <button class="fsv-pr-link" onclick={() => void openExternal(pr.url)} title={pr.url}>
+          <Icon name="pr" size={13} /> <span>#{pr.number} {pr.title}</span> <Icon name="external" size={12} />
+        </button>
+        <p class="fsv-dim">The flow’s changes are still uncommitted in your checkout; <span class="mono">{pr.branch}</span> holds them.</p>
+      </div>
+    {/if}
+    {#if repos.length}
+      <ul class="fsv-repos" aria-label="Pull requests by repository" data-testid="flow-pr-repos">
+        {#each repos as repo (repo)}
+          {@const p = prFor(repo)}
+          <li class="fsv-repo" data-testid="flow-pr-repo">
+            <span class="mono fsv-repo-name" title={repo}>{repo}</span>
+            {#if p}
+              <button class="fsv-pr-link" onclick={() => void openExternal(p.url)} title={p.url}>
+                <Icon name="pr" size={13} /> <span>#{p.number} {p.title}</span> <Icon name="external" size={12} />
+              </button>
+            {:else if finished}
+              <button class="btn small" onclick={() => (sheet = repo)} data-testid="flow-create-pr">
+                <Icon name="pr" size={13} /> Create pull request
+              </button>
+            {:else}
+              <span class="fsv-dim">Pull request once the flow finishes</span>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
     {#if run.summary_markdown}
       <Markdown md={run.summary_markdown} small emoji={false} />
     {:else}
       <p class="fsv-dim" data-testid="flow-summary-empty">{noSummary}</p>
     {/if}
   </section>
+
+  {#if rounds.length > 0 || stop}
+    <section data-testid="flow-review-summary">
+      <h4>Review</h4>
+      {#if stop}<p class="fsv-dim" data-testid="flow-review-stop">{stop}</p>{/if}
+      {#if rounds.length > 0}
+        <ul class="fsv-rounds">
+          {#each [...rounds].reverse() as r (r.round)}<li>{reviewRoundLabel(r)}</li>{/each}
+        </ul>
+        <p class="fsv-dim">Scores out of 10 are each reviewer’s own opinion.</p>
+      {/if}
+    </section>
+  {/if}
 
   {#if trends.length > 0}
     <section>
@@ -63,6 +144,30 @@
                 <td>{withUnit(c.baseline, c.unit)}</td>
                 <td>{withUnit(c.after, c.unit)}</td>
                 <td class="fsv-change">{typeof c.delta === 'number' ? withUnit(c.delta, c.unit) : c.delta} <FlowBadge meta={TREND[t]} testid="flow-trend-{c.metric}" /></td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  {/if}
+
+  {#if ledger.bets.length > 0}
+    {@const m = ledger.metric}
+    <section>
+      <h4>Bets</h4>
+      <p class="fsv-dim" data-testid="flow-ledger-result">
+        {kept} of {ledger.bets.length} kept{m?.best != null ? ` · best ${m.best}${m.unit}` : ''}{timesLabel(m?.best, m) ? ` · ${timesLabel(m?.best, m)} the baseline` : ''}{m ? ` · target ${m.direction === 'lower' ? '≤' : '≥'} ${m.target}${m.unit}` : ''}
+      </p>
+      <div class="fsv-scroll">
+        <table class="fsv-table" data-testid="flow-ledger">
+          <thead><tr><th scope="col">Bet</th><th scope="col">Measured</th><th scope="col">Outcome</th></tr></thead>
+          <tbody>
+            {#each ledger.bets as { task, bet } (task.id)}
+              <tr>
+                <th scope="row" class="fsv-bet" title={bet.hypothesis}>{task.title}{#if bet.note}<span class="fsv-why">{bet.note}</span>{/if}</th>
+                <td>{bet.measured != null ? `${bet.measured}${m?.unit ?? ''}` : '—'}{timesLabel(bet.measured, m) ? ` · ${timesLabel(bet.measured, m)}` : ''}</td>
+                <td><FlowBadge meta={BET[betOutcome(bet.kept)]} /></td>
               </tr>
             {/each}
           </tbody>
@@ -116,6 +221,71 @@
     flex-direction: column;
     gap: 14px;
   }
+  .fsv-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-block-end: 6px;
+  }
+  .fsv-head h4 {
+    margin: 0;
+  }
+  .fsv-pr {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-block-end: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-m);
+    background: var(--surface-2);
+  }
+  .fsv-repos {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0 0 8px;
+    padding: 0;
+    list-style: none;
+  }
+  .fsv-repo {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 6px 10px;
+    border-radius: var(--radius-m);
+    background: var(--surface-2);
+  }
+  .fsv-repo-name {
+    flex: 1 1 8em;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fsv-pr-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    align-self: flex-start;
+    max-inline-size: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent-text);
+    font: inherit;
+    font-size: var(--fs-s);
+    cursor: pointer;
+  }
+  .fsv-pr-link span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fsv-pr-link:hover span {
+    text-decoration: underline;
+  }
   h4 {
     margin: 0 0 6px;
     font-size: var(--fs-xs);
@@ -133,6 +303,13 @@
     margin: 6px 0 0;
     font-size: var(--fs-s);
     color: var(--warning);
+  }
+  .fsv-rounds {
+    margin: 4px 0;
+    padding-inline-start: 16px;
+    font-size: var(--fs-s);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
   }
   .fsv-scroll {
     overflow-x: auto;
@@ -153,6 +330,15 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
     font-weight: 500;
+  }
+  .fsv-bet {
+    font-weight: 400;
+    overflow-wrap: anywhere;
+  }
+  .fsv-why {
+    display: block;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
   .fsv-change {
     white-space: nowrap;

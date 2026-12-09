@@ -337,6 +337,7 @@ mod tests {
             ok: true,
             assertions: serde_json::json!([]),
             error: None,
+            response_excerpt: None,
         });
         run.result_rows.push(0);
         repo.save(&run).await.unwrap();
@@ -410,6 +411,7 @@ mod tests {
             ok: !i.is_multiple_of(3),
             assertions: serde_json::json!([{"ok": true, "detail": "x".repeat(800)}]),
             error: None,
+            response_excerpt: None,
         }
     }
 

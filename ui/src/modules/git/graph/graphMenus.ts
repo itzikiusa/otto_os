@@ -9,8 +9,13 @@ import type { CommitInfo, RefBranch, RefTag, RefsResp, StashInfo, SubmoduleInfo,
 import { ui } from '../../../lib/stores/ui.svelte';
 import { splitRemoteRef } from '../refTracking';
 import { gitBridge } from '../../../lib/diff/gitBridge.svelte';
+import { git } from '../../../lib/stores/git.svelte';
+import { fullMessage, gitApi } from '../../../lib/api/git';
+import { openExternal } from '../../../lib/external';
+import { commitWebUrl, forgeLabel, forgeOf } from '../forgeLinks';
 import type { RefChip } from '../ref-menus';
 import type { GraphActions, RefKnowledge } from './graphActions.svelte';
+import { followsSubmodules, setFollowSubmodules } from '../submoduleFollow';
 
 /** GraphView's side of the menus: live state (getters) and its callbacks. */
 export interface GraphMenusHost {
@@ -42,6 +47,8 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
     createTagAt,
     createBranchFrom,
     renameBranch,
+    fastForward,
+    resetTo,
     deleteLocalBranch,
     deleteRemoteBranch,
     pushTag,
@@ -123,7 +130,7 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
         icon: 'branch',
         action: () => void checkout(c.sha, false),
       },
-      { label: 'Cherry-pick commit', icon: 'note', action: () => void cherryPick(c) },
+      { label: 'Cherry-pick commit', icon: 'note', action: () => void cherryPick(c, h.refs?.local.find((b) => b.is_current)?.sha) },
       { label: 'Bisect: known good revision…', icon: 'check', action: () => gitBridge.selectBisect(h.repoId, 'good', c.sha) },
       { label: 'Bisect: known bad revision…', icon: 'info', action: () => gitBridge.selectBisect(h.repoId, 'bad', c.sha) },
       { label: 'Plan interactive rebase onto this commit…', icon: 'merge', action: () => gitBridge.openRecovery(h.repoId, 'rebase', c.sha) },
@@ -152,16 +159,32 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
     items.push(...gitFlowItems(c.sha));
     items.push(
       { separator: true },
-      { label: 'Revert commit…', icon: 'refresh', action: () => void revertCommit(c) },
+      { label: 'Revert commit…', icon: 'refresh', action: () => void revertCommit(c, h.refs?.local.find((b) => b.is_current)?.sha) },
+      {
+        label: `Reset ${currentBranch ?? 'HEAD'} to this commit…`,
+        icon: 'undo',
+        action: () => void resetTo(c, h.refs?.local.find((b) => b.is_current)?.sha || null),
+      },
       { separator: true },
       { label: 'Copy commit SHA', icon: 'note', action: () => void clip(c.sha, c.sha) },
       { label: 'Copy short SHA', icon: 'note', action: () => void clip(c.short_sha, c.short_sha) },
       {
         label: 'Copy commit message',
         icon: 'note',
-        action: () => void clip(c.subject, c.subject),
+        // The whole message (G-159); the subject alone if it can't be read.
+        action: () => void gitApi.commitDetail(h.repoId, c.sha).then(fullMessage, () => c.subject).then((m) => clip(m, c.subject)),
       },
     );
+    // G-173: the commit's page on the forge.
+    const repo = git.allRepos.find((r) => r.id === h.repoId) ?? git.repos.find((r) => r.id === h.repoId);
+    const forge = forgeOf(repo?.remote_url, repo?.forge ?? repo?.provider);
+    const link = commitWebUrl(forge, c.sha);
+    if (forge && link) {
+      items.push(
+        { label: `Open commit on ${forgeLabel(forge)}`, icon: 'globe', action: () => void openExternal(link) },
+        { label: 'Copy commit link', icon: 'note', action: () => void clip(link, link) },
+      );
+    }
     ctxMenu.show(e, items, { filter: items.length > 12 });
   }
 
@@ -284,6 +307,14 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
           action: () => void rebaseOnto(b.name),
         });
       }
+      if (!isCurrent && currentBranch) {
+        items.push({ label: `Compare with ${currentBranch}`, icon: 'swap', action: () => gitBridge.openFileTool({ kind: 'compare', repoId: h.repoId, path: '', base: currentBranch, rev: b.name }) });
+      }
+      // Behind and nothing of its own: catch it up without switching to it.
+      if (!isCurrent && !wtElsewhere && b.upstream && (b.behind ?? 0) > 0 && !b.ahead) {
+        const up = b.upstream;
+        items.push({ label: `Fast-forward to ${up}`, icon: 'arrowDown', action: () => void fastForward(b.name, up) });
+      }
       items.push({ separator: true });
       items.push({
         label: 'Create branch from here…',
@@ -379,6 +410,12 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
     ctxMenu.show(e, items, { filter: items.length > 12 });
   }
 
+  /** The repo's remotes seen in its remote branches, origin first (origin alone when none is known). */
+  function tagRemotes(): string[] {
+    const names = new Set(['origin', ...(h.refs?.remote ?? []).map((b) => b.name.split('/')[0])]);
+    return [...names];
+  }
+
   function tagMenu(e: MouseEvent | KeyboardEvent, t: RefTag): void {
     const items: MenuItem[] = [
       {
@@ -387,19 +424,15 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
         action: () => void checkout(t.name, false),
       },
       { separator: true },
-      { label: 'Push tag to origin', icon: 'send', action: () => void pushTag(t.name) },
+      // One entry per remote (G-196): a fork's `upstream` is a destination too.
+      ...tagRemotes().map((r): MenuItem => ({ label: `Push tag to ${r}`, icon: 'send', action: () => void pushTag(t.name, r) })),
       {
         label: 'Delete tag…',
         icon: 'trash',
         danger: true,
         action: () => void deleteTag(t.name, false),
       },
-      {
-        label: 'Delete tag on origin…',
-        icon: 'trash',
-        danger: true,
-        action: () => void deleteTag(t.name, true),
-      },
+      ...tagRemotes().map((r): MenuItem => ({ label: `Delete tag on ${r}…`, icon: 'trash', danger: true, action: () => void deleteTag(t.name, true, r) })),
       { separator: true },
       { label: 'Copy tag name', icon: 'note', action: () => void clip(t.name, t.name) },
     ];
@@ -460,6 +493,7 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
         action: () => void subUpdate(sub.path),
       },
       { label: 'Update all submodules', icon: 'refresh', action: () => void subUpdate() },
+      { label: 'Update after each branch switch', checked: followsSubmodules(h.repoId), title: 'Off by default. A submodule with local changes is left alone and named.', action: () => setFollowSubmodules(h.repoId, !followsSubmodules(h.repoId)) },
       { separator: true },
       { label: 'Copy path', icon: 'copy', action: () => void clip(sub.path, sub.path) },
     ];

@@ -58,6 +58,7 @@ export function parseExplicitLimit(sql: string): number | null {
 export const BOUNDARY_KW = [
   'group by', 'order by', 'having', 'limit', 'window', 'qualify',
   'union all', 'union', 'into', 'settings', 'format',
+  'offset', 'fetch', 'for update', 'for share', 'except', 'intersect',
 ];
 export const SCAN_KW = ['from', 'where', 'prewhere', ...BOUNDARY_KW];
 
@@ -152,6 +153,28 @@ export function extractWhereBody(sql: string): string | null {
   return parts && parts.whereBody ? parts.whereBody : null;
 }
 
+
+/** Saved queries in the sidebar's scope (C-129): this connection's (and ones
+ *  bound to none) unless `all`. */
+export function savedInScope<T extends { connection_id?: string | null }>(qs: readonly T[], connId: string | null, all: boolean): T[] {
+  return all ? [...qs] : qs.filter((q) => !q.connection_id || q.connection_id === connId);
+}
+
+/** Saved queries grouped by the folder part of a "folder/name" name (C-139):
+ *  unfiled names first, then folders A→Z, each keeping the list's order. */
+export function savedQueryGroups<T extends { name: string }>(qs: readonly T[]): { folder: string; items: { q: T; leaf: string }[] }[] {
+  const groups = new Map<string, { q: T; leaf: string }[]>();
+  for (const q of qs) {
+    const i = q.name.lastIndexOf('/');
+    const folder = i > 0 ? q.name.slice(0, i).trim() : '';
+    const leaf = (i > 0 && q.name.slice(i + 1).trim()) || q.name;
+    if (!groups.has(folder)) groups.set(folder, []);
+    groups.get(folder)!.push({ q, leaf });
+  }
+  return [...groups]
+    .sort(([a], [b]) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b)))
+    .map(([folder, items]) => ({ folder, items }));
+}
 
 /** A short, human label for a query tab: the user's name, else the table
  *  after FROM/INTO/UPDATE/JOIN (with a non-SELECT verb), else a Mongo

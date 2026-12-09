@@ -7,7 +7,8 @@ export type FlowCategory = 'feature' | 'performance' | 'review' | 'testing' | 'd
 export type FlowStepKind =
   | 'plan' | 'plan_review' | 'scan' | 'task_list' | 'implement' | 'task_review' | 'summary'
   | 'full_review' | 'verify_findings' | 'fix_loop' | 'final_summary' | 'verify_gate';
-export type FlowRole = 'planner' | 'plan_reviewer' | 'implementer' | 'task_reviewer' | 'lens_reviewer' | 'skeptic' | 'fixer' | 'summarizer';
+/** `verifier` runs as a skeptic agent; an empty pick falls back to `skeptic`. */
+export type FlowRole = 'planner' | 'plan_reviewer' | 'implementer' | 'task_reviewer' | 'lens_reviewer' | 'skeptic' | 'fixer' | 'summarizer' | 'verifier';
 export type FlowAgentRole = 'conductor' | 'planner' | 'plan_reviewer' | 'scanner' | 'implementer' | 'task_reviewer' | 'lens_reviewer' | 'skeptic' | 'fixer' | 'summarizer';
 export type FlowSessionMode = 'new' | 'reuse';
 
@@ -18,6 +19,12 @@ export type FlowQuestionStatus = 'open' | 'answered_user' | 'answered_ai' | 'dis
 export type FlowFindingSeverity = 'blocker' | 'major' | 'minor' | 'note';
 export type FlowFindingStatus = 'unverified' | 'verified' | 'refuted' | 'deduped' | 'assigned' | 'fixed' | 'reverified';
 export type FlowAgentStatus = 'queued' | 'running' | 'waiting_lock' | 'waiting_input' | 'stalled' | 'done' | 'failed' | 'cancelled';
+export type FlowCheckKind = 'command' | 'api' | 'ui' | 'metric' | 'inspect' | 'human';
+export type FlowCheckPriority = 'high' | 'medium' | 'low';
+export type FlowCheckStatus = 'pending' | 'passed' | 'failed' | 'needs_decision' | 'skipped' | 'not_relevant';
+export type FlowEvidenceKind = 'command' | 'http' | 'image' | 'metric' | 'note';
+export type FlowCheckEffort = 'small' | 'medium' | 'large';
+export type FlowCheckDecisionKind = 'fix' | 'skip' | 'not_relevant' | 'passed' | 'fails';
 
 /** Null provider/model: Otto resolves the person's flagship default — never a cheaper model. */
 export interface FlowRoleAssignment {
@@ -61,7 +68,77 @@ export interface FlowPresetConfig {
   capture_before_after: boolean;
   skills: string[];
   instructions: string;
+  /** Verify fix rounds per stage entry before a check needs a decision (default 3). */
+  verify_fix_rounds: number;
+  /** Wait after the blueprint so the checklist can be reviewed (default false). */
+  pause_after_planning: boolean;
+  /** Moonshot: a missed target goes back to the planner (default false). */
+  explore_on_miss: boolean;
+  /** Moonshot: integrate only bets whose measured gain clears `min_gain_pct`. */
+  keep_only_measured_wins: boolean;
+  min_gain_pct: number;
+  explore_rounds: number;
+  /** Standing checks every run of the preset starts with (source `preset`); at most 100. */
+  checks: FlowPresetCheck[];
 }
+
+/** A preset's standing check: the fields a person adds to a run by hand. */
+export interface FlowPresetCheck {
+  title: string;
+  detail?: string;
+  kind: FlowCheckKind;
+  priority: FlowCheckPriority;
+  command?: string | null;
+  how?: string;
+  expect?: string;
+  metric?: FlowCheckMetric | null;
+  /** An `api` check's requests; with them it needs no command. */
+  requests?: FlowCheckRequest[];
+  /** Defaults from `kind`. */
+  method?: FlowCheckMethod | null;
+}
+
+/** A request an `api` check plans, in the API client's automation step shape; `url` may use `{{base_url}}`. */
+export interface FlowCheckRequest {
+  name: string;
+  /** Default `GET`. */
+  method?: string;
+  url: string;
+  headers?: Record<string, string>;
+  /** A string is sent raw; any other JSON value as JSON. */
+  body?: unknown;
+  assertions?: { kind: 'status' | 'json_path' | 'duration_ms'; path?: string; op?: 'eq' | 'ne' | 'contains' | 'lt' | 'gt'; value?: unknown }[];
+  /** Save a response value (`path`: JSON path, `status` or `header:<name>`) into `{{var}}` for later requests. */
+  extract?: { path: string; var: string }[];
+}
+
+/** The daemon's own API client run of an `api` check's requests. */
+export interface FlowApiCheckRun {
+  automation_id: Id;
+  run_id: Id;
+  /** Every step ran and passed every assertion. */
+  passed: boolean;
+  steps: FlowApiCheckStep[];
+  /** The worker thread that asked for the run. */
+  session_id: Id;
+  at: string;
+}
+
+export interface FlowApiCheckStep {
+  name: string;
+  method: string;
+  url: string;
+  status: number | null;
+  duration_ms: number;
+  ok: boolean;
+  assertions: { desc: string; passed: boolean; actual?: unknown }[];
+  /** First 2 KiB of the response body. */
+  response_excerpt: string | null;
+  error: string | null;
+}
+
+/** The verification ladder's rung, strongest first. */
+export type FlowCheckMethod = 'shape' | 'static' | 'test' | 'formal' | 'runtime' | 'loop' | 'judgment';
 
 export interface FlowPreset {
   id: string;
@@ -134,6 +211,69 @@ export interface ThreadFlowRun {
   created_at: string;
   updated_at: string;
   finished_at: string | null;
+  /** The blueprint's goal; null until planned (and on older runs). */
+  goal: string | null;
+  pull_requests: FlowPullRequest[];
+  /** Each lens reviewer's own score per review round (an opinion; absent on older daemons). */
+  review_scores?: ReviewScore[];
+}
+
+/** A lens reviewer's 0–10 score of the change in one round (10 = nothing to fix); null when it gave none. */
+export interface ReviewScore {
+  round: number;
+  lens: string;
+  score: number | null;
+  note: string;
+}
+
+export interface FlowPullRequest {
+  /** The repository's folder in a run over several repositories; absent when the flow folder is inside the repository. */
+  repo?: string;
+  repo_id: Id;
+  number: number;
+  url: string;
+  branch: string;
+  title: string;
+  created_at: string;
+}
+
+/** `POST /thread-flows/{run_id}/pull-request`: preview with `dry_run`, else create. */
+export interface FlowPullRequestReq {
+  dry_run?: boolean;
+  title?: string;
+  description?: string;
+  target_branch?: string;
+  draft?: boolean;
+  /** The HEAD the preview showed; creation is refused (409) when it moved. */
+  head?: string;
+  /** The repository's folder in a run over several repositories (required there). */
+  repo?: string;
+}
+
+/** What a run's pull request would hold; nothing is sent for it. */
+export interface FlowPullRequestPreview {
+  /** The repository's folder (`""` when the flow folder is inside it) and every repository the run wrote to. */
+  repo?: string;
+  repos?: string[];
+  /** null when the folder's repository is not registered in Otto. */
+  repo_id: Id | null;
+  repository: string | null;
+  target_branch: string;
+  /** `flow/<slug>`, cut from the checkout's HEAD. */
+  branch: string;
+  commit_message: string;
+  title: string;
+  description: string;
+  draft: boolean;
+  files: string[];
+  /** `"<sha> <subject>"`: HEAD's commits the target lacks; they ride along. */
+  commits_ahead: string[];
+  /** Changed files that had uncommitted edits before the run: they refuse creation. */
+  blocked_files: string[];
+  /** The checkout's HEAD the branch is cut from. */
+  head: string;
+  /** The target is neither on origin nor local: creation is refused. */
+  target_missing: boolean;
 }
 
 export interface ThreadFlowStep {
@@ -178,6 +318,97 @@ export interface ThreadFlowTask {
   review_notes: string | null;
   fix_attempts: number;
   tokens_used: number;
+  created_at: string;
+  updated_at: string;
+  /** Blueprint notes and read-first files for this task. */
+  context: string;
+  /** Moonshot bets only. */
+  bet: FlowTaskBet | null;
+  /** The service the task belongs to, or its feature slice ('' when the plan gave none). */
+  group: string;
+}
+
+export interface FlowTaskBet {
+  hypothesis: string;
+  expected: string;
+  cost: string;
+  kill_if: string;
+  measured: number | null;
+  kept: boolean | null;
+  note: string;
+}
+
+export interface FlowCheckMetric {
+  name: string;
+  baseline: number | null;
+  target: number;
+  unit: string;
+  direction: 'lower' | 'higher';
+  best: number | null;
+}
+
+export interface FlowCheckEvidence {
+  /** 0 on an agent-verified check: its task's own verification before integration. */
+  round: number;
+  kind: FlowEvidenceKind;
+  passed: boolean;
+  summary: string;
+  command: string | null;
+  exit_code: number | null;
+  /** At most 2 KiB. */
+  output_tail: string;
+  value: number | null;
+  /** Names in the evidence store; round 0 (a task's own verification) names them `folder/name`. */
+  files: string[];
+  session_id: Id | null;
+  at: string;
+  /** An `api` check with requests: the daemon's run (absent otherwise). */
+  api?: FlowApiCheckRun;
+}
+
+export interface FlowCheckTriage {
+  why: string;
+  to_fix: string;
+  effort: FlowCheckEffort;
+  risk: string;
+}
+
+export interface FlowCheckDecision {
+  decision: FlowCheckDecisionKind;
+  note: string;
+  by: Id;
+  at: string;
+}
+
+/** One falsifiable statement about the result, verified with evidence. */
+export interface ThreadFlowCheck {
+  id: Id;
+  run_id: Id;
+  seq: number;
+  title: string;
+  detail: string;
+  kind: FlowCheckKind;
+  priority: FlowCheckPriority;
+  command: string | null;
+  how: string;
+  expect: string;
+  metric: FlowCheckMetric | null;
+  /** An `api` check's requests, run by the daemon through the API client. */
+  requests: FlowCheckRequest[];
+  /** The verification ladder's rung (defaults from `kind` when a request leaves it out). */
+  method: FlowCheckMethod;
+  /** `plan`, `skill:<name>`, `review`, `user` or `preset` (a preset's standing check; a plan's not-relevant mark has `decision.by` `plan`). */
+  source: string;
+  task_ids: Id[];
+  status: FlowCheckStatus;
+  attempts: number;
+  rounds_allowed: number;
+  /** Failed on the untouched baseline. */
+  preexisting: boolean;
+  /** The last three rounds. */
+  evidence: FlowCheckEvidence[];
+  triage: FlowCheckTriage | null;
+  decision: FlowCheckDecision | null;
   created_at: string;
   updated_at: string;
 }
@@ -253,6 +484,7 @@ export interface FlowRunSnapshot {
   questions: ThreadFlowQuestion[];
   findings: ThreadFlowFinding[];
   agents: ThreadFlowAgent[];
+  checks: ThreadFlowCheck[];
 }
 
 export interface CreateFlowPresetReq {
@@ -302,6 +534,30 @@ export interface UpdateFlowTaskReq {
   skill_checks?: SkillCheckResult[];
 }
 
+export interface AddFlowCheckReq {
+  title: string;
+  detail?: string;
+  kind: FlowCheckKind;
+  priority: FlowCheckPriority;
+  command?: string | null;
+  how?: string;
+  expect?: string;
+  metric?: FlowCheckMetric | null;
+  requests?: FlowCheckRequest[];
+  /** Defaults from `kind`. */
+  method?: FlowCheckMethod;
+  task_ids?: Id[];
+}
+
+/** Editing title, detail, kind, command, how, expect or metric resets the check to pending. */
+export interface UpdateFlowCheckReq extends Partial<AddFlowCheckReq> {
+  /** Only `not_relevant`, or `pending` to reopen. */
+  status?: 'not_relevant' | 'pending';
+  /** On a check that needs a decision, or an open `human` check (`passed` / `fails` are human only; `fails` needs a note). */
+  decision?: FlowCheckDecisionKind;
+  note?: string;
+}
+
 export interface ReportFlowFindingReq {
   /** Re-report (update) an existing finding. */
   id?: string;
@@ -343,4 +599,4 @@ export interface HeavyLockStatus {
   waiting: HeavyLockWaiter[];
 }
 
-export type ThreadFlowEventKind = 'run' | 'step' | 'task' | 'question' | 'finding' | 'agent' | 'metrics' | 'summary';
+export type ThreadFlowEventKind = 'run' | 'step' | 'task' | 'question' | 'finding' | 'agent' | 'check' | 'metrics' | 'summary';

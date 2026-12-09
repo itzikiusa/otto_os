@@ -105,6 +105,10 @@ test('HTML frame: never same-origin; scripts only on request, still no network',
   const off = buildHtmlPreviewDoc('<p>x</p>');
   assert.match(off, /default-src 'none'/);
   assert.doesNotMatch(off, /script-src/);
+  // An agent's evidence snapshot loads nothing remote.
+  const evidence = buildHtmlPreviewDoc('<img src="https://x.example/p.gif">', { offline: true });
+  assert.match(evidence, /default-src 'none'; img-src data:; style-src 'unsafe-inline'"/);
+  assert.doesNotMatch(evidence.split('>')[0], /https:/);
   const on = buildHtmlPreviewDoc('<p>x</p>', { scripts: true });
   assert.match(on, /script-src 'unsafe-inline'/);
   assert.doesNotMatch(on, /connect-src|script-src[^;"]*https/);

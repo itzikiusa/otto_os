@@ -364,6 +364,8 @@ pub(super) struct Live {
     pub(super) detaching_for_restart: std::sync::atomic::AtomicBool,
     /// Sub-threads' wakes announced but not queued yet (`unattended`).
     pending_wakes: Mutex<Vec<String>>,
+    /// Turns a sub-thread's reply started (`drain_queue`): not a person's.
+    wake_turns: Mutex<std::collections::HashSet<Id>>,
     /// Who is answering a request (`RuntimeRequest::resolved_by`), by id.
     resolvers: Mutex<HashMap<Id, Id>>,
     /// A pre-admitted machine place for the next spawn (`TurnOpts::permit`,
@@ -1033,6 +1035,7 @@ impl AgentRuntime {
                 persist: tx,
                 detaching_for_restart: std::sync::atomic::AtomicBool::new(false),
                 pending_wakes: Mutex::new(Vec::new()),
+                wake_turns: Mutex::default(),
                 resolvers: Mutex::default(),
                 permit: Mutex::default(),
             });

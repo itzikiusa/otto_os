@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  connectionOptions, jiraAccountOptions, jsonValue, linesValue, listValue, loopStepSummarizer, paramList, paramNum, paramStr,
+  allowWrite, writeRefusal,
+  connectionOptions, jiraAccountOptions, newStepParams, jsonValue, linesValue, listValue, loopStepSummarizer, paramList, paramNum, paramStr,
   storyOptions, toggled, withLoopStepParam, withLoopStepSummarizer, withParam, withScoring, withSummarizer,
 } from '../src/modules/workflows/inspector/util.ts';
 
@@ -39,4 +40,22 @@ test('pickers name what a person recognises, never only the id', () => {
     { id: 'a2', provider: 'linear', label: 'Linear', email: '', base_url: '' },
   ] as never);
   assert.deepEqual(accounts?.map((a) => a.id), ['a1'], 'only Jira (Atlassian) accounts can publish or fetch tickets');
+});
+
+test('Write SQL: who allowed it, and which connections refuse it (C-512)', () => {
+  const step = (allow_write: unknown) => ({ id: 'w', kind: 'db_execute', name: '', x: 0, y: 0, params: { allow_write } });
+  assert.deepEqual(allowWrite(step({ by: 'migrated from db_query', at: '2026-12-01T00:00:00Z' })), { by: 'migrated from db_query', at: '2026-12-01T00:00:00Z', migrated: true });
+  assert.deepEqual(allowWrite(step({ by: 'Ann', at: '2026-12-08' })), { by: 'Ann', at: '2026-12-08', migrated: false });
+  assert.equal(allowWrite(step(true)), null, 'only a named, dated allowance counts (the server agrees)');
+  assert.equal(allowWrite(step({ by: 'Ann' })), null);
+  assert.equal(writeRefusal({ environment: 'dev', read_only: false }), '');
+  assert.match(writeRefusal({ environment: 'dev', read_only: true }), /read-only/);
+  assert.match(writeRefusal({ environment: 'prod', read_only: false }), /Production/);
+  assert.equal(writeRefusal(null), '');
+});
+
+test('a DB step added in the editor carries the mask and the time limit explicitly', () => {
+  assert.deepEqual(newStepParams('db_query'), { mask: true, timeout_ms: 60000 });
+  assert.deepEqual(newStepParams('db_execute'), { mask: true, timeout_ms: 60000 });
+  assert.deepEqual(newStepParams('delay'), {});
 });

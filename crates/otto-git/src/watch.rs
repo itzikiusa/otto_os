@@ -10,7 +10,8 @@
 //! (local, lock-free) status.
 //!
 //! Noise is filtered before anything is sent: `.git` internals other than the
-//! index / HEAD / refs / in-progress-operation markers, `node_modules`, and
+//! index / HEAD / refs / config / stash reflog / operation markers,
+//! `node_modules`, and
 //! paths the repo's top-level `.gitignore` files (plus `info/exclude`) ignore —
 //! a `cargo build` in `target/` must not turn into a status storm. A path the
 //! filter can't classify counts as relevant: the cost of a false positive is
@@ -67,10 +68,18 @@ const GIT_DIR_RELEVANT: &[&str] = &[
     "refs",
     "rebase-merge",
     "rebase-apply",
+    // Lists, not file diffs: remotes/upstreams, bisect and sequencer state.
+    "config",
+    "BISECT_LOG",
+    "sequencer",
 ];
 
-/// Directory/file names skipped unconditionally before `.gitignore` matching
-/// (and skipped when scanning for nested `.gitignore` files).
+/// Names skipped unconditionally before `.gitignore` matching. Build output
+/// folders (`target`, `dist`, `build`, …) are left to the matcher: a repo
+/// may track files under them.
+const ALWAYS_IGNORED: &[&str] = &[".git", "node_modules", ".DS_Store"];
+
+/// Directory/file names skipped when scanning for nested `.gitignore` files.
 const FAST_IGNORED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -93,6 +102,8 @@ struct RepoState {
     workspace_id: Id,
     root: PathBuf,
     git_dir: PathBuf,
+    /// A linked worktree's common git dir, where its branch refs live.
+    common_dir: Option<PathBuf>,
     ignore: RwLock<Gitignore>,
     /// Coalesces `.gitignore` reload tasks off the notify callback thread.
     rebuilding_ignore: AtomicBool,
@@ -153,7 +164,7 @@ fn is_ref_metadata_path(git_dir: &Path, path: &Path) -> bool {
     match c.next().and_then(|s| s.to_str()) {
         Some(
             "HEAD" | "packed-refs" | "FETCH_HEAD" | "ORIG_HEAD" | "MERGE_HEAD" | "REBASE_HEAD"
-            | "CHERRY_PICK_HEAD" | "refs",
+            | "CHERRY_PICK_HEAD" | "refs" | "config" | "BISECT_LOG" | "sequencer",
         ) => true,
         Some("logs") => c.next().and_then(|s| s.to_str()) == Some("refs") || c.next().is_some(),
         _ => false,
@@ -167,8 +178,13 @@ fn note_touched(root: &Path, git_dir: &Path, path: &Path, t: &mut Touched) {
         // file's diff; everything else in .git (index, HEAD, branch refs,
         // merge state) can change every file's staged/unstaged side.
         let mut c = rel.components().map(|c| c.as_os_str());
-        let diff_neutral = c.next().is_some_and(|f| f == "refs")
-            && c.next().is_some_and(|s| s == "remotes" || s == "tags");
+        let first = c.next();
+        let diff_neutral = first.is_some_and(|f| {
+            ["config", "logs", "BISECT_LOG", "sequencer"]
+                .iter()
+                .any(|n| f == *n)
+        }) || (first.is_some_and(|f| f == "refs")
+            && c.next().is_some_and(|s| s == "remotes" || s == "tags"));
         if !diff_neutral {
             *t = Touched::Any;
         }
@@ -191,6 +207,31 @@ struct Entry {
     _watcher: RecommendedWatcher,
     state: Arc<RepoState>,
     last_touch: Instant,
+    /// The root folder's identity when armed: a folder deleted and re-created
+    /// at the same path (re-clone, recreated worktree) needs a fresh watch.
+    root_id: Option<(u64, u64)>,
+}
+
+/// (device, inode) of `path`, where the platform has them.
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Is `path` a branch ref or `packed-refs` in a linked worktree's common dir?
+fn is_common_ref_path(common_dir: Option<&Path>, path: &Path) -> bool {
+    common_dir
+        .and_then(|c| path.strip_prefix(c).ok())
+        .and_then(|rel| rel.components().next())
+        .is_some_and(|f| f.as_os_str() == "refs" || f.as_os_str() == "packed-refs")
 }
 
 /// Registry of armed watchers. One per daemon (see [`global`]); tests build
@@ -243,7 +284,8 @@ fn spawn_dispatcher() -> mpsc::UnboundedSender<Arc<RepoState>> {
                 // Invalidate the shared status memo BEFORE anyone hears
                 // of the change, so no reader is served the old tree.
                 // Worktree/index-only bursts preserve ref-keyed commit history caches.
-                if state.refs_dirty.swap(false, Ordering::SeqCst) {
+                let refs = state.refs_dirty.swap(false, Ordering::SeqCst);
+                if refs {
                     crate::status_cache::bump(&state.repo_id);
                 } else {
                     crate::status_cache::bump_worktree(&state.repo_id);
@@ -257,6 +299,7 @@ fn spawn_dispatcher() -> mpsc::UnboundedSender<Arc<RepoState>> {
                     workspace_id: state.workspace_id.clone(),
                     repo_id: state.repo_id.clone(),
                     paths: touched.into_wire(),
+                    refs,
                 });
             });
         }
@@ -286,6 +329,12 @@ impl RepoWatchers {
         {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             entries.retain(|_, e| now.duration_since(e.last_touch) < IDLE_TTL);
+            let replaced = entries
+                .get(repo_id)
+                .is_some_and(|e| e.root_id.is_some() && e.root_id != dir_identity(root));
+            if replaced {
+                entries.remove(repo_id);
+            }
             if let Some(e) = entries.get_mut(repo_id) {
                 e.last_touch = now;
                 *e.state.events.lock().unwrap_or_else(|p| p.into_inner()) = events;
@@ -326,6 +375,11 @@ impl RepoWatchers {
         self.entries.lock().unwrap().len()
     }
 
+    #[cfg(test)]
+    fn armed_root_id(&self, repo_id: &Id) -> Option<(u64, u64)> {
+        self.entries.lock().unwrap().get(repo_id)?.root_id
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn arm(
         &self,
@@ -349,6 +403,10 @@ impl RepoWatchers {
             .and_then(|g| std::fs::canonicalize(g).ok())
             .or_else(|| resolve_git_dir(&root))
             .unwrap_or_else(|| root.join(".git"));
+        let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+            .ok()
+            .and_then(|c| std::fs::canonicalize(git_dir.join(c.trim())).ok())
+            .filter(|c| *c != git_dir);
         let state = Arc::new(RepoState {
             repo_id: repo_id.clone(),
             workspace_id: workspace_id.clone(),
@@ -357,6 +415,7 @@ impl RepoWatchers {
             events: Mutex::new(events),
             root: root.clone(),
             git_dir: git_dir.clone(),
+            common_dir: common_dir.clone(),
             pending: AtomicBool::new(false),
             refs_dirty: AtomicBool::new(false),
             touched: Mutex::new(Touched::default()),
@@ -392,13 +451,18 @@ impl RepoWatchers {
                     }
                 }
                 let ignore = cb_state.ignore.read().unwrap_or_else(|e| e.into_inner());
-                if relevant(&cb_state.root, &cb_state.git_dir, p, &ignore) {
+                let common = cb_state.common_dir.as_deref();
+                let common_hit = is_common_ref_path(common, p);
+                if common_hit || relevant(&cb_state.root, &cb_state.git_dir, p, &ignore) {
                     hit = true;
-                    if is_ref_metadata_path(&cb_state.git_dir, p) {
+                    if common_hit || is_ref_metadata_path(&cb_state.git_dir, p) {
                         refs_hit = true;
                     }
+                    let git_dir = common
+                        .filter(|_| common_hit)
+                        .unwrap_or(cb_state.git_dir.as_path());
                     let mut t = cb_state.touched.lock().unwrap_or_else(|e| e.into_inner());
-                    note_touched(&cb_state.root, &cb_state.git_dir, p, &mut t);
+                    note_touched(&cb_state.root, git_dir, p, &mut t);
                 }
             }
             // A rescan request (dropped kernel events) may hide anything.
@@ -422,10 +486,16 @@ impl RepoWatchers {
         if !git_dir.starts_with(&root) {
             let _ = watcher.watch(&git_dir, RecursiveMode::NonRecursive);
         }
+        // Its branch refs live in the common dir: `refs/` and `packed-refs`.
+        if let Some(common) = common_dir.filter(|c| !c.starts_with(&root)) {
+            let _ = watcher.watch(&common.join("refs"), RecursiveMode::Recursive);
+            let _ = watcher.watch(&common, RecursiveMode::NonRecursive);
+        }
         Some(Entry {
             _watcher: watcher,
             state,
             last_touch: now,
+            root_id: dir_identity(&root),
         })
     }
 }
@@ -511,7 +581,11 @@ fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &Gitignore) -> boo
             // (including external worktree `gitdir/index` writes) onto the
             // directory path itself without setting `need_rescan()`.
             None => true,
-            Some(first) => GIT_DIR_RELEVANT.iter().any(|n| first.as_os_str() == *n),
+            // `stash drop stash@{1}` rewrites only the stash reflog.
+            Some(first) => {
+                GIT_DIR_RELEVANT.iter().any(|n| first.as_os_str() == *n)
+                    || rel == Path::new("logs/refs/stash")
+            }
         };
     }
     let Ok(rel) = path.strip_prefix(root) else {
@@ -519,7 +593,7 @@ fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &Gitignore) -> boo
     };
     if rel
         .components()
-        .any(|c| FAST_IGNORED_DIRS.iter().any(|d| c.as_os_str() == *d))
+        .any(|c| ALWAYS_IGNORED.iter().any(|d| c.as_os_str() == *d))
     {
         return false;
     }
@@ -570,6 +644,12 @@ mod tests {
         assert!(!rel(".git/index.lock"));
         assert!(!rel(".git/FETCH_HEAD"));
         assert!(!rel(".git/logs/HEAD"));
+        // Terminal changes to remotes/upstreams, an older stash, bisect.
+        assert!(rel(".git/config"));
+        assert!(rel(".git/logs/refs/stash"));
+        assert!(rel(".git/BISECT_LOG"));
+        assert!(rel(".git/sequencer/todo"));
+        assert!(!rel(".git/logs/refs/heads/main"));
         assert!(!rel("target/debug/app"));
         // The ignored directory itself (inotify reports it on child writes).
         assert!(!rel("target"));
@@ -598,10 +678,18 @@ mod tests {
             &root2.join("a/b/c/d/gen/out.ts"),
             &ig2
         ));
-        assert!(!relevant(
+        // Build-output folder names are not skipped by name: a repo may
+        // track files there; only its .gitignore decides.
+        assert!(relevant(
             &root2,
             &git_dir2,
-            &root2.join("target/debug/bin"),
+            &root2.join("build/config.json"),
+            &ig2
+        ));
+        assert!(relevant(
+            &root2,
+            &git_dir2,
+            &root2.join("dist/app.js"),
             &ig2
         ));
     }
@@ -632,6 +720,9 @@ mod tests {
             Path::new("/r/.git/refs/remotes/origin/main"),
             &mut t,
         );
+        // `git remote add` / `stash drop` change lists, not a file's diff.
+        note_touched(root, git_dir, Path::new("/r/.git/config"), &mut t);
+        note_touched(root, git_dir, Path::new("/r/.git/logs/refs/stash"), &mut t);
         assert_eq!(t, Touched::Paths(vec!["src/a.rs".into(), "b.txt".into()]));
         // The index (a `git add`) can change every file's diff.
         note_touched(root, git_dir, Path::new("/r/.git/index"), &mut t);
@@ -643,6 +734,134 @@ mod tests {
         }
         assert_eq!(t, Touched::Any, "past the cap the set is unknown");
         assert_eq!(Touched::default().into_wire(), Some(vec![]));
+    }
+
+    /// The next event's (repo id, refs flag).
+    async fn next_change_refs(
+        rx: &mut broadcast::Receiver<Event>,
+        within: Duration,
+    ) -> Option<(Id, bool)> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(Event::RepoStatusChanged { repo_id, refs, .. })) => {
+                    return Some((repo_id, refs))
+                }
+                Ok(Ok(_)) => continue,
+                _ => return None,
+            }
+        }
+    }
+
+    async fn drain(rx: &mut broadcast::Receiver<Event>) {
+        while next_change(rx, Duration::from_millis(400)).await.is_some() {}
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "user.email=o@t.l", "-c", "user.name=O"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// A real repo with one commit, in a canonical temp path.
+    fn real_repo(files: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        for f in files {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "1").unwrap();
+        }
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "init", "--allow-empty"]);
+        (tmp, root)
+    }
+
+    #[tokio::test]
+    async fn a_tracked_file_under_build_emits_an_event() {
+        let (_t, root) = real_repo(&["build/config.json"]);
+        let (tx, mut rx) = broadcast::channel(64);
+        let w = RepoWatchers::new(tx);
+        w.touch(&"r1".to_string(), &"w1".to_string(), &root, None);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drain(&mut rx).await;
+        std::fs::write(root.join("build/config.json"), "2").unwrap();
+        let got = next_change(&mut rx, Duration::from_millis(1500)).await;
+        assert_eq!(got.as_deref(), Some("r1"));
+    }
+
+    #[tokio::test]
+    async fn terminal_remote_upstream_and_stash_changes_emit_refs_events() {
+        let (_t, root) = real_repo(&["a.txt"]);
+        for i in 0..2 {
+            std::fs::write(root.join("a.txt"), format!("s{i}")).unwrap();
+            git(&root, &["stash", "push", "-q"]);
+        }
+        let (tx, mut rx) = broadcast::channel(64);
+        let w = RepoWatchers::new(tx);
+        w.touch(&"r1".to_string(), &"w1".to_string(), &root, None);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drain(&mut rx).await;
+        let steps: [&[&str]; 3] = [
+            &["remote", "add", "x", "https://example.invalid/x.git"],
+            &["stash", "drop", "-q", "stash@{1}"],
+            &["config", "branch.main.remote", "x"],
+        ];
+        for args in steps {
+            git(&root, args);
+            let got = next_change_refs(&mut rx, Duration::from_secs(2)).await;
+            assert_eq!(got, Some(("r1".to_string(), true)), "after git {args:?}");
+            drain(&mut rx).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_linked_worktree_hears_ref_moves_in_the_common_dir() {
+        let (t, main) = real_repo(&["a.txt"]);
+        let wt = t.path().canonicalize().unwrap().join("wt");
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "b", wt.to_str().unwrap()],
+        );
+        let (tx, mut rx) = broadcast::channel(64);
+        let w = RepoWatchers::new(tx);
+        w.touch(&"wt".to_string(), &"w1".to_string(), &wt, None);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drain(&mut rx).await;
+        // A commit in the main checkout moves `main`, which B's graph shows.
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "moved"]);
+        let got = next_change_refs(&mut rx, Duration::from_secs(2)).await;
+        assert_eq!(got, Some(("wt".to_string(), true)));
+    }
+
+    #[tokio::test]
+    async fn a_replaced_repo_folder_is_watched_again() {
+        let (t, root) = real_repo(&["a.txt"]);
+        let (tx, mut rx) = broadcast::channel(64);
+        let w = RepoWatchers::new(tx);
+        w.touch(&"r1".to_string(), &"w1".to_string(), &root, None);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Re-clone: the folder is moved aside and a new one takes its path.
+        std::fs::rename(&root, t.path().join("old")).unwrap();
+        git(&t.path().canonicalize().unwrap(), &["init", "-q", "repo"]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The next status request re-arms on the new folder (inotify keeps
+        // following the moved one; FSEvents follows the path either way).
+        w.touch(&"r1".to_string(), &"w1".to_string(), &root, None);
+        assert_eq!(w.armed_root_id(&"r1".to_string()), dir_identity(&root));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drain(&mut rx).await;
+        std::fs::write(root.join("new.txt"), "x").unwrap();
+        let got = next_change(&mut rx, Duration::from_secs(2)).await;
+        assert_eq!(got.as_deref(), Some("r1"));
     }
 
     async fn next_change(rx: &mut broadcast::Receiver<Event>, within: Duration) -> Option<Id> {

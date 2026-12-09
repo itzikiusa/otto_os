@@ -1,7 +1,9 @@
 // The WIP list's keyboard model (split out of WipPanel.svelte): ↑/↓
 // (Home/End) move between rows across sections, ←/→ fold a folder; with a
 // diff open the moved-to file opens in its place (Tower / VS Code). The
-// checkbox and discard stay one Tab away.
+// checkbox and discard stay one Tab away. From any control of a row, `s`
+// stages / unstages it and `x` asks to discard it (G-089); after a stage,
+// focus lands on the row that took its place, so `s s s` walks the list.
 import type { Attachment } from 'svelte/attachments';
 import type { WipSection as Section } from './wipTree';
 
@@ -9,8 +11,18 @@ export function wipRowNav(diffOpen: () => boolean, open: (section: Section, path
   return (el) => {
     const onKey = (e: KeyboardEvent): void => {
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-      const cur = (e.target as HTMLElement | null)?.closest?.<HTMLElement>('[data-wp-nav]');
+      const t = e.target as HTMLElement | null;
+      const filter = e.key === '/' ? el.closest('.wip-panel')?.querySelector<HTMLElement>('.wp-filter') : null;
+      if (filter) { e.preventDefault(); filter.focus(); return; } // G-095
+      const row = t?.closest?.<HTMLElement>('.wp-file, .wp-folder');
+      const cur = t?.closest?.<HTMLElement>('[data-wp-nav]') ?? row?.querySelector<HTMLElement>('[data-wp-nav]');
       if (!cur) return;
+      const act = e.key === 's' ? 'input.wp-check' : e.key === 'x' ? '.wp-discard' : null;
+      if (act) {
+        e.preventDefault();
+        row?.querySelector<HTMLElement>(act)?.click();
+        return;
+      }
       const all = Array.from(el.querySelectorAll<HTMLElement>('[data-wp-nav]'));
       const i = all.indexOf(cur);
       const rtl = getComputedStyle(el).direction === 'rtl';

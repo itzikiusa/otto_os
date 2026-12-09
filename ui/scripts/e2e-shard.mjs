@@ -12,6 +12,7 @@
 //
 // Usage (run from ui/):
 //   node scripts/e2e-shard.mjs --shard=1/10
+//   node scripts/e2e-shard.mjs --db        # DB_PR_SPECS, added when a PR touches the DB UI
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -67,15 +68,15 @@ export const DESKTOP_SPEC_WEIGHTS = {
 
 const DEFAULT_WEIGHT = 12;
 
-/** Parse `DESKTOP_GATE_SPECS` array literals directly from `e2e/gate-specs.ts`. */
-export function readDesktopGateSpecs(source = readFileSync(GATE_SPECS_PATH, 'utf8')) {
-  const m = source.match(/export const DESKTOP_GATE_SPECS\s*=\s*\[([\s\S]*?)\]\s*as const/);
+/** Parse a gate list's array literal (`DESKTOP_GATE_SPECS` by default) directly from `e2e/gate-specs.ts`. */
+export function readDesktopGateSpecs(source = readFileSync(GATE_SPECS_PATH, 'utf8'), name = 'DESKTOP_GATE_SPECS') {
+  const m = source.match(new RegExp(`export const ${name}\\s*=\\s*\\[([\\s\\S]*?)\\]\\s*as const`));
   if (!m) {
-    throw new Error(`Could not locate DESKTOP_GATE_SPECS in ${GATE_SPECS_PATH}`);
+    throw new Error(`Could not locate ${name} in ${GATE_SPECS_PATH}`);
   }
   const specs = [...m[1].matchAll(/'([^']+\.spec\.ts)'/g)].map((hit) => hit[1]);
   if (specs.length === 0) {
-    throw new Error('DESKTOP_GATE_SPECS parsed empty');
+    throw new Error(`${name} parsed empty`);
   }
   return specs;
 }
@@ -102,6 +103,10 @@ export function partitionSpecs(specs, total, weights = DESKTOP_SPEC_WEIGHTS) {
 }
 
 function main() {
+  if (process.argv.includes('--db')) {
+    process.stdout.write(readDesktopGateSpecs(undefined, 'DB_PR_SPECS').map((s) => `e2e/${s}`).join('\n') + '\n');
+    return;
+  }
   const arg = process.argv.slice(2).find((a) => a.startsWith('--shard='));
   const m = arg?.match(/^--shard=(\d+)\/(\d+)$/);
   if (!m) {

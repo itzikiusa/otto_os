@@ -203,8 +203,27 @@ impl LocalGit {
             )));
         }
         let path_str = path.to_string_lossy().into_owned();
-        self.run(&["worktree", "add", "-b", branch, &path_str, base])
-            .await?;
+        let base_sha = self.rev_parse(&format!("{base}^{{commit}}")).await?;
+        if let Err(e) = self
+            .run(&["worktree", "add", "-b", branch, &path_str, base])
+            .await
+        {
+            // A failed or killed add leaves the new branch (and, when killed,
+            // the folder) behind, and the retry hits "already exists" (G-293).
+            // Both were new; the branch goes only while it still points at base.
+            let _ = self
+                .run(&["worktree", "remove", "--force", &path_str])
+                .await;
+            let _ = self
+                .run(&[
+                    "update-ref",
+                    "-d",
+                    &format!("refs/heads/{branch}"),
+                    &base_sha,
+                ])
+                .await;
+            return Err(e);
+        }
         let want = std::fs::canonicalize(&path).unwrap_or(path);
         self.worktree_list_detailed()
             .await?
@@ -405,7 +424,12 @@ impl LocalGit {
     pub async fn worktree_inspect(&self, path: &str) -> Result<(WorktreeInfo, Option<PathBuf>)> {
         let out = self.run_read(&["worktree", "list", "--porcelain"]).await?;
         let mut rows = crate::parse::parse_worktree_list(&out);
-        let Some(i) = rows.iter().position(|w| w.path == path) else {
+        // Canonical compare, as `worktree_create` does: a symlinked prefix or
+        // a trailing slash still names the same worktree (G-300).
+        let want = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        let Some(i) = rows.iter().position(|w| {
+            std::fs::canonicalize(&w.path).unwrap_or_else(|_| PathBuf::from(&w.path)) == want
+        }) else {
             return Err(Error::Invalid(format!(
                 "'{path}' is not a worktree of this repo"
             )));

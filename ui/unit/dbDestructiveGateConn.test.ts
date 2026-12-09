@@ -38,3 +38,25 @@ test('without a named connection the Explorer\'s selected one decides, as before
   await p.confirmRun('DELETE FROM orders');
   assert.deepEqual(p.asked, []);
 });
+
+test('one DELETE offers Count rows: the count runs read-only and the confirm says it (C-008)', async () => {
+  const asked: string[] = [];
+  const posts: any[] = [];
+  const mod = loadSource(new URL('../src/modules/database/destructive-gate.ts', import.meta.url), {
+    '../../lib/confirm.svelte': {
+      confirmer: {
+        ask: async (m: string) => { asked.push(m); return true; },
+        choose: async (_m: string, o: { options: { value: string }[] }) => ({ value: o.options[0].value, remember: false }),
+      },
+    },
+    '../../lib/api/client': { api: { post: async (path: string, body: unknown) => { posts.push({ path, body }); return { columns: ['c'], rows: [[1204]] }; } } },
+    '../../lib/stores/database.svelte': { database: { selectedConn: dev, activeDb: 'shop', connBase: (id: string) => `/connections/${id}/db` } },
+    '../../lib/stores/database/runSafety.svelte': { runSafety: { confirmDestructive: true } },
+  }, {}, { relative: true });
+  assert.equal(await mod.confirmRun('DELETE FROM orders', dev, 'c1'), true);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].path, '/connections/c1/db/query');
+  assert.equal(posts[0].body.read_only, true);
+  assert.equal(posts[0].body.statement, 'SELECT COUNT(*) FROM (\nSELECT * FROM orders\n) AS otto_preview');
+  assert.match(asked[0], /It touches 1,?204 rows right now\./);
+});

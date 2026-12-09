@@ -32,9 +32,11 @@ impl LocalGit {
 
     async fn status_with_cap(&self, cap: usize) -> Result<RepoStatusResp> {
         let key = format!(
-            "{}\0{}\0{cap}",
+            "{}\0{}\0{cap}\0{}\0{}",
             self.git_bin.display(),
-            self.path().display()
+            self.path().display(),
+            self.at_root,
+            super::WRITE_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
         );
         let git = self.clone();
         let shared = status_flights()
@@ -87,6 +89,19 @@ impl LocalGit {
         })
         .await?;
         st.op_in_progress = op.map(str::to_string);
+        let (root, paths): (_, Vec<String>) = (
+            self.path().to_path_buf(),
+            st.changes
+                .iter()
+                .filter(|c| c.kind != "deleted")
+                .take(2_000)
+                .map(|c| c.path.clone())
+                .collect(),
+        );
+        st.large_files =
+            tokio::task::spawn_blocking(move || crate::preflight::large_files(&root, &paths))
+                .await
+                .unwrap_or_default();
         Ok(st)
     }
 

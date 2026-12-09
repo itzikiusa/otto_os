@@ -55,7 +55,7 @@ function setup(options: { holdCancel?: boolean; holdReplacement?: boolean } = {}
     require: (path: string) => {
       if (path.startsWith('./database/')) return load(new URL(`../src/lib/stores/${path.slice(2)}.ts`, import.meta.url));
       // A sub-store's own sibling import (database/filters → ./statement).
-      if (path === './statement' || path === './model') return load(new URL(`../src/lib/stores/database/${path.slice(2)}.ts`, import.meta.url));
+      if (path === './statement' || path === './model' || path === './queryCancel') return load(new URL(`../src/lib/stores/database/${path.slice(2)}.ts`, import.meta.url));
       if (path.endsWith('/client')) return { api, ApiError, withDeadline: transport.withDeadline, READ_DEADLINE_MS: transport.READ_DEADLINE_MS, isAbortError: (e: Error) => e.name === 'AbortError' };
       if (path.endsWith('/workspace.svelte')) return { ws: { currentId: 'workspace' } };
       if (path.endsWith('/auth.svelte')) return { auth: { user: { id: 'user' } } };
@@ -78,6 +78,7 @@ function setup(options: { holdCancel?: boolean; holdReplacement?: boolean } = {}
       if (path.endsWith('/lazyModule')) return { announceModule() {} };
       if (path.endsWith('/id')) return id;
       if (path.endsWith('/db-result-budget')) return resultBudget;
+      if (path.endsWith('/sql-dialect')) return { useMysqlNoBackslash() {} };
       if (path.endsWith('/grid-tab-state')) return { parkedEditCount: () => 0 };
       // Reachable only from flows this file doesn't drive: any use throws.
       return strictRequire(['/api/types', '/components/exporters', '/mongo-format', '/sql-util', '/bson', '/filter-chips', '/sql-dialect', '/error-normalize',

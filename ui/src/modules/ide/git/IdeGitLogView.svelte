@@ -2,7 +2,7 @@
   // Integrated Git Log + File History / Blame view for the IDE bottom dock.
   // Reuses Otto's shared `DiffViewer.svelte`, `BlamePanel.svelte`, and `diff-load.ts`.
   import { api, isAbortError } from '../../../lib/api/client';
-  import { gitApi } from '../../../lib/api/git';
+  import { fileLogUrl, gitApi } from '../../../lib/api/git';
   import type { CommitInfo, DiffResp, RefBranch, Repo } from '../../../lib/api/types';
   import { copyWithToast } from '../../../lib/clipboard';
   import Badge from '../../../lib/components/Badge.svelte';
@@ -143,7 +143,7 @@
     const untilParam = targetBranch?.sha ? `&until=${encodeURIComponent(targetBranch.sha)}` : '';
     const url =
       curMode === 'file' && fPath
-        ? `/repos/${encodeURIComponent(repoId)}/log?all=true&limit=${Math.min(limit, 150)}&skip=0&follow=true&path=${encodeURIComponent(fPath)}`
+        ? fileLogUrl(repoId, fPath, limit)
         : bFilter === '__head__'
           ? `/repos/${encodeURIComponent(repoId)}/log?limit=${limit}&skip=0`
           : `/repos/${encodeURIComponent(repoId)}/log?all=true&limit=${limit}&skip=0${untilParam}`;
@@ -212,7 +212,7 @@
   });
 
   const canLoadMoreCommits = $derived(
-    !logLoading && !logError && mode === 'log' && (commits.length >= logLimit || branchScoped.truncatedBranch),
+    !logLoading && !logError && (commits.length >= logLimit || branchScoped.truncatedBranch),
   );
 
   const selectedCommit = $derived(

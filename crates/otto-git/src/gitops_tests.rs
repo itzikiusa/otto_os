@@ -178,6 +178,22 @@ async fn remove_refuses_a_risky_worktree_until_forced_and_keeps_the_branch() {
     sh(&repo, &["rev-parse", "--verify", "refs/heads/feat/wt"]);
 }
 
+/// G-300: a worktree named through a symlinked parent or with a trailing
+/// slash is still this repo's worktree.
+#[tokio::test]
+async fn inspect_matches_a_worktree_through_a_symlink_or_trailing_slash() {
+    let (tmp, repo) = fixture();
+    let wt = add_wt(&repo, "wt-link", "feat/link");
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(wt.parent().unwrap(), &link).unwrap();
+    let via = link.join(wt.file_name().unwrap());
+    let git = LocalGit::new(&repo);
+    git.worktree_inspect(via.to_str().unwrap()).await.unwrap();
+    git.worktree_inspect(&format!("{}/", wt.display()))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn remove_takes_a_clean_worktree_with_ignored_bulk_without_force() {
     let (_tmp, repo) = fixture();
@@ -389,6 +405,25 @@ async fn create_adds_a_new_branch_worktree_beside_the_repo_and_refuses_reuse() {
     assert!(matches!(err, Error::Invalid(_)), "{err:?}");
     let err = git.worktree_create("--force", None).await.unwrap_err();
     assert!(!matches!(err, Error::Conflict(_)), "{err:?}");
+}
+
+/// G-293: a worktree add that fails half-way (here a required smudge filter
+/// that fails) leaves no branch or folder, so the retry succeeds.
+#[tokio::test]
+async fn a_failed_worktree_create_cleans_up_so_the_retry_succeeds() {
+    let (_tmp, repo) = fixture();
+    commit(&repo, ".gitattributes", "*.txt filter=bad\n", "attrs");
+    sh(&repo, &["config", "filter.bad.smudge", "false"]);
+    sh(&repo, &["config", "filter.bad.required", "true"]);
+    let git = LocalGit::new(&repo);
+    git.worktree_create("feat/retry", None).await.unwrap_err();
+    assert!(!git.branch_exists("feat/retry").await);
+    assert!(!repo.parent().unwrap().join("repo-feat-retry").exists());
+
+    sh(&repo, &["config", "--unset", "filter.bad.required"]);
+    sh(&repo, &["config", "filter.bad.smudge", "cat"]);
+    let w = git.worktree_create("feat/retry", None).await.unwrap();
+    assert_eq!(w.branch.as_deref(), Some("feat/retry"));
 }
 
 #[tokio::test]

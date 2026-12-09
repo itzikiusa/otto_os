@@ -15,7 +15,8 @@
   let folded = $state(false);
   const listId = $props.id();
   const native = threadNativeTasks(() => session.id, () => true);
-  const kids = $derived(delegatedSessions.byParent.get(session.id) ?? []);
+  // A flow's workers are told in its story (flows/FlowStory), not listed again here.
+  const kids = $derived((delegatedSessions.byParent.get(session.id) ?? []).filter((k) => k.meta?.source !== 'thread_flow'));
   const count = $derived(native.tasks.length + kids.length);
 
   function status(child: Session): string {

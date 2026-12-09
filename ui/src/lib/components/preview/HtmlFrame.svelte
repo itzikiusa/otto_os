@@ -22,11 +22,13 @@
     path: string;
     content: string;
     name: string;
+    /** false: no bar and scripts always off (an agent's evidence snapshot). */
+    controls?: boolean;
   }
-  let { path, content, name }: Props = $props();
+  let { path, content, name, controls = true }: Props = $props();
 
-  const scripts = $derived(scriptsOn.has(path));
-  const doc = $derived(buildHtmlPreviewDoc(content, { scripts }));
+  const scripts = $derived(controls && scriptsOn.has(path));
+  const doc = $derived(buildHtmlPreviewDoc(content, { scripts, offline: !controls }));
 
   function toggleScripts(): void {
     if (scriptsOn.has(path)) scriptsOn.delete(path);
@@ -35,21 +37,23 @@
 </script>
 
 <div class="fp-html">
-  <div class="fp-html-bar" data-testid="file-preview-html-bar">
-    <span class="fp-html-state" data-testid="file-preview-scripts-state">
-      {scripts ? 'Scripts on · sandboxed, no access to Otto' : 'Scripts off'}
-    </span>
-    <button
-      type="button"
-      class="btn small ghost"
-      onclick={toggleScripts}
-      title={scripts ? 'Stop running this page’s scripts' : 'Run this page’s inline scripts in the sandbox (no network, no access to Otto)'}
-      data-testid="file-preview-scripts-toggle"
-    >
-      {scripts ? 'Turn off' : 'Enable for this file'}
-    </button>
-    <span class="fp-html-note">Relative files (images, styles, scripts) aren’t loaded.</span>
-  </div>
+  {#if controls}
+    <div class="fp-html-bar" data-testid="file-preview-html-bar">
+      <span class="fp-html-state" data-testid="file-preview-scripts-state">
+        {scripts ? 'Scripts on · sandboxed, no access to Otto' : 'Scripts off'}
+      </span>
+      <button
+        type="button"
+        class="btn small ghost"
+        onclick={toggleScripts}
+        title={scripts ? 'Stop running this page’s scripts' : 'Run this page’s inline scripts in the sandbox (no network, no access to Otto)'}
+        data-testid="file-preview-scripts-toggle"
+      >
+        {scripts ? 'Turn off' : 'Enable for this file'}
+      </button>
+      <span class="fp-html-note">Relative files (images, styles, scripts) aren’t loaded.</span>
+    </div>
+  {/if}
   <!-- A new frame per policy: a changed `sandbox` only applies on the next load. -->
   {#key scripts}
     <iframe

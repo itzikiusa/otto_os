@@ -49,6 +49,7 @@ pub fn takes_step_slot(node: &WorkflowNode) -> bool {
         | "http_request"
         | "api_run"
         | "db_query"
+        | "db_execute"
         | "broker_peek" => true,
         "prepare_context" => node
             .params

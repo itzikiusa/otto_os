@@ -186,7 +186,10 @@ Keep Cargo features, profiles and toolchain consistent between comparable runs.
 Use `cargo build --timings` to separate compilation from test execution and
 record cold, unchanged and single-edit timings separately. Coordinate Cargo
 commands within a worktree: concurrent builds share a target lock. Different
-worktrees must not share `CARGO_TARGET_DIR`. Do not run `cargo clean` or delete
+worktrees must not share `CARGO_TARGET_DIR`; to share one build directory
+safely across checkouts, install [`scripts/shared-cargo`](scripts/shared-cargo)
+as `cargo` on `PATH` (it queues builds and leaves `CARGO_TARGET_DIR` unset).
+Do not run `cargo clean` or delete
 old dependency artifacts as routine preparation; age does not establish that a
 cached artifact is unused.
 

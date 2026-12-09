@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use otto_core::Id;
+use otto_core::{Id, new_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -165,6 +165,67 @@ words!(AgentStatus {
     Failed,
     Cancelled
 });
+words!(CheckKind {
+    Command,
+    Api,
+    Ui,
+    Metric,
+    Inspect,
+    Human
+});
+words!(CheckPriority { High, Medium, Low });
+// The verification ladder's rung a check stands on, strongest first.
+words!(CheckMethod {
+    Shape,
+    Static,
+    Test,
+    Formal,
+    Runtime,
+    Loop,
+    Judgment
+});
+
+fn judgment() -> CheckMethod {
+    CheckMethod::Judgment
+}
+
+impl CheckMethod {
+    /// The rung a check of `kind` stands on when none was given.
+    pub fn for_kind(kind: CheckKind) -> Self {
+        match kind {
+            CheckKind::Inspect | CheckKind::Human => Self::Judgment,
+            _ => Self::Test,
+        }
+    }
+}
+words!(CheckStatus {
+    Pending,
+    Passed,
+    Failed,
+    NeedsDecision,
+    Skipped,
+    NotRelevant
+});
+words!(MetricDirection { Lower, Higher });
+words!(EvidenceKind {
+    Command,
+    Http,
+    Image,
+    Metric,
+    Note
+});
+words!(CheckEffort {
+    Small,
+    Medium,
+    Large
+});
+words!(CheckDecisionKind {
+    Fix,
+    Skip,
+    NotRelevant,
+    Passed,
+    Fails
+});
 words!(ControlAction {
     Pause,
     Resume,
@@ -196,6 +257,8 @@ pub struct FlowRoles {
     pub skeptic: FlowRoleAssignment,
     pub fixer: FlowRoleAssignment,
     pub summarizer: FlowRoleAssignment,
+    /// Runs as `AgentRole::Skeptic`; empty falls back to `skeptic`.
+    pub verifier: FlowRoleAssignment,
 }
 
 impl FlowRoles {
@@ -251,6 +314,71 @@ pub struct FlowPresetConfig {
     pub capture_before_after: bool,
     pub skills: Vec<String>,
     pub instructions: String,
+    pub verify_fix_rounds: u32,
+    pub pause_after_planning: bool,
+    pub explore_on_miss: bool,
+    pub keep_only_measured_wins: bool,
+    pub min_gain_pct: f64,
+    pub explore_rounds: u32,
+    /// Standing checks every run of the preset starts with (source `preset`).
+    pub checks: Vec<PresetCheck>,
+}
+
+/// A preset's standing check: the fields a person adds to a run by hand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PresetCheck {
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    pub kind: CheckKind,
+    pub priority: CheckPriority,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub how: String,
+    #[serde(default)]
+    pub expect: String,
+    #[serde(default)]
+    pub metric: Option<CheckMetric>,
+    /// An `api` check's requests; with them it needs no command.
+    #[serde(default)]
+    pub requests: Vec<CheckRequest>,
+    /// Defaults from `kind`.
+    #[serde(default)]
+    pub method: Option<CheckMethod>,
+}
+
+impl PresetCheck {
+    /// The check as a pending row of run `run_id`.
+    pub(crate) fn row(&self, run_id: &str, seq: usize, rounds_allowed: u32) -> ThreadFlowCheck {
+        let now = Utc::now();
+        ThreadFlowCheck {
+            id: new_id(),
+            run_id: run_id.into(),
+            seq,
+            title: self.title.trim().to_string(),
+            detail: self.detail.clone(),
+            kind: self.kind,
+            priority: self.priority,
+            command: self.command.clone().filter(|c| !c.trim().is_empty()),
+            how: self.how.clone(),
+            expect: self.expect.clone(),
+            metric: self.metric.clone(),
+            requests: self.requests.clone(),
+            method: self.method.unwrap_or(CheckMethod::for_kind(self.kind)),
+            source: "preset".into(),
+            task_ids: Vec::new(),
+            status: CheckStatus::Pending,
+            attempts: 0,
+            rounds_allowed,
+            preexisting: false,
+            evidence: Vec::new(),
+            triage: None,
+            decision: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
 }
 
 impl Default for FlowPresetConfig {
@@ -288,6 +416,13 @@ impl Default for FlowPresetConfig {
             capture_before_after: false,
             skills: Vec::new(),
             instructions: String::new(),
+            verify_fix_rounds: 3,
+            pause_after_planning: false,
+            explore_on_miss: false,
+            keep_only_measured_wins: false,
+            min_gain_pct: 5.0,
+            explore_rounds: 4,
+            checks: Vec::new(),
         }
     }
 }
@@ -437,6 +572,81 @@ pub struct ThreadFlowRun {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    pub goal: Option<String>,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub pull_requests: Vec<FlowPullRequest>,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub review_scores: Vec<ReviewScore>,
+}
+
+/// A lens reviewer's own score of the change in one review round: 0 to 10,
+/// 10 = nothing to fix; `None` when it gave none. An opinion only: the
+/// review's stop rule keys on confirmed findings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewScore {
+    pub round: u32,
+    pub lens: String,
+    pub score: Option<f32>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowPullRequest {
+    /// The repository's folder in the flow folder; empty when the flow
+    /// folder is inside the repository.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    pub repo_id: Id,
+    pub number: u64,
+    pub url: String,
+    pub branch: String,
+    pub title: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// `POST /thread-flows/{run_id}/pull-request`: preview with `dry_run`,
+/// else create.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FlowPullRequestReq {
+    pub dry_run: bool,
+    /// The repository's folder in a run over several repositories.
+    pub repo: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub target_branch: Option<String>,
+    pub draft: Option<bool>,
+    /// The HEAD the preview showed: creation is refused when it moved.
+    pub head: Option<String>,
+}
+
+/// What a run's pull request would hold. `repo_id` is unset when the
+/// folder's repository is not registered in Otto; `blocked_files` had the
+/// person's uncommitted edits when the run started and refuse creation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowPullRequestPreview {
+    /// The repository this pull request is for (its folder; empty when the
+    /// flow folder is inside it) and every repository the run wrote to.
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub repos: Vec<String>,
+    pub repo_id: Option<Id>,
+    pub repository: Option<String>,
+    pub target_branch: String,
+    pub branch: String,
+    pub commit_message: String,
+    pub title: String,
+    pub description: String,
+    pub draft: bool,
+    pub files: Vec<String>,
+    pub commits_ahead: Vec<String>,
+    pub blocked_files: Vec<String>,
+    /// The checkout's HEAD the branch is cut from.
+    pub head: String,
+    /// The target is neither on origin nor local, so what rides along is
+    /// unknown: creation is refused.
+    pub target_missing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -475,6 +685,141 @@ pub struct ThreadFlowTask {
     pub review_notes: Option<String>,
     pub fix_attempts: u32,
     pub tokens_used: u64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub context: String,
+    pub bet: Option<TaskBet>,
+    /// The service the task belongs to, or its feature slice (a label).
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub group: String,
+}
+
+/// A Moonshot bet: a task with a hypothesis and its measured outcome.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskBet {
+    pub hypothesis: String,
+    pub expected: String,
+    pub cost: String,
+    pub kill_if: String,
+    pub measured: Option<f64>,
+    pub kept: Option<bool>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckMetric {
+    pub name: String,
+    #[serde(default)]
+    pub baseline: Option<f64>,
+    pub target: f64,
+    #[serde(default)]
+    pub unit: String,
+    pub direction: MetricDirection,
+    #[serde(default)]
+    pub best: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckEvidence {
+    pub round: u32,
+    pub kind: EvidenceKind,
+    pub passed: bool,
+    pub summary: String,
+    pub command: Option<String>,
+    pub exit_code: Option<i32>,
+    pub output_tail: String,
+    pub value: Option<f64>,
+    pub files: Vec<String>,
+    pub session_id: Option<Id>,
+    pub at: DateTime<Utc>,
+    /// The daemon's own API client run of an `api` check with requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ApiCheckRun>,
+}
+
+/// A planned request of an `api` check, in the API client's step shape.
+pub use otto_core::api::ApiPlannedRequest as CheckRequest;
+
+/// One API client run of an `api` check's requests, recorded by the daemon
+/// when the run's verifier asked for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiCheckRun {
+    pub automation_id: Id,
+    pub run_id: Id,
+    /// Every step ran and passed every assertion.
+    pub passed: bool,
+    pub steps: Vec<ApiCheckStep>,
+    /// The worker thread that asked for the run.
+    pub session_id: Id,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiCheckStep {
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub duration_ms: i64,
+    pub ok: bool,
+    /// `[{desc, passed, actual}]`
+    pub assertions: Value,
+    pub response_excerpt: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckTriage {
+    pub why: String,
+    pub to_fix: String,
+    pub effort: CheckEffort,
+    pub risk: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckDecision {
+    pub decision: CheckDecisionKind,
+    pub note: String,
+    pub by: Id,
+    pub at: DateTime<Utc>,
+}
+
+/// One falsifiable statement about the result, verified with evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadFlowCheck {
+    pub id: Id,
+    pub run_id: Id,
+    pub seq: usize,
+    pub title: String,
+    pub detail: String,
+    pub kind: CheckKind,
+    pub priority: CheckPriority,
+    pub command: Option<String>,
+    pub how: String,
+    pub expect: String,
+    pub metric: Option<CheckMetric>,
+    /// An `api` check's requests, run by the daemon through the API client.
+    #[serde(default)]
+    pub requests: Vec<CheckRequest>,
+    /// The verification ladder's rung.
+    #[serde(default = "judgment")]
+    pub method: CheckMethod,
+    /// `plan`, `skill:<name>`, `review`, `user` or `preset`.
+    pub source: String,
+    pub task_ids: Vec<Id>,
+    pub status: CheckStatus,
+    /// Verification rounds run on this check.
+    pub attempts: u32,
+    /// Starts at `verify_fix_rounds`; each "Fix it" adds the same again.
+    pub rounds_allowed: u32,
+    /// Failed on the untouched baseline.
+    pub preexisting: bool,
+    /// The last three rounds.
+    pub evidence: Vec<CheckEvidence>,
+    pub triage: Option<CheckTriage>,
+    pub decision: Option<CheckDecision>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -553,6 +898,8 @@ pub struct FlowRunSnapshot {
     pub questions: Vec<ThreadFlowQuestion>,
     pub findings: Vec<ThreadFlowFinding>,
     pub agents: Vec<ThreadFlowAgent>,
+    #[serde(default)]
+    pub checks: Vec<ThreadFlowCheck>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -636,6 +983,48 @@ pub struct UpdateFlowTaskReq {
     #[serde(default, deserialize_with = "nullable")]
     pub review_notes: Option<Option<String>>,
     pub skill_checks: Option<Vec<SkillCheckResult>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddFlowCheckReq {
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    pub kind: CheckKind,
+    pub priority: CheckPriority,
+    pub command: Option<String>,
+    #[serde(default)]
+    pub how: String,
+    #[serde(default)]
+    pub expect: String,
+    pub metric: Option<CheckMetric>,
+    #[serde(default)]
+    pub requests: Vec<CheckRequest>,
+    /// Defaults from `kind`.
+    pub method: Option<CheckMethod>,
+    #[serde(default)]
+    pub task_ids: Vec<Id>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateFlowCheckReq {
+    pub title: Option<String>,
+    pub detail: Option<String>,
+    pub kind: Option<CheckKind>,
+    pub priority: Option<CheckPriority>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub command: Option<Option<String>>,
+    pub how: Option<String>,
+    pub expect: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub metric: Option<Option<CheckMetric>>,
+    pub requests: Option<Vec<CheckRequest>>,
+    pub method: Option<CheckMethod>,
+    pub task_ids: Option<Vec<Id>>,
+    /// Only `not_relevant`, or `pending` to reopen.
+    pub status: Option<CheckStatus>,
+    pub decision: Option<CheckDecisionKind>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

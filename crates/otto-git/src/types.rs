@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 /// returned verbatim from the merge-readiness endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CiStatus {
-    /// Aggregated state: "success" | "failure" | "pending" | "none".
+    /// Aggregated state: "success" | "failure" | "pending" | "none" |
+    /// "unknown" (the forge could not be read — never "no CI").
     pub state: String,
     /// Total number of CI checks / pipelines / commit statuses seen.
     pub total: u32,
@@ -28,6 +29,14 @@ impl CiStatus {
     pub fn none() -> Self {
         Self {
             state: "none".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// The CI could not be read (network, permission): not the same as "none".
+    pub fn unknown() -> Self {
+        Self {
+            state: "unknown".to_string(),
             ..Default::default()
         }
     }

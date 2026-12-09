@@ -865,18 +865,18 @@ export async function postBlob<T>(path: string, body: Blob, contentType: string)
   return (await resp.json()) as T;
 }
 
-/** POST a JSON body to /api/v1<path> and stream parsed NDJSON lines on the `long` lane. */
+/** POST a JSON body (or a Blob, sent raw) to /api/v1<path> and stream parsed NDJSON lines on the `long` lane. */
 export async function postNdjsonStream(
   path: string,
   body: unknown,
   onLine: (obj: unknown) => void,
   signal?: AbortSignal,
 ): Promise<void> {
+  const blob = body instanceof Blob;
   const resp = await rawRequest('long', path, {
-    method: 'POST',
-    body: JSON.stringify(body),
-    contentType: 'application/json',
-    signal,
+    method: 'POST', signal,
+    body: blob ? body : JSON.stringify(body),
+    contentType: blob ? body.type || 'application/octet-stream' : 'application/json',
   });
   if (!resp.body) throw new ApiError(resp.status, { code: 'internal', message: 'empty response stream' } as Problem);
   const reader = resp.body.getReader();
@@ -923,8 +923,8 @@ export const dbCloseConnection = (connId: string): Promise<DbCloseResp> =>
 
 export const importSources = (wsId: string): Promise<SourceStatus[]> =>
   api.get<SourceStatus[]>(`/workspaces/${wsId}/connections/import/sources`);
-export const importScan = (wsId: string, source: ImportSource): Promise<ImportScanResult> =>
-  api.post<ImportScanResult>(`/workspaces/${wsId}/connections/import/scan`, { source });
+export const importScan = (wsId: string, source: ImportSource | { content: string }): Promise<ImportScanResult> =>
+  api.post<ImportScanResult>(`/workspaces/${wsId}/connections/import/scan`, typeof source === 'string' ? { source } : source);
 export const importCreate = (wsId: string, body: ImportCreateReq): Promise<ImportCreateResult> =>
   api.post<ImportCreateResult>(`/workspaces/${wsId}/connections/import/create`, body);
 

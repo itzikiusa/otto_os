@@ -15,12 +15,12 @@
   const JsonViewLazy = lazyComponent(() => import('./JsonView.svelte'));
   const CellViewerLazy = lazyComponent(() => import('./CellViewer.svelte'));
   const MongoFilterBarLazy = lazyComponent(() => import('./MongoFilterBar.svelte'));
-</script>
+  const ErrorPanelLazy = lazyComponent(() => import('./ErrorPanel.svelte'));</script>
 
 <script lang="ts">
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { formatBytes } from '../../lib/metric-format';
-  import { pluralNoun } from '../../lib/plural';
+  import { plural, pluralNoun } from '../../lib/plural';
   // Result view orchestrator (GridView / JsonView / VerticalView) with
   // toolbar search, copy/export, quick-filter chips, selection, pending edits and footer.
   import { onDestroy, untrack } from 'svelte';
@@ -44,13 +44,14 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { obviousWriteVerb } from '../../lib/database/sql-dialect';
+  import { obviousWriteVerb, splitModeFor } from '../../lib/database/sql-dialect';
+  import { isSingleRead, statementLine } from '../../lib/database/sql-util';
+  import { confirmer } from '../../lib/confirm.svelte';
   import { buildFilteredQuery, type FilterMode } from './query-filter';
-  import { filterValMatches, type FilterVal } from '../../lib/database/filter-chips';
+  import { chipsMatch, compileChip, type CompiledChip } from '../../lib/database/filter-chips';
   import { databaseAccessChild } from '../../lib/access-options';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import type { QueryResult, DbForeignKey } from '../../lib/api/types';
-  import ErrorPanel from './ErrorPanel.svelte';
   import GridView from './GridView.svelte';
   // Alt views, CellViewer, MongoFilterBar and modal-only children load on first
   // use through the module-level `lazyComponent`s above, so the default grid
@@ -59,12 +60,16 @@
   import { qid, valueLiteral } from './edit-sql';
   import { ALT_BATCH, altBatchSize, cellStr, copyWithToast, isComplex } from './results-format';
   import { newExpansionState } from '../../lib/jsonTree/expansion-plan';
-  import { cellMatchesFilter } from './grid-format';
-  import { exactIntTie } from './sort-keys';
+  import { cellMatchesFilter, resultSetLabel } from './grid-format';
+  import { tsvLine } from './grid-range';
+  import { sortView, toggleThen, type SortKey } from './grid-sort';
   import SortChip from './SortChip.svelte';
-  import { serverSortSql } from './server-sort';
+  import { bufferIsRan, serverSortSql } from './server-sort';
+  import { fillMenu, planFill } from './grid-fill';
+  import { api } from '../../lib/api/client';
   import { carryOrDrop, carryScope, parkOpenEditors, restorePending } from './pending-carry';
   import { hiddenCols } from './hidden-cols.svelte';
+  import { tableLayoutKey } from './grid-layout';
   import { binaryFilterOff } from '../../lib/database/binary-cells';
   import {
     colCellAt,
@@ -169,9 +174,12 @@
      * rather than a button that would stop some OTHER query in the explorer.
      */
     oncancel?: () => void;
+    /** Messages: a statement's line clicked → show it in the editor. */
+    onrevealline?: (line: number) => void;
   }
   let {
     result: resultProp,
+    onrevealline,
     error = null,
     mini = false,
     statement,
@@ -187,6 +195,7 @@
     onviewmode,
     oncancel,
   }: Props = $props();
+  $effect(() => { if (running) ErrorPanelLazy.prefetch(); }); // a failure then mounts its panel at once
 
   // A result from a DB Explorer query tab (vs a dashboard mini widget or the
   // Athena view). Everything that reads or writes the explorer's store — its
@@ -207,6 +216,7 @@
   // picks which set is shown; everything below reads `result` (the SHOWN set), so
   // Grid/Vertical/JSON, export, editing and the footer all follow the selection.
   let resultIdx = $state(0);
+  let showMessages = $state(false); // C-103: one line per statement of the batch
   const resultSets = $derived<QueryResult[]>(
     resultProp ? [resultProp, ...(resultProp.more_results ?? [])] : [],
   );
@@ -215,6 +225,7 @@
   $effect(() => {
     void resultProp;
     resultIdx = 0;
+    showMessages = false;
   });
 
   // What to say when a result carries no columns. SQL engines return column
@@ -324,6 +335,7 @@
       search: searchInput,
       sortCol,
       sortDir,
+      sortThen,
       colFilters: colFiltersInput,
       pending: parkOpenEditors(flow), // a half-typed cell / viewer edit survives the switch
     };
@@ -349,8 +361,7 @@
       const saved = key ? takeGridState<RowPatch>(key) : null;
       if (saved && saved.colKey === colKey) {
         setSearch(saved.search);
-        sortCol = saved.sortCol;
-        sortDir = saved.sortDir;
+        [sortCol, sortDir, sortThen] = [saved.sortCol, saved.sortDir, saved.sortThen ?? []];
         setColFilters(saved.colFilters);
         filterRow = Object.values(saved.colFilters).some((v) => v.trim() !== '');
         detailIdx = null; expansion = newExpansionState();
@@ -370,8 +381,7 @@
     // doesn't jump; reset them only when the shape actually changes.
     if (colKey !== prevColKey) {
       setSearch('');
-      sortCol = null;
-      sortDir = null;
+      setSort(null);
       setColFilters({});
       filterRow = false;
       detailIdx = null; expansion = newExpansionState(); // a different shape invalidates every per-path toggle
@@ -383,6 +393,7 @@
     compare = null; shownResult = resultProp; shownScope = scope;
   });
 
+  $effect(() => { if (flow.pending.size === 0) pendingOnly = false; }); // the filter ends with the last draft
   // Tell the store how many un-applied edits the active tab holds (a tab
   // close asks before discarding them). Explorer grids only.
   $effect(() => {
@@ -395,6 +406,12 @@
 
   // Engine behind this result (drives dialect for inline edits).
   const engine = $derived(hosted ? (database.capabilities?.engine ?? null) : null);
+  const rerunSafe = $derived(!!statement && isSingleRead(statement, splitModeFor(engine))); // C-082
+  // A plain table view keeps its column layout per table (grid-layout.ts);
+  // anything else per tab. `hiddenNow` names only columns this result has.
+  const layoutKey = $derived(hosted ? tableLayoutKey(connectionId, statement, engine, ranNode) : null);
+  const hideScope = $derived(layoutKey ?? tabKey);
+  const hiddenNow = $derived(hosted ? hiddenCols.of(hideScope, colKey).filter((n) => colKey.split('\u0001').includes(n)) : []);
 
   // "Expand JSON" mode pretty-prints complex grid cells inline (GridView grows
   // its rows to a fixed taller height so the virtualization math stays exact).
@@ -525,65 +542,16 @@
   const activeChips = $derived(
     (hosted ? database.filters : []).filter((c) => c.kind === 'col' && c.values.length > 0),
   );
-  // Pre-compile each active filter chip into O(1) lookup Sets so filtering
-  // 100k rows never re-scans `c.values` per row.
-  interface CompiledChip {
-    ci: number;
-    op: 'in' | 'not_in';
-    hasNull: boolean;
-    bools: Set<boolean>;
-    strVals: Set<string>;
-    fallback: FilterVal[];
-  }
+  // Each active chip compiled into Set lookups (`compileChip`, filter-chips.ts).
   const compiledChips = $derived.by<CompiledChip[]>(() => {
     const out: CompiledChip[] = [];
     for (const c of activeChips) {
-      if (c.kind !== 'col') continue;
-      const ci = colIndexByName.get(c.column);
-      if (ci === undefined) continue;
-      const bools = new Set<boolean>();
-      const strVals = new Set<string>();
-      const fallback: FilterVal[] = [];
-      let hasNull = false;
-      for (const v of c.values) {
-        if (v === null || v === undefined) {
-          hasNull = true;
-        } else if (typeof v === 'boolean') {
-          bools.add(v);
-        } else if (typeof v === 'string' || typeof v === 'number') {
-          strVals.add(String(v));
-        } else {
-          fallback.push(v);
-        }
-      }
-      out.push({ ci, op: c.op, hasNull, bools, strVals, fallback });
+      const ci = c.kind === 'col' ? colIndexByName.get(c.column) : undefined;
+      if (c.kind === 'col' && ci !== undefined) out.push(compileChip(c, ci));
     }
     return out;
   });
-  function chipMatches(row: unknown[]): boolean {
-    for (const c of compiledChips) {
-      const cell = row[c.ci];
-      let inSet = false;
-      if (cell === null || cell === undefined) {
-        inSet = c.hasNull;
-      } else if (c.bools.size > 0 && typeof cell === 'boolean' && c.bools.has(cell)) {
-        inSet = true;
-      } else if (c.bools.size > 0 && typeof cell === 'number' && (cell === 0 || cell === 1) && c.bools.has(cell === 1)) {
-        inSet = true;
-      } else if (c.strVals.size > 0 && c.strVals.has(cellStr(cell))) {
-        inSet = true;
-      } else if (c.fallback.length > 0) {
-        inSet = c.fallback.some((v) => filterValMatches(cell, v, cellStr));
-      } else if (c.bools.size > 0 && typeof cell === 'string') {
-        const lc = cell.toLowerCase();
-        if ((lc === 'true' || lc === '1') && c.bools.has(true)) inSet = true;
-        else if ((lc === 'false' || lc === '0') && c.bools.has(false)) inSet = true;
-      }
-      if (c.op === 'in' && !inSet) return false;
-      if (c.op === 'not_in' && inSet) return false;
-    }
-    return true;
-  }
+  const chipMatches = (row: unknown[]): boolean => chipsMatch(row, compiledChips, cellStr);
 
   // ── Header filter row (per column, client-side) ──────────────────────────────
   // Toggled from the toolbar; each column gets a "contains" box (plus =exact,
@@ -766,89 +734,34 @@
   }
 
   // ── Sort (client-side, over the filtered view) ───────────────────────────────
-  // One active sort column at a time, cycling none → asc → desc → none. Type-
-  // aware: numeric compare when both sides are numbers, else case-insensitive
-  // localeCompare; NULL/undefined/complex always sort last in either direction.
+  // A header click cycles the primary column none → asc → desc → none; Shift+
+  // click adds / flips / drops a secondary key (grid-sort.ts compares).
   let sortCol = $state<number | null>(null);
   let sortDir = $state<'asc' | 'desc' | null>(null);
   const sorting = $derived(sortCol !== null && sortDir !== null);
 
-  function cycleSort(colIndex: number): void {
-    if (sortCol !== colIndex) {
-      sortCol = colIndex;
-      sortDir = 'asc';
-    } else if (sortDir === 'asc') {
-      sortDir = 'desc';
-    } else {
-      sortCol = null;
-      sortDir = null;
-    }
+  /** Secondary sort keys after sortCol / sortDir (Shift+click a header, C-218). */
+  let sortThen = $state<SortKey[]>([]);
+  const sortKeys = $derived<SortKey[]>(sortCol !== null && sortDir !== null ? [{ col: sortCol, dir: sortDir }, ...sortThen] : []);
+  function setSort(col: number | null, dir: 'asc' | 'desc' | null = null): void { [sortCol, sortDir, sortThen] = [col, col === null ? null : dir, []]; }
+  function cycleSort(colIndex: number, add = false): void {
+    if (add && sorting && colIndex !== sortCol) sortThen = toggleThen(sortThen, colIndex);
+    else if (sortCol !== colIndex) setSort(colIndex, 'asc');
+    else if (sortDir === 'asc') sortDir = 'desc';
+    else setSort(null);
   }
 
-  function numericVal(v: unknown): number | null {
-    if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-    if (typeof v === 'bigint') return Number(v);
-    if (typeof v === 'string' && v.trim() !== '' && /^-?\d+(\.\d+)?$/.test(v.trim())) return Number(v);
-    return null;
-  }
-  /** NULL/undefined/objects are "empty" → always last regardless of direction. */
-  function isEmptyVal(v: unknown): boolean {
-    return v === null || v === undefined || isComplex(v);
-  }
-
-  // ONE collator for every comparison: `localeCompare(…, { sensitivity })`
-  // built a fresh collator per call in JSC — ~1.5 s to sort 100k strings.
-  const SORT_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
-
-  // Final displayed rows: filter first, then sort (stable). Both in-memory.
-  // Each value's sort key (empty? / number / string) is computed ONCE per sort
-  // instead of per comparison (~1.7M comparisons at 100k rows).
-  // The last sorted view is kept per rows array: switching back to a sorted
-  // tab skips the 100k-string collator sort (150–400 ms in JSC).
+  // Final displayed rows: filter first, then sort (grid-sort.ts, stable). The
+  // last sorted view is kept per rows array: switching back to a sorted tab
+  // skips the 100k-string collator sort (150–400 ms in JSC).
+  /** "Changed rows only" in the pending bar (C-281): the view keeps rows with a parked draft. */
+  let pendingOnly = $state(false);
   const viewRows = $derived.by<{ row: unknown[]; idx: number }[]>(() => {
-    const base = filteredRows;
-    if (!sorting || sortCol === null || sortDir === null) return base;
-    const col = sortCol;
-    const factor = sortDir === 'asc' ? 1 : -1;
-    return memoSort(liveRows, base, `${col}|${sortDir}`, () => sortView(base, col, factor));
+    const base = pendingOnly && flow.pending.size > 0 ? filteredRows.filter((r) => flow.pending.has(r.idx)) : filteredRows;
+    if (!sortKeys.length) return base;
+    const keys = sortKeys;
+    return memoSort(liveRows, base, keys.map((k) => `${k.col}|${k.dir}`).join(','), () => sortView(base, keys));
   });
-  function sortView(base: { row: unknown[]; idx: number }[], col: number, factor: number): { row: unknown[]; idx: number }[] {
-    const n = base.length;
-    const empty = new Uint8Array(n);
-    const nums = new Float64Array(n);
-    const isNum = new Uint8Array(n);
-    const strs: string[] = new Array(n);
-    for (let i = 0; i < n; i++) {
-      const v = base[i].row[col];
-      if (isEmptyVal(v)) {
-        empty[i] = 1;
-        strs[i] = '';
-        continue;
-      }
-      const num = numericVal(v);
-      if (num !== null) {
-        isNum[i] = 1;
-        nums[i] = num;
-      }
-      strs[i] = String(v);
-    }
-    const order = new Array<number>(n);
-    for (let i = 0; i < n; i++) order[i] = i;
-    order.sort((a, b) => {
-      // Empty values pinned to the bottom in BOTH directions.
-      if (empty[a] || empty[b]) {
-        if (empty[a] && empty[b]) return a - b;
-        return empty[a] ? 1 : -1;
-      }
-      // Equal doubles may be distinct 64-bit ids (exact digit strings): order those exactly.
-      const cmp = isNum[a] && isNum[b] ? nums[a] - nums[b] || exactIntTie(base[a].row[col], base[b].row[col]) : SORT_COLLATOR.compare(strs[a], strs[b]);
-      if (cmp !== 0) return cmp * factor;
-      return a - b; // stable tiebreak
-    });
-    const out = new Array<{ row: unknown[]; idx: number }>(n);
-    for (let i = 0; i < n; i++) out[i] = base[order[i]];
-    return out;
-  }
 
   // Filtered/sorted rows as plain objects (for the JSON / vertical views),
   // capped. `idx` is the ORIGINAL liveRows index so per-document edits can
@@ -1015,6 +928,12 @@
     return `SELECT * FROM ${ref} WHERE ${conds.join(' AND ')} LIMIT 1`;
   }
 
+  /** C-213: the row an FK field of the detail row references — one keyed SELECT … LIMIT 1, peeked in the detail pane (the tab's result is untouched). */
+  function peekFk(ci: number): Promise<QueryResult> | null {
+    const fk = fksForColumn(result?.columns[ci]?.name ?? '')[0];
+    const sql = fk && detailRow !== null && connectionId ? fkTargetSql(fk, detailRow) : null;
+    return sql ? api.post<QueryResult>(`${database.connBase(connectionId!)}/query`, { statement: sql, node: flow.scopeNode() }) : null;
+  }
   function cellMenu(e: MouseEvent, ci: number, v: unknown, rowIdx: number): void {
     if (mini) return;
     const col = result?.columns[ci]?.name;
@@ -1086,6 +1005,7 @@
         ...(isDirtyCell ? [{ label: 'Revert cell edit', icon: 'undo' as const, action: () => flow.revertCell(rowIdx, ci) }] : []),
         { label: 'Set NULL', icon: 'x', disabled: v === null || v === undefined, action: () => flow.parkValue(rowIdx, ci, SET_NULL) },
         { label: 'Set empty string', icon: 'edit', action: () => flow.parkValue(rowIdx, ci, SET_EMPTY) },
+        { label: 'Fill selection', icon: 'edit', children: fillMenu((k) => flow.parkCells(planFill(k, gridView?.selCells({ rowIdx, colIdx: ci }) ?? [{ rowIdx, colIdx: ci }], (c) => flow.shownText(c)))) }, // C-283, C-289
       );
     }
     // Copy as INSERT — acts on the whole selection when this row is part of it,
@@ -1152,9 +1072,9 @@
     const col = result?.columns[ci]?.name;
     if (!col) return;
     showMenu(e, [
-      { label: 'Sort ascending', icon: 'arrowUp', action: () => { sortCol = ci; sortDir = 'asc'; } },
-      { label: 'Sort descending', icon: 'arrowDown', action: () => { sortCol = ci; sortDir = 'desc'; } },
-      { label: 'Clear sort', disabled: sortCol !== ci, action: () => { sortCol = null; sortDir = null; } },
+      { label: 'Sort ascending', icon: 'arrowUp', action: () => setSort(ci, 'asc') },
+      { label: 'Sort descending', icon: 'arrowDown', action: () => setSort(ci, 'desc') },
+      { label: 'Clear sort', disabled: sortCol !== ci, action: () => setSort(null) },
       { separator: true },
       ...(hosted ? [{ label: `Filter by ${col}…`, icon: 'search' as const, action: () => database.addColumnFilter(col) }] : []),
       { label: 'Copy column name', icon: 'file', action: () => copyWithToast(col) },
@@ -1167,8 +1087,8 @@
             { label: 'Reset column layout', icon: 'undo' as const, disabled: !layout.hasCustomLayout, action: layout.resetLayout },
           ]
         : []),
-      ...(hosted && tabKey ? [{ separator: true as const }, { label: 'Hide column', icon: 'eyeOff' as const, disabled: hiddenCols.of(tabKey, colKey).length >= (result?.columns.length ?? 0) - 1, action: () => hiddenCols.hide(tabKey, colKey, col, (result?.columns ?? []).map((c) => c.name)) }] : []),
-      ...(hosted && hiddenCols.of(tabKey, colKey).length ? [{ label: `Show all columns (${hiddenCols.of(tabKey, colKey).length} hidden)`, icon: 'eye' as const, action: () => hiddenCols.showAll(tabKey, colKey) }] : []),
+      ...(hosted && tabKey ? [{ separator: true as const }, { label: 'Hide column', icon: 'eyeOff' as const, disabled: hiddenNow.length >= (result?.columns.length ?? 0) - 1, action: () => hiddenCols.hide(hideScope, colKey, col, (result?.columns ?? []).map((c) => c.name)) }] : []),
+      ...(hiddenNow.length ? [{ label: `Show all columns (${hiddenNow.length} hidden)`, icon: 'eye' as const, action: () => hiddenCols.showAll(hideScope, colKey) }] : []),
     ]);
   }
 
@@ -1177,7 +1097,8 @@
   function submitFilterValue(i: number): void {
     const text = (addValText[i] ?? '').trim();
     if (!text) return;
-    database.addFilterValue(i, text);
+    const c = database.filters[i];
+    database.chips.addFilterValue(i, text, c?.kind === 'col' ? result?.columns.find((x) => x.name === c.column)?.type_hint : null);
     addValText[i] = '';
   }
 
@@ -1220,12 +1141,9 @@
       if (id !== null) toasts.dismiss(id);
     }
   }
-  function tsvLine(r: unknown[]): string {
-    return r.map((v) => exportText(v).replace(/\t/g, ' ').replace(/\n/g, ' ')).join('\t');
-  }
   function tsvParts(): Promise<string[]> {
     if (!result) return Promise.resolve(['']);
-    return buildParts(`${result.columns.map((c) => c.name).join('\t')}\n`, tsvLine);
+    return buildParts(`${tsvLine(result.columns.map((c) => c.name), String)}\n`, (r) => tsvLine(r, cellStr));
   }
   function csvParts(): Promise<string[]> {
     if (!result) return Promise.resolve(['']);
@@ -1334,6 +1252,7 @@
   // Focused column quick stats (sum · avg · distinct) for `.grid-foot`.
   let focusCol = $state<number | null>(null);
   let statsColOverride = $state<number | null>(null);
+  let rangeSummary = $state<string | null>(null);
   $effect(() => {
     void colKey;
     focusCol = null;
@@ -1460,7 +1379,27 @@
     return items;
   }
   const exportMenu = (e: MouseEvent): void => showMenu(e, exportItems());
+  let gridView = $state<{ revealColumn: (ci: number) => void; selCells: (at?: { rowIdx: number; colIdx: number }) => { rowIdx: number; colIdx: number }[] } | null>(null);
+  /** C-211 / C-212: a searchable list of the columns — jump to one, or tick which are shown. */
+  function columnsMenu(btn: HTMLElement | null, go: boolean): void {
+    const names = result?.columns.map((c) => c.name) ?? [];
+    const setHidden = (next: string[]) => { hiddenCols.showAll(hideScope, colKey); for (const n of next) hiddenCols.hide(hideScope, colKey, n, names); };
+    const empty = liveRows.length ? names.filter((_n, ci) => liveRows.every((r) => r[ci] == null)) : [];
+    const items: MenuItem[] = go ? names.flatMap((n, ci) => (hiddenNow.includes(n) ? [] : [{ label: n, action: () => gridView?.revealColumn(ci) }])) : [
+      { label: 'Show all columns', icon: 'eye', pinned: true, disabled: !hiddenNow.length, action: () => setHidden([]) },
+      { label: `Hide empty columns (${empty.length})`, icon: 'eyeOff', pinned: true, disabled: !empty.length, title: 'Columns that are NULL in every loaded row', action: () => setHidden([...new Set([...hiddenNow, ...empty])]) },
+      { separator: true, pinned: true },
+      ...names.map((n) => ({ label: n, checked: !hiddenNow.includes(n), action: () => setHidden(hiddenNow.includes(n) ? hiddenNow.filter((x) => x !== n) : [...hiddenNow, n]) })),
+    ];
+    setTimeout(() => ctxMenu.showAt(btn, items, { filter: true, filterPlaceholder: 'Find a column…' }));
+  }
+  /** C-195: a typed condition joins the tab's WHERE (a removable chip) and the server re-runs it. */
+  async function serverFilter(): Promise<void> {
+    const c = await confirmer.promptText("A condition for the WHERE clause, e.g. status = 'paid'", { title: 'Filter on the server', confirmLabel: 'Filter' });
+    if (c?.trim()) { database.chips.addRawFilter(c); void database.runQuery(); }
+  }
   function moreMenu(e: MouseEvent): void { // a phone keeps the view switch + filter in the toolbar, the rest here
+    const btn = e.currentTarget as HTMLElement | null;
     const items: MenuItem[] = viewport.isPhone ? [...(mode === 'grid' ? [{ label: 'Filter row', icon: 'filter', checked: filterRow, action: toggleFilterRow }, { label: 'Row detail', icon: 'info', checked: showDetail, action: toggleDetail }] : []), ...(flow.insert.target ? [{ label: engine === 'mongodb' ? 'Insert document' : 'Add row', icon: 'plus', action: () => void flow.insert.open() }] : []), { separator: true }, ...exportItems(), { separator: true }] : [];
     if (engine === 'mongodb' && connectionId) {
       items.push({ label: 'Aggregate pipeline…', icon: 'layers', action: () => (pipelineOpen = true) });
@@ -1483,6 +1422,9 @@
         action: () => (expandJson = !expandJson),
       });
     }
+    if (mode === 'grid') items.push({ label: 'Go to column…', icon: 'search', action: () => columnsMenu(btn, true) });
+    if (hosted && hideScope) items.push({ label: hiddenNow.length ? `Columns… (${hiddenNow.length} hidden)` : 'Columns…', icon: 'columns', action: () => columnsMenu(btn, false) });
+    if (hosted && database.capabilities?.sql && engine !== 'mongodb' && bufferIsRan(database.tab?.statement, statement)) items.push({ label: 'Filter on the server…', icon: 'filter', action: () => void serverFilter() });
     items.push({ label: 'Find in results', icon: 'search', hint: '⌘F', action: () => findInPage.show() }, { separator: true });
     items.push({ label: 'Send to running agent…', icon: 'send', action: sendToRunningAgent });
     // Same gate as the editor's Ask AI buttons: the DB Assistant runs an agent.
@@ -1612,33 +1554,45 @@
     {#each resultSets as rs, i (i)}
       <button
         class="rg-seg"
-        class:on={resultIdx === i}
+        class:on={resultIdx === i && !showMessages}
         class:err={rs.errored}
         role="tab"
-        aria-selected={resultIdx === i}
-        tabindex={resultIdx === i ? 0 : -1}
+        aria-selected={resultIdx === i && !showMessages}
+        tabindex={resultIdx === i && !showMessages ? 0 : -1}
         onkeydown={onTabKey}
         title={rs.statement ?? `Result ${i + 1}`}
-        onclick={() => (resultIdx = i)}
+        onclick={() => { resultIdx = i; showMessages = false; }}
       >
         {#if rs.errored}<span class="rg-seg-dot" aria-hidden="true"></span>{/if}
-        Result {i + 1}
+        {resultSetLabel(rs.statement, i)}
         <span class="rg-seg-meta">
           ({rs.errored ? 'err' : rs.columns.length > 0 ? rs.stats.row_count.toLocaleString() : rs.rows_affected != null ? `${rs.rows_affected.toLocaleString()} aff` : 'ok'})
         </span>
         {#if rs.errored}<span class="sr-only">, failed</span>{/if}
       </button>
     {/each}
+    <button class="rg-seg" class:on={showMessages} role="tab" aria-selected={showMessages} tabindex={showMessages ? 0 : -1} onkeydown={onTabKey} onclick={() => (showMessages = true)} title="Every statement of the run: outcome, time and error">Messages</button>
   </div>
 {/if}
-{#if error}
+{#if showMessages && resultSets.length > 1}
+  <ol class="rg-msgs" aria-label="Messages">
+    {#each resultSets as rs, i (i)}
+      <li><button class="rg-msg" class:err={rs.errored} onclick={() => { resultIdx = i; showMessages = false; const l = statementLine(database.tab?.statement ?? '', statement ?? '', i, splitModeFor(engine)); if (l) onrevealline?.(l); }}>
+        <strong>{resultSetLabel(rs.statement, i)}</strong>
+        <span class="mono rg-msg-stmt">{rs.statement}</span>
+        <span class="rg-seg-meta">{rs.errored ? 'failed' : rs.columns.length > 0 ? plural(rs.stats.row_count, 'row') : rs.rows_affected != null ? `${rs.rows_affected.toLocaleString()} affected` : 'ok'} · {rs.stats.duration_ms.toLocaleString()} ms</span>
+        {#if rs.errored && rs.message}<span class="mono rg-msg-err">{rs.message}</span>{/if}
+      </button></li>
+    {/each}
+  </ol>
+{:else if error}
   {#if mini}
     <div class="grid-error mono">
       <Icon name="x" size={14} />
       <span>{error}</span>
     </div>
   {:else}
-    <ErrorPanel {error} {engine} statement={statement ?? ''} onAskAi={hosted && canAssist ? askAiToFix : undefined} />
+    <LazyMount lazy={ErrorPanelLazy} what="the error" variant="compact" props={{ error, engine, statement: statement ?? '', onAskAi: hosted && canAssist ? askAiToFix : undefined }} />
   {/if}
 {:else if !resultProp}
   {#if !mini}
@@ -1660,8 +1614,8 @@
       <EmptyState
         icon="refresh"
         title="Result released to save memory"
-        body={`${releasedRows(resultProp).toLocaleString()} rows were dropped while this tab was in the background. Re-run the query to bring them back.`}
-        actionLabel={hosted && statement ? 'Re-run' : undefined}
+        body={`${releasedRows(resultProp).toLocaleString()} rows were dropped while this tab was in the background. ${rerunSafe ? 'Re-run the query to bring them back.' : 'It ran a batch or a write: run it again from the editor.'}`}
+        actionLabel={hosted && rerunSafe ? 'Re-run' : undefined}
         actionIcon="play"
         onaction={() => void database.rerunReleased()}
       />
@@ -1820,7 +1774,8 @@
           {/if}
         {/each}
         <button class="fb-clear" onclick={() => database.clearFilters()} title="Clear all filters">Clear all</button>
-        <span class="fb-hint">filtering loaded rows — press Run to re-query the server</span>
+        {#if bufferIsRan(database.tab?.statement, statement)}<span class="fb-hint">filtered on the server</span>
+        {:else}<span class="fb-hint">{result.truncated || hasNextPage || offset > 0 ? 'in loaded rows' : 'in these rows'}</span><button class="fb-clear" onclick={() => void database.runQuery()}>Filter on server</button>{/if}
       </div>
     {/if}
 
@@ -1850,7 +1805,8 @@
         props={{
           statement,
           columns: result.columns.map((c) => c.name),
-          onrun: (q: string) => { database.setStatementFromCellFilter(q); void database.runQuery(); },
+          // The buffer holds more than the find on screen: run the rewrite without replacing it (C-205).
+          onrun: (q: string) => { if (bufferIsRan(database.tab?.statement, statement)) { database.setStatementFromCellFilter(q); void database.runQuery(); } else void database.runQuery(q, undefined, { transient: true }); },
         }}
       />
     {/if}
@@ -1903,6 +1859,7 @@
     {:else}
       <div class="grid-body" class:mini>
         <GridView
+          bind:this={gridView}
           {result}
           {liveRows}
           {viewRows}
@@ -1913,16 +1870,17 @@
           {searchLc}
           {sortCol}
           {sortDir}
-          resetToken={colKey} hidden={hosted ? hiddenCols.of(tabKey, colKey) : []}
+          resetToken={colKey} hidden={hiddenNow} {layoutKey}
           filterRow={filterRow && !mini}
           colFilters={colFiltersInput}
           oncolfilter={setColFilter}
           oncolfocus={onColFilterFocus}
           onfocusrow={(i) => { if (i !== null) detailIdx = i; }}
           onfocuscol={(ci) => { if (ci !== null) focusCol = ci; }}
+          onrange={(s) => (rangeSummary = s)}
           oncellmenu={cellMenu}
           onheadermenu={headerMenu}
-          oncyclesort={cycleSort}
+          oncyclesort={cycleSort} sortThen={sortThen}
         />
         {#if !mini}
           <RowDetail open={showDetail} ontoggle={toggleDetail}
@@ -1936,6 +1894,7 @@
             onfilter={hosted ? (col, val) => database.addQuickFilter(col, val, 'include') : undefined}
             rawLabel={flow.rawDocLabel}
             onraw={() => { if (detailRow !== null) flow.openRawDoc(detailRow); }}
+            onpeek={peekFk} fkCols={new Set(flow.editFks.flatMap((fk) => fk.columns))}
             onclose={toggleDetail}
           />
         {/if}
@@ -1950,7 +1909,8 @@
           is written until you review &amp; run.
         </span>
         <span class="pending-spacer"></span>
-        <button class="btn small ghost" onclick={() => flow.discardPending()}>Discard</button>
+        <button class="btn small ghost" aria-pressed={pendingOnly} title="Show only the rows with a pending change" onclick={() => (pendingOnly = !pendingOnly)}>{pendingOnly ? 'Show all rows' : 'Changed rows only'}</button>
+        <button class="btn small ghost" title="Discard every pending change (⌘Z in the grid brings them back)" onclick={() => flow.discardPending()}>Discard</button>
         <button class="btn small primary" onclick={() => flow.reviewPending()}>Review &amp; apply</button>
       </div>
     {/if}
@@ -1966,7 +1926,8 @@
         {:else}
           <span><strong>{result.stats.row_count.toLocaleString()}</strong> {pluralNoun(result.stats.row_count, 'row')}</span>
         {/if}
-        {#if colStats}
+        {#if rangeSummary && !mini}<span class="foot-stats mono" data-testid="range-stats">{rangeSummary}</span>
+        {:else if colStats}
           <button
             type="button"
             class="foot-stats mono"
@@ -1979,12 +1940,12 @@
         {/if}
         {#if sorting && sortCol !== null && sortDir !== null}
           <!-- A capped / paged result sorts only its loaded rows: the chip says so and offers an ORDER BY re-run. -->
-          <SortChip name={result.columns[sortCol].name} dir={sortDir} loaded={result.truncated || (showPager && (hasNextPage || offset > 0)) ? liveRows.length : null}
+          <SortChip name={sortKeys.map((k) => result.columns[k.col]?.name).join(', ')} dir={sortDir} loaded={result.truncated || (showPager && (hasNextPage || offset > 0)) ? liveRows.length : null}
             scopeLabel={ranNode}
-            serverSql={serverSortSql(database.tab?.statement, statement, result.columns, sortCol, sortDir, engine)} onclear={() => { sortCol = null; sortDir = null; }}
+            serverSql={serverSortSql(database.tab?.statement, statement, result.columns, sortCol, sortDir, engine, sortThen, flow.editPkCols)} onclear={() => setSort(null)}
             onserver={(q) => {
               if (connectionId && database.selectedConnId !== connectionId) { toasts.info('Connection changed', 'Switch back to that connection before re-sorting on the server.'); return; }
-              sortCol = null; sortDir = null; database.setStatementFromCellFilter(q); void database.runQuery(undefined, ranNode);
+              setSort(null); database.setStatementFromCellFilter(q); void database.runQuery(undefined, ranNode);
             }} />
         {/if}
         <span class="dot">·</span>
@@ -2014,6 +1975,8 @@
           <span class="dot">·</span>
           <span class="pager">
             <button class="pg-btn" disabled={offset <= 0} onclick={() => database.runPage(-1)} title="Previous page" aria-label="Previous page"><Icon name="chevronLeft" size={12} />Prev</button>
+            <input dir="ltr" class="pg-num mono" inputmode="numeric" size="3" value={Math.floor(offset / pageSize) + 1} aria-label="Page" title="Page: type a number, then Enter"
+              onkeydown={(e) => { const p = Number.parseInt(e.currentTarget.value, 10); if (e.key === 'Enter' && p >= 1) void (e.preventDefault(), database.runPage(p - 1 - Math.floor(offset / pageSize))); }} />
             <span class="pg-range mono">rows {pageFrom.toLocaleString()}–{pageTo.toLocaleString()}</span>
             <button class="pg-btn" disabled={!hasNextPage} onclick={() => database.runPage(1)} title="Next page" aria-label="Next page">Next<Icon name="chevronRight" size={12} /></button>
             {#if !hasOrderBy}<span class="pg-unordered" title="Without an ORDER BY, row order can shift between pages">unordered</span>{/if}
@@ -2123,7 +2086,7 @@
       sql: flow.reviewSql.sql,
       diff: flow.reviewSql.diff,
       target: flow.reviewSql.target,
-      error: flow.reviewError,
+      error: flow.reviewError, undoSql: flow.reviewSql.undo,
       running: flow.runningReview,
       onsql: (s: string) => flow.setReviewSql(s),
       onrun: () => void flow.runReview(),
@@ -2276,6 +2239,15 @@
   .pg-btn:disabled {
     opacity: var(--disabled-opacity);
     cursor: default;
+  }
+  .pg-num {
+    width: 4ch;
+    font-size: var(--fs-xs);
+    text-align: center;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text);
   }
   .pg-range {
     font-size: var(--fs-xs);
@@ -2797,6 +2769,12 @@
   .msg { color: var(--text-dim); font-style: italic; }
   .edit-note { color: var(--text-dim); font-style: italic; opacity: 0.85; }
   .grow { flex: 1; }
+  .rg-msgs { list-style: none; margin: 0; padding: 0; overflow: auto; min-block-size: 0; }
+  .rg-msg { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); inline-size: 100%; text-align: start; padding: var(--sp-1) var(--sp-2); border: 0; border-block-end: 1px solid var(--border); background: none; color: var(--text); cursor: pointer; }
+  .rg-msg:hover, .rg-msg:focus-visible { background: var(--surface-2); }
+  .rg-msg.err strong, .rg-msg-err { color: var(--danger); }
+  .rg-msg-stmt { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 12rem; min-inline-size: 0; }
+  .rg-msg-err { flex-basis: 100%; white-space: pre-wrap; font-size: var(--fs-xs); }
   .rg-seg-meta { color: var(--text-dim); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; margin-inline-start: var(--sp-1); }
   .foot-stats { border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); padding: 0 var(--sp-2); height: 18px; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; cursor: pointer; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .foot-stats:hover { border-color: var(--accent-line); color: var(--accent-text); }

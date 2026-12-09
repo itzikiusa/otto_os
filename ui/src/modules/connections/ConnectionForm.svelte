@@ -7,7 +7,7 @@
   import { announce } from '../../lib/announce.svelte';
   import PemField from './PemField.svelte';
   import TunnelFields from './TunnelFields.svelte';
-  import { argvWarningFor } from './connection-warnings';
+  import { argvWarningFor, PROD_NAME_RE } from './connection-warnings';
   import { parseConnectionUri } from './connectionUri';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
@@ -221,7 +221,7 @@
       if (fTemplate) p['command_template'] = fTemplate;
     } else {
       if (fHost)                       p['host'] = fHost;
-      if (fPort !== '')                p['port'] = Number(fPort);
+      if (fPort != null && fPort !== '') p['port'] = Number(fPort);
       if (fUser)                       p['user'] = fUser;
       if (hasDatabaseField.has(kind) && fDb) p['db'] = fDb;
     }
@@ -254,7 +254,7 @@
       const ssh: Record<string, unknown> = { ...(existing?.params?.ssh as Record<string, unknown> ?? {}), host: tunHost.trim() };
       for (const key of ['port', 'user', 'identity_file', 'proxy_jump']) delete ssh[key];
       if (tunJump.trim()) ssh['proxy_jump'] = tunJump.trim();
-      if (tunPort !== '') ssh['port'] = Number(tunPort);
+      if (tunPort != null && tunPort !== '') ssh['port'] = Number(tunPort);
       if (tunUser)        ssh['user'] = tunUser;
       if (tunIdentity)    ssh['identity_file'] = tunIdentity;
       p['ssh'] = ssh;
@@ -337,13 +337,9 @@
     ].filter(Boolean).join(' · '),
   );
   // Prod-name heuristic: suggest marking as Production if name/host looks like prod.
-  const PROD_NAME_RE = /(?:^|[\s._/-])(prod|production|prd|live)(?:$|[\s._/-])/i;
   let dismissedProdSuggest = $state(false);
   const suggestProd = $derived(
-    auth.isRoot &&
-      environment !== 'prod' &&
-      !dismissedProdSuggest &&
-      PROD_NAME_RE.test(`${name} ${fHost} ${fConnString}`),
+    auth.isRoot && environment !== 'prod' && !dismissedProdSuggest && PROD_NAME_RE.test(`${name} ${fHost} ${fConnString}`),
   );
   // Keep enabled SSH tunnel gated by tunnel host so we never silently test or save direct!
   const tunnelMissingHost = $derived(tlsKinds.has(kind) && tunnelOpen && !tunHost.trim());
@@ -396,6 +392,8 @@
    *  that were never tested. */
   let testedSig = '';
   const formSig = $derived(JSON.stringify([kind, buildParams(), secret, tunnelOpen, tunHost]));
+  const dirtySig = $derived(JSON.stringify([buildParams(), secret, name])); // no kind: picking one is not typing
+  const openedSig = untrack(() => dirtySig); // typed since opening → Esc / ✕ / backdrop ask first
   $effect(() => {
     const sig = formSig;
     untrack(() => {
@@ -485,7 +483,7 @@
 
 <svelte:window onkeydown={onFormKeydown} />
 
-<Modal title={existing ? `Edit ${existing.name}` : 'New connection'} width={500} {onclose}>
+<Modal title={existing ? `Edit ${existing.name}` : 'New connection'} width={500} dirty={dirtySig !== openedSig} {onclose}>
   <div class="cf-body">
   {#if step === 'pick'}
     <!-- Step 1: paste a URI (the fastest path) or pick a kind. -->

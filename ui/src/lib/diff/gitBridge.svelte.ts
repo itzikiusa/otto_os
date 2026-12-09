@@ -1,14 +1,18 @@
 // Cross-component bridge for shared diff / blame / history panels (rune store).
 // Lets a diff header or blame commit button open file-history / blame panels
 // or focus a commit in the graph without prop-drilling through containers.
-export type FileToolKind = 'history' | 'blame';
+export type FileToolKind = 'history' | 'blame' | 'compare';
 
 export interface FileToolRequest {
   kind: FileToolKind;
   repoId: string;
   path: string;
-  /** Revision for blame (default HEAD). */
+  /** Revision for blame (default HEAD); the right side of a compare. */
   rev?: string;
+  /** The left side of a compare (`base...rev`, G-162). */
+  base?: string;
+  /** Blame: open at this line (where the person was reading). */
+  line?: number;
 }
 
 export interface FocusRequest {

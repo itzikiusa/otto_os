@@ -227,3 +227,27 @@ export function storyOptions(rows: readonly ProductStory[] | null): IdOption[] |
 export function jiraAccountOptions(rows: readonly IssueAccount[] | null): IdOption[] | null {
   return rows?.filter((a) => a.provider === 'jira').map((a) => ({ id: a.id, label: a.label || a.email, title: a.base_url })) ?? null;
 }
+
+/** A new step's params. A DB step states its mask and time limit: one
+ *  without them was stored before 0.7.12 and keeps raw rows and no limit. */
+export function newStepParams(kind: string): Params {
+  return kind === 'db_query' || kind === 'db_execute' ? { mask: true, timeout_ms: 60000 } : {};
+}
+
+/** `allow_write.by` on a Write SQL step the db_query migration rewrote. */
+export const MIGRATED_BY = 'migrated from db_query';
+
+/** Who allowed a Write SQL step's unattended writes, and when (null = not allowed). */
+export function allowWrite(node: WorkflowNode | null | undefined): { by: string; at: string; migrated: boolean } | null {
+  const a = params(node)?.allow_write as Params | undefined;
+  const by = typeof a?.by === 'string' ? a.by : '';
+  const at = typeof a?.at === 'string' ? a.at : '';
+  return by && at ? { by, at, migrated: by === MIGRATED_BY } : null;
+}
+
+/** Why a connection refuses Write SQL ('' = it takes writes). */
+export function writeRefusal(conn: Pick<Connection, 'environment' | 'read_only'> | null | undefined): string {
+  if (conn?.read_only) return 'This connection is read-only: it refuses Write SQL.';
+  if (conn?.environment === 'prod') return 'Production connections refuse Write SQL from workflows; use a reviewed Database Change.';
+  return '';
+}

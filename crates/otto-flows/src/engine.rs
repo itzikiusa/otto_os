@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,12 +8,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::service::{FlowsService, checkpoint};
-use crate::token_opt::{build_context_digest, clip, git_root, is_owned, tree};
+use crate::token_opt::{blobs, build_context_digest, clip, git_root, is_owned, tree};
 use crate::types::*;
 
 mod agents;
+mod moonshot;
 mod review;
 mod tasks;
+mod verify;
+
+pub(crate) use verify::evidence_type;
 
 fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -28,7 +33,7 @@ pub(crate) struct Report {
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) summary: String,
     #[serde(deserialize_with = "null_as_default")]
-    pub(crate) tasks: Vec<TaskDraft>,
+    pub(crate) tasks: Vec<PlannedTask>,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) questions: Vec<QuestionDraft>,
     #[serde(deserialize_with = "null_as_default")]
@@ -43,6 +48,129 @@ pub(crate) struct Report {
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) comparison: Vec<ComparisonMetric>,
     pub(crate) answer: Option<String>,
+    /// Blueprint fields (`task_list` steps).
+    pub(crate) goal: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) checklist: Vec<CheckDraft>,
+    pub(crate) stages: Option<StageChoices>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) triage: Vec<TriageDraft>,
+    /// The blueprint's links and relevance for the preset's checks.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) preset_checks: Vec<PresetLink>,
+    /// The coverage turn: indexes of checks that would pass with the change reverted.
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) revert: Vec<String>,
+    /// A lens reviewer's 0–10 score of the change and its one-line reason.
+    pub(crate) score: Option<Value>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) score_note: String,
+}
+
+/// A blueprint task: the task plus what its worker should know.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct PlannedTask {
+    #[serde(flatten)]
+    pub(crate) task: TaskDraft,
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) read_first: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) notes: String,
+    /// Indexes into the blueprint's `checklist`.
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) checks: Vec<String>,
+    /// A Moonshot bet: `{hypothesis, expected, cost, kill_if}`.
+    pub(crate) bet: Option<Value>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) group: String,
+    /// The repository's folder, when the flow folder holds several.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) repo: String,
+}
+
+/// A blueprint's word on one preset check: the tasks it concerns, or why it
+/// is not relevant to this run.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct PresetLink {
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) id: String,
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) tasks: Vec<String>,
+    pub(crate) relevant: Option<bool>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) reason: String,
+}
+
+/// A blueprint check; words the engine does not know fall back to defaults.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct CheckDraft {
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) title: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) detail: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) kind: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) priority: String,
+    pub(crate) command: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) how: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) expect: String,
+    pub(crate) skill: Option<String>,
+    pub(crate) metric: Option<Value>,
+    /// An `api` check's requests; dropped when they do not parse.
+    pub(crate) requests: Option<Value>,
+    /// The verification ladder's rung; defaults from `kind`.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) method: String,
+    /// Why no tool can decide a `judgment` check.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) why_judgment: String,
+    /// The coverage turn: 0-based task indexes, and the existing check this one replaces.
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) tasks: Vec<String>,
+    pub(crate) replaces: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct StageChoices {
+    pub(crate) build: StageChoice,
+    pub(crate) task_review: StageChoice,
+    pub(crate) review: StageChoice,
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) lenses: Vec<String>,
+}
+
+/// `true`, `false` or `{run, reason}`; `run` is unset when not stated.
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct StageChoice {
+    pub(crate) run: Option<bool>,
+    pub(crate) reason: String,
+}
+
+impl<'de> Deserialize<'de> for StageChoice {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Ok(match Option::<Value>::deserialize(d)? {
+            Some(Value::Bool(run)) => Self {
+                run: Some(run),
+                reason: String::new(),
+            },
+            Some(Value::Object(map)) => Self {
+                run: map.get("run").and_then(Value::as_bool),
+                reason: map
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            },
+            _ => Self::default(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -72,12 +200,34 @@ pub(crate) struct QuestionDraft {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct GateCheck {
+    /// A checklist check's id (verifier replies); empty for gate checks.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) id: String,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) command: String,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) passed: bool,
-    #[serde(deserialize_with = "null_as_default")]
+    #[serde(alias = "note", deserialize_with = "null_as_default")]
     pub(crate) evidence: String,
+    /// Evidence files under `.otto-flow-evidence/<check id>/`.
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) files: Vec<String>,
+}
+
+/// A triage row for a stuck check.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct TriageDraft {
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) id: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) why: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) to_fix: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) effort: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) risk: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -99,16 +249,164 @@ struct Receipt {
     session: Option<Id>,
     #[serde(default)]
     completed_commands: Vec<String>,
+    /// Every command observed, with exit code and output (verifier turns).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    commands: Vec<crate::executor::ObservedCommand>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct RepoCheckpoint {
-    root: Option<String>,
-    baseline: Option<String>,
+/// One repository of a run: its root and the trees the run started from.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub(crate) struct Repo {
+    pub(crate) root: String,
+    pub(crate) baseline: String,
     #[serde(default)]
-    clean_head: Option<String>,
+    pub(crate) clean_head: Option<String>,
     #[serde(default)]
-    head_ref: Option<String>,
+    pub(crate) head_ref: Option<String>,
+}
+
+/// The run's repositories by folder relative to the flow folder: `""` alone
+/// when the flow folder is inside one (stored in the shape single-repository
+/// builds wrote), several side by side, none outside Git.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(from = "RepoWire", into = "RepoWire")]
+pub(crate) struct RepoCheckpoint {
+    pub(crate) repos: BTreeMap<String, Repo>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum RepoWire {
+    Many {
+        repos: BTreeMap<String, Repo>,
+    },
+    One {
+        root: Option<String>,
+        baseline: Option<String>,
+        #[serde(default)]
+        clean_head: Option<String>,
+        #[serde(default)]
+        head_ref: Option<String>,
+    },
+}
+
+impl From<RepoWire> for RepoCheckpoint {
+    fn from(wire: RepoWire) -> Self {
+        let repos = match wire {
+            RepoWire::Many { repos } => repos,
+            RepoWire::One {
+                root,
+                baseline,
+                clean_head,
+                head_ref,
+            } => (root.zip(baseline).into_iter())
+                .map(|(root, baseline)| {
+                    let repo = Repo {
+                        root,
+                        baseline,
+                        clean_head: clean_head.clone(),
+                        head_ref: head_ref.clone(),
+                    };
+                    (String::new(), repo)
+                })
+                .collect(),
+        };
+        Self { repos }
+    }
+}
+
+impl From<RepoCheckpoint> for RepoWire {
+    fn from(checkpoint: RepoCheckpoint) -> Self {
+        if checkpoint.multi() {
+            return Self::Many {
+                repos: checkpoint.repos,
+            };
+        }
+        let one = checkpoint.repos.into_values().next();
+        Self::One {
+            root: one.as_ref().map(|r| r.root.clone()),
+            baseline: one.as_ref().map(|r| r.baseline.clone()),
+            clean_head: one.as_ref().and_then(|r| r.clean_head.clone()),
+            head_ref: one.and_then(|r| r.head_ref),
+        }
+    }
+}
+
+impl RepoCheckpoint {
+    /// The repository holding the flow folder.
+    pub(crate) fn one(&self) -> Option<&Repo> {
+        self.repos.get("")
+    }
+
+    /// Several repositories side by side under the flow folder.
+    pub(crate) fn multi(&self) -> bool {
+        !self.repos.is_empty() && self.one().is_none()
+    }
+
+    /// The trees the run started from, as one stamp.
+    pub(crate) fn baseline(&self) -> Option<String> {
+        (!self.repos.is_empty()).then(|| {
+            join_stamp(
+                self.repos
+                    .iter()
+                    .map(|(rel, r)| (rel.as_str(), r.baseline.as_str())),
+            )
+        })
+    }
+
+    /// The repository that holds every one of `files` (flow-relative).
+    pub(crate) fn holding(&self, files: &[String]) -> Option<(&str, &Repo)> {
+        if let Some(one) = self.one() {
+            return Some(("", one));
+        }
+        (self.repos.iter())
+            .find(|(rel, _)| {
+                !files.is_empty() && files.iter().all(|f| is_owned(f, std::slice::from_ref(rel)))
+            })
+            .map(|(rel, repo)| (rel.as_str(), repo))
+    }
+}
+
+/// Trees by repository folder as one stamp: a lone repository's bare tree
+/// id, else one `folder=tree` line per repository.
+pub(crate) fn join_stamp<'a>(trees: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let trees: Vec<_> = trees.into_iter().collect();
+    match trees.as_slice() {
+        [("", tree)] => (*tree).to_string(),
+        _ => (trees.iter().map(|(rel, tree)| format!("{rel}={tree}")))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// A stamp's tree per repository folder.
+pub(crate) fn split_stamp(stamp: &str) -> BTreeMap<String, String> {
+    (stamp.lines())
+        .map(|line| match line.rsplit_once('=') {
+            Some((rel, tree)) => (rel.to_string(), tree.to_string()),
+            None => (String::new(), line.to_string()),
+        })
+        .collect()
+}
+
+/// A stamp short enough to name a folder or a job: a bare tree id as it is.
+pub(crate) fn stamp_tag(stamp: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if !stamp.contains('=') {
+        return stamp.to_string();
+    }
+    (Sha256::digest(stamp.as_bytes()).iter().take(20))
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `rel` inside `path` (`path` itself for `""`).
+pub(crate) fn at(path: &Path, rel: &str) -> PathBuf {
+    if rel.is_empty() {
+        path.to_path_buf()
+    } else {
+        path.join(rel)
+    }
 }
 
 pub(crate) async fn drive(
@@ -252,34 +550,50 @@ async fn prepare(
     let root = git_root(&cwd).await?;
     if let Some(check) = service.store.checkpoint(&run.id, "repo").await? {
         let saved: RepoCheckpoint = serde_json::from_value(check)?;
-        if saved.root != root {
+        if saved.one().map(|r| &r.root) != root.as_ref() {
             return Err(Error::Conflict(
                 "the Git checkout root changed after admission".into(),
             ));
         }
         return Ok(saved);
     }
-    let (clean_head, baseline, head_ref) = if let Some(root) = &root {
-        let path = Path::new(root);
-        let (head, snapshot, head_ref) = tokio::try_join!(
+    // Outside a repository, the repositories side by side under the folder.
+    let roots: Vec<(String, String)> = match root {
+        Some(root) => vec![(String::new(), root)],
+        None => (crate::token_opt::nested_roots(&cwd, &service.worktrees)
+            .await?
+            .into_iter())
+        .map(|rel| {
+            let root = cwd.join(&rel).to_string_lossy().into_owned();
+            (rel, root)
+        })
+        .collect(),
+    };
+    let mut repo = RepoCheckpoint::default();
+    for (rel, root) in roots {
+        let path = Path::new(&root);
+        let (head, baseline, head_ref) = tokio::try_join!(
             crate::token_opt::head_tree(path),
             tree(path),
             crate::token_opt::head_ref(path)
         )?;
-        (Some(head), Some(snapshot), Some(head_ref))
-    } else {
-        (None, None, None)
-    };
-    let digest = if run.config.shared_context_digest {
-        Some(build_context_digest(&run.cwd, root.as_deref()).await?)
-    } else {
+        let state = Repo {
+            root,
+            baseline,
+            clean_head: Some(head),
+            head_ref: Some(head_ref),
+        };
+        repo.repos.insert(rel, state);
+    }
+    let digest = if !run.config.shared_context_digest {
         None
-    };
-    let repo = RepoCheckpoint {
-        root,
-        baseline,
-        clean_head,
-        head_ref,
+    } else if repo.multi() {
+        let repos: Vec<_> = (repo.repos.iter())
+            .map(|(rel, r)| (rel.as_str(), r.root.as_str()))
+            .collect();
+        Some(crate::token_opt::build_multi_digest(&run.cwd, &repos).await?)
+    } else {
+        Some(build_context_digest(&run.cwd, repo.one().map(|r| r.root.as_str())).await?)
     };
     service
         .store
@@ -337,9 +651,11 @@ impl Stage<'_> {
             Plan | Scan => self.plan_or_scan().await,
             PlanReview => self.one(AgentRole::PlanReviewer, "review-plan",
                 "Review the plan or diagnosis against the actual repository. Give a corrected plan and evidence.").await,
-            TaskList => self.make_tasks().await,
-            Implement => self.implement().await,
-            TaskReview => self.review_tasks().await,
+            // Boxed: their nested task futures are deep enough to overflow
+            // a test thread's stack inline.
+            TaskList => Box::pin(self.make_tasks()).await,
+            Implement => Box::pin(self.implement()).await,
+            TaskReview => Box::pin(self.review_tasks()).await,
             Summary => self.one(AgentRole::Summarizer, "summary",
                 "Summarize the implemented changes, validations, risks, and pending items.").await,
             FullReview => {
@@ -351,8 +667,8 @@ impl Stage<'_> {
                     self.mark("full-review-round", json!(round)).await?;
                     round
                 };
-                let steps = self.service.store.snapshot(&self.run.id).await?.steps;
-                if !self.review_round(round, self.need_gate(&steps)).await? {
+                let snap = self.service.store.snapshot(&self.run.id).await?;
+                if !self.review_round(round, self.need_gate(&snap)).await? {
                     return Ok(None);
                 }
                 let has_skeptic_step = self.run.config.steps.iter().skip(self.step.step_order + 1)
@@ -367,18 +683,38 @@ impl Stage<'_> {
                 let round = self.service.store.run(&self.run.id).await?.current_iteration.max(1);
                 Ok(self.verify(round, &format!("verify-{round}")).await?.then(|| format!("Review round {round} verified.")))
             }
-            FixLoop => self.fix_loop().await,
-            FinalSummary => self.final_summary().await,
-            VerifyGate => match self.gate("gate").await? {
-                review::GateOutcome::Passed => Ok(Some("Build/test gate passed.".into())),
-                review::GateOutcome::SkippedNoCheckout => Ok(Some(
-                    "Build/test gate skipped (read-only flow outside a Git checkout).".into(),
-                )),
-                review::GateOutcome::PreExisting(reason) => Ok(Some(format!(
-                    "Build/test gate: checks already fail on the working copy this flow started from; continuing. {reason}"
-                ))),
-                review::GateOutcome::Cancelled => Ok(None),
-            },
+            FixLoop => Box::pin(self.fix_loop()).await,
+            FinalSummary => {
+                if !Box::pin(self.checklist_settled()).await? {
+                    return Ok(None);
+                }
+                self.final_summary().await
+            }
+            VerifyGate => Box::pin(self.verify_gate()).await,
+        }
+    }
+
+    /// The checklist loop when the run has checks, else the build gate.
+    async fn verify_gate(&self) -> Result<Option<String>> {
+        if !self
+            .service
+            .store
+            .snapshot(&self.run.id)
+            .await?
+            .checks
+            .is_empty()
+        {
+            return Box::pin(self.verify_checks(false)).await;
+        }
+        match self.gate("gate").await? {
+            review::GateOutcome::Passed => Ok(Some("Build/test gate passed.".into())),
+            review::GateOutcome::SkippedNoCheckout => Ok(Some(
+                "Build/test gate skipped (read-only flow outside a Git checkout).".into(),
+            )),
+            review::GateOutcome::PreExisting(reason) => Ok(Some(format!(
+                "Build/test gate: checks already fail on the working copy this flow started from; continuing. {reason}"
+            ))),
+            review::GateOutcome::Cancelled => Ok(None),
         }
     }
 
@@ -409,7 +745,7 @@ impl Stage<'_> {
         let needs_shell = self.spec.kind == StepKind::Scan
             && !self.run.config.read_only
             && self.spec.key != "security_scan";
-        let concurrency = if needs_shell && self.repo.root.is_none() {
+        let concurrency = if needs_shell && self.repo.repos.is_empty() {
             1
         } else {
             self.parallel_agents()
@@ -424,14 +760,10 @@ impl Stage<'_> {
         let replies = stream::iter(planners.into_iter().enumerate().map(
             |(n, assignment)| async move {
                 let key = format!("planner-{n}");
-                let isolated_cwd = if needs_shell
-                    && let (Some(root), Some(stamp)) =
-                        (self.repo.root.as_deref(), self.repo.baseline.as_deref())
-                {
+                let isolated_cwd = if needs_shell && let Some(stamp) = self.repo.baseline() {
                     let path = scan_path(n);
-                    if !path.is_dir() {
-                        crate::token_opt::prepare_worktree(Path::new(root), &path, stamp).await?;
-                    }
+                    self.ready_checkout(&path, self.workspace(&path, &stamp))
+                        .await?;
                     Some(self.subdir(&path))
                 } else {
                     None
@@ -439,10 +771,13 @@ impl Stage<'_> {
                 // Baseline measurements compete for the machine like builds.
                 let mut call = agents::Call::new(role, &key, prompt)
                     .assignment(assignment)
-                    .heavy(self.spec.key == "perf_scan");
+                    .heavy(matches!(
+                        self.spec.key.as_str(),
+                        "perf_scan" | "moonshot_scan"
+                    ));
                 // In a Git repo, require an isolated worktree before granting
                 // shell/write access so measurements never mutate the live tree.
-                if needs_shell && (isolated_cwd.is_some() || self.repo.root.is_none()) {
+                if needs_shell && (isolated_cwd.is_some() || self.repo.repos.is_empty()) {
                     call = call.write().isolated(isolated_cwd.as_deref());
                 }
                 self.call(call).await
@@ -457,11 +792,11 @@ impl Stage<'_> {
             return Ok(None);
         }
         // Every planner reply is checkpointed, so the scan checkouts are done.
-        if needs_shell && let Some(root) = self.repo.root.as_deref() {
+        if needs_shell && !self.repo.repos.is_empty() {
             for n in 0..planner_count {
                 let path = scan_path(n);
                 if path.is_dir() {
-                    self.service.remove_checkout(Path::new(root), &path).await;
+                    self.remove_workspace(&path).await;
                 }
             }
         }
@@ -493,7 +828,7 @@ impl Stage<'_> {
                 .store
                 .change(&self.run.id, |snap, out| {
                     if self.live(snap) {
-                        if let Some(tree) = &self.repo.baseline {
+                        if let Some(tree) = self.repo.baseline() {
                             checkpoint(out, "review:1:tree", tree);
                         }
                         for r in replies {
@@ -524,11 +859,11 @@ impl Stage<'_> {
             .map(|r| r.report.summary))
     }
 
-    /// Earlier phases' summaries in order, within about 24 000 bytes. The
+    /// Earlier phases' summaries in order, within about 60 000 bytes. The
     /// first phase (usually the plan) anchors the rest, so it keeps at least
     /// a third of the budget; the others share what remains evenly.
     async fn prior_summaries(&self) -> Result<String> {
-        const BUDGET: usize = 24_000;
+        const BUDGET: usize = 60_000;
         let snap = self.service.store.snapshot(&self.run.id).await?;
         let items: Vec<(&str, &str)> = snap
             .steps
@@ -566,9 +901,8 @@ impl Stage<'_> {
     /// The flow folder relative to the Git root (empty at the root).
     fn rel(&self) -> &Path {
         self.repo
-            .root
-            .as_deref()
-            .and_then(|root| Path::new(&self.run.cwd).strip_prefix(root).ok())
+            .one()
+            .and_then(|one| Path::new(&self.run.cwd).strip_prefix(&one.root).ok())
             .unwrap_or(Path::new(""))
     }
 
@@ -583,11 +917,132 @@ impl Stage<'_> {
         }
     }
 
+    /// Who a fix for work on `owned` file lists owns: the flow folder (`.`),
+    /// or with several repositories each repository holding one of the
+    /// lists (every repository when none does). A fix owns one repository.
+    fn fix_owners<'b>(&self, owned: impl IntoIterator<Item = &'b [String]>) -> Vec<String> {
+        if !self.repo.multi() {
+            return vec![".".into()];
+        }
+        let mut rels: Vec<String> = (owned.into_iter())
+            .filter_map(|files| self.repo.holding(files).map(|(rel, _)| rel.to_string()))
+            .collect();
+        rels.sort();
+        rels.dedup();
+        if rels.is_empty() {
+            rels = self.repo.repos.keys().cloned().collect();
+        }
+        rels
+    }
+
+    /// The agent's folder in task checkout `path` of repository `rel`: the
+    /// flow folder, which with several repositories is the checkout itself.
+    fn task_cwd(&self, path: &Path, rel: &str) -> PathBuf {
+        if rel.is_empty() {
+            self.subdir(path)
+        } else {
+            path.to_path_buf()
+        }
+    }
+
     /// Task ownership (relative to the flow folder) as repository paths. A
     /// path an agent already wrote from the repository root (`ui/src/app.ts`
     /// in a `ui` flow) is kept, never prefixed twice.
-    fn repo_paths(&self, files: &[String]) -> Vec<String> {
-        repo_paths(&self.rel().to_string_lossy(), files)
+    fn repo_paths(&self, repo: &str, files: &[String]) -> Vec<String> {
+        if repo.is_empty() {
+            return repo_paths(&self.rel().to_string_lossy(), files);
+        }
+        (files.iter())
+            .map(|file| match file.strip_prefix(repo) {
+                Some("") => ".".to_string(),
+                Some(rest) if rest.starts_with('/') => rest[1..].to_string(),
+                _ => file.clone(),
+            })
+            .collect()
+    }
+
+    /// The run's current trees as one stamp (`None` outside Git). With
+    /// several repositories it is taken holding all their integration locks,
+    /// in root order, so no integration lands between two trees.
+    async fn stamp(&self) -> Result<Option<String>> {
+        if let Some(one) = self.repo.one() {
+            return Ok(Some(tree(Path::new(&one.root)).await?));
+        }
+        if self.repo.repos.is_empty() {
+            return Ok(None);
+        }
+        let mut roots: Vec<&str> = self.repo.repos.values().map(|r| r.root.as_str()).collect();
+        roots.sort_unstable();
+        let mut locks = Vec::new();
+        for root in roots {
+            locks.push(self.service.integrate(root).await);
+        }
+        let trees = futures_util::future::try_join_all(
+            (self.repo.repos.values()).map(|r| tree(Path::new(&r.root))),
+        )
+        .await?;
+        Ok(Some(join_stamp(
+            (self.repo.repos.keys().map(String::as_str)).zip(trees.iter().map(String::as_str)),
+        )))
+    }
+
+    /// The current stamp with repository `rel` at `tree`.
+    async fn stamp_with(&self, rel: &str, tree: String) -> Result<String> {
+        if !self.repo.multi() {
+            return Ok(tree);
+        }
+        let mut trees = split_stamp(&self.stamp().await?.unwrap_or_default());
+        trees.insert(rel.to_string(), tree);
+        Ok(join_stamp(
+            trees.iter().map(|(r, t)| (r.as_str(), t.as_str())),
+        ))
+    }
+
+    /// Check `stamp` out at `path`: the repository's worktree, or with
+    /// several repositories a copy of the flow folder's layout, one worktree
+    /// per repository, and the loose files beside them read-only.
+    async fn workspace(&self, path: &Path, stamp: &str) -> Result<()> {
+        if let Some(one) = self.repo.one() {
+            return crate::token_opt::prepare_worktree(Path::new(&one.root), path, stamp).await;
+        }
+        for (rel, tree) in split_stamp(stamp) {
+            if let Some(repo) = self.repo.repos.get(&rel) {
+                crate::token_opt::prepare_worktree(Path::new(&repo.root), &at(path, &rel), &tree)
+                    .await?;
+            }
+        }
+        let rels: Vec<&str> = self.repo.repos.keys().map(String::as_str).collect();
+        crate::token_opt::copy_loose(Path::new(&self.run.cwd), path, &rels).await
+    }
+
+    /// Run `prepare` for checkout `path` unless an earlier pass finished it:
+    /// an existing folder alone may be a half-made checkout of a pass that was
+    /// interrupted (G-305), as task worktrees already guard.
+    async fn ready_checkout(
+        &self,
+        path: &Path,
+        prepare: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let ready = format!("checkout-ready-{}", path.display());
+        if path.is_dir() && self.prior(&ready).await?.is_some_and(|v| !v.is_null()) {
+            return Ok(());
+        }
+        prepare.await?;
+        self.mark(&ready, json!(true)).await
+    }
+
+    async fn remove_workspace(&self, path: &Path) {
+        self.service.remove_workspace(self.repo, path).await;
+    }
+
+    /// Whether tracked files in checkout `path` differ from `stamp`.
+    async fn tracked_changed(&self, path: &Path, stamp: &str) -> Result<bool> {
+        for (rel, tree) in split_stamp(stamp) {
+            if crate::token_opt::tracked_changed(&at(path, &rel), &tree).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Earlier steps of `kind` exist and every one of them was skipped.
@@ -601,39 +1056,66 @@ impl Stage<'_> {
     }
 
     /// Reviews wait for a build gate unless the flow's gate step was skipped.
-    fn need_gate(&self, steps: &[ThreadFlowStep]) -> bool {
+    /// A run with a checklist reviews the tree Verify passed instead.
+    fn need_gate(&self, snap: &FlowRunSnapshot) -> bool {
         self.run.config.require_build_gate_before_review
-            && !self.skipped_before(steps, StepKind::VerifyGate)
+            && snap.checks.is_empty()
+            && !self.skipped_before(&snap.steps, StepKind::VerifyGate)
     }
 
     async fn final_summary(&self) -> Result<Option<String>> {
         let previous = self.prior_summaries().await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
+        let known = self.known_issues().await?;
         let findings = snap.findings.iter().filter(|f| f.duplicate_of.is_none()).map(|f| json!({
             "title": f.title, "status": f.status, "severity": f.severity, "note": f.verifier_note,
+            "known_issue": known.contains(&f.id),
         })).collect::<Vec<_>>();
+        let checks = snap
+            .checks
+            .iter()
+            .map(|c| {
+                json!({
+                    "title": c.title, "kind": c.kind, "priority": c.priority, "status": c.status,
+                    "attempts": c.attempts, "preexisting": c.preexisting, "decision": c.decision,
+                    "evidence": c.evidence.last().map(|e| &e.summary),
+                })
+            })
+            .collect::<Vec<_>>();
+        let measured = measured(&snap.checks);
+        let bets = moonshot::ledger(&snap);
+        let bets = if bets.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nLedger (Moonshot bets; add a Ledger section after Measurements: each bet, its measured value and multiplier, kept or discarded and why, then the cumulative result):\n{}",
+                clip(&json!(bets).to_string(), 8000)
+            )
+        };
         let perf = if self.run.config.capture_before_after {
             "Run the same baseline measurement commands in the same conditions when available, using the recorded process and evidence. Populate the top-level JSON `comparison` array with rows `{metric,baseline,after,delta,improved,unit}` (in addition to Markdown `summary`). Document where comparable measurements are unavailable."
         } else {
             ""
         };
         let prompt = format!(
-            "Write a final summary in Markdown, including what was verified, what remains, and any limits. {perf}\nPrior phases:\n{previous}\nFindings:\n{}",
+            "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Review (each round's score per lens, labelled as the reviewers' own opinion, and why review stopped as the prior phases say); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it. {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist:\n{}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
+            snap.run.goal.as_deref().unwrap_or(&snap.run.prompt),
+            clip(&json!(checks).to_string(), 16_000),
             clip(&json!(findings).to_string(), 8000),
-        );
+            json!(measured),
+            clip(&json!(snap.run.review_scores).to_string(), 4000),
+        ) + &bets;
         let final_isolated = if self.run.config.capture_before_after
             && !self.run.config.read_only
-            && let Some(root) = self.repo.root.as_deref()
-            && let Ok(stamp) = crate::token_opt::tree(Path::new(root)).await
+            && let Ok(Some(stamp)) = self.stamp().await
         {
             let path = self
                 .service
                 .worktrees
                 .join(&self.run.id)
-                .join(format!("final-measure-{stamp}"));
-            if !path.is_dir() {
-                crate::token_opt::prepare_worktree(Path::new(root), &path, &stamp).await?;
-            }
+                .join(format!("final-measure-{}", stamp_tag(&stamp)));
+            self.ready_checkout(&path, self.workspace(&path, &stamp))
+                .await?;
             Some(self.subdir(&path))
         } else {
             None
@@ -642,7 +1124,7 @@ impl Stage<'_> {
             .heavy(self.run.config.capture_before_after);
         if self.run.config.capture_before_after
             && !self.run.config.read_only
-            && (final_isolated.is_some() || self.repo.root.is_none())
+            && (final_isolated.is_some() || self.repo.repos.is_empty())
         {
             final_call = final_call.write().isolated(final_isolated.as_deref());
         }
@@ -650,13 +1132,30 @@ impl Stage<'_> {
             return Ok(None);
         };
         let summary = receipt.report.summary;
+        // The pull request carries this tree: the run's work as it ended.
+        let end = match self.run.config.read_only {
+            false => self.stamp().await?,
+            true => None,
+        };
+        // Measured checks come first; the agent's rows add what they lack.
+        let mut comparison = measured;
+        if self.run.config.capture_before_after {
+            for row in receipt.report.comparison {
+                if !comparison.iter().any(|c| c.metric == row.metric) {
+                    comparison.push(row);
+                }
+            }
+        }
         self.service
             .store
-            .change(&self.run.id, |snap, _| {
+            .change(&self.run.id, |snap, out| {
                 if self.live(snap) {
                     snap.run.summary_markdown = Some(summary.clone());
-                    if self.run.config.capture_before_after {
-                        snap.run.comparison = Some(receipt.report.comparison);
+                    if self.run.config.capture_before_after || !comparison.is_empty() {
+                        snap.run.comparison = Some(comparison);
+                    }
+                    if let Some(end) = end {
+                        checkpoint(out, FINAL_TREE, end);
                     }
                 }
                 Ok(())
@@ -672,6 +1171,54 @@ impl Stage<'_> {
             .change(&self.run.id, |snap, out| {
                 if self.live(snap) {
                     checkpoint(out, &key, value);
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Mark task `key` (started from tree `base`) integrated, recording for
+    /// each path it wrote into the checkout the blob it left there, or
+    /// [`MIXED`] when it built on content that was neither the run's start
+    /// nor the run's own last write: the person's edit.
+    async fn integrated(
+        &self,
+        key: &str,
+        rel: &str,
+        base: &str,
+        (end, paths): (String, Vec<String>),
+    ) -> Result<()> {
+        let written_key = written_blobs(rel);
+        let mut written: BTreeMap<String, String> = self
+            .service
+            .store
+            .checkpoint(&self.run.id, &written_key)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(repo) = self.repo.repos.get(rel) {
+            let (root, start) = (Path::new(&repo.root), &repo.baseline);
+            let (start, before, after) = tokio::try_join!(
+                blobs(root, start, &paths),
+                blobs(root, base, &paths),
+                blobs(root, &end, &paths)
+            )?;
+            for path in paths {
+                let blob = |m: &HashMap<String, String>| m.get(&path).cloned().unwrap_or_default();
+                let ours =
+                    blob(&before) == blob(&start) || written.get(&path) == Some(&blob(&before));
+                let left = if ours { blob(&after) } else { MIXED.into() };
+                written.insert(path, left);
+            }
+        }
+        let key = self.key(&format!("{key}-integrated"));
+        self.service
+            .store
+            .change(&self.run.id, |snap, out| {
+                if self.live(snap) {
+                    checkpoint(out, &key, &end);
+                    checkpoint(out, &written_key, &written);
                 }
                 Ok(())
             })
@@ -702,6 +1249,45 @@ impl Stage<'_> {
             answered_at: None,
         }
     }
+}
+
+/// The checkpoint of the tree a run ended on, which its pull request carries.
+pub(crate) const FINAL_TREE: &str = "final-tree";
+/// The checkpoint of the repository paths the run's integrations wrote,
+/// each with the blob the run last left there (`""` when it deleted it).
+pub(crate) const WRITTEN_BLOBS: &str = "written-blobs";
+/// The written-blobs checkpoint of repository `rel`.
+pub(crate) fn written_blobs(rel: &str) -> String {
+    if rel.is_empty() {
+        WRITTEN_BLOBS.into()
+    } else {
+        format!("{WRITTEN_BLOBS}:{rel}")
+    }
+}
+/// A written path's blob when the run built on the person's edit of it.
+pub(crate) const MIXED: &str = "mixed";
+
+/// Before and after of every metric check that measured a value.
+fn measured(checks: &[ThreadFlowCheck]) -> Vec<ComparisonMetric> {
+    checks
+        .iter()
+        .filter_map(|c| {
+            let m = c.metric.as_ref()?;
+            let after = c.evidence.iter().rev().find_map(|e| e.value)?;
+            let number = |v: Option<f64>| v.map_or_else(MetricValue::default, MetricValue::Number);
+            Some(ComparisonMetric {
+                metric: m.name.clone(),
+                baseline: number(m.baseline),
+                after: MetricValue::Number(after),
+                delta: number(m.baseline.map(|b| after - b)),
+                improved: m.baseline.is_some_and(|b| match m.direction {
+                    MetricDirection::Lower => after < b,
+                    MetricDirection::Higher => after > b,
+                }),
+                unit: Some(m.unit.clone()).filter(|u| !u.is_empty()),
+            })
+        })
+        .collect()
 }
 
 /// Flow-folder paths (`rel` from the repository root) as repository paths.
@@ -793,6 +1379,10 @@ fn has_report_keys(v: &Value) -> bool {
             "answer",
             "approved",
             "skill_checks",
+            "goal",
+            "checklist",
+            "stages",
+            "triage",
         ]
         .iter()
         .any(|k| obj.contains_key(*k))

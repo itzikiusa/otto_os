@@ -146,8 +146,8 @@ test('commitComposer.cancelDraft aborts signal, clears in-flight entry, and bloc
   };
   const c = loadSource(
     new URL('../src/modules/git/commitComposer.ts', import.meta.url),
-    { '../../lib/api/client': {}, '../../lib/wipEnd': { onWipEnd() {} } },
-    { sessionStorage },
+    { '../../lib/api/client': {}, '../../lib/wipEnd': { onWipEnd() {} }, '../../lib/toast.svelte': { toasts: { info() {} } } },
+    { sessionStorage, localStorage: sessionStorage }, // the draft lives in localStorage (G-137)
   );
 
   let capturedSignal: AbortSignal | undefined;

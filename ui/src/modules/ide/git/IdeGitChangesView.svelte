@@ -21,7 +21,7 @@
   import DiffViewer from '../../../lib/diff/DiffViewer.svelte';
   import { repoDiffFileLoader } from '../../../lib/diff/diff-load';
   import { ide, ideBasename } from '../ideStore.svelte';
-  import { ideGit } from './ideGitController.svelte';
+  import { DISCARD_UNDO, ideGit } from './ideGitController.svelte';
 
   interface Props {
     repo: Repo;
@@ -184,10 +184,10 @@
       const keepStaged = !fromStaged && !isUntracked;
       const ok = await confirmer.ask(
         isUntracked
-          ? `Delete untracked file “${c.path}”? Untracked files aren’t in git yet, so deleting it cannot be undone.`
+          ? `Delete untracked file “${c.path}”? ${DISCARD_UNDO}`
           : keepStaged
-            ? `Discard unstaged changes in “${c.path}”? Staged hunks are kept, and unstaged edits are reverted.`
-            : `Discard all changes in “${c.path}” back to HEAD? This cannot be undone.`,
+            ? `Discard unstaged changes in “${c.path}”? Staged hunks are kept, and unstaged edits are reverted. ${DISCARD_UNDO}`
+            : `Discard all changes in “${c.path}” back to HEAD? ${DISCARD_UNDO}`,
         {
           title: isUntracked ? 'Delete untracked file?' : 'Discard changes?',
           confirmLabel: isUntracked ? 'Delete' : 'Discard',
@@ -195,8 +195,7 @@
         },
       );
       if (!ok) return;
-      await ideGit.discardPaths(repo.id, [c.path], keepStaged);
-      toasts.info(`Discarded ${ideBasename(c.path)}`);
+      await ideGit.discardPaths(repo.id, [c.path], keepStaged, `Discarded ${ideBasename(c.path)}`);
       diffRetry += 1;
     } catch (e) {
       toastError('Couldn’t discard changes', e);

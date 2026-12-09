@@ -321,6 +321,7 @@ pub(crate) fn build_untracked_file_diffs(
                             content,
                             old_line: None,
                             new_line: Some(1),
+                            eol: None,
                         }],
                     }]
                 },
@@ -481,6 +482,7 @@ fn build_added_hunks(bytes: &[u8], line_count: usize) -> Vec<Hunk> {
             content: String::from_utf8_lossy(&bytes[start..end]).into_owned(),
             old_line: None,
             new_line: Some(line_no),
+            eol: None,
         });
         line_no = line_no.saturating_add(1);
         start = nl + 1;
@@ -495,6 +497,7 @@ fn build_added_hunks(bytes: &[u8], line_count: usize) -> Vec<Hunk> {
             content: String::from_utf8_lossy(&bytes[start..end]).into_owned(),
             old_line: None,
             new_line: Some(line_no),
+            eol: None,
         });
     }
     let header = if line_count == 1 {

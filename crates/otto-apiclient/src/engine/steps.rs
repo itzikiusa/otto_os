@@ -17,6 +17,9 @@ pub struct StepSecretBinding {
     /// [`bound_env_secret_hosts`] for `env_vars`, computed once per run
     /// rather than once per step (perf F3); empty when not `enforce`d.
     pub bound_hosts: BTreeSet<String>,
+    /// A Thread Flow check's run ([`run_planned`]): a loopback URL is allowed
+    /// without the workspace opt-in, and each step keeps a response excerpt.
+    pub flow_check: bool,
 }
 
 impl StepSecretBinding {
@@ -45,6 +48,7 @@ impl StepSecretBinding {
             secret_keys: environment
                 .map(|env| env.secret_keys.clone())
                 .unwrap_or_default(),
+            flow_check: false,
         }))
     }
 }
@@ -76,15 +80,7 @@ pub async fn run_step(
     } {
         Ok(r) => r,
         Err(msg) => {
-            return ApiRunStepResult {
-                request_id,
-                name: String::new(),
-                status: None,
-                duration_ms: 0,
-                ok: false,
-                assertions: Value::Array(Vec::new()),
-                error: Some(msg),
-            };
+            return not_sent(request_id, String::new(), msg);
         }
     };
 
@@ -95,15 +91,7 @@ pub async fn run_step(
         {
             Ok(p) => p,
             Err(msg) => {
-                return ApiRunStepResult {
-                    request_id,
-                    name: request.name,
-                    status: None,
-                    duration_ms: 0,
-                    ok: false,
-                    assertions: Value::Array(Vec::new()),
-                    error: Some(msg),
-                };
+                return not_sent(request_id, request.name, msg);
             }
         };
 
@@ -115,17 +103,11 @@ pub async fn run_step(
         .and_then(Value::as_str)
         .unwrap_or("http");
     if transport != "http" {
-        return ApiRunStepResult {
+        return not_sent(
             request_id,
-            name: request.name,
-            status: None,
-            duration_ms: 0,
-            ok: false,
-            assertions: Value::Array(Vec::new()),
-            error: Some(format!(
-                "'{transport}' requests are not runnable in automations (HTTP only)"
-            )),
-        };
+            request.name,
+            format!("'{transport}' requests are not runnable in automations (HTTP only)"),
+        );
     }
 
     let mut exec = request_to_execute(&request);
@@ -134,15 +116,7 @@ pub async fn run_step(
         match parse_graphql_variables(&extras) {
             Ok(vars) => Some(vars),
             Err(error) => {
-                return ApiRunStepResult {
-                    request_id,
-                    name: request.name,
-                    status: None,
-                    duration_ms: 0,
-                    ok: false,
-                    assertions: Value::Array(Vec::new()),
-                    error: Some(error),
-                };
+                return not_sent(request_id, request.name, error);
             }
         }
     } else {
@@ -177,15 +151,7 @@ pub async fn run_step(
             None => secrets.check_pre(pre_code, &script_req, &out).err(),
         };
         if let Some(error) = error {
-            return ApiRunStepResult {
-                request_id,
-                name: request.name,
-                status: None,
-                duration_ms: 0,
-                ok: false,
-                assertions: Value::Array(Vec::new()),
-                error: Some(error),
-            };
+            return not_sent(request_id, request.name, error);
         }
         secrets.restore(&mut out.vars);
         if let Some(mutated) = out.request {
@@ -226,15 +192,7 @@ pub async fn run_step(
             Err(error) => Some(error.to_string()),
         };
         if let Some(error) = error {
-            return ApiRunStepResult {
-                request_id,
-                name: request.name,
-                status: None,
-                duration_ms: 0,
-                ok: false,
-                assertions: Value::Array(Vec::new()),
-                error: Some(error),
-            };
+            return not_sent(request_id, request.name, error);
         }
     }
 
@@ -243,18 +201,10 @@ pub async fn run_step(
     let unresolved = unresolved_placeholders(&exec, vars);
     if !unresolved.is_empty() {
         let names: Vec<String> = unresolved.iter().map(|n| format!("{{{{{n}}}}}")).collect();
-        return ApiRunStepResult {
-            request_id,
-            name: request.name,
-            status: None,
-            duration_ms: 0,
-            ok: false,
-            assertions: Value::Array(Vec::new()),
-            error: Some(format!(
+        return not_sent(request_id, request.name, format!(
                 "Not sent: no value for {} (set it in the environment, the dataset or an earlier step's extraction)",
                 names.join(", ")
-            )),
-        };
+            ));
     }
 
     // A step carrying an environment secret never follows a redirect off its
@@ -273,15 +223,7 @@ pub async fn run_step(
     )
     .await
     {
-        return ApiRunStepResult {
-            request_id,
-            name: request.name,
-            status: None,
-            duration_ms: 0,
-            ok: false,
-            assertions: Value::Array(Vec::new()),
-            error: Some(msg),
-        };
+        return not_sent(request_id, request.name, msg);
     }
 
     let post_code = extras
@@ -292,12 +234,26 @@ pub async fn run_step(
     // actually read: status/header/duration-only steps drain bounded bytes
     // without buffering; body-inspecting steps keep only the text preview
     // (never buffering up to 25 MiB of unused raw bytes).
-    let capture = step_body_capture(step, post_code);
+    let flow_check = binding.is_some_and(|b| b.flow_check);
+    let capture = if flow_check {
+        BodyCapture::PreviewComplete
+    } else {
+        step_body_capture(step, post_code)
+    };
 
     // Send via the shared single-request path (same reqwest logic as /execute).
-    let allow_local = workspace_allows_local(ctx, wid).await;
+    // A Thread Flow check may reach this Mac's loopback; the daemon's own port
+    // and metadata addresses stay refused by the allow-local guard.
+    let allow_local = (flow_check && is_loopback_url(&substitute(&exec.url, vars)))
+        || workspace_allows_local(ctx, wid).await;
+    // A flow check's cookies stay out of the person's own jar.
+    let jar = if flow_check {
+        jar_scope(wid, &format!("{actor}\u{1f}flow"))
+    } else {
+        jar_scope(wid, actor)
+    };
     match build_and_send_captured(
-        &jar_scope(wid, actor),
+        &jar,
         &exec,
         vars,
         proxy.as_ref().map(LeasedSocksProxy::url),
@@ -401,6 +357,11 @@ pub async fn run_step(
                 ok: all_passed && scripts_ok,
                 assertions: Value::Array(all_asserts),
                 error: None,
+                response_excerpt: flow_check.then(|| {
+                    let mut body = resp.body.clone();
+                    truncate_string(&mut body, 2048);
+                    body
+                }),
             }
         }
         Err(err) => {
@@ -424,8 +385,23 @@ pub async fn run_step(
                 ok: false,
                 assertions: assertions_value,
                 error: Some(err),
+                response_excerpt: None,
             }
         }
+    }
+}
+
+/// A step that never reached its send.
+pub(crate) fn not_sent(request_id: String, name: String, error: String) -> ApiRunStepResult {
+    ApiRunStepResult {
+        request_id,
+        name,
+        status: None,
+        duration_ms: 0,
+        ok: false,
+        assertions: Value::Array(Vec::new()),
+        error: Some(error),
+        response_excerpt: None,
     }
 }
 

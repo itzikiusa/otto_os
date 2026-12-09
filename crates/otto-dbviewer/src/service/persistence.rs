@@ -49,8 +49,9 @@ impl DbViewerService {
         id: &Id,
         name: Option<&str>,
         statement: Option<&str>,
+        builder: Option<&serde_json::Value>,
     ) -> Result<SavedQuery> {
-        self.repo.update_saved(id, name, statement).await
+        self.repo.update_saved(id, name, statement, builder).await
     }
 
     pub async fn delete_saved(&self, id: &Id) -> Result<()> {
@@ -123,7 +124,7 @@ impl DbViewerService {
         let limit = limit.clamp(1, 200);
         let placeholders = vec!["?"; conn_ids.len()].join(", ");
         let mut sql = format!(
-            "SELECT id, connection_id, ok, duration_ms, row_count, error, user_id, \
+            "SELECT id, connection_id, ok, duration_ms, row_count, error, user_id, origin, \
              created_at, substr(statement, 1, 16384) AS statement, length(statement) AS statement_len \
              FROM db_query_history WHERE connection_id IN ({placeholders})"
         );
@@ -207,6 +208,7 @@ impl DbViewerService {
                 row_count: row.try_get("row_count").unwrap_or(0),
                 error: row.try_get("error").ok().flatten(),
                 user_id: row.try_get("user_id").ok().flatten(),
+                origin: row.try_get("origin").ok().flatten(),
                 created_at,
                 statement_len,
             });
@@ -343,13 +345,15 @@ impl DbViewerService {
         self.repo.delete_widget(id).await
     }
 
-    /// Run a widget's query for rendering.
-    ///
-    /// `user_id` is threaded through to history recording (since migration 0042).
+    /// Run a widget's query for rendering: read-only, and never a history row
+    /// (each tile re-runs on the dashboard's cadence), like the IDE watch.
     pub async fn run_widget(&self, id: &Id, user_id: &Id) -> Result<QueryResult> {
         let widget = self.repo.get_widget(id).await?;
+        self.ensure_widget_statement_reads(&widget.connection_id, &widget.statement)
+            .await?;
         let req = widget_request(widget.statement);
-        self.run(&widget.connection_id, user_id, &req).await
+        self.run_with(&widget.connection_id, user_id, &req, true, false)
+            .await
     }
 }
 
@@ -361,6 +365,9 @@ pub(super) fn widget_request(statement: String) -> QueryRequest {
         statement,
         max_rows: Some(5000),
         read_only: true,
+        // No query id, so nothing KILLs a tile's query when the dashboard
+        // closes: bound it instead.
+        timeout_ms: Some(30_000),
         ..Default::default()
     }
 }

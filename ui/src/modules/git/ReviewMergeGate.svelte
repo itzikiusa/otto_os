@@ -24,7 +24,7 @@
     readiness !== null && (readiness.ci_status === 'failure' || readiness.mergeable === false || readiness.unresolved_total > 0),
   );
   const mergeReady = $derived(ready && readiness !== null && !readinessBlocks);
-  const CI_TEXT: Record<string, string> = { none: 'No CI checks', pending: 'CI pending', success: 'CI passed', failure: 'CI failed' };
+  const CI_TEXT: Record<string, string> = { none: 'No CI checks', pending: 'CI pending', success: 'CI passed', failure: 'CI failed', unknown: 'CI unknown' };
 </script>
 
 {#if review.blocker_count != null || review.verdict != null}
@@ -94,5 +94,6 @@
   .mg-ci-failure { background: var(--danger-soft); color: var(--danger); }
   .mg-ci-pending { background: var(--warning-soft); color: var(--warning); }
   .mg-ci-none { background: var(--surface-2); color: var(--text-dim); }
+  .mg-ci-unknown { background: var(--warning-soft); color: var(--warning); }
   .dim { color: var(--text-dim); }
 </style>

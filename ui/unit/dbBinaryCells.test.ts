@@ -6,6 +6,7 @@ import ts from 'typescript';
 import * as dialect from '../src/lib/database/sql-dialect.ts';
 import { binaryCellBytes, binaryFilterOff, bytesToHex, bytesToHexCompact } from '../src/lib/database/binary-cells.ts';
 import { plural } from '../src/lib/plural.ts';
+import { imageMime } from '../src/modules/database/grid-format.ts';
 
 // MySQL BINARY / VARBINARY / BLOB and Postgres BYTEA cells arrive as base64
 // TEXT. Every statement the grid builds from them must write / compare the
@@ -57,7 +58,7 @@ for (const c of CASES) {
   test(`${c.engine}: UPDATE targets a binary primary key by its bytes`, () => {
     const { sqlAdapter } = sqlModule();
     const { sql } = sqlAdapter.buildUpdate([{ rowIdx: 0, patch: { cells: new Map([[2, 'c.bin']]) } }], ctxFor(c.engine, c.key, c.blob));
-    assert.equal(sql, `UPDATE ${c.ref} SET ${c.q('name')} = 'c.bin' WHERE ${c.q('id')} = ${c.dec(KEY)};`);
+    assert.equal(sql, `UPDATE ${c.ref} SET ${c.q('name')} = 'c.bin' WHERE ${c.q('id')} = ${c.dec(KEY)} AND ${c.q('name')} = 'a.bin';`);
   });
 
   test(`${c.engine}: DELETE targets binary primary keys by their bytes`, () => {
@@ -105,4 +106,41 @@ test('WHERE-building cell actions are disabled for binary cells, with the reason
   assert.deepEqual({ ...binaryFilterOff({ binary: true }, null) }, {}, 'NULL still filters as IS NULL');
   assert.deepEqual({ ...binaryFilterOff({ name: 'x' } as never, 'abc') }, {});
   assert.deepEqual({ ...binaryFilterOff(undefined, 'abc') }, {});
+});
+
+// C-202: the cell viewer previews an image blob by its leading bytes.
+test('image signatures are recognised, other bytes are not', () => {
+  const b = (...xs: number[]) => Uint8Array.from(xs);
+  assert.equal(imageMime(b(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0)), 'image/png');
+  assert.equal(imageMime(b(0xff, 0xd8, 0xff, 0xe0)), 'image/jpeg');
+  assert.equal(imageMime(Buffer.from('GIF89a..')), 'image/gif');
+  assert.equal(imageMime(Buffer.from('GIF87a..')), 'image/gif');
+  assert.equal(imageMime(Buffer.from('RIFF\0\0\0\0WEBPVP8 ')), 'image/webp');
+  assert.equal(imageMime(Buffer.from('RIFF\0\0\0\0WAVEfmt ')), null, 'a WAV is RIFF but not an image');
+  assert.equal(imageMime(b(0x89, 0x50, 0x4e)), null, 'a truncated PNG header');
+  assert.equal(imageMime(b(0, 1, 2, 255)), null);
+});
+
+// C-293: Duplicate row leaves the engine-filled columns out (schema known).
+test('Duplicate row omits AUTO_INCREMENT / generated columns and keeps a natural key', () => {
+  const { sqlAdapter, qid } = sqlModule();
+  const base = {
+    engine: 'mysql', target: { db: 'app', table: 't', pkCols: ['code'] },
+    columns: [{ name: 'id', type_hint: 'INT' }, { name: 'code', type_hint: 'VARCHAR' }, { name: 'total', type_hint: 'INT' }],
+    liveRows: [[7, 'A1', 9]], qid: (s: string) => qid('mysql', s),
+  };
+  assert.equal(sqlAdapter.buildDuplicate(0, { ...base, owned: new Set(['id', 'total']) }).sql, 'INSERT INTO `app`.`t` (`code`) VALUES (\'A1\');');
+  assert.equal(sqlAdapter.buildDuplicate(0, base).sql, 'INSERT INTO `app`.`t` (`id`, `total`) VALUES (7, 9);', 'no schema: the single key regenerates');
+});
+
+// C-286: the review offers the statement that puts the loaded values back.
+test('UPDATE undo restores both edited cells: NULL and an exact 64-bit integer', () => {
+  const { sqlAdapter, qid } = sqlModule();
+  const ctx = {
+    engine: 'mysql', target: { db: 'app', table: 't', pkCols: ['id'] },
+    columns: [{ name: 'id', type_hint: 'BIGINT' }, { name: 'n', type_hint: 'BIGINT' }, { name: 'note', type_hint: 'VARCHAR' }],
+    liveRows: [['9007199254740993', '9007199254740995', null]], qid: (s: string) => qid('mysql', s),
+  };
+  const built = sqlAdapter.buildUpdate([{ rowIdx: 0, patch: { cells: new Map([[1, '1'], [2, 'x']]) } }], ctx);
+  assert.equal(built.undoSql, 'UPDATE `app`.`t` SET `n` = 9007199254740995, `note` = NULL WHERE `id` = 9007199254740993;');
 });

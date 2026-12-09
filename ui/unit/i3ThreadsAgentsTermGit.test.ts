@@ -170,6 +170,7 @@ test('HIGH #7 RuntimeStartComposer clears only submittedDraftKey when workspace 
     runtime: true,
     councilReady: false,
     selectedModel: null,
+    accountId: '',
     takesEffort: false,
     selectedEffort: null,
     interactionMode: 'full',

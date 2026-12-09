@@ -187,3 +187,22 @@ test('the Threads meter: the tightest fresh window, its tone, every window in th
   assert.equal(providerMeter([acct({ status: 'unknown' })], 'codex', 1800, NOW), null);
   assert.equal(windowShort({ name: 'Monthly', window_minutes: null }), 'Monthly');
 });
+
+test('the Threads meter reads the login the session runs on, never another of the provider', () => {
+  const row = (over: Partial<AccountLimits>, used: number): AccountLimits => ({
+    key: 'codex:default', provider: 'codex', account_id: null, label: 'Default Codex login', source: 'default', status: 'ok', reason: null,
+    plan: 'pro', taken_at: iso(NOW - 4 * MIN), credits: null, limit_reached: null,
+    windows: [{ id: 'secondary', name: 'Weekly', window_minutes: 10080, used_percent: used, left_percent: 100 - used, resets_at: iso(NOW + 76 * HOUR), reset_since_snapshot: false }],
+    ...over,
+  });
+  const work = row({ key: 'codex:account:acc-work', account_id: 'acc-work', label: 'Work', source: 'account' }, 30);
+  const both = [row({}, 100), work];
+  // The thread on the non-default account: its own 30 %, not the default's 100 %.
+  const m = providerMeter(both, 'codex', 1800, NOW, 'acc-work')!;
+  assert.deepEqual([m.short, m.used, m.lines[0]], ['7d', 30, 'Codex · Work']);
+  // No account: the default login, even listed after a profile.
+  assert.equal(providerMeter([work, row({}, 100)], 'codex', 1800, NOW)!.used, 100);
+  // The session's login has no fresh numbers: nothing, not another login's.
+  assert.equal(providerMeter([row({}, 100), { ...work, taken_at: iso(NOW - 3 * HOUR) }], 'codex', 1800, NOW, 'acc-work'), null);
+  assert.equal(providerMeter([work], 'codex', 1800, NOW), null);
+});

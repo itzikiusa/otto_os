@@ -29,6 +29,10 @@ pub enum PullMode {
     Merge,
     Rebase,
     FfOnly,
+    /// `pull.rebase=merges`: a rebase that keeps local merge commits. Read
+    /// from config only, and reported to the UI as `rebase` (G-211).
+    #[serde(rename = "rebase", skip_deserializing)]
+    RebaseMerges,
 }
 
 impl PullMode {
@@ -39,6 +43,7 @@ impl PullMode {
             Self::Merge => "--no-rebase",
             Self::Rebase => "--rebase",
             Self::FfOnly => "--ff-only",
+            Self::RebaseMerges => "--rebase=merges",
         }
     }
 }
@@ -57,6 +62,12 @@ fn is_rebase_value(v: &str) -> bool {
 pub struct RebasePreview {
     pub commits: u64,
     pub onto_sha: String,
+    /// Files the replay is predicted to conflict in (a merge-tree dry run of
+    /// HEAD and `onto`), empty when clean or unknown (G-256).
+    pub conflicted_files: Vec<String>,
+    /// Set when the prediction could not run: "couldn't check", not "clean".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
 }
 
 /// One `git remote`, with any `user:password@` userinfo stripped from the URLs.
@@ -72,17 +83,76 @@ pub struct RemoteInfo {
 pub enum RemoteOp {
     Add,
     SetUrl,
+    /// A separate push URL (`remote set-url --push`, G-206).
+    SetPushUrl,
+    /// `remote rename` to `new_name`; `branch.*.remote` follows (G-206).
+    Rename,
     Remove,
+}
+
+/// `<git dir>/otto-autostash`: `<stash sha>\n<branch it came from>` (G-257).
+const PARKED_AUTOSTASH: &str = "otto-autostash";
+pub(crate) const PARKED_NOTE: &str = "The operation stopped with conflicts. Your uncommitted \
+     changes are stashed and come back when you resolve and commit, or abort.";
+
+/// `POST /repos/{id}/remote-check` (G-207): what `git ls-remote` said about
+/// a URL — `result` is reachable | auth | not_found | unreachable | error.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RemoteCheck {
+    pub result: &'static str,
+    pub message: String,
+}
+
+/// The kind of answer a failed `ls-remote` gave, from git's stderr.
+pub(crate) fn classify_remote_check(ok: bool, stderr: &str) -> &'static str {
+    let e = stderr.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
+    if ok {
+        "reachable"
+    } else if has(&[
+        "authentication failed",
+        "could not read username",
+        "terminal prompts disabled",
+        "permission denied",
+        "403",
+        "401",
+    ]) {
+        "auth"
+    } else if has(&["not found", "does not appear to be a git repository", "404"]) {
+        "not_found"
+    } else if has(&[
+        "could not resolve host",
+        "connection refused",
+        "timed out",
+        "network is unreachable",
+    ]) {
+        "unreachable"
+    } else {
+        "error"
+    }
 }
 
 /// The repo's commit-signing configuration, so the WIP composer can pre-set its
 /// toggle instead of guessing.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CommitConfig {
     pub gpgsign: bool,
     /// `openpgp` | `ssh` | `x509`, or None when unset/unrecognised.
     pub format: Option<String>,
     pub signing_key: Option<String>,
+    /// Who commits here (`user.name` / `user.email`, any scope); None = unset (G-140).
+    pub user_name: Option<String>,
+    pub user_email: Option<String>,
+    /// `commit.template`'s text without `#` hints (≤ 64 KiB); the composer
+    /// starts from it when empty (G-143).
+    pub template: Option<String>,
+}
+
+/// `PUT /repos/{id}/commit-config`: this repository's commit identity.
+#[derive(Debug, Deserialize)]
+pub struct IdentityReq {
+    pub user_name: String,
+    pub user_email: String,
 }
 
 impl LocalGit {
@@ -99,6 +169,8 @@ impl LocalGit {
             )));
         }
         Self::guard_ref(onto)?;
+        let tip = self.rev_parse("HEAD").await?;
+        self.keep_tips("rebase", &[("HEAD", &tip)]).await?;
         let mut args = vec!["rebase"];
         if auto_stash {
             args.push("--autostash");
@@ -122,9 +194,15 @@ impl LocalGit {
             .await?
             .trim()
             .to_string();
+        let (conflicted_files, unknown) = match self.merge_preview("HEAD", &onto_sha, None).await {
+            Ok(p) => (p.conflicted_files, p.unknown),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        };
         Ok(RebasePreview {
             commits: count.trim().parse().unwrap_or(0),
             onto_sha,
+            conflicted_files,
+            unknown,
         })
     }
 
@@ -136,9 +214,15 @@ impl LocalGit {
     /// Git's own precedence: `branch.<current>.rebase` over `pull.rebase`, then
     /// `pull.ff`. A rebase value is any git boolean-true spelling (`yes`, `on`,
     /// `1` — they used to read as Merge) or `merges`/`interactive`. NOTE:
-    /// [`PullMode::Rebase`] pulls with a plain `--rebase`, so `merges` still
-    /// linearises merge commits.
+    /// `merges` is [`PullMode::RebaseMerges`], which keeps local merge commits.
     pub async fn pull_mode_default(&self) -> PullMode {
+        self.pull_mode_config().await.unwrap_or(PullMode::Merge)
+    }
+
+    /// [`Self::pull_mode_default`], or None when neither `pull.rebase` (nor the
+    /// branch's) nor `pull.ff` is set — git's own "divergent branches, specify
+    /// how to reconcile" case, where the UI asks once (G-197).
+    pub async fn pull_mode_config(&self) -> Option<PullMode> {
         // The three keys in ONE config read, beside the branch lookup (it was
         // four spawns in a row). `--get-regexp` prints `key value`; the
         // last value wins, as with `--get`.
@@ -171,12 +255,18 @@ impl LocalGit {
         };
         let rebase = branch_rebase.or_else(|| get("pull.rebase"));
         if rebase.as_deref().is_some_and(is_rebase_value) {
-            return PullMode::Rebase;
+            let merges = matches!(rebase.as_deref().map(str::trim), Some("merges" | "m"));
+            return Some(if merges {
+                PullMode::RebaseMerges
+            } else {
+                PullMode::Rebase
+            });
         }
-        if get("pull.ff").as_deref() == Some("only") {
-            return PullMode::FfOnly;
+        let ff = get("pull.ff");
+        if ff.as_deref() == Some("only") {
+            return Some(PullMode::FfOnly);
         }
-        PullMode::Merge
+        (rebase.is_some() || ff.is_some()).then_some(PullMode::Merge)
     }
 
     /// [`LocalGit::pull_outcome`] with an explicit mode. A conflicting
@@ -188,6 +278,12 @@ impl LocalGit {
         token: Option<TransportCredential>,
         mode: PullMode,
     ) -> Result<PullOutcome> {
+        if matches!(mode, PullMode::Rebase | PullMode::RebaseMerges) {
+            // A rebasing pull rewrites local commits: Recovery can undo it (G-213).
+            if let Ok(tip) = self.rev_parse("HEAD").await {
+                self.keep_tips("pull-rebase", &[("HEAD", &tip)]).await?;
+            }
+        }
         let (ok, stdout, stderr, code) = self.run_remote_raw(&["pull", mode.flag()], token).await?;
         let mut output = crate::local::strip_noise(&stdout);
         let err = crate::local::strip_noise(&stderr);
@@ -247,14 +343,11 @@ impl LocalGit {
                 let note = self.pop_after_merge(&sha).await;
                 Ok((out, note))
             }
-            Ok(out) => Ok((
-                out,
-                Some(
-                    "The pull stopped with conflicts. Your uncommitted changes stay stashed — \
-                     resolve the conflicts and commit, then restore them from `git stash list`."
-                        .into(),
-                ),
-            )),
+            Ok(out) => {
+                let origin = self.head_label().await.unwrap_or_default();
+                self.park_autostash(&sha, &origin).await;
+                Ok((out, Some(PARKED_NOTE.into())))
+            }
             Err(e) => {
                 // The refused pull never touched the tree — restore it (by
                 // SHA), or say where the changes are if that fails.
@@ -262,6 +355,34 @@ impl LocalGit {
                 Err(self.restore_autostash(e, &sha, &origin).await)
             }
         }
+    }
+
+    /// Remember an auto-stash parked because its pull or merge stopped on
+    /// conflicts, so merge/commit or merge/abort brings it back (G-257).
+    pub(crate) async fn park_autostash(&self, sha: &str, origin: &str) {
+        if let Some(gd) = self.git_dir().await {
+            let _ = tokio::fs::write(gd.join(PARKED_AUTOSTASH), format!("{sha}\n{origin}")).await;
+        }
+    }
+
+    /// Restore a parked auto-stash once the stopped operation ended: after an
+    /// abort, back on the branch it was taken from. A conflicting or failed
+    /// restore keeps the stash and says so.
+    pub(crate) async fn restore_parked(&self, abort: bool) -> Option<String> {
+        let path = self.git_dir().await?.join(PARKED_AUTOSTASH);
+        let text = tokio::fs::read_to_string(&path).await.ok()?;
+        let _ = tokio::fs::remove_file(&path).await;
+        let (sha, origin) = text.split_once('\n')?;
+        if abort && self.head_label().await.as_deref() != Some(origin) {
+            if let Err(e) = self.checkout(origin, false).await {
+                return Some(format!(
+                    "couldn't switch back to {origin} ({e}) — your uncommitted changes stay in \
+                     `git stash list` (stash {})",
+                    &sha[..sha.len().min(12)]
+                ));
+            }
+        }
+        self.pop_after_merge(sha).await
     }
 
     /// `git remote -v` → one entry per remote, userinfo stripped.
@@ -281,7 +402,7 @@ impl LocalGit {
         validate_remote_name(name)?;
         Self::guard_ref(name)?;
         match op {
-            RemoteOp::Add | RemoteOp::SetUrl => {
+            RemoteOp::Add | RemoteOp::SetUrl | RemoteOp::SetPushUrl => {
                 let url = url
                     .map(str::trim)
                     .filter(|u| !u.is_empty())
@@ -289,13 +410,16 @@ impl LocalGit {
                         Error::Invalid("a url is required to add or re-point a remote".into())
                     })?;
                 validate_remote_url(url)?;
-                let sub = if op == RemoteOp::Add {
-                    "add"
-                } else {
-                    "set-url"
+                let args: &[&str] = match op {
+                    RemoteOp::Add => &["remote", "add"],
+                    RemoteOp::SetUrl => &["remote", "set-url"],
+                    _ => &["remote", "set-url", "--push"],
                 };
-                self.run(&["remote", sub, "--end-of-options", name, url])
+                self.run(&[args, &["--end-of-options", name, url]].concat())
                     .await?;
+            }
+            RemoteOp::Rename => {
+                return Err(Error::Invalid("a rename needs new_name".into()));
             }
             RemoteOp::Remove => {
                 self.run(&["remote", "remove", "--end-of-options", name])
@@ -303,6 +427,58 @@ impl LocalGit {
             }
         }
         self.remotes().await
+    }
+
+    /// Rename a remote (G-206); git moves its tracking refs and every
+    /// `branch.*.remote` that named it.
+    pub async fn remote_rename(&self, name: &str, new_name: &str) -> Result<Vec<RemoteInfo>> {
+        for n in [name, new_name] {
+            validate_remote_name(n)?;
+            Self::guard_ref(n)?;
+        }
+        self.run(&["remote", "rename", "--end-of-options", name, new_name])
+            .await?;
+        self.remotes().await
+    }
+
+    /// Test a URL before adding it (G-207): a non-prompting `ls-remote`,
+    /// at most 20 s; the message is git's last stderr line, userinfo stripped.
+    pub async fn remote_check(&self, url: &str) -> Result<RemoteCheck> {
+        let url = url.trim();
+        validate_remote_url(url)?;
+        let args = ["ls-remote", "--end-of-options", url, "HEAD"];
+        // The repo's own `url.*.insteadOf` could rewrite the checked URL onto
+        // a local transport; only the network ones clone accepts may run.
+        let allow = [("GIT_ALLOW_PROTOCOL".into(), "http:https:ssh:git".into())];
+        let run = self.run_raw_class(&args, &allow, SpawnClass::Remote);
+        let Ok(out) = tokio::time::timeout(std::time::Duration::from_secs(20), run).await else {
+            return Ok(RemoteCheck {
+                result: "unreachable",
+                message: "No answer within 20 s".into(),
+            });
+        };
+        let (ok, _, stderr, _) = out?;
+        let last = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        Ok(RemoteCheck {
+            result: classify_remote_check(ok, &stderr),
+            message: last
+                .split(' ')
+                .map(|w| {
+                    if w.contains("://") {
+                        crate::local::strip_url_userinfo(w)
+                    } else {
+                        w.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim()
+                .to_string(),
+        })
     }
 
     /// [`LocalGit::commit`] plus an explicit signing choice: `Some(true)` → `-S`,
@@ -331,9 +507,13 @@ impl LocalGit {
             Some(false) => args.push("--no-gpg-sign"),
             None => {}
         }
+        if amend {
+            let tip = self.rev_parse("HEAD").await?;
+            self.keep_tips("amend", &[("HEAD", &tip)]).await?;
+        }
         let (ok, out, err, code) = self.run_raw_retry_lock(&args).await?;
         if !ok {
-            return Err(crate::local::upstream_err(&err, &out, code));
+            return Err(crate::local::local_write_err(&err, &out, code, "commit"));
         }
         let sha = self.run(&["rev-parse", "HEAD"]).await?;
         Ok(sha.trim().to_string())
@@ -343,6 +523,21 @@ impl LocalGit {
     /// `user.signingkey`), read in ONE `git2` open.
     pub async fn commit_config(&self) -> CommitConfig {
         crate::plumbing::commit_config(self.path().to_path_buf()).await
+    }
+
+    /// Write `user.name` / `user.email` to this repository's own config.
+    pub async fn set_identity(&self, name: &str, email: &str) -> Result<()> {
+        for (key, value) in [("user.name", name), ("user.email", email)] {
+            let value = value.trim();
+            if value.is_empty() || value.starts_with('-') || value.contains(['\n', '\r', '<', '>'])
+            {
+                return Err(Error::Invalid(format!(
+                    "{key} must be one line without < or >"
+                )));
+            }
+            self.run(&["config", "--local", key, value]).await?;
+        }
+        Ok(())
     }
 }
 
@@ -441,9 +636,11 @@ async fn repo_pull_mode(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
-    Ok(Json(
-        serde_json::json!({ "mode": git.pull_mode_default().await }),
-    ))
+    let configured = git.pull_mode_config().await;
+    Ok(Json(serde_json::json!({
+        "mode": configured.unwrap_or(PullMode::Merge),
+        "configured": configured.is_some(),
+    })))
 }
 
 async fn repo_remotes(
@@ -461,6 +658,25 @@ struct RemoteOpReq {
     name: String,
     #[serde(default)]
     url: Option<String>,
+    /// The new name for `op: "rename"`.
+    #[serde(default)]
+    new_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RemoteCheckReq {
+    url: String,
+}
+
+/// G-207: test a URL before adding it as a remote.
+async fn repo_remote_check(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<RemoteCheckReq>,
+) -> ApiResult<Json<RemoteCheck>> {
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    Ok(Json(git.remote_check(&req.url).await?))
 }
 
 async fn repo_remote_op(
@@ -476,8 +692,11 @@ async fn repo_remote_op(
     let rlock = remote_lock(&id);
     let _rg = rlock.lock().await;
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    let remotes = git.remote_op(req.op, &req.name, req.url.as_deref()).await?;
-    if req.name == "origin" {
+    let remotes = match (req.op, req.new_name.as_deref()) {
+        (RemoteOp::Rename, Some(new)) => git.remote_rename(&req.name, new.trim()).await?,
+        _ => git.remote_op(req.op, &req.name, req.url.as_deref()).await?,
+    };
+    if req.name == "origin" || req.new_name.as_deref() == Some("origin") {
         crate::http::refresh_remote(&s, repo).await?;
     }
     Ok(Json(remotes))
@@ -492,6 +711,18 @@ async fn repo_commit_config(
     Ok(Json(git.commit_config().await))
 }
 
+/// Set `user.name` / `user.email` in this repository's own config (G-140).
+async fn repo_set_identity(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<IdentityReq>,
+) -> ApiResult<Json<CommitConfig>> {
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    git.set_identity(&req.user_name, &req.user_email).await?;
+    Ok(Json(git.commit_config().await))
+}
+
 /// Routes owned by this module (merged into `crate::http::router`).
 pub fn router() -> Router<Arc<dyn GitCtx>> {
     Router::new()
@@ -502,7 +733,11 @@ pub fn router() -> Router<Arc<dyn GitCtx>> {
             "/repos/{id}/remotes",
             get(repo_remotes).post(repo_remote_op),
         )
-        .route("/repos/{id}/commit-config", get(repo_commit_config))
+        .route("/repos/{id}/remote-check", post(repo_remote_check))
+        .route(
+            "/repos/{id}/commit-config",
+            get(repo_commit_config).put(repo_set_identity),
+        )
 }
 
 impl LocalGit {
@@ -724,16 +959,97 @@ mod tests {
         assert_eq!(git.pull_mode_default().await, PullMode::FfOnly);
 
         // Every git boolean-true spelling means rebase, not merge.
-        for v in ["yes", "on", "1", "merges"] {
+        for v in ["yes", "on", "1"] {
             sh_git(&dir, &["config", "pull.rebase", v]);
             assert_eq!(git.pull_mode_default().await, PullMode::Rebase, "{v}");
         }
+        sh_git(&dir, &["config", "pull.rebase", "merges"]);
+        assert_eq!(git.pull_mode_default().await, PullMode::RebaseMerges);
+        sh_git(&dir, &["config", "pull.rebase", "true"]);
         // The current branch's own setting outranks pull.rebase.
         sh_git(&dir, &["config", "branch.main.rebase", "false"]);
         assert_eq!(git.pull_mode_default().await, PullMode::FfOnly);
         sh_git(&dir, &["config", "pull.rebase", "false"]);
         sh_git(&dir, &["config", "branch.main.rebase", "true"]);
         assert_eq!(git.pull_mode_default().await, PullMode::Rebase);
+    }
+
+    /// G-197: nothing configured is None (the UI asks); `pull.rebase=false` or
+    /// any `pull.ff` is an explicit merge.
+    #[tokio::test]
+    async fn pull_mode_config_tells_unset_from_merge() {
+        let (_tmp, dir) = repo();
+        let git = LocalGit::new(&dir);
+        assert_eq!(git.pull_mode_config().await, None);
+        sh_git(&dir, &["config", "pull.rebase", "false"]);
+        assert_eq!(git.pull_mode_config().await, Some(PullMode::Merge));
+        sh_git(&dir, &["config", "--unset", "pull.rebase"]);
+        sh_git(&dir, &["config", "pull.ff", "true"]);
+        assert_eq!(git.pull_mode_config().await, Some(PullMode::Merge));
+    }
+
+    /// G-211: with `pull.rebase=merges` a pull keeps the local merge commit
+    /// (a plain `--rebase` flattened it), and the UI still reads "rebase".
+    #[tokio::test]
+    async fn pull_rebase_merges_keeps_local_merge_commits() {
+        let (_tmp, dir, seed) = clone_with_origin();
+        write(&seed, "up.txt", "upstream\n");
+        sh_git(&seed, &["add", "."]);
+        sh_git(&seed, &["commit", "-m", "upstream work"]);
+        sh_git(&seed, &["push", "origin", "main"]);
+        sh_git(&dir, &["checkout", "-q", "-b", "side"]);
+        write(&dir, "side.txt", "side\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "side"]);
+        sh_git(&dir, &["checkout", "-q", "main"]);
+        write(&dir, "main.txt", "main\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "main"]);
+        sh_git(
+            &dir,
+            &["merge", "--no-ff", "-q", "-m", "merge side", "side"],
+        );
+        sh_git(&dir, &["config", "pull.rebase", "merges"]);
+        let git = LocalGit::new(&dir);
+        let mode = git.pull_mode_default().await;
+        assert_eq!(serde_json::to_value(mode).unwrap(), "rebase");
+        git.pull_outcome_mode(None, mode).await.unwrap();
+        let merges = git
+            .run(&["rev-list", "--merges", "--count", "origin/main..HEAD"])
+            .await
+            .unwrap();
+        assert_eq!(merges.trim(), "1", "the local merge commit survives");
+        assert!(dir.join("up.txt").exists());
+    }
+
+    /// G-213: a rebasing pull keeps the old tip, and resetting to it undoes
+    /// the pull exactly (HEAD and tree).
+    #[tokio::test]
+    async fn rebasing_pull_can_be_undone_from_the_kept_tip() {
+        let (_tmp, dir, seed) = clone_with_origin();
+        write(&seed, "up.txt", "upstream\n");
+        sh_git(&seed, &["add", "."]);
+        sh_git(&seed, &["commit", "-m", "upstream work"]);
+        sh_git(&seed, &["push", "origin", "main"]);
+        write(&dir, "mine.txt", "mine\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "local work"]);
+        let git = LocalGit::new(&dir);
+        let before = git.rev_parse("HEAD").await.unwrap();
+        git.pull_outcome_mode(None, PullMode::Rebase).await.unwrap();
+        assert_ne!(git.rev_parse("HEAD").await.unwrap(), before);
+        let kept = git
+            .run(&[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/otto/recovery/pull-rebase/",
+            ])
+            .await
+            .unwrap();
+        assert_eq!(kept.trim(), before);
+        git.reset_to(kept.trim(), "hard", None, None).await.unwrap();
+        assert_eq!(git.rev_parse("HEAD").await.unwrap(), before);
+        assert!(!dir.join("up.txt").exists() && dir.join("mine.txt").exists());
     }
 
     /// `--ff-only` on a DIVERGED branch is the caller's choice of mode failing,
@@ -840,6 +1156,120 @@ mod tests {
         assert_eq!(remotes[0].fetch_url, "git@example.com:otto/x.git");
     }
 
+    /// G-206: a rename carries the tracking branches' `branch.*.remote`, and a
+    /// push URL is set apart from the fetch URL.
+    #[tokio::test]
+    async fn remote_rename_moves_tracking_config_and_push_url_is_separate() {
+        let (_tmp, dir) = repo();
+        sh_git(
+            &dir,
+            &["remote", "add", "origin", "https://example.com/otto/x.git"],
+        );
+        sh_git(&dir, &["config", "branch.main.remote", "origin"]);
+        sh_git(&dir, &["config", "branch.main.merge", "refs/heads/main"]);
+        let git = LocalGit::new(&dir);
+        let remotes = git.remote_rename("origin", "upstream").await.unwrap();
+        assert_eq!(remotes[0].name, "upstream");
+        let cfg = git.run(&["config", "branch.main.remote"]).await.unwrap();
+        assert_eq!(cfg.trim(), "upstream");
+        let remotes = git
+            .remote_op(
+                RemoteOp::SetPushUrl,
+                "upstream",
+                Some("git@example.com:me/x.git"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remotes[0].fetch_url, "https://example.com/otto/x.git");
+        assert_eq!(remotes[0].push_url, "git@example.com:me/x.git");
+        assert!(matches!(
+            git.remote_rename("upstream", "-x").await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            git.remote_op(RemoteOp::Rename, "upstream", None).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    /// G-207: Test connection names what went wrong, from a fixture HTTP
+    /// server answering 404 or 401 (no credential helper, no prompt).
+    #[tokio::test]
+    async fn remote_check_reports_not_found_and_auth_required() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_tmp, dir) = repo();
+        sh_git(&dir, &["config", "credential.helper", ""]);
+        let git = LocalGit::new(&dir);
+        for (status, want) in [("404 Not Found", "not_found"), ("401 Unauthorized", "auth")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(reply.as_bytes()).await;
+                }
+            });
+            let url = format!("http://127.0.0.1:{port}/otto/x.git");
+            let r = git.remote_check(&url).await.unwrap();
+            server.abort();
+            assert_eq!(r.result, want, "{status}: {r:?}");
+        }
+        assert!(matches!(
+            git.remote_check("file:///etc").await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(classify_remote_check(true, ""), "reachable");
+        assert_eq!(
+            classify_remote_check(
+                false,
+                "fatal: unable to access 'https://x/': Could not resolve host: x"
+            ),
+            "unreachable"
+        );
+    }
+
+    /// G-207: Test connection takes clone's URL rules (no local path, file,
+    /// ext or fd transport, nothing option-like), and the repo's own
+    /// `insteadOf` cannot rewrite the typed URL onto a local transport.
+    #[tokio::test]
+    async fn remote_check_refuses_local_transports_and_options() {
+        let (tmp, dir) = repo();
+        let git = LocalGit::new(&dir);
+        for bad in [
+            "ext::sh -c touch% /tmp/pwn",
+            "ext::true",
+            "fd::17",
+            "/etc",
+            "../repo",
+            "--upload-pack=touch /tmp/pwn",
+            "-oProxyCommand=x",
+        ] {
+            assert!(
+                matches!(git.remote_check(bad).await, Err(Error::Invalid(_))),
+                "{bad}"
+            );
+        }
+        sh_git(tmp.path(), &["init", "-q", "--bare", "x.git"]);
+        let base = format!("{}/", tmp.path().display());
+        sh_git(
+            &dir,
+            &[
+                "config",
+                &format!("url.{base}.insteadOf"),
+                "https://example.invalid/",
+            ],
+        );
+        let r = git
+            .remote_check("https://example.invalid/x.git")
+            .await
+            .unwrap();
+        assert_ne!(r.result, "reachable", "{r:?}");
+    }
+
     /// `remote -v` is parsed into one row per remote, and a credentialed URL is
     /// never echoed back to the client.
     #[tokio::test]
@@ -913,6 +1343,114 @@ mod tests {
                 .is_err(),
             "sign:None must not silently disable signing"
         );
+    }
+
+    /// G-257: work auto-stashed for a merge that stopped on conflicts comes
+    /// back after merge/commit, and after merge/abort.
+    #[tokio::test]
+    async fn parked_autostash_returns_after_commit_and_after_abort() {
+        for abort in [false, true] {
+            let (_tmp, dir) = repo();
+            write(&dir, "notes.txt", "base\n");
+            sh_git(&dir, &["add", "notes.txt"]);
+            sh_git(&dir, &["commit", "-qm", "notes"]);
+            sh_git(&dir, &["checkout", "-q", "-b", "feat"]);
+            write(&dir, "a.txt", "feat\n");
+            sh_git(&dir, &["commit", "-qam", "feat"]);
+            sh_git(&dir, &["checkout", "-q", "-"]);
+            write(&dir, "a.txt", "main\n");
+            sh_git(&dir, &["commit", "-qam", "main"]);
+            write(&dir, "notes.txt", "my work\n");
+            let git = LocalGit::new(&dir);
+            let target = git.current_branch().await.unwrap();
+            let r = git
+                .merge_branch("feat", &target, LocalMergeStrategy::MergeCommit, true)
+                .await
+                .unwrap();
+            assert_eq!(r.status, "conflicts");
+            let parked = std::fs::read_to_string(dir.join("notes.txt")).unwrap();
+            assert_eq!(parked, "base\n", "parked while conflicted");
+            if abort {
+                git.merge_abort().await.unwrap();
+            } else {
+                write(&dir, "a.txt", "both\n");
+                sh_git(&dir, &["add", "a.txt"]);
+                let done = git.merge_commit(None).await.unwrap();
+                assert!(done.note.is_some_and(|n| n.contains("restored")));
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
+                "my work\n",
+                "abort={abort}"
+            );
+        }
+    }
+
+    /// G-256: the rebase preview predicts the conflict the rebase then hits,
+    /// and a clean replay predicts none.
+    #[tokio::test]
+    async fn rebase_preview_predicts_conflicts() {
+        let (_tmp, dir) = repo();
+        sh_git(&dir, &["checkout", "-q", "-b", "feat"]);
+        write(&dir, "a.txt", "feat\n");
+        sh_git(&dir, &["commit", "-qam", "feat"]);
+        sh_git(&dir, &["checkout", "-q", "-b", "clean", "HEAD~1"]);
+        write(&dir, "c.txt", "c\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-qm", "clean"]);
+        sh_git(&dir, &["checkout", "-q", "-b", "other", "HEAD~1"]);
+        write(&dir, "a.txt", "other\n");
+        sh_git(&dir, &["commit", "-qam", "other"]);
+        let git = LocalGit::new(&dir);
+        let clean = git.rebase_preview("clean").await.unwrap();
+        assert!(clean.conflicted_files.is_empty() && clean.unknown.is_none());
+        let p = git.rebase_preview("feat").await.unwrap();
+        assert_eq!(p.conflicted_files, vec!["a.txt".to_string()]);
+        git.rebase("feat", false).await.unwrap();
+        assert_eq!(
+            git.op_in_progress().await,
+            Some("rebase"),
+            "it did conflict"
+        );
+    }
+
+    /// G-143: commit-config carries commit.template's text without its hints.
+    #[tokio::test]
+    async fn commit_config_reads_the_commit_template() {
+        let (_tmp, dir) = repo();
+        let git = LocalGit::new(&dir);
+        assert_eq!(git.commit_config().await.template, None);
+        write(
+            &dir,
+            ".gitmessage",
+            "feat: \n\n# Why this change?\nRefs: \n",
+        );
+        sh_git(&dir, &["config", "commit.template", ".gitmessage"]);
+        assert_eq!(
+            git.commit_config().await.template.as_deref(),
+            Some("feat: \n\nRefs:")
+        );
+    }
+
+    /// G-140: commit-config says who commits, and set_identity writes it to
+    /// this repository only.
+    #[tokio::test]
+    async fn commit_identity_reads_and_sets_per_repository() {
+        let (_tmp, dir) = repo();
+        let git = LocalGit::new(&dir);
+        sh_git(&dir, &["config", "--local", "--unset", "user.name"]);
+        sh_git(&dir, &["config", "--local", "--unset", "user.email"]);
+        git.set_identity("Grace Hopper", "grace@example.invalid")
+            .await
+            .unwrap();
+        let cfg = git.commit_config().await;
+        assert_eq!(cfg.user_name.as_deref(), Some("Grace Hopper"));
+        assert_eq!(cfg.user_email.as_deref(), Some("grace@example.invalid"));
+        let local = git.run(&["config", "--local", "user.email"]).await.unwrap();
+        assert_eq!(local.trim(), "grace@example.invalid");
+        for bad in ["", "-x", "a\nb", "Eve <e@x>"] {
+            assert!(git.set_identity(bad, "e@x").await.is_err(), "{bad:?}");
+        }
     }
 
     /// `commit-config` reports what the repo asks for, and unset keys are None

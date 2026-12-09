@@ -316,12 +316,50 @@ impl otto_aws::AwsCtx for ServerCtx {
     }
 }
 
+#[async_trait::async_trait]
 impl otto_flows::FlowsCtx for ServerCtx {
     fn flows(&self) -> &Arc<otto_flows::FlowsService> {
         &self.flows
     }
     fn roles(&self) -> &Arc<dyn RoleChecker> {
         &self.roles
+    }
+    fn git(&self) -> Option<&dyn otto_git::GitCtx> {
+        Some(self)
+    }
+    async fn run_api_check(
+        &self,
+        user: &otto_core::domain::User,
+        wid: &otto_core::Id,
+        flow_run: &otto_core::Id,
+        collection: &str,
+        automation: &str,
+        automation_id: Option<&otto_core::Id>,
+        requests: &[otto_core::api::ApiPlannedRequest],
+        base_url: &str,
+    ) -> otto_core::Result<otto_core::api::ApiAutomationRun> {
+        use otto_apiclient::engine::{run_planned, ApiClientCtx};
+        use otto_core::domain::{Capability, Feature};
+        // The run writes a collection, requests and an automation.
+        let grants = otto_state::GrantsRepo::new(self.pool.clone());
+        if grants.capability_of(user, Feature::ApiClient).await? < Capability::Edit {
+            return Err(otto_core::Error::Forbidden(
+                "API Client edit access is required to run an api check".into(),
+            ));
+        }
+        let (ctx, actor) = (self.clone_arc(), &user.id);
+        Ok(run_planned(
+            ctx,
+            wid,
+            actor,
+            flow_run,
+            collection,
+            automation,
+            automation_id,
+            requests,
+            base_url,
+        )
+        .await?)
     }
 }
 

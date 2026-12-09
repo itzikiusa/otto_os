@@ -45,20 +45,22 @@ export type FieldKind = 'number' | 'bool' | 'text';
 export function fieldKind(dataType: string): FieldKind {
   const t = dataType.trim().toLowerCase().replace(/^(nullable|lowcardinality)\((.*)\)$/, '$2');
   if (/^(bool|boolean)$/.test(t) || /^tinyint\(1\)(\s+unsigned)?$/.test(t)) return 'bool';
+  // Arrays, ranges and ClickHouse containers hold `{1,2}` / `[1,2]`, not a number (C-278).
+  if (/(\[\]|range)$/.test(t) || /^(array|map|tuple|nested)\(/.test(t)) return 'text';
   if (/(^|[^a-z])u?(tiny|small|medium|big)?int(eger|[0-9]*)?([^a-z]|$)/.test(t)) return 'number';
   if (/^(serial|bigserial|smallserial)$/.test(t)) return 'number';
   if (/^(decimal|numeric|float|double|real|money|dec)\b|^float\d+|^decimal\d+|^double precision/.test(t)) return 'number';
   return 'text';
 }
 
-function isGenerated(c: DbColumnDef): boolean {
+export function isGenerated(c: DbColumnDef): boolean {
   const extra = (c.extra ?? '').toUpperCase();
   if (/\b(VIRTUAL|STORED) GENERATED\b/.test(extra)) return true;
   return /^(MATERIALIZED|ALIAS)\b/i.test((c.default ?? '').trim());
 }
 
-function isAuto(c: DbColumnDef): boolean {
-  if (/auto_increment/i.test(c.extra ?? '')) return true;
+export function isAuto(c: DbColumnDef): boolean {
+  if (/auto_increment|\bidentity\b/i.test(c.extra ?? '')) return true;
   const d = (c.default ?? '').trim();
   return /^nextval\(/i.test(d) || /^(bigserial|serial|smallserial)$/i.test(c.data_type.trim());
 }

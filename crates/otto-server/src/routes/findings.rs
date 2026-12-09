@@ -721,6 +721,15 @@ fn spawn_regression_watcher(
     });
 }
 
+/// Fix and Regression test share the finding's worktree and the fix watcher counts
+/// any commit there as the fix: neither starts while the fix agent is live (G-440).
+fn refuse_while_fixing(fix_session: Option<&Id>, is_live: impl Fn(&Id) -> bool) -> ApiResult<()> {
+    if fix_session.is_some_and(is_live) {
+        return Err(ApiError(Error::Conflict("a fix is running".into())));
+    }
+    Ok(())
+}
+
 /// `POST /findings/{id}/fix` — accept the finding + spawn a fix agent in an
 /// isolated worktree. Returns immediately with the session id; the watcher stamps
 /// `fixed` + `linked_commit` when the agent commits.
@@ -730,6 +739,7 @@ async fn fix(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<FindingActionResp>> {
     let cur = load_for_role(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    refuse_while_fixing(cur.fix_session_id.as_ref(), |s| ctx.manager.is_live(s))?;
     let who = actor_label(&user);
     // Accept it (we've decided it's a real issue to fix).
     let f = if matches!(cur.status, FindingStatus::Open | FindingStatus::Accepted) {
@@ -742,7 +752,8 @@ async fn fix(
     };
     let repo = ctx.git_store.get_repo(&f.repo_id).await.map_err(ApiError)?;
     let provider = finding_agent_provider(&ctx, &f.workspace_id).await;
-    let session_id = match finding_agent::provision_worktree(&repo.path, &f.id).await {
+    let session_id = match finding_agent::provision_worktree(&ctx.data_dir, &repo.path, &f.id).await
+    {
         Ok((wt, base)) => {
             let sid = finding_agent::spawn_session(
                 &ctx,
@@ -832,27 +843,27 @@ async fn verify(
     let provider = finding_agent_provider(&ctx, &cur.workspace_id).await;
     // Spawn an openable verify agent (best-effort) for the user to watch. The
     // worktree is the finding's fix branch — where the linked test must run.
-    let (session_id, worktree) = match finding_agent::provision_worktree(&repo.path, &cur.id).await
-    {
-        Ok((wt, _)) => {
-            let sid = finding_agent::spawn_session(
-                &ctx,
-                &cur.workspace_id,
-                &user.id,
-                &provider,
-                &wt,
-                &cur.id,
-                "verify",
-                verify_prompt(&cur),
-            )
-            .await;
-            (sid, Some(wt))
-        }
-        Err(e) => {
-            tracing::warn!("verify worktree provision failed: {e}");
-            (None, None)
-        }
-    };
+    let (session_id, worktree) =
+        match finding_agent::provision_worktree(&ctx.data_dir, &repo.path, &cur.id).await {
+            Ok((wt, _)) => {
+                let sid = finding_agent::spawn_session(
+                    &ctx,
+                    &cur.workspace_id,
+                    &user.id,
+                    &provider,
+                    &wt,
+                    &cur.id,
+                    "verify",
+                    verify_prompt(&cur),
+                )
+                .await;
+                (sid, Some(wt))
+            }
+            Err(e) => {
+                tracing::warn!("verify worktree provision failed: {e}");
+                (None, None)
+            }
+        };
     let _ = ctx.events.send(Event::FindingActionStarted {
         workspace_id: cur.workspace_id.clone(),
         review_id: cur.review_id.clone(),
@@ -935,6 +946,7 @@ async fn regression_test(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<FindingActionResp>> {
     let cur = load_for_role(&ctx, &user, &id, WorkspaceRole::Editor).await?;
+    refuse_while_fixing(cur.fix_session_id.as_ref(), |s| ctx.manager.is_live(s))?;
     let who = actor_label(&user);
     let repo = ctx
         .git_store
@@ -942,7 +954,9 @@ async fn regression_test(
         .await
         .map_err(ApiError)?;
     let provider = finding_agent_provider(&ctx, &cur.workspace_id).await;
-    let session_id = match finding_agent::provision_worktree(&repo.path, &cur.id).await {
+    let session_id = match finding_agent::provision_worktree(&ctx.data_dir, &repo.path, &cur.id)
+        .await
+    {
         Ok((wt, _)) => {
             let before = finding_agent::list_test_files_async(std::path::PathBuf::from(&wt)).await;
             let sid = finding_agent::spawn_session(
@@ -1231,6 +1245,16 @@ async fn e2e_seed(
 #[cfg(test)]
 mod tests {
     use super::JiraCreateClaim;
+
+    /// G-440: Fix and Regression test wait while the fix session is live.
+    #[test]
+    fn a_live_fix_session_blocks_the_next_action() {
+        use super::refuse_while_fixing;
+        let s: otto_core::Id = "s-1".into();
+        assert!(refuse_while_fixing(Some(&s), |_| true).is_err());
+        assert!(refuse_while_fixing(Some(&s), |_| false).is_ok());
+        assert!(refuse_while_fixing(None, |_| true).is_ok());
+    }
 
     #[test]
     fn jira_create_claim_is_exclusive_until_dropped() {

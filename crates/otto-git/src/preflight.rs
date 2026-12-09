@@ -19,8 +19,9 @@ use crate::local::{GitCmd, LocalGit, SpawnClass};
 
 /// Blobs strictly larger than 5 MiB trigger a `large_blobs` preflight warning.
 pub const LARGE_BLOB_THRESHOLD_BYTES: u64 = 5 * 1024 * 1024;
-/// Maximum outgoing commits inspected in a single preflight call.
-const MAX_COMMITS_SCANNED: usize = 64;
+/// Maximum outgoing commits inspected in a single preflight call; a longer
+/// push reports `incomplete` (and not `ok`) instead of passing unscanned.
+const MAX_COMMITS_SCANNED: usize = 1000;
 /// Maximum findings emitted per category to keep responses bounded.
 const MAX_FINDINGS_PER_BUCKET: usize = 50;
 
@@ -54,6 +55,9 @@ pub struct PushPreflightResp {
     pub secrets: Vec<PreflightFinding>,
     pub control_paths: Vec<PreflightFinding>,
     pub large_blobs: Vec<PreflightFinding>,
+    /// Some outgoing commits or blob sizes could not be checked (G-010).
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 impl PushPreflightResp {
@@ -64,6 +68,7 @@ impl PushPreflightResp {
             secrets: Vec::new(),
             control_paths: Vec::new(),
             large_blobs: Vec::new(),
+            incomplete: false,
         }
     }
 }
@@ -239,6 +244,21 @@ pub fn scan_patch_for_secrets(
     }
 }
 
+/// Changed files on disk over [`LARGE_BLOB_THRESHOLD_BYTES`], path → bytes
+/// (G-096): the status warns while they can still be left out of a commit.
+pub(crate) fn large_files(
+    root: &std::path::Path,
+    paths: &[String],
+) -> std::collections::BTreeMap<String, u64> {
+    paths
+        .iter()
+        .filter_map(|p| {
+            let m = std::fs::symlink_metadata(root.join(p)).ok()?;
+            (m.is_file() && m.len() > LARGE_BLOB_THRESHOLD_BYTES).then(|| (p.clone(), m.len()))
+        })
+        .collect()
+}
+
 fn format_mib(bytes: u64) -> String {
     let mib = (bytes as f64) / (1024.0 * 1024.0);
     format!("{mib:.1} MiB (> 5 MiB)")
@@ -295,16 +315,16 @@ impl LocalGit {
             self.run_raw_class(&list_args, &[], SpawnClass::LocalRead),
         );
         let (count_ok, count_out, _, _) = count_res?;
-        let commits_ahead = if count_ok {
-            count_out.trim().parse::<usize>().unwrap_or(0)
-        } else {
-            0
-        };
-        if commits_ahead == 0 {
-            return Ok(PushPreflightResp::empty());
-        }
         let (list_ok, list_out, _, _) = list_res?;
-        if !list_ok {
+        if !count_ok || !list_ok {
+            return Ok(PushPreflightResp {
+                ok: false,
+                incomplete: true,
+                ..PushPreflightResp::empty()
+            });
+        }
+        let commits_ahead = count_out.trim().parse::<usize>().unwrap_or(0);
+        if commits_ahead == 0 {
             return Ok(PushPreflightResp::empty());
         }
         let commits: Vec<String> = list_out
@@ -321,6 +341,7 @@ impl LocalGit {
         // `diff-tree --stdin` prints each commit's sha ahead of its entries,
         // and `git show` over every commit starts each patch with a `\x1e`
         // line, which no diff line can start with.
+        let mut incomplete = commits_ahead > commits.len();
         let revs: String = commits.iter().map(|s| format!("{s}\n")).collect();
         let raw_cmd = GitCmd::read(&["diff-tree", "--stdin", "--root", "-r", "--raw", "-z"]);
         // `--no-show-signature`: a user's `log.showSignature=true` prints the
@@ -432,6 +453,8 @@ impl LocalGit {
             let sizes = self
                 .batch_blob_sizes(blob_candidates.iter().map(|(oid, _, _)| oid.as_str()))
                 .await;
+            incomplete |= sizes.is_none();
+            let sizes = sizes.unwrap_or_default();
             for (oid, path, short) in blob_candidates {
                 if large_blobs.len() >= MAX_FINDINGS_PER_BUCKET {
                     break;
@@ -451,24 +474,82 @@ impl LocalGit {
             }
         }
 
-        let ok = secrets.is_empty() && control_paths.is_empty() && large_blobs.is_empty();
+        let ok =
+            !incomplete && secrets.is_empty() && control_paths.is_empty() && large_blobs.is_empty();
         Ok(PushPreflightResp {
             ok,
             commits_ahead,
             secrets,
             control_paths,
             large_blobs,
+            incomplete,
         })
+    }
+
+    /// Potential secrets on the staged side, checked before a commit (G-007).
+    pub async fn refuse_staged_secrets(&self) -> Result<()> {
+        let patch = self
+            .run_read(&[
+                "diff",
+                "--cached",
+                "--unified=0",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ])
+            .await?;
+        let (mut found, mut seen) = (Vec::new(), HashSet::new());
+        scan_patch_for_secrets(&patch, None, &mut found, &mut seen);
+        if found.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = found
+            .iter()
+            .take(5)
+            .map(|f| format!("{}:{}", f.path, f.line.unwrap_or(0)))
+            .collect();
+        Err(Error::Conflict(format!(
+            "commit refused: {} potential secret(s) in the staged changes ({}) — unstage them, or commit anyway",
+            found.len(),
+            list.join(", ")
+        )))
+    }
+
+    /// The binding half of the check (G-009): refuse a push whose outgoing
+    /// commits carry a potential secret. Agents and automation always pass
+    /// through it; a person's push skips it only after the confirm listed the
+    /// findings (`preflight_ack`).
+    pub async fn refuse_secret_push(&self, branch: Option<&str>) -> Result<()> {
+        let req = PushPreflightReq {
+            branch: branch.map(str::to_string),
+            ..Default::default()
+        };
+        let found = self.push_preflight(&req).await?.secrets;
+        if found.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = found
+            .iter()
+            .take(5)
+            .map(|f| format!("{}:{}", f.path, f.line.unwrap_or(0)))
+            .collect();
+        Err(Error::Conflict(format!(
+            "push refused: the safety check found {} potential secret(s) in the outgoing commits ({}) — remove them from the commits, or push from the Git page and choose Push anyway",
+            found.len(),
+            list.join(", ")
+        )))
     }
 
     async fn batch_blob_sizes<'a>(
         &self,
         oids: impl Iterator<Item = &'a str>,
-    ) -> HashMap<String, u64> {
+    ) -> Option<HashMap<String, u64>> {
         use tokio::io::AsyncWriteExt;
         let input: String = oids.map(|o| format!("{o}\n")).collect();
         if input.is_empty() {
-            return HashMap::new();
+            return Some(HashMap::new());
         }
         let mut cmd = crate::hardened_command();
         cmd.arg("-C")
@@ -482,7 +563,7 @@ impl LocalGit {
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
         let Ok(mut child) = cmd.spawn() else {
-            return HashMap::new();
+            return None;
         };
         if let Some(mut stdin) = child.stdin.take() {
             let bytes = input.into_bytes();
@@ -495,10 +576,10 @@ impl LocalGit {
             tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
                 .await
         else {
-            return HashMap::new();
+            return None;
         };
         if !out.status.success() {
-            return HashMap::new();
+            return None;
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
         let mut sizes = HashMap::new();
@@ -513,7 +594,7 @@ impl LocalGit {
                 }
             }
         }
-        sizes
+        Some(sizes)
     }
 }
 
@@ -761,5 +842,95 @@ mod tests {
         assert_eq!(mixed.commits_ahead, 5);
         assert_eq!(mixed.secrets.len(), 1, "{mixed:?}");
         assert_eq!(mixed.secrets[0].path, "a.txt");
+    }
+
+    fn pushed_fixture(td: &Path) -> std::path::PathBuf {
+        let bare = td.join("remote.git");
+        let work = td.join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(&work, &["init", "-b", "main"]);
+        run_git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(work.join("README.md"), "# demo\n").unwrap();
+        run_git(&work, &["add", "README.md"]);
+        run_git(&work, &["commit", "-m", "initial"]);
+        run_git(&work, &["push", "-u", "origin", "main"]);
+        work
+    }
+
+    /// Append `n` commits on main with one `git fast-import`; the first adds
+    /// `first_file` with `first_body`.
+    fn fast_commits(work: &Path, n: usize, first_file: &str, first_body: &str) {
+        let mut s = String::new();
+        for i in 0..n {
+            let (path, body) = if i == 0 {
+                (first_file.to_string(), first_body.to_string())
+            } else {
+                (format!("f{i}.txt"), format!("{i}\n"))
+            };
+            let from = if i == 0 {
+                "from refs/heads/main^0\n"
+            } else {
+                ""
+            };
+            s.push_str(&format!(
+                "commit refs/heads/main\ncommitter T <t@e> 1700000000 +0000\ndata 2\nc\n{from}M 100644 inline {path}\ndata {}\n{body}\n",
+                body.len()
+            ));
+        }
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(work)
+            .args(["fast-import", "--quiet", "--force"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+        run_git(work, &["reset", "-q", "--hard", "main"]);
+    }
+
+    /// G-010: a secret in the oldest of 70 outgoing commits is found (the
+    /// 64-commit cap passed it as ok), and a push longer than the cap says
+    /// `incomplete` and is not ok.
+    #[tokio::test]
+    async fn push_preflight_scans_long_pushes_and_never_passes_unscanned_commits() {
+        let td = tempfile::tempdir().unwrap();
+        let work = pushed_fixture(td.path());
+        let tok = format!("ghp_{}", "F".repeat(36));
+        fast_commits(&work, 70, "secret.txt", &format!("token={tok}"));
+        let git = LocalGit::new(&work);
+        let r = git
+            .push_preflight(&PushPreflightReq::default())
+            .await
+            .unwrap();
+        assert_eq!(r.commits_ahead, 70);
+        assert!(!r.ok && !r.incomplete, "{r:?}");
+        assert_eq!(r.secrets.len(), 1, "{r:?}");
+
+        fast_commits(&work, MAX_COMMITS_SCANNED, "x.txt", "x");
+        let r = git
+            .push_preflight(&PushPreflightReq::default())
+            .await
+            .unwrap();
+        assert_eq!(r.commits_ahead, 70 + MAX_COMMITS_SCANNED);
+        assert!(r.incomplete && !r.ok, "{r:?}");
+    }
+
+    /// G-010: a size check that could not run is "unknown", not "no large blobs".
+    #[tokio::test]
+    async fn failed_blob_size_check_is_none_not_empty() {
+        let td = tempfile::tempdir().unwrap();
+        let git = LocalGit::new(td.path().join("missing"));
+        assert!(git
+            .batch_blob_sizes(["0".repeat(40).as_str()].into_iter())
+            .await
+            .is_none());
+        assert_eq!(
+            git.batch_blob_sizes(std::iter::empty()).await,
+            Some(HashMap::new())
+        );
     }
 }

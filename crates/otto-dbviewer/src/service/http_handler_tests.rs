@@ -1,0 +1,314 @@
+//! Router-level tests of the database HTTP handlers (C-730): requests go
+//! through `http::api_router` over a real socket to a service whose Postgres
+//! driver is a stub, so the handler logic itself runs — NDJSON export
+//! progress, the no-clobber answer, finishing the file after the client went
+//! away, and the query-status lifecycle — not only the policy snapshot.
+
+use super::*;
+use otto_core::auth::{AuthUser, BoxFuture, RoleChecker};
+use otto_core::domain::{ConnectionKind, Environment, User, WorkspaceRole};
+use serde_json::json;
+
+struct NoSecrets;
+impl SecretStore for NoSecrets {
+    fn put(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn get(&self, _: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn delete(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Answers runs at once (a statement naming `slow` takes 1 s); an export to a path takes `EXPORT_MS` and then writes
+/// `id\n1\n`, so a test can act while it is still running.
+struct Stub;
+const EXPORT_MS: u64 = 1500;
+
+#[async_trait::async_trait]
+impl Driver for Stub {
+    fn engine(&self) -> Engine {
+        Engine::Postgres
+    }
+    fn capabilities(&self) -> Capabilities {
+        crate::drivers::postgres::PostgresDriver::default().capabilities()
+    }
+    async fn test(&self, _: &ResolvedConfig) -> Result<TestResult> {
+        unreachable!()
+    }
+    async fn schema_root(&self, _: &ResolvedConfig) -> Result<Vec<SchemaNode>> {
+        unreachable!()
+    }
+    async fn schema_graph_bulk(
+        &self,
+        _: &ResolvedConfig,
+        schema: &str,
+        _: usize,
+    ) -> Result<Option<crate::types::SchemaGraph>> {
+        Ok(Some(crate::types::SchemaGraph {
+            schema: schema.into(),
+            tables: vec![crate::types::GraphTable {
+                id: format!("db:{schema}/table:orders"),
+                schema: schema.into(),
+                name: "orders".into(),
+                kind: crate::types::NodeKind::Table,
+                columns: vec![],
+            }],
+            edges: vec![],
+            relationships: true,
+            truncated: false,
+        }))
+    }
+    async fn schema_children(
+        &self,
+        _: &ResolvedConfig,
+        _: &NodePath,
+        _: Option<&str>,
+    ) -> Result<Vec<SchemaNode>> {
+        unreachable!()
+    }
+    async fn object_detail(&self, _: &ResolvedConfig, _: &NodePath) -> Result<ObjectDetail> {
+        unreachable!()
+    }
+    async fn run(&self, _: &ResolvedConfig, req: &QueryRequest) -> Result<QueryResult> {
+        if req.statement.contains("slow") {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        Ok(QueryResult::empty())
+    }
+    async fn completion(
+        &self,
+        _: &ResolvedConfig,
+        _: &CompletionContext,
+    ) -> Result<CompletionResponse> {
+        unreachable!()
+    }
+    async fn export_to_path(
+        &self,
+        _: &ResolvedConfig,
+        _: &str,
+        _: Option<&str>,
+        _: crate::export::ExportFormat,
+        _: Option<usize>,
+        dest: &std::path::Path,
+    ) -> Result<crate::export::ExportCounts> {
+        tokio::time::sleep(Duration::from_millis(EXPORT_MS)).await;
+        tokio::fs::write(dest, "id\n1\n").await.unwrap();
+        Ok(crate::export::ExportCounts { rows: 1, bytes: 5 })
+    }
+}
+
+struct AllowAll;
+impl RoleChecker for AllowAll {
+    fn check<'a>(&'a self, _: &'a User, _: &'a Id, _: WorkspaceRole) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct Ctx {
+    db: Arc<DbViewerService>,
+    roles: Arc<dyn RoleChecker>,
+}
+impl crate::http::DbViewerCtx for Ctx {
+    fn db(&self) -> &Arc<DbViewerService> {
+        &self.db
+    }
+    fn roles(&self) -> &Arc<dyn RoleChecker> {
+        &self.roles
+    }
+}
+
+/// Serves the router on a loopback port as a root user (global connection,
+/// Legacy policy) and returns the base URL of the connection's routes.
+async fn serve() -> String {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    otto_state::migrator().run(&pool).await.unwrap();
+    let user = otto_state::UsersRepo::new(pool.clone())
+        .create("http", "", "Http", true)
+        .await
+        .unwrap();
+    let conns = ConnectionsRepo::new(pool.clone());
+    let conn = conns
+        .create(otto_state::NewConnection {
+            workspace_id: None,
+            name: "pg".into(),
+            kind: ConnectionKind::Postgres,
+            params: json!({"host":"127.0.0.1","port":1}),
+            secret_ref: None,
+            first_command: None,
+            section_id: None,
+            environment: Environment::Dev,
+            read_only: false,
+            created_by: user.id.clone(),
+        })
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM resource_access_policies WHERE resource_id = ?")
+        .bind(&conn.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut service = DbViewerService::new(conns, Arc::new(NoSecrets), DbExplorerRepo::new(pool));
+    service
+        .registry
+        .set_for_test(Engine::Postgres, Arc::new(Stub));
+    let ctx = Arc::new(Ctx {
+        db: Arc::new(service),
+        roles: Arc::new(AllowAll),
+    });
+    let app = crate::http::api_router(ctx).layer(axum::Extension(AuthUser(user)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/connections/{}/db", conn.id)
+}
+
+fn lines(body: &str) -> Vec<Value> {
+    body.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn export_to_path_streams_progress_then_done() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out.csv");
+    let body = reqwest::Client::new()
+        .post(format!("{base}/export-to-path"))
+        .json(&json!({"statement": "SELECT 1", "format": "csv", "local_path": dest}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let lines = lines(&body);
+    let (done, progress) = lines.split_last().unwrap();
+    assert!(
+        !progress.is_empty() && progress.iter().all(|l| l["bytes"].is_u64()),
+        "{body}"
+    );
+    assert_eq!(done["done"], json!(true), "{body}");
+    assert_eq!(done["rows"], json!(1));
+    assert_eq!(done["local_path"], json!(dest.to_string_lossy()));
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "id\n1\n");
+}
+
+#[tokio::test]
+async fn export_to_path_without_overwrite_keeps_an_existing_file() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out.csv");
+    std::fs::write(&dest, "mine").unwrap();
+    let body = reqwest::Client::new()
+        .post(format!("{base}/export-to-path"))
+        .json(&json!({"statement": "SELECT 1", "format": "csv", "local_path": dest, "overwrite": false}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let lines = lines(&body);
+    assert_eq!(lines.len(), 1, "{body}");
+    assert!(
+        lines[0]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("file_exists:"),
+        "{body}"
+    );
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "mine");
+}
+
+#[tokio::test]
+async fn export_to_path_finishes_the_file_after_the_client_goes_away() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out.csv");
+    let response = reqwest::Client::new()
+        .post(format!("{base}/export-to-path"))
+        .json(&json!({"statement": "SELECT 1", "format": "csv", "local_path": dest}))
+        .send()
+        .await
+        .unwrap();
+    drop(response); // the browser tab closed before the export finished
+    for _ in 0..50 {
+        if std::fs::read_to_string(&dest).is_ok_and(|s| s == "id\n1\n") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the export was abandoned when the client disconnected");
+}
+
+/// C-612: the whole schema in one call; an unknown connection is a 404.
+#[tokio::test]
+async fn schema_context_returns_markdown_for_one_connection() {
+    let base = serve().await;
+    let body: Value = reqwest::get(format!("{base}/schema-context?node=db:public"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        body["markdown"].as_str().unwrap().contains("orders"),
+        "{body}"
+    );
+    let root = base.split("/connections/").next().unwrap();
+    let gone = reqwest::get(format!("{root}/connections/nope/db/schema-context"))
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), reqwest::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn query_status_follows_a_run_the_client_left() {
+    let base = serve().await;
+    let client = reqwest::Client::new();
+    // The tab navigates away 100 ms into a 1 s run: the run goes on and
+    // its outcome is parked for the client to collect.
+    let left = client
+        .post(format!("{base}/query"))
+        .timeout(Duration::from_millis(100))
+        .json(&json!({"statement": "SELECT slow", "query_id": "q1"}))
+        .send()
+        .await;
+    assert!(left.is_err());
+    let status = |id: &'static str| {
+        let client = client.clone();
+        let url = format!("{base}/query-status");
+        async move {
+            client
+                .post(url)
+                .json(&json!({ "query_id": id }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let running = status("q1").await;
+    assert_eq!(running["status"], json!("running"), "{running}");
+    let mut done = running;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        done = status("q1").await;
+        if done["status"] != json!("running") {
+            break;
+        }
+    }
+    assert_eq!(done["status"], json!("done"), "{done}");
+    let unknown = status("nope").await;
+    assert_eq!(unknown["status"], json!("unknown"), "{unknown}");
+}

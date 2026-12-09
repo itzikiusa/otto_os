@@ -6,10 +6,14 @@
   // Rendering only — the panel owns the message state, the draft lifecycle
   // (commitComposer.ts) and the commit itself.
   import type { Snippet } from 'svelte';
-  import type { CommitConfig } from '../../../lib/api/types';
+  import type { CommitConfig, CommitInfo } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
-  import { ctxMenu } from '../../../lib/contextmenu.svelte';
+  import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
+  import { askIdentity } from '../../../lib/gitCommit';
+  import { api } from '../../../lib/api/client';
+  import { copyText } from '../../../lib/clipboard';
+  import { announceShown } from '../../../lib/announce.svelte';
 
   interface Props {
     subject: string;
@@ -35,6 +39,11 @@
     /** Where "Commit and push" pushes ("origin/feat/x"); null → no push. */
     pushTo: string | null;
     signCfg: CommitConfig | null;
+    /** The repository (⋯ → commit identity, G-140). */
+    repoId: string;
+    /** The last commit failure in full (a hook's report), until dismissed or the next commit. */
+    commitError?: string | null;
+    ondismisserror?: () => void;
     /** The "couldn't read signing settings" note + its Retry (panel-owned). */
     signError?: Snippet;
     onkey: (e: KeyboardEvent) => void;
@@ -47,8 +56,21 @@
   let {
     subject = $bindable(), body = $bindable(), amend = $bindable(), signOn = $bindable(),
     amendSubject, amendPublished, drafting, draftElapsed, draftable, draftedAt, draftPreview, draftError, committing, canCommit,
-    commitHint, stagedCount, totalCount, pushTo, signCfg, signError, onkey, ondraft, onstopdraft, oncommit, onoptions,
+    commitHint, stagedCount, totalCount, pushTo, signCfg, signError, repoId, commitError = null, ondismisserror, onkey, ondraft, onstopdraft, oncommit, onoptions,
   }: Props = $props();
+  /** An identity saved from ⋯ here, newer than the panel's `signCfg`. */
+  let identity = $state<CommitConfig | null>(null);
+  const who = $derived(identity ?? signCfg);
+  // G-143: an empty composer starts from the repository's commit.template.
+  $effect(() => {
+    const id = repoId;
+    api.get<CommitConfig>(`/repos/${id}/commit-config`).then((c) => {
+      if (id !== repoId || !c.template || subject || body) return;
+      const [first, ...rest] = c.template.split('\n');
+      subject = first;
+      body = rest.join('\n').trim();
+    }).catch(() => {});
+  });
 
   /** git's 50/72 convention: a quiet count from 50, warning past 72. */
   const len = $derived(subject.trim().length);
@@ -69,9 +91,17 @@
           : '',
   );
 
+  /** ⋯ → Recent messages (G-142): your last subjects here, read from the log — nothing stored. */
+  async function recentItems(): Promise<MenuItem[]> {
+    const mine = who?.user_email ? `&author=${encodeURIComponent(who.user_email)}` : '';
+    const log = await api.get<CommitInfo[]>(`/repos/${repoId}/log?limit=30${mine}`).catch(() => [] as CommitInfo[]);
+    return [...new Set(log.map((c) => c.subject.trim()).filter(Boolean))].slice(0, 10).map((s) => ({ label: s, action: () => (subject = s) }));
+  }
+
   async function moreMenu(e: MouseEvent): Promise<void> {
     const target = e.currentTarget as HTMLElement;
     await onoptions?.();
+    const recent = await recentItems(); // after onoptions: `who` names the author
     ctxMenu.showAt(target, [
       { label: 'Amend the last commit', checked: amend, action: () => (amend = !amend) },
       {
@@ -80,6 +110,11 @@
         title: signCfg?.signing_key ? `Sign with ${signCfg.format ?? 'gpg'} key ${signCfg.signing_key}` : undefined,
         action: () => (signOn = !signOn),
       },
+      {
+        label: who?.user_email ? `Committing as ${who.user_name ?? ''} <${who.user_email}>…` : 'Set commit identity…',
+        action: () => void askIdentity(repoId, who).then((c) => { if (c) identity = c; }).catch(() => {}),
+      },
+      { label: 'Recent messages', disabled: recent.length === 0, title: recent.length ? undefined : 'No commits of yours here yet', children: recent },
     ], { align: 'end' });
   }
 </script>
@@ -141,7 +176,7 @@
       ></textarea>
     </div>
     <div class="wc-actions">
-      <button type="button" class="icon-btn wc-more" aria-haspopup="menu" aria-label="Commit options" title="Amend, sign" onclick={(e) => void moreMenu(e)}>
+      <button type="button" class="icon-btn wc-more" aria-haspopup="menu" aria-label="Commit options" title="Amend, sign, recent messages" onclick={(e) => void moreMenu(e)}>
         <Icon name="more" size={16} />
       </button>
       {#if pushTo}
@@ -175,6 +210,18 @@
     </div>
   {/if}
   {@render signError?.()}
+  {#if commitError}
+    <!-- G-138: a refused commit (a hook's lint report, a signing error) stays
+         here, beside the button that failed, until dismissed. -->
+    <div class="wc-fail" data-testid="commit-failure" use:announceShown={{ text: 'Couldn’t commit the changes', assertive: true }}>
+      <div class="wc-fail-head">
+        <Icon name="warning" size={12} /><span>Couldn’t commit the changes</span>
+        <button type="button" class="wc-link" onclick={() => void copyText(commitError ?? '')}>Copy</button>
+        <button type="button" class="icon-btn" aria-label="Dismiss the commit failure" title="Dismiss" onclick={() => ondismisserror?.()}><Icon name="x" size={12} /></button>
+      </div>
+      <pre class="wc-fail-out mono" dir="ltr">{commitError}</pre>
+    </div>
+  {/if}
   {#if commitHint}<span id="wp-commit-hint" class="wp-commit-hint">{commitHint}</span>{/if}
 </div>
 
@@ -294,6 +341,34 @@
     flex-shrink: 0;
     margin-block-start: 2px;
     color: var(--warning);
+  }
+  .wc-fail {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: var(--radius-s);
+    background: var(--danger-soft);
+    color: var(--text);
+    font-size: var(--fs-s);
+  }
+  .wc-fail-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .wc-fail-head span {
+    flex: 1;
+  }
+  .wc-fail-head :global(svg) {
+    color: var(--danger);
+  }
+  .wc-fail-out {
+    margin: 0;
+    max-height: 200px;
+    overflow: auto;
+    white-space: pre;
+    font-size: var(--fs-xs);
   }
   .wp-commit-hint {
     font-size: var(--fs-xs);

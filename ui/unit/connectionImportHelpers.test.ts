@@ -1,11 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildImportItem,
   buildSavedConnectionIndex,
   computeSelectionSummary,
+  defaultImportEnvironment,
   describeEndpointChange,
+  folderSections,
   matchUniqueTarget,
   reconcileImportResults,
+  stillNeedsPassword,
 } from '../src/modules/connections/importHelpers.ts';
 import type { Connection, ConnectionSection, ParsedConnection } from '../src/lib/api/types';
 
@@ -124,7 +128,60 @@ test('reconcileImportResults keeps failed rows with inline reasons and marks suc
       failed: [{ name: 'bad-1', error: 'import target kind does not match' }],
     },
   );
-  assert.deepEqual(outcomes.get(0), { status: 'created' });
+  assert.equal(outcomes.get(0)?.status, 'created');
+  assert.equal(outcomes.get(0)?.conn?.id, 'new-1');
   assert.deepEqual(outcomes.get(1), { status: 'failed', error: 'import target kind does not match' });
-  assert.deepEqual(outcomes.get(2), { status: 'created' });
+  assert.equal(outcomes.get(2)?.conn?.id, 'new-2');
+});
+
+test('an imported row named or hosted like prod starts as Production (C-455)', () => {
+  assert.equal(defaultImportEnvironment(parsed({ name: 'orders-prod' })), 'prod');
+  assert.equal(defaultImportEnvironment(parsed({ name: 'orders', params: { host: 'db.prd.internal' } })), 'prod');
+  assert.equal(defaultImportEnvironment(parsed({ name: 'orders', params: { conn_string: 'mongodb://app@mongo.live.example/db' } })), 'prod');
+  assert.equal(defaultImportEnvironment(parsed({ name: 'products-staging', params: { host: 'reproduce.local' } })), 'dev');
+});
+
+test('Update keeps the target profile name; a create carries the saved password only when kept (C-466, C-458)', () => {
+  const row = { ...parsed({ name: 'localhost', saved_password: 'AB12', read_only: true }), kind: 'mysql' as const };
+  const target = conn({ id: 't1', name: 'orders-prod' });
+  const upd = buildImportItem(row, 'update', { target, environment: 'dev', savePassword: true });
+  assert.equal(upd.name, 'orders-prod');
+  assert.equal(upd.target_id, 't1');
+  assert.equal(upd.saved_password, undefined);
+  const made = buildImportItem(row, 'create', { environment: 'prod', savePassword: true, sectionId: 's9' });
+  assert.deepEqual(
+    { name: made.name, env: made.environment, pw: made.saved_password, ro: made.read_only, sec: made.section_id },
+    { name: 'localhost', env: 'prod', pw: 'AB12', ro: true, sec: 's9' },
+  );
+  assert.equal(buildImportItem(row, 'create', { environment: 'dev', savePassword: false }).saved_password, undefined);
+});
+
+test('an update result is matched by target id even though it keeps the target name (C-466)', () => {
+  const rows = [parsed({ name: 'localhost' })];
+  const outcomes = reconcileImportResults(rows, [0], ['update'], {
+    created: [], updated: [conn({ id: 't1', name: 'orders-prod' })], skipped: [], failed: [],
+  }, ['t1']);
+  assert.equal(outcomes.get(0)?.status, 'updated');
+});
+
+test('a row still needs a password when none is saved or the person declines to save it (C-469)', () => {
+  assert.equal(stillNeedsPassword(parsed({ needs_password: false, saved_password: 'AB' }), true), false);
+  assert.equal(stillNeedsPassword(parsed({ needs_password: false, saved_password: 'AB' }), false), true);
+  assert.equal(stillNeedsPassword(parsed({ needs_password: true }), true), true);
+  assert.equal(stillNeedsPassword(parsed({ needs_password: false }), true), false);
+});
+
+test('source folders resolve to existing sections and create only the missing ones, nested (C-468)', async () => {
+  const sections = [sec('root', 'Imported'), sec('prod', 'Prod', 'root'), sec('other-eu', 'EU', 'other')];
+  const made: [string, string | null][] = [];
+  const map = await folderSections(['Prod/EU', 'Prod', 'Prod/EU', '', 'Dev'], sections, 'root', async (name, parent) => {
+    made.push([name, parent]);
+    return sec(`new-${name}`, name, parent);
+  });
+  assert.deepEqual(made, [['EU', 'prod'], ['Dev', 'root']]);
+  assert.deepEqual([...map], [['Prod/EU', 'new-EU'], ['Prod', 'prod'], ['Dev', 'new-Dev']]);
+});
+
+test('an Otto export row keeps its own environment (C-456)', () => {
+  assert.equal(defaultImportEnvironment(parsed({ name: 'orders-prod', environment: 'staging' })), 'staging');
 });

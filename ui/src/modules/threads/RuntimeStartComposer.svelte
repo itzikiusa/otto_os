@@ -46,6 +46,7 @@
   import { StageAttachments } from './runtime/stageAttachments.svelte';
   import { capsOf } from './runtime/attachmentSupport';
   import { readStartPick, startPickStore, writeStartPick } from '../../lib/startPick';
+  import StartAccountChip from './StartAccountChip.svelte';
   import { initialProvider, isFlowCommand, stageSlashItems, startHarnesses, type StartLaunch, type StartMeta } from './startComposer';
   import { MentionMenuView, StageSlashView } from './threadLazy.svelte';
   import { buildModeMenu } from './threadPickerMenus';
@@ -116,6 +117,7 @@
 
   let provider = $state('');
   let selectedModel = $state<string | null>(null);
+  let accountId = $state(''); // StartAccountChip's pick ('' = the default login)
   let selectedEffort = $state<EffortLevel | null>(null);
   let interactionMode = $state<InteractionMode>('full');
   let prompt = $state('');
@@ -208,9 +210,7 @@
     selectedEffort = null;
   }
 
-  const SUPPORTS_FIELD_SIZING =
-    typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
-
+  const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
   function autoGrow(el: HTMLTextAreaElement): void {
     if (SUPPORTS_FIELD_SIZING) return;
     el.style.height = 'auto';
@@ -297,7 +297,7 @@
         runtime,
         council: o.withPrompt && councilReady,
         background: o.background,
-        model: selectedModel,
+        model: selectedModel, accountId: accountId || null,
         effort: takesEffort ? selectedEffort : null,
         interactionMode,
         plan: planSupported && interactionMode === 'plan',
@@ -588,6 +588,7 @@
       {/if}
       <span class="ellipsis">{agentLabel}</span>
     </button>
+    <StartAccountChip {provider} hidden={councilOn || flowActive} disabled={busy} bind:value={accountId} />
     {#if accessShown}
       <span class="nt-access">
         <RuntimeAccessChip mode={accessMode!} agent={harnessLabel(provider)} cwd={cwd || pickerStart} disabled={busy} onpick={(m) => onaccess?.(m)} />
@@ -728,8 +729,7 @@
   }
   .nt-agent:hover:not(:disabled) {
     background: var(--hover);
-  }
-  /* A picked flow preset chooses its own agents: this one reads as set aside. */
+  }  /* A picked flow preset chooses its own agents: this one reads as set aside. */
   .nt-agent.nt-flow-off {
     color: var(--text-dim);
     text-decoration: line-through;

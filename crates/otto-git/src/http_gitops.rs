@@ -299,6 +299,7 @@ pub(super) async fn repo_branches_delete(
             remote_deleted: false,
             error: None,
             needs_force: false,
+            tip: None,
         };
         let want_local = item.local.unwrap_or(true);
         if name.is_empty() || (!want_local && remote.is_none()) {
@@ -347,17 +348,33 @@ pub(super) async fn repo_branches_delete(
         }
         results.push(r);
     }
+    // Every tip before the delete (one listing), so the result can offer
+    // Undo: a deleted branch's reflog dies with it (G-006).
+    let tips = match locals.iter().all(Vec::is_empty) {
+        true => String::new(),
+        false => git
+            .run_read(&[
+                "for-each-ref",
+                "--format=%(refname:short) %(objectname)",
+                "refs/heads",
+            ])
+            .await
+            .unwrap_or_default(),
+    };
     for (force, batch) in locals.iter().enumerate() {
         if batch.is_empty() {
             continue;
         }
         let names: Vec<String> = batch.iter().map(|(_, n)| n.clone()).collect();
-        for ((i, _), res) in batch
+        for ((i, name), res) in batch
             .iter()
             .zip(git.delete_branches(&names, force == 1).await)
         {
             match res {
-                Ok(()) => results[*i].local_deleted = true,
+                Ok(()) => {
+                    results[*i].local_deleted = true;
+                    results[*i].tip = tip_of(&tips, name);
+                }
                 Err(e) => {
                     let msg = err_text(&e);
                     results[*i].needs_force = msg.contains("not fully merged");
@@ -435,6 +452,67 @@ pub(super) async fn repo_branches_delete(
         results,
         status: git.status().await?,
     }))
+}
+
+/// `name`'s sha in a `for-each-ref --format='%(refname:short) %(objectname)'`
+/// listing (branch names never hold a space).
+fn tip_of(listing: &str, name: &str) -> Option<String> {
+    listing
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+        .map(str::to_string)
+}
+
+/// G-006: the tip a bulk delete reports recreates the same branch.
+#[cfg(test)]
+#[tokio::test]
+async fn a_deleted_branch_comes_back_at_its_reported_tip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let sh = |args: &[&str]| {
+        let out = crate::hardened_std_command()
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    sh(&["init", "-q", "-b", "main"]);
+    sh(&[
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@e",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "base",
+    ]);
+    sh(&["branch", "feat/a"]);
+    sh(&["branch", "feat/a-2"]);
+    let git = crate::local::LocalGit::new(dir);
+    let before = sh(&["rev-parse", "feat/a"]);
+    let listing = git
+        .run_read(&[
+            "for-each-ref",
+            "--format=%(refname:short) %(objectname)",
+            "refs/heads",
+        ])
+        .await
+        .unwrap();
+    let tip = tip_of(&listing, "feat/a").unwrap();
+    assert!(git.delete_branches(&["feat/a".into()], false).await[0].is_ok());
+    git.create_branch("feat/a", Some(&tip), false)
+        .await
+        .unwrap();
+    assert_eq!(sh(&["rev-parse", "feat/a"]), before);
+    assert_eq!(tip_of(&listing, "feat/b"), None);
 }
 
 #[cfg(test)]

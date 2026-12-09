@@ -20,10 +20,12 @@
   import { plural } from '../../lib/plural';
   import {
     describeRemoteTargets,
+    isStale,
     isUnmerged,
     planBranchDelete,
     protectionReason,
     resultLine,
+    staleQuickPick,
     summarizeDelete,
     type ProtectContext,
   } from './gitopsPlan';
@@ -75,6 +77,8 @@
     selectable.filter((b) => b.merged_into_base || (b.merged_into?.length ?? 0) > 0),
   );
   const goneSelectable = $derived(selectable.filter(isGone));
+  const nowSec = Date.now() / 1000;
+  const staleSelectable = $derived(staleQuickPick(selectable, nowSec));
   const allBranches = $derived([...refs.local, ...refs.remote]);
   const selected = $derived(allBranches.filter((b) => picked.has(branchKey(b)) && protectionReason(b, ctx) === null));
   const selLocal = $derived(selected.filter((b) => !b.remote));
@@ -107,6 +111,11 @@
     for (const b of goneSelectable) next.add(branchKey(b));
     picked = next;
   }
+  function selectStale(): void {
+    const next = new Set(picked);
+    for (const b of staleSelectable) next.add(branchKey(b));
+    picked = next;
+  }
   function clearSelection(): void {
     picked = new Set();
   }
@@ -125,9 +134,19 @@
     }
   }
 
+  /** G-006: recreate the deleted local branches at the tips the daemon reported. */
+  async function restore(rs: BranchDeleteResult[]): Promise<void> {
+    let status: RepoStatusResp | null = null;
+    for (const r of rs) status = await api.post<RepoStatusResp>(`/repos/${repoId}/branch`, { name: r.name, start_point: r.tip, checkout: false });
+    if (status) ondone(status);
+    toasts.success(`Restored ${plural(rs.length, 'local branch', 'local branches')}`);
+  }
+
   function report(rs: BranchDeleteResult[]): void {
     const s = summarizeDelete(rs);
-    if (s.failed.length === 0) toasts.success(`Deleted ${plural(s.okCount, 'branch', 'branches')}`);
+    const back = rs.filter((r) => r.local_deleted && r.tip);
+    const action = back.length > 0 ? { label: rs.some((r) => r.remote_deleted) ? 'Restore local' : 'Undo', run: () => restore(back) } : undefined;
+    if (s.failed.length === 0) toasts.push('success', `Deleted ${plural(s.okCount, 'branch', 'branches')}`, undefined, 8000, { action });
     else if (s.okCount > 0) toasts.warn(`Deleted ${s.okCount} of ${rs.length}`, `${plural(s.failed.length, 'branch', 'branches')} failed — see the list`);
     else toasts.error('No branches deleted', `${plural(s.failed.length, 'branch', 'branches')} failed — see the list`);
   }
@@ -238,6 +257,13 @@
               disabled={goneSelectable.length === 0}
               title="Tick every shown local branch whose upstream remote branch is gone"
             >Select gone ({goneSelectable.length})</button>
+            <button
+              type="button"
+              class="btn small ghost"
+              onclick={selectStale}
+              disabled={staleSelectable.length === 0}
+              title="Tick every shown merged local branch with no commit in 90 days; stale unmerged branches need their own tick"
+            >Select stale ({staleSelectable.length})</button>
           {/if}
           {#if selected.length > 0}
             <button
@@ -265,6 +291,12 @@
             {/if}
             {#if gone}
               <span class="tag warn" title="Upstream {b.upstream} no longer exists on the remote">gone</span>
+            {/if}
+            {#if isStale(b, nowSec)}
+              <span class="tag dim" title="No commit in 90 days">stale</span>
+            {/if}
+            {#if (b.ahead ?? 0) > 0 && (b.behind ?? 0) > 0}
+              <span class="tag warn" title="{b.name} and {b.upstream} both have commits the other lacks">diverged</span>
             {/if}
             {#if !b.remote && ((b.ahead ?? 0) > 0 || (b.behind ?? 0) > 0)}
               <span class="tag dim">{#if (b.ahead ?? 0) > 0}↑{b.ahead}{/if}{#if (b.behind ?? 0) > 0} ↓{b.behind}{/if}</span>

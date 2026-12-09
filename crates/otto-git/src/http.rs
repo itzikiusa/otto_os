@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
 use otto_core::api::{
-    AddRepoReq, BranchInfo, CheckoutReq, CleanupBaseResp, Collaborator, CommitReq, ConflictFile,
+    AddRepoReq, BranchInfo, CheckoutReq, CleanupBaseResp, CommitReq, ConflictFile,
     CreateGitAccountReq, CreatePrReq, DiffResp, EditPrCommentReq, GitAccountTestResp,
     MergeBranchReq, MergeCommitReq, MergeConflictStatus, MergePrReq, MergePreview, MergePreviewReq,
     MergeResult, NewPrCommentReq, PrComment, PrCommit, PrDetail, PrState, PrSummary, Problem,
@@ -207,14 +207,17 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/repos/{id}/submodules", get(repo_submodules))
         .route("/repos/{id}/submodules/update", post(repo_submodule_update))
         .route("/repos/{id}/fetch", post(repo_fetch))
+        .route("/repos/{id}/cancel", post(repo_cancel))
         .route("/repos/{id}/diff", get(repo_diff))
         .route("/repos/{id}/stage", post(repo_stage))
         .route("/repos/{id}/unstage", post(repo_unstage))
         .route("/repos/{id}/discard", post(repo_discard))
+        .route("/repos/{id}/restore-file", post(repo_restore_file))
         .route("/repos/{id}/commit", post(repo_commit))
         .route("/repos/{id}/push", post(repo_push))
         .route("/repos/{id}/push/preflight", post(repo_push_preflight))
         .route("/repos/{id}/push-target", get(repo_push_target))
+        .merge(crate::push_outlook::routes())
         .route("/repos/{id}/pull", post(repo_pull))
         .route("/repos/{id}/checkout", post(repo_checkout))
         // graph context-menu ops (commit / branch / tag)
@@ -222,6 +225,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/repos/{id}/revert", post(repo_revert))
         .route("/repos/{id}/branch", post(repo_branch_create))
         .route("/repos/{id}/branch/rename", post(repo_branch_rename))
+        .merge(history_routes::routes())
         .route("/repos/{id}/branch/delete", post(repo_branch_delete))
         .route("/repos/{id}/tag", post(repo_tag_create))
         .route("/repos/{id}/tag/push", post(repo_tag_push))
@@ -283,7 +287,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
 /// Every non-GET under `/repos/{id}/…` (stage, commit, checkout, stash, PR
 /// merge, …) invalidates that repo's status memo once it has run, so the
 /// status read right after a mutation never comes from before it — without
-/// waiting for the watcher's event.
+/// waiting for the watcher's event. Detached, so a dropped request still bumps.
 async fn invalidate_status_after_write(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -298,16 +302,16 @@ async fn invalidate_status_after_write(
         || path.ends_with("/discard")
         || path.ends_with("/stage-hunk")
         || path.ends_with("/conflict/resolve");
-    let id = write.then(|| repo_id_of(path)).flatten();
-    let resp = next.run(req).await;
-    if let Some(id) = id {
-        if worktree_only {
-            crate::status_cache::bump_worktree(&id);
-        } else {
-            crate::status_cache::bump(&id);
-        }
-    }
-    resp
+    let Some(id) = write.then(|| repo_id_of(path)).flatten() else {
+        return next.run(req).await;
+    };
+    let run = tokio::spawn(async move {
+        let resp = next.run(req).await;
+        crate::status_cache::bump_after_write(&id, worktree_only);
+        resp
+    });
+    run.await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// The `{id}` of a `…/repos/{id}/…` request path.
@@ -390,7 +394,7 @@ pub(crate) async fn repo_ctx(
     // hook files from inside its sandbox, and ottod runs git unconfined — so
     // its commit/merge/checkout skips in-work-tree hooks like any
     // daemon-internal call.
-    let git = LocalGit::new(&repo.path);
+    let git = LocalGit::new(&repo.path).at_root();
     // The credential class is the one the server's feature guard publishes for
     // every request (`otto_core::auth::RequestCredential`); with no request
     // scope (daemon-internal callers, a spawned task) it is not a person.
@@ -618,6 +622,17 @@ pub(crate) fn repo_lock(id: &Id) -> Arc<tokio::sync::Mutex<()>> {
     REPO_LOCKS.handle(id.as_str())
 }
 
+/// Run a multi-step write (stash → operate → restore) in its own task so a
+/// dropped request cannot stop it half-way with the work parked in a stash;
+/// the guards moved into `f` are held until it ends (G-029).
+async fn run_to_end<T: Send + 'static>(
+    f: impl std::future::Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(f)
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))?
+}
+
 /// Per-repo locks for the NETWORK legs (push, tag push, fetch, pull), kept
 /// apart from [`repo_lock`] so a push — up to the 180 s remote budget — no
 /// longer queues stage/commit/discard behind it. A push writes only
@@ -715,7 +730,7 @@ pub(crate) async fn status_after_release(
     guard: tokio::sync::MutexGuard<'_, ()>,
 ) -> ApiResult<Json<RepoStatusResp>> {
     drop(guard);
-    Ok(Json(git.status().await?))
+    Ok(Json(git.status_after_write().await))
 }
 
 // ---------------------------------------------------------------------------
@@ -972,9 +987,8 @@ async fn delete_account(
 // Connection test (Test button on the git-account form)
 // ---------------------------------------------------------------------------
 
-/// Map a `verify_token` outcome to the wire response. Auth/provider failures
-/// come back `ok: false` + error text under HTTP 200 so the form renders them
-/// inline instead of tripping generic error toasts.
+/// A `verify_token` outcome as the wire response: failures come back `ok: false`
+/// + error text under HTTP 200, so the form renders them inline (no toast).
 fn test_resp(r: Result<crate::providers::TokenCheck>) -> GitAccountTestResp {
     match r {
         Ok(t) => GitAccountTestResp {
@@ -982,12 +996,12 @@ fn test_resp(r: Result<crate::providers::TokenCheck>) -> GitAccountTestResp {
             login: Some(t.login),
             scopes: t.scopes,
             error: None,
+            warning: t.warning,
         },
         Err(e) => GitAccountTestResp {
             ok: false,
-            login: None,
-            scopes: Vec::new(),
             error: Some(e.to_string()),
+            ..Default::default()
         },
     }
 }
@@ -1041,84 +1055,6 @@ async fn test_account_draft(
     };
     let provider = make_provider(&account, token.to_string());
     Ok(Json(test_resp(provider.verify_token().await)))
-}
-
-// ---------------------------------------------------------------------------
-// Collaborators (create-PR reviewer typeahead)
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct CollaboratorsQuery {
-    q: Option<String>,
-}
-
-/// Per-repo cache slot: fetch time + the unfiltered collaborator list.
-type CollaboratorsCache = StdMutex<HashMap<String, (std::time::Instant, Vec<Collaborator>)>>;
-
-/// Process-wide 30 s cache of the UNFILTERED collaborator list per repo id —
-/// the typeahead fires per keystroke and the provider list is stable; `q`
-/// filtering happens after the cache.
-fn collaborators_cache() -> &'static CollaboratorsCache {
-    static CACHE: OnceLock<CollaboratorsCache> = OnceLock::new();
-    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-const COLLABORATORS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-
-fn collaborators_key(repo: &Id, account: &Id) -> String {
-    format!("{repo}\u{1f}{account}")
-}
-
-/// `GET /repos/{id}/collaborators?q=` — provider-backed reviewer typeahead.
-/// ws viewer + S4 (the call uses the bound account's token via provider_ctx).
-/// Provider errors surface as-is; the UI degrades to a free-text input.
-async fn repo_collaborators(
-    State(s): State<Arc<dyn GitCtx>>,
-    Extension(user): Extension<AuthUser>,
-    Path(id): Path<Id>,
-    Query(q): Query<CollaboratorsQuery>,
-) -> ApiResult<Json<Vec<Collaborator>>> {
-    let (repo, _) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
-    let repo = refresh_remote(&s, repo).await?;
-    let query = q.q.unwrap_or_default();
-    // S4 on EVERY call, cache hit or not, and the slot is keyed by the account
-    // whose token fetched it: a hit used to hand a non-owner the list the
-    // owner's credential had fetched, without any ownership check.
-    let bound = authorized_repo_account(&s, &user, &repo).await?;
-    let cached = bound.as_ref().and_then(|a| {
-        collaborators_cache()
-            .lock()
-            .expect("collaborators cache poisoned")
-            .get(&collaborators_key(&id, &a.id))
-            .filter(|(at, _)| at.elapsed() < COLLABORATORS_TTL)
-            .map(|(_, list)| list.clone())
-    });
-    let all = match cached {
-        Some(list) => list,
-        None => {
-            let (provider, remote, account) = provider_ctx_with_account(&s, &user, &repo).await?;
-            // Fetch unfiltered so one provider call serves every keystroke.
-            let list = provider.list_collaborators(&remote, "").await?;
-            collaborators_cache()
-                .lock()
-                .expect("collaborators cache poisoned")
-                .insert(
-                    collaborators_key(&id, &account.id),
-                    (std::time::Instant::now(), list.clone()),
-                );
-            list
-        }
-    };
-    let needle = query.to_ascii_lowercase();
-    Ok(Json(
-        all.into_iter()
-            .filter(|c| {
-                needle.is_empty()
-                    || c.name.to_ascii_lowercase().contains(&needle)
-                    || c.display_name.to_ascii_lowercase().contains(&needle)
-            })
-            .collect(),
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2121,7 +2057,7 @@ async fn repo_set_cleanup_base(
 
 #[derive(Deserialize, Default)]
 struct FetchQuery {
-    /// The client's auto-fetch: skipped (the current status comes back) while
+    /// The client's auto-fetch: skipped (204 No Content, nothing fetched) while
     /// a push or another fetch holds the repo's network leg, instead of
     /// queueing behind it — a hung push held every background fetch for its
     /// whole 1-2 minutes (the fetch p95 of 3.9 s, single fetches of 31-72 s).
@@ -2134,7 +2070,7 @@ async fn repo_fetch(
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<FetchQuery>,
-) -> ApiResult<Json<RepoStatusResp>> {
+) -> ApiResult<Response> {
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     watch_repo(&s, &repo, &git);
     let token = optional_token(&s, &user, &repo).await?;
@@ -2143,11 +2079,12 @@ async fn repo_fetch(
     // Concurrent callers share one fetch (see `fetch_coalesced`).
     let lock = remote_lock(&id);
     if q.background && lock.try_lock().is_err() {
-        return Ok(Json(git.status().await?));
+        return Ok(StatusCode::NO_CONTENT.into_response()); // G-074: not a finished fetch
     }
+    let _bg = q.background.then(|| BackgroundFetch::new(&id, git.path()));
     let (_g, _ran) =
         fetch_coalesced(&id, &lock, || async { git.fetch(token).await.map(drop) }).await?;
-    status_after_release(&git, _g).await
+    Ok(status_after_release(&git, _g).await?.into_response())
 }
 
 #[derive(Deserialize)]
@@ -2164,6 +2101,8 @@ struct LogQuery {
     author: Option<String>,
     /// Page TO this commit sha in one spawn (see `LogOpts::until`).
     until: Option<String>,
+    /// Commits that add or remove this literal text (`-S`).
+    pickaxe: Option<String>,
 }
 
 async fn repo_log(
@@ -2193,6 +2132,7 @@ async fn repo_log(
         grep: blank(&q.grep),
         author: blank(&q.author),
         until: blank(&q.until),
+        pickaxe: blank(&q.pickaxe),
     };
     let body = crate::history::log_page_cached(&id, &git, &opts).await?;
     Ok((
@@ -2219,6 +2159,8 @@ struct DiffQuery {
     summary: Option<bool>,
     /// With `path`: lift the per-file cap to the hard ceiling.
     full: Option<bool>,
+    /// Leave whitespace-only changes out (`git diff -w`).
+    ignore_whitespace: Option<bool>,
 }
 
 impl DiffQuery {
@@ -2239,7 +2181,7 @@ impl DiffQuery {
             old_path,
             summary,
             caps,
-            ignore_whitespace: false,
+            ignore_whitespace: self.ignore_whitespace.unwrap_or(false),
         }
     }
 }
@@ -2550,8 +2492,37 @@ async fn repo_discard(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let backup = git.discard_backup(&req.paths).await?;
     git.discard_with(&req.paths, req.keep_staged).await?;
-    status_after_release(&git, _g).await
+    let mut st = status_after_release(&git, _g).await?;
+    st.0.backup_stash = backup;
+    Ok(st)
+}
+
+#[derive(Deserialize)]
+struct RestoreFileReq {
+    path: String,
+    /// Revision to take the file from; absent = the index.
+    #[serde(default)]
+    rev: Option<String>,
+}
+
+/// `POST /repos/{id}/restore-file` — one file's working copy from `rev`,
+/// after a backup stash of its current state (`backup_stash`, for Undo).
+async fn repo_restore_file(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<RestoreFileReq>,
+) -> ApiResult<Json<RepoStatusResp>> {
+    let lock = repo_lock(&id);
+    let _g = lock.lock().await;
+    let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let backup = git.discard_backup(std::slice::from_ref(&req.path)).await?;
+    git.restore_file(&req.path, req.rev.as_deref()).await?;
+    let mut st = status_after_release(&git, _g).await?;
+    st.0.backup_stash = backup;
+    Ok(st)
 }
 
 async fn repo_commit(
@@ -2563,6 +2534,9 @@ async fn repo_commit(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    if !req.allow_secrets {
+        git.refuse_staged_secrets().await?;
+    }
     let sha = git.commit_signed(&req.message, req.amend, req.sign).await?;
     Ok(Json(serde_json::json!({ "sha": sha })))
 }
@@ -2583,6 +2557,10 @@ struct PushReq {
     /// Captured before the original push; mandatory for a confirmed rewrite.
     #[serde(default)]
     expected_target: Option<crate::push::PushTarget>,
+    /// The person saw the push safety check (and chose Push anyway on its
+    /// findings); absent, the push is refused on a potential secret (G-009).
+    #[serde(default)]
+    preflight_ack: bool,
 }
 
 async fn repo_push_target(
@@ -2614,12 +2592,16 @@ async fn repo_push(
     // The network-leg lock, NOT `repo_lock`: a slow push must not queue
     // stage/commit behind it (see `remote_lock`).
     let lock = remote_lock(&id);
+    stop_background_fetch(&id);
     let _g = lock.lock().await;
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let token = optional_token(&s, &user, &repo).await?;
     let branch = body.as_ref().and_then(|b| b.branch.clone());
     let branch = branch.as_deref().map(str::trim).filter(|b| !b.is_empty());
     let force = body.as_ref().is_some_and(|b| b.force_with_lease);
+    if !body.as_ref().is_some_and(|b| b.preflight_ack) {
+        git.refuse_secret_push(branch).await?;
+    }
     if force {
         let target = body
             .as_ref()
@@ -2668,14 +2650,20 @@ async fn repo_pull(
     Path(id): Path<Id>,
     body: Option<Json<PullReq>>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let token = optional_token(&s, &user, &repo).await?;
+    // G-034: download first, under the network lock only, so stage and
+    // commit are not queued behind the transfer; the pull below then finds
+    // nothing new to fetch. A failed download is the pull's failure.
+    let rlock = remote_lock(&id);
+    stop_background_fetch(&id);
+    let t = token.clone();
+    drop(fetch_coalesced(&id, &rlock, || async { git.fetch(t).await.map(drop) }).await?);
     // Pull writes the worktree AND the tracking refs: both locks, in the
     // fixed `repo_lock` → `remote_lock` order.
     let lock = repo_lock(&id);
-    let _g = lock.lock().await;
-    let rlock = remote_lock(&id);
-    let _rg = rlock.lock().await;
-    let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    let token = optional_token(&s, &user, &repo).await?;
+    let _g = lock.lock_owned().await;
+    let _rg = rlock.lock_owned().await;
     // Pull, then return the FRESH status so the UI's branch chip clears its
     // ahead/behind. (Previously returned `{output}`, which the UI consumed as a
     // RepoStatusResp — so the behind count never updated and pull looked like a
@@ -2692,15 +2680,16 @@ async fn repo_pull(
         None => git.pull_mode_default().await,
     };
     let before = crate::worktree_changes::before(&git).await;
-    let note = if body.auto_stash {
-        let (_, note) = git.pull_autostash_mode(token, mode).await?;
-        note
-    } else {
-        git.pull_outcome_mode(token, mode).await?;
-        None
-    };
-    drop(_rg);
-    drop(_g);
+    let (g, auto_stash) = (git.clone(), body.auto_stash);
+    let note = run_to_end(async move {
+        let _locks = (_g, _rg);
+        if auto_stash {
+            Ok(g.pull_autostash_mode(token, mode).await?.1)
+        } else {
+            g.pull_outcome_mode(token, mode).await.map(|_| None)
+        }
+    })
+    .await?;
     let bg_s = Arc::clone(&s);
     let bg_git = git.clone();
     tokio::spawn(async move {
@@ -2708,7 +2697,7 @@ async fn repo_pull(
         bg_s.worktree_files_changed(changed);
     });
     Ok(Json(serde_json::json!({
-        "status": git.status().await?,
+        "status": git.status_after_write().await,
         "note": note,
     })))
 }
@@ -2830,22 +2819,26 @@ async fn repo_checkout(
         return Err(Error::Invalid("branch must not be empty".into()).into());
     }
     let lock = repo_lock(&id);
-    let _g = lock.lock().await;
+    let _g = lock.lock_owned().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let before = crate::worktree_changes::before(&git).await;
-    if req.auto_stash {
-        git.checkout_autostash(branch, req.create).await?;
-    } else {
-        git.checkout(branch, req.create).await?;
-    }
-    drop(_g);
+    let (g, branch) = (git.clone(), branch.to_string());
+    run_to_end(async move {
+        let _g = _g;
+        if req.auto_stash {
+            g.checkout_autostash(&branch, req.create).await.map(drop)
+        } else {
+            g.checkout(&branch, req.create).await
+        }
+    })
+    .await?;
     let bg_s = Arc::clone(&s);
     let bg_git = git.clone();
     tokio::spawn(async move {
         let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
         bg_s.worktree_files_changed(changed);
     });
-    Ok(Json(git.status().await?))
+    Ok(Json(git.status_after_write().await))
 }
 
 // ---------------------------------------------------------------------------
@@ -2857,6 +2850,23 @@ async fn repo_checkout(
 #[derive(Deserialize)]
 struct CherryPickReq {
     sha: String,
+    /// The HEAD the person looked at; a HEAD that moved since is a 409 (G-020).
+    #[serde(default)]
+    expected_head: Option<String>,
+    /// For a merge commit: the parent (1-based) its changes are taken
+    /// against (G-171).
+    #[serde(default)]
+    mainline: Option<u32>,
+}
+
+/// "Changed since you looked" (G-020): `expected` is the HEAD the person saw.
+async fn refuse_moved_head(git: &LocalGit, expected: Option<&str>) -> Result<()> {
+    match expected {
+        Some(e) if git.rev_parse("HEAD").await? != e.trim() => Err(Error::Conflict(
+            "HEAD moved since you looked: refresh and try again".into(),
+        )),
+        _ => Ok(()),
+    }
 }
 
 async fn repo_cherry_pick(
@@ -2871,13 +2881,20 @@ async fn repo_cherry_pick(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    git.cherry_pick(req.sha.trim()).await?;
+    refuse_moved_head(&git, req.expected_head.as_deref()).await?;
+    git.cherry_pick(req.sha.trim(), req.mainline).await?;
     status_after_release(&git, _g).await
 }
 
 #[derive(Deserialize)]
 struct RevertReq {
     sha: String,
+    /// As [`CherryPickReq::expected_head`].
+    #[serde(default)]
+    expected_head: Option<String>,
+    /// As [`CherryPickReq::mainline`].
+    #[serde(default)]
+    mainline: Option<u32>,
 }
 
 async fn repo_revert(
@@ -2892,7 +2909,8 @@ async fn repo_revert(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    git.revert(req.sha.trim()).await?;
+    refuse_moved_head(&git, req.expected_head.as_deref()).await?;
+    git.revert(req.sha.trim(), req.mainline).await?;
     status_after_release(&git, _g).await
 }
 
@@ -2994,7 +3012,9 @@ async fn repo_branch_delete(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    if want_local {
+    // A retry after the remote half failed finds the local branch gone: go
+    // on to the remote step (G-043).
+    if want_local && !(want_remote && !git.branch_exists(name).await) {
         // Never delete the checked-out branch — git refuses, and a half-done
         // local+remote delete is worse. Reject up front with a clear message.
         if git.current_branch().await? == name {
@@ -3006,6 +3026,9 @@ async fn repo_branch_delete(
         git.delete_branch(name, req.force.unwrap_or(false)).await?;
     }
     if want_remote {
+        drop(_g); // the network leg holds only the network lock (G-042)
+        let lock = remote_lock(&id);
+        let _g = lock.lock().await;
         let remote = req
             .remote_name
             .as_deref()
@@ -3021,6 +3044,7 @@ async fn repo_branch_delete(
             None
         };
         git.delete_remote_branch_on(remote, name, token).await?;
+        return status_after_release(&git, _g).await;
     }
     status_after_release(&git, _g).await
 }
@@ -3053,102 +3077,6 @@ fn url_host(url: &str) -> Option<String> {
     let host_port = authority.rsplit('@').next()?;
     let host = host_port.split(':').next()?.trim();
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
-}
-
-#[derive(Deserialize)]
-struct CreateTagReq {
-    name: String,
-    sha: String,
-    /// Annotated tag message; lightweight tag when absent/empty.
-    #[serde(default)]
-    message: Option<String>,
-    /// Push the new tag to origin after creating it.
-    #[serde(default)]
-    push: Option<bool>,
-}
-
-async fn repo_tag_create(
-    State(s): State<Arc<dyn GitCtx>>,
-    Extension(user): Extension<AuthUser>,
-    Path(id): Path<Id>,
-    Json(req): Json<CreateTagReq>,
-) -> ApiResult<Json<RepoStatusResp>> {
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(Error::Invalid("tag name must not be empty".into()).into());
-    }
-    if req.sha.trim().is_empty() {
-        return Err(Error::Invalid("tag sha must not be empty".into()).into());
-    }
-    let lock = repo_lock(&id);
-    let _g = lock.lock().await;
-    let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    git.create_tag(
-        name,
-        req.sha.trim(),
-        req.message
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty()),
-    )
-    .await?;
-    if req.push.unwrap_or(false) {
-        let token = optional_token(&s, &user, &repo).await?;
-        git.push_tag(name, token).await?;
-    }
-    status_after_release(&git, _g).await
-}
-
-#[derive(Deserialize)]
-struct PushTagReq {
-    name: String,
-}
-
-async fn repo_tag_push(
-    State(s): State<Arc<dyn GitCtx>>,
-    Extension(user): Extension<AuthUser>,
-    Path(id): Path<Id>,
-    Json(req): Json<PushTagReq>,
-) -> ApiResult<Json<RepoStatusResp>> {
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(Error::Invalid("tag name must not be empty".into()).into());
-    }
-    let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    let token = optional_token(&s, &user, &repo).await?;
-    let lock = remote_lock(&id);
-    let _g = lock.lock().await;
-    git.push_tag(name, token).await?;
-    status_after_release(&git, _g).await
-}
-
-#[derive(Deserialize)]
-struct DeleteTagReq {
-    name: String,
-    /// Also delete the tag on origin (acquires the account token).
-    #[serde(default)]
-    remote: Option<bool>,
-}
-
-async fn repo_tag_delete(
-    State(s): State<Arc<dyn GitCtx>>,
-    Extension(user): Extension<AuthUser>,
-    Path(id): Path<Id>,
-    Json(req): Json<DeleteTagReq>,
-) -> ApiResult<Json<RepoStatusResp>> {
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(Error::Invalid("tag name must not be empty".into()).into());
-    }
-    let lock = repo_lock(&id);
-    let _g = lock.lock().await;
-    let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    git.delete_tag(name).await?;
-    if req.remote.unwrap_or(false) {
-        let token = optional_token(&s, &user, &repo).await?;
-        git.delete_remote_tag(name, token).await?;
-    }
-    status_after_release(&git, _g).await
 }
 
 /// List stashes (read-only). Viewer role — no working-tree mutation.
@@ -3310,6 +3238,13 @@ struct StashReq {
     /// (absent = top of the stack); ignored by `save`.
     #[serde(default)]
     sha: Option<String>,
+    /// `restore`: the reflog subject to store the commit under; `save`: the
+    /// stash's message (G-241).
+    #[serde(default)]
+    message: Option<String>,
+    /// `save`: false leaves untracked files in place (default true).
+    #[serde(default)]
+    include_untracked: Option<bool>,
 }
 
 async fn repo_stash(
@@ -3324,7 +3259,11 @@ async fn repo_stash(
     let before = crate::worktree_changes::before(&git).await;
     match req.op.as_str() {
         "save" => {
-            git.stash_save().await?;
+            git.stash_save_with(
+                req.message.as_deref(),
+                req.include_untracked.unwrap_or(true),
+            )
+            .await?;
         }
         // `pop` with a sha pops THAT stash (the stash browser); without one
         // it is git's positional top-of-stack pop (the toolbar button).
@@ -3347,6 +3286,12 @@ async fn repo_stash(
                 git.stash_drop(sha).await?;
             }
         }
+        // Undo of a drop: the dropped commit back at stash@{0} with its message.
+        "restore" => {
+            let sha = req.sha.as_deref().unwrap_or_default();
+            git.stash_store(sha, req.message.as_deref().unwrap_or("Restored stash"))
+                .await?;
+        }
         other => return Err(Error::Invalid(format!("bad stash op: {other}")).into()),
     }
     drop(_g);
@@ -3356,7 +3301,7 @@ async fn repo_stash(
         let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
         bg_s.worktree_files_changed(changed);
     });
-    Ok(Json(git.status().await?))
+    Ok(Json(git.status_after_write().await))
 }
 
 // ---------------------------------------------------------------------------
@@ -3370,11 +3315,15 @@ async fn repo_merge(
     Json(req): Json<MergeBranchReq>,
 ) -> ApiResult<Json<MergeResult>> {
     let lock = repo_lock(&id);
-    let _g = lock.lock().await;
+    let _g = lock.lock_owned().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     Ok(Json(
-        git.merge_branch(&req.source, &req.target, req.strategy, req.auto_stash)
-            .await?,
+        run_to_end(async move {
+            let _g = _g;
+            git.merge_branch(&req.source, &req.target, req.strategy, req.auto_stash)
+                .await
+        })
+        .await?,
     ))
 }
 
@@ -3386,7 +3335,8 @@ async fn repo_merge_preview(
     Json(req): Json<MergePreviewReq>,
 ) -> ApiResult<Json<MergePreview>> {
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
-    Ok(Json(git.merge_preview(&req.source, &req.target).await?))
+    let (src, dst, base) = (&req.source, &req.target, req.base.as_deref());
+    Ok(Json(git.merge_preview(src, dst, base).await?))
 }
 
 async fn repo_merge_status(
@@ -3440,6 +3390,9 @@ struct ResolveConflictBody {
     inner: ResolveConflictReq,
     #[serde(default)]
     expected_fingerprint: Option<String>,
+    /// "keep" a file that still holds conflict markers on purpose.
+    #[serde(default)]
+    allow_markers: bool,
 }
 
 async fn repo_conflict(
@@ -3471,8 +3424,9 @@ async fn repo_conflict_resolve(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    let (fp, m) = (req.expected_fingerprint.as_deref(), req.allow_markers);
     match req.inner.side.as_deref() {
-        Some(side) => git.resolve_take_side(&req.inner.path, side).await?,
+        Some(side) => git.resolve_take_side(&req.inner.path, side, fp, m).await?,
         None => {
             git.write_resolution_checked(
                 &req.inner.path,
@@ -3566,6 +3520,25 @@ pub async fn create_pr_for_repo(
     provider.create_pr(&remote, req).await
 }
 
+/// Push `req.source_branch` from `checkout` with the repo's token, then open
+/// the PR through [`create_pr_for_repo`]. `force_with_lease` replaces an
+/// earlier push of that branch. The caller has checked the workspace role.
+pub async fn push_and_create_pr(
+    s: &dyn GitCtx,
+    user: &AuthUser,
+    repo: &Repo,
+    checkout: &FsPath,
+    req: &CreatePrReq,
+    force_with_lease: bool,
+) -> Result<PrSummary> {
+    let token = optional_token(s, user, repo).await?;
+    let git = LocalGit::new(checkout);
+    git.refuse_secret_push(Some(&req.source_branch)).await?;
+    git.push_with(token, Some(&req.source_branch), force_with_lease)
+        .await?;
+    create_pr_for_repo(s, user, repo, req).await
+}
+
 #[derive(Deserialize, Default)]
 struct PrDetailQuery {
     /// Bypass the 45 s provider GET cache (explicit manual Refresh or
@@ -3647,6 +3620,7 @@ async fn pr_diff(
         old_path: q.old_path.clone(),
         summary: q.summary,
         full: q.full,
+        ignore_whitespace: None,
     }
     .opts();
     if ignore_ws && !ws_applied {
@@ -3905,10 +3879,11 @@ async fn pr_approve(
     State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((id, number)): Path<(Id, u64)>,
+    Query(pin): Query<otto_core::api::ApprovePrQuery>,
 ) -> ApiResult<StatusCode> {
     let (repo, _) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let (provider, remote) = provider_ctx(&s, &user, &repo).await?;
-    provider.approve(&remote, number).await?;
+    provider.approve_pinned(&remote, number, pin.head()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3998,11 +3973,26 @@ async fn pr_commits(
 // ---------------------------------------------------------------------------
 
 #[path = "http_file.rs"]
-mod file_routes;
+pub(crate) mod file_routes;
 pub use file_routes::RepoFileResp;
 
+#[path = "http_collaborators.rs"]
+mod collaborators_routes;
+use collaborators_routes::{collaborators_cache, repo_collaborators};
+#[cfg(test)]
+use collaborators_routes::{collaborators_key, CollaboratorsQuery};
 #[path = "http_gitops.rs"]
 mod gitops_routes;
+#[path = "http_remote.rs"]
+mod remote_routes;
+#[cfg(test)]
+use remote_routes::DeleteTagReq;
+use remote_routes::{
+    repo_cancel, repo_tag_create, repo_tag_delete, repo_tag_push, stop_background_fetch,
+    BackgroundFetch,
+};
+#[path = "http_history_ops.rs"]
+mod history_routes;
 
 #[cfg(test)]
 #[path = "http_tests.rs"]

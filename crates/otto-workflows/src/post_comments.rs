@@ -378,6 +378,7 @@ async fn post_target(
             side: None,
             old_line: None,
             commit_id: None,
+            old_path: None,
         };
         let ok = provider.comment(&remote, number, &req).await;
         for c in &listed {

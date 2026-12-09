@@ -11,8 +11,8 @@
   // source, with live preview), (3) — nothing is converted to Excalidraw; this stays
   // Mermaid. Mermaid's own renderer draws the full rich spectrum (subgraphs, classDef
   // colours, every shape). Pan/zoom the preview.
-  import { PAN_LABEL } from './panKeys';
-  import { CANVAS_PAN_HELP, PanZoom, type Transform } from './pointerZoom';
+  import { PAN_LABEL } from '../../lib/canvas/panKeys';
+  import { CANVAS_PAN_HELP, PanZoom, type Transform } from '../../lib/canvas/pointerZoom';
   import { toastAgentEdit } from './agentUndo';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';

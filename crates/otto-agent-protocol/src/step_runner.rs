@@ -523,6 +523,7 @@ impl ThreadStepRunner {
         cancel: &CancelSignal,
     ) -> StepOutcome {
         let mut nudged = false;
+        let mut person_turn = false;
         let mut last_reset: Option<DateTime<Utc>> = None;
         let error = loop {
             let settled = match settled.take() {
@@ -537,6 +538,7 @@ impl ThreadStepRunner {
                 }
             };
             first = false;
+            person_turn = settled.person_turn;
             let error = Self::fold(&settled);
             match &error {
                 None => {
@@ -592,7 +594,7 @@ impl ThreadStepRunner {
                 Some(_) => break error,
             }
         };
-        otto_core::heap(|| self.outcome(id, &tally, t, error)).await
+        otto_core::heap(|| self.outcome(id, &tally, t, error, person_turn)).await
     }
 
     async fn outcome(
@@ -601,6 +603,7 @@ impl ThreadStepRunner {
         tally: &Tally,
         t: &StepTurn,
         error: Option<StepError>,
+        person_turn: bool,
     ) -> StepOutcome {
         let s = self.rt.settled_since(id, tally.start_ordinal).await.ok();
         let turn_status = match (&error, s.as_ref().and_then(|s| s.turn_status)) {
@@ -616,6 +619,7 @@ impl ThreadStepRunner {
         StepOutcome {
             thread_id: id.clone(),
             reply: s.as_ref().map(|s| s.answer.clone()).unwrap_or_default(),
+            person_turn,
             handoff_written: t.handoff.as_ref().is_some_and(|h| h.exists()),
             turn_status: turn_status.to_string(),
             error,
@@ -642,6 +646,7 @@ impl ThreadStepRunner {
         StepOutcome {
             thread_id,
             reply: String::new(),
+            person_turn: false,
             handoff_written: false,
             turn_status: if error.class == StepErrorClass::Canceled {
                 "canceled"

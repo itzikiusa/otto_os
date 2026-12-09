@@ -564,8 +564,7 @@ class RuntimeThreads {
     }
   }
 
-  /** Create a session (the CLI is spawned before this resolves) and send
-   *  the opening prompt, if any. */
+  /** Create a session (the CLI is spawned before this resolves) and send the opening prompt, if any. */
   async start(
     workspaceId: string,
     req: {
@@ -575,6 +574,7 @@ class RuntimeThreads {
       /** `title` is a placeholder the agent's own name for it replaces. */
       titleAuto?: boolean;
       model: string | null;
+      accountId?: string | null; // a named provider account (`meta.account_id`); null = the default login
       effort?: string;
       /** The opening turn in plan mode (where the agent has one). */
       plan?: boolean;
@@ -599,7 +599,7 @@ class RuntimeThreads {
       title: req.title,
       ...(req.titleAuto ? { title_auto: true } : {}),
       model: req.model,
-      ...(req.accessMode ? { access_mode: req.accessMode } : {}),
+      ...(req.accessMode ? { access_mode: req.accessMode } : {}), ...(req.accountId ? { account_id: req.accountId } : {}),
     };
     // The thread keeps its effort for later turns (the first prompt still
     // names it), and an embed its tag.
