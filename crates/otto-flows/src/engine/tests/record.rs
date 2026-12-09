@@ -13,6 +13,7 @@ type Turn = dyn Fn(&FlowTurn) -> (Value, Vec<ObservedCommand>) + Send + Sync;
 struct Recorder {
     calls: Mutex<Vec<FlowTurn>>,
     script: Box<Turn>,
+    notices: Mutex<Vec<String>>,
 }
 
 impl Recorder {
@@ -22,6 +23,7 @@ impl Recorder {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
             script: Box::new(script),
+            notices: Mutex::default(),
         })
     }
 
@@ -46,6 +48,10 @@ impl FlowAgentExecutor for Recorder {
 
     async fn root(&self, _: &ThreadFlowRun) -> Result<Option<Id>> {
         Ok(Some("root-thread".into()))
+    }
+
+    async fn notify_thread(&self, _: &Id, message: &str) {
+        self.notices.lock().unwrap().push(message.into());
     }
 
     async fn execute(
@@ -170,6 +176,20 @@ async fn gone(path: &Path) {
     .expect("the run's cleanup removes its checkouts when it ends");
 }
 
+/// Wait for the run's completion notice: its service posts it only after
+/// letting go of the run, so that service will not drive the run again.
+async fn released(executor: &Recorder) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !(executor.notices.lock().unwrap().iter())
+            .any(|n| n.starts_with("✓ Thread Flow completed"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the service lets go of a completed run");
+}
+
 /// The `--baseline` folders of the checks a verifier turn was asked to verify.
 fn baselines(prompt: &str) -> Vec<PathBuf> {
     (verifier_rows(prompt).iter())
@@ -207,6 +227,9 @@ async fn spaced(
     (svc, repo, fs)
 }
 
+/// What builders and fixers are told about the kept recording.
+const OTTOS: &str = "The recording belongs to Otto: never edit or re-record it; a case that is wrong or missing is reported, not changed.";
+
 fn record_step() -> FlowStepSpec {
     step(RECORD_STEP, StepKind::Scan)
 }
@@ -239,6 +262,25 @@ async fn the_record_step_adds_a_replay_check_that_verify_accepts_verbatim() {
         assert!(
             !turn.prompt.contains("--runs 5"),
             "only a benched recording runs 5 times"
+        );
+        // A replay subject that needs building failed where nothing was built.
+        assert!(
+            turn.prompt
+                .contains("from a fresh checkout of the tree with nothing built")
+                && turn.prompt.contains("`go run .`"),
+            "{}",
+            turn.prompt
+        );
+        // A verbose test listing broke the replay when a test was added.
+        assert!(
+            turn.prompt
+                .contains("results that stay the same when tests are added"),
+            "{}",
+            turn.prompt
+        );
+        assert!(
+            !turn.prompt.contains("dominate"),
+            "only a benched recording"
         );
         (json!({"summary": "3 cases over the CLI."}), record(turn, 0))
     });
@@ -290,6 +332,8 @@ async fn the_record_step_adds_a_replay_check_that_verify_accepts_verbatim() {
     );
     assert_eq!(check.title, "Behaviour matches the recording (3 cases)");
     assert_eq!(check.source, "record");
+    // A fixer once re-recorded the kept recording instead of reporting a case.
+    assert!(check.how.contains(OTTOS), "{}", check.how);
     assert_eq!(
         (check.kind, check.priority, check.method),
         (
@@ -327,6 +371,12 @@ async fn a_performance_run_also_gets_the_speedup_check() {
         assert!(
             turn.prompt.contains("--runs 5"),
             "a benched recording runs 5 times"
+        );
+        assert!(
+            turn.prompt
+                .contains("the hot-path cases must dominate the total time"),
+            "{}",
+            turn.prompt
         );
         (
             json!({"summary": "recorded", "replay_subject": "python3 fast.py", "speedup_target": "2"}),
@@ -497,6 +547,9 @@ async fn blueprint_keeps_the_record_check(preset: &str, every_task: bool) {
     );
     if every_task {
         assert_eq!(check.task_ids, tasks);
+        // Builders and fixers get it with the command, in their brief.
+        let brief = crate::token_opt::slice_brief(&done.run, &done.tasks[0], &done.checks);
+        assert!(brief.contains(OTTOS), "{brief}");
     }
     let titles: Vec<_> = done.checks.iter().map(|c| c.title.as_str()).collect();
     assert_eq!(
@@ -533,7 +586,10 @@ async fn a_restart_mid_step_keeps_one_set_of_record_checks() {
         .worktrees
         .join(&id)
         .join(format!("scan-{RECORD_STEP}-0"));
-    gone(&checkout).await;
+    // A service still finishing the run would see it Running below and drive
+    // it beside the restarted one: the "restart" comes after it let go.
+    released(&executor).await;
+    assert!(!checkout.exists(), "the run's cleanup removed its checkout");
     // The daemon stopped after the step's checks were stored, before the
     // step was marked done.
     svc.store

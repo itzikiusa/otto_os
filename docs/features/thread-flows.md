@@ -97,6 +97,10 @@ is judged:
 | Code reading | An agent that did not write the change confirms it in the code and cites file and line. |
 | You judge | Only you can decide. These sit under **Needs you** from the start, with what to look at. |
 
+A command or metric check passes only on one command Otto saw run, so the
+plan is sent back once, with the reason, when a check's command is a pipe, a
+heredoc or a chain (one leading `cd <dir> &&` is fine).
+
 Priority never makes Otto skip a check. It tells you how much a failing check
 is worth when you decide what to do with it.
 
@@ -218,9 +222,12 @@ recording, not an agent's word, decides whether behaviour stayed the same.
    scan) runs in a separate checkout of the starting tree. Its agent picks the
    entry points whose behaviour must not change and writes cases for normal,
    edge and error inputs. Each case runs the code through a process boundary:
-   the program's command line, a test runner that prints per-test results, a
-   small harness script that calls the unit on listed inputs, or an HTTP call
-   to a service the case starts. It then runs `ottod cases record` on them.
+   the program's command line, a test runner (its exit code and failures, not
+   a listing of the tests, which changes when a test is added), a small
+   harness script that calls the unit on listed inputs, or an HTTP call to a
+   service the case starts. Every case works from a fresh checkout with
+   nothing built: when the program needs building, the subject or the case
+   builds it. It then runs `ottod cases record` on them.
 2. Otto checks that it saw that command run and pass with at least one
    recorded case, and that the recording it keeps is the one that command
    printed the digest for. It keeps the recording with the run and adds
@@ -245,7 +252,10 @@ The step's summary lists the recorded cases (name and command, up to 20) in
 "Recorded N cases: … Standing checks every change must pass: …", or ends with
 "No replay check: <why>. The flow goes on without one." The recording is kept under
 `~/Library/Application Support/Otto/otto-runs/thread-flow-evidence/<run>/cases/`
-and removed with the run.
+and removed with the run. Agents can read it but not write it: the sandbox
+denies agent sessions writes anywhere under `thread-flow-evidence/`, and
+builders and fixers are told that a wrong or missing case is reported, not
+changed.
 
 **The language stays the same** unless your request asks otherwise. A
 refactor keeps the programming language and the public API; a performance
@@ -253,7 +263,11 @@ flow optimises in the code's own language. To move code to another language,
 use `/port` and name the target language in the request. It ports one unit
 per task behind the same interface, so the program works at every step, and
 replays the cases recorded from the original against the port. The plan
-names the exact command that will run the port; every case invokes the
+names the exact command that will run the port, and that command must build
+what it needs in a fresh checkout: the toolchain's run form (`go run .`,
+`cargo run -q --release --`) or a launcher script committed with the port.
+A bare path to a build output such as `./port` fails wherever nothing was
+built, as in the closing verification. Every case invokes the
 program through `{subject}`, and the Record step returns that command as the
 port's subject. Without it the run gets no replay check ("No replay check: a
 port needs the command that will run it (replay_subject)"). Error kinds
@@ -382,7 +396,7 @@ case invokes the program through `{subject}`:
 ```
 ottod cases record --out rec --subject 'python3 slug.py' cases.jsonl
 # … port to Rust …
-ottod cases replay --from rec --subject './target/release/slug'
+ottod cases replay --from rec --subject 'cargo run -q --release --'
 ```
 
 A unit with no command line of its own gets a harness script that calls it on

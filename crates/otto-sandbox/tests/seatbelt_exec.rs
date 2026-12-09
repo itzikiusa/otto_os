@@ -270,6 +270,55 @@ fn seatbelt_agent_profile_opens_design_working_copies_only() {
     }
 }
 
+/// A Thread Flow agent in its task checkout under `otto-runs` reads the run's
+/// kept recording but can neither edit nor re-record it (a review fixer once
+/// walked up to `../../../thread-flow-evidence/<run>/cases` and did).
+#[test]
+fn seatbelt_flow_agent_reads_but_cannot_rewrite_the_kept_recording() {
+    if !otto_sandbox::is_supported() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let runs = std::fs::canonicalize(tmp.path())
+        .unwrap()
+        .join("Otto Data")
+        .join("otto-runs");
+    let cwd = runs.join("thread-flow-worktrees").join("R").join("task-1");
+    let cases = runs.join("thread-flow-evidence").join("R").join("cases");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(cases.join("recording")).unwrap();
+    let manifest = cases.join("recording").join("manifest.json");
+    std::fs::write(&manifest, "{}").unwrap();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let data = runs.parent().unwrap();
+    let pol = for_agent(&cwd, Path::new(&home), data, &[], NetworkPolicy::Full);
+
+    assert!(
+        can_write(&pol, &cwd.join("main.go")),
+        "the task checkout stays writable"
+    );
+    assert!(can_read(&pol, &manifest), "replays read the recording");
+    for denied in [
+        manifest.clone(),
+        cases.join("cases.jsonl"),
+        cases.join("recording").join("outputs").join("000.stdout"),
+    ] {
+        assert!(
+            !can_write(&pol, &denied),
+            "{} must stay write-denied",
+            denied.display()
+        );
+    }
+    let (ok, _) = run_sandboxed(&pol, &format!("rm -rf {}", shell_quote(&cases)));
+    assert!(!ok, "nor removed");
+    assert_eq!(
+        std::fs::read_to_string(&manifest).unwrap(),
+        "{}",
+        "the recording is unchanged"
+    );
+    assert!(!cases.join("cases.jsonl").exists());
+}
+
 /// Minimal shell-quote for a path inside a `/bin/sh -c` script.
 fn shell_quote(p: &Path) -> String {
     format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"))

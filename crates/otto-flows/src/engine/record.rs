@@ -216,7 +216,7 @@ fn record_prompt(ottod: &str, bench: bool) -> String {
     let (runs, timing) = if bench {
         (
             " --runs 5",
-            " Include the hot paths the change must speed up, with inputs large enough to time; the recording is benched against the change.",
+            " Include the hot paths the change must speed up, with inputs large enough to time; the recording is benched against the change. The whole case set is timed, so cases that merely start the program dilute the measured speedup: the hot-path cases must dominate the total time.",
         )
     } else {
         ("", "")
@@ -224,13 +224,16 @@ fn record_prompt(ottod: &str, bench: bool) -> String {
     format!(
         "RECORD BEHAVIOUR BEFORE THE CHANGE. Write your files only inside {FOLDER}/ in your working directory and change no tracked source file; building the program is fine.\n\
          1. From the plan above, choose the entry points whose behaviour must not change.{timing}\n\
-         2. Write {FOLDER}/cases.jsonl, one JSON object per line: {{\"name\": unique, \"cmd\": shell command, \"stdin\"?: string, \"timeout_secs\"?: number, \"compare_stderr\"?: bool}}. Cover normal, edge and error inputs. Each case runs as sh -c <cmd> in the working directory (the checkout root), not in {FOLDER}/, and must be deterministic (no clocks, random values, absolute temporary paths or network) and fast, and exercise the code through a process boundary: the program's CLI, a test runner invocation that prints per-test results, a small harness script that calls the unit on listed inputs and prints the results, or an HTTP call to a service the case starts. Write `{{subject}}` in cmd where the program under test is invoked; it stands for the --subject value. Helper scripts go in {FOLDER}/harness/ (the record command copies them into the recording) and cases call them as {{recording}}/harness/<file>, unquoted: Otto quotes the folder.\n\
+         2. Write {FOLDER}/cases.jsonl, one JSON object per line: {{\"name\": unique, \"cmd\": shell command, \"stdin\"?: string, \"timeout_secs\"?: number, \"compare_stderr\"?: bool}}. Cover normal, edge and error inputs. Each case runs as sh -c <cmd> in the working directory (the checkout root), not in {FOLDER}/, and must be deterministic (no clocks, random values, absolute temporary paths or network) and fast, and exercise the code through a process boundary: the program's CLI, a test runner invocation, a small harness script that calls the unit on listed inputs and prints the results, or an HTTP call to a service the case starts. Record results that stay the same when tests are added (a test runner's exit code and the failures it prints), never output that lists the tests themselves: a verbose listing breaks the replay as soon as a test is added. Every case must work from a fresh checkout of the tree with nothing built: when the program has to be built, the subject or the case builds it, e.g. `go run .`, `cargo run -q --release --` or a launcher script that builds first. Write `{{subject}}` in cmd where the program under test is invoked; it stands for the --subject value. Helper scripts go in {FOLDER}/harness/ (the record command copies them into the recording) and cases call them as {{recording}}/harness/<file>, unquoted: Otto quotes the folder.\n\
          3. Run exactly: {} cases record --out {FOLDER}/recording{runs} {FOLDER}/cases.jsonl (add --subject '<the command that runs the program now>' after --out when cases use {{subject}}). Run it on its own, as one command with nothing before or after it (no &&, ;, cd, heredoc or script around it): Otto accepts the recording only from a record command it sees run alone. It must exit 0 and print OTTO_METRIC cases_recorded=<n>; fix the cases until it does. A case it reports unstable is left out of replay: make it deterministic or drop it.\n\
          Return {{summary, cases: the number recorded, subject: the command that runs the original, replay_subject: only when the result will be run by a different command than the original (a port to another language) the command that will run it, else null, speedup_target: the speedup the request asks for as a number, else null}}. \
          When nothing can be recorded through a process boundary, run nothing and say why in summary; the flow goes on without a replay check.",
         shell_word(ottod)
     )
 }
+
+/// What builders and fixers are told with a replay command.
+const OTTOS: &str = "The recording belongs to Otto: never edit or re-record it; a case that is wrong or missing is reported, not changed.";
 
 /// The command that replays the recording at `from` (locked to `digest`)
 /// against the current tree, or against `subject` (a port's command).
@@ -263,7 +266,7 @@ fn replay_check(cases: u64, command: &str) -> ThreadFlowCheck {
         kind: CheckKind::Command,
         priority: CheckPriority::High,
         command: Some(command.into()),
-        how: "Run the command verbatim from the flow folder; it prints each mismatch and exits 0 only when every case matches.".into(),
+        how: format!("Run the command verbatim from the flow folder; it prints each mismatch and exits 0 only when every case matches. {OTTOS}"),
         expect: format!("matched {cases} of {cases} cases"),
         metric: None,
         requests: Vec::new(),
@@ -293,7 +296,7 @@ pub(super) fn speedup_check(replay: &str, baseline: &Path, target: Option<f64>) 
             "{replay} --bench{flag} --baseline {}",
             shell_word(&baseline.to_string_lossy())
         )),
-        how: "Run the command verbatim from the flow folder on a quiet machine.".into(),
+        how: format!("Run the command verbatim from the flow folder on a quiet machine. {OTTOS}"),
         expect: "OTTO_METRIC speedup above the target and the noise band".into(),
         metric: Some(CheckMetric {
             name: "speedup".into(),
