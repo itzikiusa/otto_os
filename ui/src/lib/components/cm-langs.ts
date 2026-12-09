@@ -7,20 +7,19 @@
 // compartment once the pack resolves (CodeEditor guards the swap against a
 // rebuilt view / switched doc).
 //
-// SQL and Redis stay STATIC on purpose: they power the hot-path DB console.
+// SQL stays STATIC on purpose: it powers the hot-path DB console. Redis loads
+// on demand like the rest (the query editor warms it for a Redis connection).
 import type { Extension } from '@codemirror/state';
 import { foldInside, foldNodeProp, forceParsing, LanguageSupport, syntaxTree } from '@codemirror/language';
 import { ViewPlugin, type EditorView, type ViewUpdate } from '@codemirror/view';
 import { startMeasurement } from '../telemetry.ts';
 import { sql } from '@codemirror/lang-sql';
 import { sqlDialect as dialectFor, type SqlDialectName } from '../sql-dialects.ts';
-import { redisLang } from './redis-lang.ts';
 
 type Build = (dialect: SqlDialectName) => Extension;
 
 const SYNC: Record<string, Build> = {
   sql: (d) => sql({ dialect: dialectFor(d) }),
-  redis: () => redisLang(),
 };
 
 const js = () => import('@codemirror/lang-javascript');
@@ -39,6 +38,7 @@ const config = () => import('./cm-langs-config.ts');
 const infra = () => import('./cm-langs-infra.ts');
 
 const LOADERS: Record<string, () => Promise<Build>> = {
+  redis: () => import('./redis-lang.ts').then((m) => () => m.redisLang()),
   js: () => js().then((m) => () => m.javascript()),
   jsx: () => js().then((m) => () => m.javascript({ jsx: true })),
   ts: () => js().then((m) => () => m.javascript({ typescript: true })),

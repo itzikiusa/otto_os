@@ -31,18 +31,15 @@
   import DbConnErrorBanner from './DbConnErrorBanner.svelte';
   import { connDiagnose } from './diagnose.svelte';
   import { sshTabs } from './ssh-tabs.svelte';
-  import DbSavedHistorySidebar from './DbSavedHistorySidebar.svelte';
   import { editorBar } from './workbenchBar.svelte';
   import { comparePin, toggleCompare } from './comparePin.svelte';
   import { closeDbWithGuard } from './conn-close';
   import { KIND_LABEL, type KindWithLabel } from '../../lib/database/kindLabel';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { buildDbCliSnippet, cliLabelForKind } from '../../lib/database/cliSnippet';
-  import { processEngine } from './process-list';
   import { copyWithToast } from '../../lib/clipboard';
   import { databaseAccessChild } from '../../lib/access-options';
   import { database, engineGlyph, type DbMainTab, type DbSideTab, type SshTab } from '../../lib/stores/database.svelte';
-  import { useMysqlNoBackslash } from '../../lib/database/sql-dialect';
   import { orderedWorkbenchTabs, workbenchTabCloseMenuItems, type WorkbenchTabRef } from '../../lib/database/workbenchTabs';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import { brokers } from '../../lib/stores/brokers.svelte';
@@ -57,8 +54,6 @@
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
   import type { BrokerCluster, Connection } from '../../lib/api/types';
-  // Literals follow the selected MySQL session's NO_BACKSLASH_ESCAPES (C-269).
-  useMysqlNoBackslash(() => database.capabilities?.no_backslash_escapes === true);
 
   // Secondary views and SSH/Kafka/SFTP panes load on first open (common views prefetch on idle).
   const StructureLazy = lazyComponent(() => import('./StructureView.svelte'));
@@ -70,6 +65,7 @@
   const DiagnoseAsideLazy = lazyComponent(() => import('./DiagnoseAside.svelte'));
   const SshPaneLazy = lazyComponent(() => import('./SshPane.svelte'));
   const SftpLazy = lazyComponent(() => import('../connections/SftpBrowser.svelte'));
+  const SavedHistoryLazy = lazyComponent(() => import('./DbSavedHistorySidebar.svelte'));
   let sftpConn = $state<Connection | null>(null);
   // The assistant embeds a Terminal (xterm) — only loaded when it's opened.
   const AssistantLazy = lazyComponent(() => import('./DbAssistantPanel.svelte'));
@@ -84,6 +80,7 @@
       StructureLazy.prefetch();
       DashboardsLazy.prefetch();
       DiagramLazy.prefetch();
+      SavedHistoryLazy.prefetch();
     }, 4000),
   );
   // Edit form, opened from a tab's menu, the connection-error banner or the
@@ -124,7 +121,7 @@
       ...(database.isWarming(c.id) ? [{ label: 'Stop connecting', icon: 'stop', action: () => database.stopConnecting(c.id) }] : []),
       ...(database.connStatus.get(c.id)?.phase === 'idle' && database.selectedConnId !== c.id ? [{ label: 'Connect in background', icon: 'refresh', action: () => void database.warm(c.id) }] : []),
       ...popoutItems(`database/${c.id}`, c.name),
-      ...(processEngine(c.kind) ? [{ label: 'Processes…', icon: 'gauge', action: () => (processesFor = c) }] : []),
+      ...(['mysql', 'clickhouse', 'postgres', 'mongodb'].includes(c.kind) ? [{ label: 'Processes…', icon: 'gauge', action: () => (processesFor = c) }] : []), // = processEngine (process-list stays out of this chunk)
       { separator: true },
       ...(connectionAccess(c,'configure','admin') ? [{ label: 'Edit…', icon: 'edit', action: () => editConnection(c) }] : []),
       ...(auth.isRoot || connectionAccess(c,'manage_access','admin') ? [{ label: 'Access', icon: 'key', action: () => {accessFor=c;} }] : []),
@@ -752,7 +749,7 @@
 
 {#snippet schemaSideBody()}
   {#if database.sideTab === 'saved' || database.sideTab === 'history'}
-    <DbSavedHistorySidebar mode={database.sideTab} />
+    <LazyMount lazy={SavedHistoryLazy} what="the saved queries" variant="panel" props={{ mode: database.sideTab }} />
   {:else}
     <!-- The header names the server; the tree starts right away. -->
     <SchemaTree />

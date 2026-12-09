@@ -40,7 +40,7 @@ function setup() {
     require: (path: string) => {
       if (path.startsWith('./database/')) return load(new URL(`../src/lib/stores/${path.slice(2)}.ts`, import.meta.url));
       // A sub-store's own sibling import (database/filters → ./statement).
-      if (path === './statement' || path === './model') return load(new URL(`../src/lib/stores/database/${path.slice(2)}.ts`, import.meta.url));
+      if (path === './statement' || path === './model' || path === './queryCancel') return load(new URL(`../src/lib/stores/database/${path.slice(2)}.ts`, import.meta.url));
       if (path.endsWith('/client')) return { api, ApiError, withDeadline: (p: unknown) => p, READ_DEADLINE_MS: 1, isAbortError: (e: Error) => e.name === 'AbortError' };
       if (path.endsWith('/workspace.svelte')) return { ws };
       if (path.endsWith('/auth.svelte')) return { auth: { user: { id: 'user' } } };
@@ -65,7 +65,7 @@ function setup() {
       if (path.endsWith('/id')) return id;
       if (path.endsWith('/db-result-budget')) return resultBudget;
       if (path.endsWith('/grid-tab-state')) return { parkedEditCount: () => 0 };
-      if (path.endsWith('/sql-dialect')) return { obviousWriteVerb: (s: string) => (/^\s*update\b/i.test(s) ? 'UPDATE' : null), tableRefFromNodeId() {} };
+      if (path.endsWith('/sql-dialect')) return { obviousWriteVerb: (s: string) => (/^\s*update\b/i.test(s) ? 'UPDATE' : null), tableRefFromNodeId() {}, useMysqlNoBackslash() {} };
       return strictRequire(['/api/types', '/components/exporters', '/mongo-format', '/sql-util', '/bson', '/filter-chips', '/error-normalize',
         '/clipboard', '/poll', '/editor-history', '/confirm.svelte'].map((p) => [p, unused(p)] as const))(path);
     },

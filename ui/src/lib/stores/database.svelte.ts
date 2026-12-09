@@ -23,6 +23,7 @@ import type {
 import { ws } from './workspace.svelte';
 import { toasts } from '../toast.svelte';
 import { formatMongo } from '../database/mongo-format';
+import { useMysqlNoBackslash } from '../database/sql-dialect';
 import {
   defaultVarSpec,
   stripJavaStringConcat,
@@ -994,3 +995,4 @@ if (typeof window !== 'undefined') {
   });
 }
 resourceAccess.subscribe(change=>database.onAccessChange(change));
+useMysqlNoBackslash(() => database.capabilities?.no_backslash_escapes === true); // C-269

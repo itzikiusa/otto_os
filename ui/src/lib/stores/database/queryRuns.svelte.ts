@@ -16,7 +16,6 @@ import type {
 } from '../../api/types';
 import { toasts } from '../../toast.svelte';
 import { router } from '../../router.svelte';
-import { normalizeDbError } from '../../database/error-normalize';
 import { parkedEditCount, releaseGridResult } from '../../database/grid-tab-state';
 import { estimateResultBytes, evictGridCacheNow, isReleased, releasedStub, resultBudget } from '../db-result-budget';
 import { loadErrorText } from '../../loadError';
@@ -358,7 +357,8 @@ export class DbQueryRunsStore {
         // Headline only (the normalised title) — the full error, cause and
         // hint wait in the tab's ErrorPanel.
         if (!this.isVisibleTab(id, t)) {
-          toasts.error('Couldn’t query', normalizeDbError(runEngine, loadErrorText(e), sql).title);
+          const msg = loadErrorText(e);
+          void import('../../database/error-normalize').then((m) => toasts.error('Couldn’t query', m.normalizeDbError(runEngine, msg, sql).title));
         }
         return null;
       }
