@@ -2848,3 +2848,80 @@ async fn a_resolved_conflict_can_be_reopened() {
     );
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+/// G-241: Save takes an optional message and can leave untracked files in
+/// place; without either it stays `stash push --include-untracked`.
+#[tokio::test]
+async fn stash_save_takes_a_message_and_can_keep_untracked_files() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let sh = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .status()
+            .expect("spawn git")
+            .success();
+        assert!(ok, "git {args:?} failed");
+    };
+    sh(&["config", "user.email", "otto@test.local"]);
+    sh(&["config", "user.name", "Otto Test"]);
+    sh(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "init"]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws,
+            name: "stash-save".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let save = |message: Option<&str>, include_untracked: Option<bool>| {
+        repo_stash(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(repo.id.clone()),
+            Json(StashReq {
+                op: "save".into(),
+                sha: None,
+                message: message.map(str::to_owned),
+                include_untracked,
+            }),
+        )
+    };
+    let git = LocalGit::new(&dir);
+
+    // Named, tracked only: the scratch file stays.
+    std::fs::write(dir.join("a.txt"), "edited\n").unwrap();
+    std::fs::write(dir.join("scratch.txt"), "loose\n").unwrap();
+    let _ = save(Some("half-done login"), Some(false)).await.unwrap();
+    assert!(
+        dir.join("scratch.txt").exists(),
+        "untracked file left in place"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+        "base\n"
+    );
+    let list = git.stash_list().await.unwrap();
+    assert!(
+        list[0].message.contains("half-done login"),
+        "{}",
+        list[0].message
+    );
+
+    // Today's default: everything, including the untracked file.
+    let _ = save(None, None).await.unwrap();
+    assert!(
+        !dir.join("scratch.txt").exists(),
+        "default still sweeps untracked files"
+    );
+    assert_eq!(git.stash_list().await.unwrap().len(), 2);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

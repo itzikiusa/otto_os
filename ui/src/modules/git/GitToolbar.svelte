@@ -350,10 +350,10 @@
 
   const DONE = { save: 'Stashed', pop: 'Stash popped', apply: 'Stash applied', drop: 'Stash dropped' } as const;
   /** save | pop (the newest) | pop/apply/drop one stash by its SHA. */
-  async function stashOp(op: 'save' | 'pop' | 'apply' | 'drop', s?: StashInfo): Promise<void> {
+  async function stashOp(op: 'save' | 'pop' | 'apply' | 'drop', s?: StashInfo, save?: { message: string; include_untracked: boolean }): Promise<void> {
     busy = op === 'save' ? 'stash' : 'pop';
     try {
-      const st = await api.post<RepoStatusResp>(`/repos/${repoId}/stash`, s ? { op, sha: s.sha } : { op });
+      const st = await api.post<RepoStatusResp>(`/repos/${repoId}/stash`, s ? { op, sha: s.sha } : { op, ...save });
       onstatus(st);
       // The graph's STASHES section + stash node reload with it.
       onrefresh?.();
@@ -373,6 +373,15 @@
     } finally {
       busy = '';
     }
+  }
+
+  /** G-241: the Stash button stays one click; this names the stash and can leave new files out. */
+  async function stashWithMessage(): Promise<void> {
+    const box = { label: 'Include untracked files', checked: true };
+    const message = await confirmer.promptText('Stash the working changes as', {
+      title: 'Stash changes', confirmLabel: 'Stash', placeholder: `WIP on ${status.branch}`, allowEmpty: true, checkbox: box,
+    });
+    if (message !== null) await stashOp('save', undefined, { message, include_untracked: box.checked });
   }
 
   /** Pop's caret: every stash (pop / apply / drop), then the browser. */
@@ -408,10 +417,12 @@
         { label: stashCount ? `Browse stashes (${stashCount})…` : 'Browse stashes…', icon: 'eye', disabled: nothingToPop, action: browseStashes },
       ] : []),
     ];
+    const stashNamed: MenuItem = { label: 'Stash with message…', icon: 'stash', disabled: working || clean, title: clean ? 'Nothing to stash — the working tree is clean' : 'Name the stash; choose whether untracked files go with it', action: () => void stashWithMessage() };
     return [
       ...verbs,
       ...(verbs.length ? [{ separator: true }] : []),
       { label: 'New branch…', icon: 'plus', title: `Create a new branch from ${status.branch} and switch to it`, action: () => void doCreateBranch() },
+      ...(variant === 'sync' ? [] : [stashNamed]),
       { separator: true },
       {
         label: 'Auto-fetch', checked: git.autoFetchEnabled, action: () => git.setAutoFetch(!git.autoFetchEnabled),

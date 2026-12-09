@@ -3311,9 +3311,13 @@ struct StashReq {
     /// (absent = top of the stack); ignored by `save`.
     #[serde(default)]
     sha: Option<String>,
-    /// `restore`: the reflog subject to store the commit under.
+    /// `restore`: the reflog subject to store the commit under; `save`: the
+    /// stash's message (G-241).
     #[serde(default)]
     message: Option<String>,
+    /// `save`: false leaves untracked files in place (default true).
+    #[serde(default)]
+    include_untracked: Option<bool>,
 }
 
 async fn repo_stash(
@@ -3328,7 +3332,11 @@ async fn repo_stash(
     let before = crate::worktree_changes::before(&git).await;
     match req.op.as_str() {
         "save" => {
-            git.stash_save().await?;
+            git.stash_save_with(
+                req.message.as_deref(),
+                req.include_untracked.unwrap_or(true),
+            )
+            .await?;
         }
         // `pop` with a sha pops THAT stash (the stash browser); without one
         // it is git's positional top-of-stack pop (the toolbar button).
