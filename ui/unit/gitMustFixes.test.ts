@@ -227,6 +227,8 @@ test('graphActions uses confirmOutward for tag push, local+remote branch delete,
     '../../../lib/stores/workspace.svelte': { ws: { currentId: 'w1' } },
     '../pullFlow': { runPull: async () => {} },
     '../stashUndo': { toastStashDropped: () => {} },
+    '../operationState': loadSource(new URL('../src/modules/git/operationState.ts', import.meta.url), {}),
+    '../submoduleFollow': { followSubmodules: async () => {}, followsSubmodules: () => false, setFollowSubmodules() {} },
   });
 
   const a = mod.createGraphActions({
