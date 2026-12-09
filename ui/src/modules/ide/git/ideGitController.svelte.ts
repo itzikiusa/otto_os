@@ -16,6 +16,7 @@ import { loadErrorText } from '../../../lib/loadError';
 import { git } from '../../../lib/stores/git.svelte';
 import { SCRATCH_WORKSPACE_ID, ws } from '../../../lib/stores/workspace.svelte';
 import { toastError } from '../../../lib/toastError';
+import { toasts } from '../../../lib/toast.svelte';
 import {
   ide,
   ideBasename,
@@ -28,6 +29,9 @@ import { detectTextEol, diskEolsOf, normalizeEditorLf } from '../store/ideTypes'
 import { buildIdeTreeGitOverlay, type IdeTreeGitOverlay } from './ideGitTreeOverlay';
 
 export type { IdeGitLetter, IdeTreeGitOverlay } from './ideGitTreeOverlay';
+
+/** The one answer every IDE discard confirm gives (G-016): the daemon backs the files up first. */
+export const DISCARD_UNDO = 'Otto keeps a backup stash first: Undo in the notice afterwards restores it.';
 
 export interface IdeGitHistoryTab {
   key: string;
@@ -65,6 +69,13 @@ class IdeGitController {
 
   constructor() {
     onIdeTargetReset(() => this.reset());
+    // G-063: the store applies a watcher event only for repos someone shows — hold every IDE repo.
+    $effect.root(() => {
+      $effect(() => {
+        const offs = this.repos.map((r) => git.subscribeRepo(r.id));
+        return () => offs.forEach((off) => off());
+      });
+    });
     if (typeof window !== 'undefined') {
       window.addEventListener('otto:git-worktree-discarded', (ev: Event) => {
         const det = (ev as CustomEvent<{ repoId?: string; paths?: string[] }>).detail;
@@ -630,7 +641,8 @@ class IdeGitController {
     return s;
   }
 
-  async discardPaths(repoId: string, paths: string[], keepStaged: boolean): Promise<RepoStatusResp> {
+  /** Discard and say so in a notice whose Undo applies the backup stash the daemon kept (G-016). */
+  async discardPaths(repoId: string, paths: string[], keepStaged: boolean, title: string): Promise<RepoStatusResp> {
     const req: DiscardReq = keepStaged ? { paths, keep_staged: true } : { paths };
     const s = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(repoId)}/discard`, req);
     git.setStatus(repoId, s);
@@ -644,9 +656,20 @@ class IdeGitController {
       const base = normSlash(repo.path);
       await ide.loadTree();
       for (let i = 0; i < paths.length; i++) {
-        await this.reloadIdeTabIfOpen(`${base}/${paths[i].replace(/^\/+/, '')}`);
+        // G-003: a tab with unsaved edits keeps them; its next save asks about the disk change.
+        await this.reloadIdeTabIfOpen(`${base}/${paths[i].replace(/^\/+/, '')}`, { onlyIfClean: true });
       }
     }
+    const sha = s.backup_stash;
+    toasts.push('info', title, undefined, 8000, {
+      action: sha ? {
+        label: 'Undo',
+        run: () => api.post<RepoStatusResp>(`/repos/${encodeURIComponent(repoId)}/stash`, { op: 'apply', sha }).then(async (u) => {
+          git.setStatus(repoId, u);
+          if (repo) await this.reloadCleanOpenTabsForRepo(repo.path);
+        }, (e) => void toastError('Couldn’t undo the discard', e)),
+      } : undefined,
+    });
     return s;
   }
 

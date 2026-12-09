@@ -4,6 +4,7 @@
   import { confirmer as ask } from '../../lib/confirm.svelte';
   import { stashTitle as title } from './gitopsPlan';
   import { toastStashDropped } from './stashUndo';
+  import { warnStashConflicts } from '../../lib/gitStashOutcome';
   /** The Git header's Pop caret: every stash (pop / apply / drop — a drop
    *  confirms), then this browser. Here, not in the header's chunk: it loads
    *  with the first click. */
@@ -55,7 +56,6 @@
   import { copyWithToast } from '../../lib/clipboard';
   import Icon from '../../lib/components/Icon.svelte';
   import { plural } from '../../lib/plural';
-  import { needResolution } from '../../lib/api/git';
   import { relativeAge, splitPatch, stashTitle } from './gitopsPlan';
 
   interface Props {
@@ -174,15 +174,9 @@
     try {
       const status = await api.post<RepoStatusResp>(`/repos/${repoId}/stash`, { op, sha: s.sha });
       onchanged(status);
-      const conflicts = status.changes.filter((c) => c.kind === 'conflicted').length;
-      if (conflicts > 0 && op !== 'drop') {
-        toasts.warn(
-          op === 'pop' ? 'Popped with conflicts' : 'Applied with conflicts',
-          `${needResolution(conflicts)}. The stash entry was kept.`,
-        );
-      } else if (op === 'drop') {
+      if (op === 'drop') {
         toastStashDropped(repoId, s, async (st) => { onchanged(st); await loadList(s.sha); });
-      } else {
+      } else if (!warnStashConflicts(op, status)) {
         toasts.success(op === 'apply' ? 'Stash applied' : 'Stash popped', label);
       }
       await loadList(op === 'apply' ? s.sha : null);
