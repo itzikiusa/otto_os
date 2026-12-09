@@ -19,8 +19,10 @@
   import { toastError } from '../../../lib/toastError';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { METHOD, apiEvidence, checkCounts, checkFilter, checkGroups, checkMeta, checkMix, checkSource, checksByTaskGroup, evidencePath, taskGroupStatus, evidenceRound, evidenceView, needsYou, priorityMeta, type CheckFilter } from './flowModel';
+  import { METHOD, apiEvidence, checkCounts, checkFilter, checkGroups, checkMix, checkSource, checksByTaskGroup, evidencePath, taskGroupStatus, evidenceRound, evidenceView, needsYou, priorityMeta, type CheckFilter } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
+  import FlowCheckStage from './FlowCheckStage.svelte';
+  import { checkLifecycle, lifecycleCtx, lifecycleMix } from './checkLifecycle';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
 
@@ -36,6 +38,8 @@
   const FILTERS: [CheckFilter, string][] = [['needsYou', 'Needs you'], ['failing', 'Failing'], ['pending', 'Pending'], ['passed', 'Passed'], ['high', 'High priority']];
   const filterCount = (f: CheckFilter): number => checkFilter(checks, f).length;
   const open = $derived(snap.run.status !== 'completed' && snap.run.status !== 'cancelled');
+  /** Task statuses and the Verify / Review steps: each row's lifecycle stage reads them. */
+  const lc = $derived(lifecycleCtx(snap));
   const taskTitle = $derived(new Map(snap.tasks.map((t) => [t.id, t.title])));
   const SECTIONS = [
     ['needsYou', 'Needs you'],
@@ -105,13 +109,13 @@
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
   }
 
-  /** The row's right-hand line: the latest measurement or evidence, else its state. */
+  /** The row's right-hand line, after its stage: the latest measurement or evidence. */
   function line(c: ThreadFlowCheck): string {
     const ev = c.evidence.at(-1);
     if (c.kind === 'metric' && ev?.value != null) return `${ev.value}${c.metric?.unit ?? ''}${c.attempts > 1 ? ` after ${plural(c.attempts, 'round')}` : ''}`;
-    if (ev?.summary) return ev.summary;
-    if (needsYou(c) && c.kind === 'human') return 'Your call';
-    return checkMeta(c.status).label;
+    // A task's own check while it is still open: early evidence, not a pass.
+    if (ev?.summary && ev.round === 0 && c.status === 'pending') return `Task check: ${ev.summary}`;
+    return ev?.summary ?? '';
   }
 
   /** An evidence image's `src`, fetched with the session's auth; revoked when the thumbnail goes. */
@@ -203,7 +207,7 @@
   {:else if byTask.length}
     {#each byTask as g (g.name)}
       <details class="fcl-group fcl-task-group" open={isGroupOpen(g)} ontoggle={(e) => setGroupOpen(g.name, e.currentTarget.open)} data-status={taskGroupStatus(g)} data-testid="flow-check-group">
-        <summary class="fcl-h"><span dir="auto">{g.name}</span> <span class="num">{g.passed} of {g.checks.length} passed{g.failing ? ` · ${g.failing} failing` : ''}</span></summary>
+        <summary class="fcl-h"><span dir="auto">{g.name}</span> <span class="num" data-testid="flow-check-group-mix">{lifecycleMix(g.checks, lc)}</span></summary>
         <ul class="fcl-list">{#each g.checks as c (c.id)}{@render row(c)}{/each}</ul>
       </details>
     {/each}
@@ -229,14 +233,15 @@
   {@const isOpen = expanded.has(c.id)}
   {@const stuck = c.status === 'needs_decision'}
   {@const human = needsYou(c) && !stuck}
-  <li class="fcl-row" data-testid="flow-check-{c.id}" data-status={c.status}>
+  {@const life = checkLifecycle(c, lc)}
+  <li class="fcl-row" data-testid="flow-check-{c.id}" data-status={c.status} data-stage={life.stage}>
     <div class="fcl-top">
       <button type="button" class="fcl-toggle" aria-expanded={isOpen} aria-controls="{uid}-c-{c.id}" onclick={() => toggle(c.id)}>
         <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} />
         <FlowBadge meta={priorityMeta(c.priority)} />
         <span class="fcl-title" dir="auto">{c.title}</span>
         <span class="fcl-kind"><span class="fcl-kind-name">{KINDS[c.kind] ?? c.kind}</span><span class="fcl-rung" title="Verification ladder rung">{METHOD[c.method]?.label ?? c.method}</span></span>
-        <span class="fcl-line ellipsis" title={line(c)} data-testid="flow-check-line-{c.id}">{line(c)}</span>
+        <span class="fcl-line ellipsis" title={[life.label, line(c)].filter(Boolean).join(' — ')} data-testid="flow-check-line-{c.id}"><FlowCheckStage {life} testid="flow-check-stage-{c.id}" />{#if line(c)} {line(c)}{/if}</span>
       </button>
       {#if open && stuck}
         <button type="button" class="btn small primary" disabled={busy !== null} data-testid="flow-check-fix-{c.id}" title={moonshot(c) ? 'The planner gets another set of explore rounds' : 'Agents get another set of rounds'} onclick={() => void save(c, { decision: 'fix' })}>{moonshot(c) ? 'Continue' : 'Fix it'}</button>
