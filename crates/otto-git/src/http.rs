@@ -216,7 +216,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/repos/{id}/push", post(repo_push))
         .route("/repos/{id}/push/preflight", post(repo_push_preflight))
         .route("/repos/{id}/push-target", get(repo_push_target))
-        .route("/repos/{id}/push-outlook", get(crate::push_outlook::repo_push_outlook))
+        .merge(crate::push_outlook::routes())
         .route("/repos/{id}/pull", post(repo_pull))
         .route("/repos/{id}/checkout", post(repo_checkout))
         // graph context-menu ops (commit / branch / tag)

@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::{Extension, Json};
+use axum::routing::get;
+use axum::{Extension, Json, Router};
 use otto_core::auth::AuthUser;
 use otto_core::domain::WorkspaceRole;
 use otto_core::{Id, Result};
@@ -82,7 +83,11 @@ impl LocalGit {
     }
 }
 
-pub(crate) async fn repo_push_outlook(
+pub(crate) fn routes() -> Router<Arc<dyn GitCtx>> {
+    Router::new().route("/repos/{id}/push-outlook", get(repo_push_outlook))
+}
+
+async fn repo_push_outlook(
     State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<Id>,

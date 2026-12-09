@@ -8,7 +8,7 @@ import ts from 'typescript';
 // commits a force push drops, and after Otto's own amend leads with force.
 
 function flow(choose: (msg: string, o: { options: { label: string; kind: string }[] }) => void) {
-  const ctx: Record<string, any> = { Error, confirmer: { choose: async (m: string, o: never) => (choose(m, o), { value: null }) } };
+  const ctx: Record<string, any> = { Error, plural: (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`, confirmer: { choose: async (m: string, o: never) => (choose(m, o), { value: null }) } };
   const fns = ['pushFlow.ts', 'pullFlow.ts'].map((f) => {
     const ast = ts.createSourceFile(f, readFileSync(new URL(`../src/modules/git/${f}`, import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     return ast.statements.filter(ts.isFunctionDeclaration).filter((n) => f === 'pushFlow.ts' || n.name?.text === 'commitLines').map((n) => n.getText(ast).replace(/^export\s+/, '')).join('\n');

@@ -822,7 +822,7 @@
         <span class="wp-del">−{totals.deleted.toLocaleString()}</span>
       </span>
     {/if}
-    {#if status.changes.length > 20}<input class="wp-filter" type="search" placeholder="Filter" aria-label="Filter changed files by path or kind (untracked, deleted…)" aria-keyshortcuts="/" bind:value={filter} onkeydown={(e) => { if (e.key === 'Escape') filter = ''; }} />{/if}
+    {#if status.changes.length > 20}<input class="wp-filter" type="search" dir="ltr" placeholder="Filter" aria-label="Filter changed files by path or kind (untracked, deleted…)" aria-keyshortcuts="/" bind:value={filter} onkeydown={(e) => { if (e.key === 'Escape') filter = ''; }} />{/if}
     <span class="grow"></span>
     {#if inUnstaged.length + inUntracked.length > 0}
       <button

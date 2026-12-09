@@ -13,6 +13,7 @@ import type { CommitBrief, PushOutlook, PushReq, PushTarget, RepoStatusResp } fr
 import { toasts } from '../../lib/toast.svelte';
 import { confirmer } from '../../lib/confirm.svelte';
 import { commitLines, runPull } from './pullFlow';
+import { plural } from '../../lib/plural';
 import { pushRefusal } from './push-errors';
 import { runPushPreflight } from './pushPreflight';
 
@@ -31,7 +32,8 @@ export function outlookTitle(base: string, o: PushOutlook | null): string {
 export async function askRejectedPush(branch: string, upstream: string | null, allowForce = true, sourceSha?: string, opts: { rewrote?: boolean; removed?: CommitBrief[]; removedTotal?: number } = {}): Promise<RejectedChoice> {
   const target = upstream ?? `origin/${branch}`;
   const lead = allowForce && opts.rewrote;
-  const removed = opts.removed?.length ? `\n\nForce push removes ${opts.removedTotal ?? opts.removed.length} commit${(opts.removedTotal ?? opts.removed.length) === 1 ? '' : 's'} from ${target}:\n${commitLines(opts.removed, opts.removedTotal ?? opts.removed.length, true)}` : '';
+  const gone = opts.removedTotal ?? opts.removed?.length ?? 0;
+  const removed = opts.removed?.length ? `\n\nForce push removes ${plural(gone, 'commit')} from ${target}:\n${commitLines(opts.removed, gone, true)}` : '';
   const pull = { label: 'Pull', value: 'pull', kind: lead ? ('normal' as const) : ('primary' as const) };
   const force = { label: 'Force push with lease', value: 'force', kind: 'danger' as const };
   const { value } = await confirmer.choose(
