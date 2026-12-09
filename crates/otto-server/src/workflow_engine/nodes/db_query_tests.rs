@@ -44,8 +44,11 @@ fn step(kind: &str, params: Value) -> Value {
     json!({"id": "db", "kind": kind, "name": "DB", "params": params})
 }
 
+/// A step stored before 0.7.12 has no `mask` / `timeout_ms`: it keeps
+/// raw rows and no statement deadline, as it ran then. A new step from the
+/// editor carries `mask: true` and `timeout_ms: 60000` (C-504, C-507).
 #[test]
-fn request_defaults_read_only_masked_and_bounded() {
+fn request_keeps_stored_steps_raw_and_unbounded_and_new_steps_masked() {
     let q = request(
         Engine::Clickhouse,
         "db_query",
@@ -57,13 +60,21 @@ fn request_defaults_read_only_masked_and_bounded() {
         q.read_only,
         "db_query is read-only on every connection (C-505)"
     );
-    assert_eq!(q.mask, Some(true), "rows are masked by default (C-504)");
+    assert_eq!(q.mask, None, "a stored step's rows stay raw");
     assert_eq!(
-        q.timeout_ms,
-        Some(60_000),
-        "a statement deadline by default (C-507)"
+        q.timeout_ms, None,
+        "a stored step has no statement deadline"
     );
     assert_eq!(q.node, None);
+    let q = request(
+        Engine::Clickhouse,
+        "db_query",
+        &json!({"statement": "SELECT 1", "mask": true, "timeout_ms": 60_000}),
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(q.mask, Some(true), "a new step masks (C-504)");
+    assert_eq!(q.timeout_ms, Some(60_000), "and is bounded (C-507)");
     assert!(!q.confirm_write);
     let q = request(
         Engine::Clickhouse,
@@ -175,7 +186,8 @@ async fn db_query_sends_binds_read_only_and_masks_rows() {
         .mount(&ch)
         .await;
     let conn = connection(&f, &ch, Environment::Dev, false).await;
-    let mut params = json!({"connection_id": conn, "statement": "SELECT email FROM t WHERE n = :n", "binds": {"n": {"expr": "input.name"}}});
+    // A step as the editor creates it: masked, with a 60 s limit.
+    let mut params = json!({"connection_id": conn, "statement": "SELECT email FROM t WHERE n = :n", "binds": {"n": {"expr": "input.name"}}, "mask": true, "timeout_ms": 60_000});
     let input = json!({"name": "O'Brien"});
     let (masked, _) = f
         .run(step("db_query", params.clone()), input.clone())
@@ -183,7 +195,7 @@ async fn db_query_sends_binds_read_only_and_masks_rows() {
         .unwrap();
     assert!(
         !masked.to_string().contains("a.b@example.com"),
-        "masked by default: {masked}"
+        "masked: {masked}"
     );
     assert_eq!(masked["rows_returned"], 1);
     params["mask"] = json!(false);
@@ -270,6 +282,37 @@ async fn write_sql_is_refused_on_read_only_and_production_connections() {
     let prod = connection(&f, &ch, Environment::Prod, false).await;
     let err = f.run(write(&prod), json!({})).await.unwrap_err();
     assert!(err.to_string().contains("Production"), "{err}");
+}
+
+/// A stored Redis `KEYS` read is a read: the migration leaves it a
+/// db_query (the read-only gate refuses KEYS, but not as a write).
+#[tokio::test]
+async fn a_stored_redis_keys_read_stays_a_db_query() {
+    let f = NodeFixture::new().await;
+    let conn = otto_state::ConnectionsRepo::new(f.ctx.pool.clone())
+        .create(otto_state::NewConnection {
+            workspace_id: Some(f.ws.id.clone()),
+            name: "Cache".into(),
+            kind: ConnectionKind::Redis,
+            params: json!({"host": "127.0.0.1", "port": 6379}),
+            secret_ref: None,
+            first_command: None,
+            section_id: None,
+            environment: Environment::Dev,
+            read_only: false,
+            created_by: f.user.id.clone(),
+        })
+        .await
+        .unwrap()
+        .id;
+    let mut graph: WorkflowGraph = serde_json::from_value(json!({"nodes": [
+        {"id": "keys", "kind": "db_query", "name": "Keys", "params": {"connection_id": conn, "statement": "KEYS session:*"}},
+        {"id": "del", "kind": "db_query", "name": "Del", "params": {"connection_id": conn, "statement": "DEL session:1"}}
+    ], "edges": []}))
+    .unwrap();
+    legacy_writes(&f.ctx, &mut graph, Some("2026-12-01")).await;
+    assert_eq!(graph.nodes[0].kind, "db_query", "KEYS reads");
+    assert_eq!(graph.nodes[1].kind, "db_execute", "DEL writes");
 }
 
 /// Decision 1: a workflow stored before the change, whose db_query writes,

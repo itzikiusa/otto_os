@@ -6,11 +6,9 @@ use super::NodeCall;
 use otto_dbviewer::multirun::params::{
     find_placeholders, render_value, substitute, PlaceholderMode, VarType,
 };
-use otto_dbviewer::service::{ensure_read_only_request, READ_ONLY_PREFIX};
-use otto_dbviewer::types::Engine;
+use otto_dbviewer::service::READ_ONLY_PREFIX;
+use otto_dbviewer::types::{statement_is_write, Engine};
 
-/// A DB step's statement deadline when `timeout_ms` is unset (audit#275).
-const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 /// The longest statement deadline a DB step may set.
 const MAX_TIMEOUT_MS: u64 = 3_600_000;
 /// Who `allow_write` names on a step the migration rewrote.
@@ -111,9 +109,11 @@ impl Drop for CancelOnDrop {
 }
 
 /// The request a DB step sends: `db_query` runs read-only on every connection
-/// (C-505), rows are masked unless `mask: false` (C-504), `binds` fill the
+/// (C-505), rows are masked with `mask: true` (C-504), `binds` fill the
 /// statement's `:name` placeholders (C-506), `database` and `timeout_ms`
-/// scope and bound it (C-507).
+/// scope and bound it (C-507). The editor gives a new step `mask: true` and
+/// `timeout_ms: 60000`; a step stored before 0.7.12 has neither and keeps
+/// raw rows and no statement deadline, as it ran then.
 fn request(engine: Engine, kind: &str, p: &Value, root: &Value) -> Result<QueryRequest> {
     let statement = p
         .get("statement")
@@ -130,12 +130,8 @@ fn request(engine: Engine, kind: &str, p: &Value, root: &Value) -> Result<QueryR
             .and_then(Value::as_str)
             .filter(|d| !d.trim().is_empty())
             .map(str::to_string),
-        timeout_ms: Some(
-            timeout
-                .unwrap_or(DEFAULT_TIMEOUT_MS)
-                .clamp(1, MAX_TIMEOUT_MS),
-        ),
-        mask: Some(p.get("mask").and_then(Value::as_bool).unwrap_or(true)),
+        timeout_ms: timeout.map(|t| t.clamp(1, MAX_TIMEOUT_MS)),
+        mask: p.get("mask").and_then(Value::as_bool),
         read_only: kind == "db_query",
         ..Default::default()
     })
@@ -181,7 +177,8 @@ fn bind(engine: Engine, statement: &str, binds: Option<&Value>, root: &Value) ->
 }
 
 /// Decision 1: `db_query` became read-only, so a stored step whose statement
-/// the read-only gate refuses on its connection is rewritten into the Write
+/// writes (the engine's write classifier, so a Redis `KEYS` read stays a
+/// read) is rewritten into the Write
 /// SQL step it always was, with `allow_write` recorded as [`MIGRATED`] at
 /// `at` (run and display call this on load; nothing is persisted until the
 /// next save). `at = None` is the save path: the step becomes a Write SQL
@@ -218,7 +215,7 @@ async fn writes(repo: &otto_state::ConnectionsRepo, p: &Value) -> bool {
         return false;
     };
     !stmt.trim().is_empty()
-        && Engine::from_kind(conn.kind).is_some_and(|e| ensure_read_only_request(e, stmt).is_err())
+        && Engine::from_kind(conn.kind).is_some_and(|e| statement_is_write(e, stmt))
 }
 
 fn migrate(params: &mut Value, at: Option<&str>) -> String {

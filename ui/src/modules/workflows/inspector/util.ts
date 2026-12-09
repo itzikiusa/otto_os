@@ -228,6 +228,12 @@ export function jiraAccountOptions(rows: readonly IssueAccount[] | null): IdOpti
   return rows?.filter((a) => a.provider === 'jira').map((a) => ({ id: a.id, label: a.label || a.email, title: a.base_url })) ?? null;
 }
 
+/** A new step's params. A DB step states its mask and time limit: one
+ *  without them was stored before 0.7.12 and keeps raw rows and no limit. */
+export function newStepParams(kind: string): Params {
+  return kind === 'db_query' || kind === 'db_execute' ? { mask: true, timeout_ms: 60000 } : {};
+}
+
 /** `allow_write.by` on a Write SQL step the db_query migration rewrote. */
 export const MIGRATED_BY = 'migrated from db_query';
 
