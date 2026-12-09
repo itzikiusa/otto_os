@@ -2245,7 +2245,8 @@ impl LocalGit {
             // `--date-order`: never a parent before ALL of its children, even
             // with clock skew / rewritten committer dates — the graph's lane
             // layout assumes children come first.
-            args.splice(1..1, ["--all", "--date-order"]);
+            // Otto's own refs (Recovery, PR review heads) are not history.
+            args.splice(1..1, ["--exclude=refs/otto/*", "--all", "--date-order"]);
         }
         let out = match self.run_read(&args).await {
             Ok(out) => out,
