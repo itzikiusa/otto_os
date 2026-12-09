@@ -5,7 +5,7 @@
   // stuck check, Passed on a human one); the rest in its ⋯ menu. A row opens
   // to its detail, evidence per round, triage and linked tasks. With two or
   // more task groups the sections are the groups ("Whole change" last), a group
-  // whose checks all passed starts collapsed. One filter; the ladder mix in the head.
+  // whose checks all passed starts collapsed; a person's collapse sticks. One filter; the ladder mix in the head.
   import type { FlowCheckKind, FlowCheckPriority, FlowRunSnapshot, ThreadFlowCheck, UpdateFlowCheckReq } from '../../../lib/api/types';
   import { authedBlobUrl, authedText } from '../../../lib/api/client';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
@@ -19,7 +19,7 @@
   import { toastError } from '../../../lib/toastError';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { METHOD, apiEvidence, checkCounts, checkFilter, checkGroups, checkMeta, checkMix, checkSource, checksByTaskGroup, evidencePath, evidenceRound, evidenceView, needsYou, priorityMeta, type CheckFilter } from './flowModel';
+  import { METHOD, apiEvidence, checkCounts, checkFilter, checkGroups, checkMeta, checkMix, checkSource, checksByTaskGroup, evidencePath, taskGroupStatus, evidenceRound, evidenceView, needsYou, priorityMeta, type CheckFilter } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
@@ -45,6 +45,16 @@
   ] as const;
 
   let expanded = $state<Set<string>>(new Set());
+  /** The person's open/closed choice per task group, by name. Each live snapshot
+   *  rebuilds the groups, so the open attribute must read this, not the counts. */
+  let groupOpen = $state<Record<string, boolean>>({});
+  /** A group the person has not touched is open until all its checks passed. */
+  function isGroupOpen(g: { name: string; checks: readonly unknown[]; passed: number }): boolean {
+    return groupOpen[g.name] ?? g.passed < g.checks.length;
+  }
+  function setGroupOpen(name: string, open: boolean): void {
+    groupOpen[name] = open;
+  }
   let busy = $state<string | null>(null);
   /** The human check whose "Fails" note is being written, and the note. */
   let noting = $state<{ id: string; text: string } | null>(null);
@@ -192,7 +202,7 @@
     <p class="fcl-dim">No checks match. <button type="button" class="btn small ghost" onclick={() => (filter = '')}>Show all</button></p>
   {:else if byTask.length}
     {#each byTask as g (g.name)}
-      <details class="fcl-group fcl-task-group" open={g.passed < g.checks.length} data-testid="flow-check-group">
+      <details class="fcl-group fcl-task-group" open={isGroupOpen(g)} ontoggle={(e) => setGroupOpen(g.name, e.currentTarget.open)} data-status={taskGroupStatus(g)} data-testid="flow-check-group">
         <summary class="fcl-h"><span dir="auto">{g.name}</span> <span class="num">{g.passed} of {g.checks.length} passed{g.failing ? ` · ${g.failing} failing` : ''}</span></summary>
         <ul class="fcl-list">{#each g.checks as c (c.id)}{@render row(c)}{/each}</ul>
       </details>
@@ -426,8 +436,11 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
-  .fcl-task-group:not([open]) > summary {
+  .fcl-task-group[data-status='passed'] > summary {
     color: var(--success);
+  }
+  .fcl-task-group[data-status='failed'] > summary {
+    color: var(--danger);
   }
   .fcl-task-group > summary .num {
     margin-inline-start: 6px;

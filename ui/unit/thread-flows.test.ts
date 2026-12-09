@@ -558,6 +558,22 @@ test('checksByTaskGroup, checkMix, checkFilter: groups by task group, the ladder
   assert.equal(model.evidenceRound({ kind: 'command' }, 2), 'Round 2');
 });
 
+test('task groups: a collapsed group stays collapsed across live snapshots, coloured by its state', () => {
+  const tasks = [{ id: 'b1', group: 'background-jobs' }, { id: 'g1', group: 'game-path' }];
+  const snapshot = () => [check('a', 1, { task_ids: ['b1'] }), check('b', 2, { task_ids: ['b1'] }), check('c', 3, { task_ids: ['g1'] })];
+  const c = componentFunctions(new URL('../src/modules/threads/flows/FlowChecklistView.svelte', import.meta.url), ['isGroupOpen', 'setGroupOpen'], { groupOpen: {} });
+  const group = (name: string) => model.checksByTaskGroup(snapshot(), tasks).find((g: { name: string }) => g.name === name);
+  assert.equal(c.isGroupOpen(group('background-jobs')), true, 'none passed: starts open');
+  c.setGroupOpen('background-jobs', false);
+  assert.equal(c.isGroupOpen(group('background-jobs')), false, 'a refreshed snapshot (new group objects) keeps the collapse');
+  assert.equal(c.isGroupOpen(group('game-path')), true, 'other groups untouched');
+  const st = (list: { status: string }[]) => model.taskGroupStatus({ checks: list, passed: list.filter((x) => x.status === 'passed').length, failing: list.filter((x) => x.status === 'failed').length });
+  assert.equal(st([{ status: 'pending' }, { status: 'pending' }]), 'pending', '0 of N passed is not green');
+  assert.equal(st([{ status: 'passed' }, { status: 'pending' }]), 'pending');
+  assert.equal(st([{ status: 'passed' }, { status: 'failed' }]), 'failed');
+  assert.equal(st([{ status: 'passed' }, { status: 'passed' }]), 'passed');
+});
+
 test('runRepos, writtenRepos: the repositories of a run over several, and those it wrote to', () => {
   const run = { context_digest: { repos: [{ folder: 'svc-a', branch: 'main' }, { folder: 'svc-b', branch: 'main' }] } };
   assert.deepEqual(plainOf(model.runRepos(run)), ['svc-a', 'svc-b']);
