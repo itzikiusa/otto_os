@@ -8,6 +8,7 @@ calibration and fix-verification methods of:
   Copyright the Strix authors
   Licensed under the Apache License, Version 2.0
   https://www.apache.org/licenses/LICENSE-2.0
+  Upstream commit: 3ff18754375a68d5dc8a9898a169a52d39702498 (strix/skills/)
 
 Changes: the text was rewritten for Otto's Security Review flow. Strix's scope
 prompt was not adopted (scope here is what the person confirmed, enforced by the

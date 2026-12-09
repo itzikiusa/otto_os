@@ -814,6 +814,13 @@ mod tests {
             "dependency_cve_scanning",
             "business_logic",
             "race_conditions",
+            "llm_prompt_injection",
+            "agentic_system_security",
+            "api_spec_testing",
+            "source_aware_discovery",
+            "Zip Slip",
+            "Host header",
+            "X-Forwarded-For",
         ] {
             assert!(checklist.contains(item), "checklist misses {item}");
         }
@@ -833,6 +840,15 @@ mod tests {
         }
         let notice = bundled_file("security-review", "NOTICE").expect("NOTICE bundled");
         assert!(notice.contains("usestrix/strix") && notice.contains("Apache License"));
+        // The upstream commit the checklist was checked against is pinned, and
+        // the checklist names the same commit.
+        let sha = notice
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Upstream commit: "))
+            .and_then(|l| l.split_whitespace().next())
+            .expect("NOTICE pins the upstream commit");
+        assert_eq!(sha.len(), 40, "{sha}");
+        assert!(checklist.contains(&sha[..12]), "checklist names {sha}");
 
         // SKILL.md points at the checklist only for runs with targets.
         let body = bundled_body("security-review").expect("body");
