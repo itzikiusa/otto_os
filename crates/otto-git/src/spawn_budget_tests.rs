@@ -573,7 +573,7 @@ async fn load_scenario_agents_commit_while_a_person_works() {
             f.git.status().await.unwrap();
             f.git.log(200, 0, true).await.unwrap();
             reads.push(t.elapsed());
-            if tick % 4 == 0 {
+            if tick.is_multiple_of(4) {
                 std::fs::write(f.repo.join("person.txt"), format!("{tick}\n")).unwrap();
                 let t = Instant::now();
                 f.git.stage(&["person.txt".to_string()]).await.unwrap();
