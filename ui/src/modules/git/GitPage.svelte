@@ -11,6 +11,8 @@
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { router } from '../../lib/router.svelte';
   import { keyContext } from '../../lib/keys';
+  import { gitChordFor } from '../../lib/gitChords';
+  import { toasts } from '../../lib/toast.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { git } from '../../lib/stores/git.svelte';
   import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
@@ -279,6 +281,15 @@
         if (!git.lastClosedRepoTab) return false;
         e.preventDefault();
         reopenClosedRepoTab();
+        return true;
+      }
+      // G-545: the daily verbs (lib/gitChords.ts) run the open repo's ⌘K entries.
+      const chord = gitChordFor(e);
+      const verb = chord ? registry.all.find((c) => c.id === chord) : undefined;
+      if (verb) {
+        e.preventDefault();
+        if (verb.disabled) toasts.info(verb.title, verb.detail);
+        else void verb.run();
         return true;
       }
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return false;

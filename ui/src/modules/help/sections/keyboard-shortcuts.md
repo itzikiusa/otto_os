@@ -172,6 +172,11 @@ You can also press `?` anywhere outside a text field to open the shortcut sheet 
 | `⌘E` | In a Vault note: switch between editing and reading |
 | `⌘O` / `⌘N` | On the Vault page: open or switch vault / new note |
 | `⌘F` | In the Git graph: search commits instead of the page |
+| `⌘⇧F` | On the Git page: fetch |
+| `⌘⇧L` | On the Git page: pull |
+| `⌘⇧P` | On the Git page: push (or publish) the branch |
+| `⌥⌘S` | On the Git page: stash the working changes |
+| `⌘⇧O` | On the Git page: switch branch (type to filter) |
 | `⌘B` | In a Database query: collapse or restore the schema sidebar |
 | `⌥⌘V` | In a Database query: paste from the clipboard ring (copies made in Otto) |
 | `⌘R` | In a live browser tab: reload the page instead of Otto |

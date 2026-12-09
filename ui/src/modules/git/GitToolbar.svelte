@@ -25,6 +25,8 @@
   import { stateWords } from '../../lib/gitNextStep';
   import { toastStashDropped } from './stashUndo';
   import { refNameProblem } from '../../lib/gitRefName';
+  import { gitRepoCommands } from './gitCommands';
+  import { keyContext } from '../../lib/keys';
   // Code-split: loaded on the first open, not with the toolbar.
   const StashBrowser = lazyComponent(() => import('./StashBrowser.svelte'));
 
@@ -254,24 +256,19 @@
     if (header || menuOnly) void loadPullMode(repoId);
   });
 
-  // ⌘K: the open repo's everyday verbs.
+  // ⌘K: the open repo's verbs (gitCommands.ts); Git's chords run them too.
   $effect(() => {
     if (!header && !menuOnly) return;
-    const branch = status.branch;
-    const upstream = status.upstream;
-    const isDetached = detached;
-    const hasNoRemote = noRemote;
-    const canPush = !nothingToPush && !isDetached;
-    return registry.register('git-repo', [
-      { id: 'git.fetch', title: 'Fetch', group: 'Git', keywords: 'remote refresh update', disabled: hasNoRemote, detail: hasNoRemote ? NO_REMOTE : undefined, run: () => { if (!hasNoRemote) void doFetch(); } },
-      ...(isDetached
-        ? []
-        : [{ id: 'git.pull', title: 'Pull', group: 'Git', keywords: 'upstream merge rebase', disabled: hasNoRemote, detail: hasNoRemote ? NO_REMOTE : undefined, run: () => { if (!hasNoRemote) void doPull(); } }]),
-      ...(canPush
-        ? [{ id: 'git.push', title: upstream ? 'Push' : 'Publish branch', group: 'Git', keywords: `upload ${branch}`, disabled: hasNoRemote, detail: hasNoRemote ? NO_REMOTE : undefined, run: () => { if (!hasNoRemote) void doPush(); } }]
-        : []),
-      { id: 'git.branch', title: 'New branch…', group: 'Git', keywords: `create checkout from ${branch}`, run: () => void doCreateBranch() },
-    ]);
+    const s = {
+      branch: status.branch, upstream: status.upstream, clean, noStash: nothingToPop,
+      fetchWhy: noRemote ? NO_REMOTE : undefined, pullWhy: syncWhy, pushWhy: syncWhy ?? (nothingToPush ? pushTitle : undefined),
+    };
+    return registry.register('git-repo', gitRepoCommands(s, {
+      fetch: doFetch, pull: () => doPull(), push: doPush, newBranch: () => doCreateBranch(),
+      switchBranch: () => chooseBranchMenu(document.querySelector<HTMLElement>('[data-testid="git-state"]'), true),
+      stash: () => stashOp('save'), stashNamed: stashWithMessage, pop: () => stashOp('pop'), browseStashes,
+      commit: () => git.requestWip(repoId), search: () => keyContext.pageFind?.(),
+    }));
   });
 
   async function doPush(): Promise<void> {
@@ -290,9 +287,9 @@
     }
   }
 
-  /** Detached HEAD inline recovery: pick an existing local branch or create a new one. */
-  async function chooseBranchMenu(e: MouseEvent): Promise<void> {
-    const anchor = e.currentTarget as HTMLElement;
+  /** Detached HEAD inline recovery (and ⌘K "Switch branch…", `filter` always on):
+   *  pick an existing local branch or create a new one. */
+  async function chooseBranchMenu(anchor: HTMLElement | null, filter = false): Promise<void> {
     const { refs } = await git.refs(repoId);
     const locals = refs?.local ?? [];
     const items: MenuItem[] = [
@@ -315,7 +312,7 @@
         },
       })),
     ];
-    ctxMenu.showAt(anchor, items, locals.length > 8 ? { filter: true, filterPlaceholder: 'Filter branches…', maxVisible: 12 } : undefined);
+    ctxMenu.showAt(anchor, items, filter || locals.length > 8 ? { filter: true, filterPlaceholder: 'Filter branches…', maxVisible: 12 } : undefined);
   }
 
   // Same sheet the graph's "Create branch here…" uses.
@@ -583,7 +580,7 @@
       data-testid="git-detached-hint"
       aria-haspopup="menu"
       disabled={busy !== ''}
-      onclick={(e) => void chooseBranchMenu(e)}
+      onclick={(e) => void chooseBranchMenu(e.currentTarget)}
       title="HEAD is detached — choose or create a branch to enable Pull and Push"
     >Detached HEAD · Choose branch…</button>
   {:else if noRemote && onmanageremotes}
