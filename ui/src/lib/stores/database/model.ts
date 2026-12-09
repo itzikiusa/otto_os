@@ -236,6 +236,10 @@ export interface QueryTab {
    * fresh one. Cleared when the tab's origin no longer applies.
    */
   savedQueryId?: Id;
+  /** The saved query's statement as this tab last loaded or saved it (C-144):
+   *  dirty means "differs from this", and ⌘S asks before overwriting a newer
+   *  version saved elsewhere. Persisted with the draft. */
+  savedBase?: string;
   /**
    * Zero-based row offset for the footer pager. Only meaningful when the last
    * result was auto-limited (a single paginatable SELECT / Mongo find). Reset to
@@ -410,14 +414,13 @@ export function blankTab(statement = ''): QueryTab {
 /** True when a query tab is linked to an existing saved query and its
  *  current statement differs from the saved copy. */
 export function isSavedQueryDirty(
-  tab: Pick<QueryTab, 'savedQueryId' | 'statement'>,
+  tab: Pick<QueryTab, 'savedQueryId' | 'statement' | 'savedBase'>,
   savedById: ReadonlyMap<Id, string>,
 ): boolean {
   if (!tab.savedQueryId) return false;
   const saved = savedById.get(tab.savedQueryId);
-  return saved !== undefined && tab.statement !== saved;
+  return saved !== undefined && tab.statement !== (tab.savedBase ?? saved);
 }
-
 /**
  * Pinned tabs first (stable within each group), the way the strip shows them —
  * shared by pin/unpin and the reload restore so the order never changes across a
