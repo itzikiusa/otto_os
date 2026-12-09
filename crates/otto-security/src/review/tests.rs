@@ -281,10 +281,71 @@ async fn unsafe_methods_and_excluded_paths_are_refused_before_sending() {
         note: None,
     });
     assert!(matches!(forged.await, Err(Error::Forbidden(_))));
+    // Headers that re-route or re-frame a request past the method rule, the
+    // excludes or the scope.
+    for header in [
+        "X-HTTP-Method-Override",
+        "X-Method-Override",
+        "X-Original-URL",
+        "X-Rewrite-URL",
+        "X-Forwarded-Host",
+        "Transfer-Encoding",
+        "Content-Length",
+        "Connection",
+    ] {
+        let sent = e.client.send(SendRequest {
+            run_id: "run-1".into(),
+            caller: "t".into(),
+            target_id: api.id.clone(),
+            profile: None,
+            method: "GET".into(),
+            path: "/api/me".into(),
+            headers: BTreeMap::from([(header.to_string(), "DELETE".to_string())]),
+            body: None,
+            note: None,
+        });
+        assert!(matches!(sent.await, Err(Error::Forbidden(_))), "{header}");
+    }
+    // A profile's logout path, though the target's excludes miss it.
+    let ops = ProfileSpec {
+        name: "ops".into(),
+        kind: Kind::Static,
+        inject: bearer(),
+        logout_paths: vec!["/api/session/end".into()],
+        ..ProfileSpec::default()
+    };
+    let secret = Secret::Static { value: "v".into() };
+    profiles::create(&e.pool, &e.secrets, &api.id, ops, secret)
+        .await
+        .unwrap();
+    assert!(matches!(
+        e.send(&api, None, "GET", "/api/Session/End").await,
+        Err(Error::Forbidden(ref m)) if m.contains("logout")
+    ));
     assert!(
         e.fixture.arrivals().is_empty(),
         "nothing reached the target"
     );
+}
+
+#[tokio::test]
+async fn the_request_past_the_budget_is_refused() {
+    let e = env().await;
+    let api = e
+        .target("api", &e.fixture.api_url(), |s| s.request_budget = 2)
+        .await;
+    for _ in 0..2 {
+        e.send(&api, None, "GET", "/api/public/orders")
+            .await
+            .unwrap();
+    }
+    let spent = e.send(&api, None, "GET", "/api/public/orders").await;
+    assert!(
+        matches!(spent, Err(Error::Forbidden(ref m)) if m.contains("budget")),
+        "{spent:?}"
+    );
+    assert_eq!(e.client.budget_left("run-1", &api.id).await.unwrap(), 0);
+    assert_eq!(e.fixture.arrivals().len(), 2, "the third never left");
 }
 
 #[tokio::test]
@@ -788,7 +849,7 @@ async fn credentials_never_reach_the_log_a_response_or_tracing() {
 mod checks_and_cases {
     use serde_json::json;
 
-    use super::super::cases::{self, CaseVerdict};
+    use super::super::cases::{self, CaseVerdict, Picks};
     use super::super::checks::{self, CheckFinding, Verdict};
     use super::super::log;
     use super::super::probes::{self, Family, Member};
@@ -843,7 +904,11 @@ mod checks_and_cases {
 
         /// The fixture's api origin with alice (primary) and bob (secondary).
         async fn api(&self) -> SecurityTarget {
-            let api = self.target("api", &self.fixture.api_url(), |_| {}).await;
+            self.api_with(|_| {}).await
+        }
+
+        async fn api_with(&self, edit: impl FnOnce(&mut TargetSpec)) -> SecurityTarget {
+            let api = self.target("api", &self.fixture.api_url(), edit).await;
             for (name, role, (u, p)) in [
                 ("alice", Role::Primary, ALICE),
                 ("bob", Role::Secondary, BOB),
@@ -856,6 +921,14 @@ mod checks_and_cases {
                     .await;
             }
             api
+        }
+    }
+
+    /// The run's picks: alice as primary, bob as secondary.
+    fn alice_and_bob() -> Picks {
+        Picks {
+            primary: Some("alice".into()),
+            secondary: Some("bob".into()),
         }
     }
 
@@ -874,9 +947,10 @@ mod checks_and_cases {
             route("GET", "/api/orders/:id"),
             route("POST", "/api/orders"),
         ];
-        let report = checks::run(&e.client, "run-1", &api, &routes)
+        let report = checks::run(&e.client, "run-1", &api, &alice_and_bob(), &routes)
             .await
             .unwrap();
+        assert!(report.skipped.is_empty(), "every request sent: {report:?}");
         for check in ["D3", "D4", "D5", "D6", "D7", "D8"] {
             assert!(
                 report.ran.iter().any(|c| c == check),
@@ -920,6 +994,10 @@ mod checks_and_cases {
         assert_eq!(d8[0].verdict, Some(Verdict::Confirmed));
         assert_eq!(d8[0].finding.severity, crate::Severity::Critical);
 
+        // The log is part of the run's evidence (otto-flows removes that
+        // folder with the run).
+        let log_path = log::path(e.dir.path(), "run-1").unwrap();
+        assert!(log_path.starts_with(e.dir.path().join("otto-runs/thread-flow-evidence/run-1")));
         // Every request id the findings cite is in the run's request log.
         let logged = std::fs::read_to_string(log::path(e.dir.path(), "run-1").unwrap()).unwrap();
         for f in &report.findings {
@@ -1020,9 +1098,19 @@ mod checks_and_cases {
                 header,
             )
             .await;
-            let report = checks::run(&e.client, "run-1", &cbo, &[route("GET", "/v1/me")])
-                .await
-                .unwrap();
+            let operator = Picks {
+                primary: Some("operator".into()),
+                secondary: None,
+            };
+            let report = checks::run(
+                &e.client,
+                "run-1",
+                &cbo,
+                &operator,
+                &[route("GET", "/v1/me")],
+            )
+            .await
+            .unwrap();
             found.push(of(&report.findings, "D7").len());
         }
         assert_eq!(
@@ -1060,7 +1148,7 @@ mod checks_and_cases {
             &e.client,
             "run-1",
             "thread-1",
-            std::slice::from_ref(&api),
+            &[(api, alice_and_bob())],
             raw,
         )
         .await
@@ -1123,5 +1211,81 @@ mod checks_and_cases {
             );
         }
         assert!(out.budget_left["api"] < 2_000);
+    }
+
+    #[tokio::test]
+    async fn only_the_accounts_picked_for_the_run_are_used() {
+        let e = env().await;
+        // The target holds alice (primary) and bob (secondary); the person
+        // picked bob alone for this run.
+        let api = e.api().await;
+        let bob = Picks {
+            primary: Some("bob".into()),
+            secondary: None,
+        };
+        let raw = vec![
+            json!({"id": "as-alice", "target": "api", "kind": "request", "profile": "alice",
+                   "path": "/api/my/orders", "expect": {"status": [200]}}),
+            json!({"id": "swap", "target": "api", "kind": "swap_identity", "path": "/api/my/orders"}),
+            json!({"id": "drop", "target": "api", "kind": "drop_credential", "path": "/api/my/orders"}),
+        ];
+        let targets = [(api.clone(), bob.clone())];
+        let out = cases::run_cases(&e.client, "run-1", "thread-1", &targets, raw)
+            .await
+            .unwrap();
+        let by = |id: &str| out.results.iter().find(|r| r.id == id).unwrap();
+        let alice = by("as-alice");
+        assert_eq!(alice.verdict, CaseVerdict::Refused, "{alice:?}");
+        assert!(alice.reason.contains("not one of the accounts") && alice.request_ids.is_empty());
+        assert_eq!(
+            by("swap").verdict,
+            CaseVerdict::Refused,
+            "no secondary was picked"
+        );
+        let drop = by("drop");
+        assert_eq!(drop.verdict, CaseVerdict::Expected, "{drop:?}");
+
+        let routes = [
+            route("GET", "/api/my/orders"),
+            route("GET", "/api/orders/:id"),
+        ];
+        let report = checks::run(&e.client, "run-2", &api, &bob, &routes)
+            .await
+            .unwrap();
+        assert!(
+            report.skipped.iter().any(|s| s.starts_with("D6")),
+            "{report:?}"
+        );
+        for run in ["run-1", "run-2"] {
+            let logged = std::fs::read_to_string(log::path(e.dir.path(), run).unwrap()).unwrap();
+            for line in logged.lines() {
+                let rec: log::RequestRecord = serde_json::from_str(line).unwrap();
+                assert!(
+                    matches!(rec.profile.as_deref(), None | Some("bob")),
+                    "{rec:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn checks_cut_short_by_the_budget_say_so_in_coverage() {
+        let e = env().await;
+        let api = e.api_with(|s| s.request_budget = 3).await;
+        let routes = [
+            route("GET", "/api/public/orders"),
+            route("GET", "/api/my/orders"),
+            route("GET", "/api/legacy/me"),
+        ];
+        let report = checks::run(&e.client, "run-1", &api, &alice_and_bob(), &routes)
+            .await
+            .unwrap();
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.starts_with("D3:") && s.contains("not sent") && s.contains("budget")),
+            "{report:?}"
+        );
     }
 }

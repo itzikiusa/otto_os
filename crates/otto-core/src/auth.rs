@@ -194,6 +194,22 @@ impl AuthContext {
         self.scope.is_some()
     }
 
+    /// A person's own credential (a paired phone's included): not an agent
+    /// session's, not an MCP-restricted one, not a share link — the only kind
+    /// allowed to act as "the UI" or to grant UI control.
+    pub fn is_human(&self) -> bool {
+        self.managed_session_id.is_none()
+            && self.mcp_session_id.is_none()
+            && !self.mcp_only
+            && !self.is_scoped()
+    }
+
+    /// [`Self::is_human`] at the Mac itself: a paired phone's device token is
+    /// refused too (person-only actions such as a review of live targets).
+    pub fn is_person(&self) -> bool {
+        self.is_human() && self.device_id.is_none()
+    }
+
     /// The credential of an automated run Otto performs on behalf of `user`
     /// (a workflow step, a scheduled task): `user` is both the real and the
     /// effective identity, unscoped, not an MCP token and not tied to an

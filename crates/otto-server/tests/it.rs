@@ -90,6 +90,8 @@ mod router_mount;
 mod runtime_lag;
 #[path = "scratches_api.rs"]
 mod scratches_api;
+#[path = "security_review.rs"]
+mod security_review;
 #[path = "session_files.rs"]
 mod session_files;
 #[path = "session_screen.rs"]

@@ -146,17 +146,22 @@ impl TargetSpec {
     }
 
     fn excluded(&self, path: &str) -> bool {
-        let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
-        self.path_excludes.iter().any(|glob| {
-            globset::GlobBuilder::new(glob)
-                .case_insensitive(true)
-                .build()
-                .is_ok_and(|g| {
-                    let m = g.compile_matcher();
-                    m.is_match(path) || m.is_match(decoded.as_ref())
-                })
-        })
+        matches_any(&self.path_excludes, path)
     }
+}
+
+/// `path` (raw or percent-decoded) matches one of `globs`, any case.
+pub(crate) fn matches_any(globs: &[String], path: &str) -> bool {
+    let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+    globs.iter().any(|glob| {
+        globset::GlobBuilder::new(glob)
+            .case_insensitive(true)
+            .build()
+            .is_ok_and(|g| {
+                let m = g.compile_matcher();
+                m.is_match(path) || m.is_match(decoded.as_ref())
+            })
+    })
 }
 
 /// Checks a spec and fills its defaults: remote 3 req/s, 2 at a time, 2,000

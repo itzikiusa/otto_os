@@ -377,6 +377,26 @@ pub(crate) fn context_dir(cwd: &Path, run: &str) -> std::path::PathBuf {
     cwd.join(".otto").join("context").join(run)
 }
 
+/// [`context_dir`] when none of `.otto`, `.otto/context` and the run's folder
+/// is a link: a checkout could plant one to send the writes, or the cleanup's
+/// removal, elsewhere.
+pub(crate) async fn own_context_dir(cwd: &Path, run: &str) -> Option<std::path::PathBuf> {
+    let dir = context_dir(cwd, run);
+    for path in [
+        cwd.join(".otto"),
+        cwd.join(".otto").join("context"),
+        dir.clone(),
+    ] {
+        if tokio::fs::symlink_metadata(&path)
+            .await
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
 /// Hand `items` to an agent whole, as a JSON file in the run's context folder
 /// inside the agent's working directory `cwd` (`.otto/context/<run>/<name>`):
 /// every provider can read its own workspace, while some (agy) refuse paths
@@ -391,17 +411,14 @@ pub(crate) async fn context_file(
     items: &[Value],
     key: &str,
 ) -> Result<String> {
-    let dir = context_dir(cwd, run);
     let internal = |e: std::io::Error| Error::Internal(format!("flow context file: {e}"));
+    let dir = own_context_dir(cwd, run).await.ok_or_else(|| {
+        Error::Internal(format!(
+            "flow context file: {} holds a link",
+            cwd.join(".otto").display()
+        ))
+    })?;
     tokio::fs::create_dir_all(&dir).await.map_err(internal)?;
-    // A checkout could plant `.otto` as a symlink to send these writes elsewhere.
-    let real = context_dir(&tokio::fs::canonicalize(cwd).await.map_err(internal)?, run);
-    if tokio::fs::canonicalize(&dir).await.map_err(internal)? != real {
-        return Err(Error::Internal(format!(
-            "flow context file: {} is a link",
-            dir.display()
-        )));
-    }
     let path = dir.join(name);
     // One field per line: line-based file readers never cut an item.
     let body = serde_json::to_string_pretty(items)?;
@@ -1154,7 +1171,17 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(!other.path().join("context/run1/checks.json").exists());
+        assert!(
+            !other.path().join("context").exists(),
+            "no folder made through the link"
+        );
+        // Nor removed through one by the cleanup, at any depth.
+        assert!(own_context_dir(linked.path(), "run1").await.is_none());
+        let deeper = tempfile::tempdir().unwrap();
+        std::fs::create_dir(deeper.path().join(".otto")).unwrap();
+        std::os::unix::fs::symlink(other.path(), deeper.path().join(".otto/context")).unwrap();
+        assert!(own_context_dir(deeper.path(), "run1").await.is_none());
+        assert!(own_context_dir(cwd.path(), "run1").await.is_some());
     }
 
     #[tokio::test]

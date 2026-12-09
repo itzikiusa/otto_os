@@ -7803,12 +7803,15 @@ A Security Review (`security-audit`, `/security`) may carry `config_override.sec
 check keys `sast|deps|secrets|iac|dast|nuclei|zap`, lane keys
 `access_control|auth_session|injection|server_side|exposure|business_logic`
 (400 for any other, or a set-up on another preset), `primary`/`secondary` profile
-ids of that target or null. With targets, only a person's own credential may start
-it (`403` for an agent session, MCP or share token), every target must be in the
+ids of that target or null; `repos` must be folders of the workspace (`403`
+otherwise; stored canonical). With targets, only a person's own credential at the Mac
+may start it (`403` for an agent session, MCP, share or paired-phone token), every target must be in the
 workspace and confirmed, unexpired (`403`), and its accounts its own (`400`); the
 daemon then writes `authorization` (the confirmed scope every agent prompt states)
-and ignores one sent in. A set-up inserts the `pentest` step after `security_scan`
-(`security_scan, pentest, verify_findings`); `fix: false` (the default) makes the run
+and ignores one sent in. A set-up with targets inserts the `pentest` step after `security_scan`
+(`security_scan, pentest, verify_findings`); test cases and checks use only the
+accounts picked here (a case naming another profile is refused); a declined lane is
+not re-run in this build; `fix: false` (the default) makes the run
 read-only with no fix tail. The scan runs Otto's checks first; each pentest lane is one
 agent; an agent that replies `{"declined": {"reason"}}`, or fails, is recorded as
 "declined by <provider/model>" (or failed) in the step and the report's Coverage, and

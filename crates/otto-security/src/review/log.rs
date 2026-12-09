@@ -1,6 +1,7 @@
-//! The per-run request log: `<data_dir>/thread-flows/<run_id>/security/requests.jsonl`,
-//! one redacted line per request. Findings cite its `request_id`s; it dies with
-//! the run's folder.
+//! The per-run request log:
+//! `<data_dir>/otto-runs/thread-flow-evidence/<run_id>/security/requests.jsonl`,
+//! one redacted line per request. Findings cite its `request_id`s; it is part of
+//! the run's evidence, which Thread Flows remove with the run.
 
 use std::path::{Path, PathBuf};
 
@@ -48,7 +49,8 @@ pub fn check_run_id(run_id: &str) -> Result<()> {
 pub fn path(data_dir: &Path, run_id: &str) -> Result<PathBuf> {
     check_run_id(run_id)?;
     Ok(data_dir
-        .join("thread-flows")
+        .join("otto-runs")
+        .join("thread-flow-evidence")
         .join(run_id)
         .join("security")
         .join("requests.jsonl"))
