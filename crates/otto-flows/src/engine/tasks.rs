@@ -293,9 +293,14 @@ impl Stage<'_> {
                     }
                     check.updated_at = now;
                 }
-                // Every builder runs the replay the plan did not assign.
+                // Every builder runs the replay the plan did not assign, except
+                // on a port, whose early tasks cannot answer the cases yet.
+                let port = s.run.preset_id == crate::presets::PORT_PRESET;
                 for check in (s.checks.iter_mut()).filter(|c| {
-                    c.source == "record" && c.kind == CheckKind::Command && c.task_ids.is_empty()
+                    !port
+                        && c.source == "record"
+                        && c.kind == CheckKind::Command
+                        && c.task_ids.is_empty()
                 }) {
                     check.task_ids.clone_from(&ids);
                 }

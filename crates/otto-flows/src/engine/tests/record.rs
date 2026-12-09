@@ -87,7 +87,21 @@ fn ottod() -> String {
         .into_owned()
 }
 
-const MANIFEST: &str = "{\"version\":1,\"cases\":[]}";
+/// A manifest in the shape `ottod cases record` writes: one stable case and
+/// one it left out of replay.
+const MANIFEST: &str = r#"{
+  "version": 1,
+  "subject": null,
+  "harness": {"run.sh": "5d41402abc4b2a76b9719d911017c592"},
+  "cases": [
+    {"name": "a", "cmd": "cat a.txt", "stdin": null, "timeout_secs": 10.0, "compare_stderr": false,
+     "exit_code": 0, "stdout": "outputs/000.stdout", "stdout_sha256": "aa", "stderr": "outputs/000.stderr",
+     "stderr_sha256": "bb", "stable": true, "wall_ms": [1.2, 1.1, 1.3]},
+    {"name": "clock", "cmd": "date", "stdin": null, "timeout_secs": 10.0, "compare_stderr": false,
+     "exit_code": 0, "stdout": "outputs/001.stdout", "stdout_sha256": "cc", "stderr": "outputs/001.stderr",
+     "stderr_sha256": "dd", "stable": false, "unstable_reason": "stdout differs between runs", "wall_ms": [1.0, 1.0, 1.0]}
+  ]
+}"#;
 
 /// The recorder's turn: write cases, a helper and a recording into the
 /// checkout and report the record command it ran with `exit`.
@@ -109,7 +123,10 @@ fn record(turn: &FlowTurn, exit: i32) -> Vec<ObservedCommand> {
     vec![observed(
         &command,
         exit,
-        "recorded 3 cases (1 unstable)\nOTTO_METRIC cases_recorded=3\n",
+        &format!(
+            "recording .otto-flow-recording/recording\ndigest {}\nrecorded 3 cases (1 unstable)\nOTTO_METRIC cases_recorded=3\n",
+            sha256(MANIFEST.as_bytes())
+        ),
     )]
 }
 
@@ -210,6 +227,15 @@ async fn the_record_step_adds_a_replay_check_that_verify_accepts_verbatim() {
             ottod()
         );
         assert!(turn.prompt.contains(&exact), "{}", turn.prompt);
+        assert!(turn.prompt.contains("Run it on its own"), "{}", turn.prompt);
+        assert!(
+            turn.prompt.contains("change no tracked source file")
+                && turn
+                    .prompt
+                    .contains("in the working directory (the checkout root)"),
+            "{}",
+            turn.prompt
+        );
         assert!(
             !turn.prompt.contains("--runs 5"),
             "only a benched recording runs 5 times"
@@ -225,7 +251,8 @@ async fn the_record_step_adds_a_replay_check_that_verify_accepts_verbatim() {
             request(
                 &repo,
                 vec![record_step(), step("verify", StepKind::VerifyGate)],
-                json!({}),
+                // Only a performance run is timed, whatever else it captures.
+                json!({"capture_before_after": true}),
             ),
         )
         .await
@@ -276,6 +303,12 @@ async fn the_record_step_adds_a_replay_check_that_verify_accepts_verbatim() {
     let summary = done.steps[0].output_summary.as_deref().unwrap();
     assert!(summary.contains("3 cases over the CLI."), "{summary}");
     assert!(summary.contains("Recorded 3 cases"), "{summary}");
+    // The plan, the reviewers and a person see what was recorded.
+    assert!(summary.contains("a (`cat a.txt`)"), "{summary}");
+    assert!(
+        !summary.contains("`date`"),
+        "only replayed cases: {summary}"
+    );
 }
 
 #[tokio::test]
@@ -390,9 +423,20 @@ fn ran_nothing() -> Vec<ObservedCommand> {
 
 #[tokio::test]
 async fn record_checks_survive_the_blueprint_and_the_coverage_turn() {
+    // A port's plan links the replay itself: a builder whose task cannot
+    // answer the recorded cases yet is not told to run it.
+    for (preset, every_task) in [("/feat", true), ("/port", false)] {
+        blueprint_keeps_the_record_check(preset, every_task).await;
+    }
+}
+
+async fn blueprint_keeps_the_record_check(preset: &str, every_task: bool) {
     let executor = Recorder::new(|turn| {
         if turn.prompt.contains("RECORD BEHAVIOUR") {
-            return (json!({"summary": "recorded"}), record(turn, 0));
+            return (
+                json!({"summary": "recorded", "replay_subject": "./port"}),
+                record(turn, 0),
+            );
         }
         if turn.prompt.contains("CHECKLIST COVERAGE REVIEW") {
             let replace =
@@ -413,18 +457,13 @@ async fn record_checks_survive_the_blueprint_and_the_coverage_turn() {
         (reply, Vec::new())
     });
     let (svc, repo, _fs) = spaced(executor).await;
-    let started = svc
-        .start(
-            "w".into(),
-            "u".into(),
-            request(
-                &repo,
-                vec![record_step(), step("task_list", StepKind::TaskList)],
-                json!({}),
-            ),
-        )
-        .await
-        .unwrap();
+    let mut req = request(
+        &repo,
+        vec![record_step(), step("task_list", StepKind::TaskList)],
+        json!({}),
+    );
+    req.preset_id = preset.into();
+    let started = svc.start("w".into(), "u".into(), req).await.unwrap();
     let done = until(&svc, &started.run.id, RunStatus::Completed).await;
     let recorded: Vec<_> = done
         .checks
@@ -448,9 +487,17 @@ async fn record_checks_survive_the_blueprint_and_the_coverage_turn() {
             .contains(" cases replay --from ")
     );
     assert_eq!(check.title, "Behaviour matches the recording (3 cases)");
-    // Every builder is told the replay command.
+    // Every builder is told the replay command, except on a port.
     let tasks: Vec<_> = done.tasks.iter().map(|t| t.id.clone()).collect();
-    assert_eq!(check.task_ids, tasks);
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(
+        check.task_ids.len(),
+        if every_task { 2 } else { 0 },
+        "{preset}"
+    );
+    if every_task {
+        assert_eq!(check.task_ids, tasks);
+    }
     let titles: Vec<_> = done.checks.iter().map(|c| c.title.as_str()).collect();
     assert_eq!(
         titles,
@@ -506,7 +553,10 @@ async fn a_restart_mid_step_keeps_one_set_of_record_checks() {
         .await
         .unwrap();
     // A paused run keeps its checkouts; the step must neither recreate nor wipe it.
-    std::fs::create_dir_all(&checkout).unwrap();
+    let base = tree(&repo).await.unwrap();
+    crate::token_opt::prepare_worktree(&repo, &checkout, &base)
+        .await
+        .unwrap();
     std::fs::write(checkout.join("marker"), "kept\n").unwrap();
     // A recording left by a run that no longer exists goes at boot.
     let orphan = svc.evidence.join("gone-run").join("cases");
@@ -550,6 +600,164 @@ async fn a_restart_mid_step_keeps_one_set_of_record_checks() {
         "untouched across the restart: {marked:?}"
     );
     drop(fs);
+}
+
+/// Start a run of `steps` under `preset` and wait for it to complete.
+async fn finished(
+    executor: Arc<Recorder>,
+    preset: &str,
+    steps: Vec<FlowStepSpec>,
+) -> (FlowRunSnapshot, Arc<FlowsService>, tempfile::TempDir) {
+    let (svc, repo, fs) = spaced(executor).await;
+    let mut req = request(&repo, steps, json!({}));
+    req.preset_id = preset.into();
+    let started = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let done = until(&svc, &started.run.id, RunStatus::Completed).await;
+    (done, svc, fs)
+}
+
+#[tokio::test]
+async fn a_symlinked_recording_folder_is_refused_and_nothing_is_copied() {
+    // Somewhere the sandbox hides from agents, with a recording-shaped inside.
+    let secret = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(secret.path().join("recording")).unwrap();
+    std::fs::write(secret.path().join("recording/manifest.json"), MANIFEST).unwrap();
+    std::fs::write(secret.path().join("id_ed25519"), "PRIVATE KEY\n").unwrap();
+    let hidden = secret.path().to_path_buf();
+    let executor = Recorder::new(move |turn| {
+        let commands = record(turn, 0);
+        let folder = turn.cwd.join(".otto-flow-recording");
+        std::fs::rename(&folder, turn.cwd.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&hidden, &folder).unwrap();
+        (json!({"summary": "recorded"}), commands)
+    });
+    let (done, svc, _fs) = finished(executor, "/feat", vec![record_step()]).await;
+    assert!(done.checks.is_empty(), "{:?}", done.checks);
+    let summary = done.steps[0].output_summary.as_deref().unwrap();
+    assert!(
+        summary.contains("No replay check") && summary.contains("not a folder"),
+        "{summary}"
+    );
+    let kept = svc.evidence.join(&done.run.id).join("cases");
+    assert!(!kept.exists(), "nothing of the link's target is kept");
+}
+
+#[tokio::test]
+async fn a_port_without_the_command_that_runs_it_gets_no_replay_check() {
+    for subject in [None, Some("./target/release/port")] {
+        let executor = Recorder::new(move |turn| {
+            let reply = json!({"summary": "recorded", "replay_subject": subject});
+            (reply, record(turn, 0))
+        });
+        let (done, _svc, _fs) = finished(executor, "/port", vec![record_step()]).await;
+        let summary = done.steps[0].output_summary.as_deref().unwrap();
+        match subject {
+            None => {
+                assert!(done.checks.is_empty(), "{:?}", done.checks);
+                assert!(
+                    summary.contains(
+                        "No replay check: a port needs the command that will run it (replay_subject)"
+                    ),
+                    "{summary}"
+                );
+            }
+            Some(subject) => {
+                let [check] = done.checks.as_slice() else {
+                    panic!("{:?}", done.checks);
+                };
+                let command = check.command.as_deref().unwrap();
+                assert!(
+                    command.ends_with(&format!(" --subject {}", shell_word(subject))),
+                    "{command}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_recording_changed_after_the_record_command_is_not_kept() {
+    // Edited after the command ran, or the command printed no digest.
+    for (edit, why) in [
+        (true, "changed after the record command ran"),
+        (false, "printed no digest"),
+    ] {
+        let executor = Recorder::new(move |turn| {
+            let mut commands = record(turn, 0);
+            let folder = turn.cwd.join(".otto-flow-recording");
+            if edit {
+                std::fs::write(folder.join("recording/manifest.json"), "{}").unwrap();
+            } else {
+                let tail = commands[0].output_tail.take().unwrap();
+                let kept: Vec<_> = tail.lines().filter(|l| !l.starts_with("digest ")).collect();
+                commands[0].output_tail = Some(kept.join("\n"));
+            }
+            (json!({"summary": "recorded"}), commands)
+        });
+        let (done, svc, _fs) = finished(executor, "/feat", vec![record_step()]).await;
+        assert!(done.checks.is_empty(), "{:?}", done.checks);
+        let summary = done.steps[0].output_summary.as_deref().unwrap();
+        assert!(
+            summary.contains("No replay check") && summary.contains(why),
+            "{summary}"
+        );
+        assert!(!svc.evidence.join(&done.run.id).join("cases").exists());
+    }
+}
+
+#[tokio::test]
+async fn a_speedup_against_a_modified_original_does_not_pass() {
+    let executor = Recorder::new(|turn| {
+        if turn.prompt.contains("VERIFY THESE CHECKS") {
+            // Slow the original down where the bench times it.
+            for baseline in baselines(&turn.prompt) {
+                std::fs::write(baseline.join("a.txt"), "sleep 1\n").unwrap();
+            }
+            return verify(turn);
+        }
+        (json!({"summary": "recorded"}), record(turn, 0))
+    });
+    let (svc, repo, _fs) = spaced(executor).await;
+    let mut req = request(
+        &repo,
+        vec![record_step(), step("verify", StepKind::VerifyGate)],
+        json!({"verify_fix_rounds": 0}),
+    );
+    req.preset_id = "/perf".into();
+    let started = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let id = started.run.id.clone();
+    let done = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let snap = svc.snapshot(&id).await.unwrap();
+            let settled = snap.checks.len() == 2
+                && snap.checks.iter().all(|c| c.status != CheckStatus::Pending);
+            if settled {
+                return snap;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("verified");
+    let [matches, speedup] = done.checks.as_slice() else {
+        panic!("{:?}", done.checks);
+    };
+    assert_eq!(
+        matches.status,
+        CheckStatus::Passed,
+        "{:?}",
+        matches.evidence
+    );
+    assert_ne!(speedup.status, CheckStatus::Passed);
+    let evidence = speedup.evidence.last().unwrap();
+    assert!(
+        !evidence.passed
+            && evidence
+                .summary
+                .contains("checkout of the original was modified"),
+        "{:?}",
+        evidence
+    );
 }
 
 #[test]

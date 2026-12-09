@@ -4,7 +4,7 @@
 //! adds the standing replay checks (source `record`), so the recording, not
 //! an agent's word, decides whether behaviour is unchanged.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use otto_core::Result;
 use serde_json::Value;
@@ -15,6 +15,7 @@ use super::review::command_argv;
 use super::verify::metric_value;
 use crate::executor::ObservedCommand;
 use crate::service::checkpoint;
+use crate::token_opt::clip;
 use crate::types::*;
 
 /// The Record step's key: a Scan step the engine runs as [`Stage::record`].
@@ -34,13 +35,11 @@ impl Stage<'_> {
                 "No replay check: recording needs a Git checkout of the starting tree and a flow that may run commands.".into(),
             ));
         };
-        let path =
-            (self.service.worktrees.join(&self.run.id)).join(format!("scan-{RECORD_STEP}-0"));
+        let path = self.original();
         self.ready_checkout(&path, self.workspace(&path, &stamp))
             .await?;
         let cwd = self.subdir(&path);
-        let bench = self.run.config.capture_before_after
-            || crate::presets::category(&self.run.preset_id) == PresetCategory::Performance;
+        let bench = crate::presets::category(&self.run.preset_id) == PresetCategory::Performance;
         let ottod = self.service.ottod.to_string_lossy();
         let prompt = record_prompt(&ottod, bench);
         let call = Call::new(AgentRole::Scanner, "record", &prompt)
@@ -50,18 +49,26 @@ impl Stage<'_> {
         let Some(receipt) = self.call(call).await? else {
             return Ok(None);
         };
+        let report = &receipt.report;
+        let subject = (report.replay_subject.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let kept = match self.recorded(&cwd, &receipt.commands) {
-            Ok(cases) => self.keep(&cwd).await.map(|digest| (cases, digest)),
+            // Without it the replay would run the original, which a port keeps.
+            Ok(_) if self.run.preset_id == crate::presets::PORT_PRESET && subject.is_none() => {
+                Err("a port needs the command that will run it (replay_subject)".into())
+            }
+            Ok((cases, digest)) => {
+                (self.keep(&cwd, &digest).await).map(|listed| (cases, digest, listed))
+            }
             Err(why) => Err(why),
         };
-        let report = &receipt.report;
         let mut checks = Vec::new();
         let note = match kept {
             Err(why) => format!("No replay check: {why}. The flow goes on without one."),
-            Ok((cases, digest)) => {
+            Ok((cases, digest, listed)) => {
                 let from = self.service.recording(&self.run.id).join("recording");
-                let replay =
-                    replay_command(&ottod, &from, &digest, report.replay_subject.as_deref());
+                let replay = replay_command(&ottod, &from, &digest, subject);
                 checks.push(replay_check(cases, &replay));
                 if bench {
                     checks.push(speedup_check(
@@ -71,7 +78,7 @@ impl Stage<'_> {
                     ));
                 }
                 format!(
-                    "Recorded {cases} cases. Standing checks every change must pass: {}.",
+                    "Recorded {cases} cases: {listed}. Standing checks every change must pass: {}.",
                     (checks.iter())
                         .map(|c| format!(
                             "{} (`{}`)",
@@ -114,13 +121,28 @@ impl Stage<'_> {
         Ok(Some(summary))
     }
 
-    /// How many cases the record command the daemon saw recorded, or why
-    /// there is no recording to keep.
+    /// The recorder's checkout of the starting tree, which the speedup check
+    /// times as the original.
+    fn original(&self) -> PathBuf {
+        (self.service.worktrees.join(&self.run.id)).join(format!("scan-{RECORD_STEP}-0"))
+    }
+
+    /// Whether the original's checkout is gone or its tracked files differ
+    /// from the starting tree, so a speedup against it proves nothing.
+    pub(super) async fn original_changed(&self) -> bool {
+        let Some(stamp) = self.repo.baseline() else {
+            return true;
+        };
+        (self.tracked_changed(&self.original(), &stamp).await).unwrap_or(true)
+    }
+
+    /// How many cases the record command the daemon saw recorded and the
+    /// digest it printed, or why there is no recording to keep.
     fn recorded(
         &self,
         cwd: &Path,
         commands: &[ObservedCommand],
-    ) -> std::result::Result<u64, String> {
+    ) -> std::result::Result<(u64, String), String> {
         let ottod = self.service.ottod.to_string_lossy();
         let out = cwd.join(FOLDER).join("recording");
         let ran = commands.iter().rev().find(|c| {
@@ -143,28 +165,49 @@ impl Stage<'_> {
                 None => "the record command failed".into(),
             });
         }
-        match (ran.output_tail.as_deref()).and_then(|tail| metric_value(tail, "cases_recorded")) {
-            Some(n) if n >= 1.0 => Ok(n as u64),
-            _ => Err("the record command reported no recorded cases".into()),
-        }
+        let tail = ran.output_tail.as_deref().unwrap_or_default();
+        let Some(cases) = metric_value(tail, "cases_recorded").filter(|n| *n >= 1.0) else {
+            return Err("the record command reported no recorded cases".into());
+        };
+        let Some(digest) = tail.lines().find_map(|l| l.strip_prefix("digest ")) else {
+            return Err("the record command printed no digest".into());
+        };
+        Ok((cases as u64, digest.trim().to_string()))
     }
 
-    /// Copy the recorder's folder out of the checkout into run storage and
-    /// return the recording's digest (sha256 over its manifest).
-    async fn keep(&self, cwd: &Path) -> std::result::Result<String, String> {
+    /// Copy the recorder's folder out of the checkout into run storage when
+    /// its manifest is the one the record command printed `digest` for, and
+    /// list the cases it replays. Nothing stays kept on failure.
+    async fn keep(&self, cwd: &Path, digest: &str) -> std::result::Result<String, String> {
         use sha2::{Digest, Sha256};
+        let folder = cwd.join(FOLDER);
+        // The daemon would copy what a symlink points at, such as folders
+        // the sandbox hides from agents, into storage they can read.
+        if !(tokio::fs::symlink_metadata(&folder).await).is_ok_and(|m| m.is_dir()) {
+            return Err(format!("{FOLDER} is not a folder"));
+        }
         let target = self.service.recording(&self.run.id);
         let _ = tokio::fs::remove_dir_all(&target).await;
-        copy_tree(&cwd.join(FOLDER), &target)
-            .await
-            .map_err(|e| format!("the recording could not be kept ({e})"))?;
-        let manifest = tokio::fs::read(target.join("recording").join("manifest.json"))
-            .await
-            .map_err(|_| format!("{FOLDER}/recording/manifest.json was not written"))?;
-        Ok(Sha256::digest(&manifest)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect())
+        let kept = async {
+            copy_tree(&folder, &target)
+                .await
+                .map_err(|e| format!("the recording could not be kept ({e})"))?;
+            let manifest = tokio::fs::read(target.join("recording").join("manifest.json"))
+                .await
+                .map_err(|_| format!("{FOLDER}/recording/manifest.json was not written"))?;
+            let sha: String = (Sha256::digest(&manifest).iter())
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if sha != digest {
+                return Err("the recording changed after the record command ran".into());
+            }
+            Ok(listed(&manifest))
+        }
+        .await;
+        if kept.is_err() {
+            let _ = tokio::fs::remove_dir_all(&target).await;
+        }
+        kept
     }
 }
 
@@ -179,10 +222,10 @@ fn record_prompt(ottod: &str, bench: bool) -> String {
         ("", "")
     };
     format!(
-        "RECORD BEHAVIOUR BEFORE THE CHANGE. Work only inside {FOLDER}/ in your working directory; change no other file.\n\
+        "RECORD BEHAVIOUR BEFORE THE CHANGE. Write your files only inside {FOLDER}/ in your working directory and change no tracked source file; building the program is fine.\n\
          1. From the plan above, choose the entry points whose behaviour must not change.{timing}\n\
-         2. Write {FOLDER}/cases.jsonl, one JSON object per line: {{\"name\": unique, \"cmd\": shell command, \"stdin\"?: string, \"timeout_secs\"?: number, \"compare_stderr\"?: bool}}. Cover normal, edge and error inputs. Each case runs as sh -c <cmd> in this folder and must be deterministic (no clocks, random values, absolute temporary paths or network) and fast, and exercise the code through a process boundary: the program's CLI, a test runner invocation that prints per-test results, a small harness script that calls the unit on listed inputs and prints the results, or an HTTP call to a service the case starts. Write `{{subject}}` in cmd where the program under test is invoked; it stands for the --subject value. Helper scripts go in {FOLDER}/harness/ (the record command copies them into the recording) and cases call them as {{recording}}/harness/<file>, unquoted: Otto quotes the folder.\n\
-         3. Run exactly: {} cases record --out {FOLDER}/recording{runs} {FOLDER}/cases.jsonl (add --subject '<the command that runs the program now>' after --out when cases use {{subject}}). It must exit 0 and print OTTO_METRIC cases_recorded=<n>; fix the cases until it does. A case it reports unstable is left out of replay: make it deterministic or drop it.\n\
+         2. Write {FOLDER}/cases.jsonl, one JSON object per line: {{\"name\": unique, \"cmd\": shell command, \"stdin\"?: string, \"timeout_secs\"?: number, \"compare_stderr\"?: bool}}. Cover normal, edge and error inputs. Each case runs as sh -c <cmd> in the working directory (the checkout root), not in {FOLDER}/, and must be deterministic (no clocks, random values, absolute temporary paths or network) and fast, and exercise the code through a process boundary: the program's CLI, a test runner invocation that prints per-test results, a small harness script that calls the unit on listed inputs and prints the results, or an HTTP call to a service the case starts. Write `{{subject}}` in cmd where the program under test is invoked; it stands for the --subject value. Helper scripts go in {FOLDER}/harness/ (the record command copies them into the recording) and cases call them as {{recording}}/harness/<file>, unquoted: Otto quotes the folder.\n\
+         3. Run exactly: {} cases record --out {FOLDER}/recording{runs} {FOLDER}/cases.jsonl (add --subject '<the command that runs the program now>' after --out when cases use {{subject}}). Run it on its own, as one command with nothing before or after it (no &&, ;, cd, heredoc or script around it): Otto accepts the recording only from a record command it sees run alone. It must exit 0 and print OTTO_METRIC cases_recorded=<n>; fix the cases until it does. A case it reports unstable is left out of replay: make it deterministic or drop it.\n\
          Return {{summary, cases: the number recorded, subject: the command that runs the original, replay_subject: only when the result will be run by a different command than the original (a port to another language) the command that will run it, else null, speedup_target: the speedup the request asks for as a number, else null}}. \
          When nothing can be recorded through a process boundary, run nothing and say why in summary; the flow goes on without a replay check.",
         shell_word(ottod)
@@ -279,6 +322,33 @@ fn speedup_target(value: Option<&Value>) -> Option<f64> {
         .as_f64()
         .or_else(|| value.as_str()?.trim().trim_end_matches('x').parse().ok())?;
     (n.is_finite() && n > 1.0).then_some(n)
+}
+
+/// The cases the replay runs (the stable ones), clipped: names and commands.
+fn listed(manifest: &[u8]) -> String {
+    const SHOWN: usize = 20;
+    let manifest: Value = serde_json::from_slice(manifest).unwrap_or_default();
+    let stable: Vec<_> = (manifest["cases"].as_array().into_iter().flatten())
+        .filter(|c| c["stable"] == true)
+        .map(|c| {
+            let (name, cmd) = (c["name"].as_str(), c["cmd"].as_str());
+            format!(
+                "{} (`{}`)",
+                clip(name.unwrap_or_default(), 60),
+                clip(cmd.unwrap_or_default(), 120)
+            )
+        })
+        .collect();
+    let mut list = stable
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    if stable.len() > SHOWN {
+        list.push_str(&format!("; and {} more", stable.len() - SHOWN));
+    }
+    list
 }
 
 /// Copy the regular files and folders under `from` (never a symlink).
