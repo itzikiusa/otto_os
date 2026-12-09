@@ -27,7 +27,7 @@ test('a prompt checkbox writes its state back on OK, and not on Cancel', () => {
 function toolbar(answer: string | null, untick: boolean) {
   const posts: unknown[] = [];
   const fns = componentFunctions(new URL('../src/modules/git/GitToolbar.svelte', import.meta.url), ['stashOp', 'stashWithMessage', 'loadStashes'], {
-    repoId: 'R', status: { branch: 'main' }, busy: '', DONE: { save: 'Stashed' }, stashes: [], gitBridge: { stashCount: {} },
+    repoId: 'R', status: { branch: 'main' }, claimVerb: () => () => {}, DONE: { save: 'Stashed' }, stashes: [], gitBridge: { stashCount: {} },
     onstatus() {}, onrefresh() {}, toasts: { success() {}, warn() {} }, toastError() {}, toastStashDropped() {}, needResolution: () => '',
     api: { post: async (url: string, body: unknown) => { posts.push(JSON.parse(JSON.stringify({ url, body }))); return { changes: [] }; }, get: async () => [] },
     confirmer: { promptText: async (_m: string, opts: { checkbox: { checked: boolean } }) => { if (untick) opts.checkbox.checked = false; return answer; } },

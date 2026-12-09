@@ -67,7 +67,7 @@ test('the toolbar\'s New branch validates against the repo\'s branches, before a
   let asked: any = null;
   const checkouts: unknown[] = [];
   const fns = componentFunctions(new URL('../src/modules/git/GitToolbar.svelte', import.meta.url), ['doCreateBranch'], {
-    repoId: 'R', status: { branch: 'main' }, refNameProblem, busy: '',
+    repoId: 'R', status: { branch: 'main' }, refNameProblem, claimVerb: () => () => {},
     git: { refs: async () => ({ refs: { local: [{ name: 'feature/x' }] } }), checkout: async (...a: unknown[]) => { checkouts.push(a); } },
     confirmer: { promptText: async (_m: string, opts: unknown) => { asked = opts; await Promise.resolve(); return null; } },
   });
