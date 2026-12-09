@@ -17,6 +17,7 @@ function branchMenuLabels(opts: { canOpenPr: boolean; worktreeBranch?: string },
     '../../../lib/external': { openExternal: () => {} },
     '../../../lib/api/git': { fullMessage: (d: { subject: string }) => d.subject, gitApi: { commitDetail: async () => ({ subject: '', body: '' }) } },
     '../forgeLinks': loadSource(new URL('../src/modules/git/forgeLinks.ts', import.meta.url), {}),
+    '../submoduleFollow': { followSubmodules: async () => {}, followsSubmodules: () => false, setFollowSubmodules() {} },
   });
   const wt = new Map(opts.worktreeBranch ? [[opts.worktreeBranch, { path: '/wt', branch: opts.worktreeBranch }]] : []);
   const host = {
