@@ -68,3 +68,13 @@ test('the cell viewer opens a binary cell read-only, as bytes', () => {
   assert.equal(f.viewer?.binary, true);
   assert.equal(f.viewer?.edit, null);
 });
+
+// C-275: a generated column is computed by the engine; an UPDATE of it fails
+// only after review, so the grid never offers it for editing.
+test('a generated column is not editable', () => {
+  const f = flow();
+  f.editSchema = [{ name: 'name', data_type: 'text', nullable: true, extra: 'STORED GENERATED' }];
+  assert.equal(f.isEditableCell(1), false);
+  f.editSchema = [{ name: 'name', data_type: 'text', nullable: true, extra: null }];
+  assert.equal(f.isEditableCell(1), true);
+});

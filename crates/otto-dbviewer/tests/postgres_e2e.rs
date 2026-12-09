@@ -121,6 +121,28 @@ async fn postgres_schema_tree() {
     );
 }
 
+/// C-275: identity and generated columns name themselves in `extra`.
+#[tokio::test]
+#[ignore]
+async fn postgres_identity_and_generated_columns_carry_extra() {
+    if gated() {
+        return;
+    }
+    let d = PostgresDriver::default();
+    d.run(&cfg(), &query("DROP TABLE IF EXISTS otto_c275; CREATE TABLE otto_c275(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n int, twice int GENERATED ALWAYS AS (n * 2) STORED)"))
+        .await
+        .unwrap();
+    let detail = d
+        .object_detail(&cfg(), &NodePath::parse("db:public/table:otto_c275"))
+        .await
+        .expect("object_detail(otto_c275)");
+    let extra = |name: &str| detail.columns.iter().find(|c| c.name == name).and_then(|c| c.extra.clone());
+    assert_eq!(extra("id").as_deref(), Some("IDENTITY ALWAYS"));
+    assert_eq!(extra("n"), None);
+    assert_eq!(extra("twice").as_deref(), Some("STORED GENERATED"));
+    d.run(&cfg(), &query("DROP TABLE otto_c275")).await.unwrap();
+}
+
 /// object_detail of orders: customer_id column, PK id, FK → customers, and a DDL
 /// synthesized from the catalog (contains the FK constraint text).
 #[tokio::test]

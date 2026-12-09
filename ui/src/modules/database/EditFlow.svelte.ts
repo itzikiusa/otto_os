@@ -28,7 +28,7 @@ import { mongoCollectionForEdit, mongoStatementId } from './edit-mongo';
 import { InsertFlow } from './insert-flow.svelte';
 import { applyPatchAtPath, flattenPaths, valueKind } from '../../lib/jsonTree/expansion-plan';
 import { cellDraftTyped, typedRaw, typedToJs } from './edit-typed';
-import { draftError, emptyIsText, engineOwned, enumValues } from './edit-check';
+import { draftError, emptyIsText, engineOwned, enumValues, isGenerated } from './edit-check';
 import { toastError } from '../../lib/toastError';
 import { affectedCheck, batchFailure, completedRows, reviewBatchSql, unmatchedReport, type BatchFailure } from './review-batch';
 import { reconcileReviewDrafts, type ReviewTargetInfo } from './review-reconcile';
@@ -352,6 +352,7 @@ export class EditFlow {
   isEditableCell(colIdx: number): boolean {
     if (!this.editable) return false;
     const col = this.result?.columns[colIdx]; // PK column(s) — but Mongo's `_id`, a reviewed rename (mongoRenameId) — and base64 bytes (no faithful text box) read-only
+    if (col?.name && this.editSchema.some((s) => s.name === col.name && isGenerated(s))) return false; // the engine computes it (C-275)
     return !!col?.name && !col.binary && (!this.editPkCols.includes(col.name) || (this.engine === 'mongodb' && col.name === '_id'));
   }
 
