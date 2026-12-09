@@ -269,7 +269,9 @@ test('PR Decline: confirms which PR and what happens, posts it, then reads close
   await expect.poll(() => declined).toEqual(['POST']);
   await expect(page.getByTestId('pr-status')).toHaveText(/Closed without merging/);
   await more.click();
-  await expect(page.getByRole('menuitem', { name: 'Copy link' })).toBeVisible();
+  // The copies share one flyout (G-375).
+  await page.locator('.ctx-menu').first().getByText('Copy', { exact: true }).hover();
+  await expect(page.getByRole('menuitem', { name: 'Link' })).toBeVisible();
   await expect(decline).toHaveCount(0);
 });
 

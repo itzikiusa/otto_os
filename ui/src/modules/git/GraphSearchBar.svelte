@@ -381,7 +381,7 @@
     align-items: center;
     gap: 6px;
     flex: 1;
-    min-width: 180px;
+    min-width: min(100%, 300px); /* room for the input beside Author · Path · Code */
     max-width: 460px;
     padding: 2px 8px;
     border: 1px solid var(--border);
@@ -394,7 +394,7 @@
   }
   .gsb-input {
     flex: 1;
-    min-width: 0;
+    min-width: 80px;
     border: none;
     background: transparent;
     color: var(--text);
