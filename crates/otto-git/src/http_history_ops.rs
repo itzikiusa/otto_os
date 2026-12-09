@@ -120,10 +120,17 @@ pub(super) async fn repo_conflict_restore(
     let g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     if git.op_in_progress().await.is_none() {
-        return Err(Error::Conflict("no merge, rebase or cherry-pick is in progress".into()).into());
+        return Err(
+            Error::Conflict("no merge, rebase or cherry-pick is in progress".into()).into(),
+        );
     }
     let listed = git
-        .exec_text(&GitCmd::read(&["ls-files", "-z", "--unmerged", "--resolve-undo"]))
+        .exec_text(&GitCmd::read(&[
+            "ls-files",
+            "-z",
+            "--unmerged",
+            "--resolve-undo",
+        ]))
         .await?;
     if !nul_records(&listed).any(|r| r.split_once('\t').map(|(_, p)| p) == Some(path)) {
         return Err(Error::Invalid(format!(

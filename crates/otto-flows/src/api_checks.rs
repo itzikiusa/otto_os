@@ -91,8 +91,7 @@ impl FlowsService {
         // Rows stored before the rule are checked where they are sent.
         if !check.requests.iter().all(|r| on_base_url(&r.url)) {
             return Err(Error::Invalid(
-                "each request url must continue {{base_url}} with a path, query or fragment"
-                    .into(),
+                "each request url must continue {{base_url}} with a path, query or fragment".into(),
             ));
         }
         if !is_loopback(base_url) {

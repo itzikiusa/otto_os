@@ -9370,7 +9370,10 @@ async fn an_api_check_url_stays_on_base_url() {
         "{{base_url}}\\@attacker.example/",
     ] {
         assert!(
-            matches!(svc.add_check(&id, with_url(bad)).await, Err(Error::Invalid(_))),
+            matches!(
+                svc.add_check(&id, with_url(bad)).await,
+                Err(Error::Invalid(_))
+            ),
             "{bad}"
         );
     }
