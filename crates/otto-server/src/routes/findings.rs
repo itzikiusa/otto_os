@@ -752,7 +752,8 @@ async fn fix(
     };
     let repo = ctx.git_store.get_repo(&f.repo_id).await.map_err(ApiError)?;
     let provider = finding_agent_provider(&ctx, &f.workspace_id).await;
-    let session_id = match finding_agent::provision_worktree(&repo.path, &f.id).await {
+    let session_id = match finding_agent::provision_worktree(&ctx.data_dir, &repo.path, &f.id).await
+    {
         Ok((wt, base)) => {
             let sid = finding_agent::spawn_session(
                 &ctx,
@@ -842,27 +843,27 @@ async fn verify(
     let provider = finding_agent_provider(&ctx, &cur.workspace_id).await;
     // Spawn an openable verify agent (best-effort) for the user to watch. The
     // worktree is the finding's fix branch — where the linked test must run.
-    let (session_id, worktree) = match finding_agent::provision_worktree(&repo.path, &cur.id).await
-    {
-        Ok((wt, _)) => {
-            let sid = finding_agent::spawn_session(
-                &ctx,
-                &cur.workspace_id,
-                &user.id,
-                &provider,
-                &wt,
-                &cur.id,
-                "verify",
-                verify_prompt(&cur),
-            )
-            .await;
-            (sid, Some(wt))
-        }
-        Err(e) => {
-            tracing::warn!("verify worktree provision failed: {e}");
-            (None, None)
-        }
-    };
+    let (session_id, worktree) =
+        match finding_agent::provision_worktree(&ctx.data_dir, &repo.path, &cur.id).await {
+            Ok((wt, _)) => {
+                let sid = finding_agent::spawn_session(
+                    &ctx,
+                    &cur.workspace_id,
+                    &user.id,
+                    &provider,
+                    &wt,
+                    &cur.id,
+                    "verify",
+                    verify_prompt(&cur),
+                )
+                .await;
+                (sid, Some(wt))
+            }
+            Err(e) => {
+                tracing::warn!("verify worktree provision failed: {e}");
+                (None, None)
+            }
+        };
     let _ = ctx.events.send(Event::FindingActionStarted {
         workspace_id: cur.workspace_id.clone(),
         review_id: cur.review_id.clone(),
@@ -953,7 +954,9 @@ async fn regression_test(
         .await
         .map_err(ApiError)?;
     let provider = finding_agent_provider(&ctx, &cur.workspace_id).await;
-    let session_id = match finding_agent::provision_worktree(&repo.path, &cur.id).await {
+    let session_id = match finding_agent::provision_worktree(&ctx.data_dir, &repo.path, &cur.id)
+        .await
+    {
         Ok((wt, _)) => {
             let before = finding_agent::list_test_files_async(std::path::PathBuf::from(&wt)).await;
             let sid = finding_agent::spawn_session(
