@@ -1313,3 +1313,72 @@ async fn clickhouse_import_literals_read_back_exactly() {
     let got: Vec<&str> = res.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
     assert_eq!(got, values);
 }
+
+/// Type zoo (C-714): every cell Otto renders equals what the server prints
+/// for the value cast to text, except the listed deliberate differences (floats
+/// in exponent form, FixedString keeps the NUL padding toString trims, tuples and maps as
+/// JSON arrays).
+#[tokio::test]
+#[ignore]
+async fn clickhouse_type_zoo_matches_server_text() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let exprs = [
+        "toInt8(-1)",
+        "toUInt64(18446744073709551615)",
+        "toInt128('170141183460469231731687303715884105727')",
+        "toDecimal64(12.345, 3)",
+        "toFloat32(1.5)",
+        "toFloat64(1e300)",
+        "nan",
+        "inf",
+        "true",
+        "'abc'",
+        "toFixedString('x', 3)",
+        "toDate('2026-12-09')",
+        "toDateTime('2026-12-09 01:02:03', 'UTC')",
+        "toDateTime64('2026-12-09 01:02:03.456', 3, 'UTC')",
+        "toUUID('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+        "[1, 2, 3]",
+        "('a', 1)",
+        "map('k', 1)",
+        "toIPv4('192.168.0.1')",
+        "toIPv6('::1')",
+        "CAST('a', 'Enum8(\\'a\\' = 1)')",
+        "CAST(NULL, 'Nullable(Int32)')",
+        "toLowCardinality('lc')",
+    ];
+    // Deliberate differences: (expression, what Otto shows).
+    let allowed: &[(&str, &str)] = &[
+        ("toFloat64(1e300)", "1e+300"),
+        ("toFixedString('x', 3)", "x\0\0"),
+        ("('a', 1)", "[\"a\",1]"),
+        ("map('k', 1)", "[[\"k\",1]]"),
+    ];
+    let d = ClickhouseDriver::default();
+    let mut diffs = Vec::new();
+    for e in exprs {
+        let res = d
+            .run(
+                &cfg(),
+                &query(&format!("SELECT {e} AS v, toString({e}) AS t")),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{e}: {err}"));
+        let shown = match &res.rows[0][0] {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => "NULL".into(),
+            other => other.to_string(),
+        };
+        let printed = res.rows[0][1].as_str().unwrap_or("NULL");
+        let expected = allowed
+            .iter()
+            .find(|(a, _)| *a == e)
+            .map_or(printed, |(_, v)| *v);
+        if shown != expected {
+            diffs.push(format!("{e}: otto={shown:?} server={printed:?}"));
+        }
+    }
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+}

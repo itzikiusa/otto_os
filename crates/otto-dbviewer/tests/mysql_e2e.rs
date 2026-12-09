@@ -1498,3 +1498,71 @@ async fn mysql_import_literals_read_back_exactly() {
     let got: Vec<&str> = res.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
     assert_eq!(got, values);
 }
+
+/// Type zoo (C-714): every cell Otto renders equals what the server prints
+/// for the value cast to text, except the listed deliberate differences (floats
+/// in exponent form as Postgres prints them, zero fractions of a DATETIME(6)
+/// dropped, binary as base64, JSON parsed).
+#[tokio::test]
+#[ignore]
+async fn mysql_type_zoo_matches_server_text() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let exprs = [
+        "CAST(1 AS SIGNED)",
+        "18446744073709551615",
+        "CAST(18446744073709551615 AS UNSIGNED)",
+        "12345678901234567890.123456789",
+        "CAST(1.5 AS FLOAT)",
+        "CAST(1e300 AS DOUBLE)",
+        "TRUE",
+        "CAST('x' AS CHAR(3))",
+        "'abc'",
+        "DATE '2026-12-09'",
+        "TIME '838:59:59'",
+        "TIME '-01:02:03.5'",
+        "TIMESTAMP '2026-12-09 01:02:03.456'",
+        "CAST('2026-12-09 01:02:03' AS DATETIME(6))",
+        "YEAR(DATE '2026-12-09')",
+        "b'101'",
+        "CAST('{\"a\": 1}' AS JSON)",
+        "CAST(12.5 AS DECIMAL(10,3))",
+        "NULL",
+    ];
+    // Deliberate differences: (expression, what Otto shows).
+    let allowed: &[(&str, &str)] = &[
+        ("CAST(1e300 AS DOUBLE)", "1e+300"),
+        (
+            "CAST('2026-12-09 01:02:03' AS DATETIME(6))",
+            "2026-12-09 01:02:03",
+        ),
+        ("b'101'", "BQ=="),
+        ("CAST('{\"a\": 1}' AS JSON)", "{\"a\":1}"),
+    ];
+    let d = MysqlDriver::default();
+    let mut diffs = Vec::new();
+    for e in exprs {
+        let res = d
+            .run(
+                &cfg(),
+                &query(&format!("SELECT {e} AS v, CAST({e} AS CHAR) AS t")),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{e}: {err}"));
+        let shown = match &res.rows[0][0] {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => "NULL".into(),
+            other => other.to_string(),
+        };
+        let printed = res.rows[0][1].as_str().unwrap_or("NULL");
+        let expected = allowed
+            .iter()
+            .find(|(a, _)| *a == e)
+            .map_or(printed, |(_, v)| *v);
+        if shown != expected {
+            diffs.push(format!("{e}: otto={shown:?} server={printed:?}"));
+        }
+    }
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+}
