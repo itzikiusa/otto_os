@@ -7765,7 +7765,7 @@ PUT accepts the same fields as a partial object. A built-in keeps its stable
 slug. Supply `workspace_id` to edit or reset a workspace override. The merged
 preset list applies workspace overrides after global presets. Set `shortcut` to
 `null` to clear it. Factory shortcuts are `/feat`, `/perf`, `/review`, `/tests`,
-`/bugfix`, `/refactor`, `/security`, `/fixloop`, `/docs`, `/release`, and `/moonshot`.
+`/bugfix`, `/refactor`, `/port`, `/security`, `/fixloop`, `/docs`, `/release`, and `/moonshot`.
 Categories are `feature`, `performance`, `review`, `testing`, `debugging`,
 `refactor`, `security`, `docs`, `release`, and `custom`.
 
@@ -7915,7 +7915,9 @@ target, unit, direction: "lower" | "higher", best}`. `method` is the
 verification ladder's rung: `shape`, `static`, `test`, `formal`, `runtime`,
 `loop` or `judgment`; a request without it gets `test` for `command`, `api`,
 `ui` and `metric` and `judgment` for `inspect` and `human`. `source` is
-`plan`, `skill:<name>`, `review`, `user` or `preset`. `attempts` counts verification rounds;
+`plan`, `skill:<name>`, `review`, `user`, `preset` or `record` (the Record
+step's replay and speedup checks, added by the daemon from an `ottod cases`
+recording; the blueprint may link but never drop or edit them). `attempts` counts verification rounds;
 `rounds_allowed` starts at `verify_fix_rounds`. `preexisting` marks a check
 that failed on the untouched baseline. `evidence` keeps the last three rounds
 of `{round, kind, passed, summary, command, exit_code, output_tail, value,

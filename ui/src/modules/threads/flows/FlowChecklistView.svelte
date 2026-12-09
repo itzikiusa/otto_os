@@ -19,7 +19,7 @@
   import { toastError } from '../../../lib/toastError';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { METHOD, apiEvidence, checkCounts, checkFilter, checkGroups, checkMeta, checkMix, checksByTaskGroup, evidencePath, evidenceRound, evidenceView, needsYou, priorityMeta, type CheckFilter } from './flowModel';
+  import { METHOD, apiEvidence, checkCounts, checkFilter, checkGroups, checkMeta, checkMix, checkSource, checksByTaskGroup, evidencePath, evidenceRound, evidenceView, needsYou, priorityMeta, type CheckFilter } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
@@ -272,7 +272,7 @@
         {#if c.task_ids.length}
           <p><span class="fcl-k">Tasks</span> {c.task_ids.map((id) => taskTitle.get(id) ?? id).join(' · ')}</p>
         {/if}
-        <p class="fcl-dim">Source: {c.source}</p>
+        <p class="fcl-dim">Source: {checkSource(c.source)}</p>
         {#if c.evidence.length === 0}
           <p class="fcl-dim">No evidence yet.</p>
         {:else}
