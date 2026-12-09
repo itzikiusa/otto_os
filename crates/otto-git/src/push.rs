@@ -162,6 +162,25 @@ impl LocalGit {
         }
     }
 
+    /// Where a push of `branch` goes, in git's own order (G-196):
+    /// `branch.<b>.pushRemote`, `remote.pushDefault`, the branch's remote,
+    /// then `origin`. Tag pushes use it with an empty branch.
+    pub async fn push_remote_for(&self, branch: &str) -> String {
+        let Ok(cfg) = self.read_config().await else {
+            return "origin".into();
+        };
+        [
+            format!("branch.{branch}.pushremote"),
+            "remote.pushdefault".to_string(),
+            format!("branch.{branch}.remote"),
+        ]
+        .iter()
+        .filter_map(|k| cfg.get(k).map(str::trim))
+        .find(|r| !r.is_empty() && *r != ".")
+        .unwrap_or("origin")
+        .to_string()
+    }
+
     async fn read_config(&self) -> Result<GitConfigMap> {
         let (ok, out, err, _) = self
             .run_raw_class(&["config", "--list", "--null"], &[], SpawnClass::LocalRead)

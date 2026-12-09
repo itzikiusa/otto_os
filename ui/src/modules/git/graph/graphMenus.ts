@@ -409,6 +409,12 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
     ctxMenu.show(e, items, { filter: items.length > 12 });
   }
 
+  /** The repo's remotes seen in its remote branches, origin first (origin alone when none is known). */
+  function tagRemotes(): string[] {
+    const names = new Set(['origin', ...(h.refs?.remote ?? []).map((b) => b.name.split('/')[0])]);
+    return [...names];
+  }
+
   function tagMenu(e: MouseEvent | KeyboardEvent, t: RefTag): void {
     const items: MenuItem[] = [
       {
@@ -417,19 +423,15 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
         action: () => void checkout(t.name, false),
       },
       { separator: true },
-      { label: 'Push tag to origin', icon: 'send', action: () => void pushTag(t.name) },
+      // One entry per remote (G-196): a fork's `upstream` is a destination too.
+      ...tagRemotes().map((r): MenuItem => ({ label: `Push tag to ${r}`, icon: 'send', action: () => void pushTag(t.name, r) })),
       {
         label: 'Delete tag…',
         icon: 'trash',
         danger: true,
         action: () => void deleteTag(t.name, false),
       },
-      {
-        label: 'Delete tag on origin…',
-        icon: 'trash',
-        danger: true,
-        action: () => void deleteTag(t.name, true),
-      },
+      ...tagRemotes().map((r): MenuItem => ({ label: `Delete tag on ${r}…`, icon: 'trash', danger: true, action: () => void deleteTag(t.name, true, r) })),
       { separator: true },
       { label: 'Copy tag name', icon: 'note', action: () => void clip(t.name, t.name) },
     ];

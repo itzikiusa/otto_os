@@ -3486,6 +3486,7 @@ impl LocalGit {
         // Create-PR flow published was left untracked (no ahead/behind, and
         // Pull died "no tracking information").
         let full_ref = branch.map(|b| format!("refs/heads/{b}"));
+        let push_remote: String;
         if let (Some(b), Some(full)) = (branch, full_ref.as_deref()) {
             let has_upstream = self
                 .run_raw_class(
@@ -3503,7 +3504,8 @@ impl LocalGit {
             if !has_upstream && self.branch_exists(b).await {
                 args.push("--set-upstream");
             }
-            args.extend_from_slice(&["--recurse-submodules=check", "origin", full]);
+            push_remote = self.push_remote_for(b).await;
+            args.extend_from_slice(&["--recurse-submodules=check", &push_remote, full]);
         }
         let (ok, stdout, stderr, code) =
             self.run_raw_class(&args, &envs, SpawnClass::Remote).await?;
@@ -3516,9 +3518,10 @@ impl LocalGit {
                 Some(b) => b.to_string(),
                 None => self.current_branch().await?,
             };
+            let remote = self.push_remote_for(&b).await;
             let mut args2 = vec!["push"];
             args2.extend_from_slice(force);
-            args2.extend_from_slice(&["--set-upstream", "origin", &b]);
+            args2.extend_from_slice(&["--set-upstream", &remote, &b]);
             let (ok2, stdout2, stderr2, code2) = self
                 .run_raw_class(&args2, &envs, SpawnClass::Remote)
                 .await?;
@@ -4102,12 +4105,18 @@ impl LocalGit {
         Ok(())
     }
 
-    /// Push a single tag to `origin` (`git push origin refs/tags/<name>`).
+    /// Push a single tag to `remote` (`git push <remote> refs/tags/<name>`).
     /// Returns the combined push output.
-    pub async fn push_tag(&self, name: &str, token: Option<TransportCredential>) -> Result<String> {
+    pub async fn push_tag(
+        &self,
+        name: &str,
+        remote: &str,
+        token: Option<TransportCredential>,
+    ) -> Result<String> {
         Self::guard_ref(name)?;
+        Self::guard_ref(remote)?;
         let refspec = format!("refs/tags/{name}");
-        self.run_remote(&["push", "origin", &refspec], token).await
+        self.run_remote(&["push", remote, &refspec], token).await
     }
 
     /// Delete a local tag (`git tag -d <name>`).
@@ -4119,16 +4128,18 @@ impl LocalGit {
         Ok(())
     }
 
-    /// Delete a tag on `origin` (`git push origin --delete refs/tags/<name>`).
+    /// Delete a tag on `remote` (`git push <remote> --delete refs/tags/<name>`).
     /// Returns the combined push output.
     pub async fn delete_remote_tag(
         &self,
         name: &str,
+        remote: &str,
         token: Option<TransportCredential>,
     ) -> Result<String> {
         Self::guard_ref(name)?;
+        Self::guard_ref(remote)?;
         let refspec = format!("refs/tags/{name}");
-        self.run_remote(&["push", "origin", "--delete", &refspec], token)
+        self.run_remote(&["push", remote, "--delete", &refspec], token)
             .await
     }
 

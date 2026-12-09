@@ -126,7 +126,14 @@ test('pushing a tag confirms where it goes first; declining sends nothing', asyn
   assert.deepEqual(declined.mutations, []);
   const t = setup();
   await t.a.pushTag('v1.2.0');
-  assert.deepEqual(t.mutations.map((m) => [m.path, { ...m.body }, m.title]), [['/tag/push', { name: 'v1.2.0' }, 'Tag pushed']]);
+  assert.deepEqual(t.mutations.map((m) => [m.path, { ...m.body }, m.title]), [['/tag/push', { name: 'v1.2.0', remote: 'origin' }, 'Tag pushed']]);
+});
+
+test('G-196: a tag pushed or deleted on upstream names upstream, never origin', async () => {
+  const t = setup();
+  await t.a.pushTag('v1', 'upstream');
+  await t.a.deleteTag('v1', true, 'upstream');
+  assert.deepEqual(t.mutations.map((m) => ({ ...m.body })), [{ name: 'v1', remote: 'upstream' }, { name: 'v1', remote: true, remote_name: 'upstream' }]);
 });
 
 test('deleting upstream/feature-x names and pushes to upstream, never origin', async () => {

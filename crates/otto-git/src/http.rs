@@ -3035,6 +3035,9 @@ async fn repo_branch_delete(
         git.delete_branch(name, req.force.unwrap_or(false)).await?;
     }
     if want_remote {
+        drop(_g); // the network leg holds only the network lock (G-042)
+        let lock = remote_lock(&id);
+        let _g = lock.lock().await;
         let remote = req
             .remote_name
             .as_deref()
@@ -3050,6 +3053,7 @@ async fn repo_branch_delete(
             None
         };
         git.delete_remote_branch_on(remote, name, token).await?;
+        return status_after_release(&git, _g).await;
     }
     status_after_release(&git, _g).await
 }
@@ -3091,9 +3095,12 @@ struct CreateTagReq {
     /// Annotated tag message; lightweight tag when absent/empty.
     #[serde(default)]
     message: Option<String>,
-    /// Push the new tag to origin after creating it.
+    /// Push the new tag after creating it.
     #[serde(default)]
     push: Option<bool>,
+    /// Where `push` sends it (absent: the repository's push default).
+    #[serde(default)]
+    remote: Option<String>,
 }
 
 async fn repo_tag_create(
@@ -3122,15 +3129,50 @@ async fn repo_tag_create(
     )
     .await?;
     if req.push.unwrap_or(false) {
-        let token = optional_token(&s, &user, &repo).await?;
-        git.push_tag(name, token).await?;
+        // The network leg holds only the network lock (G-042).
+        drop(_g);
+        let lock = remote_lock(&id);
+        let _g = lock.lock().await;
+        tag_push_to(&s, &user, &repo, &git, name, req.remote.as_deref(), false).await?;
+        return status_after_release(&git, _g).await;
     }
     status_after_release(&git, _g).await
+}
+
+/// Push (or, with `delete`, delete) tag `name` on `remote` — the remote
+/// the person picked, else the repository's push default (G-196). The bound
+/// account's token goes only to a remote on origin's host.
+async fn tag_push_to(
+    s: &Arc<dyn GitCtx>,
+    user: &AuthUser,
+    repo: &Repo,
+    git: &LocalGit,
+    name: &str,
+    remote: Option<&str>,
+    delete: bool,
+) -> Result<()> {
+    let remote = match remote.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => r.to_string(),
+        None => git.push_remote_for("").await,
+    };
+    let token = if remote == "origin" || remote_shares_origin_host(git, &remote).await {
+        optional_token(s, user, repo).await?
+    } else {
+        None
+    };
+    match delete {
+        true => git.delete_remote_tag(name, &remote, token).await,
+        false => git.push_tag(name, &remote, token).await,
+    }
+    .map(drop)
 }
 
 #[derive(Deserialize)]
 struct PushTagReq {
     name: String,
+    /// The remote to push to (absent: the repository's push default).
+    #[serde(default)]
+    remote: Option<String>,
 }
 
 async fn repo_tag_push(
@@ -3144,19 +3186,21 @@ async fn repo_tag_push(
         return Err(Error::Invalid("tag name must not be empty".into()).into());
     }
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    let token = optional_token(&s, &user, &repo).await?;
     let lock = remote_lock(&id);
     let _g = lock.lock().await;
-    git.push_tag(name, token).await?;
+    tag_push_to(&s, &user, &repo, &git, name, req.remote.as_deref(), false).await?;
     status_after_release(&git, _g).await
 }
 
 #[derive(Deserialize)]
 struct DeleteTagReq {
     name: String,
-    /// Also delete the tag on origin (acquires the account token).
+    /// Also delete the tag on the remote (acquires the account token).
     #[serde(default)]
     remote: Option<bool>,
+    /// Which remote `remote:true` deletes it on (absent: the push default).
+    #[serde(default)]
+    remote_name: Option<String>,
 }
 
 async fn repo_tag_delete(
@@ -3174,8 +3218,11 @@ async fn repo_tag_delete(
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     git.delete_tag(name).await?;
     if req.remote.unwrap_or(false) {
-        let token = optional_token(&s, &user, &repo).await?;
-        git.delete_remote_tag(name, token).await?;
+        drop(_g); // the network leg holds only the network lock (G-042)
+        let lock = remote_lock(&id);
+        let _g = lock.lock().await;
+        tag_push_to(&s, &user, &repo, &git, name, req.remote_name.as_deref(), true).await?;
+        return status_after_release(&git, _g).await;
     }
     status_after_release(&git, _g).await
 }

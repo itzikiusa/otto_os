@@ -2620,3 +2620,53 @@ async fn a_person_s_push_stops_the_running_auto_fetch() {
     drop(bg);
     relay.open();
 }
+
+/// G-042: a tag delete's network leg waits on the network lock only — the
+/// repo lock (stage, commit) is already free while it waits or pushes.
+#[tokio::test]
+async fn tag_delete_on_the_remote_does_not_hold_the_repo_lock() {
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    for args in [
+        &["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "c"][..],
+        &["tag", "v1"],
+    ] {
+        assert!(std::process::Command::new("git").current_dir(&dir).args(args).status().unwrap().success());
+    }
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws,
+            name: "tag-lock".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let rlock = remote_lock(&repo.id);
+    let held = rlock.lock().await;
+    let (s, u, id) = (dyn_ctx(&ctx), auth(&user, false), repo.id.clone());
+    let task = tokio::spawn(async move {
+        repo_tag_delete(
+            State(s),
+            Extension(u),
+            Path(id),
+            Json(DeleteTagReq { name: "v1".into(), remote: Some(true), remote_name: None }),
+        )
+        .await
+    });
+    // The local delete runs, then the route queues on the network lock.
+    let lock = repo_lock(&repo.id);
+    for _ in 0..100 {
+        if task.is_finished() { break; }
+        if !dir.join(".git/refs/tags/v1").exists() && lock.try_lock().is_ok() { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!dir.join(".git/refs/tags/v1").exists(), "the local tag is deleted");
+    assert!(lock.try_lock().is_ok(), "the repo lock is free while the push waits");
+    drop(held);
+    let _ = task.await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
