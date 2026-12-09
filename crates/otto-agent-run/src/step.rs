@@ -11,7 +11,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use otto_core::agent_runtime::{
-    Attention, SubThreadUse, ThreadTokenUsage, TranscriptDigest, TurnTokenUsage, WaitReason,
+    Attention, PromptFile, PromptImage, SubThreadUse, ThreadTokenUsage, TranscriptDigest,
+    TurnTokenUsage, WaitReason,
 };
 use otto_core::cancel_signal::CancelSignal;
 use otto_core::workflows::NodeActivity;
@@ -35,6 +36,10 @@ pub struct StepTurn {
     /// Engine-owned: `{source, run_id, node_id, node_kind, wf_name, cwd, attempt, work}`.
     pub meta: Value,
     pub prompt: String,
+    /// Attachments the step's first prompt carries (a Thread Flow's request
+    /// images and PDFs); a provider that cannot take them gets their names.
+    pub images: Vec<PromptImage>,
+    pub files: Vec<PromptFile>,
     /// Continue this earlier step's thread instead of opening a fresh one.
     pub continue_thread: Option<Id>,
     /// The step file the agent must write (the engine deletes it before the call).

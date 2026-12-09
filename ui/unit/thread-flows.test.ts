@@ -704,6 +704,16 @@ test('flow launch: a folder / workspace change the person makes while the flow s
   assert.deepEqual(other.opened, []);
 });
 
+test('flow launch: the composer\'s images and PDFs go with the start request', async () => {
+  const sent: Record<string, unknown>[] = [];
+  const { c } = bar({ threadFlows: { start: async (_ws: string, req: Record<string, unknown>) => { sent.push(req); return snapshot('run1', 'sess1'); } } });
+  const png = { mime: 'image/png', data_base64: 'iVBORw0KGgo=', name: 'shot.png' };
+  assert.equal(await c.prepare('/feat add SSO', 'ws1', [png])('/repo'), true);
+  assert.equal(JSON.stringify(sent[0].attachments), JSON.stringify([png]));
+  assert.equal(await c.prepare('/feat add SSO', 'ws1')('/repo'), true);
+  assert.equal('attachments' in sent[1], false, 'text only: no attachments field');
+});
+
 test('flow launch: Launch with no task says so (no worktree, no start)', () => {
   const said: string[] = [];
   const { c } = bar({ toasts: { info: (t: string) => said.push(t), success() {} } });
@@ -834,7 +844,7 @@ test('preset editor: Token cap blank or 0 is No cap (null), never clamped to 100
   assert.equal(draft.config.default_step_budget_secs, 900, 'minutes in the box, seconds in the preset');
 });
 
-test('composer with a flow picked: empty Launch says so, attachments are kept and block it, Ask several never blocks it', async () => {
+test('composer with a flow picked: empty Launch says so, attachments launch it, Ask several never blocks it', async () => {
   const said: string[] = [];
   const runs: string[] = [];
   const c = componentFunctions(new URL('../src/modules/threads/RuntimeStartComposer.svelte', import.meta.url), ['launch'], {
@@ -849,12 +859,8 @@ test('composer with a flow picked: empty Launch says so, attachments are kept an
   c.prompt = 'add SSO';
   c.files = { list: [{ name: 'shot.png' }] };
   await c.launch(true);
-  assert.equal(said[1], 'A flow takes text only');
-  assert.equal(c.files.list.length, 1, 'the attachment is kept, never silently dropped');
-  assert.deepEqual(runs, []);
-  c.files = { list: [] };
-  await c.launch(true);
-  assert.deepEqual(runs, ['add SSO'], 'Ask several (not ready) does not block a flow');
+  assert.deepEqual(said, ['Describe the work first'], 'no "A flow takes text only"');
+  assert.deepEqual(runs, ['add SSO'], 'a flow launches with its attachment, and Ask several (not ready) does not block it');
   assert.equal(c.ownError, '');
 });
 

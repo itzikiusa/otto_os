@@ -18,7 +18,9 @@ worker threads for the agent turns; the Flow Monitor shows all of it.
    add skills and evidence links and adjust parallelism, worktree count,
    review rounds and question delegation. Turn on **Pause after planning** to
    look over the checklist before any code changes. Send the prompt or choose
-   **Launch flow**.
+   **Launch flow**. Images and PDFs you attach (paste, drop or ＋) go with
+   the request: every agent that starts a fresh thread sees them, and the
+   story shows them under your request.
 
 You need workspace Editor access and Agents Edit to start or control a run.
 Workspace Viewer and Agents View grant access to its progress and evidence.

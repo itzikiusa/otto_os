@@ -98,8 +98,8 @@
     ontargetclick?: (anchor: HTMLElement) => void;
     /** Flow preset shortcuts: first in the `/` popup (shadowing same-name built-ins), sent as typed. */
     flowSlash?: readonly ComposerSlashCommand[];
-    /** A flow preset is picked: send launches it — a text prompt only, the
-     *  preset picks every role's agent, and Ask several doesn't apply. */
+    /** A flow preset is picked: send launches it (with any attached images
+     *  and PDFs), the preset picks every role's agent, and Ask several doesn't apply. */
     flowActive?: boolean;
   }
   let {
@@ -358,11 +358,6 @@
     if (withPrompt && !rawTrimmed && files.list.length === 0 && stageContext.length === 0) {
       composerEl?.focus();
       if (flowActive) toasts.info('Describe the work first', 'Type what the flow should do, then launch.');
-      return;
-    }
-    if (withPrompt && flowActive && files.list.length > 0) {
-      // Kept attached (never dropped): the person removes them or clears the preset.
-      toasts.info('A flow takes text only', 'Remove the attached files to launch the flow, or clear the preset to send them to one agent.');
       return;
     }
     if (withPrompt && councilOn && !councilReady && !flowActive) {

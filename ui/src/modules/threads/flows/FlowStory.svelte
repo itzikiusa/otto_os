@@ -7,6 +7,8 @@
   import { untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import Skeleton from '../../../lib/components/Skeleton.svelte';
+  import { authedBlobUrl } from '../../../lib/api/client';
+  import { flowAttachmentPath } from '../../../lib/api/thread-flows';
   import FlowBadge from './FlowBadge.svelte';
   import FlowStoryEntry from './FlowStoryEntry.svelte';
   import { checkMeta, durationLabel, questionMeta, reviewRoundLabel, stepMeta } from './flowModel';
@@ -22,6 +24,16 @@
   const snap = $derived(threadFlows.snapshotFor(sessionId));
   const story = $derived(snap && snap.run.root_session_id === sessionId ? flowStory(snap) : null);
   const adopts = $derived(snap ? continueReadsFrom(snap) : null);
+  /** An attached image's `src`, fetched with the session's auth; revoked when it goes. */
+  function blobSrc(img: HTMLImageElement, path: string): { destroy(): void } {
+    let url: string | null = null;
+    let gone = false;
+    authedBlobUrl(path).then((u) => {
+      if (gone) URL.revokeObjectURL(u);
+      else img.src = url = u;
+    }).catch(() => (img.alt = `${img.alt} (couldn’t load)`));
+    return { destroy: () => { gone = true; if (url) URL.revokeObjectURL(url); } };
+  }
   const when = (at: string): string => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   /** A round divider before the first item of each round. */
   function newRound(items: readonly StoryItem[], i: number): number | null {
@@ -37,6 +49,19 @@
     <article class="fst-card" data-testid="flow-story-prompt">
       <p class="fst-who"><Icon name="user" size={12} /> You asked <time datetime={story.at}>{when(story.at)}</time></p>
       <p class="fst-prompt" dir="auto">{story.prompt}</p>
+      {#if snap.run.attachments?.length}
+        <ul class="fst-files" aria-label="Attached files">
+          {#each snap.run.attachments as a, n (n)}
+            <li>
+              {#if a.mime.startsWith('image/')}
+                <img class="fst-thumb" alt={a.name} title={a.name} use:blobSrc={flowAttachmentPath(snap.run.id, n)} />
+              {:else}
+                <span class="fst-file" title={a.name}><Icon name="file" size={12} />{a.name}</span>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
     </article>
     {#each story.stages as s (s.key)}
       <section class="fst-stage" id="flow-story-stage-{s.step?.id ?? 'other'}" data-testid="flow-story-stage-{s.step?.step_key ?? 'other'}" aria-labelledby="flow-story-h-{s.key}">
@@ -106,6 +131,33 @@
     margin: 0;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .fst-files {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 8px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  /* src arrives from the authed fetch (blobSrc); nothing shows until then */
+  .fst-thumb:not([src]) {
+    visibility: hidden;
+  }
+  .fst-thumb {
+    display: block;
+    inline-size: 96px;
+    block-size: 64px;
+    object-fit: cover;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+  }
+  .fst-file {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
   .fst-stage {
     display: flex;

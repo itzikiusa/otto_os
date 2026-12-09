@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 otto-agent-protocol.workspace = true
@@ -30,3 +31,5 @@ nix = { version = "0.31.3", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }
+# tests/attachments.rs: a real runtime on the scripted fake agents.
+otto-agent-protocol = { workspace = true, features = ["test-util"] }

@@ -9,8 +9,9 @@ use otto_agent_run::step::{StepEvent, StepRunner, StepTurn};
 use otto_core::{
     Error, Id, Result,
     agent_runtime::{
-        AttentionKind, CreateRuntimeSessionReq, OpenPeerReq, PROVIDER_SLUG_META_KEY,
-        RuntimeEventBody, RuntimeReplay, TurnItem, TurnItemKind, TurnItemStatus, TurnTokenUsage,
+        AttentionKind, CreateRuntimeSessionReq, OpenPeerReq, PROVIDER_SLUG_META_KEY, PromptFile,
+        PromptImage, RuntimeEventBody, RuntimeReplay, TurnItem, TurnItemKind, TurnItemStatus,
+        TurnTokenUsage,
     },
     cancel_signal::CancelSignal,
     event::Event,
@@ -376,6 +377,13 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         if t.thread.is_some() && reuse.is_none() {
             tracing::warn!(run_id = %t.run.id, "Thread Flow worker thread changed; starting a fresh one");
         }
+        // A fresh thread gets the request's attachments with its brief; a
+        // reused one already has them.
+        let (images, files) = if reuse.is_none() {
+            attachments(&t.run).await
+        } else {
+            Default::default()
+        };
         let t = FlowTurn { thread: reuse, ..t };
         let mut new_peer = if t.thread.is_some() || t.detached {
             None
@@ -423,6 +431,8 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             title: t.label,
             meta: self.meta(&t.run, &slug, t.read_only),
             prompt: t.prompt,
+            images,
+            files,
             continue_thread: thread.clone(),
             handoff: None,
             read_only: t.read_only,
@@ -611,6 +621,38 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             .max_by_key(|(ordinal, _)| *ordinal)
             .map(|(_, text)| text)
     }
+}
+
+/// The run's request attachments as prompt parts (images, PDFs). A file
+/// gone from disk is left out.
+async fn attachments(run: &ThreadFlowRun) -> (Vec<PromptImage>, Vec<PromptFile>) {
+    use base64::Engine;
+    let (mut images, mut files) = (Vec::new(), Vec::new());
+    for a in &run.attachments {
+        let bytes = match tokio::fs::read(&a.path).await {
+            Ok(b) => b,
+            Err(error) => {
+                tracing::warn!(run_id = %run.id, path = %a.path, %error, "reading a flow attachment");
+                continue;
+            }
+        };
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        if a.mime.starts_with("image/") {
+            images.push(PromptImage {
+                mime: a.mime.clone(),
+                data_base64,
+                name: Some(a.name.clone()),
+            });
+        } else {
+            files.push(PromptFile {
+                mime: a.mime.clone(),
+                name: a.name.clone(),
+                data_base64,
+                path: None,
+            });
+        }
+    }
+    (images, files)
 }
 
 struct PeerCleanup {

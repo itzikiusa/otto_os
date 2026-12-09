@@ -155,6 +155,7 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0257_thread_flows.sql"),
         include_str!("../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"),
         include_str!("../../../otto-state/migrations/0260_thread_flow_checks.sql"),
+        include_str!("../../../otto-state/migrations/0263_thread_flow_attachments.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }
@@ -228,6 +229,7 @@ fn request(path: &Path, steps: Vec<FlowStepSpec>, patch: Value) -> StartThreadFl
         external_links: Vec::new(),
         instructions: String::new(),
         config_override: Some(override_),
+        attachments: Vec::new(),
     }
 }
 
@@ -2987,6 +2989,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
             "review_lenses": ["performance"],
             "review_fix_iterations": 1
         })),
+        attachments: Vec::new(),
     };
     let started = svc.start("w".into(), "u".into(), req).await.unwrap();
     let done = until(&svc, &started.run.id, RunStatus::Completed).await;
@@ -3013,6 +3016,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
             "review_lenses": ["performance"],
             "review_fix_iterations": 1
         })),
+        attachments: Vec::new(),
     };
     let ro_started = svc.start("w".into(), "u".into(), ro_req).await.unwrap();
     let ro_done = until(&svc, &ro_started.run.id, RunStatus::Completed).await;
@@ -3096,6 +3100,7 @@ async fn every_builtin_preset_completes_end_to_end_in_git_repo() {
                 "review_lenses": ["correctness"],
                 "review_fix_iterations": 1
             })),
+            attachments: Vec::new(),
         };
         let mut req = req;
         if preset.config.explore_on_miss {
@@ -3338,6 +3343,7 @@ async fn continue_after_gate_failure_reruns_without_replaying_poisoned_checkpoin
             "max_ram_percent": 100,
             "review_lenses": ["correctness"]
         })),
+        attachments: Vec::new(),
     };
     let ro_start = ro_svc.start("w".into(), "u".into(), ro_req).await.unwrap();
     let ro_done = until(&ro_svc, &ro_start.run.id, RunStatus::Completed).await;

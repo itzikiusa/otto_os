@@ -577,6 +577,21 @@ pub struct ThreadFlowRun {
     pub pull_requests: Vec<FlowPullRequest>,
     #[serde(default, deserialize_with = "null_or_default")]
     pub review_scores: Vec<ReviewScore>,
+    /// The request's images and PDFs; every fresh agent thread gets them
+    /// with its brief.
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub attachments: Vec<FlowAttachment>,
+}
+
+/// A file the person attached to the flow's request, stored with the run's
+/// evidence (`path`, absolute) and served by `GET …/attachments/{n}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowAttachment {
+    pub name: String,
+    pub mime: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub path: String,
 }
 
 /// A lens reviewer's own score of the change in one review round: 0 to 10,
@@ -949,6 +964,9 @@ pub struct StartThreadFlowReq {
     #[serde(default)]
     pub instructions: String,
     pub config_override: Option<Value>,
+    /// Images (PNG, JPEG, GIF, WebP) and PDFs: at most 6, 20 MiB in all.
+    #[serde(default)]
+    pub attachments: Vec<otto_core::agent_runtime::PromptImage>,
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -338,7 +338,7 @@
     // Capture its workspace, preset, and quick overrides BEFORE any await so
     // switching workspaces during worktree/folder checks cannot retarget the flow.
     const flow = flowBar?.active() && req.withPrompt ? flowBar : null;
-    const runFlow = flow ? (flow.prepare ? flow.prepare(req.message, launchWs) : flow.check(req.message) ? (d: string) => flow.launch(req.message, d) : null) : null;
+    const runFlow = flow ? (flow.prepare ? flow.prepare(req.message, launchWs, req.attachments) : flow.check(req.message) ? (d: string) => flow.launch(req.message, d, req.attachments) : null) : null;
     if (flow && !runFlow) return false;
     // A made worktree moves the stage onto it (its own draft: an empty box),
     // so a start that fails after that puts the prompt back — never lost.
