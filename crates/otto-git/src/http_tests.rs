@@ -3183,3 +3183,167 @@ async fn a_retried_local_and_remote_delete_reaches_the_remote() {
     }
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+/// Review4 #1: conflict/restore takes only a LITERAL path the operation in
+/// progress has conflicted or resolved: never a glob, a folder, or any file
+/// when no merge/rebase/cherry-pick is underway (each overwrote edits).
+#[tokio::test]
+async fn conflict_restore_refuses_globs_folders_and_idle_repos() {
+    use super::history_routes::{repo_conflict_restore, RestoreConflictReq};
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let sh = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("spawn git")
+    };
+    for kv in [
+        ["user.email", "otto@test.local"],
+        ["user.name", "Otto Test"],
+        ["commit.gpgsign", "false"],
+    ] {
+        sh(&["config", kv[0], kv[1]]);
+    }
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    for f in ["a.txt", "b.txt", "src/c.txt"] {
+        std::fs::write(dir.join(f), "base\n").unwrap();
+    }
+    sh(&["add", "-A"]);
+    sh(&["commit", "-q", "-m", "base"]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws.clone(),
+            name: "restore-guard".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let restore = |path: &str| {
+        let req: RestoreConflictReq =
+            serde_json::from_value(serde_json::json!({ "path": path })).unwrap();
+        repo_conflict_restore(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(repo.id.clone()),
+            Json(req),
+        )
+    };
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+    // Nothing in progress: an edited tracked file is not reverted.
+    std::fs::write(dir.join("b.txt"), "edit\n").unwrap();
+    std::fs::write(dir.join("src/c.txt"), "edit\n").unwrap();
+    assert!(restore("b.txt").await.is_err());
+    assert_eq!(read("b.txt"), "edit\n");
+
+    // A merge whose a.txt conflict was resolved.
+    sh(&["checkout", "-q", "-b", "feature"]);
+    std::fs::write(dir.join("a.txt"), "feature\n").unwrap();
+    sh(&["commit", "-q", "-m", "feature", "--", "a.txt"]);
+    sh(&["checkout", "-q", "-"]);
+    std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+    sh(&["commit", "-q", "-m", "main", "--", "a.txt"]);
+    assert!(!sh(&["merge", "feature"]).status.success(), "must conflict");
+    std::fs::write(dir.join("a.txt"), "mine\n").unwrap();
+    sh(&["add", "a.txt"]);
+    for path in ["*", "src", "b.txt", ":(top)a.txt"] {
+        assert!(restore(path).await.is_err(), "{path} must be refused");
+    }
+    assert_eq!(read("b.txt"), "edit\n");
+    assert_eq!(read("src/c.txt"), "edit\n");
+    assert_eq!(read("a.txt"), "mine\n");
+    // The resolved file itself still re-opens.
+    let _ = restore("a.txt").await.unwrap();
+    assert!(read("a.txt").contains("<<<<<<<"), "{}", read("a.txt"));
+    assert_eq!(read("b.txt"), "edit\n");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// Review4 #2: tag push and tag delete go only to a configured remote,
+/// never to a path or URL the caller names (another workspace's repo).
+#[tokio::test]
+async fn tag_push_and_delete_refuse_an_unconfigured_remote() {
+    use super::remote_routes::PushTagReq;
+    let (_pool, ctx, user, ws) = fixture().await;
+    let dir = init_git_repo().await;
+    let bare = std::env::temp_dir().join(format!("otto-git-test-bare-{}", new_id()));
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .status()
+                .unwrap()
+                .success(),
+            "git {args:?}"
+        );
+    };
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare"]);
+    let bare_s = bare.to_string_lossy().into_owned();
+    git(
+        &dir,
+        &["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "c"],
+    );
+    git(&dir, &["tag", "v1"]);
+    git(&dir, &["remote", "add", "origin", &bare_s]);
+    let repo = ctx
+        .store
+        .create_repo(NewRepo {
+            workspace_id: ws,
+            name: "tag-remote".into(),
+            path: dir.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    let has_tag = || {
+        std::process::Command::new("git")
+            .current_dir(&bare)
+            .args(["rev-parse", "--verify", "-q", "refs/tags/v1"])
+            .status()
+            .unwrap()
+            .success()
+    };
+    let push = |remote: String| {
+        let req: PushTagReq =
+            serde_json::from_value(serde_json::json!({ "name": "v1", "remote": remote })).unwrap();
+        repo_tag_push(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(repo.id.clone()),
+            Json(req),
+        )
+    };
+    for remote in [bare_s.clone(), format!("file://{bare_s}")] {
+        assert!(push(remote.clone()).await.is_err(), "{remote} must be refused");
+    }
+    assert!(!has_tag(), "nothing reached the unconfigured remote");
+    let _ = push("origin".into()).await.unwrap();
+    assert!(has_tag(), "a configured remote still receives the tag");
+    let delete = |remote_name: String| {
+        repo_tag_delete(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(repo.id.clone()),
+            Json(DeleteTagReq {
+                name: "v1".into(),
+                remote: Some(true),
+                remote_name: Some(remote_name),
+            }),
+        )
+    };
+    assert!(delete(bare_s.clone()).await.is_err());
+    assert!(has_tag(), "the unconfigured delete changed nothing");
+    let _ = delete("origin".into()).await.unwrap();
+    assert!(!has_tag(), "a configured remote's tag is deleted");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    let _ = tokio::fs::remove_dir_all(&bare).await;
+}
