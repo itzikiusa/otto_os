@@ -794,7 +794,7 @@
     onselect={(path) => selectFile(path, id)}
     onfilemenu={(e, c) => fileMenu(e, c, id)}
     onfoldermenu={(e, n) => folderMenu(e, n, id)}
-    footer={id === (virtualAll ? 'staged' : 'untracked') ? untrackedCap : undefined}
+    footer={id === (virtualAll ? 'staged' : 'untracked') ? untrackedCap : undefined} large={status.large_files}
   />
 {/snippet}
 

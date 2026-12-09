@@ -89,6 +89,19 @@ impl LocalGit {
         })
         .await?;
         st.op_in_progress = op.map(str::to_string);
+        let (root, paths): (_, Vec<String>) = (
+            self.path().to_path_buf(),
+            st.changes
+                .iter()
+                .filter(|c| c.kind != "deleted")
+                .take(2_000)
+                .map(|c| c.path.clone())
+                .collect(),
+        );
+        st.large_files =
+            tokio::task::spawn_blocking(move || crate::preflight::large_files(&root, &paths))
+                .await
+                .unwrap_or_default();
         Ok(st)
     }
 

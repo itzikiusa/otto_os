@@ -94,6 +94,7 @@ pub fn parse_status_capped(out: &str, cap: usize) -> RepoStatusResp {
         untracked_truncated: truncated,
         status_error: None,
         backup_stash: None,
+        large_files: Default::default(),
     }
 }
 

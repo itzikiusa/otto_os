@@ -312,6 +312,8 @@ export interface RepoStatusResp {
   /** On a write's answer only: the write succeeded but the status read after
    *  it failed — the other fields are empty, keep the last status and re-read. */
   status_error?: string;
+  /** Changed files on disk over 5 MiB, path → bytes (G-096); absent when none. */
+  large_files?: Record<string, number>;
   /** On a discard's answer: the stash sha holding what was discarded (apply it to undo). */
   backup_stash?: string;
 }

@@ -3747,3 +3747,24 @@ async fn merge_commits_revert_and_pick_with_mainline() {
         .expect("pick with mainline");
     assert!(d.join("side.txt").exists());
 }
+
+/// G-096: a changed file over 5 MiB is named in the status with its size;
+/// a small one is not.
+#[tokio::test]
+async fn status_names_large_changed_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = std::fs::canonicalize(dir.path()).unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&d)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(d.join("big.bin"), vec![0u8; 6 * 1024 * 1024]).unwrap();
+    std::fs::write(d.join("small.txt"), "x").unwrap();
+    let st = LocalGit::new(&d).status().await.unwrap();
+    assert_eq!(
+        st.large_files.into_iter().collect::<Vec<_>>(),
+        vec![("big.bin".to_string(), 6 * 1024 * 1024)]
+    );
+}
