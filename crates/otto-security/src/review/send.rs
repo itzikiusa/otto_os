@@ -166,7 +166,7 @@ struct Raw {
 /// One per daemon: holds the in-memory sessions (tokens never leave memory),
 /// limiters and run budgets.
 pub struct SecurityClient {
-    pool: DbPool,
+    pub(crate) pool: DbPool,
     secrets: Arc<dyn SecretStore>,
     data_dir: PathBuf,
     gates: Mutex<HashMap<String, Arc<Gate>>>,
@@ -190,6 +190,16 @@ impl SecurityClient {
 
     /// Sends one request through the target's scope and returns it redacted.
     pub async fn send(&self, req: SendRequest) -> Result<SendOutcome> {
+        self.send_tampered(req, None).await
+    }
+
+    /// [`Self::send`], with the profile's token altered by `tamper` (D8 and
+    /// `tamper_token` cases). A tampered request never triggers a re-login.
+    pub async fn send_tampered(
+        &self,
+        req: SendRequest,
+        tamper: Option<Tamper>,
+    ) -> Result<SendOutcome> {
         log::check_run_id(&req.run_id)?;
         let target = self.target(&req.target_id).await?;
         let conf = target.live_confirmation()?.clone();
@@ -249,6 +259,15 @@ impl SecurityClient {
             ),
             None => None,
         };
+        if let (Some(t), Some(c), Some(p)) = (tamper, cred.as_mut(), &profile) {
+            let forged = t.apply(&c.token).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "The token of profile {} is not a JWT.",
+                    p.spec.name
+                ))
+            })?;
+            c.value = p.spec.inject.header_value(&forged);
+        }
         let mut sent = self
             .dispatch(
                 &target,
@@ -264,7 +283,7 @@ impl SecurityClient {
             )
             .await;
         if let (Ok(raw), Some(p), Some(old)) = (&sent, &profile, &cred) {
-            if raw.status == 401 && p.spec.kind == Kind::Login {
+            if raw.status == 401 && p.spec.kind == Kind::Login && tamper.is_none() {
                 let fresh = self
                     .credential(&target, &conf, &gate, p, &req.run_id, Some(&old.token))
                     .await?;
@@ -337,6 +356,27 @@ impl SecurityClient {
             log::append(&self.data_dir, &req.run_id, &record).await?;
         }
         outcome
+    }
+
+    /// The profile's credential header (name, value) for an engine that cannot
+    /// use [`Self::send`] (Nuclei's secret file, ZAP's environment). Logs in
+    /// when needed; the value never goes into argv, a log or a report.
+    pub(crate) async fn auth_header(
+        &self,
+        run_id: &str,
+        target_id: &str,
+        profile: &str,
+    ) -> Result<(String, String)> {
+        let target = self.target(target_id).await?;
+        let conf = target.live_confirmation()?.clone();
+        let p = profiles::by_name(&self.pool, &target.id, profile)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("profile {profile}")))?;
+        let gate = self.gate(&target);
+        let c = self
+            .credential(&target, &conf, &gate, &p, run_id, None)
+            .await?;
+        Ok((c.header, c.value))
     }
 
     /// Requests left for `target_id` in `run_id`.
@@ -761,6 +801,30 @@ impl Gate {
             errors: AtomicU32::new(0),
             stopped: Mutex::new(None),
         }
+    }
+}
+
+/// A forged copy of a JWT the server must refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tamper {
+    /// The signature removed (`header.claims.`).
+    StripSignature,
+    /// The header replaced by `{"alg":"none","typ":"JWT"}`, no signature.
+    AlgNone,
+}
+
+impl Tamper {
+    /// `None` for an opaque (non-JWT) token.
+    pub fn apply(self, token: &str) -> Option<String> {
+        const NONE_HEADER: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0";
+        jwt_parts(token)?;
+        let (header, rest) = token.split_once('.')?;
+        let claims = rest.split('.').next()?;
+        Some(match self {
+            Self::StripSignature => format!("{header}.{claims}."),
+            Self::AlgNone => format!("{NONE_HEADER}.{claims}."),
+        })
     }
 }
 

@@ -783,3 +783,280 @@ async fn credentials_never_reach_the_log_a_response_or_tracing() {
         sinks[2].1
     );
 }
+
+/// D5–D8 and agent cases against the fixture, with no agent at all.
+mod checks_and_cases {
+    use serde_json::json;
+
+    use super::super::cases::{self, CaseVerdict};
+    use super::super::checks::{self, CheckFinding, Verdict};
+    use super::super::log;
+    use super::super::probes::{self, Family, Member};
+    use super::super::targets::Expected;
+    use super::*;
+    use crate::routes_discovery::DiscoveredEndpoint;
+
+    fn route(method: &str, path: &str) -> DiscoveredEndpoint {
+        DiscoveredEndpoint {
+            method: method.into(),
+            path: path.into(),
+            root: String::new(),
+            repo: String::new(),
+            file: String::new(),
+            line: None,
+            framework: String::new(),
+            auth_hint: None,
+        }
+    }
+
+    impl Env {
+        async fn profile(
+            &self,
+            target: &SecurityTarget,
+            name: &str,
+            role: Role,
+            kind: Kind,
+            secret: Secret,
+            inject: Inject,
+        ) {
+            let spec = ProfileSpec {
+                name: name.into(),
+                role,
+                kind,
+                login: (kind == Kind::Login).then(|| LoginSpec {
+                    path: "/api/login".into(),
+                    body_template: r#"{"username":"{{username}}","password":"{{password}}"}"#
+                        .into(),
+                    extract: Extract {
+                        from: Source::Json,
+                        name: "$.data.token".into(),
+                    },
+                    ..LoginSpec::default()
+                }),
+                inject,
+                ..ProfileSpec::default()
+            };
+            profiles::create(&self.pool, &self.secrets, &target.id, spec, secret)
+                .await
+                .unwrap();
+        }
+
+        /// The fixture's api origin with alice (primary) and bob (secondary).
+        async fn api(&self) -> SecurityTarget {
+            let api = self.target("api", &self.fixture.api_url(), |_| {}).await;
+            for (name, role, (u, p)) in [
+                ("alice", Role::Primary, ALICE),
+                ("bob", Role::Secondary, BOB),
+            ] {
+                let secret = Secret::Login {
+                    username: u.into(),
+                    password: p.into(),
+                };
+                self.profile(&api, name, role, Kind::Login, secret, bearer())
+                    .await;
+            }
+            api
+        }
+    }
+
+    fn of<'a>(report: &'a [CheckFinding], check: &str) -> Vec<&'a CheckFinding> {
+        report.iter().filter(|f| f.check == check).collect()
+    }
+
+    #[tokio::test]
+    async fn deterministic_checks_confirm_the_fixture_flaws_without_an_agent() {
+        let e = env().await;
+        let api = e.api().await;
+        let routes = [
+            route("GET", "/api/public/orders"),
+            route("GET", "/api/my/orders"),
+            route("GET", "/api/legacy/me"),
+            route("GET", "/api/orders/:id"),
+            route("POST", "/api/orders"),
+        ];
+        let report = checks::run(&e.client, "run-1", &api, &routes)
+            .await
+            .unwrap();
+        for check in ["D3", "D4", "D5", "D6", "D7", "D8"] {
+            assert!(
+                report.ran.iter().any(|c| c == check),
+                "{check} ran: {report:?}"
+            );
+        }
+
+        let d5 = of(&report.findings, "D5");
+        assert_eq!(d5.len(), 1, "only the public route: {d5:?}");
+        assert!(d5[0].finding.path.ends_with("/api/public/orders"));
+        assert_eq!(d5[0].verdict, Some(Verdict::Confirmed));
+        assert_eq!(d5[0].request_ids.len(), 2);
+
+        let d6 = of(&report.findings, "D6");
+        assert_eq!(d6.len(), 1, "{d6:?}");
+        assert_eq!(d6[0].verdict, Some(Verdict::Confirmed));
+        assert!(
+            d6[0].finding.path.contains("/api/orders/"),
+            "{}",
+            d6[0].finding.path
+        );
+        assert!(
+            !d6[0].finding.path.ends_with("/2"),
+            "bob's own order is no evidence"
+        );
+        assert_eq!(d6[0].request_ids.len(), 2);
+        assert!(!d6[0].rule.is_empty(), "the verdict names its rule");
+
+        let d8 = of(&report.findings, "D8");
+        assert_eq!(d8.len(), 1, "only alg none on the legacy route: {d8:?}");
+        assert!(d8[0].finding.path.ends_with("/api/legacy/me"));
+        assert!(d8[0].finding.title.contains("alg: none"));
+        assert_eq!(d8[0].verdict, Some(Verdict::Confirmed));
+        assert_eq!(d8[0].finding.severity, crate::Severity::Critical);
+
+        // Every request id the findings cite is in the run's request log.
+        let logged = std::fs::read_to_string(log::path(e.dir.path(), "run-1").unwrap()).unwrap();
+        for f in &report.findings {
+            for id in &f.request_ids {
+                assert!(logged.contains(id.as_str()), "{id} logged");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn method_tampering_honours_the_targets_expected_behaviours() {
+        let e = env().await;
+        let mut found = Vec::new();
+        for (name, expected) in [
+            ("cbo-plain", vec![]),
+            (
+                "cbo",
+                vec![Expected {
+                    method: "HEAD".into(),
+                    status: 405,
+                    note: "NewCBOSessionGuard".into(),
+                }],
+            ),
+        ] {
+            let cbo = e
+                .target(name, &e.fixture.cbo_url(), |s| s.expected = expected)
+                .await;
+            let header = Inject {
+                as_: InjectAs::Header,
+                name: "jwt-auth".into(),
+            };
+            let secret = Secret::Static {
+                value: CBO_TOKEN.into(),
+            };
+            e.profile(
+                &cbo,
+                "operator",
+                Role::Primary,
+                Kind::Static,
+                secret,
+                header,
+            )
+            .await;
+            let report = checks::run(&e.client, "run-1", &cbo, &[route("GET", "/v1/me")])
+                .await
+                .unwrap();
+            found.push(of(&report.findings, "D7").len());
+        }
+        assert_eq!(
+            found,
+            [1, 0],
+            "HEAD 405 reported only where it is not expected"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_cases_run_through_the_scope_and_the_catalog_only() {
+        let e = env().await;
+        let api = e.api().await;
+        let raw = vec![
+            json!({"id": "idor", "lane": "access_control", "target": "api", "kind": "swap_identity",
+                   "profile": "alice", "path": "/api/orders/{id}", "params": {"id": "1"},
+                   "rationale": "no owner check"}),
+            json!({"id": "own", "target": "api", "kind": "swap_identity", "profile": "alice",
+                   "path": "/api/my/orders"}),
+            json!({"id": "public", "target": "api", "kind": "request", "path": "/api/public/orders",
+                   "expect": {"status": [401]}}),
+            json!({"id": "probe", "target": "api", "kind": "probe", "profile": "alice",
+                   "path": "/api/my/orders", "family": "sql", "param": "q"}),
+            json!({"id": "own-payload", "target": "api", "kind": "probe", "path": "/api/my/orders",
+                   "family": "sql", "param": "q", "payload": "' OR 1=1 --"}),
+            json!({"id": "leave", "target": "api", "kind": "request", "path": "//evil.example.com/x",
+                   "expect": {"status": [200]}}),
+            json!({"id": "excluded", "target": "api", "kind": "drop_credential", "path": "/api/logout"}),
+            json!({"id": "delete", "target": "api", "kind": "request", "method": "DELETE",
+                   "path": "/api/orders/1", "expect": {"status": [403]}}),
+            json!({"id": "elsewhere", "target": "other", "kind": "request", "path": "/",
+                   "expect": {"status": [200]}}),
+        ];
+        let out = cases::run_cases(
+            &e.client,
+            "run-1",
+            "thread-1",
+            std::slice::from_ref(&api),
+            raw,
+        )
+        .await
+        .unwrap();
+        let by = |id: &str| out.results.iter().find(|r| r.id == id).unwrap();
+
+        let idor = by("idor");
+        assert_eq!(idor.verdict, CaseVerdict::Unexpected, "{idor:?}");
+        assert_eq!(idor.request_ids.len(), 2);
+        assert_eq!(
+            by("own").verdict,
+            CaseVerdict::Expected,
+            "bob's own list differs"
+        );
+        assert_eq!(by("public").verdict, CaseVerdict::Unexpected);
+        assert_eq!(
+            by("probe").verdict,
+            CaseVerdict::Expected,
+            "{:?}",
+            by("probe")
+        );
+        for id in ["own-payload", "leave", "excluded", "delete", "elsewhere"] {
+            let r = by(id);
+            assert_eq!(r.verdict, CaseVerdict::Refused, "{id}: {r:?}");
+            assert!(
+                !r.reason.is_empty() && r.request_ids.is_empty(),
+                "{id}: {r:?}"
+            );
+        }
+        assert!(by("own-payload").reason.contains("payload"));
+        assert!(by("elsewhere").reason.contains("not part of this run"));
+        assert!(by("delete").reason.contains("DELETE"));
+
+        // The probe sent the baseline and the catalog's sql pair, nothing else.
+        let mut allowed = vec!["1".to_string()];
+        for m in probes::members(Family::Sql) {
+            match m {
+                Member::Differ { a, b, .. } => {
+                    allowed.extend([a.replace("{v}", "1"), b.replace("{v}", "1")])
+                }
+                Member::Error { value, .. } => allowed.push(value.replace("{v}", "1")),
+                Member::Marker { value, .. } => allowed.push(value.to_string()),
+            }
+        }
+        let logged = std::fs::read_to_string(log::path(e.dir.path(), "run-1").unwrap()).unwrap();
+        let probe = by("probe");
+        assert_eq!(probe.request_ids.len(), 4);
+        for line in logged.lines() {
+            let rec: log::RequestRecord = serde_json::from_str(line).unwrap();
+            if !probe.request_ids.contains(&rec.request_id) {
+                continue;
+            }
+            let url = reqwest::Url::parse(&format!("http://x{}", rec.path)).unwrap();
+            let sent: Vec<String> = url.query_pairs().map(|(_, v)| v.into_owned()).collect();
+            assert_eq!(sent.len(), 1, "{}", rec.path);
+            assert!(
+                allowed.contains(&sent[0]),
+                "{:?} is not a catalog payload",
+                sent[0]
+            );
+        }
+        assert!(out.budget_left["api"] < 2_000);
+    }
+}
