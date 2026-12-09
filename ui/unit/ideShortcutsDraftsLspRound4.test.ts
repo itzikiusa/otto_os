@@ -221,6 +221,7 @@ function gitModule(get: () => Promise<unknown>) {
     '../../../lib/stores/git.svelte': { git: { repos: [], allRepos: [], liveRev: {}, statusFor: () => null } },
     '../../../lib/stores/workspace.svelte': { SCRATCH_WORKSPACE_ID: 'scratch', ws: { current: null, workspaces: [] } },
     '../../../lib/toastError': { toastError: () => {} },
+    '../../../lib/toast.svelte': { toasts: { success() {}, error() {}, info() {} } },
     '../ideStore.svelte': { ide, ideBasename: (p: string) => p },
     '../store/ideStateSlices.svelte': { onIdeTargetReset: () => {} },
     '../store/ideTypes': { detectTextEol: () => '\n', diskEolsOf: () => undefined, normalizeEditorLf: (s: string) => s },

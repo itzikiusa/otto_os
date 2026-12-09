@@ -58,6 +58,7 @@ function setup(opts: { checkout?: (body: Record<string, unknown>) => Promise<unk
     '../stashUndo': { toastStashDropped: () => {} },
     '../operationState': loadSource(new URL('../src/modules/git/operationState.ts', import.meta.url), {}),
     '../submoduleFollow': { followSubmodules: async () => {}, followsSubmodules: () => false, setFollowSubmodules() {} },
+    '../../../lib/gitRefName': loadSource(new URL('../src/lib/gitRefName.ts', import.meta.url), {}),
   };
   const mod = loadSource(new URL('../src/modules/git/graph/graphActions.svelte.ts', import.meta.url), imports);
   const busy: string[] = [];

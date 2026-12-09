@@ -62,6 +62,8 @@ test('G-198: the IDE branches menu creates a non-origin remote branch AT that re
     '../../../lib/toast.svelte': { toasts: { success() {}, info() {} } },
     '../../../lib/toastError': { toastError: (_t: string, e: unknown) => { throw e; } },
     '../ideStore.svelte': { ide: { loadTree: async () => {} }, ideBasename: (p: string) => p },
+    '../../../lib/gitStashOutcome': { warnStashConflicts() {} },
+    '../../../lib/gitRefName': loadSource(new URL('../src/lib/gitRefName.ts', import.meta.url), {}),
     './ideGitController.svelte': { ideGit: { resolveRepoForPath: async () => ({ id: 'r1', name: 'r', path: '/r' }), applyStatus() {}, reloadCleanOpenTabsForRepo: async () => {} } },
   });
   await mod.gitOpenBranchesMenu('/r/a.ts', null);
@@ -200,6 +202,7 @@ function actions(post: (url: string, body: Record<string, unknown>) => unknown, 
     '../stashUndo': { toastStashDropped: () => {} },
     '../operationState': loadSource(new URL('../src/modules/git/operationState.ts', import.meta.url), {}),
     '../submoduleFollow': { followSubmodules: async () => {}, followsSubmodules: () => false, setFollowSubmodules() {} },
+    '../../../lib/gitRefName': loadSource(new URL('../src/lib/gitRefName.ts', import.meta.url), {}),
   });
   const a = mod.createGraphActions({
     repoId: 'r1', refKnowledge: { currentBranch: 'main', localNames: new Set(), remoteNames: new Set() },
