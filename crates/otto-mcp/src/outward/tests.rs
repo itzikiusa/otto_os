@@ -1805,15 +1805,29 @@ fn new_discovery_and_git_tools_route_and_classify() {
     assert!(DANGEROUS.contains(&"merge_pr"));
     let c = route_for(
         "merge_pr",
-        &json!({"repo_id":"r","number":4,"strategy":"squash"}),
+        &json!({"repo_id":"r","number":4,"strategy":"squash","expected_head_sha":"abc123"}),
     )
     .unwrap();
     assert_eq!(
         (c.method, c.path.as_str()),
         (Method::Post, "/api/v1/repos/r/prs/4/merge")
     );
-    assert_eq!(c.body.unwrap(), json!({"strategy":"squash"}));
-    assert!(dangerous_detail("otto.merge_pr", &json!({"repo_id":"r","number":4})).contains("#4"));
+    // G-419: the reviewed head is forwarded, so a newer push gets the route's 409.
+    assert_eq!(
+        c.body.unwrap(),
+        json!({"strategy":"squash","expected_head_sha":"abc123"})
+    );
+    // G-425: an omitted strategy is a merge commit (MergePrReq's default).
+    let detail = dangerous_detail("otto.merge_pr", &json!({"repo_id":"r","number":4}));
+    assert!(
+        detail.contains("#4") && detail.contains("strategy: merge, head: not pinned"),
+        "{detail}"
+    );
+    assert!(dangerous_detail(
+        "otto.merge_pr",
+        &json!({"repo_id":"r","number":4,"expected_head_sha":"abc123"})
+    )
+    .contains("head: abc123"));
     assert_eq!(
         route_for(
             "list_prs",

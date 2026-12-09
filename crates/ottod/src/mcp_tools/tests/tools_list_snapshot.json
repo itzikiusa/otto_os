@@ -2158,8 +2158,7 @@
           "description": "Pull request number (otto_list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         }
       }
     },
@@ -2178,8 +2177,7 @@
           "description": "Pull request number (otto_list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         },
         "body": {
           "type": "string",
@@ -3241,8 +3239,7 @@
           "description": "Pull request number (otto.list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         },
         "title": {
           "type": "string",
@@ -3292,8 +3289,7 @@
           "description": "Pull request number (otto.list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         }
       }
     },
@@ -3309,8 +3305,7 @@
           "description": "Pull request number (otto.list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         },
         "summary": {
           "type": "boolean",
@@ -3342,8 +3337,7 @@
           "description": "Pull request number (otto.list_prs)."
         },
         "pr_number": {
-          "type": "integer",
-          "description": "Alias of `number`."
+          "type": "integer"
         },
         "strategy": {
           "type": "string",
@@ -3355,6 +3349,9 @@
         },
         "delete_source_branch": {
           "type": "boolean"
+        },
+        "expected_head_sha": {
+          "type": "string"
         }
       }
     },
