@@ -413,14 +413,18 @@ async fn start(
 ) -> ApiResult<(StatusCode, Json<FlowRunSnapshot>)> {
     workspace(&*ctx, &user, auth.as_deref(), &wid, WorkspaceRole::Editor).await?;
     req.cwd = checkout_scope(&ctx.flows().store.pool, &wid, &req.cwd).await?;
-    let person = auth.as_deref().is_some_and(crate::security::is_person);
+    let person = auth.as_deref().is_some_and(AuthContext::is_person);
     Ok((
         StatusCode::CREATED,
         Json(ctx.flows().start_by(wid, user.id, req, person).await?),
     ))
 }
 
-async fn checkout_scope(pool: &otto_state::DbPool, wid: &Id, cwd: &str) -> Result<String> {
+pub(crate) async fn checkout_scope(
+    pool: &otto_state::DbPool,
+    wid: &Id,
+    cwd: &str,
+) -> Result<String> {
     let ws = otto_state::WorkspacesRepo::new(pool.clone())
         .get(wid)
         .await?;

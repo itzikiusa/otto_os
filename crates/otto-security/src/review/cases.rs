@@ -14,7 +14,6 @@ use serde_json::Value;
 
 use super::log::{cut, EXCERPT_BYTES};
 use super::probes::{self, alike, Family, Member, CATALOG_VERSION};
-use super::profiles::{self, Role};
 use super::send::{SecurityClient, SendOutcome, SendRequest, Tamper};
 use super::targets::SecurityTarget;
 
@@ -119,6 +118,32 @@ pub struct CaseResult {
     pub response_excerpt: String,
 }
 
+/// The accounts the person picked for one target of the run (profile names,
+/// `None` = no account): the only profiles the run's requests to it may use,
+/// and the primary / secondary of the identity cases and checks. The host maps
+/// the run's `SecurityRunTarget` profile ids to these names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Picks {
+    pub primary: Option<String>,
+    pub secondary: Option<String>,
+}
+
+impl Picks {
+    /// Refuses (Forbidden) a profile the person did not pick for this run.
+    pub(crate) fn check(&self, profile: Option<&str>) -> Result<()> {
+        match profile {
+            Some(p)
+                if self.primary.as_deref() != Some(p) && self.secondary.as_deref() != Some(p) =>
+            {
+                Err(Error::Forbidden(format!(
+                    "Profile {p} is not one of the accounts picked for this run."
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CasesOutcome {
     pub results: Vec<CaseResult>,
@@ -127,12 +152,13 @@ pub struct CasesOutcome {
 }
 
 /// Runs `cases` (raw JSON, so one malformed case is refused alone) against
-/// the run's `targets`.
+/// the run's `targets`, each with the accounts picked for it: a case naming
+/// any other profile is refused.
 pub async fn run_cases(
     client: &SecurityClient,
     run_id: &str,
     caller: &str,
-    targets: &[SecurityTarget],
+    targets: &[(SecurityTarget, Picks)],
     cases: Vec<Value>,
 ) -> Result<CasesOutcome> {
     if cases.len() > MAX_CASES {
@@ -176,7 +202,7 @@ pub async fn run_cases(
         });
     }
     let mut budget_left = BTreeMap::new();
-    for t in targets {
+    for (t, _) in targets {
         budget_left.insert(
             t.spec.name.clone(),
             client.budget_left(run_id, &t.id).await?,
@@ -201,12 +227,13 @@ struct Run<'a> {
 impl Run<'_> {
     async fn send(
         &mut self,
-        target: &SecurityTarget,
+        (target, picks): &(SecurityTarget, Picks),
         case: &Case,
         profile: Option<&str>,
         path: &str,
         tamper: Option<Tamper>,
     ) -> Result<SendOutcome> {
+        picks.check(profile)?;
         let req = SendRequest {
             run_id: self.run_id.into(),
             caller: self.caller.into(),
@@ -223,11 +250,11 @@ impl Run<'_> {
         Ok(out)
     }
 
-    async fn case(&mut self, targets: &[SecurityTarget], case: &Case) -> Result<Judged> {
+    async fn case(&mut self, targets: &[(SecurityTarget, Picks)], case: &Case) -> Result<Judged> {
         let invalid = |m: &str| Err(Error::Invalid(m.to_string()));
         let target = targets
             .iter()
-            .find(|t| t.spec.name == case.target)
+            .find(|(t, _)| t.spec.name == case.target)
             .ok_or_else(|| {
                 Error::Forbidden(format!("Target {} is not part of this run.", case.target))
             })?;
@@ -247,13 +274,8 @@ impl Run<'_> {
         if case.tamper.is_some() && case.kind != CaseKind::TamperToken {
             return invalid("tamper belongs to tamper_token cases.");
         }
-        let all = profiles::list(&self.client.pool, &target.id).await?;
-        let role = |r: Role| {
-            all.iter()
-                .find(|p| p.spec.role == r)
-                .map(|p| p.spec.name.clone())
-        };
-        let primary = case.profile.clone().or_else(|| role(Role::Primary));
+        let picks = &target.1;
+        let primary = case.profile.clone().or_else(|| picks.primary.clone());
         if probe {
             return self.probe(target, case).await;
         }
@@ -275,13 +297,15 @@ impl Run<'_> {
                 .await;
         }
         let Some(p) = primary else {
-            return invalid("This case needs a profile; the target has none.");
+            return invalid("This case needs a profile; none was picked for the target.");
         };
         let first = self.send(target, case, Some(&p), &path, None).await?;
         let second = match case.kind {
             CaseKind::SwapIdentity => {
-                let Some(s) = role(Role::Secondary).filter(|s| *s != p) else {
-                    return invalid("swap_identity needs a secondary profile on the target.");
+                let Some(s) = picks.secondary.clone().filter(|s| *s != p) else {
+                    return invalid(
+                        "swap_identity needs a secondary account picked for the target.",
+                    );
                 };
                 self.send(target, case, Some(&s), &path, None).await?
             }
@@ -297,7 +321,7 @@ impl Run<'_> {
 
     async fn judge(
         &mut self,
-        target: &SecurityTarget,
+        target: &(SecurityTarget, Picks),
         case: &Case,
         path: &str,
         primary: Option<&str>,
@@ -350,7 +374,7 @@ impl Run<'_> {
 
     /// The family's pair on `case.param`: both members fire → confirmed, one →
     /// questionable, none → as expected.
-    async fn probe(&mut self, target: &SecurityTarget, case: &Case) -> Result<Judged> {
+    async fn probe(&mut self, target: &(SecurityTarget, Picks), case: &Case) -> Result<Judged> {
         let (family, param) = (case.family.unwrap(), case.param.as_deref().unwrap());
         let value = case
             .params

@@ -185,15 +185,6 @@ pub(crate) fn live(config: &FlowPresetConfig) -> Option<&SecurityRunConfig> {
     config.security.as_ref().filter(|s| !s.targets.is_empty())
 }
 
-/// A person's own credential: not an agent session's, an MCP token or a
-/// share link (`otto_server::ui_bridge::is_human`).
-pub(crate) fn is_person(auth: &AuthContext) -> bool {
-    auth.managed_session_id.is_none()
-        && auth.mcp_session_id.is_none()
-        && !auth.mcp_only
-        && !auth.is_scoped()
-}
-
 /// Check a start's set-up and shape the run: the pentest step after the
 /// scan, and a report-only run reads only.
 pub(crate) async fn admit(
@@ -226,12 +217,16 @@ pub(crate) async fn admit(
             "only a signed-in person can start a security review against live targets".into(),
         ));
     }
+    // The source checks read these folders: only the workspace's own.
+    for repo in &mut sec.repos {
+        *repo = crate::api::checkout_scope(&service.store.pool, workspace, repo).await?;
+    }
     let host = service.security_host()?;
     if !sec.targets.is_empty() {
         sec.authorization = host.admit(workspace, sec).await?;
     }
-    let fix = sec.fix;
-    if !config.steps.iter().any(|s| s.key == PENTEST_STEP) {
+    let (fix, pentest) = (sec.fix, !sec.targets.is_empty());
+    if pentest && !config.steps.iter().any(|s| s.key == PENTEST_STEP) {
         let at = (config.steps.iter())
             .position(|s| s.key == "security_scan")
             .map_or(0, |i| i + 1);
@@ -481,7 +476,8 @@ async fn scoped(
     run_access(ctx, user, auth, run, WorkspaceRole::Editor).await?;
     let service = ctx.flows();
     let snap = service.store.snapshot(run).await?;
-    let session = auth.and_then(|a| a.managed_session_id.as_ref());
+    // An internal MCP credential is a session's like an API token is.
+    let session = auth.and_then(|a| a.managed_session_id.as_ref().or(a.mcp_session_id.as_ref()));
     let ours = match session {
         Some(session) => thread_of(service, &snap, session).await,
         None => !thread_only,
