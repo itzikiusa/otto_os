@@ -857,7 +857,7 @@
       if (op === 'discard') {
         const what = picked ? plural(picked.length, 'changed line') : 'this whole hunk';
         const ok = await confirmer.ask(
-          `Discard ${what}? This rewrites the working file and cannot be undone from the file — a backup stash \`otto: backup before hunk discard\` is kept.`,
+          `Discard ${what}? This rewrites the working file and cannot be undone from the file — a backup is kept in Recovery for 30 days.`,
           { title: picked ? 'Discard lines' : 'Discard hunk', confirmLabel: 'Discard', danger: true },
         );
         if (!ok) return;

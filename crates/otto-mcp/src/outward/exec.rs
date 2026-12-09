@@ -1232,6 +1232,23 @@ fn close_session_call(args: &Value) -> Result<SelfCall, Error> {
 /// the daemon's own REST API. Pure: no I/O, no token — every tool reuses its
 /// endpoint's native RBAC when the call is later executed as the user. `ask_human_approval`
 /// is handled earlier (in `execute_otto_tool`) and never reaches here.
+fn code_search_call(args: &Value) -> Result<SelfCall, Error> {
+    let ws = arg_str(args, "workspace_id")?;
+    let q = arg_str(args, "query")?;
+    let mut path = format!(
+        "/api/v1/workspaces/{}/mcp/code-search?q={}",
+        seg(&ws),
+        seg(&q)
+    );
+    if let Some(p) = args.get("path").and_then(Value::as_str) {
+        path.push_str(&format!("&path={}", seg(p)));
+    }
+    if let Some(m) = args.get("max_results").and_then(u64_lenient) {
+        path.push_str(&format!("&max={m}"));
+    }
+    Ok(SelfCall::get(path))
+}
+
 pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
     if let Some(call) = super::flows::route_for(tool, args) {
         return call;
@@ -1244,22 +1261,7 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
     }
     Ok(match tool {
         // ---- Code & context ----
-        "search_codebase" => {
-            let ws = arg_str(args, "workspace_id")?;
-            let q = arg_str(args, "query")?;
-            let mut path = format!(
-                "/api/v1/workspaces/{}/mcp/code-search?q={}",
-                seg(&ws),
-                seg(&q)
-            );
-            if let Some(p) = args.get("path").and_then(Value::as_str) {
-                path.push_str(&format!("&path={}", seg(p)));
-            }
-            if let Some(m) = args.get("max_results").and_then(u64_lenient) {
-                path.push_str(&format!("&max={m}"));
-            }
-            SelfCall::get(path)
-        }
+        "search_codebase" => code_search_call(args)?,
         "get_context_packet" => {
             let ws = arg_str(args, "workspace_id")?;
             SelfCall::post(
