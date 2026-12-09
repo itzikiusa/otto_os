@@ -82,6 +82,13 @@ pub async fn provision(
     };
     let wt_str = wt_path.to_string_lossy().to_string();
     let branch = format!("otto-wf/{run_id}");
+    // A reaped branch that was pushed lives on at origin: a retried step
+    // resumes from it, not from the bare base (G-436).
+    let pushed = format!("refs/remotes/origin/{branch}");
+    let base_commit = match git.rev_parse(&pushed).await {
+        Ok(c) if !git.branch_exists(&branch).await => c,
+        _ => base_commit,
+    };
     match git
         .worktree_add_if_absent(&wt_str, &branch, &base_commit)
         .await
@@ -219,4 +226,70 @@ pub async fn reap(data_dir: &Path, run_id: &str, dir: &Path, worktrees: Vec<Path
     }
     // Retained worktrees and unexpected files keep the parent nonempty.
     let _ = tokio::fs::remove_dir(dir).await;
+}
+
+#[cfg(test)]
+mod tests {
+    #[allow(clippy::disallowed_methods)] // test fixture: short sync git calls
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = otto_git::hardened_std_command()
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+    use super::*;
+
+    /// G-436: provision, commit, push, reap (the pushed branch is deleted
+    /// locally), provision again → the worktree resumes at the pushed commit.
+    #[tokio::test]
+    async fn a_retry_after_a_pushed_reap_resumes_from_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, origin, data) = (
+            tmp.path().join("repo"),
+            tmp.path().join("origin.git"),
+            tmp.path().join("data"),
+        );
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "t@example.invalid"]);
+        git(&repo, &["config", "user.name", "T"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(
+            tmp.path(),
+            &["init", "-q", "--bare", origin.to_str().unwrap()],
+        );
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        let path = repo.to_string_lossy().to_string();
+        let wt = provision(&data, "r1", &path, ("id1", "app"), "main", None)
+            .await
+            .unwrap();
+        let wt_dir = Path::new(&wt);
+        std::fs::write(wt_dir.join("work.txt"), "work").unwrap();
+        git(wt_dir, &["add", "work.txt"]);
+        git(wt_dir, &["commit", "-q", "-m", "work"]);
+        let pushed = git(wt_dir, &["rev-parse", "HEAD"]);
+        git(wt_dir, &["push", "-q", "origin", "otto-wf/r1"]);
+        let run_dir = data.join("workflow-runs").join("r1");
+        reap(&data, "r1", &run_dir, vec![wt_dir.to_path_buf()]).await;
+        assert!(
+            !otto_git::LocalGit::new(&path)
+                .branch_exists("otto-wf/r1")
+                .await
+        );
+        let again = provision(&data, "r1", &path, ("id1", "app"), "main", None)
+            .await
+            .unwrap();
+        assert_eq!(git(Path::new(&again), &["rev-parse", "HEAD"]), pushed);
+    }
 }
