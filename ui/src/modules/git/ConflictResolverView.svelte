@@ -395,6 +395,7 @@
   .file-state.resolved {
     color: var(--success);
   }
+  .progress { white-space: nowrap; flex-shrink: 0; }
   .progress.done {
     color: var(--success);
     font-weight: 600;

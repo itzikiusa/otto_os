@@ -594,7 +594,6 @@
                       <span class="row-desc mono ellipsis">{keepFolders && c.folder ? `${c.folder} · ` : ''}{summarizeParsedConnection(c)}</span>
                     {/if}
                   </span>
-                  <span class="grow"></span>
                   {#if c.supported}
                     <select aria-label={`Action for ${c.name}`} bind:value={actions[i]} disabled={!keep[i] || creating}>
                       <option value="create">Create new</option>
@@ -763,7 +762,7 @@
   .row-check { flex-shrink: 0; accent-color: var(--accent); width: 15px; height: 15px; }
   .row-kind { width: 22px; height: 22px; flex-shrink: 0; border-radius: var(--radius-s); display: grid; place-items: center; background: var(--accent-soft); color: var(--accent-text); }
   .import-row.disabled .row-kind { background: var(--surface-2); color: var(--text-dim); }
-  .row-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .row-main { flex: 1 1 0; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
   .row-name { font-size: var(--fs-m); font-weight: 600; }
   .row-desc { font-size: var(--fs-xs); color: var(--text-dim); }
   .target-btn { max-width: 190px; min-width: 0; display: inline-flex; align-items: center; gap: 4px; }
