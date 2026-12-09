@@ -7,6 +7,13 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.7.12
 
+- **Thread Flows — record, change, replay.** Refactors, ports and optimisations are now checked against what the code did before, not against an agent's word.
+  - A **Record Behaviour** step runs before the Blueprint in `/refactor` and `/perf`: an agent writes replayable cases for the behaviour that must not change, and Otto records the original's exit codes and output.
+  - Otto adds a standing **replay check** to the run. It passes only when every recorded case still matches after the change. The recording is locked: an edited answer or helper is refused, and the plan cannot drop the check.
+  - `/perf` also gets a **speedup check**. The original and the change are timed alternately in the same session, and a result inside the noise band is reported as inconclusive instead of a win.
+  - New **Port to Another Language** preset (`/port`): the cases recorded from the original are replayed against the port. Refactor and performance flows keep the programming language unless you ask otherwise.
+  - The tool behind it is `ottod cases record | replay [--bench]`: language-neutral, usable by hand. When `rust-anything`, `go-anything` or `fast-anything` is installed and fits the target, the port flow uses it for function-level recording.
+
 #### 0.7.12-rc.1
 
 - **Thread Flows — goal loop with verification you can see.**
