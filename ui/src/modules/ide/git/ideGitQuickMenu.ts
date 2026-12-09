@@ -15,6 +15,7 @@ import { toastError } from '../../../lib/toastError';
 import { ide, ideBasename, type IdeBottomTab } from '../ideStore.svelte';
 import { DISCARD_UNDO, ideGit } from './ideGitController.svelte';
 import { warnStashConflicts } from '../../../lib/gitStashOutcome';
+import { refNameProblem } from '../../../lib/gitRefName';
 
 export type IdeMenuAnchor = MouseEvent | KeyboardEvent | Element | null;
 
@@ -109,8 +110,7 @@ export async function gitCreateNewBranch(absPath: string): Promise<void> {
     title: 'New Git branch',
     confirmLabel: 'Create & checkout',
     placeholder: 'feat/my-change',
-    validate: (v) =>
-      /\s/.test(v) || v.includes('..') ? 'Branch names cannot contain spaces or "..".' : null,
+    validate: (v) => refNameProblem(v),
   });
   if (!name) return;
   try {

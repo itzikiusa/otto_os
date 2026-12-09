@@ -24,6 +24,7 @@
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { stateWords } from '../../lib/gitNextStep';
   import { toastStashDropped } from './stashUndo';
+  import { refNameProblem } from '../../lib/gitRefName';
   // Code-split: loaded on the first open, not with the toolbar.
   const StashBrowser = lazyComponent(() => import('./StashBrowser.svelte'));
 
@@ -319,11 +320,14 @@
 
   // Same sheet the graph's "Create branch here…" uses.
   async function doCreateBranch(initial?: string): Promise<void> {
+    let taken: string[] = [];
+    void git.refs(repoId).then((r) => { taken = (r.refs?.local ?? []).map((b) => b.name); });
     const raw = await confirmer.promptText(`New branch from ${status.branch}`, {
       title: 'Create branch',
       confirmLabel: 'Create',
       placeholder: 'feature/my-branch',
       initial,
+      validate: (v) => refNameProblem(v, taken), // G-192: inline, before any request
     });
     const name = raw?.trim() ?? '';
     if (!name) return;
