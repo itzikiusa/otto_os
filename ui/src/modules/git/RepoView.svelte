@@ -20,6 +20,7 @@
   import { recentOverview } from '../../lib/api/gitOverview';
   import { prefetchFirstPage } from './graph/graphData.svelte';
   import { untrack } from 'svelte';
+  import { latestOnly } from '../../lib/latest';
 
   // Views only some visits open stay out of the Git chunk (perf R7): the PR
   // list (+ CreatePr), the local review, the merge dialog and the conflict
@@ -131,9 +132,11 @@
   // the incoming files sitting in WIP with no way into the resolver until you
   // navigated away and back.)
   const opKey = $derived(status?.op_in_progress ?? '');
-  $effect(() => {
-    const id = repo.id;
-    const seen = conflictKey;
+  // G-070: a reply the daemon computed before the merge ended must not raise the banner again.
+  const mergeGen = latestOnly();
+  $effect(() => readMergeState(repo.id, conflictKey));
+  function readMergeState(id: string, seen: string): void {
+    const t = mergeGen.begin();
     // Nothing conflicted and no operation in progress: nothing to ask the daemon.
     if (!seen && !opKey) {
       merging = false;
@@ -143,9 +146,9 @@
     void git
       .getMergeStatus(id)
       .then((m) => {
-        // A late reply for a repo this view no longer shows must not paint
-        // its conflicts here.
-        if (id !== repo.id) return;
+        // A late reply (an older read, or for a repo this view no longer
+        // shows) must not paint its conflicts here.
+        if (!t.current || id !== repo.id) return;
         merging = m.merging;
         mergeOp = m.op ?? null;
         if (m.merging) {
@@ -158,13 +161,13 @@
         }
       })
       .catch(() => {
-        if (id !== repo.id) return;
+        if (!t.current || id !== repo.id) return;
         // Fall back to what the status already told us rather than hiding a
         // merge the user is standing in.
         merging = conflictedPaths.length > 0;
         mergeOp = status?.op_in_progress ?? null;
       });
-  });
+  }
 
   function setStatus(s: RepoStatusResp): void {
     statusGen += 1;
