@@ -12,18 +12,12 @@ import { loadErrorText } from '../../lib/loadError';
 import type { CommitBrief, PushOutlook, PushReq, PushTarget, RepoStatusResp } from '../../lib/api/types';
 import { toasts } from '../../lib/toast.svelte';
 import { confirmer } from '../../lib/confirm.svelte';
-import { runPull } from './pullFlow';
+import { commitLines, runPull } from './pullFlow';
 import { pushRefusal } from './push-errors';
 import { runPushPreflight } from './pushPreflight';
 
 /** What the rejection dialog resolved to — exported for tests. */
 export type RejectedChoice = 'pull' | 'force' | null;
-
-/** `• subject (author)` lines, with "…and N more" past the shown ones. */
-export function commitLines(list: CommitBrief[], total: number, author = false): string {
-  const more = total - list.length;
-  return list.map((c) => `• ${c.subject}${author ? ` (${c.author})` : ''}`).join('\n') + (more > 0 ? `\n…and ${more} more` : '');
-}
 
 /** The Push button's tooltip with what it sends (G-194). */
 export function outlookTitle(base: string, o: PushOutlook | null): string {

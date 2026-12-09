@@ -379,6 +379,8 @@ export interface DiscardReq {
 /** `GET /repos/{id}/pull-mode` — the mode a plain pull would use. */
 export interface PullModeResp {
   mode: PullMode;
+  /** False when neither pull.rebase nor pull.ff is set (G-197; absent: older daemon). */
+  configured?: boolean;
 }
 
 /** `POST /repos/{id}/rebase` — replay the current branch onto `onto`. */

@@ -9,9 +9,10 @@ import ts from 'typescript';
 
 function flow(choose: (msg: string, o: { options: { label: string; kind: string }[] }) => void) {
   const ctx: Record<string, any> = { Error, confirmer: { choose: async (m: string, o: never) => (choose(m, o), { value: null }) } };
-  const source = readFileSync(new URL('../src/modules/git/pushFlow.ts', import.meta.url), 'utf8');
-  const ast = ts.createSourceFile('flow.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  const fns = ast.statements.filter(ts.isFunctionDeclaration).map((n) => n.getText(ast).replace(/^export\s+/, '')).join('\n');
+  const fns = ['pushFlow.ts', 'pullFlow.ts'].map((f) => {
+    const ast = ts.createSourceFile(f, readFileSync(new URL(`../src/modules/git/${f}`, import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    return ast.statements.filter(ts.isFunctionDeclaration).filter((n) => f === 'pushFlow.ts' || n.name?.text === 'commitLines').map((n) => n.getText(ast).replace(/^export\s+/, '')).join('\n');
+  }).join('\n');
   runInNewContext(ts.transpileModule(fns, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
   return ctx;
 }
