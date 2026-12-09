@@ -397,6 +397,18 @@ pub const UNTRACKED_OMITTED_MARKER: &str = "(diff omitted: ";
 /// drained and dropped.
 pub(crate) const GIT_STDOUT_CAP: usize = 128 * 1024 * 1024;
 
+/// Concurrent read-only gits allowed at once, daemon-wide (G-033):
+/// `OTTO_GIT_MAX_READS`, default the core count (at least 4).
+pub(crate) fn read_slots() -> &'static tokio::sync::Semaphore {
+    static S: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    S.get_or_init(|| tokio::sync::Semaphore::new(read_slot_count()))
+}
+
+pub(crate) fn read_slot_count() -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get().max(4));
+    env_secs("OTTO_GIT_MAX_READS", cores as u64) as usize
+}
+
 /// How long the pipes may stay open after git exited ([`LocalGit::spawn_capture`]).
 const PIPE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -1570,7 +1582,14 @@ impl LocalGit {
         let secs = budget.as_secs();
         // `None` = the budget ran out.
         let waited = match class {
-            SpawnClass::LocalRead => tokio::time::timeout(budget, collect).await.ok().map(lift),
+            SpawnClass::LocalRead => {
+                // One machine-wide cap on concurrent reads (G-033): N windows
+                // × M repos refreshing at once queue here instead of starting
+                // dozens of tree walks. Writes and network verbs — what a
+                // person is waiting on — never queue behind it.
+                let _slot = read_slots().acquire().await;
+                tokio::time::timeout(budget, collect).await.ok().map(lift)
+            }
             SpawnClass::LocalWrite | SpawnClass::Remote => {
                 // Detached: dropping the request future stops the WAIT, not
                 // the probe + git (a commit already started must finish).

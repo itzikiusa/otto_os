@@ -292,3 +292,41 @@ async fn large_tree_status_timing() {
         "status took {took:?} (budget {budget_ms} ms)"
     );
 }
+
+/// G-033: however many reads start at once, no more than the daemon-wide
+/// read cap run at the same time (a shim records the live count).
+#[tokio::test]
+async fn concurrent_reads_stay_under_the_machine_wide_cap() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, log) = (tmp.path().join("live"), tmp.path().join("peaks"));
+    std::fs::create_dir(&live).unwrap();
+    let shim = tmp.path().join("git");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\ntouch '{l}/'$$\nls '{l}' | wc -l >> '{p}'\nsleep 0.3\nrm -f '{l}/'$$\nexec git \"$@\"\n",
+            l = live.display(),
+            p = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = LocalGit::new(&fx.repo).with_git_bin(&shim);
+    let cap = crate::local::read_slot_count();
+    let reads = (0..cap * 3).map(|_| {
+        let g = git.clone();
+        tokio::spawn(async move { g.run_read(&["rev-parse", "HEAD"]).await })
+    });
+    for r in futures_util::future::join_all(reads).await {
+        r.unwrap().expect("read");
+    }
+    let peak = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().parse::<usize>().ok())
+        .max()
+        .unwrap();
+    assert!(peak <= cap, "peak {peak} > cap {cap}");
+}
