@@ -20,6 +20,7 @@ pub mod contract;
 pub mod delta;
 pub mod engine;
 pub mod fallback;
+pub mod fix_stamp;
 pub mod handoff;
 pub mod history;
 pub mod promote;

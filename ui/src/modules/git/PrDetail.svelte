@@ -140,7 +140,8 @@
   let requestChangesBody = $state(untrack(() => initialDraft?.requestChangesBody ?? ''));
   const hasUnsavedDraft = (): boolean => (editMode && (!pr || editTitle !== pr.title || editDesc !== pr.description_md)) || newComment.trim() !== '' || requestChangesBody.trim() !== '';
   $effect(() => guardUnsaved(hasUnsavedDraft, { what: `pull request #${number}` }));
-  $effect(() => { ondraft?.(hasUnsavedDraft() ? { editMode, editTitle, editDesc, newComment, showRequestChanges, requestChangesBody } : null); });
+  // untrack: the host's setDraft reads its own draft map; tracking it looped the effect.
+  $effect(() => { const d = hasUnsavedDraft() ? { editMode, editTitle, editDesc, newComment, showRequestChanges, requestChangesBody } : null; untrack(() => ondraft?.(d)); });
 
   const inlineComments = $derived.by(() => (pr?.comments ?? []).filter((c) => c.path !== null));
   const generalComments = $derived.by(() => (pr?.comments ?? []).filter((c) => c.path === null));

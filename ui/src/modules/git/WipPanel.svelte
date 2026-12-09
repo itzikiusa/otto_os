@@ -822,7 +822,7 @@
         <span class="wp-del">−{totals.deleted.toLocaleString()}</span>
       </span>
     {/if}
-    {#if status.changes.length > 20}<input class="wp-filter" type="search" dir="ltr" placeholder="Filter" aria-label="Filter changed files by path or kind (untracked, deleted…)" aria-keyshortcuts="/" bind:value={filter} onkeydown={(e) => { if (e.key === 'Escape') filter = ''; }} />{/if}
+    {#if status.changes.length > 20}<div class="side-search wp-filter-box"><Icon name="search" size={12} /><input class="wp-filter" type="search" dir="ltr" placeholder="Filter" aria-label="Filter changed files by path or kind (untracked, deleted…)" aria-keyshortcuts="/" bind:value={filter} onkeydown={(e) => { if (e.key === 'Escape') filter = ''; }} /></div>{/if}
     <span class="grow"></span>
     {#if inUnstaged.length + inUntracked.length > 0}
       <button
@@ -929,7 +929,8 @@
   .wp-add { color: var(--success); }
   .wp-del { color: var(--danger); }
   .wp-stage-all { flex-shrink: 0; }
-  .wp-filter { flex: 0 1 180px; min-width: 80px; height: 24px; font-size: var(--fs-s); }
+  /* The shared quiet field (app.css .side-search), compact in the header row. */
+  .wp-filter-box { flex: 0 1 180px; inline-size: auto; min-width: 80px; block-size: 26px; }
   .wp-view-btn[aria-pressed='true'] {
     color: var(--accent-text);
     background: var(--accent-soft);

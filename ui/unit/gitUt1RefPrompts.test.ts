@@ -23,6 +23,7 @@ function graph(answers: (string | null)[], mutateResults: boolean[]) {
     '../../../lib/stores/workspace.svelte': { ws: {} },
     '../pullFlow': { runPull() {} },
     '../stashUndo': { toastStashDropped() {} },
+    '../submoduleFollow': { followSubmodules: async () => {} },
     '../../../lib/gitRefName': { refNameProblem },
   });
   const actions = createGraphActions({

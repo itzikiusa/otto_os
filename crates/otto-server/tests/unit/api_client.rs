@@ -1261,20 +1261,20 @@ async fn execute_errors_keep_their_status_and_problem_body() {
     // Local / private target without the workspace opt-in → 502 with the
     // net guard's own reason; a URL that doesn't parse fails the same way.
     for url in ["http://127.0.0.1:9/x", "not a url"] {
-        let reason = otto_netguard::check_url(url).await.unwrap_err();
-        assert_eq!(
-            execute_failure(
-                &ctx,
-                &wid,
-                HeaderMap::new(),
-                json!({"method": "GET", "url": url})
-            )
-            .await,
-            (
-                502,
-                json!({"code": "upstream", "message": format!("upstream: {reason}")})
-            ),
-            "{url}"
+        let reason = otto_netguard::check_url(url).await.unwrap_err().to_string();
+        let (status, body) = execute_failure(
+            &ctx,
+            &wid,
+            HeaderMap::new(),
+            json!({"method": "GET", "url": url}),
+        )
+        .await;
+        assert_eq!((status, &body["code"]), (502, &json!("upstream")), "{url}");
+        // The guard's reason, plus how to allow it where a workspace can.
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("upstream: ") && message.contains(&reason),
+            "{url}: {message}"
         );
     }
 

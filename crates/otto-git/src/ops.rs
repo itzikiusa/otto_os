@@ -447,7 +447,10 @@ impl LocalGit {
         let url = url.trim();
         validate_remote_url(url)?;
         let args = ["ls-remote", "--end-of-options", url, "HEAD"];
-        let run = self.run_remote_raw(&args, None);
+        // The repo's own `url.*.insteadOf` could rewrite the checked URL onto
+        // a local transport; only the network ones clone accepts may run.
+        let allow = [("GIT_ALLOW_PROTOCOL".into(), "http:https:ssh:git".into())];
+        let run = self.run_raw_class(&args, &allow, SpawnClass::Remote);
         let Ok(out) = tokio::time::timeout(std::time::Duration::from_secs(20), run).await else {
             return Ok(RemoteCheck {
                 result: "unreachable",
@@ -1227,6 +1230,44 @@ mod tests {
             ),
             "unreachable"
         );
+    }
+
+    /// G-207: Test connection takes clone's URL rules (no local path, file,
+    /// ext or fd transport, nothing option-like), and the repo's own
+    /// `insteadOf` cannot rewrite the typed URL onto a local transport.
+    #[tokio::test]
+    async fn remote_check_refuses_local_transports_and_options() {
+        let (tmp, dir) = repo();
+        let git = LocalGit::new(&dir);
+        for bad in [
+            "ext::sh -c touch% /tmp/pwn",
+            "ext::true",
+            "fd::17",
+            "/etc",
+            "../repo",
+            "--upload-pack=touch /tmp/pwn",
+            "-oProxyCommand=x",
+        ] {
+            assert!(
+                matches!(git.remote_check(bad).await, Err(Error::Invalid(_))),
+                "{bad}"
+            );
+        }
+        sh_git(tmp.path(), &["init", "-q", "--bare", "x.git"]);
+        let base = format!("{}/", tmp.path().display());
+        sh_git(
+            &dir,
+            &[
+                "config",
+                &format!("url.{base}.insteadOf"),
+                "https://example.invalid/",
+            ],
+        );
+        let r = git
+            .remote_check("https://example.invalid/x.git")
+            .await
+            .unwrap();
+        assert_ne!(r.result, "reachable", "{r:?}");
     }
 
     /// `remote -v` is parsed into one row per remote, and a credentialed URL is

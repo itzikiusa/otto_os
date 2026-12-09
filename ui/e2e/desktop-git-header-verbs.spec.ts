@@ -72,6 +72,19 @@ test('the four pinned verbs are visible, labelled and enabled by state at 1440',
   }
 });
 
+test('a running fetch shows Cancel in the toolbar without breaking the page', async ({ page }) => {
+  // The Cancel button once read a removed `busy` and threw on render (G-517).
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.route(/\/fetch(\?|$)/, () => {}); // hold the fetch open
+  await open(page, 'behind');
+  await page.locator('.git-header .ph-more').click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Fetch', exact: true }).click();
+  await expect(page.getByTestId('git-cancel-network').first()).toHaveAttribute('title', 'Stop the running fetch');
+  expect(errors).toEqual([]);
+});
+
 test('Pull keeps its modes on the caret; Pop lists the stashes', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, 'behind');

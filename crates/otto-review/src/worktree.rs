@@ -226,11 +226,14 @@ pub fn sha_matches(full: &str, head: &str) -> bool {
 }
 
 /// Tear down a [`PrWorktree`] (best-effort; leaves no litter in the user's
-/// branch list). The branch is review-only, so force-delete is safe.
+/// branch list). The branch is review-only, so force-delete is safe, and its
+/// tip is not kept in Recovery (`delete_branch` would list every review there).
 pub async fn teardown_pr_worktree(repo_path: &str, wt: PrWorktree) {
     let git = otto_git::LocalGit::new(repo_path);
     let _ = git.worktree_remove(&wt.path).await;
-    let _ = git.delete_branch(&wt.branch, true).await;
+    let _ = git
+        .run(&["branch", "-D", "--end-of-options", &wt.branch])
+        .await;
     if let Some(r) = wt.review_ref.as_deref() {
         let _ = git.delete_pr_review_ref(r).await;
     }

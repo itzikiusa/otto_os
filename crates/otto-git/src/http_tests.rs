@@ -161,7 +161,7 @@ async fn worktree_unknown_force_route_preserves_checkout_and_registration() {
     let linked = canonical.join("linked");
     std::fs::create_dir(&root).unwrap();
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .current_dir(&root)
             .args(args)
             .output()
@@ -342,7 +342,7 @@ async fn repo_credential_use_is_owner_or_root_only() {
 async fn init_git_repo() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("otto-git-test-{}", new_id()));
     tokio::fs::create_dir_all(&dir).await.unwrap();
-    let ok = std::process::Command::new("git")
+    let ok = otto_git_cmd::test_git()
         .args(["init", "-q"])
         .current_dir(&dir)
         .status()
@@ -474,7 +474,7 @@ async fn credential_binding_preserves_split_hosts_but_rejects_changed_forge() {
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .current_dir(dir.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -850,7 +850,7 @@ async fn patch_repo_refuses_a_foreign_account() {
 async fn provider_ctx_recovers_a_remote_that_was_never_recorded() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
-    let ok = std::process::Command::new("git")
+    let ok = otto_git_cmd::test_git()
         .args(["remote", "add", "origin", "https://github.com/o/real.git"])
         .current_dir(&dir)
         .status()
@@ -1174,7 +1174,7 @@ async fn patch_repo_picks_up_a_remote_added_after_registration() {
     );
 
     // …and works once `origin` exists, without re-registering the repo.
-    let ok = std::process::Command::new("git")
+    let ok = otto_git_cmd::test_git()
         .args(["remote", "add", "origin", "https://github.com/o/later.git"])
         .current_dir(&dir)
         .status()
@@ -1211,7 +1211,7 @@ async fn checkout_handler_honours_auto_stash() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
     let sh = |args: &[&str]| {
-        let ok = std::process::Command::new("git")
+        let ok = otto_git_cmd::test_git()
             .args(args)
             .current_dir(&dir)
             .status()
@@ -1286,7 +1286,7 @@ async fn dropped_auto_stash_checkout_still_restores_the_work() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
     let sh = |args: &[&str]| {
-        let ok = std::process::Command::new("git")
+        let ok = otto_git_cmd::test_git()
             .args(args)
             .current_dir(&dir)
             .status()
@@ -1350,7 +1350,7 @@ async fn cherry_pick_and_revert_refuse_a_moved_head() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
     let sh = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .args(args)
             .current_dir(&dir)
             .output()
@@ -1421,7 +1421,7 @@ async fn commit_route_refuses_a_staged_secret_until_allowed() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
     let sh = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .args(args)
             .current_dir(&dir)
             .output()
@@ -1492,7 +1492,7 @@ async fn push_route_refuses_a_secret_without_the_acknowledgement() {
     let dir = init_git_repo().await;
     let remote = dir.with_extension("remote.git");
     let sh = |cwd: &std::path::Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .args(args)
             .current_dir(cwd)
             .output()
@@ -1572,7 +1572,7 @@ async fn stage_is_not_blocked_by_a_slow_push() {
     let dir = init_git_repo().await;
     let remote = dir.with_extension("remote.git");
     let sh = |cwd: &std::path::Path, args: &[&str]| {
-        let ok = std::process::Command::new("git")
+        let ok = otto_git_cmd::test_git()
             .args(args)
             .current_dir(cwd)
             .status()
@@ -1682,7 +1682,7 @@ async fn diff_route_summary_per_file_and_memo() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
     let sh = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .args(args)
             .current_dir(&dir)
             .output()
@@ -1792,7 +1792,7 @@ async fn restore_file_from_a_commit_and_undo() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
     let sh = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .args(args)
             .current_dir(&dir)
             .output()
@@ -2099,7 +2099,7 @@ async fn bulk_branch_delete_reports_per_branch_outcomes() {
     let repo_dir = root.join("repo");
     std::fs::create_dir(&repo_dir).unwrap();
     let git = |cwd: &std::path::Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .current_dir(cwd)
             .args(args)
             .output()
@@ -2676,7 +2676,7 @@ async fn undo_last_commit_keeps_changes_and_refuses_published_or_moved_heads() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
     let sh = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .args(args)
             .current_dir(&dir)
             .output()
@@ -2752,7 +2752,7 @@ async fn a_resolved_conflict_can_be_reopened() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
     let sh = |args: &[&str]| {
-        std::process::Command::new("git")
+        otto_git_cmd::test_git()
             .args(args)
             .current_dir(&dir)
             .output()
@@ -2858,7 +2858,7 @@ async fn stash_save_takes_a_message_and_can_keep_untracked_files() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
     let sh = |args: &[&str]| {
-        let ok = std::process::Command::new("git")
+        let ok = otto_git_cmd::test_git()
             .args(args)
             .current_dir(&dir)
             .status()
@@ -2939,13 +2939,13 @@ async fn a_person_s_push_stops_the_running_auto_fetch() {
         vec!["init", "-q", "--bare", remote.to_str().unwrap()],
         vec!["init", "-q", "-b", "main", repo.to_str().unwrap()],
     ] {
-        assert!(std::process::Command::new("git")
+        assert!(otto_git_cmd::test_git()
             .args(&args)
             .status()
             .unwrap()
             .success());
     }
-    assert!(std::process::Command::new("git")
+    assert!(otto_git_cmd::test_git()
         .current_dir(&repo)
         .args(["remote", "add", "origin", remote.to_str().unwrap()])
         .status()
@@ -2990,7 +2990,7 @@ async fn tag_delete_on_the_remote_does_not_hold_the_repo_lock() {
         ][..],
         &["tag", "v1"],
     ] {
-        assert!(std::process::Command::new("git")
+        assert!(otto_git_cmd::test_git()
             .current_dir(&dir)
             .args(args)
             .status()
@@ -3056,7 +3056,7 @@ async fn pull_fetches_outside_the_repo_lock() {
     let (_pool, ctx, user, ws) = fixture().await;
     let root = init_git_repo().await;
     let run = |dir: &std::path::Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = otto_git_cmd::test_git()
             .current_dir(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@e"])
             .args(args)
@@ -3129,7 +3129,7 @@ async fn pull_fetches_outside_the_repo_lock() {
 async fn a_retried_local_and_remote_delete_reaches_the_remote() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
-    assert!(std::process::Command::new("git")
+    assert!(otto_git_cmd::test_git()
         .current_dir(&dir)
         .args(["remote", "add", "origin", "/nonexistent/otto-remote.git"])
         .status()

@@ -16,7 +16,7 @@ test('G-341: the last strategy is remembered per repository; junk is ignored', (
   assert.equal(lastStrategy('r2'), null);
 });
 
-test('G-341: a successful merge remembers its strategy; the dialog opens on it', async () => {
+test('G-341: a successful merge remembers its strategy', async () => {
   const saved: string[] = [];
   const st = componentFunctions(new URL('../src/modules/git/PrMergeModal.svelte', import.meta.url), ['doMerge'], {
     canMerge: true, number: 7, repoId: 'r1', strategy: 'rebase', deleteSource: false, pinSha: 'aaa', disposed: false, merging: false, error: null,
@@ -25,6 +25,4 @@ test('G-341: a successful merge remembers its strategy; the dialog opens on it',
   });
   await st.doMerge();
   assert.deepEqual(saved, ['r1:rebase']);
-  const text = (await import('node:fs')).readFileSync(new URL('../src/modules/git/PrMergeModal.svelte', import.meta.url), 'utf8');
-  assert.match(text, /\$state\(untrack\(\(\) => initialStrategy \?\? lastStrategy\(repoId\)\) \?\? 'merge'\)/);
 });

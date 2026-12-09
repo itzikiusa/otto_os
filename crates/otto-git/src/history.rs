@@ -263,6 +263,9 @@ impl LocalGit {
             // The graph path: `--date-order` guarantees no parent is printed
             // before all of its children (clock skew would otherwise open a
             // phantom tip lane). Filtered/path logs keep git's order.
+            // Otto's own refs (Recovery's kept tips, PR review heads) are not
+            // history; `--exclude` applies to the `--all` after it.
+            args.push("--exclude=refs/otto/*");
             args.push("--all");
             args.push("--date-order");
         }
@@ -779,6 +782,42 @@ call_foo()
             .map(|c| c.subject)
             .collect();
         assert_eq!(found, ["drop the call", "add the call"]);
+    }
+
+    /// Recovery keeps old tips under refs/otto/ for 30 days; the graph's
+    /// all-branches log must not draw them as live history.
+    #[tokio::test]
+    async fn all_branch_logs_skip_otto_internal_refs() {
+        let (_tmp, dir) = repo();
+        write(&dir, "a.txt", "1\n");
+        sh_git(&dir, &["add", "."]);
+        sh_git(&dir, &["commit", "-m", "base"]);
+        write(&dir, "a.txt", "2\n");
+        sh_git(&dir, &["commit", "-am", "old tip"]);
+        let git = LocalGit::new(&dir);
+        let old = git.rev_parse("HEAD").await.unwrap();
+        sh_git(&dir, &["reset", "-q", "--hard", "HEAD~1"]);
+        sh_git(
+            &dir,
+            &["update-ref", "refs/otto/recovery/reset/1-HEAD", &old],
+        );
+        let all = LogOpts {
+            limit: 50,
+            all: true,
+            ..Default::default()
+        };
+        assert!(!git
+            .log_with(&all)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.sha == old));
+        assert!(!git
+            .log(50, 0, true)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.sha == old));
     }
 
     /// `--grep` / `--author` are literal + case-insensitive, and a value that

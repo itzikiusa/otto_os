@@ -408,6 +408,7 @@ test('Fix 3e: ideGitController discards in-flight and queued root probes after r
         ws: { current: { id: 'ws-1' }, workspaces: [{ id: 'ws-1' }] },
       },
       '../../../lib/toastError': { toastError: () => {} },
+      '../../../lib/toast.svelte': { toasts: { success() {}, error() {}, info() {} } },
       '../ideStore.svelte': {
         ide: {
           target: { kind: 'local', workspace_id: 'ws-1', root: '/repo-a' },

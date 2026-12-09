@@ -1892,7 +1892,9 @@ pub(crate) async fn log_fast(
                         decos.entry(oid).or_default().push(format!("tag: {name}"));
                         fp_refs.push((full, oid));
                     }
-                } else if full.starts_with("refs/") {
+                } else if full.starts_with("refs/") && !full.starts_with("refs/otto/") {
+                    // refs/otto/* (Recovery's kept tips, PR review heads) is not
+                    // history, as `--exclude=refs/otto/*` keeps it off git's walk.
                     if let Ok(c) = r.peel_to_commit() {
                         let oid = c.id();
                         if all {

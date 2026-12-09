@@ -15,7 +15,7 @@ function harness(fail: boolean) {
     signCfg: null, signOn: false, pushTarget: null, commitError: 'an older failure', draftedAt: null, selectedPath: null,
     git: { commit: async () => { if (fail) throw { status: 409, message: REPORT }; return { sha: 'a'.repeat(40), status: { branch: null } }; } },
     loadErrorText: (e: { message: string }) => e.message,
-    toasts: { error: (t: string, b: string) => errors.push([t, b]), success: () => {} },
+    toasts: { error: (t: string, b: string) => errors.push([t, b]), success: () => {}, push: () => {} }, amendPublished: null,
     onstatus: () => {}, oncommitted: () => {}, runPush: async () => {},
   });
   return { ctx, errors };
