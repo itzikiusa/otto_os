@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   allowWrite, writeRefusal,
-  connectionOptions, jiraAccountOptions, jsonValue, linesValue, listValue, loopStepSummarizer, paramList, paramNum, paramStr,
+  connectionOptions, jiraAccountOptions, newStepParams, jsonValue, linesValue, listValue, loopStepSummarizer, paramList, paramNum, paramStr,
   storyOptions, toggled, withLoopStepParam, withLoopStepSummarizer, withParam, withScoring, withSummarizer,
 } from '../src/modules/workflows/inspector/util.ts';
 
@@ -52,4 +52,10 @@ test('Write SQL: who allowed it, and which connections refuse it (C-512)', () =>
   assert.match(writeRefusal({ environment: 'dev', read_only: true }), /read-only/);
   assert.match(writeRefusal({ environment: 'prod', read_only: false }), /Production/);
   assert.equal(writeRefusal(null), '');
+});
+
+test('a DB step added in the editor carries the mask and the time limit explicitly', () => {
+  assert.deepEqual(newStepParams('db_query'), { mask: true, timeout_ms: 60000 });
+  assert.deepEqual(newStepParams('db_execute'), { mask: true, timeout_ms: 60000 });
+  assert.deepEqual(newStepParams('delay'), {});
 });

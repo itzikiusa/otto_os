@@ -9,7 +9,7 @@
   import JsonLabel from './JsonLabel.svelte';
   import {
     LOOP_AGENT_KINDS, LOOP_STEP_KINDS, loopSteps as loopStepsOf, loopStepParam as stepParam, loopStepParamList as stepParamList,
-    loopStepSummarizer as stepSummarizer, paramBool, paramJson, paramNum, paramStr, withLoopStepParam, withLoopStepSummarizer,
+    loopStepSummarizer as stepSummarizer, newStepParams, paramBool, paramJson, paramNum, paramStr, withLoopStepParam, withLoopStepSummarizer,
     type LoopStep, type SetParam,
   } from './util';
 
@@ -95,7 +95,7 @@
       <select aria-label="Step kind"
         class="ls-kind"
         value={step.kind}
-        onchange={(e) => updateLoopStep(i, { kind: e.currentTarget.value })}
+        onchange={(e) => updateLoopStep(i, { kind: e.currentTarget.value, params: { ...newStepParams(e.currentTarget.value), ...step.params } })}
       >
         {#each LOOP_STEP_KINDS as k (k)}<option value={k}>{kindLabel(k)}</option>{/each}
         {#if !LOOP_STEP_KINDS.includes(step.kind)}<option value={step.kind}>{kindLabel(step.kind)}</option>{/if}

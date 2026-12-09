@@ -33,7 +33,7 @@
   import type { RawParamsDraft } from '../inspector/RawParams.svelte';
   import StepInspector from '../inspector/StepInspector.svelte';
   import { InspectorOptions } from '../inspector/options.svelte';
-  import { withParam } from '../inspector/util';
+  import { newStepParams, withParam } from '../inspector/util';
   import Modal from '../../../lib/components/Modal.svelte';
   import DetailPane from '../../../lib/components/side/DetailPane.svelte';
   import Tabs from '../../../lib/components/Tabs.svelte';
@@ -299,7 +299,7 @@
     const id = `${t.kind}-${Math.random().toString(36).slice(2, 7)}`;
     const layers = autoLayout(graph).layers;
     const after = selectedId ?? layers.at(-1)?.at(-1) ?? null;
-    graph.nodes = [...graph.nodes, { id, kind: t.kind, name: t.label, x: 0, y: 0, params: {} }];
+    graph.nodes = [...graph.nodes, { id, kind: t.kind, name: t.label, x: 0, y: 0, params: newStepParams(t.kind) }];
     const edges: { id: string }[] = [...graph.edges];
     graph.edges = wireAfter(graph.edges, after, id, (s, tg) => {
       const eid = nextEdgeId(edges, s, tg);

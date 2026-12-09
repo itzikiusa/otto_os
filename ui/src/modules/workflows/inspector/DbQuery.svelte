@@ -76,10 +76,10 @@
     oninput={(e) => set('binds', e.currentTarget.value.trim() ? jsonValue(e.currentTarget.value) : undefined)}></textarea>
   <label for="np-db">Database (default: the connection’s)</label>
   <input dir="ltr" id="np-db" type="text" value={paramStr(node, 'database')} oninput={(e) => set('database', e.currentTarget.value.trim())} />
-  <label for="np-timeout">Time limit, ms (default 60000)</label>
-  <input id="np-timeout" type="number" min="1" max="3600000" value={paramNum(node, 'timeout_ms', 60000)}
-    oninput={(e) => { const v = Number(e.currentTarget.value); set('timeout_ms', v > 0 && v !== 60000 ? v : undefined); }} />
-  <label class="np-chk"><input type="checkbox" checked={paramBool(node, 'mask', true)} onchange={(e) => set('mask', e.currentTarget.checked ? undefined : false)} /> Mask personal data in the rows passed on</label>
+  <label for="np-timeout">Time limit, ms (empty: none)</label>
+  <input id="np-timeout" type="number" min="1" max="3600000" placeholder="none" value={paramStr(node, 'timeout_ms')}
+    oninput={(e) => { const v = Number(e.currentTarget.value); set('timeout_ms', v > 0 ? v : undefined); }} />
+  <label class="np-chk"><input type="checkbox" checked={paramBool(node, 'mask')} onchange={(e) => set('mask', e.currentTarget.checked)} /> Mask personal data in the rows passed on</label>
 </details>
 
 <style>
