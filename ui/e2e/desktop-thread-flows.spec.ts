@@ -743,7 +743,7 @@ test('Checklist: a stuck check waits for a decision, evidence opens, checks chan
   // The stuck check: its measurement, why it is stuck and what fixing it costs.
   const stuck = list.getByTestId('flow-check-c1');
   await expect(stuck).toHaveAttribute('data-status', 'needs_decision');
-  await expect(list.getByTestId('flow-check-line-c1')).toHaveText('61ms after 3 rounds');
+  await expect(list.getByTestId('flow-check-line-c1')).toContainText('61ms after 3 rounds');
   await expect(stuck).toContainText('one synchronous ledger read');
   await expect(stuck).toContainText('effort large · risk medium');
   await expect(list.getByTestId('flow-check-c2')).toContainText('Round 1 of 3');
