@@ -261,6 +261,10 @@ pub async fn review_job(
 
     for (target, picks) in targets {
         let name = &target.spec.name;
+        if cancel.is_cancelled() {
+            notes.push(format!("D2–D10 {name}: the run was cancelled"));
+            continue;
+        }
         let repo = match target.spec.repo_path.trim() {
             "" => roots.first().cloned().unwrap_or_default(),
             path => path.into(),
@@ -301,19 +305,23 @@ pub async fn review_job(
             if !picked(key) {
                 continue;
             }
+            if cancel.is_cancelled() {
+                notes.push(format!("{check} {label} {name}: the run was cancelled"));
+                continue;
+            }
             let ran = if key == "nuclei" {
                 let paths: Vec<String> = safe_audit_paths(&routes, 50)
                     .into_iter()
                     .map(|e| e.path.clone())
                     .collect();
                 checks::nuclei(
-                    scans, client, run_id, target, &repo, &paths, &defaults, &token,
+                    scans, client, run_id, target, picks, &repo, &paths, &defaults, &token,
                 )
                 .await
             } else {
                 let spec = Some(&routes.openapi_spec);
                 checks::zap(
-                    scans, client, run_id, target, &repo, spec, &defaults, &token,
+                    scans, client, run_id, target, picks, &repo, spec, &defaults, &token,
                 )
                 .await
             };

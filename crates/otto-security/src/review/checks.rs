@@ -21,9 +21,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::cases::Picks;
 use super::probes::alike;
-use super::profiles::{self, Role};
+use super::profiles;
 use super::send::{SecurityClient, SendOutcome, SendRequest, Tamper};
-use super::targets::SecurityTarget;
+use super::targets::{self, Environment, SecurityTarget};
 use crate::routes_discovery::DiscoveredEndpoint;
 use crate::{Check, EngineRun, Finding, ScanSettings, SecurityScans, Severity};
 
@@ -665,17 +665,15 @@ fn engine_target(
     ))
 }
 
-/// The primary profile's credential header, when the target has one.
-async fn primary_header(
+/// The credential header of the run's picked primary (none: no login).
+async fn picked_header(
     client: &SecurityClient,
     run_id: &str,
     target: &SecurityTarget,
+    picks: &Picks,
 ) -> Result<Option<(String, String)>> {
-    let all = profiles::list(&client.pool, &target.id).await?;
-    match all.iter().find(|p| p.spec.role == Role::Primary) {
-        Some(p) => Ok(Some(
-            client.auth_header(run_id, &target.id, &p.spec.name).await?,
-        )),
+    match &picks.primary {
+        Some(name) => Ok(Some(client.auth_header(run_id, &target.id, name).await?)),
         None => Ok(None),
     }
 }
@@ -691,23 +689,72 @@ fn inside(allowed: &[std::net::IpAddr], addrs: &[SocketAddr]) -> Result<()> {
     }
 }
 
-/// D9: Nuclei on the target and `paths`, as its primary profile (secret
-/// file), at the target's rate, pinned to the confirmed addresses.
+/// Why D9/D10 may not run on `target`: Nuclei templates and the ZAP spider
+/// (forms) send POST and other unsafe methods, outside `send`'s method,
+/// budget and log guard, so they run only where unsafe methods are opted in
+/// and never on production.
+pub fn engines_refused(target: &SecurityTarget) -> Option<String> {
+    let why = if target.spec.environment == Environment::Production {
+        "a production target"
+    } else if !target.spec.unsafe_methods_ok {
+        "the target allows safe methods only"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "D9 Nuclei / D10 ZAP: {why}, and their templates and spider send unsafe methods outside the request guard"
+    ))
+}
+
+/// Every profile's logout paths on `target`.
+async fn logout_paths(client: &SecurityClient, target: &SecurityTarget) -> Result<Vec<String>> {
+    let all = profiles::list(&client.pool, &target.id).await?;
+    Ok(all.into_iter().flat_map(|p| p.spec.logout_paths).collect())
+}
+
+/// May D9/D10 request `path`: in the target's scope (origin, base path,
+/// outside its excludes) and no profile's logout path.
+fn engine_may_request(target: &SecurityTarget, logouts: &[String], path: &str) -> bool {
+    target.spec.scoped_url(path, true).is_ok() && !targets::matches_any(logouts, path)
+}
+
+/// `spec` with only the paths [`engine_may_request`] allows, for ZAP's import.
+pub(crate) fn engine_openapi(target: &SecurityTarget, logouts: &[String], spec: &Value) -> Value {
+    let mut spec = spec.clone();
+    if let Some(paths) = spec.get_mut("paths").and_then(Value::as_object_mut) {
+        paths.retain(|path, _| engine_may_request(target, logouts, path));
+    }
+    spec
+}
+
+/// D9: Nuclei on the target and the `paths` it may request, as the run's
+/// picked primary (secret file; none picked: no login), at the target's
+/// rate, pinned to the confirmed addresses.
 #[allow(clippy::too_many_arguments)]
 pub async fn nuclei(
     scans: &SecurityScans,
     client: &SecurityClient,
     run_id: &str,
     target: &SecurityTarget,
+    picks: &Picks,
     root: &Path,
     paths: &[String],
     settings: &ScanSettings,
     cancel: &CancellationToken,
 ) -> Result<(EngineRun, Vec<Finding>)> {
+    if let Some(why) = engines_refused(target) {
+        return Err(Error::Forbidden(why));
+    }
     let (legacy, allowed) = engine_target(target)?;
+    let logouts = logout_paths(client, target).await?;
+    let paths: Vec<String> = (paths.iter())
+        .filter(|p| engine_may_request(target, &logouts, p))
+        .cloned()
+        .collect();
     let review = crate::dast::Review {
-        auth: primary_header(client, run_id, target).await?,
+        auth: picked_header(client, run_id, target, picks).await?,
         rate: target.spec.rate_rps.ceil().max(1.0) as u32,
+        concurrency: target.spec.max_concurrency.max(1),
     };
     let verify = |addrs: Vec<SocketAddr>| {
         let checked = inside(&allowed, &addrs);
@@ -717,7 +764,7 @@ pub async fn nuclei(
         &scans.dast,
         &legacy,
         root,
-        paths,
+        &paths,
         settings,
         cancel,
         verify,
@@ -726,7 +773,7 @@ pub async fn nuclei(
     .await
 }
 
-/// D10: the ZAP baseline (or safe API scan) as the primary profile, its
+/// D10: the ZAP baseline (or safe API scan) as the run's picked primary, its
 /// header passed through the environment, never requesting the target's
 /// excludes or any profile's logout paths, at the target's rate.
 #[allow(clippy::too_many_arguments)]
@@ -735,18 +782,22 @@ pub async fn zap(
     client: &SecurityClient,
     run_id: &str,
     target: &SecurityTarget,
+    picks: &Picks,
     root: &Path,
     openapi: Option<&Value>,
     settings: &ScanSettings,
     cancel: &CancellationToken,
 ) -> Result<(EngineRun, Vec<Finding>)> {
-    let (legacy, allowed) = engine_target(target)?;
-    let mut excludes = target.spec.path_excludes.clone();
-    for profile in profiles::list(&client.pool, &target.id).await? {
-        excludes.extend(profile.spec.logout_paths);
+    if let Some(why) = engines_refused(target) {
+        return Err(Error::Forbidden(why));
     }
+    let (legacy, allowed) = engine_target(target)?;
+    let logouts = logout_paths(client, target).await?;
+    let openapi = openapi.map(|spec| engine_openapi(target, &logouts, spec));
+    let mut excludes = target.spec.path_excludes.clone();
+    excludes.extend(logouts);
     let review = crate::zap::Review {
-        auth: primary_header(client, run_id, target).await?,
+        auth: picked_header(client, run_id, target, picks).await?,
         excludes,
         rate: target.spec.rate_rps.ceil().max(1.0) as u32,
     };
@@ -758,7 +809,7 @@ pub async fn zap(
         &scans.toolchains,
         &legacy,
         root,
-        openapi,
+        openapi.as_ref(),
         settings,
         cancel,
         verify,

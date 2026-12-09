@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use otto_agent_protocol::{scripted, AgentRuntime, RuntimeConfig, SessionManagerHost};
 use otto_core::agent_runtime::RuntimeReplay;
+use otto_core::cancel_signal::CancelSignal;
 use otto_core::secrets::SecretStore;
 use otto_flows::security::Verdict;
 use otto_flows::types::{RunStatus, StartThreadFlowReq};
 use otto_flows::{FlowsService, RuntimeFlowExecutor, SecurityHost};
+use otto_ide::http::security_targets::{review_job, review_targets};
 use otto_security::review::fixture::{Fixture, ALICE, BOB, CBO_TOKEN};
 use otto_security::review::profiles::{
     self, Extract, Inject, InjectAs, Kind, LoginSpec, ProfileSpec, Role, Secret, Source,
@@ -103,6 +105,26 @@ fn login(name: &str, role: Role, (username, password): (&str, &str)) -> (Profile
     (spec, secret)
 }
 
+/// A role-primary account the runs below never pick.
+const UNPICKED: &str = "unpicked-admin-4d2c";
+
+fn unpicked_admin() -> (ProfileSpec, Secret) {
+    let spec = ProfileSpec {
+        name: "admin".into(),
+        role: Role::Primary,
+        kind: Kind::Static,
+        inject: Inject {
+            as_: InjectAs::Header,
+            name: "x-otto-probe".into(),
+        },
+        ..ProfileSpec::default()
+    };
+    let secret = Secret::Static {
+        value: UNPICKED.into(),
+    };
+    (spec, secret)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_secret() {
     let temp = tempfile::tempdir().unwrap();
@@ -149,6 +171,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
         vec![
             login("alice", Role::Primary, ALICE),
             login("bob", Role::Secondary, BOB),
+            unpicked_admin(),
         ],
     )
     .await;
@@ -294,6 +317,13 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
     .await
     .expect("the review completes though every agent declines");
 
+    // The run's picks, not the targets' roles: the unpicked role-primary
+    // account never logged in.
+    assert!(
+        !(fixture.header_values().iter()).any(|v| v.contains(UNPICKED)),
+        "a request carried the unpicked admin's credential"
+    );
+
     // Otto's checks reported on both targets; the IDOR stands confirmed with
     // the two requests that show it, each in the run's log.
     let on = |target: &str| -> Vec<_> {
@@ -346,7 +376,12 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
     // fake agents' state, the events, the transcripts.
     let mut secrets_seen: Vec<String> = fixture.issued_tokens();
     assert!(!secrets_seen.is_empty(), "the checks logged in");
-    secrets_seen.extend([ALICE.1.into(), BOB.1.into(), CBO_TOKEN.into()]);
+    secrets_seen.extend([
+        ALICE.1.into(),
+        BOB.1.into(),
+        CBO_TOKEN.into(),
+        UNPICKED.into(),
+    ]);
     let mut transcripts = String::new();
     for agent in &snap.agents {
         if let Some(thread) = &agent.session_id {
@@ -381,4 +416,57 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
             "a credential is in a transcript"
         );
     }
+}
+
+/// A cancelled run's job sends nothing more: no target is reached.
+#[tokio::test]
+async fn a_cancelled_review_job_sends_no_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = otto_state::open(&temp.path().join("otto.db"))
+        .await
+        .unwrap();
+    let user = otto_state::UsersRepo::new(pool.clone())
+        .create("sec-cancel", "unused", "Reviewer", true)
+        .await
+        .unwrap();
+    let root = temp.path().join("ws");
+    std::fs::create_dir_all(root.join("api")).unwrap();
+    std::fs::write(
+        root.join("api/server.js"),
+        "const router = express.Router();\nrouter.get('/api/public/orders', listOrders);\n",
+    )
+    .unwrap();
+    let ws = otto_state::WorkspacesRepo::new(pool.clone())
+        .create("Cancel", root.to_str().unwrap(), &user.id)
+        .await
+        .unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::default());
+    let fixture = Fixture::start().await;
+    let (api, accounts) = target(
+        &pool,
+        &secrets,
+        (ws.id.as_str(), user.id.as_str()),
+        ("api", fixture.api_url(), &root.join("api")),
+        vec![login("alice", Role::Primary, ALICE)],
+    )
+    .await;
+    let picks = [(api, Some(accounts[0].clone()), None)];
+    let loaded = review_targets(&pool, &ws.id, &picks).await.unwrap();
+    let ide = otto_ide::IdeEngine::new(temp.path().join("data"));
+    let client = ide.review_client(&pool, &secrets);
+    let cancel = CancelSignal::new();
+    cancel.cancel();
+    let checks = ["dast".to_string(), "nuclei".into(), "zap".into()];
+    let job = review_job(
+        &ide.security,
+        &client,
+        "run-cancelled",
+        &loaded,
+        &checks,
+        &[root.join("api")],
+        &cancel,
+    )
+    .await;
+    assert!(fixture.arrivals().is_empty(), "{job}");
+    assert!(job["notes"].to_string().contains("cancelled"), "{job}");
 }

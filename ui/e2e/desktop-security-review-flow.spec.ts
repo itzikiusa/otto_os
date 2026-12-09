@@ -49,9 +49,11 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
       }
     });
   });
+  let dispose = async () => {};
   try {
     const { apiUrl, cboUrl } = await urls;
     const { ctx, base } = await apiCtx();
+    dispose = () => ctx.dispose();
     // A git repository with the two services' sources (the route discovery reads them).
     const root = tempDir('otto-e2e-security-');
     const sources: Record<string, string> = {
@@ -173,9 +175,9 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
     expect(sarif.version).toBe('2.1.0');
     expect(JSON.stringify(sarif.runs[0].results)).toContain('otto:d6');
     for (const secret of [ALICE[1], BOB[1], CBO_TOKEN, ...tokens]) expect(sarifText.includes(secret), 'a credential in the SARIF export').toBe(false);
-    await ctx.dispose();
     expect(errors, 'no page errors').toEqual([]);
   } finally {
     fixture.kill();
+    await dispose();
   }
 });

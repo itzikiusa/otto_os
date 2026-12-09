@@ -393,11 +393,19 @@ and writes artefacts agents read instead of re-deriving.
 | D6 | Cross-account matrix | routes whose path holds an ID: fetch as primary, collect IDs from the primary's own list endpoints, replay as secondary; same body for both → BOLA candidate | new |
 | D7 | Method tampering | per route: OPTIONS (Allow), HEAD, an undeclared safe method, `X-HTTP-Method-Override` on GET; only status/Allow compared; unsafe methods only when opted in | new |
 | D8 | Token checks | JWT: `alg`, lifetime, `kid`/`jku` presence; replay on one auth GET with signature stripped and with `alg: none`; 2xx → critical | new, GET only |
-| D9 | Nuclei, authenticated | per target, sequential; today's confined proxy and template policy; credential through a 0600 `-secret-file` in the engine's scratch dir, deleted after; never in argv | `dast.rs` |
-| D10 | ZAP baseline, authenticated (opt-in) | `ZAP_AUTH_HEADER` / `ZAP_AUTH_HEADER_VALUE` / `ZAP_AUTH_HEADER_SITE` passed through the environment (`docker -e NAME`, value not in argv); spider excludes `logout_paths` | `zap.rs` |
+| D9 | Nuclei, authenticated | per target, sequential; today's confined proxy and template policy; as the run's picked primary (none picked: no login), credential through a 0600 `-secret-file` in the engine's scratch dir, deleted after; never in argv; its URL list drops paths outside the base path, the target's excludes and every profile's `logout_paths` | `dast.rs` |
+| D10 | ZAP baseline, authenticated (opt-in) | as the run's picked primary: `ZAP_AUTH_HEADER` / `ZAP_AUTH_HEADER_VALUE` / `ZAP_AUTH_HEADER_SITE` passed through the environment (`docker -e NAME`, value not in argv); excludes and `logout_paths` as global exclusions; the OpenAPI import keeps only D9's in-scope paths | `zap.rs` |
 
-All of D3–D10 and every agent case go through the same `send` path (scope,
-limiter, budget, log, redaction).
+D3–D8 and every agent case go through the same `send` path (scope,
+limiter, budget, log, redaction). D9/D10 do not: Nuclei templates and the ZAP
+spider pick their own methods and requests, outside `send`'s method check,
+budget and log. So both refuse to start (`checks::engines_refused`) on a
+production target or one without the unsafe-methods opt-in, and review_job
+reports that refusal once per engine in Coverage. They are not held to
+`allowed_methods`: a staging target opted in for GET+POST only still gets
+whatever methods the exposure templates and the baseline (passive) ZAP send,
+in practice GET and POST. A cancelled run stops before each target and before
+D9/D10.
 
 **Daemon verdict rules.** So that the report stands without any agent, a
 check whose evidence is conclusive sets the verdict itself, marked
