@@ -31,7 +31,7 @@
   import { wipRowNav } from './wip/wipRowNav';
   import { wipLineCounts } from './wip/wipLineCounts.svelte';
   import {
-    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, conflictWord, buildTree, listRows, splitCommitMessage, splitPath, treeRows, wipCountInputs,
+    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, conflictWord, buildTree, discardConfirm, listRows, splitCommitMessage, splitPath, treeRows, wipCountInputs,
     type LineCounts, type Row, type TFolder, type WipSection as Section,
   } from './wip/wipTree';
   import { openWipFileMenu, openWipFolderMenu } from './wip/wipMenus';
@@ -416,19 +416,8 @@
     if (paths.length === 0) return;
     const before = indexOf(origin);
     const keepStaged = section !== 'staged';
-    const them = paths.length === 1 ? 'it' : 'them';
-    const ok = await confirmer.ask(
-      section === 'untracked'
-        ? `Delete ${label}? A backup is kept in Stashes.`
-        : keepStaged
-          ? `Discard unstaged changes to ${label}? This reverts ${them} to the staged version (or the last commit) — staged changes are kept. A backup is kept in Stashes.`
-          : `Discard changes to ${label}? This reverts ${them} to the last commit (new files are deleted). A backup is kept in Stashes.`,
-      {
-        title: section === 'untracked' ? 'Delete untracked files' : keepStaged ? 'Discard unstaged changes' : 'Discard changes',
-        confirmLabel: section === 'untracked' ? 'Delete' : 'Discard',
-        danger: true,
-      },
-    );
+    const { message, ...ask } = discardConfirm(section, label, paths, status.changes);
+    const ok = await confirmer.ask(message, { ...ask, danger: true });
     if (!ok) return;
     try {
       const req: DiscardReq = keepStaged ? { paths, keep_staged: true } : { paths };

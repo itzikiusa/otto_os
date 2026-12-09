@@ -146,6 +146,19 @@ export function wipCountInputs(
   };
 }
 
+/** The discard confirm (G-002): from the Unstaged / Untracked lists only the
+ *  unstaged side goes, from Included the whole change reverts to HEAD — and
+ *  it says how many new files that deletes. */
+export function discardConfirm(section: WipSection, label: string, paths: readonly string[], changes: readonly FileChange[]) {
+  const them = paths.length === 1 ? 'it' : 'them';
+  const want = new Set(paths);
+  const born = changes.filter((c) => want.has(c.path) && (c.kind === 'untracked' || c.kind === 'added')).length;
+  const deleted = born === 0 ? '' : born === paths.length && born === 1 ? ' (it is a new file and will be deleted)' : ` (${born} new ${born === 1 ? 'file' : 'files'} will be deleted)`;
+  if (section === 'untracked') return { message: `Delete ${label}? A backup is kept in Stashes.`, title: 'Delete untracked files', confirmLabel: 'Delete' };
+  if (section === 'unstaged') return { message: `Discard unstaged changes to ${label}? This reverts ${them} to the staged version (or the last commit) — staged changes are kept. A backup is kept in Stashes.`, title: 'Discard unstaged changes', confirmLabel: 'Discard' };
+  return { message: `Discard changes to ${label}? This reverts ${them} to the last commit${deleted}. A backup is kept in Stashes.`, title: 'Discard changes', confirmLabel: 'Discard' };
+}
+
 export function splitCommitMessage(t: string): { s: string; b: string } {
   const nl = t.indexOf('\n');
   return nl === -1

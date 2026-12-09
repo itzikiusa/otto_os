@@ -66,11 +66,10 @@
       ? 'Delete all untracked files…'
       : section === 'unstaged'
         ? 'Discard all unstaged changes…'
-        : 'Discard all staged changes…',
+        : 'Discard all included changes…',
   );
-  const bulkLabel = $derived(
-    section === 'untracked' ? 'all untracked files' : section === 'unstaged' ? 'all unstaged files' : 'all staged files',
-  );
+  // The confirm names the count (G-002); Included may hold unstaged files ("include all").
+  const bulkLabel = $derived(`all ${plural(all.length, section === 'untracked' ? 'new file' : section === 'staged' ? 'included file' : 'file')}`);
 
   /** The right-click menu without a `oncontextmenu` attribute on a div
    *  (`use:rowMenu` is the row's keyboard and touch way into it). */
