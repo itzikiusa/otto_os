@@ -382,17 +382,34 @@ async fn branch_and_tag_pushes_follow_the_push_remote() {
     let (dir, local) = fixture();
     let root = dir.path();
     for name in ["origin.git", "fork.git"] {
-        git(root, &["init", "-q", "--bare", root.join(name).to_str().unwrap()]);
-        git(root, &["remote", "add", name.trim_end_matches(".git"), root.join(name).to_str().unwrap()]);
+        git(
+            root,
+            &["init", "-q", "--bare", root.join(name).to_str().unwrap()],
+        );
+        git(
+            root,
+            &[
+                "remote",
+                "add",
+                name.trim_end_matches(".git"),
+                root.join(name).to_str().unwrap(),
+            ],
+        );
     }
     git(root, &["config", "remote.pushDefault", "fork"]);
     git(root, &["checkout", "-qb", "feat"]);
     git(root, &["tag", "v1"]);
     local.push_branch(None, Some("feat")).await.expect("push");
-    local.push_tag("v1", &local.push_remote_for("").await, None).await.expect("tag");
+    local
+        .push_tag("v1", &local.push_remote_for("").await, None)
+        .await
+        .expect("tag");
     let refs = |r: &str| git(&root.join(r), &["for-each-ref", "--format=%(refname)"]);
     assert_eq!(refs("fork.git"), "refs/heads/feat\nrefs/tags/v1");
     assert_eq!(refs("origin.git"), "");
-    local.push_tag("v1", "origin", None).await.expect("tag to origin");
+    local
+        .push_tag("v1", "origin", None)
+        .await
+        .expect("tag to origin");
     assert_eq!(refs("origin.git"), "refs/tags/v1");
 }

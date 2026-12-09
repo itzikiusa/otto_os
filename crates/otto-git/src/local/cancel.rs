@@ -89,7 +89,11 @@ mod tests {
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// G-032: a fetch held mid-flight is stopped by `cancel`, fails as
@@ -101,7 +105,10 @@ mod tests {
         let (remote, repo) = (root.join("remote.git"), root.join("repo"));
         sh(&root, &["init", "-q", "--bare", remote.to_str().unwrap()]);
         sh(&root, &["init", "-q", "-b", "main", repo.to_str().unwrap()]);
-        sh(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        sh(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
         let relay = Relay::new(&root, "fetch");
         let git = LocalGit::new(&repo).with_git_bin(&relay.bin);
         let g = git.clone();

@@ -125,7 +125,12 @@ mod tests {
     fn inherited_repo_location_is_scrubbed() {
         let cmd = hardened_std_command();
         let removed = |k: &str| cmd.get_envs().any(|(n, v)| n == k && v.is_none());
-        for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT"] {
+        for k in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG_COUNT",
+        ] {
             assert!(removed(k), "{k} is not removed");
         }
         assert!(HARDENED_GIT_CONFIG.contains("'gc.auto=0'"));

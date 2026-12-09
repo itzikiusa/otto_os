@@ -3716,7 +3716,11 @@ async fn merge_commits_revert_and_pick_with_mainline() {
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     run(&["init", "-q", "-b", "main"]);
     run(&["commit", "-q", "--allow-empty", "-m", "base"]);
@@ -3730,9 +3734,16 @@ async fn merge_commits_revert_and_pick_with_mainline() {
     run(&["config", "user.email", "t@e"]);
     let git = LocalGit::new(d);
     let merge = git.rev_parse("HEAD").await.unwrap();
-    assert!(git.revert(&merge, None).await.is_err(), "git needs -m for a merge");
-    git.revert(&merge, Some(1)).await.expect("revert with mainline");
+    assert!(
+        git.revert(&merge, None).await.is_err(),
+        "git needs -m for a merge"
+    );
+    git.revert(&merge, Some(1))
+        .await
+        .expect("revert with mainline");
     assert!(!d.join("side.txt").exists());
-    git.cherry_pick(&merge, Some(1)).await.expect("pick with mainline");
+    git.cherry_pick(&merge, Some(1))
+        .await
+        .expect("pick with mainline");
     assert!(d.join("side.txt").exists());
 }

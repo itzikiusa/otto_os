@@ -367,7 +367,12 @@ async fn early_exit_with_large_stdin_reports_git_error_not_epipe() {
 #[test]
 fn base_cmd_scrubs_inherited_repo_location() {
     let cmd = LocalGit::new("/tmp").base_cmd();
-    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"] {
+    for k in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+    ] {
         assert!(
             cmd.as_std().get_envs().any(|(n, v)| n == k && v.is_none()),
             "{k} is inherited"
@@ -404,13 +409,18 @@ async fn hooks_keep_the_locale_and_git_messages_stay_english() {
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     std::fs::write(
         &hook,
-        format!("#!/bin/sh\necho \"[$LC_ALL][$LC_MESSAGES]\" > '{}'\n", seen.display()),
+        format!(
+            "#!/bin/sh\necho \"[$LC_ALL][$LC_MESSAGES]\" > '{}'\n",
+            seen.display()
+        ),
     )
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     let git = LocalGit::new(&repo);
-    git.run(&["commit", "--allow-empty", "-m", "c"]).await.expect("commit");
+    git.run(&["commit", "--allow-empty", "-m", "c"])
+        .await
+        .expect("commit");
     assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), "[][C]");
 }
 
@@ -424,7 +434,10 @@ async fn a_hook_child_holding_the_pipe_does_not_stall_the_commit() {
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     std::fs::write(
         &hook,
-        format!("#!/bin/sh\nsleep 60 &\necho $! > '{}'\nexit 0\n", pid_file.display()),
+        format!(
+            "#!/bin/sh\nsleep 60 &\necho $! > '{}'\nexit 0\n",
+            pid_file.display()
+        ),
     )
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -433,7 +446,11 @@ async fn a_hook_child_holding_the_pipe_does_not_stall_the_commit() {
     let started = std::time::Instant::now();
     let got = git.run(&["commit", "--allow-empty", "-m", "c"]).await;
     assert!(got.is_ok(), "{got:?}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
     let pid = std::fs::read_to_string(&pid_file).unwrap();
     let alive = std::process::Command::new("kill")
         .args(["-0", pid.trim()])
@@ -461,7 +478,11 @@ async fn a_failing_hook_returns_its_whole_output() {
     let (_tmp, repo) = repo();
     let hook = repo.join(".git/hooks/pre-commit");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\nfor i in $(seq 1 30); do echo \"lint error $i\"; done\nexit 1\n").unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nfor i in $(seq 1 30); do echo \"lint error $i\"; done\nexit 1\n",
+    )
+    .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(repo.join("f.txt"), "x").unwrap();
@@ -471,7 +492,12 @@ async fn a_failing_hook_returns_its_whole_output() {
         git.commit_signed("c", false, None).await.unwrap_err(),
         git.commit("c", false).await.unwrap_err(),
     ] {
-        let otto_core::Error::Conflict(m) = &err else { panic!("{err:?}") };
-        assert!(m.contains("lint error 1\n") && m.contains("lint error 30"), "{m}");
+        let otto_core::Error::Conflict(m) = &err else {
+            panic!("{err:?}")
+        };
+        assert!(
+            m.contains("lint error 1\n") && m.contains("lint error 30"),
+            "{m}"
+        );
     }
 }

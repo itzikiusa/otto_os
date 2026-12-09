@@ -2599,7 +2599,11 @@ async fn a_person_s_push_stops_the_running_auto_fetch() {
         vec!["init", "-q", "--bare", remote.to_str().unwrap()],
         vec!["init", "-q", "-b", "main", repo.to_str().unwrap()],
     ] {
-        assert!(std::process::Command::new("git").args(&args).status().unwrap().success());
+        assert!(std::process::Command::new("git")
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
     }
     assert!(std::process::Command::new("git")
         .current_dir(&repo)
@@ -2618,7 +2622,10 @@ async fn a_person_s_push_stops_the_running_auto_fetch() {
         .await
         .expect("the auto-fetch ends at once")
         .unwrap();
-    assert!(matches!(&got, Err(Error::Conflict(m)) if m.starts_with("cancelled")), "{got:?}");
+    assert!(
+        matches!(&got, Err(Error::Conflict(m)) if m.starts_with("cancelled")),
+        "{got:?}"
+    );
     drop(bg);
     relay.open();
 }
@@ -2630,10 +2637,25 @@ async fn tag_delete_on_the_remote_does_not_hold_the_repo_lock() {
     let (_pool, ctx, user, ws) = fixture().await;
     let dir = init_git_repo().await;
     for args in [
-        &["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "c"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "c",
+        ][..],
         &["tag", "v1"],
     ] {
-        assert!(std::process::Command::new("git").current_dir(&dir).args(args).status().unwrap().success());
+        assert!(std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
     }
     let repo = ctx
         .store
@@ -2655,19 +2677,33 @@ async fn tag_delete_on_the_remote_does_not_hold_the_repo_lock() {
             State(s),
             Extension(u),
             Path(id),
-            Json(DeleteTagReq { name: "v1".into(), remote: Some(true), remote_name: None }),
+            Json(DeleteTagReq {
+                name: "v1".into(),
+                remote: Some(true),
+                remote_name: None,
+            }),
         )
         .await
     });
     // The local delete runs, then the route queues on the network lock.
     let lock = repo_lock(&repo.id);
     for _ in 0..100 {
-        if task.is_finished() { break; }
-        if !dir.join(".git/refs/tags/v1").exists() && lock.try_lock().is_ok() { break; }
+        if task.is_finished() {
+            break;
+        }
+        if !dir.join(".git/refs/tags/v1").exists() && lock.try_lock().is_ok() {
+            break;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(!dir.join(".git/refs/tags/v1").exists(), "the local tag is deleted");
-    assert!(lock.try_lock().is_ok(), "the repo lock is free while the push waits");
+    assert!(
+        !dir.join(".git/refs/tags/v1").exists(),
+        "the local tag is deleted"
+    );
+    assert!(
+        lock.try_lock().is_ok(),
+        "the repo lock is free while the push waits"
+    );
     drop(held);
     let _ = task.await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -2686,12 +2722,24 @@ async fn pull_fetches_outside_the_repo_lock() {
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
     run(&root, &["commit", "-q", "--allow-empty", "-m", "one"]);
     let clone = root.with_extension("clone");
-    run(&root, &["clone", "-q", root.to_str().unwrap(), clone.to_str().unwrap()]);
+    run(
+        &root,
+        &[
+            "clone",
+            "-q",
+            root.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
     run(&root, &["commit", "-q", "--allow-empty", "-m", "two"]);
     let tip = run(&root, &["rev-parse", "HEAD"]);
     let repo = ctx
@@ -2710,7 +2758,9 @@ async fn pull_fetches_outside_the_repo_lock() {
     let held = lock.lock().await;
     let (s, u, id) = (dyn_ctx(&ctx), auth(&user, false), repo.id.clone());
     let task = tokio::spawn(async move {
-        repo_pull(State(s), Extension(u), Path(id), None).await.map(drop)
+        repo_pull(State(s), Extension(u), Path(id), None)
+            .await
+            .map(drop)
     });
     let mut fetched = false;
     for _ in 0..250 {
@@ -2721,7 +2771,10 @@ async fn pull_fetches_outside_the_repo_lock() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(fetched, "the download ran while the repo lock was held");
-    assert!(!task.is_finished(), "the integration waits for the repo lock");
+    assert!(
+        !task.is_finished(),
+        "the integration waits for the repo lock"
+    );
     drop(held);
     task.await.unwrap().expect("pull");
     assert_eq!(run(&clone, &["rev-parse", "HEAD"]), tip);

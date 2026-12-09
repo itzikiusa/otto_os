@@ -1744,12 +1744,15 @@ index 1111111..2222222 100644
         assert!(git.stash_list().await.unwrap().is_empty());
         let kept = git.recovery_log(10, 0).await.unwrap();
         assert!(
-            kept.iter().any(|e| e.kept && Some(&e.sha) == resp.backup_stash.as_ref()),
+            kept.iter()
+                .any(|e| e.kept && Some(&e.sha) == resp.backup_stash.as_ref()),
             "{kept:?}"
         );
         // Undo still applies it (onto a clean file: the backup holds both hunks).
         sh_git(&dir, &["checkout", "--", "two.txt"]);
-        git.stash_apply(resp.backup_stash.as_ref().unwrap()).await.unwrap();
+        git.stash_apply(resp.backup_stash.as_ref().unwrap())
+            .await
+            .unwrap();
         let content = std::fs::read_to_string(dir.join("two.txt")).unwrap();
         assert!(content.contains("LINE TWO\n"), "{content}");
     }

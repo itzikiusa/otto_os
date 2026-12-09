@@ -135,7 +135,13 @@ impl LocalGit {
     pub(crate) async fn is_kept_tip(&self, sha: &str) -> bool {
         crate::local::is_full_oid(sha)
             && self
-                .run_read(&["for-each-ref", "--format=x", "--points-at", sha, KEPT_PREFIX])
+                .run_read(&[
+                    "for-each-ref",
+                    "--format=x",
+                    "--points-at",
+                    sha,
+                    KEPT_PREFIX,
+                ])
                 .await
                 .is_ok_and(|out| !out.trim().is_empty())
     }
@@ -986,7 +992,8 @@ mod tests {
         local.skip_rebase().await.unwrap();
         let kept = local.recovery_log(10, 0).await.unwrap();
         assert!(
-            kept.iter().any(|e| e.kept && e.subject.contains("before rebase skip")),
+            kept.iter()
+                .any(|e| e.kept && e.subject.contains("before rebase skip")),
             "{kept:?}"
         );
         assert!(local.stash_list().await.unwrap().is_empty());
