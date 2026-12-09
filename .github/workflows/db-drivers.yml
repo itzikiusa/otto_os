@@ -329,6 +329,26 @@ jobs:
           fi
           exit "$rc"
 
+      # Nightly: the MySQL suite again on MariaDB 10.11 (C-713) — the driver's
+      # MariaDB paths run in no other leg. Reuses the archive built above.
+      - name: MySQL suite on MariaDB 10.11 (nightly)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          OTTO_DBV_E2E: '1'
+          OTTO_DBV_MYSQL_IMAGE: mariadb:10.11
+        run: |
+          docker compose -f dev/dbviewer/docker-compose.yml up -d --force-recreate mysql
+          for _ in $(seq 1 90); do
+            docker ps --filter 'name=^/otto-dbv-mysql$' --format '{{.Status}}' | grep -q '(healthy)' && break
+            sleep 2
+          done
+          cargo-nextest nextest run \
+            --archive-file target/ci-nextest-dbviewer.tar.zst \
+            --workspace-remap . \
+            --profile ci --test-threads 2 \
+            --run-ignored only --no-fail-fast \
+            -E 'test(/^mysql_e2e::/)'
+
       - name: Server logs
         if: failure()
         run: |

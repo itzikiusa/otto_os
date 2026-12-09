@@ -27,6 +27,14 @@ fn cfg() -> ResolvedConfig {
     }
 }
 
+/// MariaDB runs this suite nightly (C-713); a test of MySQL-only syntax skips it.
+async fn mariadb() -> bool {
+    MysqlDriver::default()
+        .run(&cfg(), &query("SELECT VERSION()"))
+        .await
+        .is_ok_and(|r| r.rows[0][0].as_str().unwrap_or("").contains("MariaDB"))
+}
+
 fn query(stmt: &str) -> QueryRequest {
     QueryRequest {
         statement: stmt.into(),
@@ -151,6 +159,12 @@ async fn mysql_object_detail() {
             .map(|fk| (&fk.name, &fk.ref_table))
             .collect::<Vec<_>>()
     );
+    // The row estimate decodes on MySQL and MariaDB alike (C-713).
+    let counted = d
+        .object_detail_with_opts(&cfg, &orders_path, true)
+        .await
+        .expect("object_detail with the row estimate");
+    assert!(counted.row_count.is_some(), "no row estimate");
 }
 
 /// run a SELECT against customers; first row email is ada@example.com.
@@ -595,6 +609,9 @@ async fn mysql_text_that_looks_like_json_stays_text() {
     if std::env::var("OTTO_DBV_E2E").is_err() {
         return;
     }
+    if mariadb().await {
+        return;
+    }
     let d = MysqlDriver::default();
     let cfg = cfg();
     let stmt = "SELECT v, CAST(v AS JSON) AS j FROM (\
@@ -781,6 +798,9 @@ async fn mysql_native_commands_and_dynamic_result_rows() {
 #[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]
 async fn mysql_cte_write_affected_rows() {
     if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    if mariadb().await {
         return;
     }
     let driver = MysqlDriver::default();
@@ -1225,6 +1245,9 @@ async fn mysql_text_collated_varbinary_decodes_as_text() {
     if std::env::var("OTTO_DBV_E2E").is_err() {
         return;
     }
+    if mariadb().await {
+        return;
+    }
     let d = MysqlDriver::default();
     let cfg = cfg();
     let res = d
@@ -1541,8 +1564,12 @@ async fn mysql_type_zoo_matches_server_text() {
         ("CAST('{\"a\": 1}' AS JSON)", "{\"a\":1}"),
     ];
     let d = MysqlDriver::default();
+    let maria = mariadb().await;
     let mut diffs = Vec::new();
     for e in exprs {
+        if maria && e.contains("AS JSON") {
+            continue;
+        }
         let res = d
             .run(
                 &cfg(),
