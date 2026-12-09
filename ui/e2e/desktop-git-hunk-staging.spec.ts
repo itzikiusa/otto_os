@@ -11,7 +11,7 @@ import { openPage } from './helpers';
 // The patch is rebuilt server-side from the daemon's own `git diff`, so these
 // assertions are about BYTES on disk and in the index, not about what the UI
 // drew: stage one of two hunks and the other must survive the commit; discard
-// one hunk and only that hunk's lines come back (with a backup stash); a CRLF
+// one hunk and only that hunk's lines come back (with a backup in Recovery); a CRLF
 // file staged by hunk must leave NO follow-up worktree diff — the classic
 // symptom of a patch rebuilt from a `\r`-stripping parser.
 //
@@ -121,7 +121,7 @@ test('stage one of two hunks → commit → the other hunk stays in WIP', async 
   expect(gitOut(dir, 'diff', '--', 'two.txt')).toContain('+LINE FIFTEEN');
 });
 
-test('discard one hunk restores only that hunk and keeps a backup stash', async ({ page }) => {
+test('discard one hunk restores only that hunk and keeps a backup in Recovery', async ({ page }) => {
   const name = 'e2e-hunk-discard-repo';
   const { dir, repoId } = await seedRepo(
     name,
@@ -132,7 +132,7 @@ test('discard one hunk restores only that hunk and keeps a backup stash', async 
 
   await panel.locator('.hunk-header').first().getByRole('button', { name: 'Discard hunk' }).click();
   const sheet = page.locator('.sheet');
-  await expect(sheet).toContainText('backup stash');
+  await expect(sheet).toContainText('backup is kept in Recovery');
   await sheet.getByRole('button', { name: 'Discard' }).click();
 
   // Only hunk 1 is reverted; hunk 2's change is untouched.
@@ -144,14 +144,15 @@ test('discard one hunk restores only that hunk and keeps a backup stash', async 
   expect(after).toContain('LINE FIFTEEN\n');
   expect(after).not.toContain('LINE TWO\n');
 
-  // The discarded bytes are recoverable from the listed backup stash.
+  // The discarded bytes are kept in Recovery, not the stash list (G-243).
   const { ctx, base } = await apiCtx();
-  const stashes = await (await ctx.get(`${base}/api/v1/repos/${repoId}/stashes`)).json();
+  const kept = await (await ctx.get(`${base}/api/v1/repos/${repoId}/reflog`)).json();
   expect(
-    (stashes as { message: string }[]).some((s) =>
-      s.message.includes('otto: backup before hunk discard'),
+    (kept as { kept?: boolean; subject: string }[]).some((e) =>
+      e.kept && e.subject.includes('before hunk discard'),
     ),
   ).toBe(true);
+  expect(await (await ctx.get(`${base}/api/v1/repos/${repoId}/stashes`)).json()).toEqual([]);
   await ctx.dispose();
 });
 
