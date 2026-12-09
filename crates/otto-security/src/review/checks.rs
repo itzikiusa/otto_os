@@ -19,6 +19,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use super::cases::Picks;
 use super::probes::alike;
 use super::profiles::{self, Role};
 use super::send::{SecurityClient, SendOutcome, SendRequest, Tamper};
@@ -87,26 +88,22 @@ fn ok(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
-/// Runs D3–D8 on `target` over `routes` (its discovered routes), as its
-/// primary and secondary profiles.
+/// Runs D3–D8 on `target` over `routes` (its discovered routes), as the
+/// accounts the person picked for it (`picks`), never another profile.
 pub async fn run(
     client: &SecurityClient,
     run_id: &str,
     target: &SecurityTarget,
+    picks: &Picks,
     routes: &[DiscoveredEndpoint],
 ) -> Result<ChecksReport> {
-    let all = profiles::list(&client.pool, &target.id).await?;
-    let role = |r: Role| {
-        all.iter()
-            .find(|p| p.spec.role == r)
-            .map(|p| p.spec.name.clone())
-    };
     let mut job = Job {
         client,
         run_id,
         target,
-        primary: role(Role::Primary),
+        primary: picks.primary.clone(),
         report: ChecksReport::default(),
+        refused: std::sync::Mutex::default(),
     };
     let base = Url::parse(&target.spec.base_url)
         .map(|u| u.path().to_string())
@@ -118,7 +115,6 @@ pub async fn run(
             return Ok(job.report);
         }
     };
-    job.report.ran.push("D3".into());
     let mut seen = Vec::new();
     let mut paths = HashSet::new();
     for ep in routes
@@ -140,10 +136,11 @@ pub async fn run(
             auth,
         });
     }
+    job.ran("D3");
     job.headers(&root, &seen).await;
     job.unauthenticated(&seen);
     job.methods(&seen).await;
-    match (job.primary.clone(), role(Role::Secondary)) {
+    match (job.primary.clone(), picks.secondary.clone()) {
         (Some(p), Some(s)) => job.cross_account(routes, &seen, &p, &s).await,
         _ => job.skip("D6: needs a primary and a secondary profile".into()),
     }
@@ -160,6 +157,8 @@ struct Job<'a> {
     target: &'a SecurityTarget,
     primary: Option<String>,
     report: ChecksReport,
+    /// Requests not sent since the last check closed, and the last reason.
+    refused: std::sync::Mutex<(u32, String)>,
 }
 
 impl Job<'_> {
@@ -185,11 +184,31 @@ impl Job<'_> {
             body: None,
             note: None,
         };
-        self.client.send_tampered(req, tamper).await
+        let sent = self.client.send_tampered(req, tamper).await;
+        if let Err(e) = &sent {
+            let mut refused = self.refused.lock().unwrap();
+            *refused = (refused.0 + 1, e.to_string());
+        }
+        sent
     }
 
     fn skip(&mut self, why: String) {
         self.report.skipped.push(why);
+    }
+
+    /// The Coverage line for `check`'s requests that were not sent (budget,
+    /// excluded path, a stopped target, …), so a partial check never reads as
+    /// complete.
+    fn tally(&mut self, check: &str) {
+        let (count, why) = std::mem::take(&mut *self.refused.lock().unwrap());
+        if count > 0 {
+            self.skip(format!("{check}: {count} request(s) not sent, last: {why}"));
+        }
+    }
+
+    fn ran(&mut self, check: &str) {
+        self.tally(check);
+        self.report.ran.push(check.into());
     }
 
     fn expected(&self, method: &str, status: u16) -> bool {
@@ -329,7 +348,7 @@ impl Job<'_> {
                 );
             }
         }
-        self.report.ran.push("D4".into());
+        self.ran("D4");
     }
 
     /// D5: a route answering 2xx without a credential, in a path group that
@@ -374,7 +393,7 @@ impl Job<'_> {
                 evidence,
             );
         }
-        self.report.ran.push("D5".into());
+        self.ran("D5");
     }
 
     /// D7: HEAD must answer like GET, and OPTIONS must not open a route GET
@@ -433,7 +452,7 @@ impl Job<'_> {
                 }
             }
         }
-        self.report.ran.push("D7".into());
+        self.ran("D7");
     }
 
     /// D6: IDs the primary's own (login-only) lists hold and the secondary's
@@ -469,6 +488,7 @@ impl Job<'_> {
         }
         templates.truncate(MAX_ID_ROUTES);
         if owned.is_empty() || templates.is_empty() {
+            self.tally("D6");
             self.skip("D6: no one-ID route or no ID only the primary owns".into());
             return;
         }
@@ -503,7 +523,7 @@ impl Job<'_> {
                 }
             }
         }
-        self.report.ran.push("D6".into());
+        self.ran("D6");
     }
 
     /// D8: the primary's token, signature stripped and as `alg: none`, on up
@@ -548,7 +568,7 @@ impl Job<'_> {
                 }
             }
         }
-        self.report.ran.push("D8".into());
+        self.ran("D8");
     }
 }
 
@@ -707,7 +727,8 @@ pub async fn nuclei(
 }
 
 /// D10: the ZAP baseline (or safe API scan) as the primary profile, its
-/// header passed through the environment.
+/// header passed through the environment, never requesting the target's
+/// excludes or any profile's logout paths, at the target's rate.
 #[allow(clippy::too_many_arguments)]
 pub async fn zap(
     scans: &SecurityScans,
@@ -720,7 +741,15 @@ pub async fn zap(
     cancel: &CancellationToken,
 ) -> Result<(EngineRun, Vec<Finding>)> {
     let (legacy, allowed) = engine_target(target)?;
-    let auth = primary_header(client, run_id, target).await?;
+    let mut excludes = target.spec.path_excludes.clone();
+    for profile in profiles::list(&client.pool, &target.id).await? {
+        excludes.extend(profile.spec.logout_paths);
+    }
+    let review = crate::zap::Review {
+        auth: primary_header(client, run_id, target).await?,
+        excludes,
+        rate: target.spec.rate_rps.ceil().max(1.0) as u32,
+    };
     let verify = |addrs: Vec<SocketAddr>| {
         let checked = inside(&allowed, &addrs);
         async move { checked }
@@ -733,7 +762,7 @@ pub async fn zap(
         settings,
         cancel,
         verify,
-        auth.as_ref(),
+        Some(&review),
     )
     .await
 }

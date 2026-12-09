@@ -4980,6 +4980,7 @@ dependencies = [
 name = "otto-security"
 version = "0.7.0"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
  "chrono-tz",
  "flate2",
