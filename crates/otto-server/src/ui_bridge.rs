@@ -913,14 +913,9 @@ pub fn calling_session(auth: &AuthContext) -> Option<&Id> {
         .or(auth.mcp_session_id.as_ref())
 }
 
-/// True iff `auth` is a person's own credential (not an agent session's, not
-/// an MCP-restricted one, not a share link) — the only kind allowed to act as
-/// "the UI" or to grant UI control.
+/// [`AuthContext::is_human`]: a person's own credential, a phone's included.
 pub fn is_human(auth: &AuthContext) -> bool {
-    auth.managed_session_id.is_none()
-        && auth.mcp_session_id.is_none()
-        && !auth.mcp_only
-        && !auth.is_scoped()
+    auth.is_human()
 }
 
 /// The calling session: a terminal session, or a Threads thread in the same

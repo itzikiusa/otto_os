@@ -768,6 +768,125 @@ mod tests {
     }
 
     #[test]
+    fn security_review_skill_ships_the_pentest_checklist_for_target_runs() {
+        let checklist = bundled_file("security-review", "references/pentest-checklist.md")
+            .expect("pentest checklist bundled");
+        // Every lane of the Security Review design, each with its live-testing limit.
+        let lanes: Vec<&str> = checklist.split("\n### L").skip(1).collect();
+        assert_eq!(lanes.len(), 6, "lanes L1-L6");
+        for (n, lane) in lanes.iter().enumerate() {
+            assert!(
+                lane.starts_with(&(n + 1).to_string()),
+                "lane order: L{lane}"
+            );
+            assert!(
+                lane.contains("Live testing allowed:"),
+                "L{lane} has no limit"
+            );
+        }
+        for item in [
+            "idor",
+            "broken_function_level_authorization",
+            "brand_id",
+            "mass_assignment",
+            "authentication_jwt",
+            "weak_password_detection",
+            "oauth",
+            "sql_injection",
+            "nosql_injection",
+            "query_language_injection",
+            "ssti",
+            "rce",
+            "argument_injection",
+            "header_injection",
+            "xss",
+            "xxe",
+            "prototype_pollution",
+            "ssrf",
+            "path_traversal_lfi_rfi",
+            "open_redirect",
+            "insecure_deserialization",
+            "insecure_file_uploads",
+            "semantic_confusion",
+            "information_disclosure",
+            "csrf",
+            "graphql",
+            "dependency_cve_scanning",
+            "business_logic",
+            "race_conditions",
+            "llm_prompt_injection",
+            "agentic_system_security",
+            "api_spec_testing",
+            "source_aware_discovery",
+            "Zip Slip",
+            "Host header",
+            "X-Forwarded-For",
+        ] {
+            assert!(checklist.contains(item), "checklist misses {item}");
+        }
+        // Provider independence: the authorization context and the declined-lane record.
+        assert!(checklist.contains("## 1. Authorization context"));
+        assert!(checklist.contains("declined:"));
+        let closure = bundled_file("security-review", "references/closure-and-severity.md")
+            .expect("closure reference bundled");
+        for state in [
+            "Confirmed",
+            "Ruled out",
+            "Open proof gap",
+            "questionable",
+            "dismissed",
+        ] {
+            assert!(closure.contains(state), "closure misses {state}");
+        }
+        let notice = bundled_file("security-review", "NOTICE").expect("NOTICE bundled");
+        assert!(notice.contains("usestrix/strix") && notice.contains("Apache License"));
+        // The upstream commit the checklist was checked against is pinned, and
+        // the checklist names the same commit.
+        let sha = notice
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Upstream commit: "))
+            .and_then(|l| l.split_whitespace().next())
+            .expect("NOTICE pins the upstream commit");
+        assert_eq!(sha.len(), 40, "{sha}");
+        assert!(checklist.contains(&sha[..12]), "checklist names {sha}");
+
+        // SKILL.md points at the checklist only for runs with targets.
+        let body = bundled_body("security-review").expect("body");
+        let cites: Vec<&str> = body
+            .lines()
+            .filter(|l| l.contains("pentest-checklist.md"))
+            .collect();
+        assert!(!cites.is_empty(), "SKILL.md never cites the checklist");
+        assert!(
+            cites.iter().all(|l| l.contains("with targets")),
+            "{cites:?}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("security-review");
+        assert!(copy_bundled_into("security-review", &dest).unwrap());
+        // Ratchet: the checklist adds no static-review finding (no missing
+        // citation, no dead path, no length or prohibition debt) beyond the
+        // skill's pre-existing debt listed here.
+        let debt = [
+            "NO_EVALS",
+            "NO_EXAMPLES",
+            "NO_WORKFLOW",
+            "RISKY_SCRIPT_PATTERN",
+            "MISSING_BOUNDARIES",
+            "NO_CONCRETE_IO_EXAMPLE",
+            "NO_README",
+        ];
+        let report = crate::review_static::static_review(&dest);
+        let new: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| !debt.contains(&f.code.as_str()))
+            .collect();
+        assert!(new.is_empty(), "new static-review findings: {new:?}");
+    }
+
+    #[test]
     fn bundled_development_commit_pr_skills_present() {
         let all = list_bundled();
         for name in ["commit-message", "pull-request", "d2-diagram"] {

@@ -640,6 +640,8 @@ impl Rig {
             title: "WF test · step · run abc123".into(),
             meta: json!({"source": "workflow", "run_id": "r1", "node_id": "n1"}),
             prompt: prompt.into(),
+            images: Vec::new(),
+            files: Vec::new(),
             continue_thread: None,
             handoff: None,
             read_only: false,

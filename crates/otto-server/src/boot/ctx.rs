@@ -123,6 +123,12 @@ impl ServerCtx {
             manager.clone(),
             &data_dir,
         );
+        flows.set_security_host(Arc::new(crate::modules::SecurityReviewHost {
+            pool: pool.clone(),
+            data_dir: data_dir.clone(),
+            ide: ide.clone(),
+            secrets: secrets.clone(),
+        }));
         let db_assist = crate::db_assist::new_registry(&data_dir);
         ServerCtx::new(ServerCtxInner {
             scratches_home,

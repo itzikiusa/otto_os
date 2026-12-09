@@ -49,6 +49,16 @@ const SECRET_TEMPLATE_HINTS: &[&str] = &[
     "leak",
 ];
 
+/// A Security Review run (D9): the target's pace and, when it has a profile,
+/// its credential header. The value goes into a 0600 `-secret-file` in the
+/// scratch dir (removed with it), never into argv.
+pub(crate) struct Review {
+    pub auth: Option<(String, String)>,
+    pub rate: u32,
+    /// The target's `max_concurrency`: caps Nuclei's `-concurrency`.
+    pub concurrency: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 struct TemplatesState {
     checked_at: String,
@@ -100,6 +110,38 @@ where
         cancel,
         verify_before_spawn,
         |raw, allow_local| async move { otto_netguard::resolve_checked_for(&raw, allow_local).await },
+        None,
+    )
+    .await
+}
+
+/// [`run_with_routes`] for a Security Review target, authenticated through a
+/// secret file and paced at the target's rate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_review<V, Fut>(
+    engine: &Engine,
+    target: &Target,
+    root: &Path,
+    extra_paths: &[String],
+    settings: &ScanSettings,
+    cancel: &CancellationToken,
+    verify_before_spawn: V,
+    review: &Review,
+) -> Result<(EngineRun, Vec<Finding>)>
+where
+    V: Fn(Vec<SocketAddr>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    run_with_resolver_and_routes(
+        engine,
+        target,
+        root,
+        extra_paths,
+        settings,
+        cancel,
+        verify_before_spawn,
+        |raw, allow_local| async move { otto_netguard::resolve_checked_for(&raw, allow_local).await },
+        Some(review),
     )
     .await
 }
@@ -129,6 +171,7 @@ where
         cancel,
         verify_before_spawn,
         resolve,
+        None,
     )
     .await
 }
@@ -143,6 +186,7 @@ async fn run_with_resolver_and_routes<V, Fut, R, RFut>(
     cancel: &CancellationToken,
     verify_before_spawn: V,
     resolve: R,
+    review: Option<&Review>,
 ) -> Result<(EngineRun, Vec<Finding>)>
 where
     V: Fn(Vec<SocketAddr>) -> Fut,
@@ -194,6 +238,10 @@ where
         return Err(cancelled());
     }
 
+    let secret_file = match review.and_then(|r| r.auth.as_ref()) {
+        Some((name, value)) => Some(write_secret_file(&output, &host, port, name, value).await?),
+        None => None,
+    };
     let proxy = PinnedTargetProxy::start(host, port, addrs, cancel.child_token()).await?;
     let targets_file = if !extra_paths.is_empty() {
         let origin = format!(
@@ -229,6 +277,8 @@ where
         &template_dirs,
         proxy.port(),
         settings,
+        review.map_or((RATE_LIMIT_PER_SEC, u32::MAX), |r| (r.rate, r.concurrency)),
+        secret_file.as_deref(),
     );
 
     let findings = Arc::new(Mutex::new(Vec::new()));
@@ -439,7 +489,46 @@ fn nuclei_args(
     proxy_port: u16,
     settings: &ScanSettings,
 ) -> Vec<String> {
-    nuclei_args_with_list(url, None, template_dirs, proxy_port, settings)
+    nuclei_args_with_list(
+        url,
+        None,
+        template_dirs,
+        proxy_port,
+        settings,
+        (RATE_LIMIT_PER_SEC, u32::MAX),
+        None,
+    )
+}
+
+/// Nuclei's static header auth for the target host (with and without its
+/// port), as a 0600 file. Shape and extension as nuclei v3.11.1 reads them
+/// (`pkg/authprovider/authx/file.go`: `.json` → JSON, `static[]` of
+/// `Secret { type, domains, headers: [{key, value}] }`, type compared
+/// case-insensitively with `Header`).
+async fn write_secret_file(
+    dir: &Path,
+    host: &str,
+    port: u16,
+    header: &str,
+    value: &str,
+) -> Result<PathBuf> {
+    let doc = serde_json::json!({"static": [{
+        "type": "header",
+        "domains": [host, format!("{host}:{port}")],
+        "headers": [{"key": header, "value": value}],
+    }]});
+    let path = dir.join("secrets.json");
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .await
+        .map_err(io_error)?;
+    file.write_all(doc.to_string().as_bytes())
+        .await
+        .map_err(io_error)?;
+    Ok(path)
 }
 
 fn nuclei_args_with_list(
@@ -448,8 +537,10 @@ fn nuclei_args_with_list(
     template_dirs: &[PathBuf],
     proxy_port: u16,
     settings: &ScanSettings,
+    (rate, max_concurrency): (u32, u32),
+    secret_file: Option<&Path>,
 ) -> Vec<String> {
-    let concurrency = u32::from(settings.parallelism).clamp(1, 2) * 4;
+    let concurrency = (u32::from(settings.parallelism).clamp(1, 2) * 4).min(max_concurrency.max(1));
     let mut args = if let Some(list) = targets_file {
         vec!["-l".into(), list.to_string_lossy().into_owned()]
     } else {
@@ -474,7 +565,7 @@ fn nuclei_args_with_list(
         "-silent".into(),
         "-jsonl".into(),
         "-rate-limit".into(),
-        RATE_LIMIT_PER_SEC.to_string(),
+        rate.to_string(),
         "-concurrency".into(),
         concurrency.to_string(),
         "-bulk-size".into(),
@@ -489,6 +580,9 @@ fn nuclei_args_with_list(
         format!("http://127.0.0.1:{proxy_port}"),
         "-proxy-internal".into(),
     ]);
+    if let Some(file) = secret_file {
+        args.extend(["-secret-file".into(), file.to_string_lossy().into_owned()]);
+    }
     args
 }
 
@@ -496,13 +590,13 @@ fn nuclei_args_with_list(
 /// connection to the single confirmed `(host, port)` and its `otto-netguard`
 /// vetted `SocketAddr` list. Any request for another host or port is refused
 /// with 403 Forbidden without ever dialing.
-struct PinnedTargetProxy {
+pub(crate) struct PinnedTargetProxy {
     port: u16,
     stop: CancellationToken,
 }
 
 impl PinnedTargetProxy {
-    async fn start(
+    pub(crate) async fn start(
         host: String,
         port: u16,
         addrs: Vec<SocketAddr>,
@@ -542,7 +636,7 @@ impl PinnedTargetProxy {
         })
     }
 
-    fn port(&self) -> u16 {
+    pub(crate) fn port(&self) -> u16 {
         self.port
     }
 }
@@ -946,7 +1040,7 @@ fn is_secret_template(template_id: &str, tags: &[String]) -> bool {
 fn _metrics_type_check(_: ScanMetrics) {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::EngineKind;
     use crate::store;
@@ -1019,7 +1113,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn setup_cached_nuclei(
+    pub(crate) fn setup_cached_nuclei(
         tools: &Path,
         script: &str,
         populate_allowlist: bool,
@@ -1040,7 +1134,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    async fn write_fresh_nuclei_markers(nuclei_dir: &Path) {
+    pub(crate) async fn write_fresh_nuclei_markers(nuclei_dir: &Path) {
         let stamp = store::now();
         write_json(
             &nuclei_dir.join("engine.json"),
@@ -1616,6 +1710,80 @@ printf '%s\n' '{{"template-id":"git-config","matched-at":"'"$TARGET"'/.git/confi
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn review_nuclei_takes_the_credential_from_a_secret_file_never_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let tools = root.join("tools");
+        let secret = "otto-review-secret-7a1c";
+        // Fails (no finding) when the value is in argv, the secret file lacks
+        // it, or the target's rate or concurrency cap is not passed.
+        let script = format!(
+            r#"#!/bin/sh
+for a in "$@"; do case "$a" in *{secret}*) exit 97 ;; esac; done
+TARGET=""; FILE=""; RATE=""; CONC=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -u) TARGET="$2"; shift 2 ;;
+    -secret-file) FILE="$2"; shift 2 ;;
+    -rate-limit) RATE="$2"; shift 2 ;;
+    -concurrency) CONC="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$FILE" ] || exit 96
+case "$(cat "$FILE")" in *'"key":"jwt-auth","value":"{secret}"'*) ;; *) exit 95 ;; esac
+[ "$RATE" = 3 ] || exit 94
+[ "$CONC" = 2 ] || exit 93
+printf '%s\n' '{{"template-id":"authed","matched-at":"'"$TARGET"'/","info":{{"name":"Authed","severity":"low","description":"d","tags":["exposure"]}}}}'
+"#
+        );
+        let (nuclei_dir, _) = setup_cached_nuclei(&tools, &script, true);
+        write_fresh_nuclei_markers(&nuclei_dir).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target {
+            run_config_id: "review-target".into(),
+            url: format!("http://{}/", listener.local_addr().unwrap()),
+            allow_public: false,
+            scheduled: false,
+            confirmed_at: store::now(),
+        };
+        let review = Review {
+            auth: Some(("jwt-auth".into(), secret.into())),
+            rate: 3,
+            concurrency: 2,
+        };
+        let engine = Engine::new(&tools, crate::engine::EngineKind::Nuclei);
+        let (_, findings) = run_review(
+            &engine,
+            &target,
+            &root,
+            &[],
+            &ScanSettings::default(),
+            &CancellationToken::new(),
+            |_| async { Ok(()) },
+            &review,
+        )
+        .await
+        .unwrap();
+        assert_eq!(findings.len(), 1, "the fake nuclei accepted its command");
+        // The secret file went with the scratch dir.
+        let mut stack = vec![nuclei_dir];
+        while let Some(path) = stack.pop() {
+            let mut entries = tokio::fs::read_dir(&path).await.unwrap();
+            while let Some(entry) = entries.next_entry().await.unwrap() {
+                let p = entry.path();
+                if entry.file_type().await.unwrap().is_dir() {
+                    stack.push(p);
+                } else if p.file_name().and_then(|n| n.to_str()) != Some("nuclei") {
+                    let text = tokio::fs::read_to_string(&p).await.unwrap_or_default();
+                    assert!(!text.contains(secret), "credential left at {}", p.display());
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn active_dast_failure_persists_failed_scan_status_and_error() {
         // OBS-1: active Nuclei failure must persist ScanStatus::Failed with an
         // operator-visible error message rather than Completed with error: None.
@@ -1791,6 +1959,107 @@ esac
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), cancelled().to_string());
+    }
+
+    #[tokio::test]
+    async fn review_secret_file_has_nucleis_authx_shape() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_secret_file(dir.path(), "api.example.test", 8443, "X-Otto", "v1")
+            .await
+            .unwrap();
+        // nuclei v3.11.1 `GetAuthDataFromFile`: `.json` is parsed as JSON.
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("json"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            doc,
+            serde_json::json!({"static": [{
+                "type": "header",
+                "domains": ["api.example.test", "api.example.test:8443"],
+                "headers": [{"key": "X-Otto", "value": "v1"}],
+            }]})
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "downloads the real Nuclei binary and templates, then runs against a local throwaway HTTP server"]
+    async fn live_nuclei_sends_the_review_header_from_the_secret_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let carried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (c, t) = (carried.clone(), total.clone());
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (c, t) = (c.clone(), t.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    // Nuclei also opens and closes bare connections: no request.
+                    let Ok(n @ 1..) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if req.contains("\r\nx-otto-review: live-nuclei-secret\r\n") {
+                        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let engine = Engine::new(&root.join("tools"), EngineKind::Nuclei);
+        let target = Target {
+            run_config_id: "live-review".into(),
+            url: format!("http://{addr}"),
+            allow_public: false,
+            scheduled: false,
+            confirmed_at: store::now(),
+        };
+        let review = Review {
+            auth: Some(("X-Otto-Review".into(), "live-nuclei-secret".into())),
+            rate: 20,
+            concurrency: 4,
+        };
+        let settings = ScanSettings {
+            parallelism: 1,
+            memory_mib: 1024,
+            timeout_secs: 180,
+            ..Default::default()
+        };
+        let result = run_review(
+            &engine,
+            &target,
+            &root,
+            &[],
+            &settings,
+            &CancellationToken::new(),
+            |_| async { Ok(()) },
+            &review,
+        )
+        .await;
+        server.abort();
+        let (carried, total) = (
+            carried.load(std::sync::atomic::Ordering::SeqCst),
+            total.load(std::sync::atomic::Ordering::SeqCst),
+        );
+        println!(
+            "nuclei: {total} requests, {carried} with the header; {:?}",
+            result.as_ref().map(|r| r.1.len())
+        );
+        // The run may end at the scan time limit; the header is the point.
+        assert!(total > 0, "nuclei sent nothing");
+        assert_eq!(
+            carried, total,
+            "a request went out without the secret-file header"
+        );
     }
 
     #[cfg(target_os = "macos")]

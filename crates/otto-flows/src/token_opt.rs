@@ -211,7 +211,10 @@ fn digest_path(path: &str) -> bool {
             .any(|part| matches!(part, "node_modules" | "target" | ".git" | "vendor"))
 }
 
-const DIGEST_MAX_BYTES: usize = 32 * 1024;
+/// The digest carries what an agent cannot cheaply look up itself: branch,
+/// status, manifests and the folders two levels deep. Every agent can list
+/// files, so the file list itself is not sent.
+const DIGEST_MAX_BYTES: usize = 8 * 1024;
 
 // Bound the JSON string on the wire, including quoting and escaping paths.
 fn digest_text(text: &str, limit: usize) -> &str {
@@ -230,7 +233,7 @@ fn digest_text(text: &str, limit: usize) -> &str {
 }
 
 pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Result<Value> {
-    let mut digest = json!({"cwd":digest_text(cwd, 768), "branch":null, "repo_tree":[], "dirs":[], "manifests":[]});
+    let mut digest = json!({"cwd":digest_text(cwd, 768), "branch":null, "dirs":[], "manifests":[]});
     if let Some(root) = git_cwd {
         // Paths relative to the flow folder, as agents and task ownership see them.
         let path = Path::new(cwd);
@@ -284,20 +287,15 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
         {
             push_digest(&mut digest, "manifests", path);
         }
-        // A directory-level tree (three levels deep) before the file list.
+        // A directory-level tree, two levels deep.
         let mut dirs = std::collections::BTreeMap::<&str, usize>::new();
         for path in &paths {
-            for (end, _) in path.match_indices('/').take(3) {
+            for (end, _) in path.match_indices('/').take(2) {
                 *dirs.entry(&path[..end]).or_default() += 1;
             }
         }
         for (dir, files) in dirs {
             if !push_digest(&mut digest, "dirs", &format!("{dir}/ ({files} files)")) {
-                break;
-            }
-        }
-        for path in paths {
-            if !push_digest(&mut digest, "repo_tree", path) {
                 break;
             }
         }
@@ -320,8 +318,10 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
             }
         }
         names.sort_unstable();
+        // The folder's own entries; a task's digest leaves them out.
+        digest["entries"] = json!([]);
         for name in names {
-            push_digest(&mut digest, "repo_tree", &name);
+            push_digest(&mut digest, "entries", &name);
         }
     }
     Ok(digest)
@@ -329,14 +329,14 @@ pub(crate) async fn build_context_digest(cwd: &str, git_cwd: Option<&str>) -> Re
 
 /// The digest of a folder holding several repositories (`(folder, root)`):
 /// its own entries, then each repository's manifests and folders as paths
-/// from the flow folder, and `repos` with each one's branch.
+/// from the flow folder, and `repos` with each one's root and branch.
 pub(crate) async fn build_multi_digest(cwd: &str, repos: &[(&str, &str)]) -> Result<Value> {
     let mut digest = build_context_digest(cwd, None).await?;
     let mut listed = Vec::new();
     for (rel, root) in repos {
         let folder = Path::new(cwd).join(rel);
         let one = build_context_digest(&folder.to_string_lossy(), Some(root)).await?;
-        listed.push(json!({"folder": rel, "branch": one["branch"]}));
+        listed.push(json!({"folder": rel, "root": root, "branch": one["branch"]}));
         for field in ["manifests", "dirs"] {
             for item in one[field]
                 .as_array()
@@ -370,6 +370,83 @@ pub(crate) fn task_digest(digest: &Value) -> String {
         .map(|manifest| digest_text(manifest, 100))
         .collect();
     json!({"branch":digest["branch"], "manifests":manifests, "dirs":digest["dirs"]}).to_string()
+}
+
+/// A run's context folder inside the agent's working directory.
+pub(crate) fn context_dir(cwd: &Path, run: &str) -> std::path::PathBuf {
+    cwd.join(".otto").join("context").join(run)
+}
+
+/// [`context_dir`] when none of `.otto`, `.otto/context` and the run's folder
+/// is a link: a checkout could plant one to send the writes, or the cleanup's
+/// removal, elsewhere.
+pub(crate) async fn own_context_dir(cwd: &Path, run: &str) -> Option<std::path::PathBuf> {
+    let dir = context_dir(cwd, run);
+    for path in [
+        cwd.join(".otto"),
+        cwd.join(".otto").join("context"),
+        dir.clone(),
+    ] {
+        if tokio::fs::symlink_metadata(&path)
+            .await
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+/// Hand `items` to an agent whole, as a JSON file in the run's context folder
+/// inside the agent's working directory `cwd` (`.otto/context/<run>/<name>`):
+/// every provider can read its own workspace, while some (agy) refuse paths
+/// outside it. The folder ignores itself (a `*` .gitignore), so no status,
+/// diff, commit or review picks it up; it goes when the run's worktrees do.
+/// Returns the prompt text: the path and one `key. title` line per item,
+/// instead of inlining a list a prompt budget would cut.
+pub(crate) async fn context_file(
+    cwd: &Path,
+    run: &str,
+    name: &str,
+    items: &[Value],
+    key: &str,
+) -> Result<String> {
+    let internal = |e: std::io::Error| Error::Internal(format!("flow context file: {e}"));
+    let dir = own_context_dir(cwd, run).await.ok_or_else(|| {
+        Error::Internal(format!(
+            "flow context file: {} holds a link",
+            cwd.join(".otto").display()
+        ))
+    })?;
+    tokio::fs::create_dir_all(&dir).await.map_err(internal)?;
+    let path = dir.join(name);
+    // One field per line: line-based file readers never cut an item.
+    let body = serde_json::to_string_pretty(items)?;
+    for (file, body) in [
+        (dir.join(".gitignore"), "*\n".to_string()),
+        (path.clone(), body),
+    ] {
+        // Replace, never follow, a link left in the folder.
+        let _ = tokio::fs::remove_file(&file).await;
+        tokio::fs::write(&file, body).await.map_err(internal)?;
+    }
+    let index: String = items
+        .iter()
+        .map(|item| {
+            let id = item[key]
+                .as_str()
+                .map_or_else(|| item[key].to_string(), str::to_string);
+            format!(
+                "\n{id}. {}",
+                clip(item["title"].as_str().unwrap_or_default(), 120)
+            )
+        })
+        .collect();
+    Ok(format!(
+        "{} item(s); read the whole file {} (a JSON array, every field) before answering. Index:{index}",
+        items.len(),
+        path.display()
+    ))
 }
 
 /// A worker's brief: the whole request, its task with the blueprint's
@@ -1055,6 +1132,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&listed), "notes.md\n");
+    }
+
+    /// Every provider reads the context files in its own workspace, and Git
+    /// never sees them: not in status, not in a snapshot (so no diff or PR).
+    #[tokio::test]
+    async fn context_files_sit_in_the_agents_folder_ignored_by_git() {
+        let cwd = tempfile::tempdir().unwrap();
+        git(cwd.path(), &["init", "-q"]).await.unwrap();
+        std::fs::write(cwd.path().join("notes.md"), "small").unwrap();
+        let items = [json!({"id": "c1", "title": "One", "detail": "d"})];
+        let prompt = context_file(cwd.path(), "run1", "checks.json", &items, "id")
+            .await
+            .unwrap();
+        let path = context_dir(cwd.path(), "run1").join("checks.json");
+        assert!(prompt.contains(&format!("read the whole file {} (", path.display())));
+        assert!(path.starts_with(cwd.path()) && prompt.contains("\nc1. One"));
+        let written: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written, items);
+        let status = git(
+            cwd.path(),
+            &["status", "--porcelain", "--untracked-files=all"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&status), "?? notes.md\n");
+        let snap = tree(cwd.path()).await.unwrap();
+        let listed = git(cwd.path(), &["ls-tree", "--name-only", "-r", &snap])
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&listed), "notes.md\n");
+        // A checkout's `.otto` link would send the writes outside it.
+        let other = tempfile::tempdir().unwrap();
+        let linked = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(), linked.path().join(".otto")).unwrap();
+        assert!(
+            context_file(linked.path(), "run1", "checks.json", &items, "id")
+                .await
+                .is_err()
+        );
+        assert!(
+            !other.path().join("context").exists(),
+            "no folder made through the link"
+        );
+        // Nor removed through one by the cleanup, at any depth.
+        assert!(own_context_dir(linked.path(), "run1").await.is_none());
+        let deeper = tempfile::tempdir().unwrap();
+        std::fs::create_dir(deeper.path().join(".otto")).unwrap();
+        std::os::unix::fs::symlink(other.path(), deeper.path().join(".otto/context")).unwrap();
+        assert!(own_context_dir(deeper.path(), "run1").await.is_none());
+        assert!(own_context_dir(cwd.path(), "run1").await.is_some());
     }
 
     #[tokio::test]

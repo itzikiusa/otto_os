@@ -2,10 +2,15 @@
   // The picked preset's one-glance launch config: who runs it, what it will
   // do, skills, links (pprof / OTel / trace URLs stand out for Performance
   // Optimization), the four knobs people change most, Edit preset and Launch.
-  import type { FlowPreset, FlowRoleAssignment } from '../../../lib/api/types';
+  // Security Review adds its set-up (targets, accounts, scope) as one button.
+  import type { FlowPreset, FlowRoleAssignment, SecurityRunConfig } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
+  import LazyMount from '../../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import { ws } from '../../../lib/stores/workspace.svelte';
   import { clampInt, presetIcon, presetSummary, shortcutLabel, type QuickConfig } from './flowModel';
   import { roleLabel } from './flowProviders';
+  import { SECURITY_PRESET_ID, setupSummary } from './securityReview';
 
   interface Props {
     preset: FlowPreset;
@@ -21,6 +26,15 @@
   let { preset, quick = $bindable(), busy, viaShortcut, onpick, onedit, onclear, onlaunch }: Props = $props();
 
   let optionsOpen = $state(false);
+  const SecuritySetup = lazyComponent(() => import('./SecurityReviewSetup.svelte'));
+  let setupOpen = $state(false);
+  const security = $derived(preset.id === SECURITY_PRESET_ID);
+  /** The wizard's confirmed set-up: kept on the strip, then launched. */
+  function startReview(cfg: SecurityRunConfig): void {
+    quick.security = cfg;
+    setupOpen = false;
+    onlaunch();
+  }
   const c = $derived(preset.config);
   const perf = $derived(c.capture_before_after || preset.category === 'performance');
   const summary = $derived(presetSummary({ ...c, ...quick, skills: c.skills }));
@@ -67,6 +81,24 @@
     </button>
     <button type="button" class="icon-btn" aria-label="Clear flow preset" title="Clear flow preset" onclick={onclear}><Icon name="x" size={12} /></button>
   </header>
+  {#if security}
+    <div class="fqc-sec" data-testid="flow-security-setup">
+      <Icon name="shield" size={13} />
+      <span class="fqc-sum ellipsis" data-testid="flow-security-summary">{setupSummary(quick.security)}</span>
+      <button type="button" class="btn small" disabled={busy} onclick={() => (setupOpen = true)} data-testid="flow-security-open">
+        {quick.security ? 'Edit set-up' : 'Set up review'}
+      </button>
+    </div>
+  {/if}
+  {#if setupOpen && ws.currentId}
+    <LazyMount
+      lazy={SecuritySetup}
+      what="security review set-up"
+      quiet
+      onerror={() => (setupOpen = false)}
+      props={{ workspaceId: ws.currentId, value: quick.security ?? null, onclose: () => (setupOpen = false), onstart: startReview }}
+    />
+  {/if}
   {#if optionsOpen}
     <div class="fqc-more">
       <div class="fqc-models-row">
@@ -157,6 +189,17 @@
   }
   .fqc-grow {
     flex: 1;
+  }
+  .fqc-sec {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+  .fqc-sec :global(svg) {
+    color: var(--accent-text);
+    flex: none;
   }
   .fqc-more {
     display: flex;

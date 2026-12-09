@@ -221,6 +221,47 @@ where
     V: Fn(Vec<SocketAddr>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
+    run_authenticated(
+        toolchains,
+        target,
+        root,
+        openapi_spec,
+        settings,
+        cancel,
+        verify_before_spawn,
+        None,
+    )
+    .await
+}
+
+/// A Security Review ZAP run (D10): the primary profile's header, the
+/// target's path globs ZAP must never request (excludes + logout paths) and
+/// its pace.
+pub(crate) struct Review {
+    pub auth: Option<(String, String)>,
+    pub excludes: Vec<String>,
+    pub rate: u32,
+}
+
+/// [`run`] for a Security Review: the credential header goes to ZAP as
+/// `ZAP_AUTH_HEADER*` environment variables (never argv), the excludes as
+/// ZAP global exclusions and the rate as a ZAP rate-limit rule; local ZAP
+/// also dials through the pinned proxy, in a throwaway home.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_authenticated<V, Fut>(
+    toolchains: &Path,
+    target: &Target,
+    root: &Path,
+    openapi_spec: Option<&Value>,
+    settings: &ScanSettings,
+    cancel: &CancellationToken,
+    verify_before_spawn: V,
+    review: Option<&Review>,
+) -> Result<(EngineRun, Vec<Finding>)>
+where
+    V: Fn(Vec<SocketAddr>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     let (url, public) = passive::parse_url(&target.url)?;
     if public != target.allow_public {
         return Err(Error::Forbidden("Confirm the audit target again.".into()));
@@ -238,7 +279,7 @@ where
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
-    verify_before_spawn(addrs).await?;
+    verify_before_spawn(addrs.clone()).await?;
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
@@ -246,15 +287,25 @@ where
     let start = Instant::now();
     let scratch = tempfile::tempdir().map_err(io_error)?;
     let report_path = scratch.path().join(ZAP_REPORT_FILENAME);
+    let auth = review.and_then(|r| r.auth.as_ref());
     let timeout = Duration::from_secs(u64::from(settings.timeout_secs).max(180));
 
     let version_label = match backend {
         ZapBackend::Docker => {
+            // The site is the host ZAP sees (`host.docker.internal` for loopback).
+            let launch = Launch {
+                env: auth_env(&docker_target_url(&url), auth),
+                add_hosts: docker_pins(&url, &addrs),
+                zap_args: review.map_or_else(Vec::new, |r| {
+                    review_config(r, docker_target_url(&url).host_str().unwrap_or_default())
+                }),
+            };
             run_via_docker(
                 toolchains,
                 &url,
                 scratch.path(),
                 openapi_spec,
+                &launch,
                 timeout,
                 cancel,
             )
@@ -262,15 +313,49 @@ where
             format!("Docker ({ZAP_DOCKER_IMAGE})")
         }
         ZapBackend::Local(zap_bin) => {
+            // A local JVM resolves the host itself: a review run dials through
+            // the pinned proxy instead, from a throwaway ZAP home so none of
+            // this lands in the person's own ZAP settings.
+            let mut proxy = None;
+            let mut zap_args = Vec::new();
+            if let Some(r) = review {
+                let host = url.host_str().unwrap_or_default().to_owned();
+                let port = url.port_or_known_default().unwrap_or(80);
+                let pinned = crate::dast::PinnedTargetProxy::start(
+                    host.clone(),
+                    port,
+                    addrs,
+                    cancel.child_token(),
+                )
+                .await?;
+                zap_args = review_config(r, &host);
+                for kv in [
+                    "network.connection.httpProxy.enabled=true".to_owned(),
+                    "network.connection.httpProxy.host=127.0.0.1".to_owned(),
+                    format!("network.connection.httpProxy.port={}", pinned.port()),
+                ] {
+                    zap_args.extend(["-config".to_owned(), kv]);
+                }
+                let home = scratch.path().join("zap-home");
+                zap_args.extend(["-dir".to_owned(), home.to_string_lossy().into_owned()]);
+                proxy = Some(pinned);
+            }
+            let launch = Launch {
+                env: auth_env(&url, auth),
+                add_hosts: Vec::new(),
+                zap_args,
+            };
             run_via_local_zap(
                 &zap_bin,
                 &url,
                 scratch.path(),
                 openapi_spec,
+                &launch,
                 timeout,
                 cancel,
             )
             .await?;
+            drop(proxy);
             "local zap.sh".into()
         }
     };
@@ -305,6 +390,145 @@ where
         },
         findings,
     ))
+}
+
+type Env = Vec<(&'static str, String)>;
+
+/// How one ZAP process starts: its environment, Docker `--add-host` pins and
+/// extra ZAP arguments (Docker hands those over through `-z`).
+struct Launch {
+    env: Env,
+    add_hosts: Vec<String>,
+    zap_args: Vec<String>,
+}
+
+/// `--add-host` pins for a host name, so the container dials the addresses
+/// the confirmation checked instead of resolving the name itself (loopback →
+/// the Docker host). None for an IP literal or `localhost` (rewritten to
+/// `host.docker.internal`).
+fn docker_pins(url: &Url, addrs: &[SocketAddr]) -> Vec<String> {
+    let host = url.host_str().unwrap_or_default();
+    if host.starts_with('[')
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || docker_target_url(url).host_str() != Some(host)
+    {
+        return Vec::new();
+    }
+    let mut pins: Vec<String> = addrs
+        .iter()
+        .map(|a| match a.ip() {
+            ip if ip.is_loopback() => format!("--add-host={host}:host-gateway"),
+            ip => format!("--add-host={host}:{ip}"),
+        })
+        .collect();
+    pins.dedup();
+    pins
+}
+
+/// ZAP `-config` pairs for a review: each exclude glob as an enabled global
+/// exclusion (ZAP sends nothing that matches) and one rate-limit rule on
+/// `host` at the target's pace (keys: zap-extensions network add-on,
+/// `GlobalExclusionsOptions` / `RateLimitOptions`).
+fn review_config(review: &Review, host: &str) -> Vec<String> {
+    let mut pairs = Vec::new();
+    for (i, glob) in review.excludes.iter().enumerate() {
+        let key = format!("network.globalExclusions.exclusions.exclusion({i})");
+        pairs.push(format!("{key}.name=otto-exclude-{i}"));
+        pairs.push(format!("{key}.value={}", glob_regex(glob)));
+        pairs.push(format!("{key}.enabled=true"));
+    }
+    let rule = "network.ratelimit.rules.rule(0)";
+    pairs.extend([
+        format!("{rule}.description=otto-review"),
+        format!("{rule}.enabled=true"),
+        format!("{rule}.matchStr={host}"),
+        format!("{rule}.regex=false"),
+        format!("{rule}.reqsPerSec={}", review.rate.max(1)),
+        format!("{rule}.groupBy=RULE"),
+    ]);
+    pairs
+        .into_iter()
+        .flat_map(|kv| ["-config".to_owned(), kv])
+        .collect()
+}
+
+/// A target path glob (case-insensitive, `*` crosses `/`) as a Java regex
+/// over a whole request URL on any origin, query allowed.
+fn glob_regex(glob: &str) -> String {
+    let mut re = String::from("(?i)^https?://[^/]+");
+    let mut braces = 0;
+    let mut chars = glob.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => re.push_str(".*"),
+            '?' => re.push('.'),
+            '[' if chars.peek() == Some(&'!') => {
+                chars.next();
+                re.push_str("[^");
+            }
+            '[' | ']' => re.push(c),
+            '{' => {
+                braces += 1;
+                re.push_str("(?:");
+            }
+            '}' if braces > 0 => {
+                braces -= 1;
+                re.push(')');
+            }
+            ',' if braces > 0 => re.push('|'),
+            ' ' => re.push_str("\\x20"),
+            c if c.is_alphanumeric() || !c.is_ascii() || c == '/' => re.push(c),
+            c => {
+                re.push('\\');
+                re.push(c);
+            }
+        }
+    }
+    re.push_str("(?:[?#].*)?$");
+    re
+}
+
+/// `args` as one POSIX-shell string (`zap-baseline.py -z` splits it with
+/// `shlex`).
+fn shell_words(args: &[String]) -> String {
+    args.iter()
+        .map(|a| format!("'{}'", a.replace('\'', "'\"'\"'")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// ZAP's header-auth variables for `url`'s host (empty without `auth`).
+fn auth_env(url: &Url, auth: Option<&(String, String)>) -> Env {
+    auth.map(|(name, value)| {
+        vec![
+            ("ZAP_AUTH_HEADER", name.clone()),
+            ("ZAP_AUTH_HEADER_VALUE", value.clone()),
+            (
+                "ZAP_AUTH_HEADER_SITE",
+                url.host_str().unwrap_or_default().into(),
+            ),
+        ]
+    })
+    .unwrap_or_default()
+}
+
+/// `docker run` up to the image: each variable of `env` by name only
+/// (`-e NAME`), so Docker copies the value from its own environment.
+fn docker_args(container_name: &str, mount: String, launch: &Launch) -> Vec<String> {
+    let mut args = vec![
+        "run".to_owned(),
+        "--rm".to_owned(),
+        "--name".to_owned(),
+        container_name.to_owned(),
+        "--add-host=host.docker.internal:host-gateway".to_owned(),
+    ];
+    args.extend(launch.add_hosts.iter().cloned());
+    args.extend(["-v".to_owned(), mount]);
+    for (name, _) in &launch.env {
+        args.extend(["-e".to_owned(), (*name).to_owned()]);
+    }
+    args.push(ZAP_DOCKER_IMAGE.to_owned());
+    args
 }
 
 /// Rewrite `localhost` / `127.0.0.1` / `[::1]` to `host.docker.internal` so
@@ -387,6 +611,7 @@ async fn run_via_docker(
     url: &Url,
     scratch: &Path,
     openapi_spec: Option<&Value>,
+    launch: &Launch,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<()> {
@@ -419,16 +644,7 @@ async fn run_via_docker(
         };
 
     let mount = format!("{}:/zap/wrk:rw", scratch.to_string_lossy());
-    let mut args = vec![
-        "run".to_owned(),
-        "--rm".to_owned(),
-        "--name".to_owned(),
-        container_name.clone(),
-        "--add-host=host.docker.internal:host-gateway".to_owned(),
-        "-v".to_owned(),
-        mount,
-        ZAP_DOCKER_IMAGE.to_owned(),
-    ];
+    let mut args = docker_args(&container_name, mount, launch);
     if use_api_scan {
         // `-S`: Safe mode — passive OWASP API audit only, NO active attack payloads.
         // `-I`: Do not return failure exit code on warnings.
@@ -456,9 +672,13 @@ async fn run_via_docker(
             "2".to_owned(),
         ]);
     }
+    if !launch.zap_args.is_empty() {
+        args.extend(["-z".to_owned(), shell_words(&launch.zap_args)]);
+    }
 
     let child = Command::new(&docker)
         .args(&args)
+        .envs(launch.env.iter().map(|(k, v)| (*k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -507,6 +727,7 @@ async fn run_via_local_zap(
     url: &Url,
     scratch: &Path,
     openapi_spec: Option<&Value>,
+    launch: &Launch,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<()> {
@@ -546,6 +767,8 @@ async fn run_via_local_zap(
 
     let child = Command::new(zap_bin)
         .args(["-cmd", "-autorun", &plan_path.to_string_lossy()])
+        .args(&launch.zap_args)
+        .envs(launch.env.iter().map(|(k, v)| (*k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -755,6 +978,216 @@ pub(crate) fn parse_zap_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_auth_reaches_zap_through_the_environment_never_argv() {
+        let url = Url::parse("https://cbo2gw.example.com/").unwrap();
+        let auth = ("jwt-auth".to_string(), "otto-zap-secret-51".to_string());
+        let env = auth_env(&url, Some(&auth));
+        let launch = Launch {
+            env: env.clone(),
+            add_hosts: Vec::new(),
+            zap_args: Vec::new(),
+        };
+        let args = docker_args("otto-zap-x", "/tmp/s:/zap/wrk:rw".into(), &launch);
+        assert!(
+            !args.iter().any(|a| a.contains("otto-zap-secret-51")),
+            "{args:?}"
+        );
+        for name in [
+            "ZAP_AUTH_HEADER",
+            "ZAP_AUTH_HEADER_VALUE",
+            "ZAP_AUTH_HEADER_SITE",
+        ] {
+            assert!(
+                args.windows(2).any(|w| w[0] == "-e" && w[1] == name),
+                "{name}"
+            );
+        }
+        assert_eq!(args.last().map(String::as_str), Some(ZAP_DOCKER_IMAGE));
+        let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("ZAP_AUTH_HEADER_VALUE"), Some("otto-zap-secret-51"));
+        assert_eq!(get("ZAP_AUTH_HEADER"), Some("jwt-auth"));
+        assert_eq!(get("ZAP_AUTH_HEADER_SITE"), Some("cbo2gw.example.com"));
+        assert!(auth_env(&url, None).is_empty());
+    }
+
+    #[test]
+    fn docker_zap_dials_the_confirmed_addresses_never_its_own_lookup() {
+        let addrs: Vec<SocketAddr> = vec![
+            "203.0.113.7:443".parse().unwrap(),
+            "[2001:db8::5]:443".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+        ];
+        let url = Url::parse("https://api.example.test/v1").unwrap();
+        let launch = Launch {
+            env: Vec::new(),
+            add_hosts: docker_pins(&url, &addrs),
+            zap_args: Vec::new(),
+        };
+        let args = docker_args("otto-zap-x", "/tmp/s:/zap/wrk:rw".into(), &launch);
+        let image = args.iter().position(|a| a == ZAP_DOCKER_IMAGE).unwrap();
+        let pins: Vec<&str> = args[..image]
+            .iter()
+            .filter(|a| a.starts_with("--add-host=api.example.test:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            pins,
+            [
+                "--add-host=api.example.test:203.0.113.7",
+                "--add-host=api.example.test:2001:db8::5",
+                "--add-host=api.example.test:host-gateway",
+            ]
+        );
+        // Nothing to resolve: an IP literal, or localhost (rewritten).
+        for raw in [
+            "https://203.0.113.7/",
+            "http://[::1]:8080/",
+            "http://localhost:8080/",
+        ] {
+            assert!(
+                docker_pins(&Url::parse(raw).unwrap(), &addrs).is_empty(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_zap_never_requests_excludes_or_logout_paths_and_keeps_the_pace() {
+        let review = Review {
+            auth: None,
+            excludes: vec!["*/logout*".into(), "/api/{a,b}/x?y".into(), "/a b".into()],
+            rate: 3,
+        };
+        let args = review_config(&review, "host.docker.internal");
+        assert!(args.chunks(2).all(|p| p[0] == "-config"), "{args:?}");
+        let pairs: Vec<&str> = args.chunks(2).map(|p| p[1].as_str()).collect();
+        let base = "network.globalExclusions.exclusions.exclusion";
+        assert_eq!(
+            &pairs[..6],
+            [
+                format!("{base}(0).name=otto-exclude-0"),
+                format!("{base}(0).value=(?i)^https?://[^/]+.*/logout.*(?:[?#].*)?$"),
+                format!("{base}(0).enabled=true"),
+                format!("{base}(1).name=otto-exclude-1"),
+                format!("{base}(1).value=(?i)^https?://[^/]+/api/(?:a|b)/x.y(?:[?#].*)?$"),
+                format!("{base}(1).enabled=true"),
+            ]
+        );
+        assert_eq!(
+            pairs[7],
+            format!("{base}(2).value=(?i)^https?://[^/]+/a\\x20b(?:[?#].*)?$")
+        );
+        assert_eq!(
+            &pairs[9..],
+            [
+                "network.ratelimit.rules.rule(0).description=otto-review",
+                "network.ratelimit.rules.rule(0).enabled=true",
+                "network.ratelimit.rules.rule(0).matchStr=host.docker.internal",
+                "network.ratelimit.rules.rule(0).regex=false",
+                "network.ratelimit.rules.rule(0).reqsPerSec=3",
+                "network.ratelimit.rules.rule(0).groupBy=RULE",
+            ]
+        );
+        // `-z` is shlex-split by zap-baseline.py: one word per argument, with
+        // the regex backslashes kept.
+        let words = shell_words(&["-config".into(), "k=a\\x20'b".into()]);
+        assert_eq!(words, r#"'-config' 'k=a\x20'"'"'b'"#);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "runs the real ZAP Docker image against a local throwaway HTTP server"]
+    async fn live_docker_zap_skips_excluded_paths_and_keeps_the_rate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::<(Instant, String)>::new()));
+        let log = seen.clone();
+        let authed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let auth_log = authed.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let log = log.clone();
+                let auth_log = auth_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    if req
+                        .to_ascii_lowercase()
+                        .contains("\r\nx-otto-review: live-zap-secret\r\n")
+                    {
+                        auth_log.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    log.lock().unwrap().push((Instant::now(), path));
+                    let body = "<html><body><a href=\"/ok\">ok</a> <a href=\"/api/logout\">out</a> <a href=\"/account/delete\">del</a> <a href=\"/more?x=1\">more</a></body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let target = Target {
+            run_config_id: "live-zap".into(),
+            url: format!("http://{addr}/"),
+            allow_public: false,
+            scheduled: false,
+            confirmed_at: now(),
+        };
+        let review = Review {
+            auth: Some(("x-otto-review".into(), "live-zap-secret".into())),
+            excludes: vec!["*/delete*".into(), "/api/logout".into()],
+            rate: 2,
+        };
+        let result = run_authenticated(
+            &dir.path().join("tools"),
+            &target,
+            dir.path(),
+            None,
+            &ScanSettings::default(),
+            &CancellationToken::new(),
+            |_| async { Ok(()) },
+            Some(&review),
+        )
+        .await;
+        server.abort();
+        let seen = seen.lock().unwrap().clone();
+        let paths: Vec<&str> = seen.iter().map(|(_, p)| p.as_str()).collect();
+        println!("ZAP result ok={} requests={paths:?}", result.is_ok());
+        assert!(
+            paths.contains(&"/ok"),
+            "ZAP never crawled: {paths:?} {result:?}"
+        );
+        assert_eq!(
+            authed.load(std::sync::atomic::Ordering::SeqCst),
+            paths.len(),
+            "a request went out without the review header: {paths:?}"
+        );
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.contains("logout") || p.contains("delete")),
+            "an excluded path was requested: {paths:?}"
+        );
+        for (i, (at, _)) in seen.iter().enumerate() {
+            let in_window = seen[i..]
+                .iter()
+                .take_while(|(t, _)| t.duration_since(*at) < Duration::from_secs(1))
+                .count();
+            assert!(
+                in_window <= 3,
+                "more than the rate within a second: {paths:?}"
+            );
+        }
+    }
 
     #[test]
     fn maps_localhost_to_host_docker_internal_for_docker_zap() {

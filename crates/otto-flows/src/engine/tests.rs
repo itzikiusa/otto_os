@@ -34,17 +34,44 @@ struct MockFlowExecutor {
 
 /// The ids of the checks a verifier turn was asked to verify.
 fn verifier_ids(prompt: &str) -> Vec<String> {
-    let Some(at) = prompt.find("Checks: [") else {
-        return Vec::new();
+    let rows: Vec<Value> = match prompt.find("Checks: [") {
+        Some(at) => serde_json::Deserializer::from_str(&prompt[at + 8..])
+            .into_iter()
+            .next()
+            .and_then(|row: serde_json::Result<Vec<Value>>| row.ok())
+            .unwrap_or_default(),
+        None => context_items(prompt, "triage-"),
     };
-    let rows: Vec<Value> = serde_json::Deserializer::from_str(&prompt[at + 8..])
-        .into_iter()
-        .next()
-        .and_then(|row: serde_json::Result<Vec<Value>>| row.ok())
-        .unwrap_or_default();
     rows.iter()
         .filter_map(|row| row["id"].as_str().map(str::to_string))
         .collect()
+}
+
+/// The run-context files the mock's turns were handed, by path, as read when
+/// the turn ran: a finished run removes them.
+static CONTEXTS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The paths of the run-context files a prompt hands over.
+fn context_paths(prompt: &str) -> impl Iterator<Item = &str> {
+    prompt
+        .split("read the whole file ")
+        .skip(1)
+        .filter_map(|rest| rest.split_once(" (a JSON array").map(|(path, _)| path))
+}
+
+/// The items a prompt handed over in the run-context file whose name
+/// starts with `name` (`token_opt::context_file`); empty when it has none.
+fn context_items(prompt: &str, name: &str) -> Vec<Value> {
+    context_paths(prompt)
+        .find(|path| {
+            Path::new(path)
+                .file_name()
+                .and_then(|f| f.to_str())
+                .is_some_and(|f| f.starts_with(name))
+        })
+        .map(|path| serde_json::from_str(&CONTEXTS.lock().unwrap()[path]).unwrap())
+        .unwrap_or_default()
 }
 
 impl MockFlowExecutor {
@@ -102,6 +129,10 @@ impl FlowAgentExecutor for MockFlowExecutor {
         progress: mpsc::UnboundedSender<AgentProgress>,
         cancel: CancelSignal,
     ) -> Result<AgentOutput> {
+        for path in context_paths(&turn.prompt) {
+            let body = std::fs::read_to_string(path).unwrap();
+            CONTEXTS.lock().unwrap().insert(path.to_string(), body);
+        }
         let n = {
             let mut calls = self.calls.lock().unwrap();
             calls.push(turn.clone());
@@ -140,6 +171,7 @@ impl FlowAgentExecutor for MockFlowExecutor {
 
 mod multirepo;
 mod record;
+mod security;
 
 /// An in-memory database with the Thread Flow migrations.
 async fn flow_pool() -> sqlx::SqlitePool {
@@ -155,6 +187,8 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0257_thread_flows.sql"),
         include_str!("../../../otto-state/migrations/0258_thread_flow_event_indexes.sql"),
         include_str!("../../../otto-state/migrations/0260_thread_flow_checks.sql"),
+        include_str!("../../../otto-state/migrations/0263_thread_flow_attachments.sql"),
+        include_str!("../../../otto-state/migrations/0265_thread_flow_finding_verdicts.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }
@@ -228,6 +262,7 @@ fn request(path: &Path, steps: Vec<FlowStepSpec>, patch: Value) -> StartThreadFl
         external_links: Vec::new(),
         instructions: String::new(),
         config_override: Some(override_),
+        attachments: Vec::new(),
     }
 }
 
@@ -693,7 +728,7 @@ async fn escaped_git_paths_cannot_exceed_the_digest_budget() {
     fixture_repo(&repo).await;
     let root = repo.to_str().unwrap();
     let digest = build_context_digest(root, Some(root)).await.unwrap();
-    assert!(digest.to_string().len() <= 32 * 1024);
+    assert!(digest.to_string().len() <= 8 * 1024);
     assert!(
         digest["cwd"]
             .as_str()
@@ -2240,6 +2275,10 @@ impl FlowAgentExecutor for FailingThenRecoveringExecutor {
         progress: mpsc::UnboundedSender<AgentProgress>,
         _: CancelSignal,
     ) -> Result<AgentOutput> {
+        for path in context_paths(&turn.prompt) {
+            let body = std::fs::read_to_string(path).unwrap();
+            CONTEXTS.lock().unwrap().insert(path.to_string(), body);
+        }
         let n = {
             let mut calls = self.calls.lock().unwrap();
             calls.push(turn.clone());
@@ -2987,6 +3026,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
             "review_lenses": ["performance"],
             "review_fix_iterations": 1
         })),
+        attachments: Vec::new(),
     };
     let started = svc.start("w".into(), "u".into(), req).await.unwrap();
     let done = until(&svc, &started.run.id, RunStatus::Completed).await;
@@ -3013,6 +3053,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
             "review_lenses": ["performance"],
             "review_fix_iterations": 1
         })),
+        attachments: Vec::new(),
     };
     let ro_started = svc.start("w".into(), "u".into(), ro_req).await.unwrap();
     let ro_done = until(&svc, &ro_started.run.id, RunStatus::Completed).await;
@@ -3096,6 +3137,7 @@ async fn every_builtin_preset_completes_end_to_end_in_git_repo() {
                 "review_lenses": ["correctness"],
                 "review_fix_iterations": 1
             })),
+            attachments: Vec::new(),
         };
         let mut req = req;
         if preset.config.explore_on_miss {
@@ -3338,6 +3380,7 @@ async fn continue_after_gate_failure_reruns_without_replaying_poisoned_checkpoin
             "max_ram_percent": 100,
             "review_lenses": ["correctness"]
         })),
+        attachments: Vec::new(),
     };
     let ro_start = ro_svc.start("w".into(), "u".into(), ro_req).await.unwrap();
     let ro_done = until(&ro_svc, &ro_start.run.id, RunStatus::Completed).await;
@@ -3488,6 +3531,10 @@ impl FlowAgentExecutor for OutputExecutor {
         progress: mpsc::UnboundedSender<AgentProgress>,
         _: CancelSignal,
     ) -> Result<AgentOutput> {
+        for path in context_paths(&turn.prompt) {
+            let body = std::fs::read_to_string(path).unwrap();
+            CONTEXTS.lock().unwrap().insert(path.to_string(), body);
+        }
         let n = {
             let mut calls = self.calls.lock().unwrap();
             calls.push(turn.clone());
@@ -4354,14 +4401,117 @@ async fn a_package_flow_digest_lists_paths_relative_to_its_folder() {
     tokio::fs::write(repo.join("ui/app.ts"), "export {}\n")
         .await
         .unwrap();
+    tokio::fs::write(repo.join("ui/package.json"), "{}\n")
+        .await
+        .unwrap();
     let (folder, root) = (repo.join("ui"), repo.to_str().unwrap().to_string());
     let digest = build_context_digest(folder.to_str().unwrap(), Some(root.as_str()))
         .await
         .unwrap();
-    assert_eq!(digest["repo_tree"], json!(["app.ts"]));
+    // No file list: agents list files themselves.
+    assert!(digest.get("repo_tree").is_none());
+    assert_eq!(digest["manifests"], json!(["package.json"]));
     assert!(digest["status"].as_str().unwrap().contains("app.ts"));
     assert!(!digest["status"].as_str().unwrap().contains("user.txt"));
     assert_eq!(digest["git_root"], json!(root));
+}
+
+#[tokio::test]
+async fn a_ten_thousand_file_repo_digests_to_folders_two_levels_deep_under_8_kib() {
+    let fs = tempfile::tempdir().unwrap();
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    for n in 0..10_000 {
+        let dir = repo.join(format!("pkg{}/mod{}/deep{}", n % 40, n % 7, n % 3));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("file{n}.rs")), "").unwrap();
+    }
+    std::fs::write(repo.join("pkg0/Cargo.toml"), "").unwrap();
+    let root = repo.to_str().unwrap();
+    let digest = build_context_digest(root, Some(root)).await.unwrap();
+    assert!(
+        digest.to_string().len() <= 8 * 1024,
+        "{}",
+        digest.to_string().len()
+    );
+    assert!(digest.get("repo_tree").is_none());
+    assert_eq!(digest["manifests"], json!(["pkg0/Cargo.toml"]));
+    let dirs: Vec<_> = digest["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_str().unwrap())
+        .collect();
+    assert!(dirs.contains(&"pkg0/ (251 files)") && dirs.contains(&"pkg0/mod0/ (36 files)"));
+    for dir in dirs {
+        let (path, _) = dir.split_once("/ (").unwrap();
+        assert!(path.split('/').count() <= 2, "{dir}");
+    }
+}
+
+#[tokio::test]
+async fn a_150_check_checklist_reaches_the_coverage_and_summary_agents_complete() {
+    let executor = MockFlowExecutor::new(|turn, _| {
+        if turn.role == AgentRole::Planner && !turn.prompt.contains(IS_COVERAGE) {
+            let checks: Vec<_> = (0..150)
+                .map(|i| json!({"title": format!("Check {i}"), "kind": "inspect", "detail": "d".repeat(300)}))
+                .collect();
+            json!({"summary":"blueprint","checklist":checks,"tasks":[{"title":"A","owned_files":["a.txt"]}]})
+        } else {
+            json!({"summary":"done"})
+        }
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let req = request(
+        &repo,
+        vec![
+            step("tasks", StepKind::TaskList),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({}),
+    );
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    until(&svc, &id, RunStatus::Completed).await;
+    // The run's cleanup follows its completion.
+    let dir = crate::token_opt::context_dir(&tokio::fs::canonicalize(&repo).await.unwrap(), &id);
+    for _ in 0..100 {
+        if !dir.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let calls = executor.calls.lock().unwrap();
+    let prompt = |needle: &str| {
+        calls
+            .iter()
+            .find(|t| t.prompt.contains(needle))
+            .unwrap()
+            .prompt
+            .clone()
+    };
+    let coverage = prompt(IS_COVERAGE);
+    // In the agent's own folder (agy reads nothing outside it), gone with the run.
+    let turn = calls
+        .iter()
+        .find(|t| t.prompt.contains(IS_COVERAGE))
+        .unwrap();
+    assert!(context_paths(&coverage).all(|p| Path::new(p).starts_with(&turn.cwd)));
+    assert!(!crate::token_opt::context_dir(&turn.cwd, &id).exists());
+    let checks = context_items(&coverage, "coverage-checklist.json");
+    assert_eq!(checks.len(), 150);
+    assert_eq!(checks[149]["title"], "Check 149");
+    assert_eq!(checks[149]["detail"], "d".repeat(300));
+    assert_eq!(
+        context_items(&coverage, "coverage-tasks.json")[0]["title"],
+        "A"
+    );
+    // The prompt names every check; their fields stay in the file.
+    assert!(coverage.contains("\n0. Check 0") && coverage.contains("\n149. Check 149"));
+    assert!(!coverage.contains(&"d".repeat(300)));
+    let summary = context_items(&prompt("Write a final summary"), "summary-checklist.json");
+    assert_eq!(summary.len(), 150);
 }
 
 #[tokio::test]
@@ -5818,7 +5968,9 @@ async fn the_coverage_turn_adds_replaces_and_flags_checks_once_across_a_restart(
         // The coverage turn sees and can write an api check's requests.
         assert!(calls[1].prompt.contains("url on {{base_url}}"));
         assert!(calls[1].prompt.contains("never one that starts a service"));
-        assert!(calls[1].prompt.contains(r#""requests":null"#));
+        let checks = context_items(&calls[1].prompt, "coverage-checklist.json");
+        assert_eq!(checks.len(), 3);
+        assert!(checks.iter().all(|c| c["requests"].is_null()));
     }
     let after = MockFlowExecutor::new(coverage_script);
     let (events, _) = broadcast::channel(512);

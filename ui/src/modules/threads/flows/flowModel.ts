@@ -18,7 +18,9 @@ import type {
   FlowRunStatus,
   FlowStepStatus,
   FlowTaskStatus,
+  PromptImage,
   ReviewScore,
+  SecurityRunConfig,
   ThreadFlowCheck,
   ThreadFlowRun,
   ThreadFlowStep,
@@ -175,8 +177,8 @@ export interface FlowBarHandle {
   /** The message has work in it beyond the shortcut (else it says so). */
   check(message: string): boolean;
   /** Capture workspace + preset + options BEFORE async worktree/folder checks. */
-  prepare?(message: string, workspaceId: string): ((dir: string) => Promise<boolean>) | null;
-  launch(message: string, dir: string): Promise<boolean>;
+  prepare?(message: string, workspaceId: string, attachments?: readonly PromptImage[]): ((dir: string) => Promise<boolean>) | null;
+  launch(message: string, dir: string, attachments?: readonly PromptImage[]): Promise<boolean>;
 }
 
 // ── Shortcuts ────────────────────────────────────────────────────────────
@@ -437,6 +439,8 @@ export interface QuickConfig {
   review_fix_iterations: number;
   delegate_questions_to_ai: boolean;
   pause_after_planning: boolean;
+  /** Security Review: the wizard's targets, accounts and scope (absent = static review). */
+  security?: SecurityRunConfig | null;
 }
 const KNOBS = ['max_parallel_agents', 'max_worktrees', 'review_fix_iterations', 'delegate_questions_to_ai', 'pause_after_planning'] as const;
 
@@ -452,9 +456,10 @@ export function quickFrom(c: FlowPresetConfig): QuickConfig {
  *  `skills` to the preset's, so a removed one would come back). */
 export function quickOverride(
   c: FlowPresetConfig,
-  q: Pick<QuickConfig, (typeof KNOBS)[number]> & { skills?: string },
+  q: Pick<QuickConfig, (typeof KNOBS)[number]> & { skills?: string; security?: SecurityRunConfig | null },
 ): Partial<FlowPresetConfig> | undefined {
   const out: Partial<FlowPresetConfig> = {};
+  if (q.security) out.security = q.security;
   for (const k of KNOBS) {
     if (q[k] !== c[k]) (out as Record<string, unknown>)[k] = q[k];
   }
@@ -618,6 +623,10 @@ export function checksByTaskGroup(checks: readonly ThreadFlowCheck[], tasks: rea
     .map(([name, list]) => ({ name, checks: list, passed: list.filter((c) => c.status === 'passed').length, failing: list.filter((c) => c.status === 'failed' || c.status === 'needs_decision').length }));
 }
 
+/** A task group's state, in the rows' status words: passed only when every check passed. */
+export const taskGroupStatus = (g: { checks: readonly unknown[]; passed: number; failing: number }): 'passed' | 'failed' | 'pending' =>
+  g.failing ? 'failed' : g.passed === g.checks.length ? 'passed' : 'pending';
+
 /** A task's linked checks: how many and how they stand. */
 export function taskCheckState(checks: readonly ThreadFlowCheck[], taskId: string): { total: number; passed: number; failing: number } {
   const own = checks.filter((c) => c.task_ids.includes(taskId));
@@ -708,6 +717,37 @@ export function reviewStop(snap: Pick<FlowRunSnapshot, 'run' | 'steps'>): string
  *  (skipped, the reason in `output_summary`) for an "N not needed" disclosure. */
 export function stagesShown(steps: readonly ThreadFlowStep[]): { shown: ThreadFlowStep[]; dropped: ThreadFlowStep[] } {
   return { shown: steps.filter((s) => s.status !== 'skipped'), dropped: steps.filter((s) => s.status === 'skipped') };
+}
+
+/** "3 of 7": the current step's place among the shown (not skipped) steps; null when none is on. */
+export function stepPosition(snap: Pick<FlowRunSnapshot, 'run' | 'steps'>): string | null {
+  const shown = stagesShown(snap.steps).shown;
+  const i = shown.findIndex((s) => s.id === snap.run.current_step_id);
+  return i < 0 ? null : `${i + 1} of ${shown.length}`;
+}
+
+/** Steps that work through the task list (Build, per-task review): their rows carry task counts. */
+export const isTaskStep = (run: Pick<ThreadFlowRun, 'config'>, stepKey: string): boolean =>
+  run.config.steps.some((s) => s.key === stepKey && (s.kind === 'implement' || s.kind === 'task_review'));
+
+/** Where a run's tasks stand: done (done or skipped), queued (not started), running (the rest),
+ *  and the parallel cap when it is what keeps tasks waiting — 1 under a token cap, as the engine
+ *  runs it. Labels for the Tasks tab ("0/8"), the board and a task step's row; null with no tasks. */
+export function taskProgress(snap: Pick<FlowRunSnapshot, 'run' | 'tasks'>) {
+  const total = snap.tasks.length;
+  if (!total) return null;
+  const done = snap.tasks.filter((t) => t.status === 'done' || t.status === 'skipped').length;
+  const queued = snap.tasks.filter((t) => t.status === 'pending').length;
+  const running = total - done - queued;
+  const max = snap.run.config.max_total_tokens != null ? 1 : snap.run.config.max_parallel_agents;
+  const cap = queued > 0 && running + queued > max ? max : null;
+  const at = cap ? ` · up to ${cap} at a time` : '';
+  return {
+    total, running, done, queued, cap,
+    tab: `${done}/${total}`,
+    summary: `${running} running · ${done} done · ${queued} queued of ${total}${at}`,
+    step: `${running} of ${total} running, ${done} done${at}`,
+  };
 }
 
 /** A Moonshot bet's outcome: kept, discarded, or not settled yet. */

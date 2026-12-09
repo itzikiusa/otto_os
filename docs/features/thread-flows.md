@@ -18,7 +18,9 @@ worker threads for the agent turns; the Flow Monitor shows all of it.
    add skills and evidence links and adjust parallelism, worktree count,
    review rounds and question delegation. Turn on **Pause after planning** to
    look over the checklist before any code changes. Send the prompt or choose
-   **Launch flow**.
+   **Launch flow**. Images and PDFs you attach (paste, drop or ＋) go with
+   the request: every agent that starts a fresh thread sees them, and the
+   story shows them under your request.
 
 You need workspace Editor access and Agents Edit to start or control a run.
 Workspace Viewer and Agents View grant access to its progress and evidence.
@@ -63,7 +65,7 @@ you to review the checklist. Edit, add or drop checks, then answer
 | Bug Hunt & Fix | `/bugfix` | Reproduces the bug, finds the root cause and has the diagnosis challenged. |
 | Refactor & Migration | `/refactor` | Plans the change and its blast radius, has the plan challenged, and records what the code does; every recorded case must still match. Keeps the language. |
 | Port to Another Language | `/port` | Like `/refactor`, for moving code to the language your request names, one unit at a time; the cases recorded from the original are replayed against the port. |
-| Security Audit | `/security` | Reviews source and configuration defensively; a second agent confirms each finding before it becomes a task. |
+| Security Review | `/security` | Reviews source and configuration defensively; a second agent confirms each finding before it becomes a task. With confirmed targets (set up in the composer), Otto's own checks and pentest lanes test them first and every finding is triaged confirmed, questionable or dismissed; exports SARIF 2.1.0, Markdown or JSON. |
 | Review & Fix Loop | `/fixloop` | Establishes the scope of the working copy, then reviews and fixes it. |
 | Architecture Docs | `/docs` | Inspects the source, entry points and contracts the docs should describe. |
 | Release Readiness | `/release` | Audits the release diff, changelog and rollout assumptions. |
@@ -623,7 +625,7 @@ activity and still consumes its active-time allowance.
   `otto.answer_flow_question`, `otto.update_flow_task`,
   `otto.update_flow_check` (add, edit or decide on a check) and
   `otto.report_flow_finding`. A flow's verifier runs an API check's requests
-  with `otto.run_flow_api_check` (its own run's checks only, loopback only). Workspace-pinned tokens supply the workspace
+  with `otto.run_flow_api_check` (its own run's checks only, loopback only). A Security Review's threads send their test cases with `otto.security_run_cases` (their own run only; Otto sends within the confirmed set-up). Workspace-pinned tokens supply the workspace
   constraint on run-ID calls.
   [Thread Flows REST and MCP contract](../contracts/api.md#thread-flows) · [MCP Control Plane](./mcp-control-plane.md)
 

@@ -7642,6 +7642,31 @@ These routes accept named local project IDs. The caller needs access to the proj
 - DAST audit candidates use the explicit `OTTO_SECURITY_URL` from a saved local project run configuration. `ConfirmPassiveAudit` sends `run_config_id`, the exact canonical `url` from the candidate, `allow_public`, and `scheduled`. Public destinations require HTTPS and separate explicit consent. The saved target adds `confirmed_at`.
 - By default (`active: false` or omitted body), `POST /ide/projects/{id}/security/dast/run` runs a passive HTTP header audit (one unauthenticated HEAD with no body, redirects disabled). Passing `{ "active": true, "run_config_id": "...", "url": "...", "confirmed_at": "..." }` opts into an active Nuclei DAST scan bound to the exact confirmed, live target displayed to the user (re-verified before enqueueing, on dequeue, and immediately before spawning Nuclei after engine/template preparation): Nuclei runs under the scanner governor and macOS Seatbelt with outbound traffic restricted to an `otto-netguard`-pinned loopback proxy for the confirmed host and port, HTTP-only dev-safe exposure templates (`http/exposures/{configs,files,apis,logs}` — never falling back to the full template root), severities `low,medium,high,critical`, DoS/fuzzing/intrusive/brute-force tags excluded, Interactsh disabled, rate-limited (20 req/s), and JSONL results streamed over stdout with raw responses/extracted values discarded in memory (no temporary report file written to disk). Scheduled scans run passive HTTP header audits for a `scheduled: true` target, and active Nuclei checks only under a scheduled active-check grant (`PUT .../security/dast/schedule`, person-only like every write under `/security/dast`): loopback targets only, at most hourly, bound to the exact target confirmation, resolved addresses, schedule row (`cron`, `timezone`, `armed_at`), run-as person and template policy, expiring after 30 days, and re-checked when the active part starts and right before Nuclei spawns. A mismatch skips only the active part and pauses the grant (`invalidated_at`, `invalid_reason`); a stopped run configuration or a revoke skips it without pausing. `ScanSummary` carries `trigger` (`manual` \| `scheduled`) and `skipped` (`[{ engine, reason, failed }]`: an engine refused, or failed, inside an otherwise completed scan). Audit actions: `security.active_schedule.{grant,renew,revoke,invalidated,refused,run}`. Both share the project scan queue and store findings with `check: "dast"` and a sanitized response URL as their location.
 
+### Security review targets
+
+The live systems a Security Review may test and the accounts it logs in as
+(`otto-ide` `http/security_targets.rs`, engine `otto-security` `review`). Every
+route, reads included, is a person's own: an agent session, MCP or share
+credential gets `403` (`RouteClass::Admin`); the caller needs workspace Editor
+on the target's workspace. No response ever carries a secret.
+
+| Method | Path relative to `/api/v1` | Request and response |
+|---|---|---|
+| GET | `/workspaces/{wid}/security-targets` | `SecurityTarget[]`, each with its `profiles` (masked). |
+| POST | `/workspaces/{wid}/security-targets` | `TargetSpec` `{name, base_url, repo_path, environment: local\|staging\|production, allow_private, allowed_methods, unsafe_methods_ok, path_excludes, expected: [{method, status, note}], rate_rps, max_concurrency, request_budget}` (every field optional; unknown fields 400; `repo_path` must be a folder of the workspace). Returns the target, unconfirmed. Audit `security.target.create`. |
+| PUT | `/security-targets/{id}` | `TargetSpec`. An edit of the URL, methods or private access clears the confirmation. Audit `security.target.update`. |
+| DELETE | `/security-targets/{id}` | `204`; its accounts and their Keychain secrets go with it. Audit `security.target.delete`. |
+| POST | `/security-targets/{id}/resolve` | `{addresses, private, refusal}`: what confirming would bind. |
+| POST | `/security-targets/{id}/confirm` | `{addresses, allow_private, acknowledged: true, typed_host?}` (`typed_host` = the host name, required for production). Binds those addresses for 30 days; `409` when the host no longer resolves to them. Audit `security.target.confirm`. |
+| POST | `/security-targets/{id}/profiles` | `ProfileSpec` `{name, role: primary\|secondary, kind: login\|static, login?: {method, path, content_type, body_template, vars, extract: {from: json\|header\|cookie, name}}, inject: {as: bearer\|header\|cookie, name}, logout_paths}` plus the write-only `secret` (`{username, password}` or `{value}`, required). Returns `SecurityProfile` `{id, target_id, ...spec, has_secret, username_hint, last_login: {at, ok, status, detail}\|null, created_at, updated_at}`. Audit `security.profile.create`. |
+| PUT | `/security-profiles/{id}` | Same body; omit `secret` to keep the stored one. Audit `security.profile.update`. |
+| DELETE | `/security-profiles/{id}` | `204`. Audit `security.profile.delete`. |
+| POST | `/security-profiles/{id}/test` | Logs in once through the guarded client: `{ok, detail, status, token_found_in, token_kind: jwt\|opaque\|null, length, jwt: {alg, exp (Unix s)\|null, claims_keys}\|null}`, never the token. Audit `security.profile.test`. |
+
+`ThreadFlowFinding` also carries `verdict` (`confirmed\|questionable\|dismissed\|null`)
+and `meta` (`{severity?, cwe?, cve?, target?, request_ids?, engine?, fingerprint?}`, `{}` by
+default).
+
 ## Mobile Simulators & Emulators (`otto-simulators`, `/api/v1/simulators/*`)
 
 Dynamic iOS Simulator (`xcrun simctl`) and Android Emulator (`adb` / `emulator` / `avdmanager` / `sdkmanager`) control plane. Never fails startup when SDKs are absent; reports structured readiness diagnostics (`xcode_not_installed`, `xcode_downloading`, `xcode_select_required`, `xcode_license_required`, `ios_runtime_missing`, `sdk_not_found`, `studio_installed_sdk_missing`, `adb_missing`, `emulator_missing`, `no_avds`, `no_devices`, `ready`) with actionable setup commands.
@@ -7754,11 +7779,15 @@ gives every user implicit membership.
 | POST | `/thread-flows/checks/{cid}/api-run` | Agents Edit, and API Client Edit since it writes there (403 otherwise). `{base_url}`. Runs an `api` check's `requests` through the API client and returns `ApiCheckRun`. Only a worker session of the run that owns the check may call it (403 otherwise, and for a person's token). `base_url` must be `http(s)://127.0.0.1`, `localhost` or `[::1]` (400 otherwise) on the port the daemon chose for the check's latest verifier turn and gave it in the prompt (400 on another port, 409 before any verifier turn); 400 for a check without requests, or with a request url that puts anything but a path, query or fragment right after `{{base_url}}`. |
 | POST | `/thread-flows/{run_id}/pull-request` | Agents Edit. `FlowPullRequestReq` `{dry_run, title?, description?, target_branch?, draft?, head?, repo?}`. With `dry_run: true` returns `FlowPullRequestPreview` `{repo, repos, repo_id, repository, target_branch, branch, commit_message, title, description, draft, files, commits_ahead, blocked_files, head, target_missing}` and sends nothing. A run in a folder holding several repositories side by side (the flow folder is not itself in Git) has one pull request per repository: `repo` names the repository's folder (`400` listing them when it is missing or unknown; omit it, `""`, when the flow folder is inside the repository), every field below is about that repository, and `repos` lists the folders of every repository the run wrote to. `repo_id`/`repository` are null when the folder's Git root is not a repository registered in Otto that the caller can edit; `branch` is `flow/<slug>`; `files` are the files the run's integrations wrote into the checkout that differ between the run's starting tree and the tree recorded when it ended (never other edits in the checkout); `commits_ahead` (`"<sha> <subject>"`, at most 50) are HEAD's commits the target lacks, which the PR includes; `blocked_files` are changed files that mix the person's edits with the run's: they already had uncommitted edits when the run started, or their end differs from what the run last wrote there (edited after the run wrote it, or a later task built on the person's edit); `head` is the checkout's HEAD the branch is cut from; `target_missing` is true when the target is neither on origin nor local (`commits_ahead` is then empty and unknown). Title defaults to the run title, description to the goal and final report, target to the repository's default branch. Without `dry_run` it creates the branch from HEAD in a temporary worktree, commits only those files (no hooks, no AI attribution), pushes it (with a lease when an earlier attempt already pushed that flow-owned branch), opens the PR and returns `201` with the `FlowPullRequest` recorded on the run (`thread_flow_updated` kind `run`). The person's checkout is never committed in or switched; the run's changes stay uncommitted there. `409` when `head` is given and HEAD moved since, the target is missing, the run has no recorded end tree (finished before this build, or without its Summary) or its tasks landed before the files they wrote were recorded, is not completed, already has a PR for that repository (the recorded `FlowPullRequest` carries `repo` when it is not `""`), wrote no files, has `blocked_files`, or its repository is not registered. |
 | GET | `/thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}` | Agents View. One evidence file the verifier produced for that check and round (a name listed in that round's `CheckEvidence.files`; a task's own verification, round 0, names its files `folder/name`, one folder per verification, sent percent-encoded as one segment): PNG, JPEG, GIF, WebP, JSON or text at most 5 MB, or HTML (`.html`/`.htm`, `text/html`) at most 2 MB, served with its content type, `nosniff` and `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:` for every file, so a file opened directly never runs script or reaches the daemon's origin. A `ui` check passes on an image or an HTML snapshot. `404` for any other name. Files are kept with the run. |
+| GET | `/thread-flows/{run_id}/attachments/{n}` | Agents View. Attachment `n` (0-based, the order of `ThreadFlowRun.attachments`) of the run's request, served with its content type, `nosniff` and the evidence files' `Content-Security-Policy`. `404` past the list. |
 | POST | `/thread-flows/{run_id}/findings` | `ReportFlowFindingReq`. Returns the finding with fingerprint and dedup disposition. |
 | PATCH | `/thread-flows/{run_id}/findings/{fid}` | `{status, verifier_note?, assigned_task_id?, duplicate_of?}`. Returns the finding. |
 | POST | `/thread-flows/heavy-lock/acquire` | `{run_id, agent_id, command_label, timeout_secs?}`. Returns `{lease_id, wait_secs}`. |
 | POST | `/thread-flows/heavy-lock/release` | `{lease_id}`. Returns `{released: true}`. |
 | GET | `/thread-flows/heavy-lock/status` | Returns `{holder, queue_depth, waiting}` scoped to visible runs. |
+| POST | `/thread-flows/runs/{run_id}/security/cases` | Agents Edit. `{cases: [...]}` (at most 50; the case shape is the security-review skill's `references/pentest-checklist.md`). `otto.security_run_cases`: Otto sends the cases to the run's confirmed targets as its accounts and returns the redacted results with request ids. Only a thread of that run may call it (`403` for a thread of another run, a stranger or a person's token); `409` when the run is not running or has no targets. |
+| GET | `/thread-flows/runs/{run_id}/security/requests/{request_id}` | Agents View. One redacted record of the run's request log `{request_id, at, caller, target, profile, method, path, status, error, request_bytes, response_bytes, elapsed_ms, note, excerpt}` (`excerpt` at most 8 KiB). `404` for an unknown id. |
+| GET | `/thread-flows/runs/{run_id}/security/report` | Agents View. `format` = `sarif` (default; SARIF 2.1.0, `application/sarif+json`: one result per reported finding with `ruleId` = lens, `level` from `meta.severity` or the severity, `properties.verdict`, `partialFingerprints`, a location when the finding has a file, and an `external` suppression for a dismissed one), `markdown` (the security section and its Coverage) or `json` (`{run_id, title, findings, coverage}`). `409` for a flow that is not a Security Review. |
 
 Create takes `{workspace_id?, name, description, category, icon?, shortcut?, config}`.
 PUT accepts the same fields as a partial object. A built-in keeps its stable
@@ -7769,13 +7798,41 @@ preset list applies workspace overrides after global presets. Set `shortcut` to
 Categories are `feature`, `performance`, `review`, `testing`, `debugging`,
 `refactor`, `security`, `docs`, `release`, and `custom`.
 
+A Security Review (`security-audit`, `/security`) may carry `config_override.security`
+`SecurityRunConfig` `{checks, lanes, targets: [{target_id, primary, secondary}], repos, fix}`:
+check keys `sast|deps|secrets|iac|dast|nuclei|zap`, lane keys
+`access_control|auth_session|injection|server_side|exposure|business_logic`
+(400 for any other, or a set-up on another preset), `primary`/`secondary` profile
+ids of that target or null; `repos` must be folders of the workspace (`403`
+otherwise; stored canonical). With targets, only a person's own credential at the Mac
+may start it (`403` for an agent session, MCP, share or paired-phone token), every target must be in the
+workspace and confirmed, unexpired (`403`), and its accounts its own (`400`); the
+daemon then writes `authorization` (the confirmed scope every agent prompt states)
+and ignores one sent in. A set-up with targets inserts the `pentest` step after `security_scan`
+(`security_scan, pentest, verify_findings`); test cases and checks use only the
+accounts picked here (a case naming another profile is refused); a declined lane is
+not re-run in this build; `fix: false` (the default) makes the run
+read-only with no fix tail. The scan runs Otto's checks first; each pentest lane is one
+agent; an agent that replies `{"declined": {"reason"}}`, or fails, is recorded as
+"declined by <provider/model>" (or failed) in the step and the report's Coverage, and
+the run goes on. Triage sets `ThreadFlowFinding.verdict`; a finding Otto confirmed
+stands unless the skeptic dismisses it. When the summarizer declines, the summary is
+built from the records.
+
 Start takes `{preset_id, root_session_id?, title?, prompt, cwd, skills?,
-external_links?, instructions?, config_override?}`. `preset_id` can be a slug,
+external_links?, instructions?, config_override?, attachments?}`. `preset_id` can be a slug,
 custom ID, or shortcut. A missing `root_session_id` creates a Threads runtime
 session. An attached thread must belong to the caller and workspace. A thread
 hosts one live flow at a time: starting a flow, or resuming an older one, while
 another run in the same thread is queued, running, waiting for input or paused
-returns 409. The request body is capped at 40 KiB (413). The
+returns 409. The request body without `attachments` is capped at 40 KiB (413).
+`attachments` are `PromptImage` `{mime, data_base64, name?}`: PNG, JPEG, GIF,
+WebP or PDF, content matching the type (415 for another type, 400 for content
+that does not match), at most 6 and 10 MiB each, 20 MiB in all (413). They are
+stored with the run's evidence and listed on `ThreadFlowRun.attachments`
+`[{name, mime, bytes, sha256, path}]`; every agent turn that opens a fresh
+thread carries them with its brief (a reused thread already has them; a
+provider that cannot take them gets their names in the prompt). The
 absolute `cwd` must resolve within the workspace; its Git checkout root may sit
 above it. `cwd` can be a package folder inside a larger repository (a monorepo): worker
 checkouts open the same folder, and task paths, the context digest, diffs and
@@ -7868,7 +7925,7 @@ The daemon retains the latest 256 ordinary audit events per run alongside
 restart checkpoints. An oversized payload is clipped rather than rejected
 (stored checkpoints at 128 KiB; checkpoints are internal and never published).
 A live event payload over 64 KiB is clipped and carries `"_clipped": true`;
-clients refetch the snapshot. Only a start request over 40 KiB returns 413.
+clients refetch the snapshot. Only a start request over 40 KiB (attachments aside) or with attachments over their limits returns 413.
 Snapshots allow up to 400 tasks, 200 questions, 200 checks, 800 open findings (refuted and
 deduped ones do not count), 1,200 unfinished agents and 10,000 agents in total.
 

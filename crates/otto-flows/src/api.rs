@@ -125,7 +125,12 @@ pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
             put(update_preset).delete(delete_preset),
         )
         .route("/workspaces/{wid}/thread-flows", get(list_runs))
-        .route("/workspaces/{wid}/thread-flows/start", post(start))
+        .route(
+            "/workspaces/{wid}/thread-flows/start",
+            // Up to 20 MiB of attachments, base64.
+            post(start).layer(axum::extract::DefaultBodyLimit::max(28 * 1024 * 1024)),
+        )
+        .route("/thread-flows/{run_id}/attachments/{n}", get(attachment))
         .route("/thread-flows/{run_id}", get(snapshot))
         .route("/thread-flows/{run_id}/control", post(control))
         .route(
@@ -149,10 +154,11 @@ pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
         .route("/thread-flows/heavy-lock/acquire", post(acquire))
         .route("/thread-flows/heavy-lock/release", post(release))
         .route("/thread-flows/heavy-lock/status", get(heavy_status))
+        .merge(crate::security::router())
         .with_state(ctx)
 }
 
-struct ApiError(Error);
+pub(crate) struct ApiError(Error);
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
@@ -188,7 +194,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = std::result::Result<T, ApiError>;
+pub(crate) type ApiResult<T> = std::result::Result<T, ApiError>;
 
 #[derive(Default, Deserialize)]
 struct WorkspaceQuery {
@@ -226,7 +232,7 @@ async fn workspace(
     ctx.roles().check(user, id, role).await
 }
 
-async fn run_access(
+pub(crate) async fn run_access(
     ctx: &dyn FlowsCtx,
     user: &User,
     auth: Option<&AuthContext>,
@@ -407,13 +413,18 @@ async fn start(
 ) -> ApiResult<(StatusCode, Json<FlowRunSnapshot>)> {
     workspace(&*ctx, &user, auth.as_deref(), &wid, WorkspaceRole::Editor).await?;
     req.cwd = checkout_scope(&ctx.flows().store.pool, &wid, &req.cwd).await?;
+    let person = auth.as_deref().is_some_and(AuthContext::is_person);
     Ok((
         StatusCode::CREATED,
-        Json(ctx.flows().start(wid, user.id, req).await?),
+        Json(ctx.flows().start_by(wid, user.id, req, person).await?),
     ))
 }
 
-async fn checkout_scope(pool: &otto_state::DbPool, wid: &Id, cwd: &str) -> Result<String> {
+pub(crate) async fn checkout_scope(
+    pool: &otto_state::DbPool,
+    wid: &Id,
+    cwd: &str,
+) -> Result<String> {
     let ws = otto_state::WorkspacesRepo::new(pool.clone())
         .get(wid)
         .await?;
@@ -653,6 +664,41 @@ async fn evidence_file(
         .into_response())
 }
 
+async fn attachment(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path((run, n)): Path<(Id, usize)>,
+    Query(scope): Query<WorkspaceQuery>,
+) -> ApiResult<Response> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Viewer,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    let (bytes, mime) = ctx.flows().attachment(&run, n).await?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, mime),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            (
+                axum::http::header::CACHE_CONTROL,
+                "private, max-age=3600".into(),
+            ),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                EVIDENCE_CSP.into(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 async fn pull_request(
     State(ctx): State<Arc<dyn FlowsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -802,6 +848,13 @@ async fn heavy_status(
 #[cfg(test)]
 mod tests {
     use super::confined_checkout;
+
+    #[test]
+    fn an_attachment_of_a_type_agents_cannot_take_is_415() {
+        use axum::response::IntoResponse;
+        let res = super::ApiError(otto_core::Error::UnsupportedMedia("svg".into())).into_response();
+        assert_eq!(res.status(), axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
 
     #[tokio::test]
     async fn a_workspace_inside_a_monorepo_is_a_valid_flow_checkout() {

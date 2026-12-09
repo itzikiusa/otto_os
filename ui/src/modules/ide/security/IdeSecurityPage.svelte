@@ -34,6 +34,7 @@
   import SecurityScanScopePicker from './SecurityScanScopePicker.svelte';
   import SecurityScanStatus from './SecurityScanStatus.svelte';
   import SecuritySettingsPanel from './SecuritySettingsPanel.svelte';
+  import SecurityReviewsLine from './SecurityReviewsLine.svelte';
   import { ide } from '../ideStore.svelte';
 
   interface Props {
@@ -683,6 +684,7 @@
       {#if showRoutes}
         <SecurityRoutesPanel {base} {projectName} onOpenEndpoint={openDiscoveredEndpoint} onClose={() => { showRoutes = false; }} />
       {/if}
+      <SecurityReviewsLine roots={projectRoots} />
       {#if overview?.schedule && !showSettings}
         <p class="sec-muted">Next scan {overview.schedule.next_runs[0] ? when(overview.schedule.next_runs[0], overview.schedule.timezone) : 'unavailable'} · {overview.schedule.timezone}</p>
       {/if}

@@ -45,10 +45,10 @@ type RoutesCacheEntry = (Instant, Arc<RouteDiscoveryReport>);
 pub struct SecurityScans {
     engine: Engine,
     sast: Engine,
-    dast: Engine,
+    pub(crate) dast: Engine,
     gosec: Engine,
     gitleaks: Engine,
-    toolchains: PathBuf,
+    pub(crate) toolchains: PathBuf,
     extra_scanners_enabled: AtomicBool,
     queue: Semaphore,
     shutdown: CancellationToken,

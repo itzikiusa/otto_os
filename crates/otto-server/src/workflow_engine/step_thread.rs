@@ -210,6 +210,8 @@ pub(super) async fn run(
         title: format!("WF {wf_name} · {label} · run {}", short_id(run_id)),
         meta,
         prompt: format!("{prompt}{WF_STEP_RULES}"),
+        images: Vec::new(),
+        files: Vec::new(),
         continue_thread,
         handoff: done_file,
         read_only: false,

@@ -53,6 +53,7 @@ use otto_review::worktree::{teardown_pr_worktree, PrWorktree};
 // and re-exports, by name, what the rest of the crate imports from here.
 mod browser_proxy;
 mod ctx_impls;
+pub use ctx_impls::SecurityReviewHost;
 mod pr_draft;
 pub(crate) mod review;
 mod session_input;

@@ -269,6 +269,7 @@ async fn thread_flow_runtime_new_and_reuse_have_the_expected_native_threads() {
                 "roles":roles,"session_mode":mode,"min_free_disk_gb":0,"max_ram_percent":100,
                 "steps":[step("first"),step("second")],
             })),
+            attachments: Vec::new(),
         }).await.unwrap();
         let id = &run.run.id;
         let completed = tokio::time::timeout(Duration::from_secs(10), async {

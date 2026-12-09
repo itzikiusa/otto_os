@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::exec::{arg_str, opt_query, seg, SelfCall};
 
-pub fn specs() -> [Value; 10] {
+pub fn specs() -> [Value; 11] {
     [
         json!({"name":"otto.list_thread_flow_presets","mutating":false,"category":"Agents",
             "description":"List the built-in Thread Flow presets and any visible custom presets and overrides.",
@@ -59,6 +59,10 @@ pub fn specs() -> [Value; 10] {
             "description":"Flow verifier: run an api check's requests via the API client against base_url (loopback).",
             "inputSchema":{"type":"object","required":["check_id","base_url"],"properties":{"check_id":{"type":"string"},
                 "base_url":{"type":"string"}}}}),
+        json!({"name":"otto.security_run_cases","mutating":false,"category":"Agents",
+            "description":"Security Review thread: Otto sends your test cases (writes where a target allows them) and returns redacted results.",
+            "inputSchema":{"type":"object","required":["run_id","cases"],"properties":{"run_id":{"type":"string"},
+                "cases":{"type":"array","maxItems":50,"items":{"type":"object"}}}}}),
     ]
 }
 
@@ -74,6 +78,7 @@ pub(super) fn route_for(tool: &str, args: &Value) -> Option<Result<SelfCall, Err
         "update_flow_check",
         "report_flow_finding",
         "run_flow_api_check",
+        "security_run_cases",
     ];
     TOOLS.contains(&tool).then(|| build_route(tool, args))
 }
@@ -197,6 +202,10 @@ fn build_route(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 "evidence",
                 "reviewer_session_id",
             ]),
+        ),
+        "security_run_cases" => SelfCall::post(
+            format!("{ROOT}/runs/{}/security/cases", field("run_id")?),
+            body(&["cases"]),
         ),
         "run_flow_api_check" => SelfCall::post(
             format!("{ROOT}/checks/{}/api-run", field("check_id")?),

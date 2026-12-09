@@ -409,7 +409,7 @@ impl Stage<'_> {
             snap.run
                 .context_digest
                 .as_ref()
-                .map(|v| format!("Repository digest: {v}\n"))
+                .map(|v| format!("Repository digest: {v}\nIt names folders only: list files yourself (`git ls-files`, `rg --files` or your file search tool).\n"))
                 .unwrap_or_default()
         };
         let scope = if task_scoped {
@@ -427,10 +427,13 @@ impl Stage<'_> {
                 json!(self.run.external_links)
             )
         };
-        let defensive = if self.run.preset_id == "security-audit" || job.lens == Some("security") {
-            "Perform defensive source review and hardening only. Do not probe targets, develop exploits, reproduce attacks, or attempt intrusion.\n"
+        // A run with confirmed targets states its authorization instead.
+        let defensive = if let Some(sec) = crate::security::live(&self.run.config) {
+            format!("{}\n{}\n", sec.authorization, crate::security::RULES)
+        } else if self.run.preset_id == "security-audit" || job.lens == Some("security") {
+            "Perform defensive source review and hardening only. Do not probe targets, develop exploits, reproduce attacks, or attempt intrusion.\n".into()
         } else {
-            ""
+            String::new()
         };
         let write_policy = if job.write {
             "Keep changes inside the assigned folder. Do not publish, push or change remotes."

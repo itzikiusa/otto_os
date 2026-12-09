@@ -315,7 +315,15 @@ as `human` with the steps to look at it.
 - **Context.** Workers receive the whole request (up to 32,000 characters),
   the part of the plan that concerns their task, a `read_first` file list and
   notes from the blueprint, and their linked checks. The repository digest
-  grows to 32 KiB with a directory-level tree. Earlier-stage summaries grow
+  (at most 8 KiB) carries the branch, status, manifests, the repositories'
+  roots and folders two levels deep, never a file list: agents list files
+  themselves. Lists a prompt budget would cut (the coverage turn's tasks and
+  checklist, the summary's checklist, a triage's checks) go to the agent whole
+  as JSON files in `.otto/context/<run>/` inside the agent's working
+  directory (every provider reads its own workspace; agy refuses paths outside
+  it). The folder ignores itself with a `*` .gitignore, so no status, diff,
+  review or pull request picks it up, and it is removed with the run's
+  worktrees. The prompt carries the path and one title per item. Earlier-stage summaries grow
   from 24,000 to 60,000 bytes.
 - **Independent verification.** The thread that verifies is never the thread
   that built.

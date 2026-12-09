@@ -6,6 +6,7 @@ license.workspace = true
 description = "Confined, resource-governed security scans for local IDE projects"
 
 [dependencies]
+base64 = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = "0.10.4"
 flate2 = { workspace = true }
@@ -29,6 +30,11 @@ tokio = { workspace = true }
 tokio-util = "0.7"
 tracing = { workspace = true }
 zip = { version = "9.2.0", default-features = false, features = ["deflate"] }
+
+[features]
+# The Security Review two-origin test fixture (review::fixture), for
+# otto-server's end-to-end test.
+fixture = []
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

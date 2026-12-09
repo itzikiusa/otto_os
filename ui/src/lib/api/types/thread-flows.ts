@@ -2,6 +2,8 @@
 // Mirrors crates/otto-flows (docs/contracts/api.md "Thread Flows", ws.md
 // `thread_flow_updated`). DB `*_json` columns travel without the suffix.
 import type { Id } from './core';
+import type { SecurityFindingMeta, SecurityRunConfig, SecurityVerdict } from './security-review';
+import type { PromptImage } from './agent-runtime/sessions';
 
 export type FlowCategory = 'feature' | 'performance' | 'review' | 'testing' | 'debugging' | 'refactor' | 'security' | 'docs' | 'release' | 'custom';
 export type FlowStepKind =
@@ -80,6 +82,8 @@ export interface FlowPresetConfig {
   explore_rounds: number;
   /** Standing checks every run of the preset starts with (source `preset`); at most 100. */
   checks: FlowPresetCheck[];
+  /** Security Review with live targets (the `security-audit` preset); absent = static review. */
+  security?: SecurityRunConfig | null;
 }
 
 /** A preset's standing check: the fields a person adds to a run by hand. */
@@ -216,6 +220,17 @@ export interface ThreadFlowRun {
   pull_requests: FlowPullRequest[];
   /** Each lens reviewer's own score per review round (an opinion; absent on older daemons). */
   review_scores?: ReviewScore[];
+  /** The request's images and PDFs (absent on older daemons); bytes at `GET /thread-flows/{run_id}/attachments/{n}`. */
+  attachments?: FlowAttachment[];
+}
+
+/** A file the person attached to a flow's request. */
+export interface FlowAttachment {
+  name: string;
+  mime: string;
+  bytes: number;
+  sha256: string;
+  path: string;
 }
 
 /** A lens reviewer's 0–10 score of the change in one round (10 = nothing to fix); null when it gave none. */
@@ -450,6 +465,9 @@ export interface ThreadFlowFinding {
   fixer_session_id: Id | null;
   created_at: string;
   updated_at: string;
+  /** Security triage: confirmed / questionable / dismissed (absent on other runs). */
+  verdict?: SecurityVerdict | null;
+  meta?: SecurityFindingMeta;
 }
 
 export interface ThreadFlowAgent {
@@ -512,6 +530,8 @@ export interface StartThreadFlowReq {
   external_links?: string[];
   instructions?: string;
   config_override?: Partial<FlowPresetConfig>;
+  /** Images (PNG, JPEG, GIF, WebP) and PDFs: at most 6, 20 MiB in all. Every fresh agent thread gets them. */
+  attachments?: PromptImage[];
 }
 
 export type FlowControlAction = 'pause' | 'resume' | 'cancel' | 'skip_step';

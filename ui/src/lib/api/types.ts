@@ -46,6 +46,7 @@ export * from './types/orchestrator';
 export * from './types/personal-agents';
 export type { ProductStopTurnReq, ProductStopTurnResp, ProductTurnIdentity } from './types/product';
 export * from './types/review';
+export * from './types/security-review';
 export * from './types/sessions';
 export * from './types/simulators';
 export * from './types/skills-context';

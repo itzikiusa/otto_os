@@ -558,6 +558,22 @@ test('checksByTaskGroup, checkMix, checkFilter: groups by task group, the ladder
   assert.equal(model.evidenceRound({ kind: 'command' }, 2), 'Round 2');
 });
 
+test('task groups: a collapsed group stays collapsed across live snapshots, coloured by its state', () => {
+  const tasks = [{ id: 'b1', group: 'background-jobs' }, { id: 'g1', group: 'game-path' }];
+  const snapshot = () => [check('a', 1, { task_ids: ['b1'] }), check('b', 2, { task_ids: ['b1'] }), check('c', 3, { task_ids: ['g1'] })];
+  const c = componentFunctions(new URL('../src/modules/threads/flows/FlowChecklistView.svelte', import.meta.url), ['isGroupOpen', 'setGroupOpen'], { groupOpen: {} });
+  const group = (name: string) => model.checksByTaskGroup(snapshot(), tasks).find((g: { name: string }) => g.name === name);
+  assert.equal(c.isGroupOpen(group('background-jobs')), true, 'none passed: starts open');
+  c.setGroupOpen('background-jobs', false);
+  assert.equal(c.isGroupOpen(group('background-jobs')), false, 'a refreshed snapshot (new group objects) keeps the collapse');
+  assert.equal(c.isGroupOpen(group('game-path')), true, 'other groups untouched');
+  const st = (list: { status: string }[]) => model.taskGroupStatus({ checks: list, passed: list.filter((x) => x.status === 'passed').length, failing: list.filter((x) => x.status === 'failed').length });
+  assert.equal(st([{ status: 'pending' }, { status: 'pending' }]), 'pending', '0 of N passed is not green');
+  assert.equal(st([{ status: 'passed' }, { status: 'pending' }]), 'pending');
+  assert.equal(st([{ status: 'passed' }, { status: 'failed' }]), 'failed');
+  assert.equal(st([{ status: 'passed' }, { status: 'passed' }]), 'passed');
+});
+
 test('runRepos, writtenRepos: the repositories of a run over several, and those it wrote to', () => {
   const run = { context_digest: { repos: [{ folder: 'svc-a', branch: 'main' }, { folder: 'svc-b', branch: 'main' }] } };
   assert.deepEqual(plainOf(model.runRepos(run)), ['svc-a', 'svc-b']);
@@ -704,6 +720,16 @@ test('flow launch: a folder / workspace change the person makes while the flow s
   assert.deepEqual(other.opened, []);
 });
 
+test('flow launch: the composer\'s images and PDFs go with the start request', async () => {
+  const sent: Record<string, unknown>[] = [];
+  const { c } = bar({ threadFlows: { start: async (_ws: string, req: Record<string, unknown>) => { sent.push(req); return snapshot('run1', 'sess1'); } } });
+  const png = { mime: 'image/png', data_base64: 'iVBORw0KGgo=', name: 'shot.png' };
+  assert.equal(await c.prepare('/feat add SSO', 'ws1', [png])('/repo'), true);
+  assert.equal(JSON.stringify(sent[0].attachments), JSON.stringify([png]));
+  assert.equal(await c.prepare('/feat add SSO', 'ws1')('/repo'), true);
+  assert.equal('attachments' in sent[1], false, 'text only: no attachments field');
+});
+
 test('flow launch: Launch with no task says so (no worktree, no start)', () => {
   const said: string[] = [];
   const { c } = bar({ toasts: { info: (t: string) => said.push(t), success() {} } });
@@ -834,7 +860,7 @@ test('preset editor: Token cap blank or 0 is No cap (null), never clamped to 100
   assert.equal(draft.config.default_step_budget_secs, 900, 'minutes in the box, seconds in the preset');
 });
 
-test('composer with a flow picked: empty Launch says so, attachments are kept and block it, Ask several never blocks it', async () => {
+test('composer with a flow picked: empty Launch says so, attachments launch it, Ask several never blocks it', async () => {
   const said: string[] = [];
   const runs: string[] = [];
   const c = componentFunctions(new URL('../src/modules/threads/RuntimeStartComposer.svelte', import.meta.url), ['launch'], {
@@ -849,12 +875,8 @@ test('composer with a flow picked: empty Launch says so, attachments are kept an
   c.prompt = 'add SSO';
   c.files = { list: [{ name: 'shot.png' }] };
   await c.launch(true);
-  assert.equal(said[1], 'A flow takes text only');
-  assert.equal(c.files.list.length, 1, 'the attachment is kept, never silently dropped');
-  assert.deepEqual(runs, []);
-  c.files = { list: [] };
-  await c.launch(true);
-  assert.deepEqual(runs, ['add SSO'], 'Ask several (not ready) does not block a flow');
+  assert.deepEqual(said, ['Describe the work first'], 'no "A flow takes text only"');
+  assert.deepEqual(runs, ['add SSO'], 'a flow launches with its attachment, and Ask several (not ready) does not block it');
   assert.equal(c.ownError, '');
 });
 

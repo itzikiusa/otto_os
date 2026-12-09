@@ -125,6 +125,8 @@ otto-keychain.workspace = true
 otto-channels = { workspace = true, features = ["test-util"] }
 otto-agent-protocol = { workspace = true, features = ["test-util"] }
 otto-simulators = { path = "../otto-simulators", features = ["test-util"] }
+# The Security Review's two-origin fixture for tests/security_review.rs.
+otto-security = { path = "../otto-security", features = ["fixture"] }
 # RBAC guard integration tests drive a minimal router via tower's oneshot and
 # read the response body. Pinned to the versions axum 0.8 already resolves.
 tower = { version = "0.5.3", features = ["util"] }

@@ -23,6 +23,39 @@ use crate::types::*;
 /// The per-step budget 0.7.9 presets stamped on every step; 0 is unlimited.
 const LEGACY_STEP_BUDGET_SECS: u64 = 600;
 
+const MAX_ATTACHMENTS: usize = 6;
+const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+/// A start request's attachments checked (type, magic bytes, sizes) and
+/// decoded off the async workers: `(name, mime, bytes)`.
+async fn decode_attachments(
+    items: Vec<otto_core::agent_runtime::PromptImage>,
+) -> Result<Vec<(Option<String>, String, Vec<u8>)>> {
+    if items.len() > MAX_ATTACHMENTS {
+        return Err(Error::PayloadTooLarge(format!(
+            "a flow takes at most {MAX_ATTACHMENTS} attachments"
+        )));
+    }
+    let decoded = tokio::task::spawn_blocking(move || {
+        items
+            .into_iter()
+            .map(|a| {
+                let bytes =
+                    otto_agent_protocol::validate_attachment_bytes(&a.mime, &a.data_base64)?;
+                Ok((a.name, a.mime, bytes))
+            })
+            .collect::<Result<Vec<_>>>()
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("decoding flow attachments: {e}")))??;
+    if decoded.iter().map(|(_, _, b)| b.len()).sum::<usize>() > MAX_ATTACHMENT_BYTES {
+        return Err(Error::PayloadTooLarge(
+            "a flow's attachments exceed 20 MiB in all".into(),
+        ));
+    }
+    Ok(decoded)
+}
+
 pub struct FlowsService {
     pub(crate) store: Store,
     pub(crate) executor: Arc<dyn FlowAgentExecutor>,
@@ -42,6 +75,8 @@ pub struct FlowsService {
     /// Runs whose root thread already heard about the current resource
     /// shortage; cleared once a sample comes back clean.
     resource_notices: std::sync::Mutex<HashSet<Id>>,
+    /// The daemon side of a Security Review (targets, the checks, cases).
+    security: std::sync::OnceLock<Arc<dyn crate::security::SecurityHost>>,
 }
 
 impl FlowsService {
@@ -64,6 +99,7 @@ impl FlowsService {
             preset_writes: Mutex::new(()),
             integration: otto_core::keyed_lock::KeyedLocks::new(),
             resource_notices: std::sync::Mutex::default(),
+            security: std::sync::OnceLock::new(),
         });
         service.watch_lock();
         service
@@ -255,11 +291,36 @@ impl FlowsService {
         self.store.snapshot(id).await
     }
 
+    /// The daemon side of Security Review runs; set once at boot.
+    pub fn set_security_host(&self, host: Arc<dyn crate::security::SecurityHost>) {
+        let _ = self.security.set(host);
+    }
+
+    pub(crate) fn security_host(&self) -> Result<&Arc<dyn crate::security::SecurityHost>> {
+        self.security.get().ok_or_else(|| {
+            Error::Conflict("security reviews with targets are not available here".into())
+        })
+    }
+
+    /// Start a flow for no person (a trigger, an in-process caller): it may
+    /// not test live targets.
     pub async fn start(
         self: &Arc<Self>,
         workspace: Id,
         user: Id,
         req: StartThreadFlowReq,
+    ) -> Result<FlowRunSnapshot> {
+        self.start_by(workspace, user, req, false).await
+    }
+
+    /// `person`: a signed-in person's own credential asked, which alone may
+    /// start a Security Review against live targets.
+    pub async fn start_by(
+        self: &Arc<Self>,
+        workspace: Id,
+        user: Id,
+        mut req: StartThreadFlowReq,
+        person: bool,
     ) -> Result<FlowRunSnapshot> {
         self.initialize().await?;
         if req.prompt.trim().is_empty() || req.cwd.trim().is_empty() {
@@ -267,6 +328,7 @@ impl FlowsService {
                 "a prompt and repository directory are required".into(),
             ));
         }
+        let attachments = decode_attachments(std::mem::take(&mut req.attachments)).await?;
         if serde_json::to_vec(&req)?.len() > 40 * 1024 {
             return Err(Error::PayloadTooLarge(
                 "Thread Flow start request exceeds 40 KiB".into(),
@@ -291,6 +353,7 @@ impl FlowsService {
         if preset.id == "pr-review-readonly" {
             config.read_only = true;
         }
+        crate::security::admit(self, &workspace, &preset.id, &mut config, person).await?;
         if (config.keep_only_measured_wins || config.explore_on_miss)
             && crate::token_opt::git_root(&cwd).await?.is_none()
         {
@@ -335,8 +398,10 @@ impl FlowsService {
             .collect::<Vec<_>>()
             .join("\n");
         let now = Utc::now();
+        let id = new_id();
+        let attachments = self.save_attachments(&id, attachments).await?;
         let run = ThreadFlowRun {
-            id: new_id(),
+            id,
             workspace_id: workspace,
             root_session_id: req.root_session_id,
             preset_id: preset.id,
@@ -366,6 +431,7 @@ impl FlowsService {
             goal: None,
             pull_requests: Vec::new(),
             review_scores: Vec::new(),
+            attachments,
         };
         // Once session creation begins, the run and its thread must settle
         // together even if the HTTP caller disconnects.
@@ -549,6 +615,12 @@ impl FlowsService {
     }
 
     async fn cleanup_worktrees(&self, id: &str) -> Result<()> {
+        // The context files handed to its agents in the run's own folder.
+        if let Ok(run) = self.store.run(id).await
+            && let Some(dir) = crate::token_opt::own_context_dir(Path::new(&run.cwd), id).await
+        {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
         let directory = self.worktrees.join(id);
         let mut entries = match tokio::fs::read_dir(&directory).await {
             Ok(entries) => entries,
@@ -1291,6 +1363,50 @@ impl FlowsService {
         self.evidence.join(run).join(check).join(round.to_string())
     }
 
+    /// Write the request's attachments beside the run's evidence (removed
+    /// with it): `<n>.<subtype>`, the person's name kept in the record.
+    async fn save_attachments(
+        &self,
+        run: &str,
+        decoded: Vec<(Option<String>, String, Vec<u8>)>,
+    ) -> Result<Vec<FlowAttachment>> {
+        use sha2::{Digest, Sha256};
+        let dir = self.evidence.join(run).join("attachments");
+        let io = |e: std::io::Error| Error::Internal(format!("storing a flow attachment: {e}"));
+        let mut out = Vec::with_capacity(decoded.len());
+        for (n, (name, mime, bytes)) in decoded.into_iter().enumerate() {
+            tokio::fs::create_dir_all(&dir).await.map_err(io)?;
+            let ext = mime.rsplit('/').next().unwrap_or("bin");
+            let path = dir.join(format!("{n}.{ext}"));
+            tokio::fs::write(&path, &bytes).await.map_err(io)?;
+            out.push(FlowAttachment {
+                name: clip(&name.unwrap_or_default(), 255).to_string(),
+                mime,
+                bytes: bytes.len() as u64,
+                sha256: Sha256::digest(&bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+                path: path.to_string_lossy().into_owned(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Attachment `n` of a run's request and its content type.
+    pub async fn attachment(&self, id: &str, n: usize) -> Result<(Vec<u8>, String)> {
+        let run = self.store.run(id).await?;
+        let a = run
+            .attachments
+            .into_iter()
+            .nth(n)
+            .ok_or_else(|| Error::NotFound("flow attachment".into()))?;
+        let bytes = tokio::fs::read(&a.path)
+            .await
+            .map_err(|_| Error::NotFound("flow attachment".into()))?;
+        Ok((bytes, a.mime))
+    }
+
     /// The Record step's kept folder (`cases.jsonl`, `recording/`): beside
     /// the run's evidence, readable by its threads and removed with it.
     pub(crate) fn recording(&self, run: &str) -> PathBuf {
@@ -1995,6 +2111,8 @@ pub(crate) fn record_finding(
         fixer_session_id: None,
         created_at: now,
         updated_at: now,
+        verdict: None,
+        meta: serde_json::Map::new(),
     };
     snap.findings.push(f.clone());
     Ok(f)

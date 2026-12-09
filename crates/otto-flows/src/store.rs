@@ -86,7 +86,7 @@ row!(ThreadFlowRun, "thread_flow_runs", "created_at DESC, id DESC";
     context_digest_json: Json => context_digest, metrics_json: Json => metrics,
     summary_markdown, comparison_json: Json => comparison, error_message, created_by,
     created_at, updated_at, finished_at, goal, pull_requests_json: Json => pull_requests,
-    review_scores_json: Json => review_scores,
+    review_scores_json: Json => review_scores, attachments_json: Json => attachments,
 );
 
 row!(ThreadFlowStep, "thread_flow_steps", "step_order, id";
@@ -117,7 +117,7 @@ row!(ThreadFlowQuestion, "thread_flow_questions", "created_at, id";
 row!(ThreadFlowFinding, "thread_flow_findings", "round, created_at, id";
     id, run_id, round, lens, severity, title, file_path, line_start, symbol, claim, evidence,
     fingerprint, duplicate_of, status, verifier_note, assigned_task_id, reviewer_session_id,
-    fixer_session_id, created_at, updated_at,
+    fixer_session_id, created_at, updated_at, verdict, meta_json: Json => meta,
 );
 
 row!(ThreadFlowAgent, "thread_flow_agents", "started_at, id";

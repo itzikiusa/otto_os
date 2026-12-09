@@ -5,6 +5,21 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.13
+
+- **Security Review flow — authenticated testing of live targets** (`/security`).
+  - Targets with a confirmed scope: the review tests only the hosts you add and confirm. Confirmation binds the resolved addresses for 30 days. Safe methods are the default and state-changing ones need an opt-in per target. Production targets are confirmed by typing the host name and get safe methods only, 1 req/s and no Nuclei/ZAP.
+  - Login profiles: a login request or a static token, with a main account and a second one for cross-account checks. Secrets are kept in the macOS Keychain. **Test login** shows where the token came back, never its value. Otto sends every request itself and redacts credentials before an agent, the request log or a report sees them.
+  - Otto's deterministic checks D3–D10 run first: reachability and TLS, authenticated header/cookie/CORS audit, unauthenticated vs authenticated and cross-account matrices, method tampering, token checks, and authenticated Nuclei and ZAP baseline (opt-in, never on production).
+  - Strix-based pentest lanes (access control, authentication & session, injection, server-side & files, exposure, business logic): agents read the code and describe test cases, and Otto runs them in scope through `otto.security_run_cases`. A lane a provider declines is recorded in the report's Coverage and the run goes on, so the review does not depend on any one provider.
+  - AI triage marks every finding **confirmed**, **questionable** or **dismissed**. Findings Otto proves itself stay confirmed unless an agent dismisses them with a reason.
+  - Export the report as SARIF 2.1.0, Markdown or JSON. In the IDE, the Security page links to the project's reviews.
+- **Thread Flows.**
+  - Flows take image and PDF attachments, and every agent that starts a fresh thread sees them.
+  - The checklist and long context go to agents as complete files, so a long checklist is no longer cut off at #113. The repository digest is shorter.
+  - Each check shows its lifecycle state, updated live. The monitor shows task and step progress counts. A checklist group keeps its collapse state and is coloured by state.
+- **Tooling.** `scripts/check.sh` formats each crate with that crate's edition.
+
 ### What's new in 0.7.12
 
 - **Thread Flows — record, change, replay.** Refactors, ports and optimisations are now checked against what the code did before, not against an agent's word.

@@ -39,7 +39,7 @@ pub(crate) fn playbook(category: PresetCategory, kind: StepKind, key: &str) -> &
         }
         (Plan | Scan, Security) => {
             "Review source and configuration defensively. Map the trust boundaries, follow untrusted input to the sinks it reaches, and check authentication, authorisation, secrets and unsafe defaults. \
-             Every finding cites file and line and the path that makes it reachable. Not acceptable: findings without a reachable path, or probing live targets."
+             Every finding cites file and line and the path that makes it reachable. Not acceptable: findings without a reachable path, or sending requests to a live target yourself (with a confirmed set-up, Otto sends your otto.security_run_cases)."
         }
         (Plan | Scan, Review) => {
             "Establish the scope of the change under review: the diff, the files it touches and their callers, and the build and test commands the repository uses. \

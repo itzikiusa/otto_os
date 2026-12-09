@@ -13,6 +13,7 @@ use crate::types::*;
 
 mod agents;
 mod moonshot;
+mod pentest;
 mod record;
 mod review;
 mod tasks;
@@ -71,6 +72,8 @@ pub(crate) struct Report {
     pub(crate) replay_subject: Option<String>,
     /// The Record step: the speedup the request asks for.
     pub(crate) speedup_target: Option<Value>,
+    /// A Security Review agent that will not do its part: `{reason}`.
+    pub(crate) declined: Option<Value>,
 }
 
 /// A blueprint task: the task plus what its worker should know.
@@ -247,6 +250,9 @@ pub(crate) struct Verification {
         deserialize_with = "null_as_default"
     )]
     pub(crate) note: String,
+    /// A Security Review's triage verdict.
+    #[serde(default, deserialize_with = "crate::security::lenient_verdict")]
+    pub(crate) verdict: Option<crate::security::Verdict>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -655,6 +661,10 @@ impl Stage<'_> {
         use StepKind::*;
         match self.spec.kind {
             Scan if self.spec.key == RECORD_STEP => Box::pin(self.record()).await,
+            Scan if self.spec.key == crate::security::PENTEST_STEP => Box::pin(self.pentest()).await,
+            Scan if self.spec.key == "security_scan" && self.run.config.security.is_some() => {
+                Box::pin(self.security_scan()).await
+            }
             Plan | Scan => self.plan_or_scan().await,
             PlanReview => self.one(AgentRole::PlanReviewer, "review-plan",
                 "Review the plan or diagnosis against the actual repository. Give a corrected plan and evidence.").await,
@@ -688,6 +698,9 @@ impl Stage<'_> {
             }
             VerifyFindings => {
                 let round = self.service.store.run(&self.run.id).await?.current_iteration.max(1);
+                if self.run.config.security.is_some() {
+                    return Box::pin(self.security_triage(round)).await;
+                }
                 Ok(self.verify(round, &format!("verify-{round}")).await?.then(|| format!("Review round {round} verified.")))
             }
             FixLoop => Box::pin(self.fix_loop()).await,
@@ -1089,6 +1102,32 @@ impl Stage<'_> {
                 })
             })
             .collect::<Vec<_>>();
+        let final_isolated = if self.run.config.capture_before_after
+            && !self.run.config.read_only
+            && let Ok(Some(stamp)) = self.stamp().await
+        {
+            let path = self
+                .service
+                .worktrees
+                .join(&self.run.id)
+                .join(format!("final-measure-{}", stamp_tag(&stamp)));
+            self.ready_checkout(&path, self.workspace(&path, &stamp))
+                .await?;
+            Some(self.subdir(&path))
+        } else {
+            None
+        };
+        // The summarizer runs there when isolated, else in the run's folder.
+        let checks = crate::token_opt::context_file(
+            final_isolated
+                .as_deref()
+                .unwrap_or(Path::new(&self.run.cwd)),
+            &self.run.id,
+            "summary-checklist.json",
+            &checks,
+            "index",
+        )
+        .await?;
         let measured = measured(&snap.checks);
         let bets = moonshot::ledger(&snap);
         let bets = if bets.is_empty() {
@@ -1105,28 +1144,12 @@ impl Stage<'_> {
             ""
         };
         let prompt = format!(
-            "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Review (each round's score per lens, labelled as the reviewers' own opinion, and why review stopped as the prior phases say); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it. {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist:\n{}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
+            "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Review (each round's score per lens, labelled as the reviewers' own opinion, and why review stopped as the prior phases say); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it. {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist: {checks}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
             snap.run.goal.as_deref().unwrap_or(&snap.run.prompt),
-            clip(&json!(checks).to_string(), 16_000),
             clip(&json!(findings).to_string(), 8000),
             json!(measured),
             clip(&json!(snap.run.review_scores).to_string(), 4000),
         ) + &bets;
-        let final_isolated = if self.run.config.capture_before_after
-            && !self.run.config.read_only
-            && let Ok(Some(stamp)) = self.stamp().await
-        {
-            let path = self
-                .service
-                .worktrees
-                .join(&self.run.id)
-                .join(format!("final-measure-{}", stamp_tag(&stamp)));
-            self.ready_checkout(&path, self.workspace(&path, &stamp))
-                .await?;
-            Some(self.subdir(&path))
-        } else {
-            None
-        };
         let mut final_call = agents::Call::new(AgentRole::Summarizer, "final", &prompt)
             .heavy(self.run.config.capture_before_after);
         if self.run.config.capture_before_after
@@ -1135,10 +1158,25 @@ impl Stage<'_> {
         {
             final_call = final_call.write().isolated(final_isolated.as_deref());
         }
-        let Some(receipt) = self.call(final_call).await? else {
-            return Ok(None);
+        // A Security Review's report stands without its summarizer.
+        let sec = self.run.config.security.is_some();
+        let (summary, rows) = match self.call(final_call).await {
+            Ok(None) => return Ok(None),
+            Ok(Some(r)) if !sec || pentest::declined_reason(&r.report).is_none() => {
+                (r.report.summary, r.report.comparison)
+            }
+            Ok(Some(_)) => (String::new(), Vec::new()),
+            Err(error) if sec => {
+                tracing::warn!(run_id = %self.run.id, %error, "security summarizer failed; the records stand in");
+                (String::new(), Vec::new())
+            }
+            Err(error) => return Err(error),
         };
-        let summary = receipt.report.summary;
+        let summary = if sec {
+            self.security_summary(summary).await?
+        } else {
+            summary
+        };
         // The pull request carries this tree: the run's work as it ended.
         let end = match self.run.config.read_only {
             false => self.stamp().await?,
@@ -1147,7 +1185,7 @@ impl Stage<'_> {
         // Measured checks come first; the agent's rows add what they lack.
         let mut comparison = measured;
         if self.run.config.capture_before_after {
-            for row in receipt.report.comparison {
+            for row in rows {
                 if !comparison.iter().any(|c| c.metric == row.metric) {
                     comparison.push(row);
                 }
@@ -1315,7 +1353,7 @@ pub(crate) fn repo_paths(rel: &str, files: &[String]) -> Vec<String> {
 pub(crate) fn summary_only(kind: StepKind, key: &str) -> bool {
     match kind {
         StepKind::Plan | StepKind::PlanReview | StepKind::Summary | StepKind::FinalSummary => true,
-        StepKind::Scan => key != "security_scan",
+        StepKind::Scan => key != "security_scan" && key != crate::security::PENTEST_STEP,
         _ => false,
     }
 }
@@ -1390,6 +1428,7 @@ fn has_report_keys(v: &Value) -> bool {
             "checklist",
             "stages",
             "triage",
+            "declined",
         ]
         .iter()
         .any(|k| obj.contains_key(*k))

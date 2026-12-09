@@ -7,7 +7,7 @@
   // "Launch flow" submits through that same path (`onsubmit`), so worktree
   // creation and the folder check always run first.
   import { onMount, untrack } from 'svelte';
-  import type { FlowPreset, FlowPresetConfig } from '../../../lib/api/types';
+  import type { FlowPreset, FlowPresetConfig, PromptImage } from '../../../lib/api/types';
   import type { ComposerSlashCommand } from '../../../lib/slashActions';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -146,7 +146,7 @@
     pick(selectedId === hit.id ? null : hit);
   }
 
-  function prepare(message: string, targetWorkspaceId: string): ((dir: string) => Promise<boolean>) | null {
+  function prepare(message: string, targetWorkspaceId: string, attachments: readonly PromptImage[] = []): ((dir: string) => Promise<boolean>) | null {
     const p = selected;
     if (!p || !check(message)) return null;
     const prompt = stripShortcut(message, p.shortcut);
@@ -167,6 +167,7 @@
           cwd: dir,
           external_links,
           config_override,
+          ...(attachments.length ? { attachments: attachments.map(({ mime, data_base64, name }) => ({ mime, data_base64, name })) } : {}),
         });
         if (selectedId === p.id) pick(null);
         const sid = snap.run.root_session_id;
@@ -193,8 +194,8 @@
     };
   }
 
-  async function launch(message: string, dir: string): Promise<boolean> {
-    const run = prepare(message, workspaceId);
+  async function launch(message: string, dir: string, attachments: readonly PromptImage[] = []): Promise<boolean> {
+    const run = prepare(message, workspaceId, attachments);
     return run ? run(dir) : false;
   }
 

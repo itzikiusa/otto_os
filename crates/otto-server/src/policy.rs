@@ -211,6 +211,7 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
             }
         }
         "ide" => ide_policy_for(method, p).unwrap_or(Deny),
+        "security-targets" | "security-profiles" => Require(Agents, rw),
         "fs" if is_fs_host_path(p) => Require(Agents, Edit),
         "database-changes"
             if p == "/database-changes"
@@ -677,6 +678,9 @@ fn workspaces_policy(
             _ => Deny,
         },
         "thread-flows" => Require(Agents, if get { View } else { Edit }),
+        "security-targets" if p == "/workspaces/{wid}/security-targets" => {
+            Require(Agents, if get { View } else { Edit })
+        }
         "runtime-sessions" if p.starts_with("/workspaces/{id}/runtime-sessions") => {
             Require(Agents, if get { View } else { Edit })
         }
@@ -1060,6 +1064,14 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
     if p == "/ide/debug/sessions/{id}/port" {
         return Some(A);
     }
+    // Security Review targets and accounts (any method): they authorize
+    // requests to live systems and hold login secrets; a person's own.
+    if p == "/workspaces/{wid}/security-targets"
+        || p.starts_with("/security-targets/")
+        || p.starts_with("/security-profiles/")
+    {
+        return Some(A);
+    }
     // Minting: a PAT (a laundered human credential), MCP tokens, share links
     // (a share token passes `agent_attach_rule` on /ws/term — S1-02; an IDE
     // collab room share token grants guest read/write on the workspace root).
@@ -1422,6 +1434,29 @@ mod tests {
         // Reading the bridges / k8s clusters stays untagged.
         assert_eq!(c(Method::GET, "/api/v1/workspaces/{id}/integrations"), None);
         assert_eq!(c(Method::GET, "/api/v1/k8s/clusters"), None);
+    }
+
+    /// Security Review targets and accounts are a person's own: every route,
+    /// reads included, refuses an agent, MCP or shared credential.
+    #[test]
+    fn security_targets_and_profiles_are_person_only() {
+        for (m, p) in [
+            (Method::GET, "/api/v1/workspaces/{wid}/security-targets"),
+            (Method::POST, "/api/v1/workspaces/{wid}/security-targets"),
+            (Method::PUT, "/api/v1/security-targets/{id}"),
+            (Method::DELETE, "/api/v1/security-targets/{id}"),
+            (Method::POST, "/api/v1/security-targets/{id}/resolve"),
+            (Method::POST, "/api/v1/security-targets/{id}/confirm"),
+            (Method::POST, "/api/v1/security-targets/{id}/profiles"),
+            (Method::PUT, "/api/v1/security-profiles/{id}"),
+            (Method::DELETE, "/api/v1/security-profiles/{id}"),
+            (Method::POST, "/api/v1/security-profiles/{id}/test"),
+        ] {
+            assert_eq!(route_class(&m, p), Some(RouteClass::Admin), "{m} {p}");
+            assert!(!agent_root_write_allowed(&m, p), "{m} {p}");
+            assert!(matches!(policy_for(&m, p), Require(..)), "{m} {p}");
+        }
+        assert!(crate::feature_guard::credential_class_gate(RouteClass::Admin, false).is_err());
     }
 
     /// F5: an environment's variables decide where a bound secret may go, so

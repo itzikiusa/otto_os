@@ -8,6 +8,7 @@ pub mod heavy_lock;
 mod playbooks;
 pub mod presets;
 mod pull_request;
+pub mod security;
 mod service;
 mod store;
 mod token_opt;
@@ -16,6 +17,7 @@ mod watchdog;
 
 pub use api::{FlowRepo, FlowsCtx, api_router};
 pub use executor::{FlowAgentExecutor, RuntimeFlowExecutor};
+pub use security::{SecurityHost, SecurityRunConfig};
 pub use service::FlowsService;
 
 /// Apply the Agents feature grant before distributing flow row bodies on WS.

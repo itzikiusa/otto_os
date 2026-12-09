@@ -4503,6 +4503,7 @@ version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "chrono",
  "futures-util",
  "nix 0.31.3",
@@ -4979,6 +4980,7 @@ dependencies = [
 name = "otto-security"
 version = "0.7.0"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
  "chrono-tz",
  "flate2",
@@ -5058,6 +5060,7 @@ dependencies = [
  "otto-review",
  "otto-rooms",
  "otto-sandbox",
+ "otto-security",
  "otto-sessions",
  "otto-simulators",
  "otto-skills",
@@ -5322,7 +5325,7 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.7.12"
+version = "0.7.13"
 dependencies = [
  "axum",
  "axum-server",

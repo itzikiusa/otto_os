@@ -11,8 +11,8 @@ use super::{
 };
 use crate::service::{checkpoint, skills_passed};
 use crate::token_opt::{
-    apply_slice, clip, diff_stat, is_owned, normalize_owned_path, owned_path, prepare_worktree,
-    slice_brief, stat_in, task_owned_path, tree,
+    apply_slice, clip, context_file, diff_stat, is_owned, normalize_owned_path, owned_path,
+    prepare_worktree, slice_brief, stat_in, task_owned_path, tree,
 };
 use crate::types::*;
 
@@ -550,13 +550,21 @@ impl Stage<'_> {
         let checks: Vec<_> = (checklist.iter().enumerate())
             .map(|(i, c)| json!({"index": i, "title": c.title, "detail": c.detail, "kind": c.kind, "priority": c.priority, "method": c.method, "command": c.command, "how": c.how, "expect": c.expect, "requests": c.requests}))
             .collect();
+        let cwd = Path::new(&self.run.cwd);
+        let rows = context_file(cwd, &self.run.id, "coverage-tasks.json", &rows, "index").await?;
+        let checks = context_file(
+            cwd,
+            &self.run.id,
+            "coverage-checklist.json",
+            &checks,
+            "index",
+        )
+        .await?;
         let prompt = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. CHECKLIST COVERAGE REVIEW: read the request, the blueprint's tasks and its checklist below, and return ONLY what is missing or unfalsifiable as one JSON object: \
              {{summary, checklist: [{{title, detail, kind, priority, command: one command whose exit code is the verdict, never one that starts a service, how, expect, skill, metric, {API_REQUESTS}, method, why_judgment, tasks: [0-based task indexes it concerns], replaces: the index of the existing check it replaces}}], revert: [indexes of high-priority test checks whose test would still pass with the change reverted]}}.\n\
              Add a check for each case the rules below call for that the checklist misses. Replace a check that would still pass if the work were broken, and a judgment check a tool could decide, with one that fails. Return an empty checklist when nothing is missing; never repeat a check that is there.\n\
-             {COVERAGE}\n{LADDER}\n{presets}Tasks: {}\nChecklist: {}",
-            clip(&json!(rows).to_string(), 20_000),
-            clip(&json!(checks).to_string(), 40_000),
+             {COVERAGE}\n{LADDER}\n{presets}Tasks: {rows}\nChecklist: {checks}",
         );
         let call = Call::new(AgentRole::PlanReviewer, "task-list-coverage", &prompt)
             .assignment(assignment);
