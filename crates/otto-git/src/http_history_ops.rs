@@ -10,8 +10,10 @@ use axum::{Extension, Json, Router};
 use otto_core::api::{RepoStatusResp, ResetResp};
 use otto_core::auth::AuthUser;
 use otto_core::domain::WorkspaceRole;
-use otto_core::Id;
+use otto_core::{Error, Id};
 use serde::Deserialize;
+
+use crate::local::{nul_records, GitCmd};
 
 use super::{repo_ctx, repo_lock, status_after_release, ApiResult, GitCtx};
 
@@ -101,6 +103,9 @@ pub(super) struct RestoreConflictReq {
 /// Re-open a file resolved during the current operation (G-260): `git
 /// checkout -m -- <path>` rebuilds its conflict from the index's
 /// resolve-undo record. It overwrites the working file; the UI confirms.
+/// Only while a merge/rebase/cherry-pick/revert is underway, and only for
+/// a path that operation left unmerged or resolved, matched LITERALLY: a
+/// glob or folder pathspec reverted every unstaged edit it matched.
 pub(super) async fn repo_conflict_restore(
     State(s): State<Arc<dyn GitCtx>>,
     Extension(user): Extension<AuthUser>,
@@ -114,7 +119,27 @@ pub(super) async fn repo_conflict_restore(
     let lock = repo_lock(&id);
     let g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
+    if git.op_in_progress().await.is_none() {
+        return Err(
+            Error::Conflict("no merge, rebase or cherry-pick is in progress".into()).into(),
+        );
+    }
+    let listed = git
+        .exec_text(&GitCmd::read(&[
+            "ls-files",
+            "-z",
+            "--unmerged",
+            "--resolve-undo",
+        ]))
+        .await?;
+    if !nul_records(&listed).any(|r| r.split_once('\t').map(|(_, p)| p) == Some(path)) {
+        return Err(Error::Invalid(format!(
+            "'{path}' is not a conflicted or resolved file of the operation in progress"
+        ))
+        .into());
+    }
     git.confined_worktree_file(path, false).await?;
-    git.run(&["checkout", "-m", "--", path]).await?;
+    git.exec_locked(&GitCmd::write(&["checkout", "-m"]).paths([path]))
+        .await?;
     status_after_release(&git, g).await
 }

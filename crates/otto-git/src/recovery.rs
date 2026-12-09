@@ -27,7 +27,9 @@ pub struct RecoveryEntry {
 }
 
 /// Where Otto keeps the tip a branch/tag delete, reset, amend or rebase moved
-/// away from: `<prefix><kind>/<unix seconds>-<name>`, dropped after 30 days (G-005).
+/// away from: `<prefix><kind>/<unix seconds>.<oid prefix>-<name>`, dropped after
+/// 30 days (G-005). The oid keeps two keeps of one second apart (two quick
+/// discards overwrote the first backup); older refs lack `.<oid prefix>`.
 pub(crate) const KEPT_PREFIX: &str = "refs/otto/recovery/";
 const KEPT_SECS: i64 = 30 * 24 * 3600;
 
@@ -35,6 +37,7 @@ const KEPT_SECS: i64 = 30 * 24 * 3600;
 fn kept_parts(refname: &str) -> Option<(&str, i64, &str)> {
     let (kind, rest) = refname.strip_prefix(KEPT_PREFIX)?.split_once('/')?;
     let (ts, name) = rest.split_once('-')?;
+    let ts = ts.split_once('.').map_or(ts, |(secs, _)| secs);
     Some((kind, ts.parse().ok()?, name))
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,7 +114,10 @@ impl LocalGit {
         let now = chrono::Utc::now().timestamp();
         let mut stdin = String::new();
         for (name, oid) in tips {
-            stdin.push_str(&format!("update {KEPT_PREFIX}{kind}/{now}-{name} {oid}\n"));
+            let short = &oid[..oid.len().min(12)];
+            stdin.push_str(&format!(
+                "update {KEPT_PREFIX}{kind}/{now}.{short}-{name} {oid}\n"
+            ));
         }
         let old = self
             .run_read(&["for-each-ref", "--format=%(refname)", KEPT_PREFIX])
@@ -744,6 +750,54 @@ mod tests {
             .unwrap()
             .iter()
             .all(|r| !r.kept));
+    }
+
+    /// Review4 compat #2: two discards in the same second keep two backups
+    /// (the ref name carries the kept oid), and both names still parse for
+    /// Recovery and the 30-day pruning.
+    #[tokio::test]
+    async fn two_backups_in_one_second_are_both_kept() {
+        assert_eq!(
+            kept_parts("refs/otto/recovery/discard/1700.0123abcd-changes"),
+            Some(("discard", 1700, "changes"))
+        );
+        assert_eq!(
+            kept_parts("refs/otto/recovery/branch-delete/1700-feat-x"),
+            Some(("branch-delete", 1700, "feat-x"))
+        );
+        for _ in 0..20 {
+            let (dir, local) = fixture();
+            let d = dir.path();
+            let t0 = chrono::Utc::now().timestamp();
+            std::fs::write(d.join("file1"), "a\n").unwrap();
+            let a = local.stash_backup("hunk-discard").await.unwrap().unwrap();
+            std::fs::write(d.join("file1"), "b\n").unwrap();
+            let b = local.stash_backup("hunk-discard").await.unwrap().unwrap();
+            if chrono::Utc::now().timestamp() != t0 {
+                continue; // crossed a second: try again
+            }
+            let kept = git(
+                d,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    "refs/otto/recovery/hunk-discard/",
+                ],
+            );
+            let mut kept: Vec<&str> = kept.lines().collect();
+            kept.sort();
+            let mut want = vec![a.as_str(), b.as_str()];
+            want.sort();
+            assert_eq!(kept, want);
+            let rows = local.recovery_log(50, 0).await.unwrap();
+            let listed = rows
+                .iter()
+                .filter(|r| r.kept && r.subject.starts_with("changes before hunk discard"))
+                .count();
+            assert_eq!(listed, 2, "{rows:?}");
+            return;
+        }
+        panic!("never ran two backups within one second");
     }
 
     /// S2-22: GET /bisect on a repo with no commits reports inactive.

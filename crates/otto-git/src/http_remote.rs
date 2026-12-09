@@ -127,7 +127,9 @@ pub(super) async fn repo_tag_create(
 
 /// Push (or, with `delete`, delete) tag `name` on `remote` — the remote
 /// the person picked, else the repository's push default (G-196). The bound
-/// account's token goes only to a remote on origin's host.
+/// account's token goes only to a remote on origin's host. `remote` must be
+/// a configured remote, as for a remote branch delete: a path or URL would
+/// push to (or delete tags in) any repository on this Mac.
 async fn tag_push_to(
     s: &Arc<dyn GitCtx>,
     user: &AuthUser,
@@ -141,6 +143,9 @@ async fn tag_push_to(
         Some(r) => r.to_string(),
         None => git.push_remote_for("").await,
     };
+    if !git.remotes().await?.iter().any(|r| r.name == remote) {
+        return Err(Error::Invalid(format!("no remote named '{remote}'")));
+    }
     let token = if remote == "origin" || remote_shares_origin_host(git, &remote).await {
         optional_token(s, user, repo).await?
     } else {

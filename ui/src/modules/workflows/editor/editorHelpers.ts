@@ -1,5 +1,6 @@
 import type { NodeTypeSpec, WorkflowEdge, WorkflowGraph, WorkflowNode } from '../../../lib/api/types';
 import { nextEdgeId } from '../canvasGeometry';
+import { newStepParams } from '../inspector/util';
 import { autoLayout } from './autoLayout';
 import { continueClashes, missingSkills, stepProvider } from './stepRules';
 
@@ -51,7 +52,7 @@ export function insertStepOnEdgeGraph(
   return {
     newNodeId: id,
     graph: {
-      nodes: [...graph.nodes, { id, kind: t.kind, name: t.label, x: 0, y: 0, params: {} }],
+      nodes: [...graph.nodes, { id, kind: t.kind, name: t.label, x: 0, y: 0, params: newStepParams(t.kind) }],
       edges: [...rest, e1, e2],
     },
   };

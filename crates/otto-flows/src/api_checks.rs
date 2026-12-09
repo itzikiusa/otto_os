@@ -43,6 +43,16 @@ pub(crate) fn is_loopback(base_url: &str) -> bool {
     !authority.contains('@') && matches!(host.as_deref(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
+/// A planned url keeps `{{base_url}}`'s scheme, host and port: what follows
+/// the placeholder starts the path, query or fragment. `{{base_url}}@host/`
+/// (userinfo), `{{base_url}}.host` or `{{base_url}}{{var}}` re-aimed the
+/// request past the loopback port the daemon chose.
+pub(crate) fn on_base_url(url: &str) -> bool {
+    url.trim_start()
+        .strip_prefix("{{base_url}}")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+}
+
 impl FlowsService {
     /// Run check `cid`'s requests against `base_url` for `session`, a worker
     /// thread of the check's own run, and record the run on the flow.
@@ -77,6 +87,12 @@ impl FlowsService {
             .ok_or_else(|| Error::NotFound("flow check".into()))?;
         if check.requests.is_empty() {
             return Err(Error::Invalid("this check has no requests to run".into()));
+        }
+        // Rows stored before the rule are checked where they are sent.
+        if !check.requests.iter().all(|r| on_base_url(&r.url)) {
+            return Err(Error::Invalid(
+                "each request url must continue {{base_url}} with a path, query or fragment".into(),
+            ));
         }
         if !is_loopback(base_url) {
             return Err(Error::Invalid(
