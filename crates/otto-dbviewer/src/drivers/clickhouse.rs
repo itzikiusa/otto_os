@@ -3167,7 +3167,15 @@ impl Driver for ClickhouseDriver {
         let spans = split_statements(text, SqlDialect::Clickhouse);
         if spans.len() > 1 {
             return self
-                .run_ch_batch(cfg, &spans, max_rows, active_db, timeout_secs, token, req.continue_on_error)
+                .run_ch_batch(
+                    cfg,
+                    &spans,
+                    max_rows,
+                    active_db,
+                    timeout_secs,
+                    token,
+                    req.continue_on_error,
+                )
                 .await;
         }
         // 0 spans ⇒ comment-only paste: run the original text (unchanged behavior).

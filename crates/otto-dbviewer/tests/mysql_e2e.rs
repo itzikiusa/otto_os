@@ -945,7 +945,10 @@ async fn mysql_timeout_covers_lowercase_commands_and_batches() {
                 assert_eq!(result.rows[0][0], json!(1), "{sql}");
                 let last = result.more_results.last().expect("the timed-out entry");
                 assert!(last.errored, "{sql}");
-                assert!(last.rows.is_empty() || last.rows[0][0] != json!(2), "{sql}: SELECT 2 ran");
+                assert!(
+                    last.rows.is_empty() || last.rows[0][0] != json!(2),
+                    "{sql}: SELECT 2 ran"
+                );
                 last.message.clone().unwrap_or_default()
             }
         };
@@ -1006,7 +1009,10 @@ async fn mysql_session_sql_mode_reads_as_text() {
         .await
         .unwrap();
     let mode = r.rows[0][0].as_str().expect("sql_mode is a string");
-    assert!(!otto_dbviewer::drivers::mysql::sql_mode_has_no_backslash_escapes(mode), "{mode}");
+    assert!(
+        !otto_dbviewer::drivers::mysql::sql_mode_has_no_backslash_escapes(mode),
+        "{mode}"
+    );
 }
 
 /// C-086: after a timed-out migration the user can tell what was applied.
@@ -1033,12 +1039,22 @@ async fn mysql_timed_out_script_reports_the_statements_that_ran() {
     assert!(!result.errored, "CREATE TABLE t1 ran");
     let interrupted = result.more_results.last().expect("the timed-out entry");
     assert!(interrupted.errored);
-    assert!(interrupted.message.as_deref().unwrap_or("").contains("timed out"), "{interrupted:?}");
+    assert!(
+        interrupted
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out"),
+        "{interrupted:?}"
+    );
     let probe = query(
         "SELECT COUNT(*) FROM information_schema.tables \
          WHERE table_schema = DATABASE() AND table_name IN ('otto_c086_t1', 'otto_c086_t2')",
     );
-    assert_eq!(driver.run(&cfg(), &probe).await.unwrap().rows[0][0], json!(1));
+    assert_eq!(
+        driver.run(&cfg(), &probe).await.unwrap().rows[0][0],
+        json!(1)
+    );
     driver.run(&cfg(), &cleanup).await.unwrap();
 }
 

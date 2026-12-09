@@ -2473,7 +2473,10 @@ mod tests {
     // bare, `'` opens a span here and `'tmp'` would name the key tmp.
     #[test]
     fn split_args_reads_ui_quoted_apostrophe_and_hash_keys_back() {
-        assert_eq!(split_args(r#"GET "user:o'brien""#), vec!["GET", "user:o'brien"]);
+        assert_eq!(
+            split_args(r#"GET "user:o'brien""#),
+            vec!["GET", "user:o'brien"]
+        );
         assert_eq!(split_args(r#"GET "'tmp'""#), vec!["GET", "'tmp'"]);
         assert_eq!(split_args("GET #tmp"), vec!["GET", "#tmp"]);
         assert!(try_split_args("GET user:o'brien").is_err());

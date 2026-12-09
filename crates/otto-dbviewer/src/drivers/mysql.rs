@@ -3726,9 +3726,13 @@ mod tests {
 
     #[test]
     fn sql_mode_flag_is_read_from_the_mode_list() {
-        assert!(sql_mode_has_no_backslash_escapes("STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES"));
+        assert!(sql_mode_has_no_backslash_escapes(
+            "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES"
+        ));
         assert!(sql_mode_has_no_backslash_escapes("no_backslash_escapes"));
-        assert!(!sql_mode_has_no_backslash_escapes("STRICT_TRANS_TABLES,ANSI_QUOTES"));
+        assert!(!sql_mode_has_no_backslash_escapes(
+            "STRICT_TRANS_TABLES,ANSI_QUOTES"
+        ));
         assert!(!sql_mode_has_no_backslash_escapes(""));
     }
 

@@ -154,7 +154,13 @@ async fn postgres_identity_and_generated_columns_carry_extra() {
         .object_detail(&cfg(), &NodePath::parse("db:public/table:otto_c275"))
         .await
         .expect("object_detail(otto_c275)");
-    let extra = |name: &str| detail.columns.iter().find(|c| c.name == name).and_then(|c| c.extra.clone());
+    let extra = |name: &str| {
+        detail
+            .columns
+            .iter()
+            .find(|c| c.name == name)
+            .and_then(|c| c.extra.clone())
+    };
     assert_eq!(extra("id").as_deref(), Some("IDENTITY ALWAYS"));
     assert_eq!(extra("n"), None);
     assert_eq!(extra("twice").as_deref(), Some("STORED GENERATED"));

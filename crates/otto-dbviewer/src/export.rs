@@ -892,8 +892,16 @@ mod tests {
         for format in [ExportFormat::Ndjson, ExportFormat::Json] {
             let (text, _) = render(format, &columns, &rows);
             let v: Value = serde_json::from_str(text.trim()).unwrap();
-            let obj = if format == ExportFormat::Json { v[0].clone() } else { v };
-            assert_eq!(obj, json!({"id": 1, "id (2)": 7, "id (2) (2)": 9}), "{text}");
+            let obj = if format == ExportFormat::Json {
+                v[0].clone()
+            } else {
+                v
+            };
+            assert_eq!(
+                obj,
+                json!({"id": 1, "id (2)": 7, "id (2) (2)": 9}),
+                "{text}"
+            );
         }
     }
 

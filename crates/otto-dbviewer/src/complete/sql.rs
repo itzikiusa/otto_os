@@ -285,7 +285,10 @@ fn push_columns(
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     if qualifier.is_none() && targets.len() > 1 {
         for (tname, _) in &targets {
-            for f in lookup(tname).map(|o| o.fields.as_slice()).unwrap_or_default() {
+            for f in lookup(tname)
+                .map(|o| o.fields.as_slice())
+                .unwrap_or_default()
+            {
                 *counts.entry(f.name.to_ascii_lowercase()).or_default() += 1;
             }
         }
@@ -826,9 +829,18 @@ mod tests {
     #[test]
     fn ambiguous_joined_columns_are_qualified() {
         let c = analyze_p("SELECT  FROM orders o JOIN customers c ON 1=1 WHERE ");
-        let labels: Vec<String> = assemble(&c, &snap(), &[], &[]).into_iter().map(|i| i.label).collect();
-        assert!(labels.contains(&"o.id".to_string()) && labels.contains(&"c.id".to_string()), "{labels:?}");
-        assert!(labels.contains(&"city".to_string()) && labels.contains(&"note".to_string()), "{labels:?}");
+        let labels: Vec<String> = assemble(&c, &snap(), &[], &[])
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert!(
+            labels.contains(&"o.id".to_string()) && labels.contains(&"c.id".to_string()),
+            "{labels:?}"
+        );
+        assert!(
+            labels.contains(&"city".to_string()) && labels.contains(&"note".to_string()),
+            "{labels:?}"
+        );
         assert!(!labels.contains(&"id".to_string()), "{labels:?}");
     }
 
@@ -836,19 +848,35 @@ mod tests {
     // not a table slot; Enter on the first row must not turn `u` into a table.
     #[test]
     fn no_tables_after_a_finished_table_reference() {
-        assert_eq!(analyze_p("SELECT * FROM users u").expect, SqlExpect::Keyword);
+        assert_eq!(
+            analyze_p("SELECT * FROM users u").expect,
+            SqlExpect::Keyword
+        );
         assert_eq!(analyze_p("SELECT * FROM users ").expect, SqlExpect::Keyword);
-        assert_eq!(analyze_p("SELECT * FROM shop.users ").expect, SqlExpect::Keyword);
+        assert_eq!(
+            analyze_p("SELECT * FROM shop.users ").expect,
+            SqlExpect::Keyword
+        );
         assert_eq!(analyze_p("SELECT * FROM users").expect, SqlExpect::Table);
         assert_eq!(analyze_p("SELECT * FROM users, ").expect, SqlExpect::Table);
-        assert_eq!(analyze_p("SELECT * FROM users u, ord").expect, SqlExpect::Table);
+        assert_eq!(
+            analyze_p("SELECT * FROM users u, ord").expect,
+            SqlExpect::Table
+        );
         assert_eq!(analyze_p("SELECT * FROM shop.").expect, SqlExpect::Table);
         assert_eq!(analyze_p("SELECT * FROM a JOIN ").expect, SqlExpect::Table);
         let c = analyze_p("SELECT * FROM orders wh");
-        let (items, _) =
-            assemble_for_prefix(&c, &snap(), &["SELECT", "WHERE", "GROUP"], &[], "SELECT * FROM orders wh");
+        let (items, _) = assemble_for_prefix(
+            &c,
+            &snap(),
+            &["SELECT", "WHERE", "GROUP"],
+            &[],
+            "SELECT * FROM orders wh",
+        );
         assert_eq!(items.first().map(|i| i.label.as_str()), Some("WHERE"));
-        assert!(!items.iter().any(|i| i.label == "orders" || i.label == "customers"));
+        assert!(!items
+            .iter()
+            .any(|i| i.label == "orders" || i.label == "customers"));
     }
 
     #[test]

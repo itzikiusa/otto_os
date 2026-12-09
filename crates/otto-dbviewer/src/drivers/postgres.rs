@@ -862,7 +862,16 @@ impl Driver for PostgresDriver {
 
         let spans = split_statements(text, SqlDialect::Postgres);
         if spans.len() > 1 {
-            return run_batch(&pool, &spans, max_rows, active_schema, timeout_ms, token, req.continue_on_error).await;
+            return run_batch(
+                &pool,
+                &spans,
+                max_rows,
+                active_schema,
+                timeout_ms,
+                token,
+                req.continue_on_error,
+            )
+            .await;
         }
         let statement = spans.first().map(|s| s.text.as_str()).unwrap_or(text);
         let started = Instant::now();
@@ -3033,8 +3042,14 @@ mod tests {
     #[test]
     fn identity_and_generated_columns_carry_their_extra() {
         assert_eq!(pg_column_extra("a", "").as_deref(), Some("IDENTITY ALWAYS"));
-        assert_eq!(pg_column_extra("d", "").as_deref(), Some("IDENTITY BY DEFAULT"));
-        assert_eq!(pg_column_extra("", "s").as_deref(), Some("STORED GENERATED"));
+        assert_eq!(
+            pg_column_extra("d", "").as_deref(),
+            Some("IDENTITY BY DEFAULT")
+        );
+        assert_eq!(
+            pg_column_extra("", "s").as_deref(),
+            Some("STORED GENERATED")
+        );
         assert_eq!(pg_column_extra("", ""), None);
     }
 
