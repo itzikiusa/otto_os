@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use super::probes::alike;
 use super::profiles::{self, Role};
 use super::send::{SecurityClient, SendOutcome, SendRequest, Tamper};
-use super::targets::SecurityTarget;
+use super::targets::{Environment, SecurityTarget};
 use crate::routes_discovery::DiscoveredEndpoint;
 use crate::{Check, EngineRun, Finding, ScanSettings, SecurityScans, Severity};
 
@@ -150,6 +150,9 @@ pub async fn run(
     match job.primary.clone() {
         Some(p) => job.tokens(&seen, &p).await,
         None => job.skip("D8: needs a primary profile".into()),
+    }
+    if let Some(why) = engines_refused(target) {
+        job.skip(why);
     }
     Ok(job.report)
 }
@@ -671,6 +674,23 @@ fn inside(allowed: &[std::net::IpAddr], addrs: &[SocketAddr]) -> Result<()> {
     }
 }
 
+/// Why D9/D10 may not run on `target`: Nuclei templates and the ZAP spider
+/// (forms) send POST and other unsafe methods, outside `send`'s method,
+/// budget and log guard, so they run only where unsafe methods are opted in
+/// and never on production.
+pub fn engines_refused(target: &SecurityTarget) -> Option<String> {
+    let why = if target.spec.environment == Environment::Production {
+        "a production target"
+    } else if !target.spec.unsafe_methods_ok {
+        "the target allows safe methods only"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "D9 Nuclei / D10 ZAP: {why}, and their templates and spider send unsafe methods outside the request guard"
+    ))
+}
+
 /// D9: Nuclei on the target and `paths`, as its primary profile (secret
 /// file), at the target's rate, pinned to the confirmed addresses.
 #[allow(clippy::too_many_arguments)]
@@ -684,10 +704,14 @@ pub async fn nuclei(
     settings: &ScanSettings,
     cancel: &CancellationToken,
 ) -> Result<(EngineRun, Vec<Finding>)> {
+    if let Some(why) = engines_refused(target) {
+        return Err(Error::Forbidden(why));
+    }
     let (legacy, allowed) = engine_target(target)?;
     let review = crate::dast::Review {
         auth: primary_header(client, run_id, target).await?,
         rate: target.spec.rate_rps.ceil().max(1.0) as u32,
+        concurrency: target.spec.max_concurrency.max(1),
     };
     let verify = |addrs: Vec<SocketAddr>| {
         let checked = inside(&allowed, &addrs);
@@ -720,6 +744,9 @@ pub async fn zap(
     settings: &ScanSettings,
     cancel: &CancellationToken,
 ) -> Result<(EngineRun, Vec<Finding>)> {
+    if let Some(why) = engines_refused(target) {
+        return Err(Error::Forbidden(why));
+    }
     let (legacy, allowed) = engine_target(target)?;
     let mut excludes = target.spec.path_excludes.clone();
     for profile in profiles::list(&client.pool, &target.id).await? {

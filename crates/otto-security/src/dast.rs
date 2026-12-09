@@ -55,6 +55,8 @@ const SECRET_TEMPLATE_HINTS: &[&str] = &[
 pub(crate) struct Review {
     pub auth: Option<(String, String)>,
     pub rate: u32,
+    /// The target's `max_concurrency`: caps Nuclei's `-concurrency`.
+    pub concurrency: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -275,7 +277,7 @@ where
         &template_dirs,
         proxy.port(),
         settings,
-        review.map_or(RATE_LIMIT_PER_SEC, |r| r.rate),
+        review.map_or((RATE_LIMIT_PER_SEC, u32::MAX), |r| (r.rate, r.concurrency)),
         secret_file.as_deref(),
     );
 
@@ -493,7 +495,7 @@ fn nuclei_args(
         template_dirs,
         proxy_port,
         settings,
-        RATE_LIMIT_PER_SEC,
+        (RATE_LIMIT_PER_SEC, u32::MAX),
         None,
     )
 }
@@ -535,10 +537,10 @@ fn nuclei_args_with_list(
     template_dirs: &[PathBuf],
     proxy_port: u16,
     settings: &ScanSettings,
-    rate: u32,
+    (rate, max_concurrency): (u32, u32),
     secret_file: Option<&Path>,
 ) -> Vec<String> {
-    let concurrency = u32::from(settings.parallelism).clamp(1, 2) * 4;
+    let concurrency = (u32::from(settings.parallelism).clamp(1, 2) * 4).min(max_concurrency.max(1));
     let mut args = if let Some(list) = targets_file {
         vec!["-l".into(), list.to_string_lossy().into_owned()]
     } else {
@@ -1714,22 +1716,24 @@ printf '%s\n' '{{"template-id":"git-config","matched-at":"'"$TARGET"'/.git/confi
         let tools = root.join("tools");
         let secret = "otto-review-secret-7a1c";
         // Fails (no finding) when the value is in argv, the secret file lacks
-        // it, or the target's rate is not passed.
+        // it, or the target's rate or concurrency cap is not passed.
         let script = format!(
             r#"#!/bin/sh
 for a in "$@"; do case "$a" in *{secret}*) exit 97 ;; esac; done
-TARGET=""; FILE=""; RATE=""
+TARGET=""; FILE=""; RATE=""; CONC=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -u) TARGET="$2"; shift 2 ;;
     -secret-file) FILE="$2"; shift 2 ;;
     -rate-limit) RATE="$2"; shift 2 ;;
+    -concurrency) CONC="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
 [ -n "$FILE" ] || exit 96
 case "$(cat "$FILE")" in *'"key":"jwt-auth","value":"{secret}"'*) ;; *) exit 95 ;; esac
 [ "$RATE" = 3 ] || exit 94
+[ "$CONC" = 2 ] || exit 93
 printf '%s\n' '{{"template-id":"authed","matched-at":"'"$TARGET"'/","info":{{"name":"Authed","severity":"low","description":"d","tags":["exposure"]}}}}'
 "#
         );
@@ -1746,6 +1750,7 @@ printf '%s\n' '{{"template-id":"authed","matched-at":"'"$TARGET"'/","info":{{"na
         let review = Review {
             auth: Some(("jwt-auth".into(), secret.into())),
             rate: 3,
+            concurrency: 2,
         };
         let engine = Engine::new(&tools, crate::engine::EngineKind::Nuclei);
         let (_, findings) = run_review(
@@ -2021,6 +2026,7 @@ esac
         let review = Review {
             auth: Some(("X-Otto-Review".into(), "live-nuclei-secret".into())),
             rate: 20,
+            concurrency: 4,
         };
         let settings = ScanSettings {
             parallelism: 1,

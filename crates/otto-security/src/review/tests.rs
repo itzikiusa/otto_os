@@ -883,6 +883,14 @@ mod checks_and_cases {
                 "{check} ran: {report:?}"
             );
         }
+        // Safe methods only: Coverage says why D9/D10 did not run.
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.starts_with("D9 Nuclei / D10 ZAP: the target allows safe methods only")),
+            "{report:?}"
+        );
 
         let d5 = of(&report.findings, "D5");
         assert_eq!(d5.len(), 1, "only the public route: {d5:?}");
@@ -917,6 +925,63 @@ mod checks_and_cases {
         for f in &report.findings {
             for id in &f.request_ids {
                 assert!(logged.contains(id.as_str()), "{id} logged");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nuclei_and_zap_run_only_with_the_unsafe_opt_in_and_never_on_production() {
+        let e = env().await;
+        let url = e.fixture.api_url();
+        let plain = e.target("plain", &url, |_| {}).await;
+        let opted = e
+            .target("opted", &url, |s| {
+                s.unsafe_methods_ok = true;
+                s.allowed_methods = vec!["GET".into(), "POST".into()];
+            })
+            .await;
+        // A confirmed production target needs the typed host; the rule reads the spec.
+        let mut prod = plain.clone();
+        prod.spec.environment = Environment::Production;
+        assert!(checks::engines_refused(&plain)
+            .unwrap()
+            .contains("safe methods only"));
+        assert!(checks::engines_refused(&prod)
+            .unwrap()
+            .contains("a production target"));
+        assert_eq!(checks::engines_refused(&opted), None);
+        // The engines refuse before anything spawns.
+        let scans = crate::SecurityScans::new(&e.dir.path().join("tools"));
+        for target in [&plain, &prod] {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let settings = crate::ScanSettings::default();
+            let n = checks::nuclei(
+                &scans,
+                &e.client,
+                "run-1",
+                target,
+                e.dir.path(),
+                &[],
+                &settings,
+                &cancel,
+            )
+            .await;
+            let z = checks::zap(
+                &scans,
+                &e.client,
+                "run-1",
+                target,
+                e.dir.path(),
+                None,
+                &settings,
+                &cancel,
+            )
+            .await;
+            for res in [n.map(|_| ()), z.map(|_| ())] {
+                assert!(
+                    matches!(res, Err(otto_core::Error::Forbidden(_))),
+                    "{res:?}"
+                );
             }
         }
     }
