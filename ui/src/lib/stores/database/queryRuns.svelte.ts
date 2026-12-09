@@ -4,11 +4,10 @@
 // lost, and the per-tab result memory budget. The DatabaseStore façade owns one
 // instance as `runs` and delegates its public methods here.
 
-import { api, ApiError, isAbortError, withDeadline, READ_DEADLINE_MS } from '../../api/client';
+import { api, ApiError, isAbortError } from '../../api/client';
 import { confirmer } from '../../confirm.svelte';
 import type {
   Connection,
-  DbCancelOutcome,
   DbQueryPlan,
   DbQueryStatus,
   Id,
@@ -21,7 +20,7 @@ import { normalizeDbError } from '../../database/error-normalize';
 import { parkedEditCount, releaseGridResult } from '../../database/grid-tab-state';
 import { estimateResultBytes, evictGridCacheNow, isReleased, releasedStub, resultBudget } from '../db-result-budget';
 import { loadErrorText } from '../../loadError';
-import { toastError } from '../../toastError';
+import { sendQueryCancel } from './queryCancel';
 import { isReadOnlyRefusal, isWriteBlocked, newQueryId, rawResult } from './model';
 import type {
   GuardedWriteAnswer,
@@ -631,43 +630,7 @@ export class DbQueryRunsStore {
     const entry = this.runControllers.get(id);
     if (!entry) return;
     this.runControllers.delete(id);
-    void this.sendCancel(entry.connId, entry.queryId, report).finally(() => entry.controller.abort());
-  }
-
-  /** Ask the server to cancel a run (`POST …/db/cancel`). With `report`, toast
-   *  its outcome: only `cancelled` means the database stopped the work. */
-  private sendCancel(connId: Id, queryId: string, report: boolean): Promise<void> {
-    // Writes have no default transport deadline. Bound Stop so a lost cancel
-    // response still releases the original query wait. Never retry cancellation.
-    const deadline = withDeadline(READ_DEADLINE_MS);
-    return api
-      .post<DbCancelOutcome | undefined>(`${this.db.connBase(connId)}/cancel`, { query_id: queryId }, deadline.signal)
-      .then((out) => {
-        if (!report) return;
-        switch (out?.status) {
-          case 'aborted':
-            toasts.warn(
-              'Query stopped in Otto',
-              'No further statement will run, but a statement already sent may still finish on the server.',
-            );
-            break;
-          case 'not_stoppable':
-            toasts.warn(
-              'Query is still running',
-              'This engine cannot cancel it — it runs until it finishes or reaches its timeout.',
-            );
-            break;
-          case 'not_running':
-            toasts.info('Query had already finished');
-            break;
-          default:
-            toasts.info('Query stopped');
-        }
-      })
-      .catch((e) => {
-        if (report) toastError('Couldn’t stop the query', e);
-      })
-      .finally(deadline.done);
+    void sendQueryCancel(this.db.connBase(entry.connId), entry.queryId, report).finally(() => entry.controller.abort());
   }
 
   /**
@@ -686,7 +649,7 @@ export class DbQueryRunsStore {
     // Governed queries are owned by their HTTP request. Aborting that request
     // first removes the native cancellation handle before /cancel can use it.
     // Capture this controller: a new run may start before cancellation settles.
-    void this.sendCancel(target.connId, target.queryId, report).finally(() => entry?.controller.abort());
+    void sendQueryCancel(this.db.connBase(target.connId), target.queryId, report).finally(() => entry?.controller.abort());
     // The result on screen belongs to another statement than the one stopped:
     // drop it rather than show it under the new statement. A stopped page of
     // the same statement (the pager) keeps the page still on screen.
