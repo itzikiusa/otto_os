@@ -207,7 +207,10 @@ Rules, all enforced by the daemon:
   concurrency 2, budget 2,000 requests per run per target (max 10,000);
   loopback 20 req/s, concurrency 4. Three 429/503 answers in a row halve the
   rate and pause 60 s; ten consecutive transport errors stop the target for
-  the run with a visible reason.
+  the run with a visible reason. Budgets, gates and "login failed" stops live
+  in memory only (accepted): a daemon restart mid-run starts them afresh, and
+  login requests and the one 401 re-login retry do not count against the
+  budget.
 - **Methods**: GET/HEAD/OPTIONS by default. POST/PUT/PATCH/DELETE only when
   the person enabled `unsafe_methods_ok` on that target — and the login request,
   which is a fixed POST the person wrote, always.
@@ -366,11 +369,11 @@ The request record shows the credential as `[profile:playerA]`.
 
 ### Request log
 
-`<data_dir>/thread-flows/<run_id>/security/requests.jsonl`: one redacted line per
+`<data_dir>/otto-runs/thread-flow-evidence/<run_id>/security/requests.jsonl`: one redacted line per
 request (`request_id`, caller session, target, profile, method, path, status,
 sizes, timing, response excerpt ≤ 8 KiB). Findings cite `request_id`s as
-evidence; the Review tab renders them. No table: it is per-run evidence and
-dies with the run's folder.
+evidence; the Review tab renders them. No table: it is per-run evidence, kept
+beside the run's other evidence and removed with the run.
 
 ## c. Checks
 
@@ -682,7 +685,7 @@ routes):
 | PUT/DELETE /security-profiles/{id} | **person** + Editor | omit `secret` to keep it |
 | POST /security-profiles/{id}/test | **person** + Editor | → `LoginTestResult` (no value) |
 | POST /thread-flows/runs/{run_id}/security/cases | the run's own thread | MCP `otto.security_run_cases` → case results |
-| POST /thread-flows/runs/{run_id}/security/lanes/{lane}/rerun | **person** + Editor | `{provider, model?}` — re-run a declined lane with another provider |
+| ~~POST /thread-flows/runs/{run_id}/security/lanes/{lane}/rerun~~ | — | **Out of scope for this build** (not routed, not in api.md): a declined lane is recorded in Coverage; start a new review with another provider to cover it |
 | GET /thread-flows/runs/{run_id}/security/targets | the run's own thread, Editor | MCP `otto.list_security_targets` |
 | GET /thread-flows/runs/{run_id}/security/requests/{request_id} | Editor | one redacted request record |
 | GET /thread-flows/runs/{run_id}/security/report?format=sarif|markdown|json | Editor | export |

@@ -60,7 +60,7 @@ pub fn specs() -> [Value; 11] {
             "inputSchema":{"type":"object","required":["check_id","base_url"],"properties":{"check_id":{"type":"string"},
                 "base_url":{"type":"string"}}}}),
         json!({"name":"otto.security_run_cases","mutating":false,"category":"Agents",
-            "description":"Security Review thread: Otto sends your test cases to the run's targets and returns redacted results.",
+            "description":"Security Review thread: Otto sends your test cases (writes where a target allows them) and returns redacted results.",
             "inputSchema":{"type":"object","required":["run_id","cases"],"properties":{"run_id":{"type":"string"},
                 "cases":{"type":"array","maxItems":50,"items":{"type":"object"}}}}}),
     ]

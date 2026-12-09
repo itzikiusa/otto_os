@@ -211,6 +211,16 @@ impl SecurityClient {
             )));
         }
         let url = target.spec.scoped_url(&req.path, true)?;
+        // A profile's logout path would end its session (and burn re-logins).
+        let logouts: Vec<String> = (profiles::list(&self.pool, &target.id).await?.into_iter())
+            .flat_map(|p| p.spec.logout_paths)
+            .collect();
+        if targets::matches_any(&logouts, url.path()) {
+            return Err(Error::Forbidden(format!(
+                "{} is a logout path of a profile on target {name}.",
+                url.path()
+            )));
+        }
         let profile = match &req.profile {
             Some(p) => Some(
                 profiles::by_name(&self.pool, &target.id, p)
@@ -222,13 +232,32 @@ impl SecurityClient {
         let inject = profile.as_ref().map(|p| p.spec.inject.header_name());
         for header in req.headers.keys() {
             let lower = header.to_ascii_lowercase();
+            // Credentials, and headers that re-route or re-frame the request
+            // past the method rule, the excludes or the scope (and smuggling).
             if matches!(
                 lower.as_str(),
-                "authorization" | "cookie" | "host" | REVIEW_HEADER
+                "authorization"
+                    | "cookie"
+                    | "host"
+                    | REVIEW_HEADER
+                    | "x-http-method-override"
+                    | "x-http-method"
+                    | "x-method-override"
+                    | "x-original-url"
+                    | "x-rewrite-url"
+                    | "x-forwarded-host"
+                    | "x-forwarded-prefix"
+                    | "x-host"
+                    | "forwarded"
+                    | "transfer-encoding"
+                    | "content-length"
+                    | "connection"
+                    | "te"
+                    | "upgrade"
             ) || Some(&lower) == inject.as_ref()
             {
                 return Err(Error::Forbidden(format!(
-                    "The daemon sets the {header} header."
+                    "Otto sets or refuses the {header} header."
                 )));
             }
         }
@@ -849,24 +878,8 @@ fn jwt_parts(token: &str) -> Option<(Value, Value)> {
 
 /// Unpadded base64url (padding tolerated).
 pub(crate) fn base64url(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for b in s.trim_end_matches('=').bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            _ => return None,
-        } as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD_INDIFFERENT
+        .decode(s)
+        .ok()
 }

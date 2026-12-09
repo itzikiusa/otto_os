@@ -112,11 +112,13 @@ async fn a_set_up_puts_the_pentest_between_scan_and_triage_and_reads_only() {
             .map(|s| s.key.clone())
             .collect()
     };
+    let target = json!([{"target_id": "t1", "primary": "p1"}]);
     let with = svc
-        .start(
+        .start_by(
             "w".into(),
             "u".into(),
-            review(fs.path(), security(json!([]), json!([]))),
+            review(fs.path(), security(target, json!([]))),
+            true,
         )
         .await
         .unwrap();
@@ -132,12 +134,15 @@ async fn a_set_up_puts_the_pentest_between_scan_and_triage_and_reads_only() {
         "report only: no fix tail"
     );
     assert!(with.run.config.read_only);
-    let without = svc
-        .start("w".into(), "u".into(), review(fs.path(), json!({})))
-        .await
-        .unwrap();
-    assert_eq!(enabled(&without)[..2], ["security_scan", "verify_findings"]);
-    assert!(!without.run.config.steps.iter().any(|s| s.key == "pentest"));
+    // No set-up, or a source-only one: no Pentest step.
+    for patch in [json!({}), security(json!([]), json!(["injection"]))] {
+        let without = svc
+            .start("w".into(), "u".into(), review(fs.path(), patch))
+            .await
+            .unwrap();
+        assert_eq!(enabled(&without)[..2], ["security_scan", "verify_findings"]);
+        assert!(!without.run.config.steps.iter().any(|s| s.key == "pentest"));
+    }
 }
 
 #[tokio::test]
@@ -188,7 +193,7 @@ async fn only_a_person_starts_a_review_of_live_targets_and_only_confirmed_ones()
         created_at: Utc::now(),
     };
     let mut auth = AuthContext::automation(&user, "test");
-    assert!(crate::security::is_person(&auth));
+    assert!(auth.is_person());
     for agent in [
         AuthContext {
             managed_session_id: Some("s".into()),
@@ -202,11 +207,65 @@ async fn only_a_person_starts_a_review_of_live_targets_and_only_confirmed_ones()
             mcp_only: true,
             ..auth.clone()
         },
+        // A share link, and a paired phone (design: phones get 403 here).
+        AuthContext {
+            scope: Some(otto_core::auth::SessionScope {
+                session_id: "s".into(),
+                role: WorkspaceRole::Viewer,
+                otp_pending: false,
+            }),
+            ..auth.clone()
+        },
+        AuthContext {
+            device_id: Some("phone".into()),
+            ..auth.clone()
+        },
     ] {
-        assert!(!crate::security::is_person(&agent));
+        assert!(!agent.is_person(), "{agent:?}");
     }
     auth.managed_session_id = None;
-    assert!(crate::security::is_person(&auth));
+    assert!(auth.is_person());
+}
+
+#[tokio::test]
+async fn a_set_up_reads_only_repositories_of_its_workspace() {
+    let (svc, fs) = hosted(MockFlowExecutor::with_held_first_turn()).await;
+    sqlx::query(
+        "CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT, root_path TEXT,
+         settings_json TEXT, archived INTEGER, created_at TEXT)",
+    )
+    .execute(&svc.store.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO workspaces VALUES ('w', 'w', ?, '{}', 0, ?)")
+        .bind(fs.path().to_string_lossy())
+        .bind(Utc::now().to_rfc3339())
+        .execute(&svc.store.pool)
+        .await
+        .unwrap();
+    let repos =
+        |repo: &Path| json!({"security": {"checks": ["secrets"], "repos": [repo], "fix": false}});
+    let outside = tempfile::tempdir().unwrap();
+    let refused = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            review(fs.path(), repos(outside.path())),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::Forbidden(_)), "{refused}");
+    let inside = fs.path().join("api");
+    std::fs::create_dir(&inside).unwrap();
+    let started = svc
+        .start("w".into(), "u".into(), review(fs.path(), repos(&inside)))
+        .await
+        .unwrap();
+    let canonical = std::fs::canonicalize(&inside).unwrap();
+    assert_eq!(
+        started.run.config.security.unwrap().repos,
+        [canonical.to_string_lossy()]
+    );
 }
 
 #[tokio::test]
@@ -295,6 +354,26 @@ async fn cases_from_a_thread_of_another_run_are_refused() {
         let res = call(session).await.unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN, "{session:?}");
     }
+    // An internal MCP credential of a stranger may not read the run's log.
+    let mcp = AuthContext {
+        mcp_session_id: Some("stranger".into()),
+        ..AuthContext::automation(&user, "test")
+    };
+    let read = router
+        .clone()
+        .layer(Extension(mcp))
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/thread-flows/runs/{}/security/requests/r1",
+                    held.run.id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.status(), StatusCode::FORBIDDEN);
     let ours = call(Some("worker-1")).await.unwrap();
     assert_eq!(ours.status(), StatusCode::OK);
     let body: Value =
