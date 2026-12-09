@@ -58,6 +58,18 @@ test('a token cap runs one task at a time, as the engine does', () => {
   assert.match(p.summary, /up to 1 at a time$/);
 });
 
+test('implementers are reused across tasks: counts come from task status, not agents', () => {
+  // 1 agent finished task 1 and now runs task 4; 2 more run tasks 2 and 3.
+  const s = { ...snap(['done', 'in_progress', 'in_progress', 'in_progress', 'pending', 'pending']), agents: [
+    { id: 'a1', role: 'implementer', task_id: 't3', status: 'running' },
+    { id: 'a2', role: 'implementer', task_id: 't1', status: 'running' },
+    { id: 'a3', role: 'implementer', task_id: 't2', status: 'running' },
+  ] };
+  const p = model.taskProgress(s);
+  assert.equal(p.tab, '1/6', 'task 1 is done though its agent is still running (on task 4)');
+  assert.equal(p.summary, '3 running · 1 done · 2 queued of 6 · up to 3 at a time');
+});
+
 test('no tasks: no counts', () => {
   assert.equal(model.taskProgress(snap([])), null);
 });
