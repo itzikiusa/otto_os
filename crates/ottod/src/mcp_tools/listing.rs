@@ -119,6 +119,7 @@ pub(super) fn generate_twin_entries(
                 serde_json::json!({ "properties": scoped, "required": twin.required_scoped });
             let mut description = stdio_description(spec["description"].as_str().unwrap_or(""));
             if let Some(note) = twin.note {
+                description = description.replace(" — approval-gated.", ".");
                 description.push(' ');
                 description.push_str(note);
             }

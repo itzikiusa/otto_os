@@ -124,7 +124,10 @@ pub(super) const NATIVE_TWINS: &[NativeTwin] = &[
     twin("list_findings"),
     twin("list_prs"),
     twin("get_pr"),
-    twin("comment_pr"),
+    NativeTwin {
+        note: Some("Posts at once; no approval."),
+        ..twin("comment_pr")
+    },
     scoped_twin("list_improvement_runs", WS_OPT_ARG),
     scoped_twin("list_improvement_edits", WS_OPT_ARG),
     twin("vault_list"),
