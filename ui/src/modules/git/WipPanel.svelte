@@ -442,7 +442,7 @@
   }
 
   function fileMenu(e: MouseEvent, c: FileChange, section: Section): void {
-    openWipFileMenu(e, c, section, (p, s) => void stagePaths(p, s), (p, l, sec) => void discardPaths(p, l, sec));
+    openWipFileMenu(e, c, section, (p, s) => void stagePaths(p, s), (p, l, sec) => void discardPaths(p, l, sec), repoId);
   }
   function folderMenu(e: MouseEvent, node: TFolder, section: Section): void {
     openWipFolderMenu(e, node, section, (p, s) => void stagePaths(p, s), (p, l, sec) => void discardPaths(p, l, sec));
