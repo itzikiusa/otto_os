@@ -524,8 +524,8 @@
   >{@render glyph('push', 'arrowUp')}{@render label(running('push') ? (status.upstream ? 'Pushing…' : 'Publishing…') : status.upstream ? 'Push' : 'Publish', status.ahead > 0 && status.upstream ? `↑${status.ahead}` : null)}</button>
   {/if}
 
-  {#if busy === 'fetch' || busy === 'pull' || busy === 'push'}
-    <button type="button" class="btn small ghost tbtn" data-testid="git-cancel-network" onclick={cancelNetwork} title="Stop the running {busy}">Cancel</button>
+  {#if held.remote}
+    <button type="button" class="btn small ghost tbtn" data-testid="git-cancel-network" onclick={cancelNetwork} title="Stop the running {held.remote}">Cancel</button>
   {/if}
 
   {#if variant !== 'sync' && showVerb('stash')}
