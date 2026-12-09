@@ -59,8 +59,11 @@ test('a picked Navicat file previews which passwords go to the Keychain, then as
     patch = r.request().postDataJSON();
     await r.fulfill({ json: saved('c-billing', 'billing', 'postgres', ncxRows[1].params) });
   });
+  // The create is mocked, so the list read answers what it would have made.
+  await page.route(/\/workspaces\/[^/]+\/connections$/, (r) => (body && r.request().method() === 'GET' ? r.fulfill({ json: [saved('c-orders', 'orders', 'mysql', ncxRows[0].params), saved('c-billing', 'billing', 'postgres', ncxRows[1].params)] }) : r.fallback()));
   await dialog.getByRole('button', { name: /Import 2 selected/ }).click();
   await expect.poll(() => body?.connections.map((c) => [c.name, c.saved_password ?? null])).toEqual([['orders', 'B75D320B6211468D63EB3B67C9E85933'], ['billing', null]]);
+  await expect(page.getByText('No connections yet')).toHaveCount(0);
   // Only the row that arrived without a password is listed.
   await expect(dialog.getByLabel('Password for billing')).toBeVisible();
   await expect(dialog.getByLabel('Password for orders')).toHaveCount(0);
@@ -100,4 +103,22 @@ test('imported rows default their environment from the name, and the create body
   await dialog.getByLabel('Environment for orders-dev').selectOption('staging');
   await dialog.getByRole('button', { name: /Import 2 selected/ }).click();
   await expect.poll(() => body?.connections.map((c) => [c.name, c.environment])).toEqual([['orders-prod', 'prod'], ['orders-dev', 'staging']]);
+});
+
+test('the list behind the dialog shows the imported connections without a reload', async ({ page }) => {
+  // The real daemon creates the row (no password, so nothing touches the Keychain).
+  // Connection profiles are global to the test daemon: a unique name, and no assumption the list starts empty.
+  const name = `imported-${Math.random().toString(36).slice(2, 8)}`;
+  const row = { source: 'navicat', name, kind: 'redis', params: { host: 'cache.internal', port: 6379 }, supported: true, needs_password: false, folder: 'Caches' };
+  await page.route('**/connections/import/sources', (r) => r.fulfill({ json: [{ source: 'dbeaver', label: 'DBeaver', present: false }] }));
+  await page.route('**/connections/import/scan', (r) => r.fulfill({ json: { source: 'navicat', path: null, connections: [row], warnings: [] } }));
+  await page.goto('/#/connections');
+  await pickMenuItem(page, () => page.getByTestId('page-header').getByRole('button', { name: /More/ }).click(), 'Import connections…');
+  const dialog = page.getByRole('dialog', { name: 'Import connections' });
+  const chooser = page.waitForEvent('filechooser');
+  await dialog.getByRole('button', { name: /From a file/ }).click();
+  await (await chooser).setFiles({ name: 'connections.ncx', mimeType: 'application/xml', buffer: Buffer.from(NCX) });
+  await dialog.getByRole('button', { name: /Import 1 selected/ }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('.conn-row', { hasText: name })).toBeVisible();
 });
