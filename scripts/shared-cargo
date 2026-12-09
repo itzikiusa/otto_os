@@ -1,0 +1,43 @@
+#!/bin/sh
+# cargo with one build directory for every checkout on this machine.
+#
+# Install: put it ahead of ~/.cargo/bin on PATH under the name cargo, e.g.
+#   ln -s /path/to/main/checkout/scripts/shared-cargo ~/.local/bin/cargo
+#
+# A workspace test build is 30-40 GB of intermediates. Here they go to
+# $CARGO_SHARED_BUILD_DIR instead of each checkout's target/, which keeps
+# only the finished binaries.
+#
+# Cargo names a local package's artifacts by its path inside the workspace and
+# judges freshness by mtime, so a second checkout pointed at the same directory
+# is handed the first one's binaries as "Fresh". Two rules make sharing safe:
+# build commands run one at a time (test binaries run from the shared
+# directory), and when the checkout changes, the artifacts of its local
+# packages are removed before Cargo looks at them. Dependencies stay.
+#
+# Only the subcommands listed below share; everything else is plain cargo.
+real=$HOME/.cargo/bin/cargo
+dir=${CARGO_SHARED_BUILD_DIR:-$HOME/Library/Caches/cargo-shared-build}
+
+[ -n "${CARGO_SHARED_BUILD_HELD:-}" ] && exec "$real" "$@"
+sub=
+for a in "$@"; do case $a in +*|-*) ;; *) sub=$a; break ;; esac; done
+case $sub in build|b|check|c|clippy|test|t|nextest|bench|doc|rustc|rustdoc) ;; *) exec "$real" "$@" ;; esac
+top=$(git rev-parse --show-toplevel 2>/dev/null) || exec "$real" "$@"
+
+mkdir -p "$dir"
+export CARGO_BUILD_BUILD_DIR="$dir" CARGO_INCREMENTAL=0 CARGO_SHARED_BUILD_HELD=1
+/usr/bin/lockf -k -s -t 0 "$dir/.lock" true ||
+  echo "cargo: waiting for the shared build directory, in use by $(cat "$dir/.checkout" 2>/dev/null)" >&2
+exec /usr/bin/lockf -k "$dir/.lock" /bin/sh -c '
+  dir=$1 top=$2 real=$3; shift 3
+  if [ "$(cat "$dir/.checkout" 2>/dev/null)" != "$top" ]; then
+    # Package directories in both build layouts: build/<name>/ and .fingerprint/<name>-<hash>/.
+    git -C "$top" ls-files -co --exclude-standard "*Cargo.toml" |
+      while read -r f; do sed -n "s/^name *= *\"\(.*\)\".*/\1/p" "$top/$f"; done | sort -u |
+      while read -r n; do
+        rm -rf "$dir"/*/build/"$n" "$dir"/*/*/build/"$n" "$dir"/*/.fingerprint/"$n"-* "$dir"/*/*/.fingerprint/"$n"-*
+      done
+    echo "$top" > "$dir/.checkout"
+  fi
+  exec "$real" "$@"' sh "$dir" "$top" "$real" "$@"
