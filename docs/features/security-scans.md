@@ -127,6 +127,136 @@ shows **Active checks failed:** with the reason; the first failure of a streak
 posts a notice. High or critical active findings post a notice too. Scan
 history marks scheduled scans and scans where Nuclei ran.
 
+## Security Review flow (authenticated testing of live targets)
+
+The Security Review [Thread Flow](./thread-flows.md) (`/security`, preset
+`security-audit`) reviews source code, and can also test running services
+that you name and confirm. It logs in as test accounts you provide. Otto sends
+every request itself: agents describe test cases, Otto checks them against the
+confirmed scope and sends them, and agents never see a password or token. Any
+provider can run the lanes. If a provider declines a lane, Otto records that
+and the run goes on.
+
+### Set up
+
+In Threads, pick **Security Review** (or type `/security`) and select **Set up
+review** in the composer. The set-up has three steps:
+
+1. **Checks.** Source analysis, dependencies, secrets and infrastructure as
+   code are on by default. Three live checks need a target: the route,
+   auth and account matrix (on), Nuclei templates and the ZAP baseline (both
+   off). Agent pentest lanes L1–L5 are on; **Business logic & races** is
+   off and needs state-changing methods. Choose the source to scan (**This folder** or **The targets'
+   repositories**) and what happens after the review: **Report only** (the
+   default; the run is read-only and has no fix steps) or **Fix confirmed
+   findings**.
+2. **Targets.** Pick saved targets or add one: name, base URL, repository (a
+   folder of the workspace), environment (Local, Staging or Production),
+   allowed methods, requests per second, paths never to request (prefilled
+   with `*/logout*`, `*/delete*`, `*/password*` and `*/reset*`) and
+   behaviour that is expected by design (for example `HEAD 405` from a
+   session guard). **Review and confirm** resolves the host and shows the
+   addresses, methods and rate; **Confirm <host>** binds them.
+3. **Accounts.** For each target, choose none, a **Login request** (method,
+   path, JSON or form body template, where the token comes back, and how it
+   is sent: `Authorization: Bearer`, a header or a cookie) or a **Static token
+   or header**. You can add a main account and a second account for the
+   cross-account checks. **Test login** logs in once and reports where the
+   token was found and its kind (JWT or opaque), never the token itself.
+
+The set-up ends on **What will be sent where**: each host and its addresses,
+the methods, rate and budget, the account names and the engines. **Start
+review** stays blocked, with the reason, while a picked target is unconfirmed
+or a picked account cannot log in. Every request carries an
+`X-Otto-Security-Review` header.
+
+### Targets, confirmation and production
+
+Targets belong to the workspace and are managed by a person: agents, MCP,
+share and phone credentials get `403` on every target route (see
+[Security review targets](../contracts/api.md#security-review-targets)). The
+daemon (`otto-security` `review::targets`) enforces these rules:
+
+- **Confirmation binds the resolved addresses for 30 days.** Each send
+  resolves the host again and refuses an address outside the confirmed set.
+  Editing the URL, the methods or private access clears the confirmation.
+  Private (VPN or office) addresses need the explicit **allow them** box.
+- **Safe methods by default.** Only GET, HEAD and OPTIONS are allowed unless
+  you opt the target in to state-changing methods. The login request is the
+  exception: it always uses the method you wrote for it.
+- **Default limits.** A public target gets 3 requests per second, 2 at a time
+  and 2,000 requests per run. A loopback or private-address target gets 20 per second, 4 at a time.
+  Three 429 or 503 answers in a row halve the rate and pause for a minute.
+- **Production** targets take safe methods only, at most 1 request per
+  second, and never run Nuclei or ZAP. To confirm one, you type its host name.
+- Only you can start a run that has targets, from your own credential on the
+  Mac. A token from an agent, MCP, a share or a paired phone gets `403`.
+  Every target must be in the workspace, confirmed and unexpired. The
+  authorization text that each agent prompt states is written by the daemon
+  from the stored confirmation.
+
+### Logins
+
+Account secrets (`{username, password}` or a static value) are stored in the
+macOS Keychain. The database keeps only a reference, and no response returns
+a secret. Otto logs in, keeps the token in memory, and logs in again on a
+`401` (at most 3 times in 10 minutes). It never retries a failed login, to
+avoid locking the account: the account is marked failed until you fix it.
+Before a response reaches an agent, the request log or a report, Otto
+redacts credentials, tokens and secret-named fields.
+
+### What runs
+
+A set-up with targets runs `security_scan → pentest → verify_findings`, then
+the summary:
+
+- **Scan.** First Otto's own checks run against each target, then agents map
+  routes to code. D3 checks reachability and TLS. D4 audits headers, cookies
+  and CORS, with and without the main account. D5 compares responses with no
+  credential against the main account. D6 replays the main account's objects
+  as the second account. D7 tries method tampering. D8 checks tokens (a
+  stripped signature, `alg: none`). D9 runs Nuclei and D10 the ZAP baseline,
+  both signed in as the main account. ZAP needs local `zap.sh` or Docker.
+  Nuclei and ZAP pick their own requests, so they run only on a non-production
+  target that is opted in to state-changing methods. Otherwise the Coverage
+  section of the report records the refusal.
+- **Pentest.** Each enabled lane is one agent with no shell. The lanes are
+  access control, authentication and session, injection, server-side and
+  files, exposure and configuration, and business logic. They follow the
+  security-review skill's `references/pentest-checklist.md`, which is adapted
+  from Strix. Agents read the code and call `otto.security_run_cases` (at most
+  50 cases per call, their own run only). Otto chooses probe payloads from
+  its own fixed, non-destructive catalog. A lane that declines or fails is
+  recorded as "declined by <provider/model>" in the step and in Coverage. In
+  this build, a declined lane is not run again.
+- Every request is written to the run's redacted request log,
+  `<data_dir>/otto-runs/thread-flow-evidence/<run_id>/security/requests.jsonl`.
+  Findings cite request ids from this log.
+
+### Triage and export
+
+The triage step gives every finding a verdict: **Confirmed**, **Questionable**
+or **Dismissed** (`ThreadFlowFinding.verdict`). Otto confirms some findings
+itself when its own check's evidence is conclusive: a route that answers the
+same without a credential, an object served to the second account, or a
+forged token that is accepted. Such a finding stands unless the reviewing
+agent dismisses it with a reason. If the summarizer declines, Otto builds the
+summary from the records.
+
+The Summary's **Export security report** menu downloads SARIF 2.1.0,
+Markdown (the security section and its Coverage) or JSON
+(`GET /thread-flows/runs/{run_id}/security/report?format=`). A dismissed
+finding is exported to SARIF as a suppression. In the IDE, **Security** shows a
+**Security reviews** line that links to recent review runs whose targets map
+to the project's folders.
+
+### Limits
+
+- Run budgets, rate pauses and "login failed" stops are kept in memory, so a
+  daemon restart in the middle of a run resets them.
+- Without a second account, D6 is skipped and Coverage says so.
+- A run that has no targets is a static review of the source only, as before.
+
 ## Coverage
 
 | IDE language | Trivy dependency coverage | Opengrep static analysis |
