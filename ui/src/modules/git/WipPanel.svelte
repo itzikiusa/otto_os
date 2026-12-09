@@ -315,7 +315,7 @@
   function onapplied(r: StageHunkResp): void {
     onstatus(r.status);
     diff = r.diff;
-    if (r.backup_stash) toasts.info('Backup stash kept', r.backup_stash.slice(0, 8));
+    if (r.backup_stash) toasts.info('Backup kept in Recovery', r.backup_stash.slice(0, 8));
   }
 
   // Agent UI control (lib/uiCommands/git.ts): a pending WIP request for this

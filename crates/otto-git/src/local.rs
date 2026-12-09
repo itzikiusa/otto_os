@@ -4295,7 +4295,10 @@ impl LocalGit {
     /// Apply the stash with commit `sha` onto the working tree, keeping it in the
     /// list. A resulting merge conflict is a normal outcome (see `stash_pop`).
     pub async fn stash_apply(&self, sha: &str) -> Result<String> {
-        self.resolve_stash_selector(sha).await?;
+        // A discard backup Otto kept in Recovery (G-243) applies the same way.
+        if !self.is_kept_tip(sha).await {
+            self.resolve_stash_selector(sha).await?;
+        }
         // Validate membership above, but apply the immutable object ID: another
         // process can renumber stash selectors before this command executes.
         let (ok, out, err, code) = self.run_raw_retry_lock(&["stash", "apply", sha]).await?;

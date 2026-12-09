@@ -131,6 +131,15 @@ impl LocalGit {
         }
     }
 
+    /// Is `sha` one of the tips kept under [`KEPT_PREFIX`]?
+    pub(crate) async fn is_kept_tip(&self, sha: &str) -> bool {
+        crate::local::is_full_oid(sha)
+            && self
+                .run_read(&["for-each-ref", "--format=x", "--points-at", sha, KEPT_PREFIX])
+                .await
+                .is_ok_and(|out| !out.trim().is_empty())
+    }
+
     /// The kept tips, newest first (rows of the first recovery page).
     async fn kept_tips(&self) -> Result<Vec<RecoveryEntry>> {
         let text = self
@@ -353,7 +362,7 @@ impl LocalGit {
         // changes — the only kind the reset touches). `stash create` can't
         // snapshot an unmerged index, hence the conflict-free case only.
         if self.conflicted_paths().await?.is_empty() {
-            self.stash_backup("otto: backup before rebase skip").await?;
+            self.stash_backup("rebase-skip").await?;
         }
         if let Err(e) = self
             .run_env(
@@ -975,13 +984,12 @@ mod tests {
         local.start_interactive_rebase(plan).await.unwrap();
         std::fs::write(dir.path().join("file0"), "half-done edit").unwrap();
         local.skip_rebase().await.unwrap();
-        let stashes = local.stash_list().await.unwrap();
+        let kept = local.recovery_log(10, 0).await.unwrap();
         assert!(
-            stashes
-                .iter()
-                .any(|s| s.message.contains("otto: backup before rebase skip")),
-            "{stashes:?}"
+            kept.iter().any(|e| e.kept && e.subject.contains("before rebase skip")),
+            "{kept:?}"
         );
+        assert!(local.stash_list().await.unwrap().is_empty());
     }
     #[tokio::test]
     async fn bisect_counts_candidates_and_rejects_stale_marks() {
