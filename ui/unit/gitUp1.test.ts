@@ -140,3 +140,17 @@ test('G-363: "Opened by me" follows the stable-id match, not the author text (Bi
   const rows = [row('Itzik Lavon', true), row('itzik', false), row('Maya Cohen', false)];
   assert.deepEqual(minePrRows(rows).map((r) => r.pr.author), ['Itzik Lavon']);
 });
+
+test('G-375: the PR ⋯ menu stays at nine entries or fewer', () => {
+  let shown: { label?: string; separator?: boolean; children?: unknown[] }[] = [];
+  const st = componentFunctions(new URL('../src/modules/git/PrDetail.svelte', import.meta.url), ['moreMenu'], {
+    pr: { state: 'open', number: 7, url: 'u', source_branch: 'feat' }, status: null, previewUrls: [], providerName: 'GitHub', repoId: 'r', number: 7, repoSlug: 's',
+    refreshAll: () => {}, prAgentBridge: { hint: () => '' }, closeCopy: { menu: 'Close pull request' }, checkoutCmd: 'git checkout feat',
+    ctxMenu: { show: (_e: unknown, items: typeof shown) => { shown = items; } },
+  });
+  st.moreMenu({});
+  const rows = shown.filter((i) => !i.separator);
+  assert.ok(rows.length <= 9, `${rows.length}: ${rows.map((r) => r.label).join(', ')}`);
+  assert.equal(rows.filter((r) => /merge/i.test(r.label ?? '')).length, 1);
+  assert.equal(rows.find((r) => r.label === 'Copy')?.children?.length, 4);
+});

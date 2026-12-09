@@ -38,7 +38,6 @@
   import PrMergeModal from './PrMergeModal.svelte';
   import PrRequestChanges from './PrRequestChanges.svelte';
   import { checkoutPrBranch } from './pr-checkout-run';
-  import { strategyMenuLabel } from './pr-merge-strategy';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import { invalidatePr, prCommitsCache, prDetailCache, prKey } from './pr-cache';
@@ -571,20 +570,18 @@
       { label: 'Fix findings with the agent…', icon: 'zap', hint: 'agent', disabled: !open, action: () => openAgent('fix') },
       { label: 'Tell the author on Slack…', icon: 'send', action: () => pr && openReviewDoneSlack(pr, repoSlug) },
       { separator: true },
-      ...(['merge', 'squash', 'rebase'] as const).map((st, i): MenuItem => ({
-        label: strategyMenuLabel(prRepo?.provider, st), icon: 'merge', disabled: !open,
-        hint: i === 0 && open ? (status?.blocked ?? undefined) : undefined, title: status?.blocked ?? undefined, action: () => openMerge(st),
-      })),
+      // One Merge: the dialog picks the strategy (last used in this repo);
+      // Edit sits beside the title; the copies share one flyout (G-375).
+      { label: 'Merge', icon: 'merge', disabled: !open, hint: open ? (status?.blocked ?? undefined) : undefined, title: status?.blocked ?? undefined, action: () => openMerge() },
       { separator: true },
-      { label: 'Copy checkout command', icon: 'copy', action: () => void copyWithToast(checkoutCmd, 'Checkout command') },
-      { label: 'Copy branch name', icon: 'copy', action: () => void copyWithToast(pr?.source_branch ?? '', 'Branch name') },
+      { label: 'Copy', icon: 'copy', children: [
+        { label: 'Checkout command', icon: 'copy', action: () => void copyWithToast(checkoutCmd, 'Checkout command') },
+        { label: 'Branch name', icon: 'copy', action: () => void copyWithToast(pr?.source_branch ?? '', 'Branch name') },
+        { label: 'Link', icon: 'link', action: () => void copyWithToast(pr?.url ?? '', 'Link') },
+        { label: 'PR number', icon: 'copy', action: () => void copyWithToast(`#${pr?.number}`, 'PR number') },
+      ] },
       ...(previewUrls.length > 0 ? [{ label: 'Preview in Browser', icon: 'globe', action: () => openPreview(e) } as MenuItem] : []),
-      { separator: true },
-      { label: 'Edit title and description', icon: 'edit', action: startEdit },
-      { separator: true },
       { label: `Open on ${providerName}`, icon: 'external', action: () => openExternal(pr?.url) },
-      { label: 'Copy link', icon: 'link', action: () => void copyWithToast(pr?.url ?? '', 'Link') },
-      { label: 'Copy PR number', icon: 'copy', action: () => void copyWithToast(`#${pr?.number}`, 'PR number') },
     ];
     if (open) {
       items.push({ separator: true }, { label: closeCopy.menu, icon: 'x', danger: true, action: () => void action('decline') });
