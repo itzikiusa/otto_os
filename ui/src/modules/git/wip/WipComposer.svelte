@@ -6,10 +6,10 @@
   // Rendering only — the panel owns the message state, the draft lifecycle
   // (commitComposer.ts) and the commit itself.
   import type { Snippet } from 'svelte';
-  import type { CommitConfig } from '../../../lib/api/types';
+  import type { CommitConfig, CommitInfo } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
-  import { ctxMenu } from '../../../lib/contextmenu.svelte';
+  import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { askIdentity } from '../../../lib/gitCommit';
   import { api } from '../../../lib/api/client';
 
@@ -86,9 +86,17 @@
           : '',
   );
 
+  /** ⋯ → Recent messages (G-142): your last subjects here, read from the log — nothing stored. */
+  async function recentItems(): Promise<MenuItem[]> {
+    const mine = who?.user_email ? `&author=${encodeURIComponent(who.user_email)}` : '';
+    const log = await api.get<CommitInfo[]>(`/repos/${repoId}/log?limit=30${mine}`).catch(() => [] as CommitInfo[]);
+    return [...new Set(log.map((c) => c.subject.trim()).filter(Boolean))].slice(0, 10).map((s) => ({ label: s, action: () => (subject = s) }));
+  }
+
   async function moreMenu(e: MouseEvent): Promise<void> {
     const target = e.currentTarget as HTMLElement;
     await onoptions?.();
+    const recent = await recentItems(); // after onoptions: `who` names the author
     ctxMenu.showAt(target, [
       { label: 'Amend the last commit', checked: amend, action: () => (amend = !amend) },
       {
@@ -101,6 +109,7 @@
         label: who?.user_email ? `Committing as ${who.user_name ?? ''} <${who.user_email}>…` : 'Set commit identity…',
         action: () => void askIdentity(repoId, who).then((c) => { if (c) identity = c; }).catch(() => {}),
       },
+      { label: 'Recent messages', disabled: recent.length === 0, title: recent.length ? undefined : 'No commits of yours here yet', children: recent },
     ], { align: 'end' });
   }
 </script>
@@ -162,7 +171,7 @@
       ></textarea>
     </div>
     <div class="wc-actions">
-      <button type="button" class="icon-btn wc-more" aria-haspopup="menu" aria-label="Commit options" title="Amend, sign" onclick={(e) => void moreMenu(e)}>
+      <button type="button" class="icon-btn wc-more" aria-haspopup="menu" aria-label="Commit options" title="Amend, sign, recent messages" onclick={(e) => void moreMenu(e)}>
         <Icon name="more" size={16} />
       </button>
       {#if pushTo}
