@@ -154,3 +154,13 @@ test('G-375: the PR ⋯ menu stays at nine entries or fewer', () => {
   assert.equal(rows.filter((r) => /merge/i.test(r.label ?? '')).length, 1);
   assert.equal(rows.find((r) => r.label === 'Copy')?.children?.length, 4);
 });
+
+test('G-268: a dirty tree with predicted conflicts says the changes are stashed and when they come back', async () => {
+  const modal = new URL('../src/modules/git/MergeApprovalModal.svelte', import.meta.url);
+  const st = componentFunctions(modal, ['stashNote'], { plural: (n: number, w: string) => `${n} ${n === 1 ? w : w + 's'}` });
+  assert.match(st.stashNote(2, true), /2 uncommitted changes\. They’ll be stashed first, and come back when you resolve and commit the merge, or abort it/);
+  assert.match(st.stashNote(1, false), /stashed, the merge applied, then restored/);
+  // Shown beside the conflict block, not instead of it.
+  const text = (await import('node:fs')).readFileSync(modal, 'utf8');
+  assert.match(text, /\{\/if\}\s*\{#if !previewLoading && dirty\}/);
+});
