@@ -8,6 +8,7 @@
 // it outgrew the default macro recursion limit as tools were added.
 #![recursion_limit = "512"]
 
+mod cases;
 mod config;
 mod context_sweep;
 mod housekeeping;
@@ -58,6 +59,12 @@ fn main() -> ExitCode {
         return ExitCode::from(
             otto_agent_protocol::holder::run_from_args_and_stdin().clamp(0, 255) as u8,
         );
+    }
+    // `ottod cases record|replay`: the Thread Flows record/replay gate (cases.rs).
+    // A plain std CLI: no daemon, no runtime, no network; the exit code is the verdict.
+    if std::env::args().nth(1).as_deref() == Some("cases") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return ExitCode::from(cases::run(&args));
     }
     if std::env::args().nth(1).as_deref() == Some("room-ocr") {
         return if otto_server::run_room_ocr_helper() {
