@@ -19,6 +19,7 @@ import type {
   FlowStepStatus,
   FlowTaskStatus,
   ReviewScore,
+  SecurityRunConfig,
   ThreadFlowCheck,
   ThreadFlowRun,
   ThreadFlowStep,
@@ -437,6 +438,8 @@ export interface QuickConfig {
   review_fix_iterations: number;
   delegate_questions_to_ai: boolean;
   pause_after_planning: boolean;
+  /** Security Review: the wizard's targets, accounts and scope (absent = static review). */
+  security?: SecurityRunConfig | null;
 }
 const KNOBS = ['max_parallel_agents', 'max_worktrees', 'review_fix_iterations', 'delegate_questions_to_ai', 'pause_after_planning'] as const;
 
@@ -452,9 +455,10 @@ export function quickFrom(c: FlowPresetConfig): QuickConfig {
  *  `skills` to the preset's, so a removed one would come back). */
 export function quickOverride(
   c: FlowPresetConfig,
-  q: Pick<QuickConfig, (typeof KNOBS)[number]> & { skills?: string },
+  q: Pick<QuickConfig, (typeof KNOBS)[number]> & { skills?: string; security?: SecurityRunConfig | null },
 ): Partial<FlowPresetConfig> | undefined {
   const out: Partial<FlowPresetConfig> = {};
+  if (q.security) out.security = q.security;
   for (const k of KNOBS) {
     if (q[k] !== c[k]) (out as Record<string, unknown>)[k] = q[k];
   }

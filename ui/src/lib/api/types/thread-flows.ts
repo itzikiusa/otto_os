@@ -2,6 +2,7 @@
 // Mirrors crates/otto-flows (docs/contracts/api.md "Thread Flows", ws.md
 // `thread_flow_updated`). DB `*_json` columns travel without the suffix.
 import type { Id } from './core';
+import type { SecurityFindingMeta, SecurityRunConfig, SecurityVerdict } from './security-review';
 
 export type FlowCategory = 'feature' | 'performance' | 'review' | 'testing' | 'debugging' | 'refactor' | 'security' | 'docs' | 'release' | 'custom';
 export type FlowStepKind =
@@ -80,6 +81,8 @@ export interface FlowPresetConfig {
   explore_rounds: number;
   /** Standing checks every run of the preset starts with (source `preset`); at most 100. */
   checks: FlowPresetCheck[];
+  /** Security Review with live targets (the `security-audit` preset); absent = static review. */
+  security?: SecurityRunConfig | null;
 }
 
 /** A preset's standing check: the fields a person adds to a run by hand. */
@@ -450,6 +453,9 @@ export interface ThreadFlowFinding {
   fixer_session_id: Id | null;
   created_at: string;
   updated_at: string;
+  /** Security triage: confirmed / questionable / dismissed (absent on other runs). */
+  verdict?: SecurityVerdict | null;
+  meta?: SecurityFindingMeta;
 }
 
 export interface ThreadFlowAgent {

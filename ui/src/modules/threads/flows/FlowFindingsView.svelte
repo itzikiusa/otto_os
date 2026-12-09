@@ -2,14 +2,20 @@
   // Flow Monitor › Review & findings: every review agent — and any other agent
   // that reported or fixed a finding — with its live state and thread, then the
   // findings: filter by severity, lens and status; open one for its claim,
-  // evidence and verdict, its file, and the reviewer's / fixer's thread.
-  import type { FlowRunSnapshot, ThreadFlowFinding } from '../../../lib/api/types';
+  // evidence and verdict, its file, and the reviewer's / fixer's thread. A
+  // Security Review adds the triage verdict (filter + badge) and the redacted
+  // requests a finding cites as evidence.
+  import { getSecurityRequest } from '../../../lib/api/security-review';
+  import type { FlowRunSnapshot, SecurityRequestRecord, ThreadFlowFinding } from '../../../lib/api/types';
+  import { loadErrorText } from '../../../lib/loadError';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import { activatePathLink } from '../../../lib/pathLinks/open';
   import FlowAgentCard from './FlowAgentCard.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
   import { FINDING_STATUS, SEVERITY, findingMeta, isVerifierAgent, reviewRoundLabel, reviewRounds, severityMeta, type ReviewRound } from './flowModel';
+  import { VERDICT } from './securityReview';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const REVIEW_ROLES = new Set(['task_reviewer', 'lens_reviewer', 'skeptic', 'fixer', 'plan_reviewer']);
@@ -18,6 +24,19 @@
   let sev = $state('');
   let lens = $state('');
   let status = $state('');
+  let verdict = $state('');
+  /** Request evidence by id: the record, or the reason it couldn't load. */
+  let requests = $state.raw<Record<string, SecurityRequestRecord | string>>({});
+  async function loadRequest(id: string): Promise<void> {
+    if (requests[id] && typeof requests[id] !== 'string') return;
+    try {
+      requests = { ...requests, [id]: await getSecurityRequest(snap.run.id, id) };
+    } catch (e) {
+      requests = { ...requests, [id]: loadErrorText(e) };
+    }
+  }
+  const triaged = $derived(snap.findings.some((f) => f.verdict));
+  const verdictCount = (v: string): number => snap.findings.filter((f) => f.verdict === v).length;
   const findingSessions = $derived(new Set(snap.findings.flatMap((f) => [f.reviewer_session_id, f.fixer_session_id]).filter(Boolean)));
   const agents = $derived(snap.agents.filter((a) => (REVIEW_ROLES.has(a.role) && !isVerifierAgent(a)) || (a.session_id && findingSessions.has(a.session_id))));
   const rounds = $derived(reviewRounds(snap.run));
@@ -27,7 +46,7 @@
   const count = (key: 'severity' | 'status', v: string): number => snap.findings.filter((f) => f[key] === v).length;
   const findings = $derived(
     snap.findings
-      .filter((f) => (!sev || f.severity === sev) && (!lens || f.lens === lens) && (!status || f.status === status))
+      .filter((f) => (!sev || f.severity === sev) && (!lens || f.lens === lens) && (!status || f.status === status) && (!verdict || f.verdict === verdict))
       .sort((a, b) => (SEV_ORDER[a.severity] ?? 9) - (SEV_ORDER[b.severity] ?? 9) || b.round - a.round),
   );
 
@@ -76,6 +95,12 @@
       <option value="">All statuses</option>
       {#each Object.entries(FINDING_STATUS) as [k, m] (k)}<option value={k}>{m.label} ({count('status', k)})</option>{/each}
     </select>
+    {#if triaged}
+      <select class="input" aria-label="Verdict" bind:value={verdict} data-testid="flow-findings-verdict">
+        <option value="">All verdicts</option>
+        {#each Object.entries(VERDICT) as [k, m] (k)}<option value={k}>{m.label} ({verdictCount(k)})</option>{/each}
+      </select>
+    {/if}
   </div>
   <ul class="ffv" data-testid="flow-findings">
     {#each findings as f (f.id)}
@@ -84,6 +109,7 @@
           <summary>
             <FlowBadge meta={severityMeta(f.severity)} />
             <span class="ffv-title" dir="auto">{f.title}</span>
+            {#if f.verdict}<FlowBadge meta={VERDICT[f.verdict]} testid="flow-finding-verdict-{f.id}" />{/if}
             <FlowBadge meta={findingMeta(f.status)} testid="flow-finding-status-{f.id}" />
           </summary>
           <div class="ffv-body">
@@ -99,6 +125,23 @@
             <p dir="auto"><strong>Claim</strong> {f.claim}</p>
             {#if f.evidence}<p dir="auto"><strong>Evidence</strong> {f.evidence}</p>{/if}
             {#if f.verifier_note}<p dir="auto"><strong>Verifier</strong> {f.verifier_note}</p>{/if}
+            {#if f.meta?.request_ids?.length}
+              <div class="ffv-reqs" data-testid="flow-finding-requests-{f.id}">
+                <strong>Requests</strong>
+                {#each f.meta.request_ids as id (id)}
+                  {@const r = requests[id]}
+                  <details ontoggle={(e) => { if (e.currentTarget.open) void loadRequest(id); }}>
+                    <summary class="mono">{id}</summary>
+                    <LoadState what="this request" variant="compact" loading={r === undefined} error={typeof r === 'string' ? r : null} empty={typeof r !== 'object'} onretry={() => void loadRequest(id)}>
+                      {#if typeof r === 'object'}
+                        <p class="mono" dir="ltr">{r.method} {r.path} on {r.target} → {r.status ?? r.error ?? '—'} · {r.elapsed_ms} ms · {r.profile ?? 'no account'}</p>
+                        {#if r.response_excerpt}<pre class="ffv-pre" dir="ltr">{r.response_excerpt}</pre>{/if}
+                      {/if}
+                    </LoadState>
+                  </details>
+                {/each}
+              </div>
+            {/if}
             {#if f.reviewer_session_id || f.fixer_session_id}
               <p class="ffv-meta">
                 {#if f.reviewer_session_id}<FlowThreadLink sessionId={f.reviewer_session_id} label="Reviewer’s thread" />{/if}
@@ -223,6 +266,30 @@
     overflow-wrap: anywhere;
   }
   .ffv-body code {
+    font-family: var(--font-mono);
+  }
+  .ffv-reqs {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ffv-reqs summary {
+    cursor: pointer;
+    color: var(--accent-text);
+  }
+  .ffv-pre {
+    max-block-size: 240px;
+    margin: 0;
+    padding: 6px;
+    overflow: auto;
+    border-radius: var(--radius-s);
+    background: var(--bg);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .mono {
     font-family: var(--font-mono);
   }
   .ffv-none {
