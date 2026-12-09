@@ -3,8 +3,12 @@
   // action, Create pull request (the PR link once it exists), the
   // before/after comparison, the token breakdown with what the digest /
   // delta re-reviews / dedup saved, the heavy-lock state and machine health.
-  import type { FlowPullRequest, FlowRunSnapshot } from '../../../lib/api/types';
+  // A Security Review run exports its report (SARIF / Markdown / JSON) from ⋯.
+  import { downloadSecurityReport } from '../../../lib/api/security-review';
+  import type { FlowPullRequest, FlowRunSnapshot, SecurityReportFormat } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
+  import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
+  import { toastError } from '../../../lib/toastError';
   import { openExternal } from '../../../lib/external';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import FlowBadge from './FlowBadge.svelte';
@@ -26,6 +30,13 @@
   const finished = $derived(run.status === 'completed' && !run.config.read_only);
   const canPr = $derived(finished && !repos.length && !pr);
   const rounds = $derived(reviewRounds(run));
+  function exportMenu(e: MouseEvent): void {
+    const item = (label: string, format: SecurityReportFormat): MenuItem => ({
+      label,
+      action: () => void downloadSecurityReport(run.id, format).catch((err) => toastError('Couldn’t export the report', err)),
+    });
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [item('Export SARIF', 'sarif'), item('Export Markdown', 'markdown'), item('Export JSON', 'json')], { align: 'end' });
+  }
   const stop = $derived(reviewStop(snap));
   const ledger = $derived(betLedger(snap));
   const kept = $derived(ledger.bets.filter((b) => b.bet.kept === true).length);
@@ -75,9 +86,15 @@
   <section>
     <div class="fsv-head">
       <h4>Summary</h4>
+      <span class="fsv-grow"></span>
       {#if canPr}
         <button class="btn primary small" onclick={() => (sheet = '')} data-testid="flow-create-pr">
           <Icon name="pr" size={13} /> Create pull request
+        </button>
+      {/if}
+      {#if run.config.security}
+        <button type="button" class="icon-btn" aria-label="Export security report" title="Export security report" aria-haspopup="menu" onclick={exportMenu} data-testid="flow-security-export">
+          <Icon name="more" size={13} />
         </button>
       {/if}
     </div>
@@ -227,6 +244,9 @@
     justify-content: space-between;
     gap: 8px;
     margin-block-end: 6px;
+  }
+  .fsv-grow {
+    flex: 1;
   }
   .fsv-head h4 {
     margin: 0;
