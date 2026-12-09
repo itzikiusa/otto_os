@@ -372,24 +372,47 @@ pub(crate) fn task_digest(digest: &Value) -> String {
     json!({"branch":digest["branch"], "manifests":manifests, "dirs":digest["dirs"]}).to_string()
 }
 
-/// Hand `items` to an agent whole, as a JSON file in the run's context
-/// folder (`<evidence>/<run>/context/<name>`, readable by its threads, removed
-/// with the run's evidence), instead of inlining a list a prompt budget would
-/// cut. Returns the prompt text: the path and one `key. title` line per item.
+/// A run's context folder inside the agent's working directory.
+pub(crate) fn context_dir(cwd: &Path, run: &str) -> std::path::PathBuf {
+    cwd.join(".otto").join("context").join(run)
+}
+
+/// Hand `items` to an agent whole, as a JSON file in the run's context folder
+/// inside the agent's working directory `cwd` (`.otto/context/<run>/<name>`):
+/// every provider can read its own workspace, while some (agy) refuse paths
+/// outside it. The folder ignores itself (a `*` .gitignore), so no status,
+/// diff, commit or review picks it up; it goes when the run's worktrees do.
+/// Returns the prompt text: the path and one `key. title` line per item,
+/// instead of inlining a list a prompt budget would cut.
 pub(crate) async fn context_file(
-    evidence: &Path,
+    cwd: &Path,
     run: &str,
     name: &str,
     items: &[Value],
     key: &str,
 ) -> Result<String> {
-    let dir = evidence.join(run).join("context");
+    let dir = context_dir(cwd, run);
     let internal = |e: std::io::Error| Error::Internal(format!("flow context file: {e}"));
     tokio::fs::create_dir_all(&dir).await.map_err(internal)?;
+    // A checkout could plant `.otto` as a symlink to send these writes elsewhere.
+    let real = context_dir(&tokio::fs::canonicalize(cwd).await.map_err(internal)?, run);
+    if tokio::fs::canonicalize(&dir).await.map_err(internal)? != real {
+        return Err(Error::Internal(format!(
+            "flow context file: {} is a link",
+            dir.display()
+        )));
+    }
     let path = dir.join(name);
     // One field per line: line-based file readers never cut an item.
     let body = serde_json::to_string_pretty(items)?;
-    tokio::fs::write(&path, body).await.map_err(internal)?;
+    for (file, body) in [
+        (dir.join(".gitignore"), "*\n".to_string()),
+        (path.clone(), body),
+    ] {
+        // Replace, never follow, a link left in the folder.
+        let _ = tokio::fs::remove_file(&file).await;
+        tokio::fs::write(&file, body).await.map_err(internal)?;
+    }
     let index: String = items
         .iter()
         .map(|item| {
@@ -1092,6 +1115,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&listed), "notes.md\n");
+    }
+
+    /// Every provider reads the context files in its own workspace, and Git
+    /// never sees them: not in status, not in a snapshot (so no diff or PR).
+    #[tokio::test]
+    async fn context_files_sit_in_the_agents_folder_ignored_by_git() {
+        let cwd = tempfile::tempdir().unwrap();
+        git(cwd.path(), &["init", "-q"]).await.unwrap();
+        std::fs::write(cwd.path().join("notes.md"), "small").unwrap();
+        let items = [json!({"id": "c1", "title": "One", "detail": "d"})];
+        let prompt = context_file(cwd.path(), "run1", "checks.json", &items, "id")
+            .await
+            .unwrap();
+        let path = context_dir(cwd.path(), "run1").join("checks.json");
+        assert!(prompt.contains(&format!("read the whole file {} (", path.display())));
+        assert!(path.starts_with(cwd.path()) && prompt.contains("\nc1. One"));
+        let written: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written, items);
+        let status = git(
+            cwd.path(),
+            &["status", "--porcelain", "--untracked-files=all"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&status), "?? notes.md\n");
+        let snap = tree(cwd.path()).await.unwrap();
+        let listed = git(cwd.path(), &["ls-tree", "--name-only", "-r", &snap])
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&listed), "notes.md\n");
+        // A checkout's `.otto` link would send the writes outside it.
+        let other = tempfile::tempdir().unwrap();
+        let linked = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(), linked.path().join(".otto")).unwrap();
+        assert!(
+            context_file(linked.path(), "run1", "checks.json", &items, "id")
+                .await
+                .is_err()
+        );
+        assert!(!other.path().join("context/run1/checks.json").exists());
     }
 
     #[tokio::test]

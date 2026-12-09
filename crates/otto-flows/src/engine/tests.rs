@@ -47,20 +47,30 @@ fn verifier_ids(prompt: &str) -> Vec<String> {
         .collect()
 }
 
-/// The items a prompt handed over in the run-context file whose name
-/// starts with `name` (`token_opt::context_file`); empty when it has none.
-fn context_items(prompt: &str, name: &str) -> Vec<Value> {
+/// The run-context files the mock's turns were handed, by path, as read when
+/// the turn ran: a finished run removes them.
+static CONTEXTS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The paths of the run-context files a prompt hands over.
+fn context_paths(prompt: &str) -> impl Iterator<Item = &str> {
     prompt
         .split("read the whole file ")
         .skip(1)
         .filter_map(|rest| rest.split_once(" (a JSON array").map(|(path, _)| path))
+}
+
+/// The items a prompt handed over in the run-context file whose name
+/// starts with `name` (`token_opt::context_file`); empty when it has none.
+fn context_items(prompt: &str, name: &str) -> Vec<Value> {
+    context_paths(prompt)
         .find(|path| {
             Path::new(path)
                 .file_name()
                 .and_then(|f| f.to_str())
                 .is_some_and(|f| f.starts_with(name))
         })
-        .map(|path| serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap())
+        .map(|path| serde_json::from_str(&CONTEXTS.lock().unwrap()[path]).unwrap())
         .unwrap_or_default()
 }
 
@@ -119,6 +129,10 @@ impl FlowAgentExecutor for MockFlowExecutor {
         progress: mpsc::UnboundedSender<AgentProgress>,
         cancel: CancelSignal,
     ) -> Result<AgentOutput> {
+        for path in context_paths(&turn.prompt) {
+            let body = std::fs::read_to_string(path).unwrap();
+            CONTEXTS.lock().unwrap().insert(path.to_string(), body);
+        }
         let n = {
             let mut calls = self.calls.lock().unwrap();
             calls.push(turn.clone());
@@ -2257,6 +2271,10 @@ impl FlowAgentExecutor for FailingThenRecoveringExecutor {
         progress: mpsc::UnboundedSender<AgentProgress>,
         _: CancelSignal,
     ) -> Result<AgentOutput> {
+        for path in context_paths(&turn.prompt) {
+            let body = std::fs::read_to_string(path).unwrap();
+            CONTEXTS.lock().unwrap().insert(path.to_string(), body);
+        }
         let n = {
             let mut calls = self.calls.lock().unwrap();
             calls.push(turn.clone());
@@ -3505,6 +3523,10 @@ impl FlowAgentExecutor for OutputExecutor {
         progress: mpsc::UnboundedSender<AgentProgress>,
         _: CancelSignal,
     ) -> Result<AgentOutput> {
+        for path in context_paths(&turn.prompt) {
+            let body = std::fs::read_to_string(path).unwrap();
+            CONTEXTS.lock().unwrap().insert(path.to_string(), body);
+        }
         let n = {
             let mut calls = self.calls.lock().unwrap();
             calls.push(turn.clone());
@@ -4444,6 +4466,14 @@ async fn a_150_check_checklist_reaches_the_coverage_and_summary_agents_complete(
     );
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     until(&svc, &id, RunStatus::Completed).await;
+    // The run's cleanup follows its completion.
+    let dir = crate::token_opt::context_dir(&tokio::fs::canonicalize(&repo).await.unwrap(), &id);
+    for _ in 0..100 {
+        if !dir.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let calls = executor.calls.lock().unwrap();
     let prompt = |needle: &str| {
         calls
@@ -4454,6 +4484,13 @@ async fn a_150_check_checklist_reaches_the_coverage_and_summary_agents_complete(
             .clone()
     };
     let coverage = prompt(IS_COVERAGE);
+    // In the agent's own folder (agy reads nothing outside it), gone with the run.
+    let turn = calls
+        .iter()
+        .find(|t| t.prompt.contains(IS_COVERAGE))
+        .unwrap();
+    assert!(context_paths(&coverage).all(|p| Path::new(p).starts_with(&turn.cwd)));
+    assert!(!crate::token_opt::context_dir(&turn.cwd, &id).exists());
     let checks = context_items(&coverage, "coverage-checklist.json");
     assert_eq!(checks.len(), 150);
     assert_eq!(checks[149]["title"], "Check 149");

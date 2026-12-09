@@ -550,17 +550,10 @@ impl Stage<'_> {
         let checks: Vec<_> = (checklist.iter().enumerate())
             .map(|(i, c)| json!({"index": i, "title": c.title, "detail": c.detail, "kind": c.kind, "priority": c.priority, "method": c.method, "command": c.command, "how": c.how, "expect": c.expect, "requests": c.requests}))
             .collect();
-        let evidence = &self.service.evidence;
-        let rows = context_file(
-            evidence,
-            &self.run.id,
-            "coverage-tasks.json",
-            &rows,
-            "index",
-        )
-        .await?;
+        let cwd = Path::new(&self.run.cwd);
+        let rows = context_file(cwd, &self.run.id, "coverage-tasks.json", &rows, "index").await?;
         let checks = context_file(
-            evidence,
+            cwd,
             &self.run.id,
             "coverage-checklist.json",
             &checks,

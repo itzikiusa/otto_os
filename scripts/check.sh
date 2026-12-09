@@ -64,12 +64,6 @@ else
   CHANGED=""
 fi
 
-# Changed .rs files that still exist (deleted files have nothing to format).
-RS_FILES=()
-while IFS= read -r f; do
-  [ -n "$f" ] && [ -f "$f" ] && RS_FILES+=("$f")
-done < <(printf '%s\n' "$CHANGED" | grep -E '^crates/.*\.rs$' || true)
-
 # Map changed paths → workspace packages (changed) and add reverse dependents
 # (tested). Prints two lines: "changed: a b" / "tested: a b c" (or "all").
 SCOPE=$(
@@ -151,16 +145,16 @@ if [ -n "$RUST_CHANGED" ] || [ -n "$RUST_TESTED" ]; then
     trap 'kill "$GUARD_PID" 2>/dev/null || true' EXIT
   fi
   step "rustfmt"
-  if [ "$RUST_CHANGED" = all ]; then
-    if [ "$FMT_CHECK" = 1 ]; then run "$CARGO" fmt --all --check; else run "$CARGO" fmt --all; fi
-  elif [ "${#RS_FILES[@]}" -gt 0 ]; then
-    if [ "$FMT_CHECK" = 1 ]; then
-      run rustfmt --edition 2021 --check "${RS_FILES[@]}"
-    else
-      run rustfmt --edition 2021 "${RS_FILES[@]}"
-    fi
+  # cargo fmt, as CI: each crate at its own edition (otto-flows is 2024).
+  FMT_PKGS=$([ "$RUST_CHANGED" = all ] && echo --all || pkg_args "$RUST_CHANGED")
+  if [ -z "$RUST_CHANGED" ]; then
+    echo "(no changed crates)"
+  elif [ "$FMT_CHECK" = 1 ]; then
+    # shellcheck disable=SC2086
+    run "$CARGO" fmt $FMT_PKGS --check
   else
-    echo "(no changed .rs files)"
+    # shellcheck disable=SC2086
+    run "$CARGO" fmt $FMT_PKGS
   fi
 
   if [ "$CLIPPY" = 1 ] && [ -n "$RUST_CHANGED" ]; then
