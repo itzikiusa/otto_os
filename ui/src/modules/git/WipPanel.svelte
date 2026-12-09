@@ -759,7 +759,7 @@
     if (committing) return;
     committing = true;
     let pushed: { branch: string; upstream: string | null } | null = null;
-    const submittedSubject = subject, submittedBody = body;
+    const submittedSubject = subject, submittedBody = body, rewrote = amend && amendPublished !== null;
     try {
       const message = submittedSubject.trim() + (submittedBody.trim() ? `\n\n${submittedBody.trim()}` : '');
       if (virtualAll) await git.stage(repoId, inStaged.map((c) => c.path));
@@ -778,7 +778,7 @@
     } finally {
       committing = false;
     }
-    if (pushed) await runPush(repoId, pushed, onstatus, { target: pushTarget ?? undefined });
+    if (pushed) await runPush(repoId, pushed, onstatus, { target: pushTarget ?? undefined, rewrote });
   }
 </script>
 

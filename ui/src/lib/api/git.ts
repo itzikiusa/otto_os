@@ -22,6 +22,7 @@ import type {
   PullReq,
   PullResp,
   PushReq,
+  PushOutlook,
   PushTarget,
   RefsResp,
   RepoFileAtRevResp,
@@ -162,6 +163,8 @@ export const gitApi = {
     api.post<RepoStatusResp>(`${repo(repoId)}/push`, body),
   /** The source/destination a force-with-lease retry must name (local-only). */
   pushTarget: (repoId: string): Promise<PushTarget> => api.get<PushTarget>(`${repo(repoId)}/push-target`),
+  /** What a push sends and a force push drops (G-194, G-195; local-only). */
+  pushOutlook: (repoId: string): Promise<PushOutlook> => api.get<PushOutlook>(`${repo(repoId)}/push-outlook`),
   checkout: (repoId: string, body: CheckoutReq): Promise<RepoStatusResp> =>
     api.post<RepoStatusResp>(`${repo(repoId)}/checkout`, body),
   stage: (repoId: string, paths: string[], stage = true): Promise<RepoStatusResp> =>

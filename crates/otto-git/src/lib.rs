@@ -32,6 +32,7 @@ mod pr_ws;
 pub mod preflight;
 pub mod providers;
 pub mod push;
+mod push_outlook;
 pub mod recovery;
 mod remote_url;
 #[cfg(test)]

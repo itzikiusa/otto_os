@@ -2,13 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { optimisticStage } from '../src/modules/git/wip/wipTree.ts';
+import type { FileChange } from '../src/lib/api/types';
 
 // G-088 / G-090 / G-091: a checkbox moves its row at once, a failure puts the
 // truth back and says which action failed, a second click while one is in
 // flight sends nothing, and a failed uncheck in "all included" stays virtual.
 
 const WIP = new URL('../src/modules/git/WipPanel.svelte', import.meta.url);
-const ch = (path: string, staged: boolean, kind = 'modified') => ({ path, orig_path: null, kind, staged, unstaged: !staged });
+const ch = (path: string, staged: boolean, kind: FileChange['kind'] = 'modified'): FileChange => ({ path, orig_path: null, kind, staged, unstaged: !staged });
 
 function harness(post: () => Promise<unknown>, extra: Record<string, unknown> = {}) {
   const statuses: { changes: ReturnType<typeof ch>[] }[] = [];

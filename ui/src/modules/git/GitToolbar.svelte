@@ -8,14 +8,14 @@
   import { git } from '../../lib/stores/git.svelte';
   import { api } from '../../lib/api/client';
   import { gitApi } from '../../lib/api/git';
-  import type { PullMode, PullModeResp, PushTarget, RemoteInfo, RepoStatusResp, StashInfo } from '../../lib/api/types';
+  import type { PullMode, PullModeResp, PushOutlook, PushTarget, RemoteInfo, RepoStatusResp, StashInfo } from '../../lib/api/types';
   import { toasts } from '../../lib/toast.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import { runPull } from './pullFlow';
-  import { runPush } from './pushFlow';
+  import { outlookTitle, runPush } from './pushFlow';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
   import { recentOverview } from '../../lib/api/gitOverview';
   import { registry } from '../../lib/commands.svelte';
@@ -137,6 +137,10 @@
   const pushTargetDiffers = $derived(
     Boolean(pushTarget && status.upstream && effectivePushDest !== status.upstream),
   );
+  // What Push sends, read when the button is hovered or focused (G-194); a new HEAD forgets it.
+  let outlook = $state.raw<{ key: string; o: PushOutlook } | null>(null);
+  const outlookKey = $derived(`${repoId}\0${status.branch}\0${status.ahead}\0${status.upstream}`);
+  const peekOutlook = (): void => { const key = outlookKey; if (outlook?.key !== key) void gitApi.pushOutlook(repoId).then((o) => (outlook = { key, o }), () => {}); };
   const pushTitle = $derived.by(() => {
     if (syncWhy) return syncWhy;
     if (status.upstream) {
@@ -486,7 +490,9 @@
     aria-label={compact ? (status.upstream ? 'Push' : 'Publish') : undefined}
     disabled={busy !== '' || nothingToPush || !!syncWhy}
     onclick={() => void doPush()}
-    title={pushTitle}
+    onpointerenter={peekOutlook}
+    onfocus={peekOutlook}
+    title={outlookTitle(pushTitle, outlook?.key === outlookKey && !syncWhy ? outlook.o : null)}
   >{@render glyph('push', 'arrowUp')}{@render label(busy === 'push' ? (status.upstream ? 'Pushing…' : 'Publishing…') : status.upstream ? 'Push' : 'Publish', status.ahead > 0 && status.upstream ? `↑${status.ahead}` : null)}</button>
   {/if}
 
