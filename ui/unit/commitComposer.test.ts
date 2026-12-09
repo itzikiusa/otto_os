@@ -8,17 +8,20 @@ import { loadSource } from './sourceHarness.ts';
 
 const git = (name: string) => new URL(`../src/modules/git/${name}`, import.meta.url);
 
-function composer(client: Record<string, unknown> = {}, wipEnd: ((id: string) => void)[] = []) {
-  const store = new Map<string, string>();
-  const sessionStorage = {
-    getItem: (k: string) => store.get(k) ?? null,
-    setItem: (k: string, v: string) => void store.set(k, v),
-    removeItem: (k: string) => void store.delete(k),
-  };
+const mapStorage = (store: Map<string, string>) => ({
+  getItem: (k: string) => store.get(k) ?? null,
+  setItem: (k: string, v: string) => void store.set(k, v),
+  removeItem: (k: string) => void store.delete(k),
+});
+
+function composer(client: Record<string, unknown> = {}, wipEnd: ((id: string) => void)[] = [], local = new Map<string, string>()) {
+  const localStorage = mapStorage(local);
+  const sessionStorage = mapStorage(new Map());
   return loadSource(new URL('../src/modules/git/commitComposer.ts', import.meta.url), {
     '../../lib/api/client': client,
+    '../../lib/toast.svelte': { toasts: { info() {}, error() {}, success() {}, push() {} } },
     '../../lib/wipEnd': { onWipEnd: (fn: (id: string) => void) => wipEnd.push(fn) },
-  }, { sessionStorage });
+  }, { sessionStorage, localStorage });
 }
 
 test('typed text is kept per repo and cleared when emptied', () => {
@@ -28,6 +31,15 @@ test('typed text is kept per repo and cleared when emptied', () => {
   assert.equal(c.readComposer('r2').subject, '', 'other repos untouched');
   c.writeComposer('r1', { subject: '', body: '', draftedAt: null });
   assert.equal(c.readComposer('r1').body, '');
+});
+
+test('the typed text survives a restart (a fresh module and session) and expires after two weeks (G-137)', () => {
+  const local = new Map<string, string>();
+  composer({}, [], local).writeComposer('r1', { subject: 'wip: lunch', body: 'half', draftedAt: null });
+  assert.equal(composer({}, [], local).readComposer('r1').body, 'half', 'restarted Otto reads it back');
+  const k = 'otto_commit_composer:r1';
+  local.set(k, JSON.stringify({ ...JSON.parse(local.get(k) ?? '{}'), at: Date.now() - 15 * 24 * 3600_000 }));
+  assert.equal(composer({}, [], local).readComposer('r1').subject, '', 'a stale draft is dropped');
 });
 
 const tick = () => new Promise((r) => setTimeout(r, 5));
