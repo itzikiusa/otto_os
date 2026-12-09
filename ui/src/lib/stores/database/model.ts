@@ -221,6 +221,8 @@ export interface QueryTab {
    * so the toggle survives statement changes.
    */
   mask: boolean;
+  /** A script keeps running past a failed statement (C-102); persisted per tab. */
+  continue_on_error?: boolean;
   /**
    * Query-level variables (`:name` / `{name}`) the editor substitutes into the
    * statement before running. Each holds a value + type (`string` default →

@@ -1038,7 +1038,9 @@ impl MongoDriver {
                 }
                 Err(e) => {
                     results.push(types::errored_batch_entry(preview, e.to_string()));
-                    break;
+                    if !req.continue_on_error {
+                        break;
+                    }
                 }
             }
         }

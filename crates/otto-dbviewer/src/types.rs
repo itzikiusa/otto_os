@@ -722,6 +722,10 @@ pub struct QueryRequest {
     /// No migration needed; this is a request-level flag only.
     #[serde(default)]
     pub mask: Option<bool>,
+    /// A multi-statement run keeps going after a failed statement, listing each
+    /// failure, instead of stopping at the first (C-102). Default false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_on_error: bool,
     /// Zero-based row offset for server-side pagination. Applied only to an
     /// auto-limited *single* SELECT (SQL engines append `OFFSET`; Mongo `find`
     /// maps it to `skip`). Ignored for multi-statement batches and for

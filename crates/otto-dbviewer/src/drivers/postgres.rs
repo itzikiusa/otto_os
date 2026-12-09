@@ -862,7 +862,7 @@ impl Driver for PostgresDriver {
 
         let spans = split_statements(text, SqlDialect::Postgres);
         if spans.len() > 1 {
-            return run_batch(&pool, &spans, max_rows, active_schema, timeout_ms, token).await;
+            return run_batch(&pool, &spans, max_rows, active_schema, timeout_ms, token, req.continue_on_error).await;
         }
         let statement = spans.first().map(|s| s.text.as_str()).unwrap_or(text);
         let started = Instant::now();
@@ -1981,6 +1981,7 @@ async fn run_batch(
     active_schema: Option<&str>,
     timeout_ms: Option<u64>,
     token: &CancelToken,
+    continue_on_error: bool,
 ) -> Result<QueryResult> {
     let mut conn = acquire_session(pool, active_schema, timeout_ms, token).await?;
     if spans
@@ -2027,7 +2028,9 @@ async fn run_batch(
                     types::statement_preview(stmt),
                     e.to_string(),
                 ));
-                break;
+                if !continue_on_error {
+                    break;
+                }
             }
         }
     }

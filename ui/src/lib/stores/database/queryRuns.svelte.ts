@@ -271,6 +271,7 @@ export class DbQueryRunsStore {
           // Server-side PII/prod masking: redacts cell values before they leave
           // the server. Only sent when the toggle is explicitly on.
           ...(tabMask ? { mask: true } : {}),
+          ...(this.db.tab?.continue_on_error ? { continue_on_error: true } : {}),
           ...(readOnly ? { read_only: true } : {}),
           ...(opts?.explain ? { explain: true } : {}),
         };

@@ -2643,7 +2643,9 @@ async fn run_script(
                 }));
                 if failed {
                     dirty = true;
-                    break;
+                    if !req.continue_on_error {
+                        break;
+                    }
                 }
             }
             Err(error) => {
@@ -2655,7 +2657,9 @@ async fn run_script(
                     types::statement_preview(&stmt),
                     error.to_string(),
                 ));
-                break;
+                if !req.continue_on_error {
+                    break;
+                }
             }
         }
         statement = scanner

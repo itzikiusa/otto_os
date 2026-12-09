@@ -3133,6 +3133,7 @@ impl DbViewerService {
             cursor: None,
             // This path forces native read-only itself (below).
             read_only: false,
+            continue_on_error: false,
         };
         // Second barrier: execute in the engine's native read-only mode —
         // MySQL `START TRANSACTION READ ONLY` / PostgreSQL `BEGIN READ ONLY`

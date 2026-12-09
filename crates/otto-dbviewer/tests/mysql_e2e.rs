@@ -976,6 +976,24 @@ async fn mysql_timeout_covers_lowercase_commands_and_batches() {
     }
 }
 
+/// C-102: with continue_on_error a batch runs past a failed statement.
+#[tokio::test]
+#[ignore]
+async fn mysql_continue_on_error_runs_past_a_failed_statement() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let mut req = query("SELECT 1 AS a; SELECT * FROM otto_no_such_table_c102; SELECT 3 AS c");
+    req.continue_on_error = true;
+    let r = MysqlDriver::default().run(&cfg(), &req).await.unwrap();
+    assert_eq!(r.more_results.len(), 2, "{r:?}");
+    assert!(r.more_results[0].errored);
+    assert_eq!(r.more_results[1].rows[0][0], json!(3));
+    req.continue_on_error = false;
+    let stopped = MysqlDriver::default().run(&cfg(), &req).await.unwrap();
+    assert_eq!(stopped.more_results.len(), 1, "the default still stops");
+}
+
 /// C-269: the capabilities probe reads `@@SESSION.sql_mode` as text.
 #[tokio::test]
 #[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]

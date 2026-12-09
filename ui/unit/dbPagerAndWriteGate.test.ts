@@ -319,3 +319,14 @@ test('Next after a size-clipped page continues at the first unseen row', async (
   assert.equal(h.queries[0].max_rows ?? h.queries[0].maxRows, 500, 'the page size stays the LIMIT');
   assert.equal(h.t.offset, 160);
 });
+
+// C-102: the tab's "Keep running after a failed statement" reaches the request.
+test('continue on error rides the run request only when the tab asks for it', async () => {
+  const h = setup();
+  h.setNext(async () => ({ columns: ['id'], rows: [[1]] }));
+  await h.db.runQuery('SELECT 1; SELECT 2');
+  assert.equal(h.queries[0].continue_on_error, undefined);
+  h.t.continue_on_error = true;
+  await h.db.runQuery('SELECT 1; SELECT 2');
+  assert.equal(h.queries[1].continue_on_error, true);
+});
