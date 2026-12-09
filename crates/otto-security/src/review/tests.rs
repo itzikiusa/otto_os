@@ -1,0 +1,785 @@
+//! Security Review targets, profiles and the guarded send, against the
+//! two-origin [`fixture`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use otto_core::secrets::SecretStore;
+use otto_core::Error;
+use otto_state::DbPool;
+
+use super::fixture::{Fixture, ALICE, BOB, CBO_TOKEN};
+use super::profiles::{
+    self, Extract, Inject, InjectAs, Kind, LoginSpec, ProfileSpec, Role, Secret, Source,
+};
+use super::send::{SecurityClient, SendOutcome, SendRequest};
+use super::targets::{self, ConfirmTarget, Environment, SecurityTarget, TargetSpec};
+
+#[derive(Default)]
+struct MemSecrets(Mutex<HashMap<String, String>>);
+
+impl SecretStore for MemSecrets {
+    fn put(&self, key: &str, value: &str) -> otto_core::Result<()> {
+        self.0.lock().unwrap().insert(key.into(), value.into());
+        Ok(())
+    }
+    fn get(&self, key: &str) -> otto_core::Result<Option<String>> {
+        Ok(self.0.lock().unwrap().get(key).cloned())
+    }
+    fn delete(&self, key: &str) -> otto_core::Result<()> {
+        self.0.lock().unwrap().remove(key);
+        Ok(())
+    }
+}
+
+struct Env {
+    pool: DbPool,
+    secrets: Arc<dyn SecretStore>,
+    dir: tempfile::TempDir,
+    client: SecurityClient,
+    fixture: Fixture,
+}
+
+async fn env() -> Env {
+    let pool = otto_state::db::test_pool().await;
+    sqlx::query(
+        "INSERT INTO workspaces (id, name, root_path, created_at) VALUES ('w', 'w', '/tmp', '')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemSecrets::default());
+    let dir = tempfile::tempdir().unwrap();
+    let client = SecurityClient::new(pool.clone(), secrets.clone(), dir.path().to_path_buf());
+    Env {
+        pool,
+        secrets,
+        dir,
+        client,
+        fixture: Fixture::start().await,
+    }
+}
+
+impl Env {
+    /// A local target, created and confirmed as the person would.
+    async fn target(
+        &self,
+        name: &str,
+        base_url: &str,
+        edit: impl FnOnce(&mut TargetSpec),
+    ) -> SecurityTarget {
+        let mut spec = TargetSpec {
+            name: name.into(),
+            base_url: base_url.into(),
+            environment: Environment::Local,
+            allow_private: true,
+            ..TargetSpec::default()
+        };
+        edit(&mut spec);
+        let target = targets::create(&self.pool, "w", "owner", spec)
+            .await
+            .unwrap();
+        let seen = targets::resolve(&target.spec).await.unwrap();
+        let confirm = ConfirmTarget {
+            addresses: seen.addresses,
+            allow_private: true,
+            acknowledged: true,
+            typed_host: None,
+        };
+        targets::confirm(&self.pool, &target.id, "owner", confirm)
+            .await
+            .unwrap()
+    }
+
+    async fn login_profile(
+        &self,
+        target: &SecurityTarget,
+        name: &str,
+        account: (&str, &str),
+        from: Source,
+        inject: Inject,
+    ) -> profiles::SecurityProfile {
+        let extract_name = match from {
+            Source::Json => "$.data.token",
+            Source::Header => "x-auth-token",
+            Source::Cookie => "SESSION",
+        };
+        let spec = ProfileSpec {
+            name: name.into(),
+            kind: Kind::Login,
+            login: Some(LoginSpec {
+                path: "/api/login".into(),
+                body_template: r#"{"username":"{{username}}","password":"{{password}}"}"#.into(),
+                extract: Extract {
+                    from,
+                    name: extract_name.into(),
+                },
+                ..LoginSpec::default()
+            }),
+            inject,
+            ..ProfileSpec::default()
+        };
+        let secret = Secret::Login {
+            username: account.0.into(),
+            password: account.1.into(),
+        };
+        profiles::create(&self.pool, &self.secrets, &target.id, spec, secret)
+            .await
+            .unwrap()
+    }
+
+    async fn send(
+        &self,
+        target: &SecurityTarget,
+        profile: Option<&str>,
+        method: &str,
+        path: &str,
+    ) -> otto_core::Result<SendOutcome> {
+        self.client
+            .send(SendRequest {
+                run_id: "run-1".into(),
+                caller: "thread-1".into(),
+                target_id: target.id.clone(),
+                profile: profile.map(String::from),
+                method: method.into(),
+                path: path.into(),
+                headers: BTreeMap::new(),
+                body: None,
+                note: None,
+            })
+            .await
+    }
+}
+
+fn bearer() -> Inject {
+    Inject {
+        as_: InjectAs::Bearer,
+        name: String::new(),
+    }
+}
+
+#[test]
+fn a_path_outside_the_scope_is_refused() {
+    let spec = targets::normalize(TargetSpec {
+        name: "gw".into(),
+        base_url: "https://gw.example.com/api".into(),
+        ..TargetSpec::default()
+    })
+    .unwrap();
+    assert_eq!(
+        spec.scoped_url("/api/orders/1?x=1", true).unwrap().as_str(),
+        "https://gw.example.com/api/orders/1?x=1"
+    );
+    for path in [
+        "//evil.example.com/api/x",
+        "https://evil.example.com/api/x",
+        "api/x",
+        "/other",
+        "/api/../admin",
+        "/api/%2e%2e/admin",
+        "/api\\..\\admin",
+        "/api/x#frag",
+        "/api/user/logout",
+        "/api/log%6fut",
+        "/api/ACCOUNT/Delete/1",
+    ] {
+        assert!(
+            matches!(spec.scoped_url(path, true), Err(Error::Forbidden(_))),
+            "accepted {path}"
+        );
+    }
+    // The person's own login path is never refused by the excludes.
+    assert!(spec.scoped_url("/api/password/login", false).is_ok());
+}
+
+#[test]
+fn spec_rules_production_and_unsafe_methods() {
+    let base = TargetSpec {
+        name: "p".into(),
+        base_url: "https://gw.example.com".into(),
+        ..TargetSpec::default()
+    };
+    let posts = TargetSpec {
+        allowed_methods: vec!["GET".into(), "post".into()],
+        ..base.clone()
+    };
+    assert!(
+        targets::normalize(posts.clone()).is_err(),
+        "POST without the opt-in"
+    );
+    let opted = targets::normalize(TargetSpec {
+        unsafe_methods_ok: true,
+        ..posts.clone()
+    })
+    .unwrap();
+    assert!(opted.method_allowed("POST") && !opted.method_allowed("DELETE"));
+    let prod = TargetSpec {
+        environment: Environment::Production,
+        unsafe_methods_ok: true,
+        ..posts
+    };
+    assert!(
+        targets::normalize(prod).is_err(),
+        "production takes safe methods only"
+    );
+    let prod = targets::normalize(TargetSpec {
+        environment: Environment::Production,
+        rate_rps: 3.0,
+        ..base.clone()
+    })
+    .unwrap();
+    assert_eq!(prod.rate_rps, 1.0);
+    let remote = targets::normalize(base).unwrap();
+    assert_eq!(
+        (
+            remote.rate_rps,
+            remote.max_concurrency,
+            remote.request_budget
+        ),
+        (3.0, 2, 2_000)
+    );
+    let public_http = TargetSpec {
+        name: "h".into(),
+        base_url: "http://gw.example.com".into(),
+        ..TargetSpec::default()
+    };
+    assert!(
+        targets::normalize(public_http).is_err(),
+        "a public host needs https"
+    );
+}
+
+#[tokio::test]
+async fn unsafe_methods_and_excluded_paths_are_refused_before_sending() {
+    let e = env().await;
+    let api = e.target("api", &e.fixture.api_url(), |_| {}).await;
+    for (method, path) in [
+        ("POST", "/api/login"),
+        ("DELETE", "/api/orders/1"),
+        ("GET", "/api/logout"),
+        ("GET", "//evil.example.com/"),
+    ] {
+        assert!(
+            matches!(
+                e.send(&api, None, method, path).await,
+                Err(Error::Forbidden(_))
+            ),
+            "{method} {path}"
+        );
+    }
+    let mut headers = BTreeMap::new();
+    headers.insert("Authorization".to_string(), "Bearer forged".to_string());
+    let forged = e.client.send(SendRequest {
+        run_id: "run-1".into(),
+        caller: "t".into(),
+        target_id: api.id.clone(),
+        profile: None,
+        method: "GET".into(),
+        path: "/api/me".into(),
+        headers,
+        body: None,
+        note: None,
+    });
+    assert!(matches!(forged.await, Err(Error::Forbidden(_))));
+    assert!(
+        e.fixture.arrivals().is_empty(),
+        "nothing reached the target"
+    );
+}
+
+#[tokio::test]
+async fn a_dns_answer_outside_the_confirmed_set_is_refused_and_pauses_the_target() {
+    let e = env().await;
+    let url = format!("http://localhost:{}", e.fixture.api.port());
+    let api = e.target("api", &url, |_| {}).await;
+    // The host "moved": the confirmation holds an address localhost never answers.
+    let mut conf = api.confirmation.clone().unwrap();
+    conf.addresses = vec!["127.0.0.2".parse().unwrap()];
+    targets::set_confirmation(&e.pool, &api.id, None, Some(&conf))
+        .await
+        .unwrap();
+    let refused = e.send(&api, None, "GET", "/api/public/orders").await;
+    assert!(
+        matches!(refused, Err(Error::Conflict(ref m)) if m.contains("outside the confirmed addresses")),
+        "{refused:?}"
+    );
+    assert!(e.fixture.arrivals().is_empty());
+    let paused = targets::get(&e.pool, &api.id).await.unwrap().unwrap();
+    assert!(
+        paused.confirmation.is_none(),
+        "the target waits for a new confirmation"
+    );
+    assert!(matches!(
+        e.send(&api, None, "GET", "/api/public/orders").await,
+        Err(Error::Forbidden(_))
+    ));
+}
+
+#[tokio::test]
+async fn confirming_binds_a_fresh_resolve_and_a_scope_edit_clears_it() {
+    let e = env().await;
+    let api = e.target("api", &e.fixture.api_url(), |_| {}).await;
+    assert_eq!(
+        api.confirmation.as_ref().unwrap().addresses,
+        vec!["127.0.0.1".parse::<std::net::IpAddr>().unwrap()]
+    );
+    let wrong = ConfirmTarget {
+        addresses: vec!["10.0.0.9".parse().unwrap()],
+        allow_private: true,
+        acknowledged: true,
+        typed_host: None,
+    };
+    assert!(matches!(
+        targets::confirm(&e.pool, &api.id, "owner", wrong).await,
+        Err(Error::Conflict(_))
+    ));
+    let mut spec = api.spec.clone();
+    spec.rate_rps = 5.0;
+    assert!(
+        targets::update(&e.pool, &api.id, spec.clone())
+            .await
+            .unwrap()
+            .confirmation
+            .is_some(),
+        "a rate edit keeps it"
+    );
+    spec.base_url = e.fixture.cbo_url();
+    assert!(
+        targets::update(&e.pool, &api.id, spec)
+            .await
+            .unwrap()
+            .confirmation
+            .is_none(),
+        "a URL edit clears it"
+    );
+    let prod = targets::create(
+        &e.pool,
+        "w",
+        "owner",
+        TargetSpec {
+            name: "prod".into(),
+            base_url: e.fixture.api_url(),
+            environment: Environment::Production,
+            allow_private: true,
+            ..TargetSpec::default()
+        },
+    )
+    .await
+    .unwrap();
+    let seen = targets::resolve(&prod.spec).await.unwrap().addresses;
+    let untyped = ConfirmTarget {
+        addresses: seen.clone(),
+        allow_private: true,
+        acknowledged: true,
+        typed_host: None,
+    };
+    assert!(matches!(
+        targets::confirm(&e.pool, &prod.id, "owner", untyped).await,
+        Err(Error::Forbidden(_))
+    ));
+    let typed = ConfirmTarget {
+        addresses: seen,
+        allow_private: true,
+        acknowledged: true,
+        typed_host: Some("127.0.0.1".into()),
+    };
+    assert!(targets::confirm(&e.pool, &prod.id, "owner", typed)
+        .await
+        .unwrap()
+        .confirmation
+        .is_some());
+}
+
+#[tokio::test]
+async fn login_injects_the_session_as_bearer_header_and_cookie() {
+    let e = env().await;
+    let api = e.target("api", &e.fixture.api_url(), |_| {}).await;
+    e.login_profile(&api, "as-bearer", ALICE, Source::Json, bearer())
+        .await;
+    e.login_profile(
+        &api,
+        "as-header",
+        BOB,
+        Source::Header,
+        Inject {
+            as_: InjectAs::Header,
+            name: "x-auth".into(),
+        },
+    )
+    .await;
+    e.login_profile(
+        &api,
+        "as-cookie",
+        ALICE,
+        Source::Cookie,
+        Inject {
+            as_: InjectAs::Cookie,
+            name: "SESSION".into(),
+        },
+    )
+    .await;
+    for (profile, id, via) in [
+        ("as-bearer", 1, "bearer"),
+        ("as-header", 2, "header"),
+        ("as-cookie", 1, "cookie"),
+    ] {
+        let me = e.send(&api, Some(profile), "GET", "/api/me").await.unwrap();
+        assert_eq!(me.status, 200, "{profile}: {}", me.body);
+        let body: serde_json::Value = serde_json::from_str(&me.body).unwrap();
+        assert_eq!(
+            (body["id"].as_u64(), body["via"].as_str()),
+            (Some(id), Some(via)),
+            "{profile}"
+        );
+    }
+    assert_eq!(e.fixture.logins(), 3);
+    e.send(&api, Some("as-bearer"), "GET", "/api/me")
+        .await
+        .unwrap();
+    assert_eq!(e.fixture.logins(), 3, "a live session is reused");
+    let review = e.fixture.review_headers();
+    assert!(
+        !review.is_empty() && review.iter().all(|h| h == "run-1"),
+        "{review:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_401_logs_in_again_once() {
+    let e = env().await;
+    let api = e.target("api", &e.fixture.api_url(), |_| {}).await;
+    e.login_profile(&api, "alice", ALICE, Source::Json, bearer())
+        .await;
+    assert_eq!(
+        e.send(&api, Some("alice"), "GET", "/api/me")
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    e.fixture.expire_tokens();
+    let again = e.send(&api, Some("alice"), "GET", "/api/me").await.unwrap();
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(e.fixture.logins(), 2, "exactly one re-login");
+}
+
+#[tokio::test]
+async fn a_failed_login_is_never_retried() {
+    let e = env().await;
+    let api = e.target("api", &e.fixture.api_url(), |_| {}).await;
+    let p = e
+        .login_profile(
+            &api,
+            "alice",
+            (ALICE.0, "wrong-password"),
+            Source::Json,
+            bearer(),
+        )
+        .await;
+    for _ in 0..3 {
+        let err = e
+            .send(&api, Some("alice"), "GET", "/api/me")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Conflict(ref m) if m.contains("Login failed for alice")),
+            "{err:?}"
+        );
+    }
+    assert_eq!(e.fixture.logins(), 1, "one attempt, no automatic retry");
+    let last = profiles::get(&e.pool, &p.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_login
+        .unwrap();
+    assert!(!last.ok && last.status == Some(401));
+    // The person fixes the password; that edit lifts the stop.
+    let secret = Secret::Login {
+        username: ALICE.0.into(),
+        password: ALICE.1.into(),
+    };
+    profiles::update(&e.pool, &e.secrets, &p.id, p.spec.clone(), Some(secret))
+        .await
+        .unwrap();
+    assert_eq!(
+        e.send(&api, Some("alice"), "GET", "/api/me")
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+}
+
+#[tokio::test]
+async fn test_login_describes_the_token_without_its_value() {
+    let e = env().await;
+    let api = e.target("api", &e.fixture.api_url(), |_| {}).await;
+    let p = e
+        .login_profile(&api, "alice", ALICE, Source::Json, bearer())
+        .await;
+    let test = e.client.test_login(&p.id).await.unwrap();
+    assert!(
+        test.ok && test.token_kind.as_deref() == Some("jwt") && test.status == Some(200),
+        "{test:?}"
+    );
+    assert_eq!(test.jwt.as_ref().unwrap().alg, "HS256");
+    let shown = serde_json::to_string(&test).unwrap();
+    assert!(e
+        .fixture
+        .issued_tokens()
+        .iter()
+        .all(|t| !shown.contains(t.as_str())));
+}
+
+#[tokio::test]
+async fn profile_reads_never_carry_the_secret() {
+    let e = env().await;
+    let api = e.target("api", &e.fixture.api_url(), |_| {}).await;
+    e.login_profile(
+        &api,
+        "alice",
+        ("alice@example.com", ALICE.1),
+        Source::Json,
+        bearer(),
+    )
+    .await;
+    let listed = profiles::list(&e.pool, &api.id).await.unwrap();
+    let json = serde_json::to_string(&listed).unwrap();
+    assert!(
+        !json.contains(ALICE.1) && !json.contains("alice@example.com"),
+        "{json}"
+    );
+    assert!(listed[0].has_secret && listed[0].username_hint == "al…@…");
+    // One secondary account per target.
+    let secondary = ProfileSpec {
+        name: "b".into(),
+        role: Role::Secondary,
+        kind: Kind::Static,
+        inject: bearer(),
+        ..ProfileSpec::default()
+    };
+    let value = || Secret::Static {
+        value: "x".repeat(8),
+    };
+    profiles::create(&e.pool, &e.secrets, &api.id, secondary.clone(), value())
+        .await
+        .unwrap();
+    let again = ProfileSpec {
+        name: "c".into(),
+        ..secondary
+    };
+    assert!(matches!(
+        profiles::create(&e.pool, &e.secrets, &api.id, again, value()).await,
+        Err(Error::Conflict(_))
+    ));
+    // Deleting the target removes the Keychain items with it.
+    targets::delete(&e.pool, &e.secrets, &api.id).await.unwrap();
+    assert!(profiles::list(&e.pool, &api.id).await.unwrap().is_empty());
+    for p in &listed {
+        let key = profiles::secret_key(&p.id);
+        let left = otto_core::secrets::get_async(&e.secrets, &key)
+            .await
+            .unwrap();
+        assert!(left.is_none(), "{key} left in the Keychain");
+    }
+}
+
+#[tokio::test]
+async fn sends_hold_3_requests_a_second_under_10_concurrent_callers() {
+    let e = env().await;
+    let api = e
+        .target("api", &e.fixture.api_url(), |s| {
+            s.rate_rps = 3.0;
+            s.max_concurrency = 4;
+        })
+        .await;
+    let client = Arc::new(SecurityClient::new(
+        e.pool.clone(),
+        e.secrets.clone(),
+        e.dir.path().into(),
+    ));
+    let req = SendRequest {
+        run_id: "run-1".into(),
+        caller: "t".into(),
+        target_id: api.id.clone(),
+        profile: None,
+        method: "GET".into(),
+        path: "/api/public/orders".into(),
+        headers: BTreeMap::new(),
+        body: None,
+        note: None,
+    };
+    let tasks: Vec<_> = (0..10)
+        .map(|_| {
+            let (client, req) = (client.clone(), req.clone());
+            tokio::spawn(async move { client.send(req).await })
+        })
+        .collect();
+    for t in tasks {
+        assert_eq!(t.await.unwrap().unwrap().status, 200);
+    }
+    let mut at = e.fixture.arrivals();
+    at.sort();
+    assert_eq!(at.len(), 10);
+    for w in at.windows(4) {
+        assert!(
+            w[3] - w[0] >= std::time::Duration::from_millis(950),
+            "4 requests within a second: {:?}",
+            w[3] - w[0]
+        );
+    }
+}
+
+/// Records every span and event field, at every level.
+struct Capture(Arc<Mutex<String>>);
+struct Visit(Arc<Mutex<String>>);
+
+impl tracing::field::Visit for Visit {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .lock()
+            .unwrap()
+            .push_str(&format!("{}={value:?} ", field.name()));
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::always()
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        span.record(&mut Visit(self.0.clone()));
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        values.record(&mut Visit(self.0.clone()));
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut Visit(self.0.clone()));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn credentials_never_reach_the_log_a_response_or_tracing() {
+    // The process-wide subscriber: a thread-scoped one misses callsites whose
+    // interest another test thread cached first.
+    static TRACED: std::sync::OnceLock<Arc<Mutex<String>>> = std::sync::OnceLock::new();
+    let traced = TRACED
+        .get_or_init(|| {
+            let buffer = Arc::new(Mutex::new(String::new()));
+            tracing::subscriber::set_global_default(Capture(buffer.clone()))
+                .expect("no other subscriber");
+            buffer
+        })
+        .clone();
+    let e = env().await;
+    let api = e.target("api", &e.fixture.api_url(), |_| {}).await;
+    let cbo = e
+        .target("cbo", &e.fixture.cbo_url(), |s| {
+            s.expected = vec![targets::Expected {
+                method: "HEAD".into(),
+                status: 405,
+                note: "session guard".into(),
+            }];
+        })
+        .await;
+    e.login_profile(&api, "alice", ALICE, Source::Json, bearer())
+        .await;
+    let ops = ProfileSpec {
+        name: "ops".into(),
+        kind: Kind::Static,
+        inject: Inject {
+            as_: InjectAs::Header,
+            name: "jwt-auth".into(),
+        },
+        ..ProfileSpec::default()
+    };
+    profiles::create(
+        &e.pool,
+        &e.secrets,
+        &cbo.id,
+        ops,
+        Secret::Static {
+            value: CBO_TOKEN.into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut outcomes = vec![e
+        .send(&api, Some("alice"), "GET", "/api/echo")
+        .await
+        .unwrap()];
+    e.fixture.expire_tokens();
+    outcomes.push(
+        e.send(&api, Some("alice"), "GET", "/api/echo")
+            .await
+            .unwrap(),
+    );
+    outcomes.push(
+        e.send(&api, Some("alice"), "GET", "/api/orders/2")
+            .await
+            .unwrap(),
+    );
+    outcomes.push(e.send(&cbo, Some("ops"), "GET", "/v1/me").await.unwrap());
+    outcomes.push(e.send(&cbo, Some("ops"), "HEAD", "/v1/me").await.unwrap());
+    let statuses: Vec<u16> = outcomes.iter().map(|o| o.status).collect();
+    assert_eq!(statuses, [200, 200, 200, 200, 405]);
+    assert!(
+        outcomes[0].body.contains("[redacted]") && outcomes[0].body.contains("[credential:"),
+        "{}",
+        outcomes[0].body
+    );
+    let issued = e.fixture.issued_tokens();
+    assert_eq!(issued.len(), 2, "a login and one re-login");
+
+    let log = std::fs::read_to_string(super::log::path(e.dir.path(), "run-1").unwrap()).unwrap();
+    assert_eq!(log.lines().count(), 5);
+    let first: super::log::RequestRecord =
+        serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        super::log::find(e.dir.path(), "run-1", &first.request_id)
+            .await
+            .unwrap(),
+        Some(first)
+    );
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT spec_json, username_hint, last_login_json FROM security_auth_profiles",
+    )
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    let sinks = [
+        ("responses", serde_json::to_string(&outcomes).unwrap()),
+        ("request log", log),
+        ("tracing", traced.lock().unwrap().clone()),
+        ("profile rows", format!("{rows:?}")),
+    ];
+    let secrets = [ALICE.1, CBO_TOKEN]
+        .into_iter()
+        .map(String::from)
+        .chain(issued);
+    for secret in secrets {
+        for (sink, text) in &sinks {
+            assert!(!text.contains(&secret), "{secret} leaked into the {sink}");
+        }
+    }
+    assert!(
+        sinks[2].1.contains("security review request"),
+        "the capture saw the daemon's tracing: {:.2000}",
+        sinks[2].1
+    );
+}

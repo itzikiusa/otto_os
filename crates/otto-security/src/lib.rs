@@ -14,6 +14,7 @@ pub mod preferences;
 pub mod relevance;
 mod report;
 pub mod report_export;
+pub mod review;
 pub mod routes_discovery;
 pub mod sarif;
 mod sast;
