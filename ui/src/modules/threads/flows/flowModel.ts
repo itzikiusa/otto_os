@@ -159,7 +159,7 @@ export function agentRole(a: { role: string; label: string }): string {
 
 const ICONS: Record<string, IconName> = {
   sparkle: 'sparkle', zap: 'zap', pr: 'pr', check: 'check', bug: 'bug', split: 'split',
-  shield: 'shield', repeat: 'refresh', book: 'book', rocket: 'send', target: 'target',
+  shield: 'shield', repeat: 'refresh', book: 'book', rocket: 'send', target: 'target', swap: 'swap',
 };
 /** A preset's `icon` as an Icon name (unknown → split). */
 export function presetIcon(icon: string | null | undefined): IconName {
@@ -623,6 +623,9 @@ export function taskCheckState(checks: readonly ThreadFlowCheck[], taskId: strin
   const own = checks.filter((c) => c.task_ids.includes(taskId));
   return { total: own.length, passed: own.filter((c) => c.status === 'passed').length, failing: own.filter((c) => c.status === 'failed' || c.status === 'needs_decision').length };
 }
+
+/** A check's `source` as people read it: `record` is the Record Behaviour step's replay check. */
+export const checkSource = (source: string): string => (source === 'record' ? 'Record Behaviour step' : source);
 
 /** An evidence entry's label: round 0 on an agent-verified check is its task's own verification. */
 export const evidenceRound = (c: Pick<ThreadFlowCheck, 'kind'>, round: number): string => (round === 0 && c.kind !== 'human' ? 'Task check' : `Round ${round}`);

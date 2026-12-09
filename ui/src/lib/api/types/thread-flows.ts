@@ -397,7 +397,7 @@ export interface ThreadFlowCheck {
   requests: FlowCheckRequest[];
   /** The verification ladder's rung (defaults from `kind` when a request leaves it out). */
   method: FlowCheckMethod;
-  /** `plan`, `skill:<name>`, `review`, `user` or `preset` (a preset's standing check; a plan's not-relevant mark has `decision.by` `plan`). */
+  /** `plan`, `skill:<name>`, `review`, `user`, `preset` (a preset's standing check; a plan's not-relevant mark has `decision.by` `plan`) or `record` (the Record step's replay checks). */
   source: string;
   task_ids: Id[];
   status: FlowCheckStatus;

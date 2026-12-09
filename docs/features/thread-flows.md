@@ -34,7 +34,7 @@ Every built-in flow goes through the same stages:
 
 | Stage | What happens |
 |---|---|
-| Understand | A plan, a measured baseline, a reproduction, a scope or an audit, depending on the preset. Scans read and run commands without changing your files. Feature, bug-fix and refactor flows also challenge the plan here. |
+| Understand | A plan, a measured baseline, a reproduction, a scope or an audit, depending on the preset. Scans read and run commands without changing your files. Feature, bug-fix and refactor flows also challenge the plan here. Refactor, port and performance flows then record what the code does now (see [Record and replay](#record-and-replay)). |
 | Blueprint | The plan becomes the goal, the tasks, the checklist and the stages this run needs. |
 | Build | Tasks run in parallel worktrees and are merged into your folder by the files each task owns. |
 | Verify | Every open check is verified with evidence. Failing checks go back to agents to fix, a few rounds at most, then to you. |
@@ -57,11 +57,12 @@ you to review the checklist. Edit, add or drop checks, then answer
 | Preset | Shortcut | How it understands the work |
 |---|---|---|
 | Feature Implementation | `/feat` | Plans the design and has it challenged before the blueprint. |
-| Performance Optimization | `/perf` | Measures a baseline first; the checklist carries measured targets. |
+| Performance Optimization | `/perf` | Measures a baseline first, then records the hot paths' behaviour and timing; the checklist carries measured targets and a speedup check against the recording. |
 | Read-only PR Review | `/review` | Establishes the review scope. Never changes files: it reports. |
 | Test Coverage | `/tests` | Finds coverage gaps and weak assertions. |
 | Bug Hunt & Fix | `/bugfix` | Reproduces the bug, finds the root cause and has the diagnosis challenged. |
-| Refactor & Migration | `/refactor` | Plans the change and its blast radius, and has the plan challenged. |
+| Refactor & Migration | `/refactor` | Plans the change and its blast radius, has the plan challenged, and records what the code does; every recorded case must still match. Keeps the language. |
+| Port to Another Language | `/port` | Like `/refactor`, for moving code to the language your request names, one unit at a time; the cases recorded from the original are replayed against the port. |
 | Security Audit | `/security` | Reviews source and configuration defensively; a second agent confirms each finding before it becomes a task. |
 | Review & Fix Loop | `/fixloop` | Establishes the scope of the working copy, then reviews and fixes it. |
 | Architecture Docs | `/docs` | Inspects the source, entry points and contracts the docs should describe. |
@@ -82,7 +83,9 @@ relevant**. Each group is ordered high, medium, then low priority.
 The blueprint writes the checks from your acceptance criteria, from what any
 change must keep doing (the repository builds, its tests and linters pass),
 from what each selected skill requires, and, when the change has something
-you can see or call, from at least one visible check. Each check says how it
+you can see or call, from at least one visible check. A flow that recorded
+the code's behaviour also has the replay checks Otto adds itself (source
+`record`, see [Record and replay](#record-and-replay)). Each check says how it
 is judged:
 
 | Kind | Passes when |
@@ -204,6 +207,243 @@ each. Summary lists the repositories the run wrote to, each with its own
 **Create pull request**, preview and link; one that fails to open leaves the
 others as they are. Moonshot is refused in such a folder: start it inside one
 repository. A flow started inside a repository works as before.
+
+## Record and replay
+
+Refactor, port and performance flows record what the code does before
+anything changes, then replay that recording after every change. The
+recording, not an agent's word, decides whether behaviour stayed the same.
+
+1. **Record Behaviour** (a step in Understand, after the plan or the baseline
+   scan) runs in a separate checkout of the starting tree. Its agent picks the
+   entry points whose behaviour must not change and writes cases for normal,
+   edge and error inputs. Each case runs the code through a process boundary:
+   the program's command line, a test runner that prints per-test results, a
+   small harness script that calls the unit on listed inputs, or an HTTP call
+   to a service the case starts. It then runs `ottod cases record` on them.
+2. Otto checks that it saw that command run and pass with at least one
+   recorded case, and that the recording it keeps is the one that command
+   printed the digest for. It keeps the recording with the run and adds
+   standing checks with source `record` to the checklist:
+   - **Behaviour matches the recording (N cases)**: a high-priority command
+     check that replays every case and passes only when all of them give the
+     same exit code and output as before.
+   - On a run of a Performance preset (`/perf`, or a custom preset in that
+     category), a speedup metric check: **At least 2x faster than the
+     recording** when your request names a target, else **Faster than the
+     recording, beyond its noise**. It times the change against the original
+     in the Record step's checkout of the starting tree, so a performance run
+     keeps that one extra checkout until the run ends. Other runs remove it
+     right after the step.
+3. The blueprint may link these checks to tasks but cannot drop or change
+   them. Builders get the replay command and run it on their own change: a
+   replay check the plan left unlinked goes to every task, except on `/port`,
+   where the plan links it to the tasks after which the port can answer the
+   cases. You can still edit or drop them, like any check.
+
+The step's summary lists the recorded cases (name and command, up to 20) in
+"Recorded N cases: … Standing checks every change must pass: …", or ends with
+"No replay check: <why>. The flow goes on without one." The recording is kept under
+`~/Library/Application Support/Otto/otto-runs/thread-flow-evidence/<run>/cases/`
+and removed with the run.
+
+**The language stays the same** unless your request asks otherwise. A
+refactor keeps the programming language and the public API; a performance
+flow optimises in the code's own language. To move code to another language,
+use `/port` and name the target language in the request. It ports one unit
+per task behind the same interface, so the program works at every step, and
+replays the cases recorded from the original against the port. The plan
+names the exact command that will run the port; every case invokes the
+program through `{subject}`, and the Record step returns that command as the
+port's subject. Without it the run gets no replay check ("No replay check: a
+port needs the command that will run it (replay_subject)"). Error kinds
+and exit codes must match; message text need not. When the target is Rust or
+Go and [rust-anything](https://github.com/erkamyaman/rust-anything) or
+[go-anything](https://github.com/boracomet/go-anything) is installed, the
+agents use it for function-level recording and make its gate command a check.
+A performance run that ports hot functions does the same with
+[fast-anything](https://github.com/EL4CTEO/fast-anything). Otherwise they use
+`ottod cases`.
+
+### The speedup check and the noise band
+
+The speedup check replays the cases first; a change that no longer matches is
+never timed. After one discarded warm-up round of the original, it times the
+whole set of cases in rounds, alternating between the original (in the Record
+step's checkout, passed as `--baseline '<folder>'`) and the change, in the
+same session, so both sides see the same machine load. It compares the two medians. The noise band is
+the wider of the two sides' spreads: how much the original's rounds differ
+from each other, or the change's. The check passes only when the speedup is
+at or above both your target and 1 + the noise band.
+
+Each round of the original is checked against the recording too. If it no
+longer gives the recorded results, the check stops with "the baseline no
+longer matches the recording" and reports no speedup. Otto also refuses a
+passing speedup when the original's checkout has tracked changes against the
+starting tree, or is gone.
+
+When the check fails, its output says why:
+
+- **slower**: slower than the original, beyond the noise.
+- **inconclusive: inside the noise band**: the difference is too small to
+  tell apart from noise. Make the cases heavier or run on a quieter machine.
+- **faster, but below the required**: faster, short of your target.
+
+### `ottod cases`
+
+The tool behind the checks. You can run it yourself on any program in any
+language: a case is one shell command, so its exit code and output are the
+whole contract.
+
+```
+ottod cases record --out <dir> [--subject <command>] [--runs <n>] <cases.jsonl>
+ottod cases replay --from <dir> [--subject <command>] [--digest <sha256>]
+                   [--bench [--runs <n>] [--min-speedup <x>] [--baseline <folder>]]
+```
+
+- **record** runs every case `--runs` times (2 by default; use 5 for a
+  recording you will bench by hand) and writes the outputs and `manifest.json` to
+  `<dir>`. A case whose runs differ in exit code or output is **unstable**:
+  it is listed and left out of replay. It prints the recording's digest,
+  "recorded N cases (M unstable)" and `OTTO_METRIC cases_recorded=N`.
+- **replay** reruns every stable case once and compares the exit code and
+  standard output (standard error too when the case asks). It prints each
+  mismatch with the first differing line, then "matched A of B cases" and
+  `OTTO_METRIC cases_matched=A`.
+- **replay --bench** then times the cases (5 rounds by default) and prints
+  `OTTO_METRIC speedup=…` and `OTTO_METRIC noise_pct=…` as its last two
+  lines. `--min-speedup` sets the target (1.0 by default). With
+  `--baseline <folder>`, a folder holding the original code, the original
+  (with the recorded subject) is warmed up once, then it and the change are
+  timed in alternating rounds; a folder that does not exist is refused (exit
+  2). Without `--baseline`, for use by hand, the change is compared with the
+  timings stored at record time, leaving out the first (cold) recorded run
+  when there are 3 or more.
+- **Every replay checks the recording first.** The manifest holds a checksum
+  of every stored output and helper script, so an edited recording fails with
+  "the recording was modified" before anything runs. `--digest` also locks
+  the replay to one manifest.
+- **Exit codes.** 0 means recorded, or matched (and fast enough). 1 means the
+  verdict failed: no stable case, a mismatch, a modified recording, a baseline
+  that no longer matches, or a speedup that is inconclusive, slower or below
+  the target. 2 means bad arguments (including a `--baseline` that is not a
+  folder, or a `--subject` some case would ignore), a bad cases file or an
+  unreadable recording.
+
+`cases.jsonl` holds one JSON object per line:
+
+| Field | Meaning |
+|---|---|
+| `name` | Unique name of the case. |
+| `cmd` | The shell command (`/bin/sh -c`), run in the current directory. |
+| `stdin` | Optional text sent to the command. |
+| `timeout_secs` | Optional; 120 by default. A case that times out never matches. |
+| `compare_stderr` | Optional; `false` by default. Compare standard error as well. |
+
+Two placeholders go in `cmd`:
+
+- `{subject}` is the program under test, as written. On record it is the
+  `--subject` value (required when a case uses it). On replay it is the
+  recorded subject unless `--subject` names another, which is how a port is
+  replayed against the original's cases. Replay refuses `--subject` (exit 2)
+  when a case does not use `{subject}`: that case would replay the original.
+- `{recording}` is the recording folder, already quoted: do not put quotes
+  around it. Helper scripts in a `harness/` folder next to `cases.jsonl` are
+  copied into the recording, so cases call them as
+  `{recording}/harness/<file>`. Helpers must not write into `harness/`: any
+  extra or changed file there makes the recording "modified". Cases run with
+  `PYTHONDONTWRITEBYTECODE=1` so Python helpers leave no bytecode behind.
+
+Cases must be deterministic: no clocks, random values, temporary paths or
+network in the output. Output over 8 MiB per stream is reported and never
+counts as a match. A case that leaves a detached process holding its output
+open past the timeout is reported as timed out.
+
+**Same-language refactor.** A command-line tool keeps its behaviour while its
+code is restructured:
+
+```jsonl
+{"name": "plain", "cmd": "{subject} 'Hello World'"}
+{"name": "accents", "cmd": "{subject} 'Crème brûlée'"}
+{"name": "empty-is-an-error", "cmd": "{subject} ''"}
+{"name": "from-stdin", "cmd": "{subject} -", "stdin": "a b c\n"}
+```
+
+```
+ottod cases record --out rec --subject 'python3 slug.py' cases.jsonl
+# … refactor …
+ottod cases replay --from rec
+```
+
+**Port to another language.** The same cases, recorded from the original and
+replayed against the port by naming its command. This works because every
+case invokes the program through `{subject}`:
+
+```
+ottod cases record --out rec --subject 'python3 slug.py' cases.jsonl
+# … port to Rust …
+ottod cases replay --from rec --subject './target/release/slug'
+```
+
+A unit with no command line of its own gets a harness script that calls it on
+listed inputs and prints the results, for example
+`{"name": "leap-day", "cmd": "python3 {recording}/harness/dates.py 2024-02-29"}`.
+Such a case does not use `{subject}`, so it suits a same-language change but
+not a port.
+
+**Performance.** `primes.py` counts the primes up to n by trial division.
+Its eight cases cover small to large n, 0, a negative number, a non-number
+(with `compare_stderr`) and a helper script:
+
+```jsonl
+{"name": "small", "cmd": "{subject} 10"}
+{"name": "huge", "cmd": "{subject} 200000"}
+{"name": "not-a-number", "cmd": "{subject} abc", "compare_stderr": true}
+{"name": "table", "cmd": "sh {recording}/harness/table.sh {subject}"}
+```
+
+Record in a copy of the original (`orig/`) with more runs, change the code
+in the working copy (`changed/`, here a sieve in the same language), then
+bench it from there against the original:
+
+```
+cd orig && ottod cases record --out ../rec --runs 5 --subject 'python3 primes.py' cases.jsonl
+cd ../changed && ottod cases replay --from ../rec --bench --baseline ../orig
+```
+
+It ends like this (an example: the numbers come from a test run on a busy
+machine, not from the current build, and yours will differ):
+
+```
+matched 8 of 8 cases
+OTTO_METRIC cases_matched=8
+baseline 483.8 ms (median of 5 rounds in the baseline checkout, alternated), now 247.7 ms (median of 5)
+passed: 1.95x, needed 1.11x (noise band ±11.0%)
+OTTO_METRIC speedup=1.95
+OTTO_METRIC noise_pct=11.0
+```
+
+Run from an unchanged copy of the original, the same command ends with a
+line such as "inconclusive: inside the noise band (±4.5%), 0.99x" and exit 1.
+Add
+`--min-speedup 2` to require a target.
+
+### Limits
+
+- Cases see a program from outside: exit code and output. Otto does not
+  record calls inside a process; an agent's harness script, or rust-anything,
+  go-anything or fast-anything, does that.
+- Side effects (webhooks, mail, database contents) are not recorded or stood
+  in for. A case sees them only when its command prints them.
+- There are no held-out cases: the agents that change the code can read every
+  recorded case.
+- The cases are written by an agent with a model; there is no planner that
+  works without one.
+- Recording needs a Git checkout of the starting tree and a flow that may run
+  commands, so read-only presets and folders outside Git get no replay check.
+- The speedup check refuses an original whose checkout has tracked changes,
+  but untracked changes there (an ignored build output, a swapped binary) are
+  not detected.
 
 ## Moonshot
 
@@ -381,6 +621,14 @@ activity and still consumes its active-time allowance.
 | Waiting for input | Open **Checklist** for checks that need a decision, then **Questions** for blocking items. A manually paused flow also needs **Resume**. |
 | The checklist is empty | The plan has not produced one yet, or the run started before checklists existed. A blueprint without checks gets one repair turn; after that the run uses the older build gate and says so in the stage summary. |
 | A metric check fails with "No measurement" | Its command exited 0 but printed no `OTTO_METRIC <name>=<number>` line, or the value was not a number. Fix the measuring command (Edit… in the row) and reopen the check. |
+| No replay check was added | The Record step's summary says why: the record command was not run or failed, it recorded no case, the kept recording did not match the digest the command printed, a `/port` run had no command for the port, or the agent found nothing it could record through a process boundary. Read-only presets and folders outside Git never get one. Add your own command check if you need one. |
+| A case is unstable | Its runs gave different exit codes or output, so it is left out of replay. Remove clocks, random values, temporary paths and network from what it prints, or drop it. |
+| "the recording was modified" | A stored output, helper script or the manifest no longer matches its checksum. Recordings are not edited: start a new run to record again, or drop the check. |
+| The speedup check says "inconclusive" | The change is within the noise band of the timing rounds. Use heavier cases, or run on a quieter machine. |
+| "the baseline no longer matches the recording" | The original in the Record step's checkout no longer gives the recorded results, so it is not timed. Something changed files in that checkout; start a new run to record again. |
+| The speedup check fails with "The checkout of the original was modified" | Tracked files in the Record step's checkout differ from the starting tree, or the checkout is gone, so a speedup against it proves nothing. Start a new run to record again. |
+| A case "timed out … a process it started kept its output open" | The case started a background process that held its output open. Stop it inside the case, or send its output elsewhere. |
+| "--subject was given but case … does not use {subject}" | Replay against another command needs every case to invoke the program through `{subject}`. Record again with such cases. |
 | A UI check has no screenshot | The verifier captures with what the repository can run. Name the command in the check's **How**, or turn it into a check you judge. |
 | Waiting for a build or test | Check the heavy-lock holder and queue. Waiting time is tracked separately from active time. |
 | Paused for resources | Free space on the workspace or scratch volume, or lower memory use. Resume when the warning clears. |

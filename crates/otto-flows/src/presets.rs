@@ -73,6 +73,25 @@ const RELEASE_SCAN: Step = (
     "Compare the release diff, changelog, and rollout assumptions.",
 );
 
+const RECORD: Step = (
+    crate::engine::RECORD_STEP,
+    "Record Behaviour",
+    Scan,
+    "Record what the code does now as replayable cases; the replay check they give must pass after every change.",
+);
+
+/// The cross-language method of the Port preset's runs.
+/// The port preset's id; its replay check needs the port's command.
+pub(crate) const PORT_PRESET: &str = "port-language";
+
+const PORT: &str = "Port the code to another language. The request names the target language; when it does not, ask. \
+     Port one unit per task behind the same interface, so the program works at every step: the original stays the fallback until every recorded case of that unit matches the port. \
+     The plan names the exact command that will run the port. The Record step writes every case to invoke the program through {subject}, records the original with --subject set to the command that runs it now, and returns the plan's command as replay_subject; without one the run gets no replay check. The replay check runs the recorded cases with {subject} as that command, so builders make the port runnable by exactly that command. \
+     Link the replay check only to the tasks after which the port can answer the recorded cases: every task when the original answers for units not yet ported, the last task when the port is a separate program. \
+     Never paste recorded outputs into the port. Error kinds and exit codes must match the original; message text need not. \
+     Parity means the recorded cases and what the request names. Behaviour that belongs to the original's runtime (its environment variables, buffering, closed standard streams, interpreter version) is out of scope unless a recorded case or the request covers it: a reviewer who suspects another difference reports it as a case to add, not as a reason to send the task back. \
+     When the target is Rust or Go and rust-anything or go-anything is on PATH, use it for function-level recording and make its gate command a check; in a performance run that ports hot functions, the same for fast-anything. Otherwise use ottod cases.";
+
 const MOONSHOT_SCAN: Step = (
     "moonshot_scan",
     "Cost & Target Scan",
@@ -123,6 +142,8 @@ struct Builtin {
     shortcut: &'static str,
     /// The Understand stage (and Plan review), before `PIPELINE`.
     steps: &'static [Step],
+    /// Standing instructions for every run.
+    instructions: &'static str,
 }
 
 const BUILTINS: &[Builtin] = &[
@@ -134,6 +155,7 @@ const BUILTINS: &[Builtin] = &[
         icon: "sparkle",
         shortcut: "/feat",
         steps: &[PLAN, PLAN_REVIEW],
+        instructions: "",
     },
     Builtin {
         id: "performance-optimization",
@@ -142,7 +164,8 @@ const BUILTINS: &[Builtin] = &[
         description: "Measure a baseline, optimize in parallel, and verify measured before-and-after results.",
         icon: "zap",
         shortcut: "/perf",
-        steps: &[PERF_SCAN],
+        steps: &[PERF_SCAN, RECORD],
+        instructions: "",
     },
     Builtin {
         id: "pr-review-readonly",
@@ -152,6 +175,7 @@ const BUILTINS: &[Builtin] = &[
         icon: "pr",
         shortcut: "/review",
         steps: &[BASELINE],
+        instructions: "",
     },
     Builtin {
         id: "test-coverage",
@@ -161,6 +185,7 @@ const BUILTINS: &[Builtin] = &[
         icon: "check",
         shortcut: "/tests",
         steps: &[COVERAGE],
+        instructions: "",
     },
     Builtin {
         id: "bug-hunt-fix",
@@ -170,15 +195,27 @@ const BUILTINS: &[Builtin] = &[
         icon: "bug",
         shortcut: "/bugfix",
         steps: &[REPRO, PLAN_REVIEW],
+        instructions: "",
     },
     Builtin {
         id: "refactor-migration",
         name: "Refactor & Migration",
         category: Refactor,
-        description: "Review the blast radius, partition independent changes, and verify behavior is unchanged.",
+        description: "Review the blast radius, record what the code does, partition independent changes, and verify every recorded case still matches.",
         icon: "split",
         shortcut: "/refactor",
-        steps: &[PLAN, PLAN_REVIEW],
+        steps: &[PLAN, PLAN_REVIEW, RECORD],
+        instructions: "",
+    },
+    Builtin {
+        id: PORT_PRESET,
+        name: "Port to Another Language",
+        category: Refactor,
+        description: "Record what the original does, port it one unit at a time behind the same interface, and finish only when every recorded case matches the port.",
+        icon: "swap",
+        shortcut: "/port",
+        steps: &[PLAN, PLAN_REVIEW, RECORD],
+        instructions: PORT,
     },
     Builtin {
         id: "security-audit",
@@ -188,6 +225,7 @@ const BUILTINS: &[Builtin] = &[
         icon: "shield",
         shortcut: "/security",
         steps: &[SECURITY_SCAN, SKEPTIC],
+        instructions: "",
     },
     Builtin {
         id: "review-fix-loop",
@@ -197,6 +235,7 @@ const BUILTINS: &[Builtin] = &[
         icon: "repeat",
         shortcut: "/fixloop",
         steps: &[BASELINE],
+        instructions: "",
     },
     Builtin {
         id: "architecture-docs",
@@ -206,6 +245,7 @@ const BUILTINS: &[Builtin] = &[
         icon: "book",
         shortcut: "/docs",
         steps: &[DOC_SCAN],
+        instructions: "",
     },
     Builtin {
         id: "release-readiness",
@@ -215,6 +255,7 @@ const BUILTINS: &[Builtin] = &[
         icon: "rocket",
         shortcut: "/release",
         steps: &[RELEASE_SCAN],
+        instructions: "",
     },
     Builtin {
         id: "moonshot",
@@ -224,6 +265,7 @@ const BUILTINS: &[Builtin] = &[
         icon: "target",
         shortcut: "/moonshot",
         steps: &[MOONSHOT_SCAN],
+        instructions: "",
     },
 ];
 
@@ -268,6 +310,7 @@ pub fn builtins() -> Vec<FlowPreset> {
                     capture_before_after: b.id == "performance-optimization",
                     explore_on_miss: moonshot,
                     keep_only_measured_wins: moonshot,
+                    instructions: b.instructions.into(),
                     ..FlowPresetConfig::default()
                 },
                 created_by: None,
@@ -564,4 +607,66 @@ pub(crate) async fn delete(store: &Store, row: FlowPreset, ws: Option<&str>) -> 
         }
     }
     Ok(row.builtin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(id: &str) -> (FlowPreset, Vec<String>) {
+        let preset = builtins().into_iter().find(|p| p.id == id).unwrap();
+        let keys = preset.config.steps.iter().map(|s| s.key.clone());
+        let head = keys
+            .take(preset.config.steps.len() - PIPELINE.len())
+            .collect();
+        (preset, head)
+    }
+
+    #[test]
+    fn refactor_perf_and_port_record_behaviour_before_the_blueprint() {
+        let record = crate::engine::RECORD_STEP;
+        let (refactor, steps) = head("refactor-migration");
+        assert_eq!(steps, ["plan", "plan_review", record]);
+        assert!(refactor.config.instructions.is_empty());
+        let (perf, steps) = head("performance-optimization");
+        assert_eq!(steps, ["perf_scan", record]);
+        assert!(perf.config.capture_before_after);
+        let (port, steps) = head("port-language");
+        assert_eq!(steps, ["plan", "plan_review", record]);
+        assert_eq!(
+            (
+                port.name.as_str(),
+                port.category,
+                port.icon.as_str(),
+                port.shortcut.as_deref()
+            ),
+            ("Port to Another Language", Refactor, "swap", Some("/port"))
+        );
+        for words in [
+            "target language",
+            "one unit per task",
+            "replay_subject",
+            "exact command that will run the port",
+            "through {subject}",
+            "runnable by exactly that command",
+            "Never paste recorded outputs",
+            "Parity means the recorded cases and what the request names",
+            "Error kinds and exit codes must match",
+            "rust-anything",
+            "go-anything",
+            "fast-anything",
+            "ottod cases",
+        ] {
+            assert!(port.config.instructions.contains(words), "{words}");
+        }
+        let step = port.config.steps.iter().find(|s| s.key == record).unwrap();
+        assert_eq!(
+            (step.title.as_str(), step.kind, step.multi_model),
+            ("Record Behaviour", Scan, false)
+        );
+        // Moonshot and the rest keep their steps.
+        assert_eq!(head("moonshot").1, ["moonshot_scan"]);
+        assert_eq!(head("feature-implementation").1, ["plan", "plan_review"]);
+        validate(&port.config).unwrap();
+    }
 }

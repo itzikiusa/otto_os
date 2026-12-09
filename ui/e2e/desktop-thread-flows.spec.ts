@@ -8,7 +8,7 @@ import type { RuntimeEvent, TurnItem } from '../src/lib/api/types';
 
 // Thread Flows (v0.7.7) + IDE GA. The last test runs against the REAL daemon
 // (no mocks). The others mock the flow API at the route boundary and
-// /ws/events with a mock socket, so nothing launches: the 11
+// /ws/events with a mock socket, so nothing launches: the 12
 // presets & shortcuts on the new-thread stage, creating and editing a custom
 // preset + shortcut, launching a flow by typing its shortcut, and live task /
 // question / finding updates arriving over the socket with no refetch, a
@@ -22,6 +22,7 @@ const BUILTINS: [string, string, string, string][] = [
   ['test-coverage', 'Test Coverage', '/tests', 'check'],
   ['bug-hunt-fix', 'Bug Hunt & Fix', '/bugfix', 'bug'],
   ['refactor-migration', 'Refactor / Migration', '/refactor', 'split'],
+  ['port-language', 'Port to Another Language', '/port', 'swap'],
   ['security-audit', 'Security Audit', '/security', 'shield'],
   ['review-fix-loop', 'Review + Fix Loop', '/fixloop', 'repeat'],
   ['architecture-docs', 'Architecture Docs', '/docs', 'book'],
@@ -206,7 +207,7 @@ test('presets & shortcuts: create + edit a custom preset, launch it by shortcut,
   await expect(page.getByRole('menuitem', { name: /Feature Implementation/ })).toContainText('/feat');
   await page.keyboard.press('Escape');
 
-  // All 11 presets & shortcuts.
+  // All 12 presets & shortcuts.
   await bar.getByTestId('flow-presets-all').click();
   const modal = page.getByTestId('flow-preset-modal');
   await expect(modal).toBeVisible();
@@ -928,7 +929,7 @@ test('Checklist: an api check shows the daemon\'s API client run, step by step, 
   expect(errors).toEqual([]);
 });
 
-test('real daemon: 11 built-in presets, a custom preset + shortcut and a built-in override persist across reloads, reset and delete', async ({ page }) => {
+test('real daemon: 12 built-in presets, a custom preset + shortcut and a built-in override persist across reloads, reset and delete', async ({ page }) => {
   test.setTimeout(180_000);
   const { ctx, base } = await apiCtx();
   // A git repo, like a real project (a plain folder fails the stage's repo detection).

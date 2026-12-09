@@ -354,7 +354,7 @@ impl Stage<'_> {
                     }
                     _ => Vec::new(),
                 };
-                let verdict = if check.requests.is_empty() {
+                let mut verdict = if check.requests.is_empty() {
                     judge(
                         check,
                         reply,
@@ -374,6 +374,16 @@ impl Stage<'_> {
                         .filter(|r| r.at >= started);
                     judge_api(run)
                 };
+                // Agents can write the original's checkout the speedup is timed
+                // against: a slowed-down original would pass any change.
+                if verdict.passed
+                    && check.source == "record"
+                    && check.kind == CheckKind::Metric
+                    && self.original_changed().await
+                {
+                    verdict.passed = false;
+                    verdict.summary = "The checkout of the original was modified: its tracked files differ from the starting tree (or it is gone), so the speedup against it proves nothing.".into();
+                }
                 verdicts.push((check.clone(), verdict, files, receipt.session.clone()));
             }
         }
@@ -1347,7 +1357,7 @@ fn judge_api(run: Option<ApiCheckRun>) -> Verdict {
 }
 
 /// The value of the last `OTTO_METRIC <name>=<number>` line, when finite.
-fn metric_value(output: &str, name: &str) -> Option<f64> {
+pub(super) fn metric_value(output: &str, name: &str) -> Option<f64> {
     output
         .lines()
         .rev()

@@ -35,6 +35,12 @@ const COVERAGE: &str = "Derive the checks; do not pick a few. There is no target
      for an API change, each response field and status, compatibility with existing clients, and the request-based check; \
      for performance work, the metric, and guardrails for correctness and for the other paths that share the changed code. \
      Keep each check one statement and cheap to run: many checks may share one command (a test suite run once verifies every check that names it), and checks that share a command name the same command verbatim.";
+/// A standing check the plan links but cannot change: the preset's, or the
+/// Record step's replay checks.
+fn standing(check: &ThreadFlowCheck) -> bool {
+    matches!(check.source.as_str(), "preset" | "record")
+}
+
 /// The owner's verification ladder, strongest rung first.
 const LADDER: &str = "Walk the verification ladder from the top: for everything that must hold, write the check on the highest rung the repository supports or can cheaply gain in this change, and set method to that rung. \
      shape: types that make illegal states unrepresentable, deep modules and clear boundaries, codemods that edit the syntax tree, deleting dead code and legacy APIs (usually tasks, not checks). \
@@ -98,14 +104,14 @@ impl Stage<'_> {
             ""
         };
         let presets: Vec<_> = (snap.checks.iter())
-            .filter(|c| c.source == "preset")
-            .map(|c| json!({"id": c.id, "title": c.title, "kind": c.kind, "command": c.command}))
+            .filter(|c| standing(c))
+            .map(|c| json!({"id": c.id, "title": c.title, "kind": c.kind, "command": c.command, "source": c.source}))
             .collect();
         let preset_rule = if presets.is_empty() {
             String::new()
         } else {
             format!(
-                "Preset checks: the run already has these standing checks; do not repeat them in checklist, and you cannot change or drop them. In preset_checks, link each to the tasks it concerns, or set relevant to false with the reason when it does not apply to this change: {}\n",
+                "Preset checks: the run already has these standing checks; do not repeat them in checklist, and you cannot change or drop them. In preset_checks, link each to the tasks it concerns (one with source record always applies: link it, never set it aside), or set relevant to false with the reason when it does not apply to this change: {}\n",
                 clip(&json!(presets).to_string(), 20_000)
             )
         };
@@ -263,7 +269,7 @@ impl Stage<'_> {
                 let mut not_relevant = 0;
                 for word in &preset_links {
                     let Some(check) = (s.checks.iter_mut())
-                        .find(|c| c.id == word.id.trim() && c.source == "preset")
+                        .find(|c| c.id == word.id.trim() && standing(c))
                     else {
                         continue;
                     };
@@ -271,7 +277,10 @@ impl Stage<'_> {
                         .filter_map(|t| ids.get(t.trim().parse::<usize>().ok()?).cloned())
                         .collect();
                     check.task_ids.dedup();
-                    if word.relevant == Some(false) && check.status == CheckStatus::Pending {
+                    if word.relevant == Some(false)
+                        && check.status == CheckStatus::Pending
+                        && check.source != "record"
+                    {
                         let reason = word.reason.trim();
                         check.status = CheckStatus::NotRelevant;
                         check.decision = Some(CheckDecision {
@@ -283,6 +292,17 @@ impl Stage<'_> {
                         not_relevant += 1;
                     }
                     check.updated_at = now;
+                }
+                // Every builder runs the replay the plan did not assign, except
+                // on a port, whose early tasks cannot answer the cases yet.
+                let port = s.run.preset_id == crate::presets::PORT_PRESET;
+                for check in (s.checks.iter_mut()).filter(|c| {
+                    !port
+                        && c.source == "record"
+                        && c.kind == CheckKind::Command
+                        && c.task_ids.is_empty()
+                }) {
+                    check.task_ids.clone_from(&ids);
                 }
                 let (mut added, mut refused, mut dropped) = (0, 0, 0);
                 for (draft, task_ids) in checklist.into_iter().zip(links) {

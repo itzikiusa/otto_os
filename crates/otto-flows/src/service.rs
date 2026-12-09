@@ -30,6 +30,9 @@ pub struct FlowsService {
     pub(crate) worktrees: PathBuf,
     /// Copied verification evidence: `<run>/<check>/<round>/<file>`.
     pub(crate) evidence: PathBuf,
+    /// The ottod binary the Record step's `ottod cases` commands run: this
+    /// process's own executable.
+    pub(crate) ottod: PathBuf,
     presets_seeded: OnceCell<()>,
     ready: OnceCell<()>,
     jobs: Mutex<HashMap<Id, CancelSignal>>,
@@ -53,6 +56,7 @@ impl FlowsService {
             executor,
             lock: Arc::default(),
             evidence: worktrees.with_file_name("thread-flow-evidence"),
+            ottod: std::env::current_exe().unwrap_or_else(|_| "ottod".into()),
             worktrees,
             presets_seeded: OnceCell::new(),
             ready: OnceCell::new(),
@@ -1285,6 +1289,12 @@ impl FlowsService {
 
     pub(crate) fn evidence_dir(&self, run: &str, check: &str, round: u32) -> PathBuf {
         self.evidence.join(run).join(check).join(round.to_string())
+    }
+
+    /// The Record step's kept folder (`cases.jsonl`, `recording/`): beside
+    /// the run's evidence, readable by its threads and removed with it.
+    pub(crate) fn recording(&self, run: &str) -> PathBuf {
+        self.evidence.join(run).join("cases")
     }
 
     /// One copied evidence file of a check and its content type.

@@ -806,7 +806,8 @@ pub struct ThreadFlowCheck {
     /// The verification ladder's rung.
     #[serde(default = "judgment")]
     pub method: CheckMethod,
-    /// `plan`, `skill:<name>`, `review`, `user` or `preset`.
+    /// `plan`, `skill:<name>`, `review`, `user`, `preset` or `record` (the
+    /// Record step's replay checks).
     pub source: String,
     pub task_ids: Vec<Id>,
     pub status: CheckStatus,

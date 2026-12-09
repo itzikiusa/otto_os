@@ -139,6 +139,7 @@ impl FlowAgentExecutor for MockFlowExecutor {
 }
 
 mod multirepo;
+mod record;
 
 /// An in-memory database with the Thread Flow migrations.
 async fn flow_pool() -> sqlx::SqlitePool {
@@ -570,7 +571,7 @@ async fn boot_recovery_pauses_interrupted_runs_and_retries_their_pending_step() 
 async fn preset_overrides_are_scoped_and_reset_with_the_factory_shortcut() {
     let (svc, _, _) = setup(MockFlowExecutor::new(|_, _| json!({}))).await;
     let presets = crate::presets::list(&svc.store, None).await.unwrap();
-    assert_eq!(presets.len(), 11);
+    assert_eq!(presets.len(), 12);
     let shortcuts: Vec<_> = presets
         .iter()
         .filter_map(|p| p.shortcut.as_deref())
@@ -584,6 +585,7 @@ async fn preset_overrides_are_scoped_and_reset_with_the_factory_shortcut() {
             "/tests",
             "/bugfix",
             "/refactor",
+            "/port",
             "/security",
             "/fixloop",
             "/docs",
@@ -1044,7 +1046,7 @@ async fn rest_contract_exercises_preset_crud_and_workspace_roles() {
     assert_eq!(response.status(), StatusCode::OK);
     let value: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 262144).await.unwrap()).unwrap();
-    assert_eq!(value["presets"].as_array().unwrap().len(), 11);
+    assert_eq!(value["presets"].as_array().unwrap().len(), 12);
     let draft = json!({
         "workspace_id":"visible", "name":"My preset", "shortcut":"/custom", "category":"custom",
         "config":{"steps":[step("plan", StepKind::Plan)]}
@@ -3022,7 +3024,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
 #[tokio::test]
 async fn every_builtin_preset_completes_end_to_end_in_git_repo() {
     let presets = crate::presets::builtins();
-    assert_eq!(presets.len(), 11);
+    assert_eq!(presets.len(), 12);
 
     for preset in presets {
         let executor = MockFlowExecutor::new(|turn, n| match turn.role {
@@ -5459,9 +5461,11 @@ fn builtin_presets_share_the_goal_loop_pipeline() {
         assert!(preset.config.review_fix_iterations > 0, "{}", preset.id);
         let head = &keys[..keys.len() - 5];
         match preset.id.as_str() {
-            "feature-implementation" | "refactor-migration" => {
-                assert_eq!(head, ["plan", "plan_review"])
+            "feature-implementation" => assert_eq!(head, ["plan", "plan_review"]),
+            "refactor-migration" | "port-language" => {
+                assert_eq!(head, ["plan", "plan_review", RECORD_STEP])
             }
+            "performance-optimization" => assert_eq!(head, ["perf_scan", RECORD_STEP]),
             "bug-hunt-fix" => assert_eq!(head, ["repro_scan", "plan_review"]),
             // Findings are verified before they become tasks.
             "security-audit" => assert_eq!(head, ["security_scan", "verify_findings"]),

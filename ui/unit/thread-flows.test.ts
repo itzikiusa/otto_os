@@ -207,6 +207,9 @@ test('flowCounts, presetSummary and quickOverride', () => {
   assert.equal(copy.shortcut, null, 'a copy never steals the shortcut');
   assert.equal(model.presetIcon('repeat'), 'refresh');
   assert.equal(model.presetIcon('nope'), 'split');
+  assert.equal(model.presetIcon('swap'), 'swap', '/port keeps its own icon');
+  assert.equal(model.checkSource('record'), 'Record Behaviour step');
+  assert.equal(model.checkSource('skill:tdd'), 'skill:tdd');
 });
 
 function makeStore(overrides: Record<string, unknown> = {}, rows: Record<string, { meta?: Record<string, unknown> }> = {}) {
