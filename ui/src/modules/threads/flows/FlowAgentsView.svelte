@@ -4,10 +4,11 @@
   import type { FlowRunSnapshot } from '../../../lib/api/types';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { durationLabel, stagesShown, stepMeta } from './flowModel';
+  import { durationLabel, isTaskStep, stagesShown, stepMeta, taskProgress } from './flowModel';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const stages = $derived(stagesShown(snap.steps));
+  const progress = $derived(taskProgress(snap));
 </script>
 
 <p class="fav-story"><span>Every agent’s thread is in the flow’s story.</span><FlowThreadLink sessionId={snap.run.root_session_id} label="Open the story" testid="flow-open-story" /></p>
@@ -19,6 +20,7 @@
       <li class="fav-step" class:now={s.id === snap.run.current_step_id}>
         <span class="fav-step-title ellipsis" title={s.title}>{s.title}{s.iteration > 0 ? ` · round ${s.iteration}` : ''}</span>
         {#if s.active_secs > 0}<span class="fav-dim">{durationLabel(s.active_secs)}</span>{/if}
+        {#if progress && s.id === snap.run.current_step_id && isTaskStep(snap.run, s.step_key)}<span class="fav-dim" data-testid="flow-step-progress">{progress.step}</span>{/if}
         <FlowBadge meta={stepMeta(s.status)} testid="flow-step-status-{s.step_key}" />
         {#if s.output_summary}
           <!-- A plan's summary can run to KBs: 3 lines, its own line breaks, the rest on a click. -->

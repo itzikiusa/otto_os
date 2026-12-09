@@ -7,7 +7,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { BET, TASK_STATUS, betLedger, betOutcome, compactNumber, taskMeta, taskCheckState, timesLabel } from './flowModel';
+  import { BET, TASK_STATUS, betLedger, betOutcome, compactNumber, taskMeta, taskCheckState, taskProgress, timesLabel } from './flowModel';
   import { harnessLabel, modelLabel } from './flowProviders';
   import { plural } from '../../../lib/plural';
 
@@ -18,19 +18,23 @@
   const metric = $derived(betLedger(snap).metric);
   /** Task groups (services or feature slices), shown as sections when there are two or more. */
   const groupNames = $derived([...new Set(snap.tasks.map((t) => t.group?.trim() || 'Other'))].sort((a, b) => Number(a === 'Other') - Number(b === 'Other') || a.localeCompare(b)));
+  const progress = $derived(taskProgress(snap));
   const byStatus = $derived(snap.tasks.reduce<Record<string, number>>((n, t) => ((n[t.status] = (n[t.status] ?? 0) + 1), n), {}));
 </script>
 
 {#if snap.tasks.length === 0}
   <EmptyState icon="listCheck" title="No tasks yet" body="Tasks appear here as soon as the plan is split into work." />
 {:else}
-  <label class="ftv-filter">
-    <span>Status</span>
-    <select class="input" bind:value={filter} data-testid="flow-tasks-filter">
-      <option value="">All ({snap.tasks.length})</option>
-      {#each Object.entries(TASK_STATUS) as [k, m] (k)}<option value={k}>{m.label}{byStatus[k] ? ` (${byStatus[k]})` : ''}</option>{/each}
-    </select>
-  </label>
+  <div class="ftv-filter">
+    <label>
+      <span>Status</span>
+      <select class="input" bind:value={filter} data-testid="flow-tasks-filter">
+        <option value="">All ({snap.tasks.length})</option>
+        {#each Object.entries(TASK_STATUS) as [k, m] (k)}<option value={k}>{m.label}{byStatus[k] ? ` (${byStatus[k]})` : ''}</option>{/each}
+      </select>
+    </label>
+    {#if progress}<span class="ftv-progress" data-testid="flow-tasks-progress">{progress.summary}</span>{/if}
+  </div>
   {#if groupNames.length > 1}
     {#each groupNames as name (name)}
       {@const list = tasks.filter((t) => (t.group?.trim() || 'Other') === name)}
@@ -100,13 +104,21 @@
 {/snippet}
 
 <style>
-  .ftv-filter {
+  .ftv-filter,
+  .ftv-filter label {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 4px 6px;
+  }
+  .ftv-filter {
+    column-gap: 12px;
     margin-block-end: 8px;
     font-size: var(--fs-xs);
     color: var(--text-dim);
+  }
+  .ftv-progress {
+    font-variant-numeric: tabular-nums;
   }
   .ftv {
     list-style: none;

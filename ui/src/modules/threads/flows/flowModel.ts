@@ -714,6 +714,37 @@ export function stagesShown(steps: readonly ThreadFlowStep[]): { shown: ThreadFl
   return { shown: steps.filter((s) => s.status !== 'skipped'), dropped: steps.filter((s) => s.status === 'skipped') };
 }
 
+/** "3 of 7": the current step's place among the shown (not skipped) steps; null when none is on. */
+export function stepPosition(snap: Pick<FlowRunSnapshot, 'run' | 'steps'>): string | null {
+  const shown = stagesShown(snap.steps).shown;
+  const i = shown.findIndex((s) => s.id === snap.run.current_step_id);
+  return i < 0 ? null : `${i + 1} of ${shown.length}`;
+}
+
+/** Steps that work through the task list (Build, per-task review): their rows carry task counts. */
+export const isTaskStep = (run: Pick<ThreadFlowRun, 'config'>, stepKey: string): boolean =>
+  run.config.steps.some((s) => s.key === stepKey && (s.kind === 'implement' || s.kind === 'task_review'));
+
+/** Where a run's tasks stand: done (done or skipped), queued (not started), running (the rest),
+ *  and the parallel cap when it is what keeps tasks waiting — 1 under a token cap, as the engine
+ *  runs it. Labels for the Tasks tab ("0/8"), the board and a task step's row; null with no tasks. */
+export function taskProgress(snap: Pick<FlowRunSnapshot, 'run' | 'tasks'>) {
+  const total = snap.tasks.length;
+  if (!total) return null;
+  const done = snap.tasks.filter((t) => t.status === 'done' || t.status === 'skipped').length;
+  const queued = snap.tasks.filter((t) => t.status === 'pending').length;
+  const running = total - done - queued;
+  const max = snap.run.config.max_total_tokens != null ? 1 : snap.run.config.max_parallel_agents;
+  const cap = queued > 0 && running + queued > max ? max : null;
+  const at = cap ? ` · up to ${cap} at a time` : '';
+  return {
+    total, running, done, queued, cap,
+    tab: `${done}/${total}`,
+    summary: `${running} running · ${done} done · ${queued} queued of ${total}${at}`,
+    step: `${running} of ${total} running, ${done} done${at}`,
+  };
+}
+
 /** A Moonshot bet's outcome: kept, discarded, or not settled yet. */
 export const BET: Record<'kept' | 'discarded' | 'open', StatusMeta> = {
   kept: { label: 'Kept', tone: 'success' },
