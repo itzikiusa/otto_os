@@ -30,5 +30,10 @@ tokio-util = "0.7"
 tracing = { workspace = true }
 zip = { version = "9.2.0", default-features = false, features = ["deflate"] }
 
+[features]
+# The Security Review two-origin test fixture (review::fixture), for
+# otto-server's end-to-end test.
+fixture = []
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
