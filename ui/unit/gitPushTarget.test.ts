@@ -14,7 +14,7 @@ test('force retry carries the source and destination captured before the initial
     Error, ApiError, pushRefusal, runPull: async () => {},
     // runPush reads the target through the typed client and pushes through
     // the git store (which owns the status + refsRev follow-up).
-    gitApi: { pushTarget: async () => target },
+    gitApi: { pushTarget: async () => target, pushOutlook: async () => null },
     git: {
       push: async (_repoId: string, body: Record<string, unknown>) => {
         requests.push(JSON.parse(JSON.stringify(body)));

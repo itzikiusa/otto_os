@@ -56,6 +56,8 @@ function setup(opts: { checkout?: (body: Record<string, unknown>) => Promise<unk
     '../../../lib/stores/workspace.svelte': { ws: { currentId: 'w1' } },
     '../pullFlow': { runPull: async () => { log.push('pull'); } },
     '../stashUndo': { toastStashDropped: () => {} },
+    '../operationState': loadSource(new URL('../src/modules/git/operationState.ts', import.meta.url), {}),
+    '../submoduleFollow': { followSubmodules: async () => {}, followsSubmodules: () => false, setFollowSubmodules() {} },
   };
   const mod = loadSource(new URL('../src/modules/git/graph/graphActions.svelte.ts', import.meta.url), imports);
   const busy: string[] = [];

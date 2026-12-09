@@ -216,6 +216,13 @@ impl LocalGit {
     /// `1` — they used to read as Merge) or `merges`/`interactive`. NOTE:
     /// `merges` is [`PullMode::RebaseMerges`], which keeps local merge commits.
     pub async fn pull_mode_default(&self) -> PullMode {
+        self.pull_mode_config().await.unwrap_or(PullMode::Merge)
+    }
+
+    /// [`Self::pull_mode_default`], or None when neither `pull.rebase` (nor the
+    /// branch's) nor `pull.ff` is set — git's own "divergent branches, specify
+    /// how to reconcile" case, where the UI asks once (G-197).
+    pub async fn pull_mode_config(&self) -> Option<PullMode> {
         // The three keys in ONE config read, beside the branch lookup (it was
         // four spawns in a row). `--get-regexp` prints `key value`; the
         // last value wins, as with `--get`.
@@ -249,16 +256,17 @@ impl LocalGit {
         let rebase = branch_rebase.or_else(|| get("pull.rebase"));
         if rebase.as_deref().is_some_and(is_rebase_value) {
             let merges = matches!(rebase.as_deref().map(str::trim), Some("merges" | "m"));
-            return if merges {
+            return Some(if merges {
                 PullMode::RebaseMerges
             } else {
                 PullMode::Rebase
-            };
+            });
         }
-        if get("pull.ff").as_deref() == Some("only") {
-            return PullMode::FfOnly;
+        let ff = get("pull.ff");
+        if ff.as_deref() == Some("only") {
+            return Some(PullMode::FfOnly);
         }
-        PullMode::Merge
+        (rebase.is_some() || ff.is_some()).then_some(PullMode::Merge)
     }
 
     /// [`LocalGit::pull_outcome`] with an explicit mode. A conflicting
@@ -625,9 +633,11 @@ async fn repo_pull_mode(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
-    Ok(Json(
-        serde_json::json!({ "mode": git.pull_mode_default().await }),
-    ))
+    let configured = git.pull_mode_config().await;
+    Ok(Json(serde_json::json!({
+        "mode": configured.unwrap_or(PullMode::Merge),
+        "configured": configured.is_some(),
+    })))
 }
 
 async fn repo_remotes(
@@ -959,6 +969,20 @@ mod tests {
         sh_git(&dir, &["config", "pull.rebase", "false"]);
         sh_git(&dir, &["config", "branch.main.rebase", "true"]);
         assert_eq!(git.pull_mode_default().await, PullMode::Rebase);
+    }
+
+    /// G-197: nothing configured is None (the UI asks); `pull.rebase=false` or
+    /// any `pull.ff` is an explicit merge.
+    #[tokio::test]
+    async fn pull_mode_config_tells_unset_from_merge() {
+        let (_tmp, dir) = repo();
+        let git = LocalGit::new(&dir);
+        assert_eq!(git.pull_mode_config().await, None);
+        sh_git(&dir, &["config", "pull.rebase", "false"]);
+        assert_eq!(git.pull_mode_config().await, Some(PullMode::Merge));
+        sh_git(&dir, &["config", "--unset", "pull.rebase"]);
+        sh_git(&dir, &["config", "pull.ff", "true"]);
+        assert_eq!(git.pull_mode_config().await, Some(PullMode::Merge));
     }
 
     /// G-211: with `pull.rebase=merges` a pull keeps the local merge commit

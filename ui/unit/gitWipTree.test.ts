@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildTree, listRows, splitPath, treeRows, type TFolder,
+  buildTree, discardConfirm, filterChanges, listRows, wipCountInputs, splitPath, treeRows, type TFolder,
 } from '../src/modules/git/wip/wipTree.ts';
 import type { FileChange } from '../src/lib/api/types';
 
@@ -47,3 +47,40 @@ test('tree rows put folders first and skip a collapsed subtree', () => {
   assert.equal(src.type === 'folder' && src.files.length, 2);
 });
 
+
+test('a folder whose only child is a folder merges into one row (G-100)', () => {
+  const rows = treeRows(buildTree([ch('a/b/c/x.ts'), ch('a/b/c/y.ts')]), () => false);
+  assert.deepEqual(rows.map((r) => `${r.depth}:${r.key}`), ['0:d:a/b/c', '1:f:a/b/c/x.ts', '1:f:a/b/c/y.ts']);
+  const top = rows[0].node;
+  assert.equal(top.type === 'folder' && top.name, 'a/b/c');
+  // A Java-style path: one folder row instead of six, and a fork stays a fork.
+  const java = treeRows(buildTree([ch('src/main/java/com/acme/A.java'), ch('src/main/java/com/acme/B.java'), ch('src/test/T.java')]), () => false);
+  assert.deepEqual(java.map((r) => r.key), ['d:src', 'd:src/main/java/com/acme', 'f:src/main/java/com/acme/A.java', 'f:src/main/java/com/acme/B.java', 'd:src/test', 'f:src/test/T.java']);
+});
+
+test('the discard confirm names the count and the new files it deletes (G-002)', () => {
+  const changes = [ch('a.ts'), ch('b.ts'), ch('new1.ts', 'untracked'), ch('new2.ts', 'added')];
+  const paths = changes.map((c) => c.path);
+  // The virtual "all included" list renders as the staged section: it must not say "staged".
+  const all = discardConfirm('staged', 'all 4 included files', paths, changes);
+  assert.equal(all.message, 'Discard changes to all 4 included files? This reverts them to the last commit (2 new files will be deleted). A backup is kept in Stashes.');
+  assert.doesNotMatch(all.message, /staged/);
+  assert.equal(discardConfirm('staged', 'a.ts', ['a.ts'], changes).message, 'Discard changes to a.ts? This reverts it to the last commit. A backup is kept in Stashes.');
+  assert.match(discardConfirm('staged', 'new2.ts', ['new2.ts'], changes).message, /it is a new file and will be deleted/);
+  assert.equal(discardConfirm('untracked', 'all 1 new file', ['new1.ts'], changes).confirmLabel, 'Delete');
+  assert.match(discardConfirm('unstaged', 'all 2 files', ['a.ts', 'b.ts'], changes).message, /^Discard unstaged changes to all 2 files\? .*staged changes are kept/);
+});
+
+test('staging another hunk of a partial file re-reads the staged +/− (G-099)', () => {
+  const staged = [ch('a.ts')];
+  const before = wipCountInputs('r', [], staged, 0, 'main', 0, 0).stagedKey;
+  assert.notEqual(wipCountInputs('r', [], staged, 0, 'main', 0, 1).stagedKey, before, 'same paths, the index moved');
+  assert.equal(wipCountInputs('r', [], staged, 5, 'main', 0, 0).stagedKey, before, 'a worktree edit leaves the staged side alone');
+});
+
+test('the Changes filter matches a path substring or a kind word (G-095)', () => {
+  const list = [ch('src/test/a.ts'), ch('src/b.ts'), ch('notes.txt', 'untracked'), ch('old.ts', 'deleted')];
+  assert.deepEqual(filterChanges(list, ' TEST ').map((c) => c.path), ['src/test/a.ts']);
+  assert.deepEqual(filterChanges(list, 'untracked').map((c) => c.path), ['notes.txt']);
+  assert.equal(filterChanges(list, ''), list, 'no filter: the same list');
+});

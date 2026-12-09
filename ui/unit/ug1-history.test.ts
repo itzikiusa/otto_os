@@ -142,6 +142,7 @@ function branchMenuItems(b: Record<string, unknown>, worktreeBranch?: string, co
     '../../../lib/external': { openExternal: () => {} },
     '../../../lib/api/git': { fullMessage: (d: { subject: string }) => d.subject, gitApi: { commitDetail: async () => ({ subject: '', body: '' }) } },
     '../forgeLinks': loadSource(new URL('../src/modules/git/forgeLinks.ts', import.meta.url), {}),
+    '../submoduleFollow': { followSubmodules: async () => {}, followsSubmodules: () => false, setFollowSubmodules() {} },
   });
   const wt = new Map(worktreeBranch ? [[worktreeBranch, { path: '/wt', branch: worktreeBranch }]] : []);
   const host = {
@@ -197,6 +198,8 @@ function actions(post: (url: string, body: Record<string, unknown>) => unknown, 
     '../../../lib/stores/workspace.svelte': { ws: {} },
     '../pullFlow': {},
     '../stashUndo': { toastStashDropped: () => {} },
+    '../operationState': loadSource(new URL('../src/modules/git/operationState.ts', import.meta.url), {}),
+    '../submoduleFollow': { followSubmodules: async () => {}, followsSubmodules: () => false, setFollowSubmodules() {} },
   });
   const a = mod.createGraphActions({
     repoId: 'r1', refKnowledge: { currentBranch: 'main', localNames: new Set(), remoteNames: new Set() },

@@ -19,6 +19,7 @@ import { copyTextOrThrow } from '../../../lib/clipboard';
 import { git } from '../../../lib/stores/git.svelte';
 import { ws } from '../../../lib/stores/workspace.svelte';
 import { runPull } from '../pullFlow';
+import { followSubmodules } from '../submoduleFollow';
 import { toastStashDropped } from '../stashUndo';
 import { refNameProblem } from '../../../lib/gitRefName';
 
@@ -530,6 +531,7 @@ export function createGraphActions(h: GraphActionsHost) {
       adoptRefsRev();
       toasts.success(create ? 'Branch created' : `Switched to ${branch}`, create ? branch : undefined);
       await refreshAfterCheckout(s, false);
+      void followSubmodules(h.repoId); // opt-in (G-102)
     } catch (e) {
       if (isDirtyGitRefusal(e)) {
         const ok = await confirmer.ask(
@@ -552,6 +554,7 @@ export function createGraphActions(h: GraphActionsHost) {
               );
             }
             await refreshAfterCheckout(s, true);
+            void followSubmodules(h.repoId);
           } catch (e2) {
             // The switch landed but the restore didn't — the daemon's message
             // already ends with "run `git stash pop`".
@@ -592,6 +595,7 @@ export function createGraphActions(h: GraphActionsHost) {
       });
       toasts.success('Branch created', `${localName} tracking ${remoteRef}`);
       await refreshAfterCheckout(s, false);
+      void followSubmodules(h.repoId); // opt-in (G-102)
     } catch (e) {
       toastError('Couldn’t check out the branch', e);
     } finally {

@@ -88,7 +88,21 @@ export function buildTree(changes: FileChange[]): TNode[] {
     children.push({ type: 'file', name: parts[parts.length - 1], dir: prefix, change: c });
   }
   sortLevel(rootChildren);
+  compressChains(rootChildren);
   return rootChildren;
+}
+
+/** A folder whose only child is a folder merges into it (`src/main/java` is
+ *  one row, as in the PR file tree): a deep path no longer costs a row per
+ *  segment. Its key and fold state follow the deepest path. */
+function compressChains(nodes: TNode[]): void {
+  for (let i = 0; i < nodes.length; i++) {
+    let n = nodes[i];
+    if (n.type !== 'folder') continue;
+    while (n.children.length === 1 && n.children[0].type === 'folder') n = { ...n.children[0], name: `${n.name}/${n.children[0].name}` };
+    nodes[i] = n;
+    compressChains(n.children);
+  }
 }
 
 /** A folder the user never toggled starts collapsed when its subtree holds
@@ -122,14 +136,47 @@ export function wipCountInputs(
   liveRev: number | undefined,
   branch: string | null | undefined,
   ahead: number,
+  /** Bumped by every hunk stage/unstage: the paths stay the same while the index moved (G-099). */
+  indexRev = 0,
 ) {
   return {
     repoId,
     unstaged: unstaged.length,
     staged: staged.length,
     unstagedKey: `${repoId}\0${unstaged.map((c) => `${c.path}\t${c.kind}`).join('\n')}\0${liveRev ?? 0}`,
-    stagedKey: `${repoId}\0${staged.map((c) => `${c.path}\t${c.kind}`).join('\n')}\0${branch ?? ''}\0${ahead}`,
+    stagedKey: `${repoId}\0${staged.map((c) => `${c.path}\t${c.kind}`).join('\n')}\0${branch ?? ''}\0${ahead}\0${indexRev}`,
   };
+}
+
+/** The Changes filter (G-095): a path substring, or a kind word ("untracked", "deleted"). */
+export function filterChanges(changes: FileChange[], q: string): FileChange[] {
+  const s = q.trim().toLowerCase();
+  return s ? changes.filter((c) => c.path.toLowerCase().includes(s) || KIND_WORD[c.kind].toLowerCase() === s) : changes;
+}
+
+/** The status once staging (or unstaging) `paths` lands, shown before the
+ *  daemon answers (G-088); its reply (or the old status, on failure) replaces it. */
+export function optimisticStage<S extends { changes: FileChange[] }>(s: S, paths: readonly string[], stage: boolean): S {
+  const want = new Set(paths);
+  const move = (c: FileChange): FileChange => {
+    if (!want.has(c.path) || c.kind === 'conflicted') return c;
+    if (stage) return { ...c, kind: c.kind === 'untracked' ? 'added' : c.kind, staged: true, unstaged: false };
+    return c.kind === 'added' && !c.unstaged ? { ...c, kind: 'untracked', staged: false } : { ...c, staged: false, unstaged: true };
+  };
+  return { ...s, changes: s.changes.map(move) };
+}
+
+/** The discard confirm (G-002): from the Unstaged / Untracked lists only the
+ *  unstaged side goes, from Included the whole change reverts to HEAD — and
+ *  it says how many new files that deletes. */
+export function discardConfirm(section: WipSection, label: string, paths: readonly string[], changes: readonly FileChange[]) {
+  const them = paths.length === 1 ? 'it' : 'them';
+  const want = new Set(paths);
+  const born = changes.filter((c) => want.has(c.path) && (c.kind === 'untracked' || c.kind === 'added')).length;
+  const deleted = born === 0 ? '' : born === paths.length && born === 1 ? ' (it is a new file and will be deleted)' : ` (${born} new ${born === 1 ? 'file' : 'files'} will be deleted)`;
+  if (section === 'untracked') return { message: `Delete ${label}? A backup is kept in Stashes.`, title: 'Delete untracked files', confirmLabel: 'Delete' };
+  if (section === 'unstaged') return { message: `Discard unstaged changes to ${label}? This reverts ${them} to the staged version (or the last commit) — staged changes are kept. A backup is kept in Stashes.`, title: 'Discard unstaged changes', confirmLabel: 'Discard' };
+  return { message: `Discard changes to ${label}? This reverts ${them} to the last commit${deleted}. A backup is kept in Stashes.`, title: 'Discard changes', confirmLabel: 'Discard' };
 }
 
 export function splitCommitMessage(t: string): { s: string; b: string } {

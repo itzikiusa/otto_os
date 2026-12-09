@@ -63,7 +63,7 @@
     {#if loading && !diff}
       <div class="wp-diff-skel"><Skeleton rows={5} height={20} /></div>
     {:else if diff && diff.files.length > 0}
-      <DiffViewer {diff} {repoId} {loadFile} {wip} canIgnoreWs />
+      <DiffViewer {diff} {repoId} {loadFile} {wip} canIgnoreWs stateKey="{repoId}:{stagedView ? 'staged' : 'worktree'}:{path}" />
     {:else if error}
       <LoadState variant="compact" what="this file’s diff" {error} empty {onretry} />
     {:else}

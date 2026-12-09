@@ -15,6 +15,7 @@ import { openExternal } from '../../../lib/external';
 import { commitWebUrl, forgeLabel, forgeOf } from '../forgeLinks';
 import type { RefChip } from '../ref-menus';
 import type { GraphActions, RefKnowledge } from './graphActions.svelte';
+import { followsSubmodules, setFollowSubmodules } from '../submoduleFollow';
 
 /** GraphView's side of the menus: live state (getters) and its callbacks. */
 export interface GraphMenusHost {
@@ -490,6 +491,7 @@ export function createGraphMenus(h: GraphMenusHost, a: GraphActions) {
         action: () => void subUpdate(sub.path),
       },
       { label: 'Update all submodules', icon: 'refresh', action: () => void subUpdate() },
+      { label: 'Update after each branch switch', checked: followsSubmodules(h.repoId), title: 'Off by default. A submodule with local changes is left alone and named.', action: () => setFollowSubmodules(h.repoId, !followsSubmodules(h.repoId)) },
       { separator: true },
       { label: 'Copy path', icon: 'copy', action: () => void clip(sub.path, sub.path) },
     ];

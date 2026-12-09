@@ -357,6 +357,18 @@ export interface PushTarget {
   remote_sha: string | null;
 }
 
+/** `GET /repos/{id}/push-outlook` (G-194, G-195): up to 20 commits each way, newest first. */
+export interface CommitBrief { sha: string; author: string; subject: string }
+export interface PushOutlook {
+  target: PushTarget;
+  /** What a push sends (a new branch: what no remote branch has). */
+  outgoing: CommitBrief[];
+  outgoing_total: number;
+  /** Only on the remote branch — a force push drops them. */
+  removed: CommitBrief[];
+  removed_total: number;
+}
+
 /** `POST /repos/{id}/discard` body. `keep_staged` reverts only the unstaged
  *  side (worktree → index), keeping staged hunks; absent = revert to HEAD. */
 export interface DiscardReq {
@@ -367,6 +379,8 @@ export interface DiscardReq {
 /** `GET /repos/{id}/pull-mode` — the mode a plain pull would use. */
 export interface PullModeResp {
   mode: PullMode;
+  /** False when neither pull.rebase nor pull.ff is set (G-197; absent: older daemon). */
+  configured?: boolean;
 }
 
 /** `POST /repos/{id}/rebase` — replay the current branch onto `onto`. */

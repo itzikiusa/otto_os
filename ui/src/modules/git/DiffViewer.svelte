@@ -227,7 +227,7 @@
     vsRaw.for === diff
       ? vsRaw
       : sameKey(vsRaw.key)
-        ? { ...freshState(diff), ...carryViewState(vsRaw, unchangedPaths(vsRaw.for, diff)) }
+        ? { ...freshState(diff), ...carryViewState(vsRaw, unchangedPaths(vsRaw.for, diff), wip ? byPath : undefined) }
         : freshState(diff),
   );
   // The open composer's file changed under it: its anchor was dropped above.
@@ -317,7 +317,7 @@
     if (collapseAll || isGenerated(f.path)) return true;
     if (prMode && (diff.files.length > PR_COLLAPSED_FILES || viewed.has(f.path))) return true;
     const s = fileStat(f);
-    return s.add + s.del > FILE_COLLAPSE_LINES;
+    return diff.files.length > 1 && s.add + s.del > FILE_COLLAPSE_LINES; // the only file opens whatever its size (G-111)
   }
   function isCollapsed(f: FileDiff): boolean {
     return vs.overrides[f.path] ?? defaultCollapsed(f);
