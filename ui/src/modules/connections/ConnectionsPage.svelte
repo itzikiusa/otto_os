@@ -22,7 +22,7 @@
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { connectionList, forgetConnectionDrafts } from '../../lib/stores/connectionList.svelte';
+  import { connectionList } from '../../lib/stores/connectionList.svelte';
   import { sftp } from '../../lib/stores/sftp.svelte';
   import { brokers } from '../../lib/stores/brokers.svelte';
   import { workbenchOpenState } from '../../lib/stores/workbenchOpenState.svelte';
@@ -443,7 +443,6 @@
     try {
       await api.del(`/connections/${c.id}`);
       connectionList.remove(c.id);
-      forgetConnectionDrafts(c.id);
     } catch (e) {
       toastError(`Couldn’t delete ${c.name}`, e);
     }

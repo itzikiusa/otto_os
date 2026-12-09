@@ -117,20 +117,20 @@ test('stampOpened records last_opened_at even before rows load and survives a re
 });
 
 // C-130: deleting a connection removes its drafts from both storages.
-test('forgetConnectionDrafts removes every draft key of that connection only', () => {
+test('removing a connection drops every draft key of that connection only', () => {
   const fake = (keys: string[]) => {
     const m = new Map(keys.map((k) => [k, 'x']));
     return { m, get length() { return m.size; }, key: (i: number) => [...m.keys()][i] ?? null, removeItem: (k: string) => m.delete(k) };
   };
   const local = fake(['otto_db_tabs:c1', 'otto_db_tabs:user:u1:c1', 'otto_db_view:w1:c1', 'otto_db_pipeline:c1', 'otto_db_tabs:c12', 'otto_db_open', 'other:c1']);
   const session = fake(['otto_db_tabs:c1']);
-  const { forgetConnectionDrafts } = loadSource(new URL('../src/lib/stores/connectionList.svelte.ts', import.meta.url), {
+  const { connectionList } = loadSource(new URL('../src/lib/stores/connectionList.svelte.ts', import.meta.url), {
     '../api/client': { api: {} },
     './workspace.svelte': { ws: { currentId: 'w1' } },
     '../live': { appLive: { on() {}, onResync() {} } },
     '../storage': { lsGet: () => null, lsSet() {} },
   }, { localStorage: local, sessionStorage: session });
-  forgetConnectionDrafts('c1');
+  connectionList.remove('c1');
   assert.deepEqual([...local.m.keys()], ['otto_db_tabs:c12', 'otto_db_open', 'other:c1']);
   assert.equal(session.m.size, 0);
 });

@@ -159,7 +159,9 @@ class ConnectionListStore {
     this.notify();
   }
 
+  /** A deleted connection: drop it, its open stamp and its saved drafts (C-130). */
   remove(id: Id): void {
+    forgetConnectionDrafts(id);
     if (id in this.openedAt) {
       const { [id]: _, ...rest } = this.openedAt;
       this.openedAt = rest;
