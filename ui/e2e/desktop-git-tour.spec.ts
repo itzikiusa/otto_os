@@ -2,6 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { layoutReport } from './layout-sound';
+import { settle } from './perf';
 
 // G-568 + G-577 — a tour of the Git page in MOCK mode at 1440, 1024 and 780 px,
 // light and dark. Every stop checks the layout is sound (e2e/layout-sound.ts:
@@ -54,19 +55,6 @@ const STOPS: Stop[] = [
     },
   },
 ];
-
-/** Until the page stops changing for 400 ms (lazy panels, skeletons). */
-const settle = (page: Page) =>
-  page.evaluate(
-    () =>
-      new Promise<void>((done) => {
-        let t = setTimeout(finish, 400);
-        const mo = new MutationObserver(() => { clearTimeout(t); t = setTimeout(finish, 400); });
-        const cap = setTimeout(finish, 5000);
-        function finish() { mo.disconnect(); clearTimeout(cap); done(); }
-        mo.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
-      }),
-  );
 
 test.beforeEach(async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop-browser', 'desktop-browser only');

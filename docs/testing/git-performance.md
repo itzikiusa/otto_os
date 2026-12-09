@@ -74,3 +74,17 @@ however many agents commit (60/min at 1, 5 and 10 writers); the person's reads
 slow by ~70 % at p95 from 1 to 10 writers, the cost being the agents' own git
 processes (73 % of a core at 10), not Otto's (5 %). Memory is flat. The ten-minute
 run the source item asks for is the same command with `OTTO_LOAD_SECS=600`.
+
+## Soak: the same cycle 200 times (G-492)
+
+`ui/e2e/desktop-git-soak-perf.spec.ts` (desktop Chromium, mock mode): pick a
+commit (its diff opens), back to the working tree, stage and unstage a file,
+200 times; per block of 20 it records the JS heap after a forced GC, DOM nodes
+(after the page settles) and ms per cycle. It fails past +20 MB of heap or
++15 % DOM nodes from block 2 to the last (a 300k-element array leaked per cycle
+fails it at 60 cycles); timings are recorded only. Each run appends one JSON
+line to `OTTO_SOAK_OUT`; the trend file is `docs/testing/git-soak-trend.jsonl`.
+
+Run 2026-12-09: heap 28.4 → 29.2 MB from block 2 to 10 (≈4 KB a cycle, under
+the gate; worth watching), DOM flat at 1,138–1,139 nodes, 138–148 ms a cycle.
+Daemon RSS is not in this spec (mock mode); the load scenario above records it.
