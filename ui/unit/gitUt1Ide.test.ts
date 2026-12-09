@@ -94,7 +94,7 @@ test('G-063: the IDE holds a live-update subscription for each of its repositori
   assert.deepEqual(c.subscribed, ['R']);
 });
 
-function quickMenu(o: { confirm: (t: string) => boolean; popStatus?: unknown; DISCARD_UNDO?: string }) {
+function quickMenu(o: { confirm: (t: string) => boolean; popStatus?: unknown; DISCARD_UNDO?: string }): Record<string, any> {
   const toastsLog: string[] = [];
   const toasts = { success: (t: string) => toastsLog.push(`success:${t}`), warn: (t: string, b: string) => toastsLog.push(`warn:${t}:${b}`), info() {} };
   const outcome = loadSource(new URL('../src/lib/gitStashOutcome.ts', import.meta.url), {
@@ -103,7 +103,7 @@ function quickMenu(o: { confirm: (t: string) => boolean; popStatus?: unknown; DI
   let items: any[] = [];
   const posts: unknown[] = [];
   const repo = { id: 'R', name: 'repo', path: ROOT };
-  const m = loadSource(new URL('../src/modules/ide/git/ideGitQuickMenu.ts', import.meta.url), {
+  const m: Record<string, any> = loadSource(new URL('../src/modules/ide/git/ideGitQuickMenu.ts', import.meta.url), {
     '../../../lib/api/client': { api: {
       get: async () => [{ index: 0, sha: 's'.repeat(40), message: 'WIP on main' }],
       post: async (url: string, body: unknown) => { posts.push({ url, body }); return o.popStatus; },
@@ -119,6 +119,7 @@ function quickMenu(o: { confirm: (t: string) => boolean; popStatus?: unknown; DI
       resolveRepoForPath: async () => repo, repoRelativePath: () => 'a.ts', applyStatus() {}, reloadCleanOpenTabsForRepo: async () => {}, discardPaths: async () => ({}),
     } },
     '../../../lib/gitStashOutcome': outcome,
+    '../../../lib/gitRefName': { refNameProblem: () => null },
   });
   return { ...m, items: () => items, posts, toastsLog };
 }
@@ -131,8 +132,8 @@ test('G-244: IDE Unstash confirms, and a conflicted pop warns that the stash was
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(asked, 1, 'the pop is confirmed first');
   assert.equal(q.posts.length, 1);
-  assert.ok(q.toastsLog.some((t) => t.startsWith('warn:') && t.includes('kept')), q.toastsLog.join(' | '));
-  assert.ok(!q.toastsLog.some((t) => t.startsWith('success:')), 'no success toast');
+  assert.ok(q.toastsLog.some((t: string) => t.startsWith('warn:') && t.includes('kept')), q.toastsLog.join(' | '));
+  assert.ok(!q.toastsLog.some((t: string) => t.startsWith('success:')), 'no success toast');
 });
 
 test('G-244: a declined Unstash pops nothing', async () => {

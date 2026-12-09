@@ -6,6 +6,7 @@ import { api } from '../api/client';
 import { postCommit } from '../gitCommit';
 import { isBroadNonProjectRootClient } from '../fileUri';
 import { latestOnly } from '../latest';
+import { readOpenTabs, writeOpenTabs } from './gitOpenTabs';
 import { wipEnded } from '../wipEnd';
 import { loadErrorText } from '../loadError';
 import { mergeTouched, touches, type TouchedPaths } from '../gitLivePaths';
@@ -22,13 +23,11 @@ import type {
 /** Sub-tab inside an open repo: History ('graph'), Pull requests, Review. */
 export type GitSubTab = 'graph' | 'prs' | 'review';
 export interface ClosedRepoTab { repoId: string; index: number; sub: string; }
-interface GitOpenTabsState { openRepoIds: string[]; activeRepoId: string | null; sub: Record<string, string>; }
 
 function normSubTab(sub: string | null | undefined): string {
   return sub == null || sub === 'history' || sub === 'focus' || sub === 'changes' ? DEFAULT_SUB : sub;
 }
 
-const OPEN_TABS_KEY = 'otto_git_open_tabs';
 const FETCH_STATUS_REUSE_MS = 2000;
 const STATUS_SHARE_MS = 300;
 const DEFAULT_SUB: GitSubTab = 'graph';
@@ -165,7 +164,7 @@ class GitStore {
    *  before bootstrap completed and dropping missing or broad non-project ids. */
   restoreOpenTabs(): void {
     const live = new Set(this.allRepos.filter((r) => !isBroadRepo(r)).map((r) => r.id));
-    const persisted = this.readOpenTabs();
+    const persisted = readOpenTabs();
     const seen = new Set<string>();
     const ids = [...(persisted?.openRepoIds ?? []), ...this.openRepoIds].filter(
       (id) => live.has(id) && !seen.has(id) && (seen.add(id), true),
@@ -183,7 +182,7 @@ class GitStore {
   /** Open `repoId` as a tab (hydrating saved tabs first if bootstrap hasn't run). */
   openRepoTab(repoId: string, sub?: string, atIndex?: number): void {
     if (!this.allReposLoaded && this.openRepoIds.length === 0) {
-      const persisted = this.readOpenTabs();
+      const persisted = readOpenTabs();
       if (persisted) {
         this.openRepoIds = persisted.openRepoIds;
         this.subTab = { ...persisted.sub };
@@ -286,33 +285,7 @@ class GitStore {
   }
 
   private persistOpenTabs(): void {
-    if (typeof localStorage === 'undefined') return;
-    try {
-      const blob: GitOpenTabsState = {
-        openRepoIds: this.openRepoIds,
-        activeRepoId: this.activeRepoId,
-        sub: this.subTab,
-      };
-      localStorage.setItem(OPEN_TABS_KEY, JSON.stringify(blob));
-    } catch {
-      /* storage full / unavailable — non-fatal */
-    }
-  }
-
-  private readOpenTabs(): GitOpenTabsState | null {
-    if (typeof localStorage === 'undefined') return null;
-    const raw = localStorage.getItem(OPEN_TABS_KEY);
-    if (!raw) return null;
-    try {
-      const p = JSON.parse(raw) as Partial<GitOpenTabsState>;
-      return {
-        openRepoIds: Array.isArray(p.openRepoIds) ? p.openRepoIds : [],
-        activeRepoId: typeof p.activeRepoId === 'string' ? p.activeRepoId : null,
-        sub: p.sub && typeof p.sub === 'object' ? p.sub : {},
-      };
-    } catch {
-      return null;
-    }
+    writeOpenTabs({ openRepoIds: this.openRepoIds, activeRepoId: this.activeRepoId, sub: this.subTab });
   }
 
   async loadRepos(
@@ -614,7 +587,7 @@ class GitStore {
             const streak = (this.autoFetchFailStreak[repoId] ?? 0) + 1;
             this.autoFetchFailStreak[repoId] = streak;
             this.retryFetchAt[repoId] = Date.now() + Math.min(600_000, 60_000 * 2 ** Math.min(streak - 1, 4));
-            if (/authentication failed/i.test(error instanceof Error ? error.message : String(error))) this.setFetchAuthRefused(repoId, true);
+            if (/authentication failed/i.test(loadErrorText(error))) this.setFetchAuthRefused(repoId, true);
             reject(error);
           } finally {
             this.fetches.delete(repoId);
