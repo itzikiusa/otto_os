@@ -6,13 +6,22 @@ use crate::types::{PresetCategory, StepKind};
 /// What a Plan or Scan phase adds to its summary for the blueprint.
 pub(crate) const INVENTORY: &str = " In your summary, under the heading \"Verification inventory\", list which rungs of verification the repository already has and the exact command that runs each: type checker, linters and their custom rules, formatters, architecture or import-boundary checks, test kinds (unit, integration, end-to-end, snapshot, property, fuzz, contract, mutation), formal tools, runtime assertions, CI gates.";
 
-/// The method for one stage of a flow of `category`.
-pub(crate) fn playbook(category: PresetCategory, kind: StepKind) -> &'static str {
+/// The Record step's method, whatever the flow.
+pub(crate) const RECORD: &str = "Record what the code does now, before anything changes, so that the recording and not anyone's judgment decides whether behaviour stayed the same. \
+     Choose the entry points the plan changes and the callers that depend on them, and record their observable results (exit code and output) for normal, edge and error inputs through a process boundary. \
+     Keep every case deterministic and fast, and record the original as it is: never edit source to make a case pass. \
+     Not acceptable: cases that print timestamps, random values or temporary paths, expected answers written by hand instead of produced by the code, or claiming a recording the record command did not produce.";
+
+/// The method for step `key` of `kind` in a flow of `category`.
+pub(crate) fn playbook(category: PresetCategory, kind: StepKind, key: &str) -> &'static str {
     use PresetCategory::*;
     use StepKind::*;
+    if key == crate::engine::RECORD_STEP {
+        return RECORD;
+    }
     match (kind, category) {
         (Plan | Scan, Performance) => {
-            "Measure before you propose. Find or write the command that measures the reported cost and run it; record the numbers, units and conditions. \
+            "Measure before you propose. Optimise in the language the code is written in unless the request says otherwise. Find or write the command that measures the reported cost and run it; record the numbers, units and conditions. \
              Attribute the time or memory to causes with the profilers, benchmarks or traces the repository already has, and rank the candidates by their measured share. \
              Name the measurement command (the harness) that Verify will reuse; if the repository has none, specify the harness to write. \
              Return the baseline numbers and the command that produced each. Not acceptable: guesses about hot spots without a measurement, or proposals ranked by intuition."
@@ -45,7 +54,7 @@ pub(crate) fn playbook(category: PresetCategory, kind: StepKind) -> &'static str
              Run the build, lint and tests and record the outcome. Not acceptable: a readiness claim without the commands that support it."
         }
         (Plan | Scan, Refactor) => {
-            "Map the blast radius before planning: every caller, implementation and test of what will change, found by searching the code. \
+            "Keep the programming language and the public API unless the request says otherwise. Map the blast radius before planning: every caller, implementation and test of what will change, found by searching the code. \
              Partition the work into independent changes that each keep the build green, and name the commands that prove behaviour is unchanged. \
              Not acceptable: a plan that changes behaviour while claiming to preserve it."
         }
@@ -64,8 +73,14 @@ pub(crate) fn playbook(category: PresetCategory, kind: StepKind) -> &'static str
              Not acceptable: checks that would still pass if the work were broken, or commands the repository does not have."
         }
         (Implement, Performance) => {
-            "Read the listed files and their callers first. Implement the change the task describes completely, then rerun the measurement command and report the before and after numbers. \
-             Keep behaviour unchanged and the existing tests green. Not acceptable: an optimisation without a measurement, or one that changes results."
+            "Read the listed files and their callers first. Stay in the language the code is written in unless the request says otherwise. Implement the change the task describes completely, then rerun the measurement command and report the before and after numbers. \
+             Keep behaviour unchanged and the existing tests green; when the run has a recording, its replay must still match. Not acceptable: an optimisation without a measurement, or one that changes results."
+        }
+        (Implement, Refactor) => {
+            "Keep the programming language and the public API unless the request says otherwise. Read the listed files and their callers first. \
+             Change one unit at a time behind its interface, inside your owned files, so the program works after every change. \
+             Run the checks linked to your task yourself, the recording's replay first when the run has one, and report the exact commands and their outcomes. \
+             Not acceptable: changing behaviour the recording or the tests cover, pasting recorded outputs into the code, or edits outside your ownership."
         }
         (Implement, Testing) => {
             "Read the code under test and its existing tests first. Write tests that fail when the behaviour breaks: assert results, errors and edge cases, not only that code runs. \
@@ -101,5 +116,32 @@ pub(crate) fn playbook(category: PresetCategory, kind: StepKind) -> &'static str
             "Report what was done and how it was verified: the goal, the changes, each check with its status and evidence, findings and their disposition, measured comparisons, and open risks. \
              Not acceptable: claiming results that the evidence does not show."
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PresetCategory::*;
+    use StepKind::*;
+
+    #[test]
+    fn the_record_step_has_its_own_method_and_refactors_keep_the_language() {
+        let record = crate::engine::RECORD_STEP;
+        for category in [Refactor, Performance, Feature] {
+            assert_eq!(playbook(category, Scan, record), RECORD);
+        }
+        assert!(RECORD.contains("process boundary") && RECORD.contains("never edit source"));
+        let same =
+            "Keep the programming language and the public API unless the request says otherwise.";
+        for kind in [Plan, Scan, Implement] {
+            assert!(playbook(Refactor, kind, "plan").contains(same), "{kind:?}");
+        }
+        assert!(
+            playbook(Performance, Scan, "perf_scan")
+                .contains("language the code is written in unless the request says otherwise")
+        );
+        assert!(playbook(Performance, Implement, "implement").contains("replay must still match"));
+        assert!(!playbook(Feature, Plan, "plan").contains(same));
     }
 }

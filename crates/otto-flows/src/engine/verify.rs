@@ -1347,7 +1347,7 @@ fn judge_api(run: Option<ApiCheckRun>) -> Verdict {
 }
 
 /// The value of the last `OTTO_METRIC <name>=<number>` line, when finite.
-fn metric_value(output: &str, name: &str) -> Option<f64> {
+pub(super) fn metric_value(output: &str, name: &str) -> Option<f64> {
     output
         .lines()
         .rev()

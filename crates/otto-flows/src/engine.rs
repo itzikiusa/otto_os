@@ -13,10 +13,12 @@ use crate::types::*;
 
 mod agents;
 mod moonshot;
+mod record;
 mod review;
 mod tasks;
 mod verify;
 
+pub(crate) use record::RECORD_STEP;
 pub(crate) use verify::evidence_type;
 
 fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
@@ -65,6 +67,10 @@ pub(crate) struct Report {
     pub(crate) score: Option<Value>,
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) score_note: String,
+    /// The Record step: the command that will run a port, when it is not the original's.
+    pub(crate) replay_subject: Option<String>,
+    /// The Record step: the speedup the request asks for.
+    pub(crate) speedup_target: Option<Value>,
 }
 
 /// A blueprint task: the task plus what its worker should know.
@@ -648,6 +654,7 @@ impl Stage<'_> {
     async fn run(&self) -> Result<Option<String>> {
         use StepKind::*;
         match self.spec.kind {
+            Scan if self.spec.key == RECORD_STEP => Box::pin(self.record()).await,
             Plan | Scan => self.plan_or_scan().await,
             PlanReview => self.one(AgentRole::PlanReviewer, "review-plan",
                 "Review the plan or diagnosis against the actual repository. Give a corrected plan and evidence.").await,

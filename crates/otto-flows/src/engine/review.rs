@@ -1167,6 +1167,15 @@ pub(crate) fn command_matches_any_evidence_in(
     })
 }
 
+/// The arguments of `command` when its exit code attests one plain command
+/// (no chain, pipe or `cd`; see [`attested_commands`]).
+pub(super) fn command_argv(command: &str) -> Option<Vec<String>> {
+    match attested_commands(command).as_slice() {
+        [one] if one.cd.is_none() => Some(one.argv.clone()),
+        _ => None,
+    }
+}
+
 /// The folder a command's leading `cd` names, as a path in the flow folder.
 pub(super) fn command_folder(command: &str) -> Option<String> {
     let first = attested_commands(command).into_iter().next()?;

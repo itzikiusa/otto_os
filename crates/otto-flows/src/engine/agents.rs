@@ -444,10 +444,13 @@ impl Stage<'_> {
             self.spec.description,
             crate::playbooks::playbook(
                 crate::presets::category(&self.run.preset_id),
-                self.spec.kind
+                self.spec.kind,
+                &self.spec.key
             ),
             // The blueprint reads the inventory from this phase's summary.
-            if matches!(self.spec.kind, StepKind::Plan | StepKind::Scan) {
+            if matches!(self.spec.kind, StepKind::Plan | StepKind::Scan)
+                && self.spec.key != crate::engine::RECORD_STEP
+            {
                 crate::playbooks::INVENTORY
             } else {
                 ""
