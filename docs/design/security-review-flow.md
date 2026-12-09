@@ -18,6 +18,13 @@ The owner, 2026-12-09, condensed:
 - Flows refuse image attachments; they should accept them.
 - Every flow agent receives a very long block of repository information; is it
   needed?
+- A flow reviewer reported "the checklist I was given stops at #113, so I
+  could not see #114–#136 … I could not list the repo roots". Large context
+  must reach agents as files, complete.
+- **Provider independence**: the flow must work with any provider and model
+  Otto runs (Claude Opus/Sonnet, Codex, agy), not only one with extended
+  security features. The risky, active part is deterministic daemon work; it
+  runs and reports even if every agent declines.
 
 His example run (staging, owned by him), two targets:
 
@@ -122,13 +129,21 @@ widen it.
    its repository, authenticated with the person's accounts.
 2. Credentials exist only in the Keychain; agents and every persisted artefact
    see profile **names** and redacted traffic only.
-3. Everything that touches a target goes through one daemon path that enforces
-   scope, methods, rate and budget, and logs a redacted record.
+3. Everything that touches a target is sent by the daemon, through one path
+   that enforces scope, methods, rate and budget, and logs a redacted record;
+   agents describe test cases as data.
 4. Deterministic checks first; agents add what tools cannot decide; every
    finding ends **confirmed / questionable / dismissed** with evidence.
 5. One report: the flow Summary and Review tab, exportable as SARIF and
    Markdown/JSON.
-6. Flows accept images; flow prompts stop carrying the 32 KB file list.
+6. Flows accept images; large context (checklist, tasks, repository roots,
+   findings, earlier phases) reaches agents complete, as files, and prompts
+   stop carrying the 32 KB file list.
+7. **Any provider works.** Daemon checks, scope, requests and the report never
+   depend on an agent agreeing to do something. Agents do defensive work —
+   map routes to code, choose daemon checks, propose test cases as data,
+   triage — and a lane a provider declines is recorded as "declined by
+   <provider>", not lost.
 
 ## Non-goals
 
@@ -251,26 +266,92 @@ SecurityAuthProfile {
   prompts, agent tool results, transcripts. Enforced by redaction (below) and
   by tests that grep every sink for the password and token.
 
-### The agent tool
+### The daemon/agent split (provider independence)
 
-`otto.security_request` (session registry and control-plane catalog, parity
-per AGENTS.md):
+Everything that touches a target is **daemon work**. Agents never receive a
+credential, never get a shell in the pentest lanes, and never write exploit
+tooling; what they produce is data the daemon executes, checks and records.
+
+| Daemon (deterministic, runs even if every agent declines) | Agents (defensive, any provider) |
+| --- | --- |
+| scope, confirmation, pinned addresses, limiter, budgets | read the code: map each discovered route to its handler, middleware and ownership check |
+| login, re-login, credential injection, redaction | write the threat model per target |
+| D1–D10 (below) and their **verdict rules** | choose which daemon checks to run more deeply (e.g. D6 on routes the matrix missed) |
+| a probe catalog: fixed, benign inputs per family (below) | propose **test cases as data**: target, profile(s), route, case kind, expected outcome, rationale |
+| executes cases, evaluates expectations, logs, attaches evidence | triage every finding; ask the daemon to replay a reproduction |
+| the report, including which parts had no agent review | explain impact, cite file:line, propose the fix |
+
+**Test cases** — `otto.security_run_cases` (session registry and
+control-plane catalog, parity per AGENTS.md):
 
 ```
-{ target: "player-gw", profile: "playerA" | "playerB" | null, method: "GET",
-  path: "/gateway/player/v1/12/balance?x=1", headers?: {…}, body?: string|object,
-  note?: "why" }
-→ { request_id, status, headers: {…redacted}, body: string (≤ 32 KiB, redacted), truncated, elapsed_ms }
+{ run_id, cases: [ {
+    id: "L1-orders-1", lane: "access_control",
+    target: "player-gw",
+    kind: "request"                 // a request the agent describes
+        | "swap_identity"           // same request as primary, then secondary (IDOR/BOLA)
+        | "drop_credential"         // same request with no credential
+        | "tamper_token"            // stripped signature / alg none / expired copy
+        | "probe",                  // a daemon catalog family on one parameter
+    profile: "playerA" | null, method: "GET", path: "/gateway/orders/v1/12/{order_id}",
+    params?: { order_id: "4711" }, headers?: {…}, body?: string|object,
+    family?: "sql" | "nosql" | "ssti" | "path" | "redirect" | "crlf" | "xss",   // kind = probe
+    param?: "q",                                                                   // kind = probe
+    expect: { status?: [200], same_body_as?: "primary" | "unauthenticated", body_contains?: "…", body_lacks?: "…" },
+    rationale: "orders handler loads by id without owner check (orders/handler.go:88)"
+} ] }
+→ { results: [ { id, verdict: "expected" | "unexpected" | "refused" | "error",
+                 reason, request_ids: [...], status, response_excerpt (redacted, ≤ 8 KiB) } ],
+    budget_left }
 ```
 
+- At most 50 cases per call; each passes the same scope, method, limiter and
+  budget checks as the deterministic job. A refused case says why (method not
+  allowed, excluded path, outside base path, budget).
+- **Probe payloads come from the daemon's catalog**, not from the agent:
+  per family a short fixed list of benign, in-band, non-destructive inputs
+  (boolean pairs and error triggers for SQL/NoSQL, `{{7*7}}`-style markers for
+  SSTI, `../` canaries for path traversal, an `.invalid` host for open
+  redirect, a CRLF marker header, a unique reflected marker for XSS),
+  with the daemon's own decision rule (differential response, marker echoed,
+  error signature). No time-based payloads beyond one 3-second delay pair, no
+  out-of-band callbacks. The catalog is versioned in `otto-security` and
+  reviewed like Nuclei's template policy. Agents choose *where*; the daemon
+  owns *what*.
+- `kind: request` lets an agent describe a plain request (business logic,
+  method tampering, mass assignment with unsafe methods enabled). Its body is
+  data the daemon sends once; there is no scripting, loop or tool generation.
 - Callable only by a thread of a **running** Security Review flow whose config
-  lists that target and profile (the `run_flow_api_check` worker check). Not
-  in any personal-agent or external MCP profile by default.
-- Headers the caller sets cannot include `Authorization`, `Cookie`, the
-  profile's inject header or `Host`; the daemon injects the credential.
-- `otto.list_security_targets(run_id)` returns target names, base URLs,
-  methods allowed, profile names/roles, budgets left, and the path of the
-  routes inventory file per target.
+  lists the target and profiles (the `run_flow_api_check` worker check). Not in
+  any personal-agent or external MCP profile by default.
+- Agent-supplied headers cannot include `Authorization`, `Cookie`, the profile's
+  inject header or `Host`; the daemon injects the credential.
+- Results are stored as **case records** in the run's request log; a finding
+  cites case ids and request ids. The skeptic's reproductions are the same
+  call with the finding's cases, re-run by the daemon.
+- `otto.list_security_targets(run_id)` returns target names, base URLs, methods
+  allowed, profile names and roles, budgets left and the context file paths
+  (routes, threat model, findings).
+
+**Authorization context in every prompt.** Generated from the stored
+confirmation, never from agent text: "This is an authorized, defensive review
+of services owned by the person who started this flow. They confirmed these
+targets on <date>: player-gw = https://gateway.stgmultbrand.com (staging,
+addresses …), cbo2gw = … . Allowed: GET, HEAD, OPTIONS (state-changing requests
+are off). Otto holds the credentials and sends every request; you describe
+test cases and read code. Do not attempt to reach any other host." Plain,
+factual, the same for every provider.
+
+**Declined lanes.** Each lane's reply schema has `declined: {reason}`. A lane
+whose agent returns it, or whose reply is still a refusal after the format
+retry (no JSON, or JSON without cases/findings and a refusal summary), is
+recorded on the lane as **declined by <provider>/<model>** with the agent's
+reason, and the run continues. The Review tab shows each lane's state
+(done / declined / failed) and offers "Run this lane with…" another configured
+provider — the person's choice, never automatic. If the triage agent declines,
+findings keep the daemon's verdicts (below) or stay "not reviewed by an
+agent". The final report has a **Coverage** section: which lanes ran, which
+were declined and by whom, which deterministic checks ran or were skipped.
 
 ### Redaction
 
@@ -312,13 +393,32 @@ and writes artefacts agents read instead of re-deriving.
 | D9 | Nuclei, authenticated | per target, sequential; today's confined proxy and template policy; credential through a 0600 `-secret-file` in the engine's scratch dir, deleted after; never in argv | `dast.rs` |
 | D10 | ZAP baseline, authenticated (opt-in) | `ZAP_AUTH_HEADER` / `ZAP_AUTH_HEADER_VALUE` / `ZAP_AUTH_HEADER_SITE` passed through the environment (`docker -e NAME`, value not in argv); spider excludes `logout_paths` | `zap.rs` |
 
-All of D3–D10 go through the same `send` path as the agent tool (scope,
-limiter, budget, log, redaction). Results are deterministic records; whether a
-candidate is real is decided in triage.
+All of D3–D10 and every agent case go through the same `send` path (scope,
+limiter, budget, log, redaction).
+
+**Daemon verdict rules.** So that the report stands without any agent, a
+check whose evidence is conclusive sets the verdict itself, marked
+"confirmed by Otto" with the rule:
+
+- D5: a route answers 2xx without a credential with the same body as with
+  one, where the route's handler group is authenticated elsewhere → confirmed.
+- D6: the secondary account receives the primary's object (same body,
+  primary-owned ID) → confirmed.
+- D8: a signature-stripped or `alg: none` token is answered like the real one
+  → confirmed.
+- A probe whose decision rule fires on both members of a differential pair
+  → confirmed; on one → questionable.
+- Everything else (headers, CORS, Nuclei/ZAP hits, SAST, dependencies) starts
+  unverified and becomes questionable in the report if no agent triaged it.
+
+Agents may still dismiss a daemon-confirmed finding (e.g. the object is public
+by design), with the named reason; the report shows both.
 
 ### Agents (pentest lanes, strix-style checklist)
 
-The checklist ships as new references in the existing skill
+In the lanes the agents' output is **test cases and code evidence**, never
+requests they send themselves or tools they build. The checklist ships as new
+references in the existing skill
 (`security-review/references/pentest-checklist.md`,
 `closure-and-severity.md`), adapted from Strix with attribution (Apache-2.0
 NOTICE). Every lane follows the same discipline, from Strix's analysis and
@@ -334,10 +434,10 @@ coordination modules:
   proof gap. "Moved on" is not a state.
 - **Severity after reachability** (severity_calibration): rate the weakness
   proved, not the worst chain imagined.
-- **White-box first**: find the candidate in the repo, then spend requests to
-  confirm it.
+- **White-box first**: find the candidate in the repo, then spend daemon
+  cases to confirm it.
 
-| Lane | Priority | Items (Strix module) | Live testing allowed |
+| Lane | Priority | Items (Strix module) | Cases the daemon will run |
 | --- | --- | --- | --- |
 | L1 Access control | P0 | horizontal IDOR/BOLA incl. ID representation and duplicate-parameter matrix (idor); vertical / function-level (broken_function_level_authorization); tenant/brand isolation (brand_id in path vs token); list/export/expand endpoints leaking IDs; mass assignment (mass_assignment) | GET matrix with primary/secondary; mass assignment only with unsafe methods on |
 | L2 Authentication & session | P0 | JWT alg/kid/exp/audience, token accepted across services (authentication_jwt); session fixation, lifetime, token in URL; login error oracle and enumeration; password policy reading only (weak_password_detection — never online guessing); OAuth flows if present (oauth) | GET replays with altered tokens; logout invalidation only with unsafe methods on |
@@ -396,16 +496,18 @@ today's static review):
 
 | Step | Kind | What runs |
 | --- | --- | --- |
-| `security_scan` "Scan" | Scan | Daemon job D1–D10 (through a `SecurityHost` the server implements; otto-flows keeps no otto-security dependency) → findings + artefacts. Then the scanner agent(s) write the threat model per target and do the source review, given a **summary** of the job (counts, top 30 items, artefact paths), not the raw output. |
-| `pentest` "Pentest" | Scan (new key) | One scanner per enabled lane, parallel up to `max_parallel_agents`. **No shell** (like `security_scan` today): the only way to reach a target is `otto.security_request`. Prompt: lane checklist, targets/profiles by name, routes file, threat model, the job's findings for that lane. Each finding needs request ids or a source trace. |
-| `verify_findings` "Triage" | VerifyFindings | The skeptic takes every finding (deterministic and agent): verdict **confirmed / questionable / dismissed**, reason, evidence; may re-run a reproduction through the tool (its own request ids). Deterministic findings are triaged too (a missing header on an API-only host is often dismissed). |
-| tail | — | Disabled for "report only"; the existing fix loop otherwise, ending with a re-request of each confirmed finding's reproduction (Strix fix_verification). |
-| `final_summary` | FinalSummary | Adds a security section: per target, verdict counts by severity, each confirmed finding with its reproduction, questionable ones with the open proof gap, dismissed with the named control. |
+| `security_scan` "Scan" | Scan | Daemon job D1–D10 (through a `SecurityHost` the server implements; otto-flows keeps no otto-security dependency) → findings with daemon verdicts + context files. Then the scanner agent(s) map routes to code and write the threat model per target, reading the job's results from the run-context files (fix iii), not from the prompt. If they decline, the step completes with the job's results and a declined note. |
+| `pentest` "Pentest" | Scan (new key) | One scanner per enabled lane, parallel up to `max_parallel_agents`. **No shell** (like `security_scan` today): the agents read code and call `otto.security_run_cases`; the daemon executes. Context files: lane checklist, targets/profiles by name, routes, threat model, the job's findings for that lane. Each finding cites case/request ids or a source trace. Declined lanes are recorded and skipped. |
+| `verify_findings` "Triage" | VerifyFindings | The skeptic takes every finding (deterministic and agent): verdict **confirmed / questionable / dismissed**, reason, evidence; reproductions are the finding's cases re-run by the daemon. Daemon verdicts stand unless the skeptic dismisses with a named reason. |
+| tail | — | Disabled for "report only"; the existing fix loop otherwise, ending with the daemon re-running each confirmed finding's cases (Strix fix_verification). |
+| `final_summary` | FinalSummary | Adds a security section: per target, verdict counts by severity, each confirmed finding with its reproduction, questionable ones with the open proof gap, dismissed with the named control, and **Coverage** (lanes run / declined by whom / checks skipped). The summary is also generated deterministically from the records when the summarizer declines. |
 
 The "do not probe targets" line (`agents.rs:430`, `engine.rs:741`) stays for
-runs **without** targets; with targets it becomes: "Reach the targets only
-through otto.security_request. Stay inside the listed targets and paths. No
-denial of service, brute force, request smuggling, or guessing credentials."
+runs **without** targets; with targets it is replaced by the authorization
+context block (above) plus: "Describe test cases for otto.security_run_cases;
+do not write scripts or tools that send requests. Stay inside the listed
+targets and paths. No denial of service, brute force, request smuggling, or
+guessing credentials."
 
 **Finding store: flow findings, extended.** Decision: the run's findings live
 in `thread_flow_findings`, with two nullable columns: `verdict`
@@ -429,7 +531,7 @@ the flow. **SARIF / Markdown / JSON** export of a run converts flow findings
 to `Finding` and reuses `sarif.rs` and `report_export.rs` (one route, Summary ⋯
 menu).
 
-## e. The two flow fixes
+## e. The three flow fixes
 
 ### (i) Images in flows
 
@@ -490,18 +592,79 @@ that opens a fresh thread. The listing is also wrong for its purpose: 499 of
 tools and lists files in one command. Earlier runs (before the goal-loop
 change raised the cap) carried 8,162 bytes.
 
-Decision:
+Decision (same mechanism as fix iii):
 
-- **Drop `repo_tree`** entirely.
-- `dirs` to **two levels** (103 entries, 3.1 KB here); keep manifests, branch,
-  git root, status (≤ 2 KB).
-- Cap 8 KiB. Measured equivalent for this repo: ~4.6 KB per non-task turn
-  (−86%), task digest ~4.4 KB (−58%); go_gateway (98 files) and
-  sinatra-gateway-go (319 files) stay well under 2 KB.
-- The prompt keeps one line telling agents to list files themselves
-  (`git ls-files`, `rg --files`).
+- **Drop `repo_tree`** entirely: agents list files themselves (`git ls-files`,
+  `rg --files`, or their file tools).
+- The rest of the digest — roots, branches, git status, manifests, `dirs` to
+  **two levels** (103 entries, 3.1 KB here) — moves to the run-context file
+  `repos.md`. The prompt carries one line: roots and branches
+  (`Repositories: . (main) — details in .otto-flow-context/repos.md`), ≤ 1 KiB.
+- Measured equivalent for this repository: 32,763 B → ~0.3 KB in the prompt
+  per non-task turn, and task workers' 10.5 KB `task_digest` → the same line;
+  `repos.md` itself ~4.6 KB, read once by agents that need it.
 
-## f. Contracts, migrations, RBAC
+### (iii) Large context as files
+
+The reported failure is real and reproducible from the records. In the
+owner's performance run of 2026-12-09, the agent "Blueprint ·
+task-list-coverage" (role plan_reviewer, thread 01M9DVN9CTPY68PY7FKVKQH15K)
+wrote: "The checklist I was given stops at #113, so I could not see
+#114–#136 … I could not list the repo roots". Its prompt is built in
+`tasks.rs:554–559`: `Tasks: clip(json(rows), 20_000)` and
+`Checklist: clip(json(checks), 40_000)`. `clip` (`token_opt.rs:1024`) cuts bytes
+mid-JSON, silently. 137 checks at ~290 bytes each pass 40,000 bytes around
+#113. The same agent runs read-only without a shell and gets no repository
+list, so it could not find the roots either.
+
+Every place that inlines a growing list with a silent byte cut:
+
+| Site | Content | Cap |
+| --- | --- | ---: |
+| `tasks.rs:115` | preset (standing) checks for the planner | 20,000 |
+| `tasks.rs:137` | findings for the planner | 10,000 |
+| `tasks.rs:558–559` | coverage review: tasks / checklist | 20,000 / 40,000 |
+| `tasks.rs:1367` | a worker's read-first + plan notes | 8,000 |
+| `verify.rs:783, 787` | stuck-check triage: moonshot ledger / checks | 12,000 / 24,000 |
+| `engine.rs:819` | multi-planner reconciliation | 24,000 |
+| `engine.rs:1099` | moonshot bets | 8,000 |
+| `engine.rs:1110–1113` | final summary: checks / findings / scores | 16,000 / 8,000 / 4,000 |
+| `review.rs:331` + `engine.rs:873` | reviewers' "earlier flow phases" | 8,000 of a 60,000 budget |
+| `token_opt.rs:418` | worker brief: request / links | 32,000 / 2,000 |
+| `agents.rs:392` | repository digest (fix ii) | 32 KiB |
+
+**Mechanism.** Before each agent turn the daemon writes a **run-context
+directory** into the agent's working directory:
+`.otto-flow-context/` (next to the existing `.otto-flow-evidence/`, same
+treatment: added to `private_excludes`/`private_artifact` so it is never a task's
+change, never in a diff, never committed; also written to the checkout's
+`.git/info/exclude` so `git status` in the person's live checkout stays clean;
+removed when the run ends). Files, complete and regenerated from the store
+when stale (by snapshot revision):
+
+| File | Content |
+| --- | --- |
+| `README.md` | what each file is, the run id, the step |
+| `request.md` | the person's request, instructions, external links, attachment names |
+| `checklist.json` + `checklist.md` | **every** check: index, id, title, detail, kind, priority, status, linked tasks, latest evidence summary |
+| `tasks.json` | every task: title, owned files, read-first, notes, linked checks, status |
+| `repos.md` | repository roots (relative to the flow folder and absolute), branch, git status, manifests, two-level folders (fix ii) |
+| `findings.json` | every finding with status, verdict, evidence ids |
+| `phases.md` | each earlier step's full summary |
+| `security/` | targets and profile *names*, routes per target, threat model, lane checklist, case results (Security Review only; never a credential) |
+
+The prompt carries only the path and a **short summary** (counts, the first
+few titles, what to look at): e.g. "Checklist: 137 checks (41 high) in
+.otto-flow-context/checklist.md — read the whole file; it is complete." Lists
+in prompts become summaries ≤ 2 KiB; the file is the source. Every provider
+reads files: Claude and agy with their file tools, Codex with `cat` in its
+read-only sandbox — the read-only coverage agent included, which today has no
+shell.
+
+Kept inline: the agent's own step instruction, its task, the JSON reply
+schema, and anything under ~2 KiB. `clip` stays for single free-text values
+(an error, a note) and gains a visible marker (`… [cut: N bytes, full text in
+<file>]`) where a file exists.## f. Contracts, migrations, RBAC
 
 **Routes** (`docs/contracts/api.md` new section "Security review targets";
 `ui/src/lib/api/types.ts` mirrors them; router in
@@ -518,7 +681,8 @@ routes):
 | POST /security-targets/{id}/profiles | **person** + Editor | `UpsertAuthProfile` incl. `secret` (write-only) → masked profile |
 | PUT/DELETE /security-profiles/{id} | **person** + Editor | omit `secret` to keep it |
 | POST /security-profiles/{id}/test | **person** + Editor | → `LoginTestResult` (no value) |
-| POST /thread-flows/runs/{run_id}/security/request | the run's own thread | MCP `otto.security_request` |
+| POST /thread-flows/runs/{run_id}/security/cases | the run's own thread | MCP `otto.security_run_cases` → case results |
+| POST /thread-flows/runs/{run_id}/security/lanes/{lane}/rerun | **person** + Editor | `{provider, model?}` — re-run a declined lane with another provider |
 | GET /thread-flows/runs/{run_id}/security/targets | the run's own thread, Editor | MCP `otto.list_security_targets` |
 | GET /thread-flows/runs/{run_id}/security/requests/{request_id} | Editor | one redacted request record |
 | GET /thread-flows/runs/{run_id}/security/report?format=sarif|markdown|json | Editor | export |
@@ -548,7 +712,7 @@ taken at merge time — another effort may land migrations first):
 - Starting a flow whose `config_override.security.targets` is non-empty is
   person-only, checked in `FlowsService::start` (an agent may start a
   Security Review **without** targets, i.e. static review, as today).
-- `otto.security_request`: caller session must be a thread of that run (root
+- `otto.security_run_cases`: caller session must be a thread of that run (root
   or worker), run status running, target and profile listed in the run's
   config, target confirmed and unexpired, budget left. The tool sits in no
   MCP profile other than the flow worker's default.
@@ -558,24 +722,25 @@ taken at merge time — another effort may land migrations first):
 
 ## g. Task plan
 
-Waves: **1** = T1, T2, T3, T6, T7 in parallel; **2** = T4, T5 (code against
-T3's API); **3** = T8. Shared files are named; everything else is disjoint.
+Waves: **1** = T1, T2, T3, T6, T7 in parallel; **2** = T4, T5 (T4 codes against
+T3's API, T5 lands after T2 because both edit the flow engine); **3** = T8. Shared files are named; everything else is disjoint.
 
 | Task | Files (owned) | Acceptance (each test fails without the change) |
 | --- | --- | --- |
 | **T1 Images in flows** | otto-flows `types.rs` (StartThreadFlowReq, ThreadFlowRun only), `service.rs`, `store.rs` (runs columns), `executor.rs`, `api.rs` (attachment route); otto-agent-run `step.rs`; otto-agent-protocol `step_runner.rs`; migration 1; UI `RuntimeStartComposer.svelte`, `FlowPresetBar.svelte`, `NewThreadStage.svelte`, `FlowStoryEntry.svelte`, `lib/api/thread-flows.ts`; contracts thread-flows section | Rust: a flow started with a PNG gives the planner's first `RuntimePromptReq` that image (fake runtime), a reused thread does not get it twice, a bad MIME is 415; UI unit: launching a flow with an image no longer shows "A flow takes text only" and sends `attachments` |
-| **T2 Digest** | otto-flows `token_opt.rs`, `engine/tests.rs` (digest tests), `docs/design/thread-flows-goal-loop.md` (the digest line) | A 10,000-file fixture repo gives a digest ≤ 8 KiB with no `repo_tree` and dirs ≤ 2 levels; the existing `a_package_flow_digest_lists_paths_relative_to_its_folder` asserts manifests/status instead of `repo_tree` |
+| **T2 Run-context files + digest** (fixes ii, iii) | otto-flows `context.rs` (new: write/refresh `.otto-flow-context/`), `token_opt.rs` (digest → `repos.md`, excludes), `engine/tasks.rs`, `engine/verify.rs`, `engine/review.rs`, `engine.rs` (the prompt sites in the fix-iii table), `engine/agents.rs` (digest line, context write before each call), `engine/tests.rs` (digest tests), `docs/design/thread-flows-goal-loop.md` | a **150-check** run: the coverage agent's prompt names `checklist.md`, is under 8 KiB, and the file in its working directory holds all 150 checks, the last one included (fake executor reads the cwd); same for 150 tasks and for the final summary's inputs; `repos.md` lists every root of a three-repository folder; `.otto-flow-context` never appears in a task's changed files, a diff stat or `git status` of the live checkout; it is removed when the run ends; the digest line in the prompt is ≤ 1 KiB on a 10,000-file fixture |
 | **T3 Targets, profiles, send** | otto-security `src/review/{mod,targets,profiles,send,redact,log}.rs`, `lib.rs` (one line), `Cargo.toml`; otto-apiclient `engine/send.rs` (a pinned send: confirmed addresses only); migration 2; test fixture server `otto-security/src/review/fixture.rs` (cfg test + feature for reuse): login endpoint, accounts A and B, `GET /api/orders/{id}` with an IDOR, a second origin with a static header token and HEAD 405 | out-of-scope path / `//host` / unsafe method / excluded path refused; a DNS answer outside the confirmed set refused; login → inject as bearer, header and cookie; 401 → one re-login; failed login not retried; the limiter holds 3 req/s under 10 concurrent callers; the password and token never appear in the request log, a redacted body or any `tracing` output captured by the test |
-| **T4 Deterministic checks** | otto-security `src/review/{matrix,checks,job}.rs`, `dast.rs` (secret-file auth), `zap.rs` (auth env), `passive.rs` (export `inspect_headers` for reuse) | against the T3 fixture: D5 reports the unauthenticated route, D6 reports the IDOR, D7 does not report the expected HEAD 405, D8 reports `alg: none` acceptance on a fixture route built to accept it; Nuclei argv contains no credential (assert on the built command) |
-| **T5 Routes, RBAC, MCP, flow integration** | otto-ide `http/security_targets.rs`, `http.rs` (mount); otto-server `policy.rs`, `modules/ctx_impls.rs` (SecurityHost); otto-mcp `outward/flows.rs`, `outward/refs.rs`; ottod `mcp_tools.rs` + snapshot; otto-flows `security.rs` (new: SecurityRunConfig, SecurityHost trait), `presets.rs`, `engine.rs` (scan job + pentest lanes), `engine/agents.rs` (prompt line), `playbooks.rs`, `types.rs` (FlowPresetConfig.security, ThreadFlowFinding.verdict/meta only), `store.rs` (findings columns); migration 3; contracts | agent token gets 403 on every new person-only route and on starting a flow with targets; `otto.security_request` from a thread of another run is 403; the two catalogs list the tool with the same schema (parity test) and tools/list stays under its byte budget; preset test: `security-audit` head is `[security_scan, pentest, verify_findings]` when `security` is set; report export returns valid SARIF 2.1.0 for a run with confirmed findings |
-| **T6 UI** | `ui/src/modules/threads/flows/SecurityReviewSetup.svelte` (new), `securityReview.ts` (new), `FlowQuickConfig.svelte`, `FlowFindingsView.svelte` (verdict filter, request evidence), `FlowSummaryView.svelte` (export in ⋯), `ui/src/lib/api/security-review.ts` (new), `types.ts` (new section), `ui/src/modules/ide/security/IdeSecurityPage.svelte` (reviews line) | unit: the wizard cannot start with an unconfirmed target or a failed profile; the secret field is never pre-filled from GET; `npm run check` passes (tokens only, Modal, no native dialogs); light/dark screenshots |
-| **T7 Checklist** | `crates/otto-skills/assets/skills/review/security-review/{SKILL.md, references/pentest-checklist.md, references/closure-and-severity.md, NOTICE}` | skills lint/eval suite passes; the checklist names every lane item above with its live-testing limit; SKILL.md points to it only for runs with targets |
-| **T8 End to end** | `ui/e2e/security-review-flow.spec.ts`, `ui/e2e/fixtures/security-targets.mjs` (Node twin of the T3 fixture, two origins on two ports), `crates/otto-server/tests/security_review.rs` + its `it.rs` line | Rust (fake agent runner): one run over **two** fixture targets; deterministic findings for both; the IDOR is confirmed with request ids; after the run the password and token strings occur nowhere in the SQLite file, the data dir, the event log or the transcripts; e2e (isolated daemon): wizard → confirm → start → Review tab shows a confirmed IDOR and SARIF downloads |
+| **T4 Deterministic checks + cases** | otto-security `src/review/{matrix,checks,job,cases,probes,verdicts}.rs`, `dast.rs` (secret-file auth), `zap.rs` (auth env), `passive.rs` (export `inspect_headers` for reuse) | against the T3 fixture with **no agent at all**: D5 confirms the unauthenticated route, D6 confirms the IDOR (daemon verdict), D7 does not report the expected HEAD 405, D8 confirms `alg: none` acceptance on a fixture route built to accept it; a `swap_identity` case on the IDOR route returns `unexpected` with two request ids; a `probe` case uses only catalog payloads (an agent-supplied payload field is rejected); cases outside scope are `refused` with the reason; Nuclei argv contains no credential (assert on the built command) |
+| **T5 Routes, RBAC, MCP, flow integration** | otto-ide `http/security_targets.rs`, `http.rs` (mount); otto-server `policy.rs`, `modules/ctx_impls.rs` (SecurityHost); otto-mcp `outward/flows.rs`, `outward/refs.rs`; ottod `mcp_tools.rs` + snapshot; otto-flows `security.rs` (new: SecurityRunConfig, SecurityHost trait), `presets.rs`, `engine.rs` (scan job, pentest lanes, declined lanes, deterministic summary fallback), `engine/agents.rs` (authorization context block), `playbooks.rs`, `types.rs` (FlowPresetConfig.security, ThreadFlowFinding.verdict/meta only), `store.rs` (findings columns); migration 3; contracts | agent token gets 403 on every new person-only route and on starting a flow with targets; `otto.security_run_cases` from a thread of another run is 403; a lane reply with `declined` is recorded as "declined by <provider>" and the run continues (fake runner); the two catalogs list the tool with the same schema (parity test) and tools/list stays under its byte budget; preset test: `security-audit` head is `[security_scan, pentest, verify_findings]` when `security` is set; report export returns valid SARIF 2.1.0 for a run with confirmed findings |
+| **T6 UI** | `ui/src/modules/threads/flows/SecurityReviewSetup.svelte` (new), `securityReview.ts` (new), `FlowQuickConfig.svelte`, `FlowFindingsView.svelte` (verdict filter, case/request evidence, lane states with "Run this lane with…"), `FlowSummaryView.svelte` (export in ⋯), `ui/src/lib/api/security-review.ts` (new), `types.ts` (new section), `ui/src/modules/ide/security/IdeSecurityPage.svelte` (reviews line) | unit: the wizard cannot start with an unconfirmed target or a failed profile; the secret field is never pre-filled from GET; `npm run check` passes (tokens only, Modal, no native dialogs); light/dark screenshots |
+| **T7 Checklist** | `crates/otto-skills/assets/skills/review/security-review/{SKILL.md, references/pentest-checklist.md, references/closure-and-severity.md, NOTICE}` | skills lint/eval suite passes; the checklist names every lane item above with the case kinds and probe families that test it (no request scripts); SKILL.md points to it only for runs with targets |
+| **T8 End to end** | `ui/e2e/security-review-flow.spec.ts`, `ui/e2e/fixtures/security-targets.mjs` (Node twin of the T3 fixture, two origins on two ports), `crates/otto-server/tests/security_review.rs` + its `it.rs` line | Rust (fake agent runner): one run over **two** fixture targets; deterministic findings for both; the IDOR is confirmed with request ids; with every fake agent replying `declined`, the run still completes with the daemon's confirmed findings and a Coverage section naming each declined lane; after the run the password and token strings occur nowhere in the SQLite file, the data dir, the event log or the transcripts; e2e (isolated daemon): wizard → confirm → start → Review tab shows a confirmed IDOR and SARIF downloads |
 
 Shared files, in landing order: otto-flows `types.rs` and `store.rs` (T1 then
-T5, different structs/functions); `ui/src/lib/api/types.ts` (T1 then T6, separate
-sections); `engine/tests.rs` (T2 only; T1 and T5 put tests in new files under
-`engine/tests/` and the integrator adds their `mod` lines).
+T5, different structs/functions); `engine.rs` and `engine/agents.rs` (T2 then T5);
+`ui/src/lib/api/types.ts` (T1 then T6, separate sections); `engine/tests.rs` (T2
+only; T1 and T5 put tests in new files under `engine/tests/` and the integrator
+adds their `mod` lines).
 
 ## Open questions (owner only)
 
@@ -597,3 +762,5 @@ sections); `engine/tests.rs` (T2 only; T1 and T5 put tests in new files under
    them apart?
 6. **Fix step**: default "report only" — or should confirmed findings go
    straight into the fix loop?
+7. **Declined lanes**: keep "Run this lane with…" a manual choice (proposed),
+   or fall back automatically to the next enabled provider?
