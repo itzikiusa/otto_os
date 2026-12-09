@@ -221,6 +221,36 @@ where
     V: Fn(Vec<SocketAddr>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
+    run_authenticated(
+        toolchains,
+        target,
+        root,
+        openapi_spec,
+        settings,
+        cancel,
+        verify_before_spawn,
+        None,
+    )
+    .await
+}
+
+/// [`run`] with a Security Review credential header `(name, value)` (D10),
+/// handed to ZAP as `ZAP_AUTH_HEADER*` environment variables — never argv.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_authenticated<V, Fut>(
+    toolchains: &Path,
+    target: &Target,
+    root: &Path,
+    openapi_spec: Option<&Value>,
+    settings: &ScanSettings,
+    cancel: &CancellationToken,
+    verify_before_spawn: V,
+    auth: Option<&(String, String)>,
+) -> Result<(EngineRun, Vec<Finding>)>
+where
+    V: Fn(Vec<SocketAddr>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     let (url, public) = passive::parse_url(&target.url)?;
     if public != target.allow_public {
         return Err(Error::Forbidden("Confirm the audit target again.".into()));
@@ -246,6 +276,7 @@ where
     let start = Instant::now();
     let scratch = tempfile::tempdir().map_err(io_error)?;
     let report_path = scratch.path().join(ZAP_REPORT_FILENAME);
+    let env = auth_env(&url, auth);
     let timeout = Duration::from_secs(u64::from(settings.timeout_secs).max(180));
 
     let version_label = match backend {
@@ -255,6 +286,7 @@ where
                 &url,
                 scratch.path(),
                 openapi_spec,
+                &env,
                 timeout,
                 cancel,
             )
@@ -267,6 +299,7 @@ where
                 &url,
                 scratch.path(),
                 openapi_spec,
+                &env,
                 timeout,
                 cancel,
             )
@@ -305,6 +338,42 @@ where
         },
         findings,
     ))
+}
+
+type Env = Vec<(&'static str, String)>;
+
+/// ZAP's header-auth variables for `url`'s host (empty without `auth`).
+fn auth_env(url: &Url, auth: Option<&(String, String)>) -> Env {
+    auth.map(|(name, value)| {
+        vec![
+            ("ZAP_AUTH_HEADER", name.clone()),
+            ("ZAP_AUTH_HEADER_VALUE", value.clone()),
+            (
+                "ZAP_AUTH_HEADER_SITE",
+                url.host_str().unwrap_or_default().into(),
+            ),
+        ]
+    })
+    .unwrap_or_default()
+}
+
+/// `docker run` up to the image: each variable of `env` by name only
+/// (`-e NAME`), so Docker copies the value from its own environment.
+fn docker_args(container_name: &str, mount: String, env: &Env) -> Vec<String> {
+    let mut args = vec![
+        "run".to_owned(),
+        "--rm".to_owned(),
+        "--name".to_owned(),
+        container_name.to_owned(),
+        "--add-host=host.docker.internal:host-gateway".to_owned(),
+        "-v".to_owned(),
+        mount,
+    ];
+    for (name, _) in env {
+        args.extend(["-e".to_owned(), (*name).to_owned()]);
+    }
+    args.push(ZAP_DOCKER_IMAGE.to_owned());
+    args
 }
 
 /// Rewrite `localhost` / `127.0.0.1` / `[::1]` to `host.docker.internal` so
@@ -387,6 +456,7 @@ async fn run_via_docker(
     url: &Url,
     scratch: &Path,
     openapi_spec: Option<&Value>,
+    env: &Env,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<()> {
@@ -419,16 +489,7 @@ async fn run_via_docker(
         };
 
     let mount = format!("{}:/zap/wrk:rw", scratch.to_string_lossy());
-    let mut args = vec![
-        "run".to_owned(),
-        "--rm".to_owned(),
-        "--name".to_owned(),
-        container_name.clone(),
-        "--add-host=host.docker.internal:host-gateway".to_owned(),
-        "-v".to_owned(),
-        mount,
-        ZAP_DOCKER_IMAGE.to_owned(),
-    ];
+    let mut args = docker_args(&container_name, mount, env);
     if use_api_scan {
         // `-S`: Safe mode — passive OWASP API audit only, NO active attack payloads.
         // `-I`: Do not return failure exit code on warnings.
@@ -459,6 +520,7 @@ async fn run_via_docker(
 
     let child = Command::new(&docker)
         .args(&args)
+        .envs(env.iter().map(|(k, v)| (*k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -507,6 +569,7 @@ async fn run_via_local_zap(
     url: &Url,
     scratch: &Path,
     openapi_spec: Option<&Value>,
+    env: &Env,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<()> {
@@ -546,6 +609,7 @@ async fn run_via_local_zap(
 
     let child = Command::new(zap_bin)
         .args(["-cmd", "-autorun", &plan_path.to_string_lossy()])
+        .envs(env.iter().map(|(k, v)| (*k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -755,6 +819,34 @@ pub(crate) fn parse_zap_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_auth_reaches_zap_through_the_environment_never_argv() {
+        let url = Url::parse("https://cbo2gw.example.com/").unwrap();
+        let auth = ("jwt-auth".to_string(), "otto-zap-secret-51".to_string());
+        let env = auth_env(&url, Some(&auth));
+        let args = docker_args("otto-zap-x", "/tmp/s:/zap/wrk:rw".into(), &env);
+        assert!(
+            !args.iter().any(|a| a.contains("otto-zap-secret-51")),
+            "{args:?}"
+        );
+        for name in [
+            "ZAP_AUTH_HEADER",
+            "ZAP_AUTH_HEADER_VALUE",
+            "ZAP_AUTH_HEADER_SITE",
+        ] {
+            assert!(
+                args.windows(2).any(|w| w[0] == "-e" && w[1] == name),
+                "{name}"
+            );
+        }
+        assert_eq!(args.last().map(String::as_str), Some(ZAP_DOCKER_IMAGE));
+        let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("ZAP_AUTH_HEADER_VALUE"), Some("otto-zap-secret-51"));
+        assert_eq!(get("ZAP_AUTH_HEADER"), Some("jwt-auth"));
+        assert_eq!(get("ZAP_AUTH_HEADER_SITE"), Some("cbo2gw.example.com"));
+        assert!(auth_env(&url, None).is_empty());
+    }
 
     #[test]
     fn maps_localhost_to_host_docker_internal_for_docker_zap() {

@@ -395,7 +395,7 @@ pub async fn run_with_routes(
     ))
 }
 
-fn inspect_headers(root: &Path, url: &Url, headers: &HeaderMap) -> Vec<Finding> {
+pub(crate) fn inspect_headers(root: &Path, url: &Url, headers: &HeaderMap) -> Vec<Finding> {
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
