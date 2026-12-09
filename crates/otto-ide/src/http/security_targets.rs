@@ -3,17 +3,23 @@
 //! §b, §f). Every write is a person's own: `policy.rs` refuses agent, MCP and
 //! shared credentials on these prefixes. No read ever carries a secret.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use otto_core::auth::AuthUser;
+use otto_core::cancel_signal::CancelSignal;
 use otto_core::domain::{User, WorkspaceRole};
 use otto_core::{Error, Result};
+use otto_security::review::cases::{self, Picks};
+use otto_security::review::checks::{self, CheckFinding};
 use otto_security::review::profiles::{self, ProfileSpec, Secret, SecurityProfile};
 use otto_security::review::targets::{self, ConfirmTarget, Resolution, SecurityTarget, TargetSpec};
-use otto_security::review::LoginTest;
+use otto_security::review::{LoginTest, SecurityClient};
+use otto_security::routes_discovery::safe_audit_paths;
+use otto_security::{CancellationToken, Check, ScanSettings, SecurityScans};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -151,6 +157,192 @@ pub fn agent_view(loaded: &[(SecurityTarget, Vec<SecurityProfile>)]) -> Value {
                 .collect::<Vec<_>>()})
     };
     Value::Array(loaded.iter().map(view).collect())
+}
+
+/// The run's targets with the accounts picked for each, by name (the checks'
+/// and cases' `Picks`); `picks` as for [`run_targets`].
+pub async fn review_targets(
+    pool: &otto_state::DbPool,
+    workspace: &str,
+    picks: &[(String, Option<String>, Option<String>)],
+) -> Result<Vec<(SecurityTarget, Picks)>> {
+    let loaded = run_targets(pool, workspace, picks).await?;
+    let named = |chosen: &[SecurityProfile], id: &Option<String>| {
+        let found = id
+            .as_ref()
+            .and_then(|id| chosen.iter().find(|p| &p.id == id));
+        found.map(|p| p.spec.name.clone())
+    };
+    Ok((loaded.into_iter().zip(picks))
+        .map(|((t, chosen), (_, primary, secondary))| {
+            let (primary, secondary) = (named(&chosen, primary), named(&chosen, secondary));
+            (t, Picks { primary, secondary })
+        })
+        .collect())
+}
+
+/// A flow finding (otto-flows' `JobFinding`, as data) from one daemon finding.
+fn job_finding(f: CheckFinding) -> Value {
+    let (check, finding) = (f.check.to_ascii_lowercase(), f.finding);
+    json!({
+        "finding": {"lens": format!("security:{check}"), "severity": finding.severity,
+            "title": finding.title, "file_path": finding.path, "line_start": finding.line,
+            "claim": finding.description,
+            "evidence": if f.rule.is_empty() { finding.fix } else { f.rule }},
+        "verdict": f.verdict,
+        "meta": {"severity": finding.severity, "target": f.target, "engine": format!("otto:{check}"),
+            "check": f.check, "rule": finding.rule, "request_ids": f.request_ids,
+            "cwe": finding.cwe_ids.first(), "cve": finding.cve_ids.first()},
+    })
+}
+
+/// A source finding as a daemon finding of check `D1` (no target, no verdict).
+fn source_finding(check: &'static str, target: &str, finding: otto_security::Finding) -> Value {
+    job_finding(CheckFinding {
+        check,
+        target: target.into(),
+        verdict: None,
+        rule: String::new(),
+        request_ids: Vec::new(),
+        finding,
+    })
+}
+
+/// The Security Review's deterministic job for one run (design §c): D1 source
+/// checks over `roots`, then per target D2 routes (from its repository, or
+/// the first root), D3–D8 ([`checks::run`]), D9 Nuclei and D10 ZAP, as
+/// picked in `checks` (the wizard's keys). Returns otto-flows' `ScanReport`
+/// as data: findings, one Coverage note per check, and the route files.
+pub async fn review_job(
+    scans: &SecurityScans,
+    client: &SecurityClient,
+    run_id: &str,
+    targets: &[(SecurityTarget, Picks)],
+    checks: &[String],
+    roots: &[PathBuf],
+    cancel: &CancelSignal,
+) -> Value {
+    let picked = |k: &str| checks.iter().any(|c| c == k);
+    // The engines stop on a token; the flow's signal ends it.
+    let token = CancellationToken::new();
+    let watch = tokio::spawn({
+        let (signal, token) = (cancel.clone(), token.clone());
+        async move {
+            while !signal.sleep(std::time::Duration::from_secs(60)).await {}
+            token.cancel();
+        }
+    });
+    let idle = || async { false };
+    let defaults = ScanSettings::default();
+    let (mut findings, mut notes, mut context) = (Vec::new(), Vec::new(), Vec::new());
+
+    let source: Vec<Check> = [
+        ("deps", Check::Vulnerability),
+        ("secrets", Check::Secret),
+        ("iac", Check::Misconfiguration),
+        ("sast", Check::Sast),
+    ]
+    .into_iter()
+    .filter_map(|(k, c)| picked(k).then_some(c))
+    .collect();
+    if !source.is_empty() {
+        let settings = ScanSettings {
+            checks: source,
+            ..defaults.clone()
+        };
+        match scans.scan_sources(roots, &settings, &token, &idle).await {
+            Ok((_, found)) => {
+                notes.push(format!("D1 source checks: {} findings", found.len()));
+                findings.extend(found.into_iter().map(|f| source_finding("D1", "", f)));
+            }
+            Err(e) => notes.push(format!("D1 source checks did not run: {e}")),
+        }
+    }
+
+    for (target, picks) in targets {
+        let name = &target.spec.name;
+        let repo = match target.spec.repo_path.trim() {
+            "" => roots.first().cloned().unwrap_or_default(),
+            path => path.into(),
+        };
+        let routes = match scans
+            .discover_routes_cached(vec![repo.clone()], name.clone(), defaults.clone(), false)
+            .await
+        {
+            Ok(routes) => routes,
+            Err(e) => {
+                notes.push(format!("D2–D10 {name}: routes not discovered: {e}"));
+                continue;
+            }
+        };
+        notes.push(format!("D2 {name}: {} routes", routes.endpoints.len()));
+        let items: Vec<Value> = (routes.endpoints.iter())
+            .map(|e| {
+                json!({"title": format!("{} {}", e.method, e.path), "file": e.file,
+                "line": e.line, "auth_hint": e.auth_hint})
+            })
+            .collect();
+        let slug: String = (name.chars())
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        context.push(json!([format!("security-routes-{slug}.json"), items]));
+
+        if picked("dast") {
+            match checks::run(client, run_id, target, picks, &routes.endpoints).await {
+                Ok(report) => {
+                    notes.push(format!("{name}: ran {}", report.ran.join(", ")));
+                    notes.extend(report.skipped);
+                    findings.extend(report.findings.into_iter().map(job_finding));
+                }
+                Err(e) => notes.push(format!("D3–D8 {name} did not run: {e}")),
+            }
+        }
+        for (key, check, label) in [("nuclei", "D9", "Nuclei"), ("zap", "D10", "ZAP")] {
+            if !picked(key) {
+                continue;
+            }
+            let ran = if key == "nuclei" {
+                let paths: Vec<String> = safe_audit_paths(&routes, 50)
+                    .into_iter()
+                    .map(|e| e.path.clone())
+                    .collect();
+                checks::nuclei(
+                    scans, client, run_id, target, &repo, &paths, &defaults, &token,
+                )
+                .await
+            } else {
+                let spec = Some(&routes.openapi_spec);
+                checks::zap(
+                    scans, client, run_id, target, &repo, spec, &defaults, &token,
+                )
+                .await
+            };
+            match ran {
+                Ok((_, found)) => {
+                    notes.push(format!("{check} {label} {name}: {} findings", found.len()));
+                    findings.extend(found.into_iter().map(|f| source_finding(check, name, f)));
+                }
+                Err(e) => notes.push(format!("{check} {label} {name} did not run: {e}")),
+            }
+        }
+    }
+    watch.abort();
+    json!({"findings": findings, "notes": notes, "context": context})
+}
+
+/// `otto.security_run_cases` for a run's targets: `caller` is its thread.
+pub async fn run_cases(
+    client: &SecurityClient,
+    run_id: &str,
+    caller: &str,
+    targets: &[(SecurityTarget, Picks)],
+    cases: Value,
+) -> Result<Value> {
+    let Value::Array(cases) = cases else {
+        return Err(Error::Invalid("cases is a list".into()));
+    };
+    let outcome = cases::run_cases(client, run_id, caller, targets, cases).await?;
+    Ok(serde_json::to_value(outcome)?)
 }
 
 /// The body of a profile write: the spec, plus the write-only `secret`.
