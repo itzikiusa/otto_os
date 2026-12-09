@@ -1089,6 +1089,14 @@ impl Stage<'_> {
                 })
             })
             .collect::<Vec<_>>();
+        let checks = crate::token_opt::context_file(
+            &self.service.evidence,
+            &self.run.id,
+            "summary-checklist.json",
+            &checks,
+            "index",
+        )
+        .await?;
         let measured = measured(&snap.checks);
         let bets = moonshot::ledger(&snap);
         let bets = if bets.is_empty() {
@@ -1105,9 +1113,8 @@ impl Stage<'_> {
             ""
         };
         let prompt = format!(
-            "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Review (each round's score per lens, labelled as the reviewers' own opinion, and why review stopped as the prior phases say); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it. {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist:\n{}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
+            "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Review (each round's score per lens, labelled as the reviewers' own opinion, and why review stopped as the prior phases say); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it. {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist: {checks}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
             snap.run.goal.as_deref().unwrap_or(&snap.run.prompt),
-            clip(&json!(checks).to_string(), 16_000),
             clip(&json!(findings).to_string(), 8000),
             json!(measured),
             clip(&json!(snap.run.review_scores).to_string(), 4000),

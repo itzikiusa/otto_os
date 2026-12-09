@@ -409,7 +409,7 @@ impl Stage<'_> {
             snap.run
                 .context_digest
                 .as_ref()
-                .map(|v| format!("Repository digest: {v}\n"))
+                .map(|v| format!("Repository digest: {v}\nIt names folders only: list files yourself (`git ls-files`, `rg --files` or your file search tool).\n"))
                 .unwrap_or_default()
         };
         let scope = if task_scoped {
