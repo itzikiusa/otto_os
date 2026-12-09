@@ -209,10 +209,19 @@ impl<W: Write> ExportSink<W> {
     pub fn write_header(&mut self, columns: &[Column]) -> std::io::Result<()> {
         self.columns = columns.iter().map(|c| c.name.clone()).collect();
         self.json_keys = if matches!(self.format, ExportFormat::Json | ExportFormat::Ndjson) {
+            // Repeated names (`SELECT a.id, b.id`) get the grid's `id (2)` so no
+            // key is lost to a parser that keeps the last duplicate (C-409).
+            let mut used = std::collections::HashSet::new();
             self.columns
                 .iter()
                 .map(|name| {
-                    let mut buf = serde_json::to_vec(name).unwrap_or_default();
+                    let mut key = name.clone();
+                    let mut n = 2;
+                    while !used.insert(key.clone()) {
+                        key = format!("{name} ({n})");
+                        n += 1;
+                    }
+                    let mut buf = serde_json::to_vec(&key).unwrap_or_default();
                     buf.push(b':');
                     buf
                 })
@@ -874,6 +883,18 @@ mod tests {
             sink.finish().unwrap()
         };
         (String::from_utf8(buf).unwrap(), counts)
+    }
+
+    #[test]
+    fn json_keys_of_repeated_columns_stay_distinct() {
+        let columns = cols(&["id", "id", "id (2)"]);
+        let rows = vec![vec![json!(1), json!(7), json!(9)]];
+        for format in [ExportFormat::Ndjson, ExportFormat::Json] {
+            let (text, _) = render(format, &columns, &rows);
+            let v: Value = serde_json::from_str(text.trim()).unwrap();
+            let obj = if format == ExportFormat::Json { v[0].clone() } else { v };
+            assert_eq!(obj, json!({"id": 1, "id (2)": 7, "id (2) (2)": 9}), "{text}");
+        }
     }
 
     // --- format → extension / ClickHouse FORMAT mapping ----------------------
