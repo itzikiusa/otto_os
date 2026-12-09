@@ -1544,6 +1544,9 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 "path": args.get("path").and_then(Value::as_str),
                 "line": args.get("line").and_then(u64_lenient),
                 "in_reply_to": args.get("in_reply_to").and_then(Value::as_str),
+                "side": args.get("side").and_then(Value::as_str),
+                "old_line": args.get("old_line").and_then(u64_lenient),
+                "commit_id": args.get("commit_id").and_then(Value::as_str),
             });
             SelfCall::post(
                 format!("/api/v1/repos/{}/prs/{}/comments", seg(&repo), n),

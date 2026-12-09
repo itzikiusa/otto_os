@@ -843,6 +843,7 @@ pub fn otto_tool_specs() -> Vec<Value> {
                 "pr_number":{"type":"integer"},"body":{"type":"string","description":"Markdown comment body."},
                 "path":{"type":"string","description":"Repo-relative file path to anchor the comment to."},
                 "line":{"type":"integer","description":"1-indexed line in `path` to anchor to."},
+                "side":{"type":"string","enum":["old","new"]},"old_line":{"type":"integer"},"commit_id":{"type":"string"},
                 "in_reply_to":{"type":"string","description":"Existing comment id to reply to."}}}}),
         json!({"name":"otto.start_pr_review","mutating":true,"category":"Code Review",
             "description":"Start Otto's multi-agent review of a pull request (fan-out); returns the review (its `id` feeds otto.list_findings). Optional `context` (extra reviewer instructions) and a linked Jira story (`issue_key` + `issue_account_id`). DANGEROUS: spawns agents — approval-gated.",

@@ -3431,3 +3431,20 @@ fn thread_flow_tools_have_governed_routes_and_encoded_ids() {
     )
     .is_err());
 }
+
+/// G-427: an agent can anchor a comment on a deleted line and to the head it read.
+#[test]
+fn comment_pr_forwards_side_old_line_and_commit_id() {
+    let c = route_for(
+        "comment_pr",
+        &json!({"repo_id":"r","number":4,"body":"b","path":"a.rs","line":7,
+                "side":"old","old_line":7,"commit_id":"abc"}),
+    )
+    .unwrap();
+    let body = c.body.unwrap();
+    assert_eq!(
+        (body["side"].as_str(), body["old_line"].as_u64()),
+        (Some("old"), Some(7))
+    );
+    assert_eq!(body["commit_id"], "abc");
+}

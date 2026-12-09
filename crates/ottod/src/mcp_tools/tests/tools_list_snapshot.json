@@ -2191,6 +2191,19 @@
           "type": "integer",
           "description": "1-indexed line in `path` to anchor to."
         },
+        "side": {
+          "type": "string",
+          "enum": [
+            "old",
+            "new"
+          ]
+        },
+        "old_line": {
+          "type": "integer"
+        },
+        "commit_id": {
+          "type": "string"
+        },
         "in_reply_to": {
           "type": "string",
           "description": "Existing comment id to reply to."
