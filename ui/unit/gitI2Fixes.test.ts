@@ -25,6 +25,7 @@ test('#38 CreatePr.create uses the pushed source branch even if Source changes d
     reviewers: ['alice'],
     busy: false,
     phase: '',
+    runPushPreflight: async () => ({ ok: true }),
     git: {
       push: async (_id: string, body: unknown) => {
         pushed.push(body);
@@ -50,7 +51,7 @@ test('#38 CreatePr.create uses the pushed source branch even if Source changes d
   s.target = 'develop';
   releasePush();
   await run;
-  assert.deepEqual(JSON.parse(JSON.stringify(pushed)), [{ branch: 'feat-a' }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(pushed)), [{ branch: 'feat-a', preflight_ack: true }]);
   assert.equal(created.length, 1);
   assert.equal(created[0].source_branch, 'feat-a');
   assert.equal(created[0].target_branch, 'main');
