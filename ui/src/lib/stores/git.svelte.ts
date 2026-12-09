@@ -362,6 +362,7 @@ class GitStore {
   async selectPrimary(repo: Repo): Promise<void> {
     const t = this.primaryGen.begin();
     this.primary = repo;
+    this.primaryStatus = this.statusById[repo.id] ?? null; // G-075: never A's status under B's name
     if (!this.repos.some((r) => r.id === repo.id)) this.repos = [...this.repos, repo];
     try {
       const ov = recentOverview(repo.id); // an open's overview carries the status
@@ -427,9 +428,17 @@ class GitStore {
 
   // ── Per-repo status cache + auto-fetch ─────────────────────────────────────
 
-  /** Write a repo's status only when it changed; returns whether it changed. */
-  setStatus(repoId: string, s: RepoStatusResp): boolean {
+  /** Order of status writes (G-067): a read is stamped when it starts, any other write when it lands. */
+  private statusSeq = 0;
+  private statusAt: Record<string, number> = {};
+
+  /** Write a repo's status only when it changed; returns whether it changed. `readStart`: a
+   *  status read's start stamp — dropped when a newer write (a stage / commit response) landed. */
+  setStatus(repoId: string, s: RepoStatusResp, readStart?: number): boolean {
     if (s.status_error) return void this.refreshStatus(repoId, { force: true }), false; // G-035: the write landed; keep what is shown, re-read
+    const at = readStart ?? ++this.statusSeq;
+    if (at < (this.statusAt[repoId] ?? 0)) return false;
+    this.statusAt[repoId] = at;
     const prev = this.statusById[repoId];
     if (prev && statusEq(prev, s)) return false;
     if (!s.changes.some((c) => c.staged || c.kind !== 'untracked')) wipEnded(repoId);
@@ -466,8 +475,9 @@ class GitStore {
 
   private async readStatus(repoId: string, fresh = false): Promise<void> {
     try {
+      const start = ++this.statusSeq;
       const s = await gitApi.status(repoId, fresh ? { fresh: true } : undefined);
-      this.setStatus(repoId, s);
+      this.setStatus(repoId, s, start);
       if (fresh) {
         this.liveChanged = { ...this.liveChanged, [repoId]: null };
         this.liveRev = { ...this.liveRev, [repoId]: (this.liveRev[repoId] ?? 0) + 1 };
@@ -569,6 +579,7 @@ class GitStore {
     if (reason === 'manual') {
       this.manualFetches.add(repoId);
       this.repoUsedAt[repoId] = Date.now();
+      this.setFetchAuthRefused(repoId, false); // G-045: a manual fetch re-arms auto-fetch
     }
     const existing = this.fetches.get(repoId);
     if (existing) return existing;
@@ -584,9 +595,15 @@ class GitStore {
           return; // Canceled work never consumes a network slot or retry budget.
         }
         this.fetchCount++;
+        let again = false;
         void (async () => {
           try {
-            const status = await api.post<RepoStatusResp>(`/repos/${repoId}/fetch${this.manualFetches.has(repoId) ? '' : '?background=true'}`); // a background one never queues behind a push
+            const status = await api.post<RepoStatusResp | undefined>(`/repos/${repoId}/fetch${this.manualFetches.has(repoId) ? '' : '?background=true'}`); // a background one never queues behind a push
+            if (!status) { // G-074: 204 — the daemon skipped it (a push holds the network leg); nothing was fetched
+              again = this.manualFetches.has(repoId); // a manual click joined it: ask once more, as manual
+              if (!again) resolve(this.statusById[repoId] as RepoStatusResp);
+              return;
+            }
             this.setStatus(repoId, status);
             this.bumpRefs(repoId);
             this.lastFetchAt[repoId] = Date.now();
@@ -597,12 +614,14 @@ class GitStore {
             const streak = (this.autoFetchFailStreak[repoId] ?? 0) + 1;
             this.autoFetchFailStreak[repoId] = streak;
             this.retryFetchAt[repoId] = Date.now() + Math.min(600_000, 60_000 * 2 ** Math.min(streak - 1, 4));
+            if (/authentication failed/i.test(error instanceof Error ? error.message : String(error))) this.setFetchAuthRefused(repoId, true);
             reject(error);
           } finally {
             this.fetches.delete(repoId);
             this.manualFetches.delete(repoId);
             this.fetchCount--;
             this.drainFetchQueue();
+            if (again) resolve(this.fetchRepo(repoId));
           }
         })();
       });
@@ -610,6 +629,15 @@ class GitStore {
     this.fetches.set(repoId, result);
     this.drainFetchQueue();
     return result;
+  }
+
+  /** Repos whose last fetch was refused for credentials (G-045): auto-fetch skips them until a manual fetch. */
+  fetchAuthRefused: Record<string, true> = $state({});
+
+  private setFetchAuthRefused(repoId: string, refused: boolean): void {
+    if (refused === Boolean(this.fetchAuthRefused[repoId])) return;
+    if (refused) this.fetchAuthRefused = { ...this.fetchAuthRefused, [repoId]: true };
+    else { const { [repoId]: _drop, ...rest } = this.fetchAuthRefused; this.fetchAuthRefused = rest; }
   }
 
   private drainFetchQueue(): void {
@@ -632,7 +660,7 @@ class GitStore {
     const id = this.activeRepoId;
     if (!this.autoFetchRunning || !id || !autoFetchAllowed()) return;
     const now = Date.now();
-    if (this.fetches.has(id) || now < (this.retryFetchAt[id] ?? 0)) return;
+    if (this.fetches.has(id) || now < (this.retryFetchAt[id] ?? 0) || this.fetchAuthRefused[id]) return;
     if (now - (this.lastFetchAt[id] ?? 0) < ACTIVE_AUTO_FETCH_SEC * 1000) return;
     // Explicit (manual-path) work: a paused loop would cancel a background one.
     this.fetchRepo(id).catch(() => {});
@@ -686,7 +714,7 @@ class GitStore {
           const used = (this.repoUsedAt[id] ??= Date.now());
           if (!active && Date.now() - used > RECENT_USE_MS) continue;
           const interval = active ? ACTIVE_AUTO_FETCH_SEC : Math.max(60, this.autoFetchIntervalSec);
-          if (Date.now() < (this.retryFetchAt[id] ?? 0)) continue;
+          if (Date.now() < (this.retryFetchAt[id] ?? 0) || this.fetchAuthRefused[id]) continue;
           if (this.lastFetchAt[id] != null && Date.now() - this.lastFetchAt[id] < interval * 1000) continue;
           try { await this.fetchRepo(id, 'background'); } catch { /* quiet background retry with backoff */ }
         }

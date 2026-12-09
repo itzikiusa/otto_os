@@ -1057,7 +1057,8 @@ async fn background_fetch_skips_while_a_push_holds_the_remote_leg() {
     )
     .await
     .expect("a background fetch must not wait for the push");
-    assert!(fetched.is_ok(), "the current status comes back");
+    // G-074: a skip is 204, not a status that reads as a finished fetch.
+    assert_eq!(fetched.unwrap().status(), StatusCode::NO_CONTENT);
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 

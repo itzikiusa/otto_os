@@ -445,7 +445,8 @@
       aria-label={compact ? 'Fetch' : undefined}
       disabled={busy !== '' || noRemote}
       onclick={doFetch}
-      title={noRemote ? NO_REMOTE : 'Fetch from remote'}
+      class:auth-refused={git.fetchAuthRefused[repoId]}
+      title={noRemote ? NO_REMOTE : git.fetchAuthRefused[repoId] ? 'Auto-fetch paused: the remote refused the sign-in — Fetch to try again' : 'Fetch from remote'}
     >{@render glyph('fetch', 'fetch')}{@render label(busy === 'fetch' ? 'Fetching…' : 'Fetch')}</button>
   {/if}
 
@@ -633,6 +634,7 @@
     color: var(--text);
   }
   .tbtn.primary, .tbtn.primary:hover:not(:disabled) { color: var(--accent-contrast); }
+  .tbtn.auth-refused { color: var(--warning); }
   /* Pull / Pop split buttons: one unit — the halves share a square seam. */
   .split {
     display: inline-flex;
