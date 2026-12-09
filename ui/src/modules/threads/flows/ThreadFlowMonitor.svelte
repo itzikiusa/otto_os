@@ -18,7 +18,7 @@
   import { copyWithToast } from '../../../lib/clipboard';
   import { plural } from '../../../lib/plural';
   import { controlFlow, flowControlsPending, hasFlowReply } from './flowControls.svelte';
-  import { checkCounts, monitorAlerts, runMeta, type MonitorTab } from './flowModel';
+  import { checkCounts, monitorAlerts, runMeta, stepPosition, taskProgress, type MonitorTab } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
 
   interface Props {
@@ -66,10 +66,12 @@
     if ((visible && tab === 'review') || threadFlows.seenFindings[id] === undefined) threadFlows.markFindingsSeen(id, snap.findings.length);
   });
   const checks = $derived(snap ? checkCounts(snap.checks ?? []) : null);
+  const progress = $derived(snap ? taskProgress(snap) : null);
+  const position = $derived(snap ? stepPosition(snap) : null);
   const tabs = $derived([
     { id: 'checklist' as const, label: 'Checklist', count: alerts?.checks ? `${alerts.checks} need you` : checks?.total ? `${checks.passed}/${checks.total}` : undefined, title: 'Goal, checks and evidence', testid: 'flow-tab-checklist' },
-    { id: 'tasks' as const, label: 'Tasks', count: snap?.tasks.length || undefined, testid: 'flow-tab-tasks' },
-    { id: 'agents' as const, label: 'Steps', title: 'The stages and how each went', count: live ? `${live} live` : snap?.agents.length || undefined, testid: 'flow-tab-agents' },
+    { id: 'tasks' as const, label: 'Tasks', count: progress?.tab, title: progress ? `Tasks done of all: ${progress.summary}` : undefined, testid: 'flow-tab-tasks' },
+    { id: 'agents' as const, label: position ? 'Step' : 'Steps', title: `The stages and how each went${live ? ` · ${plural(live, 'agent')} working now` : ''}`, count: position ?? (snap?.steps.length || undefined), testid: 'flow-tab-agents' },
     { id: 'questions' as const, label: 'Questions', count: alerts?.questions ? `${alerts.questions} open` : undefined, title: alerts?.questions ? 'Waiting for your answer' : undefined, testid: 'flow-tab-questions' },
     { id: 'review' as const, label: 'Findings', title: 'Review agents & findings', count: alerts?.newFindings ? `${alerts.newFindings} new` : snap?.findings.length || undefined, testid: 'flow-tab-review' },
     { id: 'summary' as const, label: 'Summary', title: 'Summary, before/after, tokens & machine health', count: alerts?.ended && snap?.run.summary_markdown ? 'ready' : undefined, testid: 'flow-tab-summary' },
