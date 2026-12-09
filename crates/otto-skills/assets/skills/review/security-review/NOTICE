@@ -1,0 +1,15 @@
+Otto security-review skill — third-party notice
+
+references/pentest-checklist.md and references/closure-and-severity.md adapt the
+lane structure, vulnerability module names and the counterevidence, severity
+calibration and fix-verification methods of:
+
+  Strix — https://github.com/usestrix/strix
+  Copyright the Strix authors
+  Licensed under the Apache License, Version 2.0
+  https://www.apache.org/licenses/LICENSE-2.0
+
+Changes: the text was rewritten for Otto's Security Review flow. Strix's scope
+prompt was not adopted (scope here is what the person confirmed, enforced by the
+daemon), modules that reach beyond the confirmed origin were dropped, and every
+item carries a live-testing limit.

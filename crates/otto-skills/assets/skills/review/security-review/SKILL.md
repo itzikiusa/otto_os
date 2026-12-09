@@ -1,7 +1,7 @@
 ---
 description: A focused, single-lens security review of a change. The one specialist a user runs alone when they care about exploitability — not a general sweep. Core method is taint tracing - follow untrusted input from its source, across the trust boundary, to a dangerous sink - and prove the path is reachable before calling it a finding. Covers injection (SQL/NoSQL/command/LDAP), XSS, SSRF, path traversal, insecure deserialization, authn/authz gaps (missing permission checks, IDOR), secret handling, sensitive-data exposure in logs/errors/URLs, crypto misuse, and unsafe defaults. Every finding cites file:line, a severity (a real exploit path is a blocker), the concrete attack, and a fix.
 category: review
-version: 1
+version: 2
 ---
 
 # Security review
@@ -43,6 +43,25 @@ full, then read enough of the surrounding code to trace a flow end to end.** Sec
 live at the boundary the diff doesn't show: the source is three frames up in a caller the
 diff doesn't touch; the sink is a helper in another file. A diff read in isolation hides the
 exploit. Follow the data, not the line numbers.
+
+---
+
+## Live targets (Security Review flow runs with targets only)
+
+A Security Review flow can carry **confirmed targets**: hosts the person owns and
+confirmed, each mapped to a repository, reached only through
+`otto.security_request`. Check with `otto.list_security_targets`. Only when that
+lists at least one target, load these two files for the pentest lane and the triage:
+
+- `references/pentest-checklist.md` (runs with targets) — the authorization context
+  to state, the hard limits, what the daemon already checked, and lanes L1–L6, each
+  item with its live-testing limit
+- `references/closure-and-severity.md` (runs with targets) — closure states,
+  triage verdicts, severity for live findings, fix verification
+
+Without targets (a diff, a PR, a repository) this stays a static review: the passes
+below, no requests to any host, and the two files above stay closed because their
+request guidance has nothing to apply to.
 
 ---
 
