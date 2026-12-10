@@ -8,10 +8,12 @@ jenkins:
       allowsSignup: false
       users:
         - id: admin
+          name: "Ada Admin"
           password: "${OTTO_JS_ADMIN_PASSWORD}"
         - id: otto-reader
           password: "${OTTO_JS_READER_PASSWORD}"
         - id: otto-builder
+          name: "Otto Builder"
           password: "${OTTO_JS_BUILDER_PASSWORD}"
         - id: otto-builder-noreplay
           password: "${OTTO_JS_NOREPLAY_PASSWORD}"
@@ -163,6 +165,33 @@ jobs:
           extendedChoice(name: 'SERVICES', type: 'PT_CHECKBOX', value: 'api,web,worker', defaultValue: 'api', multiSelectDelimiter: ',', description: 'Services')
         ])
         echo 'ANSWER SERVICES=' + s
+      }
+      ''') } }
+      }
+      // The Extended Choice kinds an approval usually holds: checkboxes next to a
+      // plain choice, a multi-select with its own delimiter, radio buttons and a
+      // single select. Each echoes what it received, so an answer from Otto and
+      // one from Jenkins' own form can be compared.
+      pipelineJob('acme/platform/deploy/farm-approval') {
+        definition { cps { sandbox(true); script('''
+      stage('Approve') {
+        def a = input(id: 'Farm', message: 'Ready to production deployment?', ok: 'Start deployment', parameters: [
+          extendedChoice(name: 'farm', type: 'PT_CHECKBOX', value: 'prod-eu,prod-us', multiSelectDelimiter: ',', description: 'Target farm for deployment'),
+          choice(name: 'sure', choices: ['No', 'Yes'], description: 'Are you sure?')
+        ])
+        echo 'ANSWER farm=[' + a.farm + '] sure=[' + a.sure + ']'
+      }
+      ''') } }
+      }
+      pipelineJob('acme/platform/deploy/lanes') {
+        definition { cps { sandbox(true); script('''
+      stage('Pick') {
+        def a = input(id: 'Lanes', message: 'Which pods, lane and tier?', ok: 'Roll out', parameters: [
+          extendedChoice(name: 'PODS', type: 'PT_MULTI_SELECT', value: 'api,web,worker', defaultValue: 'web', multiSelectDelimiter: '|', visibleItemCount: 3, description: 'Pods to restart'),
+          extendedChoice(name: 'LANE', type: 'PT_RADIO', value: 'blue,green', defaultValue: 'green', description: 'Lane'),
+          extendedChoice(name: 'TIER', type: 'PT_SINGLE_SELECT', value: 'small,medium,large', defaultValue: 'medium', description: 'Tier')
+        ])
+        echo 'ANSWER PODS=[' + a.PODS + '] LANE=[' + a.LANE + '] TIER=[' + a.TIER + ']'
       }
       ''') } }
       }

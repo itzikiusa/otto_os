@@ -4725,6 +4725,7 @@ dependencies = [
  "otto-state",
  "regex",
  "reqwest",
+ "scraper",
  "serde",
  "serde_json",
  "serde_yaml",
