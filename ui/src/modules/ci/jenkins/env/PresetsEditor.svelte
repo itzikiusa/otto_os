@@ -22,11 +22,11 @@
   // svelte-ignore state_referenced_locally
   const saved = envStore.configs[controller]?.presets ?? null;
   const blank: JenkinsEnvPresetSet = { name: '', deploy_repo: '', version_file: 'values.yml', version_key: '', presets: [] };
-  let set = $state<JenkinsEnvPresetSet>(structuredClone($state.snapshot(saved) ?? blank));
-  set.presets = set.presets.map((p) => ({ path: '', argocd_app: '', ...p }));
+  let draft = $state<JenkinsEnvPresetSet>(structuredClone($state.snapshot(saved) ?? blank));
+  draft.presets = draft.presets.map((p) => ({ path: '', argocd_app: '', ...p }));
   // svelte-ignore state_referenced_locally
-  const start = JSON.stringify(set);
-  const dirty = $derived(JSON.stringify(set) !== start);
+  const start = JSON.stringify(draft);
+  const dirty = $derived(JSON.stringify(draft) !== start);
   let busy = $state(false);
   let error = $state('');
 
@@ -36,8 +36,8 @@
     error = '';
     try {
       const out = await envApi.savePresets(controller, {
-        ...set,
-        presets: set.presets.map((p) => ({ name: p.name, branch: p.branch, path: p.path || undefined, argocd_app: p.argocd_app || undefined })),
+        ...draft,
+        presets: draft.presets.map((p) => ({ name: p.name, branch: p.branch, path: p.path || undefined, argocd_app: p.argocd_app || undefined })),
       });
       await envStore.loadConfig(controller, true);
       envStore.forget(controller);
@@ -76,19 +76,19 @@
     <div class="grid">
       <div class="field">
         <label for="jk-ep-name">Name</label>
-        <input id="jk-ep-name" class="input" dir="auto" placeholder="Platform" disabled={busy} bind:value={set.name} />
+        <input id="jk-ep-name" class="input" dir="auto" placeholder="Platform" disabled={busy} bind:value={draft.name} />
       </div>
       <div class="field wide">
         <label for="jk-ep-repo">Deploy repository</label>
-        <input id="jk-ep-repo" class="input mono" dir="ltr" placeholder="git@example.com:acme/deploy.git" required disabled={busy} bind:value={set.deploy_repo} spellcheck="false" />
+        <input id="jk-ep-repo" class="input mono" dir="ltr" placeholder="git@example.com:acme/deploy.git" required disabled={busy} bind:value={draft.deploy_repo} spellcheck="false" />
       </div>
       <div class="field">
         <label for="jk-ep-file">Version file</label>
-        <input id="jk-ep-file" class="input mono" dir="ltr" required disabled={busy} bind:value={set.version_file} spellcheck="false" />
+        <input id="jk-ep-file" class="input mono" dir="ltr" required disabled={busy} bind:value={draft.version_file} spellcheck="false" />
       </div>
       <div class="field">
         <label for="jk-ep-key">Version key</label>
-        <input id="jk-ep-key" class="input mono" dir="ltr" placeholder="app.service.version" disabled={busy} bind:value={set.version_key} spellcheck="false" />
+        <input id="jk-ep-key" class="input mono" dir="ltr" placeholder="app.service.version" disabled={busy} bind:value={draft.version_key} spellcheck="false" />
         <span class="hint">Dotted; empty = the commit subject.</span>
       </div>
     </div>
@@ -97,7 +97,7 @@
       Branch and path take {'{name}'} and {'{project}'}. A path is the folder (or file) inside the repository; empty = its root. Keep the branch constant
       (e.g. main) when environments are folders on one branch.
     </p>
-    <EnvRowsEditor bind:rows={set.presets} disabled={busy} />
+    <EnvRowsEditor bind:rows={draft.presets} disabled={busy} />
     {#if error}<Notice tone="danger">{error}</Notice>{/if}
   </form>
   {#snippet footer()}
