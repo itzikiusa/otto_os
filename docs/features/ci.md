@@ -72,6 +72,52 @@ had open, else the newest build).
 Live check: `ui/e2e/desktop-jenkins-console.spec.ts` against the sandbox
 (`dev/jenkins-sandbox`), which it skips without.
 
+## Pins, build history and Find builds
+
+Contract: `docs/contracts/api.md` "Jenkins: pins, build facts, history and
+search". Code: `crates/otto-jenkins/src/facts.rs` (the cache), `history.rs`
+(History, Find builds, the fill), `pins.rs`; migration 0266.
+
+- **Pins** are saved in the daemon per person and controller, so a job pinned
+  in one window is pinned in every window and on the phone. Pinning sends
+  nothing to Jenkins. Pins from several controllers can be listed together
+  (`GET /jenkins/pins`), each with its controller's name.
+- **Build facts.** Otto keeps, per controller, job and build: result, start,
+  duration, display name, description, **version**, branch, commit,
+  parameters (redacted; passwords never read), who started it and, once a page
+  asks, the stage ticks. They come from Jenkins' job API with a field list, a
+  page at a time.
+- **When Otto asks Jenkins.** A finished build is fetched once and never
+  again. A refresh costs one request when nothing changed (the job's newest
+  build number), plus one for the new builds, plus one per build that was
+  still running. A job refreshed in the last 15 s is not asked again. Refreshes
+  happen when a job is opened, for pinned jobs on the page's 15 s status tick,
+  and in "Search all jobs". Nothing else polls.
+- **Version.** Read with a per-controller regex (`version_pattern` on the
+  controller) from the display name, then the description, then the
+  parameter values. The default reads `1.02.03` from
+  `#12 - release/1.02.03 [abc1234] by someone` and from an image tag
+  `1.02.03-12-abc1234`. Changing the pattern re-reads the cached builds.
+- **History** (`…/history`): newest first, filter by result, text search,
+  and the summary strip — success rate and median duration of the newest 30
+  builds, the stage that fails most, duration bars. Paging past what Otto has
+  cached reads the next older page from Jenkins; filters and search only read
+  the cache. When Jenkins does not answer, the cached rows still show with the
+  reason.
+- **Find builds** (`/jenkins/search`) searches the cache across jobs, on one
+  controller or all: version, branch, commit prefix, parameter value, person,
+  display name, or an image tag (`<version>-<number>-<sha>` finds exactly
+  that build). It covers jobs that were opened, pinned or filled.
+- **Search all jobs** (`…/facts/fill`) fills the cache for every job of a
+  controller: the job tree, then each job's newest 30 builds, four requests
+  at a time, with a progress line, cancellable. A job whose newest build is
+  already cached and finished costs nothing.
+- **A controller by name.** Every `/jenkins/controllers/{id}/…` route (and
+  so every agent tool that calls one) takes the controller's name as well as
+  its id; a name two controllers share is refused with their ids.
+- Removing a controller removes its pins and cached facts. The cache has no
+  size cap yet.
+
 ## Who can use a controller
 
 A controller and its API token belong to this Otto, not to the person who
