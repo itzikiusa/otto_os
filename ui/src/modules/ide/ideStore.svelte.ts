@@ -29,6 +29,7 @@ import {
 import { cycleTabPath, reorderTabs, type IdeEditorPane } from './store/ideTabOrder';
 import { ideFindInPath } from './search/ideFindInPathState.svelte';
 import { setParkedRunReopener } from './store/ideParkedRuns';
+import { restartRun as restartRunFlow, showIdeRun, stopIdeRun } from './store/ideRunStop';
 import { debugEnvLoaded, lspRequested, loadCollabMod, loadDebugEnvMod, loadLspMod, loadProjMod, loadRepoActionsMod } from './store/ideLazyModules';
 import { resolveRepoGoBuildTags, resolveRepoRootForPath, type RepoTestExecutionMode } from './store/ideRepoTestAndBuildTags';
 import type * as DebugEnvMod from './store/ideDebugAndEnvController';
@@ -114,7 +115,7 @@ class IdeStore {
   pendingTerminalCwd = $state<{ cwd: string; seq: number } | null>(null);
   bottomDockOpen = $state(lsGet(DOCK_OPEN_KEY) === '1');
   activeBottomTab = $state<IdeBottomTab>(
-    (['debug', 'run', 'git', 'problems', 'usages', 'find', 'terminal', 'dbwatch', 'console'].includes(lsGet(DOCK_TAB_KEY) ?? '') ? lsGet(DOCK_TAB_KEY) : 'run') as IdeBottomTab,
+    (['debug', 'run', 'services', 'git', 'problems', 'usages', 'find', 'terminal', 'dbwatch', 'console'].includes(lsGet(DOCK_TAB_KEY) ?? '') ? lsGet(DOCK_TAB_KEY) : 'run') as IdeBottomTab,
   );
 
   // Delegated sub-store accessors (single source of truth on `envState` / `debugState` / `collabState`)
@@ -390,7 +391,7 @@ class IdeStore {
   openTerminalAt(cwd: string): void { this.termSeq += 1; this.pendingTerminalCwd = { cwd: cwd || this.target.root, seq: this.termSeq }; this.openBottomTab('terminal'); }
   openBottomTab(tab: IdeBottomTab): void {
     this.activeBottomTab = tab; this.bottomDockOpen = true; lsSet(DOCK_OPEN_KEY, '1'); lsSet(DOCK_TAB_KEY, tab);
-    if ((tab === 'run' || tab === 'debug') && this.target.root && !this.envState.envFullLoaded && !this.envLoading) {
+    if ((tab === 'run' || tab === 'debug' || tab === 'services') && this.target.root && !this.envState.envFullLoaded && !this.envLoading) {
       void this.loadEnvironments();
     }
   }
@@ -639,7 +640,7 @@ class IdeStore {
     const memo = this.envState.runLaunchById[runId] ?? this.envState.lastRunLaunch ?? {};
     return this.startRun({ ...memo, rerunFailedOf: runId });
   }
-  async startRun(opts: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean; skipProdConfirm?: boolean; rerunFailedOf?: string } = {}): Promise<void> {
+  async startRun(opts: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean; skipProdConfirm?: boolean; rerunFailedOf?: string; stayOnTab?: boolean } = {}): Promise<void> {
     const k = `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}`;
     const gate = await (await loadRepoActionsMod()).confirmIdeTargetProdLaunch(this.target, this.projectEnv, opts.skipProdConfirm);
     if (!gate.allowed || `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}` !== k) return;
@@ -659,28 +660,17 @@ class IdeStore {
     return loadDebugEnvMod().then((m) => m.createProjectPythonVenv(this, venvDir, pythonVersion, moduleRoot));
   }
   deleteRunConfig(id: string): Promise<void> { return loadDebugEnvMod().then((m) => m.removeSavedRunConfig(this, id)); }
-  async stopRun(runId?: string): Promise<void> {
-    const id = runId ?? this.activeRun?.id;
-    if (!id) return;
-    this.runSseCtl?.abort(); this.runSseCtl = null;
-    const archive = (r: IdeRunState) => {
-      const a = r.output.length > 200 ? { ...r, output: r.output.slice(-200) } : r;
-      this.activeRun = r; this.runsHistory = [a, ...this.runsHistory.filter((x) => x.id !== a.id)].slice(0, 8);
-      this.runPoller?.stop(); this.runPoller = null;
-    };
-    try {
-      archive((await api.post<{ run: IdeRunState }>(`/ide/runs/${encodeURIComponent(id)}/stop`, {})).run);
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 404) {
-        if (this.activeRun?.id === id) archive({ ...this.activeRun, status: 'stopped' });
-        else { this.runPoller?.stop(); this.runPoller = null; }
-        return;
-      }
-      toastError('Couldn’t stop run', e);
-    }
+  /** Stop (SIGTERM, 30 s grace); `force` (Stop pressed again) kills now. */
+  stopRun(runId?: string, force = false): Promise<IdeRunState | null> { return stopIdeRun(this, runId ?? this.activeRun?.id, force, () => { this.runSseCtl?.abort(); this.runSseCtl = null; this.runPoller?.stop(); this.runPoller = null; }); }
+  /** Restart: a live run stops, then `start` (pressed again while it stops: kill now). */
+  restartRun(runId: string, start: () => Promise<void> = () => this.rerunRun(runId)): Promise<void> { return restartRunFlow(runId, (force) => this.stopRun(runId, force), start); }
+  /** Show a run (a Services row) in the Run panel and follow it live. */
+  async showRun(runId: string): Promise<void> {
+    const w = await showIdeRun(this, runId, this.runPoller, this.runSseCtl, loadDebugEnvMod);
+    if (w) { this.runPoller = w.poller; this.runSseCtl = w.sseCtl; }
   }
   async stopActiveExecution(): Promise<void> {
-    if (this.activeRun?.status === 'running') await this.stopRun();
+    if (this.activeRun?.status === 'running') await this.stopRun(undefined, Boolean(this.activeRun.stopping));
     if (this.activeDebug && this.activeDebug.state !== 'terminated') await this.stopDebug();
   }
   toggleBreakpoint(rawPath: string, rawLine: number): void {
@@ -741,7 +731,7 @@ class IdeStore {
     else void loadDebugEnvMod().then(apply);
   }
 
-  async debugCommand(action: 'continue' | 'pause' | 'step_over' | 'step_into' | 'step_out' | 'run_to_cursor' | 'select_frame' | 'restart' | 'stop' | 'skip_step', extra: { thread_id?: number; frame_id?: number; path?: string; line?: number } = {}): Promise<void> {
+  async debugCommand(action: 'continue' | 'pause' | 'step_over' | 'step_into' | 'step_out' | 'run_to_cursor' | 'select_frame' | 'restart' | 'stop' | 'kill' | 'skip_step', extra: { thread_id?: number; frame_id?: number; path?: string; line?: number } = {}): Promise<void> {
     await (await loadDebugEnvMod()).sendDebugAction(this, action, extra, (s) => this.applyDebugSnapshot(s));
   }
   stepOver = () => this.debugCommand('step_over');
@@ -760,7 +750,9 @@ class IdeStore {
     }
     await this.startDebug(this.debugState.lastDebugLaunch ?? {});
   };
-  stopDebug = () => this.debugCommand('stop');
+  /** A Stop in flight: Stop again kills the debuggee (no graceful `terminate`). */
+  debugStopping = $state(false);
+  stopDebug = async (): Promise<void> => { if (this.debugStopping) return this.debugCommand('kill'); this.debugStopping = true; try { await this.debugCommand('stop'); } finally { this.debugStopping = false; } };
   runToCursor = (path?: string, line?: number) => this.debugCommand('run_to_cursor', { path: path ?? this._activePath ?? undefined, line: line ?? this.cursorInfo.line });
   selectFrame = (frameId: number, threadId?: number) => this.debugCommand('select_frame', { frame_id: frameId, thread_id: threadId });
   expandVariables(variablesRef: number): Promise<IdeVariable[]> { return loadLspMod().then((m) => m.runExpandVariables(this, variablesRef)); }

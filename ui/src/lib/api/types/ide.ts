@@ -569,7 +569,7 @@ export interface IdeRunState {
   coverage_summary?: string | null;
   /** The percentage comes from a report `GET /ide/runs/{id}/coverage` serves (else from the console). */
   coverage_report?: boolean;
-  /** The run configuration the run started from (`auto:` ids included); none for an ad-hoc run. */
+  /** The id of the configuration it ran: saved, `auto:` detected (sent as `adhoc`), or an ad-hoc run's own id. */
   config_id?: string | null;
   /** Stop sent SIGTERM and the program has not exited yet: a second Stop kills it. */
   stopping?: boolean;

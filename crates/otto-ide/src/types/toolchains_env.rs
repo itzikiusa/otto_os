@@ -778,7 +778,8 @@ pub struct IdeRunState {
     /// the console: no per-file report).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coverage_report: bool,
-    /// The run configuration it started from (an `auto:` id included); none for an ad-hoc run.
+    /// The id of the configuration it ran: a saved one, an `auto:` detected one (sent as
+    /// `adhoc`), or an ad-hoc run's own id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_id: Option<String>,
     /// Stop asked the program to exit (SIGTERM) and it has not yet: a second Stop kills it.

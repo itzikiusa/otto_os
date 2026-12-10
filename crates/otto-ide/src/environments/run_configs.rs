@@ -714,7 +714,7 @@ impl EnvironmentManager {
                     .map(|url| (req.target.project_key(), config_id.clone(), url.clone()))
             });
         let mut state = RunStateInner::new(run_id.clone(), title, cfg.runner, started_at);
-        state.config_id = saved_config.clone();
+        state.config_id = Some(cfg.id.clone()).filter(|id| !id.is_empty());
         state.project_key = req.target.project_key();
         state.changes = Some(self.run_changes.clone());
         let handle = Arc::new(ActiveRunHandle {

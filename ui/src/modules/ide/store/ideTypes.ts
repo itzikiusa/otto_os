@@ -54,7 +54,7 @@ export type {
 
 export type IdeTargetKind = 'local' | 'ssh';
 export type IdeKeymapPreset = 'jetbrains' | 'standard' | 'vim';
-export type IdeBottomTab = 'debug' | 'run' | 'git' | 'problems' | 'usages' | 'find' | 'terminal' | 'dbwatch' | 'devices' | 'console' | 'sql' | 'macro';
+export type IdeBottomTab = 'debug' | 'run' | 'services' | 'git' | 'problems' | 'usages' | 'find' | 'terminal' | 'dbwatch' | 'devices' | 'console' | 'sql' | 'macro';
 export type BottomTab = IdeBottomTab;
 export type IdeSearchMode = 'files' | 'text' | 'symbols' | 'all';
 export type IdeCollabRole = 'viewer' | 'editor';
@@ -373,6 +373,8 @@ export interface IdeRunState {
   /** Delta stream frames (see lib/api/types/ide.ts `IdeRunState`). */
   output_from_seq?: number; output_delta?: boolean; tests_seq?: number; tests_delta?: boolean; tests_omitted?: boolean;
   coverage_pct?: number | null; coverage_summary?: string | null; coverage_report?: boolean;
+  /** The configuration it ran, and Stop pressed but not ended yet (see lib/api/types/ide.ts). */
+  config_id?: string | null; stopping?: boolean;
 }
 
 export interface IdeBreakpoint {
