@@ -277,7 +277,18 @@
     {/if}
   </div>
 
-  {#if inputs?.pending.length}<InputBanner inputs={inputs.pending} onreview={(id) => inputs?.review(id)} />{/if}
+  {#if inputs?.pending.length}
+    <InputBanner inputs={inputs.pending} onreview={(id) => inputs?.review(id)} />
+  {:else if inputs?.done.length}
+    <ul class="answered" data-testid="jk-input-answered">
+      {#each inputs.done as a, i (i)}
+        <li>
+          <Icon name={a.outcome === 'approved' ? 'check' : 'x'} size={12} />
+          {a.outcome === 'approved' ? 'Approved' : 'Rejected'} by <strong title={a.by_id}>{a.by}</strong> · {rel(a.at_ms)}{a.stage ? ` · ${a.stage}` : ''}
+        </li>
+      {/each}
+    </ul>
+  {/if}
 
   {#if view.stages_error}
     <div class="part-error" data-testid="jk-stages-error">
@@ -424,6 +435,23 @@
   }
   .diag {
     margin-inline-start: auto;
+  }
+  .answered {
+    margin: 0;
+    padding: 2px 16px 6px;
+    list-style: none;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .answered li {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .answered strong {
+    color: var(--text);
+    font-weight: 500;
   }
   .num {
     font-weight: 600;

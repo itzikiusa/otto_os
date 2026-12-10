@@ -80,3 +80,18 @@ test('sent or cancelled clears it; a stale value of another shape is dropped', (
   resetInputDraftCacheForTests();
   assert.equal(loadDraft(key), null);
 });
+
+test('Extended Choice fields: checkboxes as multi_select, radio buttons with or without a default', () => {
+  const ecp: JenkinsInputParam[] = [
+    { name: 'farm', kind: 'multi_select', choices: ['prod-eu', 'prod-us'], default: [] },
+    { name: 'LANE', kind: 'radio', choices: ['blue', 'green'], default: 'green' },
+    { name: 'TIER', kind: 'radio', choices: ['s', 'l'] },
+  ];
+  // Nothing ticked / no radio default: nothing picked, as in Jenkins' form.
+  assert.deepEqual(initialValues(ecp), { farm: [], LANE: 'green', TIER: '' });
+  assert.deepEqual(payload(ecp, { farm: ['prod-us'], LANE: 'blue', TIER: '' }), { farm: ['prod-us'], LANE: 'blue', TIER: '' });
+  // A kept radio draft comes back.
+  const key = draftKey('c1', 'acme/farm', 3, 'Farm');
+  saveDraft(key, ecp, { farm: ['prod-eu'], LANE: 'blue', TIER: 'l' });
+  assert.deepEqual(initialValues(ecp, loadDraft(key)), { farm: ['prod-eu'], LANE: 'blue', TIER: 'l' });
+});
