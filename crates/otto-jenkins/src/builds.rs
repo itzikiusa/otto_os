@@ -299,7 +299,7 @@ fn s(v: &Value, k: &str) -> String {
         .to_string()
 }
 
-fn parse_detail(v: &Value) -> BuildDetail {
+pub(crate) fn parse_detail(v: &Value) -> BuildDetail {
     let actions = v
         .get("actions")
         .and_then(Value::as_array)

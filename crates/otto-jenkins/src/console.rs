@@ -796,7 +796,7 @@ async fn build(
         ctx.as_ref(),
         &user,
         "build",
-        &id,
+        &ctl.id,
         json!({ "job": req.job, "parameters": shown, "queue_id": t.queue_id }),
     )
     .await;
@@ -837,7 +837,7 @@ async fn abort(
         ctx.as_ref(),
         &user,
         "abort",
-        &id,
+        &ctl.id,
         json!({ "job": req.job, "number": req.number }),
     )
     .await;
@@ -857,7 +857,7 @@ async fn rebuild(
         ctx.as_ref(),
         &user,
         "rebuild",
-        &id,
+        &ctl.id,
         json!({ "job": req.job, "number": req.number, "queue_id": t.queue_id }),
     )
     .await;

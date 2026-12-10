@@ -39,8 +39,8 @@ impl SecretStore for MemSecrets {
 }
 
 #[derive(Clone)]
-struct Ctx {
-    pool: DbPool,
+pub(crate) struct Ctx {
+    pub(crate) pool: DbPool,
     secrets: Arc<dyn SecretStore>,
 }
 
@@ -55,12 +55,12 @@ impl JenkinsCtx for Ctx {
 
 /// A stand-in controller: answers each request with `reply(request line)`
 /// (a whole raw HTTP response) and records the request lines.
-struct Fake {
-    port: u16,
-    seen: Arc<Mutex<Vec<String>>>,
+pub(crate) struct Fake {
+    pub(crate) port: u16,
+    pub(crate) seen: Arc<Mutex<Vec<String>>>,
 }
 
-async fn fake(reply: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Fake {
+pub(crate) async fn fake(reply: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Fake {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -90,7 +90,7 @@ async fn fake(reply: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Fake {
     Fake { port, seen }
 }
 
-fn http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+pub(crate) fn http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
     let mut out = format!(
         "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -103,7 +103,7 @@ fn http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
 /// Otto's routes for one person (`x-agent` makes the request an agent
 /// session's), served on loopback; returns its base URL and a controller
 /// pointing at `jenkins`.
-async fn otto(jenkins: u16) -> (String, String, Ctx) {
+pub(crate) async fn otto(jenkins: u16) -> (String, String, Ctx) {
     let pool = otto_state::db::test_pool().await;
     let user = User {
         id: "u1".into(),

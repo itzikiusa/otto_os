@@ -738,7 +738,7 @@ async fn run(
         ctx.as_ref(),
         &user,
         "replay",
-        &id,
+        &ctl.id,
         json!({
             "job": req.job,
             "base": req.number,

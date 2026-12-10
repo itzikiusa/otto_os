@@ -1,0 +1,720 @@
+//! Build facts (design `otto-ci-redesign` §7): one SQLite row per
+//! controller / job / build number (migration 0266) holding what the History
+//! tab, the build picker, the Pinned group and Find builds show — result,
+//! times, display name, version, branch, commit, parameters, who started it
+//! and, once asked for, the stage ticks.
+//!
+//! A finished build never changes, so it is fetched once. A refresh asks
+//! Jenkins for the job's newest build number (one request) and reads only
+//! what is newer than the cache, plus the builds the cache still has as
+//! running. A job refreshed in the last [`FRESH_FOR`] is not asked again.
+//! Refreshes run when a job is opened, for pinned jobs on the page's status
+//! tick (`pins.rs`) and in the "search all jobs" fill (`search.rs`).
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use futures_util::{stream, StreamExt};
+use otto_core::{Error, Id, Result};
+use otto_state::convert::{dberr, fmt, ts};
+use otto_state::DbPool;
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::Row;
+
+use crate::builds::{self, BuildParam};
+use crate::client::{job_path, JResult, JenkinsClient, JenkinsError};
+
+/// Reads `1.02.03` from `#12 - release/1.02.03 [abc1234] by someone` and
+/// from an image tag `1.02.03-12-abc1234` (JS-compatible syntax: the page
+/// shows and tests it too).
+pub const DEFAULT_VERSION_PATTERN: &str =
+    r"(?:^|[^0-9A-Za-z.])v?(?<version>\d+(?:\.\d+){1,3})(?:[^0-9.]|$)";
+/// Longest pattern a controller may store.
+const MAX_PATTERN: usize = 1024;
+/// A job refreshed this recently is answered from the cache.
+pub const FRESH_FOR: Duration = Duration::from_secs(15);
+/// Builds read per page (and the size of the summary window).
+pub const PAGE: usize = 30;
+/// Newer builds read in one refresh at most; a bigger gap starts the job's
+/// cache over.
+const MAX_GAP: u64 = 100;
+/// Requests in flight at once for stage ticks, pins and the fill.
+pub const PARALLEL: usize = 4;
+/// Description bytes kept.
+const MAX_DESCRIPTION: usize = 2048;
+const FIELDS: &str = "number,result,building,timestamp,duration,displayName,description,\
+    actions[_class,parameters[_class,name,value],causes[shortDescription,userId,userName],\
+    lastBuiltRevision[SHA1,branch[name]]]";
+
+/// A compiled version pattern.
+pub struct VersionPattern(Regex);
+
+impl VersionPattern {
+    /// `None` = the default. 400 for a pattern that does not compile or is
+    /// over 1 KiB (the regex crate runs in linear time, so no pattern can hang).
+    pub fn new(pattern: Option<&str>) -> Result<Self> {
+        let p = pattern.unwrap_or(DEFAULT_VERSION_PATTERN);
+        if p.len() > MAX_PATTERN {
+            return Err(Error::Invalid("The version pattern is over 1 KiB.".into()));
+        }
+        RegexBuilder::new(p)
+            .size_limit(1 << 20)
+            .build()
+            .map(Self)
+            .map_err(|e| Error::Invalid(format!("The version pattern is not a valid regex: {e}")))
+    }
+
+    /// The group `version`, else the first group, else the whole match.
+    pub fn find(&self, text: &str) -> Option<String> {
+        let c = self.0.captures(text)?;
+        c.name("version")
+            .or_else(|| c.get(1))
+            .or_else(|| c.get(0))
+            .map(|m| m.as_str().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// The display name, then the description, then each parameter value.
+    pub fn version_of(
+        &self,
+        display: &str,
+        description: Option<&str>,
+        params: &[BuildParam],
+    ) -> Option<String> {
+        self.find(display)
+            .or_else(|| description.and_then(|d| self.find(d)))
+            .or_else(|| {
+                params
+                    .iter()
+                    .filter_map(|p| p.value.as_ref())
+                    .find_map(|v| self.find(&value_text(v)))
+            })
+    }
+}
+
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// One tick of the History row: a top-level stage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageTick {
+    pub name: String,
+    pub status: String,
+    pub duration_ms: i64,
+}
+
+/// One cached build (`JenkinsBuildFacts`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BuildFacts {
+    pub controller_id: Id,
+    pub job: String,
+    pub number: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    pub building: bool,
+    pub timestamp: i64,
+    pub duration_ms: i64,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    pub parameters: Vec<BuildParam>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stages: Option<Vec<StageTick>>,
+}
+
+/// A 7–40 hex `[sha]` in a display name.
+fn bracketed_sha(s: &str) -> Option<String> {
+    s.split('[').skip(1).find_map(|part| {
+        let inner = part.split(']').next()?;
+        (part.contains(']')
+            && (7..=40).contains(&inner.len())
+            && inner.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| inner.to_ascii_lowercase())
+    })
+}
+
+/// A build as Jenkins' API answered it (`FIELDS`) → its facts: values
+/// redacted, version read with `pattern`.
+pub fn parse(controller_id: &str, job: &str, v: &Value, pattern: &VersionPattern) -> BuildFacts {
+    let d = builds::parse_detail(v);
+    let parameters: Vec<BuildParam> = d
+        .parameters
+        .into_iter()
+        .map(|mut p| {
+            if let Some(Value::String(s)) = &mut p.value {
+                *s = otto_core::redact::redact_data_text(s).value;
+            }
+            p
+        })
+        .collect();
+    let causes = v
+        .get("actions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.get("causes").and_then(Value::as_array))
+        .flatten();
+    let str_of = |c: &Value, k: &str| {
+        c.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let mut started_by = None;
+    let mut first = None;
+    for c in causes {
+        if let Some(who) = str_of(c, "userName").or_else(|| str_of(c, "userId")) {
+            started_by = Some(who);
+            break;
+        }
+        first = first.or_else(|| str_of(c, "shortDescription"));
+    }
+    let description = v
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            let mut end = s.len().min(MAX_DESCRIPTION);
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            otto_core::redact::redact_data_text(&s[..end]).value
+        });
+    let version = pattern.version_of(&d.display_name, description.as_deref(), &parameters);
+    BuildFacts {
+        controller_id: controller_id.into(),
+        job: job.into(),
+        number: d.summary.number,
+        result: d.summary.result,
+        building: d.summary.building,
+        timestamp: d.summary.timestamp,
+        duration_ms: d.summary.duration_ms,
+        commit: d.revision.or_else(|| bracketed_sha(&d.display_name)),
+        branch: d.branch,
+        display_name: d.display_name,
+        description,
+        version,
+        parameters,
+        started_by: started_by.or(first),
+        stages: None,
+    }
+}
+
+/// `SELECT <every column> FROM jenkins_build_facts <rest>` (sqlx takes static SQL only).
+macro_rules! select_facts {
+    ($rest:literal) => {
+        concat!(
+            "SELECT controller_id, job, number, result, building, timestamp, duration_ms, display_name, \
+             description, version, branch, commit_sha, parameters, started_by, stages FROM jenkins_build_facts ",
+            $rest
+        )
+    };
+}
+
+pub(crate) fn from_row(r: &sqlx::sqlite::SqliteRow) -> BuildFacts {
+    let json = |col: &str| r.get::<Option<String>, _>(col);
+    BuildFacts {
+        controller_id: r.get("controller_id"),
+        job: r.get("job"),
+        number: r.get::<i64, _>("number") as u64,
+        result: r.get("result"),
+        building: r.get::<i64, _>("building") != 0,
+        timestamp: r.get("timestamp"),
+        duration_ms: r.get("duration_ms"),
+        display_name: r.get("display_name"),
+        description: r.get("description"),
+        version: r.get("version"),
+        branch: r.get("branch"),
+        commit: r.get("commit_sha"),
+        parameters: json("parameters")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+        started_by: r.get("started_by"),
+        stages: json("stages").and_then(|s| serde_json::from_str(&s).ok()),
+    }
+}
+
+/// Insert or replace a build's facts; stored stage ticks are kept.
+pub async fn upsert(pool: &DbPool, f: &BuildFacts) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO jenkins_build_facts (controller_id, job, number, result, building, timestamp, duration_ms, \
+         display_name, description, version, branch, commit_sha, parameters, started_by, fetched_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+         ON CONFLICT(controller_id, job, number) DO UPDATE SET result = excluded.result, \
+         building = excluded.building, timestamp = excluded.timestamp, duration_ms = excluded.duration_ms, \
+         display_name = excluded.display_name, description = excluded.description, version = excluded.version, \
+         branch = excluded.branch, commit_sha = excluded.commit_sha, parameters = excluded.parameters, \
+         started_by = excluded.started_by, fetched_at = excluded.fetched_at",
+    )
+    .bind(&f.controller_id)
+    .bind(&f.job)
+    .bind(f.number as i64)
+    .bind(&f.result)
+    .bind(f.building as i64)
+    .bind(f.timestamp)
+    .bind(f.duration_ms)
+    .bind(&f.display_name)
+    .bind(&f.description)
+    .bind(&f.version)
+    .bind(&f.branch)
+    .bind(&f.commit)
+    .bind(serde_json::to_string(&f.parameters).unwrap_or_else(|_| "[]".into()))
+    .bind(&f.started_by)
+    .bind(fmt(Utc::now()))
+    .execute(pool)
+    .await
+    .map_err(dberr("store jenkins build facts"))?;
+    Ok(())
+}
+
+/// The job's cached builds, newest first.
+pub async fn job_rows(pool: &DbPool, controller_id: &str, job: &str) -> Result<Vec<BuildFacts>> {
+    let rows = sqlx::query(select_facts!(
+        "WHERE controller_id = ? AND job = ? ORDER BY number DESC"
+    ))
+    .bind(controller_id)
+    .bind(job)
+    .fetch_all(pool)
+    .await
+    .map_err(dberr("read jenkins build facts"))?;
+    Ok(rows.iter().map(from_row).collect())
+}
+
+/// The job's newest cached build.
+pub async fn newest(pool: &DbPool, controller_id: &str, job: &str) -> Result<Option<BuildFacts>> {
+    let row = sqlx::query(select_facts!(
+        "WHERE controller_id = ? AND job = ? ORDER BY number DESC LIMIT 1"
+    ))
+    .bind(controller_id)
+    .bind(job)
+    .fetch_optional(pool)
+    .await
+    .map_err(dberr("read jenkins build facts"))?;
+    Ok(row.as_ref().map(from_row))
+}
+
+/// `(refreshed_at, oldest_reached)` of a job.
+async fn job_state(
+    pool: &DbPool,
+    controller_id: &str,
+    job: &str,
+) -> Result<(Option<DateTime<Utc>>, bool)> {
+    let row = sqlx::query("SELECT refreshed_at, oldest_reached FROM jenkins_job_facts WHERE controller_id = ? AND job = ?")
+        .bind(controller_id)
+        .bind(job)
+        .fetch_optional(pool)
+        .await
+        .map_err(dberr("read jenkins job facts"))?;
+    Ok(match row {
+        Some(r) => (
+            r.get::<Option<String>, _>("refreshed_at")
+                .and_then(|s| ts(&s).ok()),
+            r.get::<i64, _>("oldest_reached") != 0,
+        ),
+        None => (None, false),
+    })
+}
+
+async fn set_job_state(
+    pool: &DbPool,
+    controller_id: &str,
+    job: &str,
+    refreshed: bool,
+    oldest_reached: Option<bool>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO jenkins_job_facts (controller_id, job, refreshed_at, oldest_reached) VALUES (?1, ?2, ?3, COALESCE(?4, 0)) \
+         ON CONFLICT(controller_id, job) DO UPDATE SET \
+         refreshed_at = COALESCE(?3, jenkins_job_facts.refreshed_at), \
+         oldest_reached = COALESCE(?4, jenkins_job_facts.oldest_reached)",
+    )
+    .bind(controller_id)
+    .bind(job)
+    .bind(refreshed.then(|| fmt(Utc::now())))
+    .bind(oldest_reached.map(i64::from))
+    .execute(pool)
+    .await
+    .map_err(dberr("store jenkins job facts"))?;
+    Ok(())
+}
+
+/// The job's builds at positions `from..to` of Jenkins' newest-first list.
+async fn fetch_page(c: &JenkinsClient, job: &str, from: usize, to: usize) -> JResult<Vec<Value>> {
+    let v: Value = c
+        .get_json(&format!(
+            "{}api/json?tree=allBuilds[{FIELDS}]{{{from},{to}}}",
+            job_path(job)
+        ))
+        .await?;
+    Ok(v.get("allBuilds")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// What a refresh read.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Refreshed {
+    /// Builds written (new ones and ones that were running).
+    pub builds: usize,
+    /// `false`: the job was fresh and Jenkins was not asked.
+    pub asked: bool,
+}
+
+/// Bring a job's newest builds into the cache (see the module comment).
+/// `newest`: the job's newest build number when the caller already knows
+/// it (the fill reads it from the job tree), which saves a request.
+pub async fn refresh(
+    pool: &DbPool,
+    c: &JenkinsClient,
+    controller_id: &str,
+    pattern: &VersionPattern,
+    job: &str,
+    newest: Option<Option<u64>>,
+    force: bool,
+) -> Result<Refreshed> {
+    let (refreshed_at, _) = job_state(pool, controller_id, job).await?;
+    let fresh =
+        refreshed_at.is_some_and(|t| (Utc::now() - t).to_std().is_ok_and(|age| age < FRESH_FOR));
+    if fresh && !force {
+        return Ok(Refreshed::default());
+    }
+    let newest = match newest {
+        Some(n) => n,
+        None => {
+            let v: Value = c
+                .get_json(&format!("{}api/json?tree=lastBuild[number]", job_path(job)))
+                .await
+                .map_err(Error::from)?;
+            v.pointer("/lastBuild/number").and_then(Value::as_u64)
+        }
+    };
+    let mut cached = job_rows(pool, controller_id, job).await?;
+    let max_cached = cached.first().map_or(0, |f| f.number);
+    let mut written = HashSet::new();
+    if let Some(newest) = newest.filter(|n| *n > max_cached) {
+        let gap = newest - max_cached;
+        let count = if max_cached == 0 {
+            PAGE as u64
+        } else {
+            gap.min(MAX_GAP)
+        };
+        if max_cached > 0 && gap > MAX_GAP {
+            // Too far behind to join up: start this job's cache over.
+            forget_job(pool, controller_id, job).await?;
+            cached.clear();
+        }
+        let page = fetch_page(c, job, 0, count as usize)
+            .await
+            .map_err(Error::from)?;
+        for v in &page {
+            let f = parse(controller_id, job, v, pattern);
+            upsert(pool, &f).await?;
+            written.insert(f.number);
+        }
+        if max_cached == 0 || gap > MAX_GAP {
+            set_job_state(
+                pool,
+                controller_id,
+                job,
+                false,
+                Some(page.len() < count as usize),
+            )
+            .await?;
+        }
+    }
+    let running: Vec<u64> = cached
+        .iter()
+        .filter(|f| f.building && !written.contains(&f.number))
+        .map(|f| f.number)
+        .collect();
+    for n in running {
+        match c
+            .get_json::<Value>(&format!("{}{n}/api/json?tree={FIELDS}", job_path(job)))
+            .await
+        {
+            Ok(v) => upsert(pool, &parse(controller_id, job, &v, pattern)).await?,
+            Err(JenkinsError::NotFound(_)) => delete_build(pool, controller_id, job, n).await?,
+            Err(e) => return Err(e.into()),
+        }
+        written.insert(n);
+    }
+    set_job_state(pool, controller_id, job, true, None).await?;
+    Ok(Refreshed {
+        builds: written.len(),
+        asked: true,
+    })
+}
+
+/// Read the next older page of a job (past the `cached` builds it holds)
+/// when Jenkins may have one; marks the job complete when Jenkins ran out.
+pub async fn fetch_older(
+    pool: &DbPool,
+    c: &JenkinsClient,
+    controller_id: &str,
+    pattern: &VersionPattern,
+    job: &str,
+    cached: usize,
+    want: usize,
+) -> Result<usize> {
+    let want = want.clamp(1, MAX_GAP as usize);
+    let page = fetch_page(c, job, cached, cached + want)
+        .await
+        .map_err(Error::from)?;
+    for v in &page {
+        upsert(pool, &parse(controller_id, job, v, pattern)).await?;
+    }
+    if page.len() < want {
+        set_job_state(pool, controller_id, job, false, Some(true)).await?;
+    }
+    Ok(page.len())
+}
+
+/// Jenkins may have older builds of the job than the cache holds.
+pub async fn more_in_jenkins(pool: &DbPool, controller_id: &str, job: &str) -> Result<bool> {
+    Ok(!job_state(pool, controller_id, job).await?.1)
+}
+
+async fn delete_build(pool: &DbPool, controller_id: &str, job: &str, number: u64) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM jenkins_build_facts WHERE controller_id = ? AND job = ? AND number = ?",
+    )
+    .bind(controller_id)
+    .bind(job)
+    .bind(number as i64)
+    .execute(pool)
+    .await
+    .map_err(dberr("delete jenkins build facts"))?;
+    Ok(())
+}
+
+async fn forget_job(pool: &DbPool, controller_id: &str, job: &str) -> Result<()> {
+    sqlx::query("DELETE FROM jenkins_build_facts WHERE controller_id = ? AND job = ?")
+        .bind(controller_id)
+        .bind(job)
+        .execute(pool)
+        .await
+        .map_err(dberr("delete jenkins build facts"))?;
+    Ok(())
+}
+
+/// The top-level stages of a build as ticks.
+async fn ticks(c: &JenkinsClient, job: &str, number: u64) -> JResult<Vec<StageTick>> {
+    Ok(builds::stages(c, job, number)
+        .await?
+        .stages
+        .into_iter()
+        .map(|s| StageTick {
+            name: s.name,
+            status: s.status,
+            duration_ms: s.duration_ms,
+        })
+        .collect())
+}
+
+/// Give `rows` that have none their stage ticks, [`PARALLEL`] at a time;
+/// a finished build's are stored. A build whose stage list fails keeps none.
+pub async fn fill_ticks(
+    pool: &DbPool,
+    c: &JenkinsClient,
+    rows: &mut [&mut BuildFacts],
+) -> Result<()> {
+    let wanted: Vec<(String, u64)> = rows
+        .iter()
+        .filter(|f| f.stages.is_none())
+        .map(|f| (f.job.clone(), f.number))
+        .collect();
+    let got: HashMap<u64, Vec<StageTick>> = stream::iter(wanted)
+        .map(|(job, n)| async move { (n, ticks(c, &job, n).await) })
+        .buffer_unordered(PARALLEL)
+        .filter_map(|(n, r)| async move { r.ok().map(|t| (n, t)) })
+        .collect()
+        .await;
+    for f in rows.iter_mut() {
+        if let Some(t) = got.get(&f.number) {
+            if !f.building {
+                sqlx::query("UPDATE jenkins_build_facts SET stages = ? WHERE controller_id = ? AND job = ? AND number = ?")
+                    .bind(serde_json::to_string(t).unwrap_or_default())
+                    .bind(&f.controller_id)
+                    .bind(&f.job)
+                    .bind(f.number as i64)
+                    .execute(pool)
+                    .await
+                    .map_err(dberr("store jenkins stage ticks"))?;
+            }
+            f.stages = Some(t.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Re-read the version of every cached build of a controller after its
+/// pattern changed.
+pub async fn reread_versions(
+    pool: &DbPool,
+    controller_id: &str,
+    pattern: Option<&str>,
+) -> Result<()> {
+    let pattern = VersionPattern::new(pattern)?;
+    let rows = sqlx::query(select_facts!("WHERE controller_id = ?"))
+        .bind(controller_id)
+        .fetch_all(pool)
+        .await
+        .map_err(dberr("read jenkins build facts"))?;
+    let mut tx = pool.begin().await.map_err(dberr("begin"))?;
+    for f in rows.iter().map(from_row) {
+        let v = pattern.version_of(&f.display_name, f.description.as_deref(), &f.parameters);
+        if v != f.version {
+            sqlx::query("UPDATE jenkins_build_facts SET version = ? WHERE controller_id = ? AND job = ? AND number = ?")
+                .bind(&v)
+                .bind(controller_id)
+                .bind(&f.job)
+                .bind(f.number as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("store jenkins build version"))?;
+        }
+    }
+    tx.commit().await.map_err(dberr("commit"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn v(p: Option<&str>, s: &str) -> Option<String> {
+        VersionPattern::new(p).unwrap().find(s)
+    }
+
+    #[test]
+    fn the_default_pattern_reads_display_names_and_image_tags() {
+        let cases = [
+            (
+                "#12 - release/1.02.03 [abc1234] by someone",
+                Some("1.02.03"),
+            ),
+            ("1.02.03-12-abc1234", Some("1.02.03")),
+            (
+                "registry.example.com/shop:1.02.03-12-abc1234",
+                Some("1.02.03"),
+            ),
+            ("#7 - v2.4 hotfix", Some("2.4")),
+            ("svc-gateway 10.0.1.2", Some("10.0.1.2")),
+            (
+                "#334 - release/6.00.10 [732a624] by A. Person",
+                Some("6.00.10"),
+            ),
+            ("release-2026.12.10", Some("2026.12.10")),
+            ("#12", None),
+            ("#12 - main [abc1234] by someone", None),
+            ("build1.2.3", None),
+            ("1.2.3.4.5", None),
+            ("", None),
+        ];
+        for (name, want) in cases {
+            assert_eq!(v(None, name).as_deref(), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_custom_pattern_uses_its_group_or_the_whole_match() {
+        assert_eq!(
+            v(Some(r"tag=(\S+)"), "deploy tag=shop-42 ok").as_deref(),
+            Some("shop-42")
+        );
+        assert_eq!(v(Some(r"r(?<version>\d+)"), "r17").as_deref(), Some("17"));
+        assert_eq!(
+            v(Some(r"\d{4}-\d\d"), "built 2026-12").as_deref(),
+            Some("2026-12")
+        );
+        assert!(VersionPattern::new(Some("(unclosed")).is_err());
+        assert!(VersionPattern::new(Some(&"a".repeat(2000))).is_err());
+    }
+
+    #[test]
+    fn a_version_comes_from_the_name_then_description_then_parameters() {
+        let p = VersionPattern::new(None).unwrap();
+        let params = vec![BuildParam {
+            name: "IMAGE_TAG".into(),
+            value: Some(json!("3.1.4-9-deadbee")),
+            secret: false,
+        }];
+        assert_eq!(p.version_of("#9", None, &params).as_deref(), Some("3.1.4"));
+        assert_eq!(
+            p.version_of("#9", Some("shipped 2.0.0"), &params)
+                .as_deref(),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            p.version_of("#9 - 1.0.0", Some("2.0.0"), &params)
+                .as_deref(),
+            Some("1.0.0")
+        );
+        assert_eq!(p.version_of("#9", None, &[]), None);
+    }
+
+    #[test]
+    fn a_build_parses_into_redacted_facts() {
+        let gh = "ghp_1234567890abcdef1234567890abcdef1234";
+        let raw = json!({
+            "number": 12, "result": "SUCCESS", "building": false, "timestamp": 5, "duration": 60000,
+            "displayName": "#12 - release/1.02.03 [abc1234] by someone", "description": "",
+            "actions": [
+                {"_class": "hudson.model.CauseAction", "causes": [
+                    {"shortDescription": "Started by user A. Person", "userId": "aperson", "userName": "A. Person"}]},
+                {"_class": "hudson.model.ParametersAction", "parameters": [
+                    {"_class": "hudson.model.StringParameterValue", "name": "TOKEN_ECHO", "value": gh},
+                    {"_class": "hudson.model.PasswordParameterValue", "name": "PASS"}]}
+            ]
+        });
+        let f = parse("c1", "shop/api", &raw, &VersionPattern::new(None).unwrap());
+        assert_eq!(f.version.as_deref(), Some("1.02.03"));
+        assert_eq!(
+            f.commit.as_deref(),
+            Some("abc1234"),
+            "from the display name"
+        );
+        assert_eq!(f.started_by.as_deref(), Some("A. Person"));
+        assert_eq!(f.description, None);
+        assert!(!serde_json::to_string(&f).unwrap().contains(gh));
+        assert!(f.parameters[1].secret && f.parameters[1].value.is_none());
+        // A timer build: the cause text; a checkout wins over the display name.
+        let raw = json!({"number": 3, "building": true, "displayName": "#3 [abcdef0]",
+            "actions": [{"causes": [{"shortDescription": "Started by timer"}]},
+                        {"lastBuiltRevision": {"SHA1": "0123456789abcdef", "branch": [{"name": "origin/main"}]}}]});
+        let f = parse("c1", "j", &raw, &VersionPattern::new(None).unwrap());
+        assert_eq!(f.started_by.as_deref(), Some("Started by timer"));
+        assert_eq!(f.commit.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(f.branch.as_deref(), Some("origin/main"));
+        assert_eq!(f.result, None);
+    }
+
+    #[test]
+    fn a_bracketed_sha_must_be_hex_of_sha_length() {
+        assert_eq!(bracketed_sha("#1 [abc1234]").as_deref(), Some("abc1234"));
+        assert_eq!(
+            bracketed_sha("#1 [ABC1234DEF]").as_deref(),
+            Some("abc1234def")
+        );
+        assert_eq!(bracketed_sha("#1 [abc12]"), None);
+        assert_eq!(bracketed_sha("#1 [release]"), None);
+        assert_eq!(bracketed_sha("#1 [abc1234"), None);
+    }
+}

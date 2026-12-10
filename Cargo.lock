@@ -4676,9 +4676,11 @@ version = "0.7.0"
 dependencies = [
  "axum",
  "chrono",
+ "futures-util",
  "otto-core",
  "otto-netguard",
  "otto-state",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
