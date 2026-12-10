@@ -491,6 +491,31 @@ or built-in `otto-node-cdp` (`node --inspect-brk=0` CDP), `codelldb` /
 `lldb-dap` or built-in `otto-lldb-dap` (`/usr/bin/lldb` for Rust, Zig, and C/C++ / Unreal, with Zig, C++ STL, and Unreal LLDB pretty-printers, PID/process-name attach, post-mortem core-dump loading, `POST /ide/debug/sessions/{id}/set-variable`, and Zig panic / C++ `__cxa_throw` exception breakpoints), and
 `otto-sh-dap` (`DEBUG` trap for Bash/Zsh), plus a deterministic mock adapter.
 
+**Several debug sessions at once** (as in JetBrains). Debug a second target —
+another run configuration, test or program, from any project folder of the
+window, in any language (two Go services and an Angular app, say) — and the first
+keeps running. Only a second run of the *same* launch (same run configuration, or
+same program and test) asks "Stop and debug again". Each session has its own
+threads, frames, variables, watch values (the watch expressions are shared and
+evaluated in the shown session), REPL lines and console. With two or more, a row
+of chips under the debugger toolbar lists them: name (the run configuration's, else
+the program or test) · language · state (`starting`, `running`, `paused`,
+`exited`). Click a chip to show that session — the toolbar, the phone's touch
+debug bar, ⌃/F-key shortcuts and the editor's paused line all follow the shown
+session; right-click it for Restart, Stop or Close (an exited one). ⋯ has **Stop
+all debug sessions** and, on an exited session, **Close this session**. When a
+session stops at a breakpoint and no other session is paused, it is shown; when
+another one is already paused it is only marked (an orange outline) so the view
+is not taken away. Breakpoints are shared: every live session gets them, and the
+daemon sends each adapter only those in its own language's files (a `.ts` one
+never reaches Delve), so a breakpoint is shown verified once any session bound it.
+The shown session is kept per project across page, window and project switches, a
+reload and a restart (re-attached when the debugger opens); each session's
+selected thread and frame are the daemon's. One person can have 8 live sessions:
+a ninth start says "8 debug sessions are already running: stop one to start
+another". An agent debugging through the IDE drives its own session even while
+you look at another.
+
 **Attach to process…** (the launch-target menu's footer, the phone ⋯ › Run
 target, or ⌘K; offered to the root user on a local project only) debugs a
 program that is already running. Pick the debugger (Go, Python, Java/Kotlin over
