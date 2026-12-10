@@ -14,6 +14,7 @@
   import { confirmer } from '../../../lib/confirm.svelte';
   import { openExternal } from '../../../lib/external';
   import { toastError } from '../../../lib/toastError';
+  import { toasts } from '../../../lib/toast.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import type { JenkinsLogStage, JenkinsStage } from '../../../lib/api/types';
   import { formatBytes, streamArtifactDownload } from './artifactDownload';
@@ -289,7 +290,14 @@
     // Opening a row keeps it where it is: the anchor is its own row.
     if (i >= 0) target = null;
   }
+  // Every row of a 1 M-line log open at once makes each frame rebuild a million
+  // rows (measured: 150 ms frames, 680 MB heap on 104 MB): past this, stage by stage.
+  const EXPAND_ALL_MAX_LINES = 100_000;
   function expandAll(open: boolean): void {
+    if (open && (outline?.lines ?? 0) > EXPAND_ALL_MAX_LINES) {
+      toasts.info('This log is too long to open everything at once', `${outline!.lines.toLocaleString()} lines: open the stages you need, or use Find, Filter or Raw.`);
+      return;
+    }
     patch(foldAll(open));
   }
 

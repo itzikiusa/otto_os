@@ -469,11 +469,12 @@
   .lr :global(.tok-kw) { color: var(--syn-keyword); }
   /* Phone (design §3 "Phone"): stage and block rows are tap targets. */
   @media (pointer: coarse), (max-width: 640px) {
+    /* A finger's row (design §3: 44 px; BuildLog estimates rows at 44 on a phone). */
     .stage,
     .block,
     .fold,
     .ctx {
-      min-height: var(--hit-min);
+      min-height: 44px;
     }
     .lr {
       --log-indent: 12px;
