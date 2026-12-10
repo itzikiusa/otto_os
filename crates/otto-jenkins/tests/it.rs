@@ -3,6 +3,8 @@
 
 #[path = "catalog_live.rs"]
 mod catalog_live;
+#[path = "inputs.rs"]
+mod inputs;
 #[path = "routes.rs"]
 mod routes;
 #[path = "sandbox.rs"]

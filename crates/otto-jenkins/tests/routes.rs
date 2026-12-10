@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Default)]
-struct MemSecrets(Mutex<HashMap<String, String>>);
+pub(crate) struct MemSecrets(Mutex<HashMap<String, String>>);
 
 impl SecretStore for MemSecrets {
     fn put(&self, key: &str, value: &str) -> otto_core::Result<()> {
@@ -39,8 +39,8 @@ impl SecretStore for MemSecrets {
 }
 
 #[derive(Clone)]
-struct Ctx {
-    pool: DbPool,
+pub(crate) struct Ctx {
+    pub(crate) pool: DbPool,
     secrets: Arc<dyn SecretStore>,
 }
 
@@ -103,7 +103,7 @@ fn http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
 /// Otto's routes for one person (`x-agent` makes the request an agent
 /// session's), served on loopback; returns its base URL and a controller
 /// pointing at `jenkins`.
-async fn otto(jenkins: u16) -> (String, String, Ctx) {
+pub(crate) async fn otto(jenkins: u16) -> (String, String, Ctx) {
     let pool = otto_state::db::test_pool().await;
     let user = User {
         id: "u1".into(),

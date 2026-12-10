@@ -18,6 +18,7 @@ pub mod controllers;
 pub mod diagnose;
 pub mod dsl;
 pub mod http;
+pub mod inputs;
 pub mod jobs;
 pub mod lsp;
 pub mod nodes;
