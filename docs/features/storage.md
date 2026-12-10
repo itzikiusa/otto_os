@@ -26,7 +26,7 @@ the next refresh or clean-up:
 |---|---|
 | State database | Code reviews, Thread Flows, Run history, Self-improvement, Vault index, Memories, Activity trail, Audit & event logs, CI/CD build history, Other tables |
 | Usage data | Usage history, Kubernetes monitoring, Telemetry, Usage store files |
-| Files | Database snapshots, Caches, Logs, Toolchains & SDKs, Tools & binaries, Design assets, Provider accounts, Updates, CI/CD deploy repositories, Other files |
+| Files | Database snapshots, Caches, Logs, Toolchains & SDKs, Tools & binaries, Design assets, Provider accounts, Updates, CI/CD deploy repositories, CI/CD build logs, Other files |
 
 Every table and folder is counted once. What no category claims lands in the
 group's "other" category, whose details list its largest pieces.
@@ -50,6 +50,7 @@ removes what the selection finds.
 | Caches | Build outputs, downloads and scratch folders. |
 | Logs | Log files not written to within the window. |
 | CI/CD deploy repositories | The Environments tab's git copy of a deploy repository not read within the window (fetched again on the next read). |
+| CI/CD build logs | A Jenkins console (and its parsed outline) in `<data_dir>/jenkins-logs` not read within the window (read from Jenkins again when next opened). |
 
 A ClickHouse partition goes only when its newest row is older than the window;
 a folder or file only when nothing inside it changed within the window. After

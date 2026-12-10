@@ -289,6 +289,16 @@ pub const CATEGORIES: &[Category] = &[
         clean: Clean::OldEntries,
     },
     Category {
+        id: "ci-logs",
+        label: "CI/CD build logs",
+        group: "files",
+        hint: "Jenkins consoles the build page has read, with their parsed outlines (capped at 1 GB, oldest \
+               builds first). A log not read within the window is removed and read from Jenkins again when \
+               it is next opened.",
+        sources: &[Source::Paths(&[otto_jenkins::joblog::cache::DIR])],
+        clean: Clean::OldEntries,
+    },
+    Category {
         id: "files-other",
         label: "Other files",
         group: "files",
