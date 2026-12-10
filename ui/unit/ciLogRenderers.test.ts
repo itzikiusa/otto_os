@@ -14,7 +14,7 @@ import { appLog, fields, levelTone, QUIET_RUN } from '../src/modules/ci/jenkins/
 import { git, group, input, k8s } from '../src/modules/ci/jenkins/log/blocks/misc.ts';
 import { loopRows } from '../src/modules/ci/jenkins/log/blocks/loop.ts';
 
-const blk = (kind: JenkinsLogBlock['kind'], lines: [number, number], status: JenkinsLogBlock['status'] = 'ok'): JenkinsLogBlock => ({ id: 1, stage: 0, kind, title: kind, status, lines, errors: 0, warnings: 0 });
+const blk = (kind: JenkinsLogBlock['kind'], lines: [number, number], status: JenkinsLogBlock['status'] = 'ok'): JenkinsLogBlock => ({ id: 1, stage: 0, kind, title: kind, status, lines, bytes: [0, 0], errors: 0, warnings: 0 });
 const part = (kind: JenkinsLogPart['kind'], lines: [number, number], data?: Record<string, unknown>, title?: string): JenkinsLogPart => ({ kind, lines, data, title });
 const B = blk('shell', [0, 100]);
 

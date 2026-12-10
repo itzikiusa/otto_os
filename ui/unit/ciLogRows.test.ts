@@ -24,10 +24,10 @@ import {
 } from '../src/modules/ci/jenkins/log/logRows.ts';
 
 const stage = (id: number, name: string, lines: [number, number], status: JenkinsLogStage['status'] = 'success', parent = 0, depth = 1): JenkinsLogStage => ({
-  id, parent: id === 0 ? undefined : parent, depth: id === 0 ? 0 : depth, name, kind: id === 0 ? 'root' : 'stage', status, lines, blocks: 0, errors: 0, warnings: 0,
+  id, parent: id === 0 ? undefined : parent, depth: id === 0 ? 0 : depth, name, kind: id === 0 ? 'root' : 'stage', status, lines, bytes: [0, 0], blocks: 0, errors: 0, warnings: 0,
 });
 const block = (id: number, st: number, kind: JenkinsLogBlock['kind'], lines: [number, number], status: JenkinsLogBlock['status'] = 'ok'): JenkinsLogBlock => ({
-  id, stage: st, kind, title: `${kind} ${id}`, status, lines, errors: 0, warnings: 0,
+  id, stage: st, kind, title: `${kind} ${id}`, status, lines, bytes: [0, 0], errors: 0, warnings: 0,
 });
 
 /** setup (root) · Build (ok: sh, json) · Test (failed: sh failed, nested "Unit" running) · post (root). */
