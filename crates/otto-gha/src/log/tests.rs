@@ -116,6 +116,52 @@ fn steps_groups_errors_and_exit_codes() {
     assert!(o.finished);
 }
 
+/// Three post steps in one second each print "Post job cleanup."; container
+/// steps open with the runner's own first line (as on real hosted runners).
+#[test]
+fn post_steps_in_one_second_and_container_steps_each_get_their_lines() {
+    let log = "2026-01-02T03:04:05.1000000Z Current runner version: '2.320.0'
+2026-01-02T03:04:05.9000000Z ##[group]Checking docker version
+2026-01-02T03:04:05.9100000Z '1.54'
+2026-01-02T03:04:06.0000000Z ##[endgroup]
+2026-01-02T03:04:07.0000000Z ##[group]Run make
+2026-01-02T03:04:07.0100000Z ##[endgroup]
+2026-01-02T03:04:08.0000000Z ok
+2026-01-02T03:04:09.1000000Z Post job cleanup.
+2026-01-02T03:04:09.2000000Z Cache hit occurred on the primary key k, not saving cache.
+2026-01-02T03:04:09.3000000Z Post job cleanup.
+2026-01-02T03:04:09.4000000Z Post job cleanup.
+2026-01-02T03:04:09.5000000Z [command]/usr/bin/git version
+2026-01-02T03:04:09.6000000Z Stop and remove container: svc
+2026-01-02T03:04:10.0000000Z svc
+2026-01-02T03:04:10.1000000Z Cleaning up orphan processes
+";
+    let steps = vec![
+        step("Set up job", "05", "05", "success"),
+        step("Initialize containers", "05", "06", "success"),
+        step("Run make", "07", "08", "success"),
+        step("Post Cache deps", "09", "09", "success"),
+        step("Post Install Node", "09", "09", "success"),
+        step("Post Run actions/checkout@v4", "09", "09", "success"),
+        step("Stop containers", "09", "10", "success"),
+        step("Complete job", "10", "10", "success"),
+    ];
+    let o = parse_all(log.as_bytes(), steps, Some("success"));
+    assert_eq!(
+        stage_lines(&o),
+        vec![
+            ("Set up job".into(), [0, 1]),
+            ("Initialize containers".into(), [1, 4]),
+            ("Run make".into(), [4, 7]),
+            ("Post Cache deps".into(), [7, 9]),
+            ("Post Install Node".into(), [9, 10]),
+            ("Post Run actions/checkout@v4".into(), [10, 12]),
+            ("Stop containers".into(), [12, 14]),
+            ("Complete job".into(), [14, 15]),
+        ]
+    );
+}
+
 #[test]
 fn a_step_that_starts_in_the_second_the_last_one_ended_is_found_by_its_header() {
     let log = LOG.replace("03:04:08.0", "03:04:07.5");

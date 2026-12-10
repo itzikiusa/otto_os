@@ -84,6 +84,9 @@ impl StepInfo {
     fn opens_with(&self, t: &str) -> bool {
         (self.name.starts_with("Post ") && t.starts_with("Post job cleanup."))
             || (self.name == "Complete job" && t.starts_with("Cleaning up orphan processes"))
+            || (self.name == "Initialize containers"
+                && t.starts_with("##[group]Checking docker version"))
+            || (self.name == "Stop containers" && t.starts_with("Stop and remove container:"))
     }
 }
 
@@ -166,6 +169,9 @@ impl GhParser {
     /// next one (its `Run` header, or the runner's first line of a post step).
     fn advance(&mut self, ts: Option<i64>, t: &str) {
         let run_hdr = t.starts_with("##[group]Run ");
+        // A line opens one step at most: post steps in the same second all
+        // start with "Post job cleanup.".
+        let mut opened = false;
         while self.cur + 1 < self.steps.len() {
             let (cur, next) = (&self.steps[self.cur], &self.steps[self.cur + 1]);
             let next_started = match (ts, next.start) {
@@ -174,12 +180,13 @@ impl GhParser {
                 (Some(_), None) => false,
             };
             let cur_over = matches!((ts, cur.end), (Some(t), Some(e)) if sec(t) > sec(e));
-            let opens =
-                (run_hdr && (self.cur_run || !cur.has_run_header()) && next.has_run_header())
-                    || next.opens_with(t);
+            let opens = !opened
+                && ((run_hdr && (self.cur_run || !cur.has_run_header()) && next.has_run_header())
+                    || next.opens_with(t));
             if !(next_started && (cur_over || opens)) {
                 break;
             }
+            opened |= opens;
             self.cur += 1;
             self.cur_run = false;
             self.block = None;
