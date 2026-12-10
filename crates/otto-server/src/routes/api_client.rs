@@ -137,7 +137,7 @@ pub async fn scratch_api_home(
     let reach = reach(&ctx, &auth.effective_user, WorkspaceRole::Editor).await;
     let Some(home) = reach.unwrap_or_default().into_iter().next() else {
         return ApiError(Error::Conflict(
-            "add a workspace to use the API client: Scratch is shared by everyone, so it holds no              API items"
+            "add a workspace to use the API client: Scratch is shared by everyone, so it holds no API items"
                 .into(),
         ))
         .into_response();
