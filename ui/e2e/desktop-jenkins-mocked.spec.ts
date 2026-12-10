@@ -51,8 +51,9 @@ interface World {
 function tree(folder: string | null): unknown[] {
   if (folder === 'team/svc') return [job('team/svc/main', 'pipeline', { last_build: sum(4, 'SUCCESS', false, 90_000) }), job('team/svc/feature%2Fx', 'pipeline', { last_build: sum(2, 'SUCCESS', false, 80_000) })];
   if (folder === 'org/team') return [job('org/team/repo', 'multibranch', { children: [job('org/team/repo/main', 'pipeline', { last_build: sum(1, 'SUCCESS', false, 70_000) })] })];
+  if (folder === 'org/team/repo') return [job('org/team/repo/main', 'pipeline', { last_build: sum(1, 'SUCCESS', false, 70_000) })];
   // The default read: two levels (org/team's own jobs are not read).
-  return [
+  const root = [
     job('team', 'folder', { children: [
       job('team/app', 'pipeline', { last_build: sum(7, 'FAILURE', false, 1000) }),
       job('team/legacy', 'pipeline', { last_build: sum(2, 'SUCCESS', false, 50_000) }),
@@ -61,6 +62,10 @@ function tree(folder: string | null): unknown[] {
     ] }),
     job('org', 'folder', { children: [job('org/team', 'folder')] }),
   ];
+  // Like the daemon, a folder's read lists only that folder's jobs (their full
+  // names start with it) — never the root's, whatever folder is asked.
+  if (!folder) return root;
+  return (root.find((j) => j.full_name === folder) as { children?: unknown[] } | undefined)?.children ?? [];
 }
 
 function buildView(w: World, full: string, n: number): unknown {
