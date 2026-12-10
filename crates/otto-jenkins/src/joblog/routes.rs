@@ -172,6 +172,8 @@ pub struct Snap {
     pub complete: bool,
     /// Upstream has no log yet (a GitHub job that has not finished).
     pub pending: bool,
+    /// How soon asking again can show something new (a running build).
+    pub poll_after_ms: Option<u64>,
 }
 
 /// The person behind a request, when the router has one.
@@ -199,11 +201,16 @@ pub async fn snap(
     let root = root(ctx)?;
     let entry = cache::entry(&root, id, job, number).await?;
     let mut e = entry.lock().await;
-    if !e.complete && (step || e.fetched == 0) {
+    let mut paused = None;
+    if !e.complete {
         let c = controllers::client_for(ctx, &ctl).await?;
-        cache::sync(&mut e, &c, job, number, &root).await?;
+        paused = crate::builds::is_paused(&c, job, number).then_some(crate::builds::PAUSED_TTL);
+        if e.fetched == 0 || (step && e.due(paused)) {
+            cache::sync(&mut e, &c, job, number, &root).await?;
+        }
     }
     Ok(Snap {
+        poll_after_ms: (!e.complete).then(|| e.every(paused).as_millis() as u64),
         o: e.outline(),
         log: e.log.clone(),
         fetched: e.fetched,
@@ -267,6 +274,8 @@ pub struct OutlineView<'a> {
     stages: &'a [Stage],
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     log_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poll_after_ms: Option<u64>,
 }
 
 /// GET …/log/outline — the stages, and where the download stands.
@@ -292,6 +301,7 @@ pub async fn outline<S: LogSource + ?Sized>(
         first_error: o.first_error.and_then(|p| o.pos(p.line)),
         stages: &o.stages,
         log_pending: s.pending,
+        poll_after_ms: s.poll_after_ms,
     })
     .into_response())
 }

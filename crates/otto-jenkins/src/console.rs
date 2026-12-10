@@ -869,6 +869,7 @@ async fn abort(
         ))));
     }
     actions::abort(&c, &req.job, req.number).await?;
+    builds::forget(&c, &req.job, req.number);
     audit(
         ctx.as_ref(),
         &user,

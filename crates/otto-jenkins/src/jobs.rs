@@ -9,6 +9,8 @@
 //! Organization folders (`jenkins.branch.OrganizationFolder`) come from
 //! branch-api's source, not from a live controller.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::builds::{BuildSummary, RawBuild};
@@ -16,6 +18,14 @@ use crate::client::{job_path, JResult, JenkinsClient};
 
 /// Children read per level.
 pub const MAX_JOBS: usize = 500;
+/// How long a job tree answer is shared (a click back and forth, two windows).
+const TREE_TTL: Duration = Duration::from_secs(5);
+/// How long whether the user may build a job is kept: it costs the job's
+/// whole HTML page, and a permission rarely changes.
+const CAN_BUILD_TTL: Duration = Duration::from_secs(10 * 60);
+/// How long a job's parameter definitions are kept (they change when a
+/// build of a changed Jenkinsfile runs).
+const PARAMS_TTL: Duration = Duration::from_secs(60);
 
 fn is_false(b: &bool) -> bool {
     !*b
@@ -173,10 +183,13 @@ pub async fn job_tree_page(
     let limit = limit.clamp(1, MAX_JOBS);
     let base = folder.map(job_path).unwrap_or_default();
     let mut list: RawList = c
-        .get_json(&format!(
-            "{base}api/json?tree={}",
-            tree_param_paged(depth, offset, limit)
-        ))
+        .get_json_shared(
+            &format!(
+                "{base}api/json?tree={}",
+                tree_param_paged(depth, offset, limit)
+            ),
+            TREE_TTL,
+        )
         .await?;
     let has_more = list.jobs.len() > limit;
     if has_more {
@@ -202,10 +215,15 @@ pub async fn job_tree(c: &JenkinsClient, folder: Option<&str>, depth: u8) -> JRe
 /// multibranch project's Scan link is `build?delay=0`) only with it. A GET
 /// of `{job}/build` can't tell: a parameterized job answers 405 to everyone.
 pub async fn can_build(c: &JenkinsClient, job: &str) -> JResult<bool> {
-    Ok(c.get(&job_path(job))
-        .await?
-        .text()
-        .contains("build?delay=0"))
+    let path = job_path(job);
+    let key = format!("{path}#can_build");
+    let yes = c
+        .shared(&key, CAN_BUILD_TTL, |c| async move {
+            let page = c.get(&path).await?;
+            Ok(vec![u8::from(page.text().contains("build?delay=0"))])
+        })
+        .await?;
+    Ok(yes.first() == Some(&1))
 }
 
 /// One parameter a job declares (the Build form's fields).
@@ -241,10 +259,13 @@ fn param_kind(type_name: &str) -> String {
 pub async fn parameters(c: &JenkinsClient, job: &str) -> JResult<Vec<ParamDef>> {
     use serde_json::Value;
     let v: Value = c
-        .get_json(&format!(
-            "{}api/json?tree=property[parameterDefinitions[name,type,description,defaultParameterValue[value],choices]]",
-            job_path(job)
-        ))
+        .get_json_shared(
+            &format!(
+                "{}api/json?tree=property[parameterDefinitions[name,type,description,defaultParameterValue[value],choices]]",
+                job_path(job)
+            ),
+            PARAMS_TTL,
+        )
         .await?;
     let defs = v
         .get("property")

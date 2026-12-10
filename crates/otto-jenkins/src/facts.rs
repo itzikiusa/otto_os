@@ -47,6 +47,9 @@ pub const KEEP: usize = 10 * PAGE;
 const MAX_GAP: u64 = 100;
 /// Requests in flight at once for stage ticks, pins and the fill.
 pub const PARALLEL: usize = 4;
+/// Stage lists read at once for the History tab's ticks (a first open of a
+/// job asks up to 50: 7 waves instead of 13).
+const TICKS_PARALLEL: usize = 8;
 /// Description bytes kept.
 const MAX_DESCRIPTION: usize = 2048;
 const FIELDS: &str = "number,result,building,timestamp,duration,displayName,description,\
@@ -438,13 +441,20 @@ pub async fn refresh(
     if fresh && !force {
         return Ok(Refreshed::default());
     }
+    // The probe reads the newest build whole: when it is the one still
+    // running (the usual case), it needs no request of its own below.
+    let mut probed = None;
     let newest = match newest {
         Some(n) => n,
         None => {
             let v: Value = c
-                .get_json(&format!("{}api/json?tree=lastBuild[number]", job_path(job)))
+                .get_json(&format!(
+                    "{}api/json?tree=lastBuild[{FIELDS}]",
+                    job_path(job)
+                ))
                 .await
                 .map_err(Error::from)?;
+            probed = v.get("lastBuild").filter(|b| b.is_object()).cloned();
             v.pointer("/lastBuild/number").and_then(Value::as_u64)
         }
     };
@@ -483,6 +493,14 @@ pub async fn refresh(
         }
         if !page.is_empty() {
             prune(pool, controller_id, job).await?;
+        }
+    }
+    if let Some(b) = &probed {
+        let f = parse(controller_id, job, b, pattern);
+        if !written.contains(&f.number) && cached.iter().any(|c| c.number == f.number && c.building)
+        {
+            written.insert(f.number);
+            upsert(pool, &f).await?;
         }
     }
     let running: Vec<u64> = cached
@@ -609,10 +627,11 @@ pub async fn fill_ticks(
         .collect();
     let got: HashMap<u64, Vec<StageTick>> = stream::iter(wanted)
         .map(|(job, n)| async move { (n, ticks(c, &job, n).await) })
-        .buffer_unordered(PARALLEL)
+        .buffer_unordered(TICKS_PARALLEL)
         .filter_map(|(n, r)| async move { r.ok().map(|t| (n, t)) })
         .collect()
         .await;
+    let mut tx = pool.begin().await.map_err(dberr("begin"))?;
     for f in rows.iter_mut() {
         if let Some(t) = got.get(&f.number) {
             if !f.building {
@@ -621,13 +640,16 @@ pub async fn fill_ticks(
                     .bind(&f.controller_id)
                     .bind(&f.job)
                     .bind(f.number as i64)
-                    .execute(pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(dberr("store jenkins stage ticks"))?;
             }
             f.stages = Some(t.clone());
         }
     }
+    tx.commit()
+        .await
+        .map_err(dberr("store jenkins stage ticks"))?;
     Ok(())
 }
 

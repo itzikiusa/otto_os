@@ -56,9 +56,31 @@ pub struct Entry {
     carry: Vec<u8>,
     pub log: PathBuf,
     outline_path: PathBuf,
+    /// When Jenkins was last read, and when that last brought new bytes.
+    synced: Option<Instant>,
+    grew: Instant,
 }
 
+/// Longest wait between two reads of a running build's console.
+pub const QUIET_MAX: Duration = Duration::from_secs(15);
+
 impl Entry {
+    /// How often a running build's console is read from Jenkins, whoever
+    /// asks: every second while it grows; slower the longer it has been
+    /// quiet (a sixth of the quiet time, so new output after a pause shows
+    /// within a sixth of it), at most [`QUIET_MAX`]; and every `paused` (the
+    /// build waits for input) when that is given.
+    pub fn every(&self, paused: Option<Duration>) -> Duration {
+        paused.unwrap_or((self.grew.elapsed() / 6).clamp(Duration::from_secs(1), QUIET_MAX))
+    }
+
+    /// Read Jenkins again: nothing was read yet, the last read stopped at
+    /// its budget or brought new bytes, or it is [`Self::every`] old.
+    pub fn due(&self, paused: Option<Duration>) -> bool {
+        self.synced
+            .is_none_or(|at| at == self.grew || at.elapsed() >= self.every(paused))
+    }
+
     /// The outline so far (shared, cheap).
     pub fn outline(&self) -> Arc<Outline> {
         match &self.parser {
@@ -142,6 +164,8 @@ pub async fn entry(
             carry: Vec::new(),
             log,
             outline_path,
+            synced: None,
+            grew: Instant::now(),
         },
         None => {
             // A partial file from an earlier run: its raw offset is gone, so start over.
@@ -165,6 +189,8 @@ pub async fn entry(
                 carry: Vec::new(),
                 log,
                 outline_path,
+                synced: None,
+                grew: Instant::now(),
             }
         }
     };
@@ -283,6 +309,11 @@ pub async fn sync(
     }
     if let Some(t) = total {
         e.total = Some(t.max(e.fetched));
+    }
+    let now = Instant::now();
+    e.synced = ended.then_some(now);
+    if e.fetched > start {
+        e.grew = now;
     }
     if ended {
         e.more = more;
@@ -556,6 +587,8 @@ mod tests {
             carry: Vec::new(),
             log: PathBuf::new(),
             outline_path: PathBuf::new(),
+            synced: None,
+            grew: Instant::now(),
         }))
     }
 
