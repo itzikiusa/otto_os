@@ -5047,14 +5047,15 @@ carry `args_match: { [argument]: string }`: it then covers only a call whose
 RESOLVED arguments (friendly references already turned into ids) carry each of
 those values, compared as strings — e.g. `otto.argocd_action` with
 `{ "connection_id": "<id>", "app": "shop", "action": "refresh" }`. Keys must be
-properties of the tool's input schema (400 otherwise); a category rule takes
-none (400). Set on create only (`POST`; delete and re-create to change it).
+properties of the tool's input schema and values non-empty (400 otherwise);
+a category rule takes none (400). Set on create only (`POST`; delete and re-create to change it).
 Narrowed rules never count as the catalog's per-tool Auto-approve switch. The
 uniqueness of a rule includes `args_match`, so several narrowed rules can
 exist for one tool. Rule views carry `includes_production: boolean` for
-tools that act on a tagged connection (`argocd_action`): true unless
-`args_match.connection_id` names a connection whose `environment` is not
-`prod` — the settings show "includes production" on such a rule.
+tools that act on a tagged connection (`argocd_action`): true when
+`args_match.connection_id` names a `prod` connection, or names none while
+some connection is `prod` — the settings show "includes production" on such
+a rule.
 
 **MCP profiles (CP44–CP48; CP24a, CP32).** Named variants of the Otto MCP connection, each exposing only a subset of the tools (`mcp_profiles`, migration 0194). `McpProfile = {id, name, description, all_tools, groups: string[], include_tools: string[], exclude_tools: string[], builtin, locked, is_default, created_by, created_at, updated_at}`. A profile's tools are its `groups` (ids from CP44's `groups`; membership is keyed by tool name in `otto_mcp::profiles::GROUPS` — every catalog tool, outward and session-native, belongs to exactly one group, test-enforced) plus `include_tools`, minus `exclude_tools`, or every tool minus `exclude_tools` when `all_tools`. Tool names are stored canonical: `otto.create_pr`, `otto_create_pr` and `create_pr` are one tool. Built-in presets (fixed ids, `builtin: true`): `full` (all tools, `locked` — never edited or deleted — and the initial default), `database`, `issues` (Jira + Confluence), `git` (Git & PRs + code review), `cloud` (AWS + Kubernetes); only `full` is locked. Exactly one profile is the default (partial unique index + a transactional switch). `McpToolFilter = {ids, label, profiles: [{id, name, all_tools, groups, include_tools, exclude_tools}]}` is the resolved UNION of several profiles (`label` joins the names with ` + `). **Where it applies:** an agent session stores its profile ids in `sessions.meta.mcp_profiles` (`string[]`, ≤16; absent/empty ⇒ the default — existing sessions included). The ids are captured at spawn into the `otto` MCP server's environment (`OTTO_MCP_PROFILES`; Codex: the creds file's `profiles`), so a change applies when the agent restarts; the session's `ottod mcp-tools` resolves them through CP24a (cached with the enable list) and LISTS only the allowed native, governed (`otto_*`), gateway (`mcp__*`) and UI tools, and refuses a call outside the set with a tool error naming the profile (audited as a failed call in `mcp_tool_calls`). `PATCH /sessions/{id}` with `meta.mcp_profiles` (`null` or ≤16 non-empty ids without `,`; otherwise `400`) is a person's call: the session's own agent credential gets `403`. External connections attach one profile with `ottod mcp-server --profile <id>[,<id>]` (or `OTTO_MCP_PROFILE`) or `POST /api/v1/mcp/http?profile=<id>`; without it they see every enabled tool, unchanged. **Governance:** a profile only NARROWS what a caller sees and may dispatch — it never grants: the per-token scope, the control-plane enable list, RBAC, personal-agent policy, approvals and auto-approve rules run exactly as before on every call it lets through. It is a tool-list narrowing, not a security boundary (the session's credential can still reach the daemon routes its owner may). Writes (CP45–CP48) need a **person's own credential** (an agent session's managed token, an internal/outward MCP token or a share token gets `403`) and are audited (`mcp.profile.create|update|delete|default`, detail = the profile).
 
@@ -6574,7 +6575,7 @@ tool is approval-gated by default:
   still holds for every ungoverned call.
 
 `connection_id` takes the connection's id or name (friendly reference
-`argocd_connection`; the sole connection when omitted from get_app / action).
+`argocd_connection`; an auto-approve rule matches the resolved id).
 Sessions get the three tools through the governed bridge as `otto_argocd_*`.
 
 ## Resource access (connections, MCP, AWS, Kubernetes)
