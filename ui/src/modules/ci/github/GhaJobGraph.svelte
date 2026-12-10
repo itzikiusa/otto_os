@@ -31,7 +31,8 @@
   const ICON: Record<string, IconName> = { succeeded: 'check', failed: 'x', waiting: 'hand', cancelled: 'stop', queued: 'clock', skipped: 'minus' };
   const took = (p: { duration_ms?: number; started_at?: string; status: string }) => {
     const ms = partMs(p, now());
-    return ms === null ? '' : durationText(ms);
+    // GitHub times steps in whole seconds: one that began and ended in the same second took "<1 s".
+    return ms === null ? '' : ms < 1000 ? '<1 s' : durationText(ms);
   };
 </script>
 

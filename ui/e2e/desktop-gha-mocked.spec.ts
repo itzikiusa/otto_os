@@ -169,6 +169,9 @@ test('a cold start lands on the run waiting for approval: graph by needs, matrix
   const run = page.getByTestId('gha-run');
   await expect(run).toHaveAttribute('data-status', 'waiting', { timeout: 20_000 });
   await expect(page.getByTestId('gha-waiting-row')).toHaveCount(1);
+  // One row looks selected: the waiting run, not also its workflow's row.
+  await expect(page.locator('[data-testid="gha-pane"] [aria-current="true"]')).toHaveCount(1);
+  await expect(page.getByTestId('gha-waiting-row')).toHaveAttribute('aria-current', 'true');
   await expect(page.getByTestId('jk-input-banner')).toContainText('Deploy to production');
   await expect(page.getByTestId('gha-review-btn')).toBeVisible();
   // The graph: build → test (2 jobs) → deploy, in the needs order whatever the file's order.

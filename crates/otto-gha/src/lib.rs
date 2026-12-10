@@ -33,12 +33,12 @@ pub trait GhaCtx: Send + Sync + 'static {
     fn secrets(&self) -> &Arc<dyn SecretStore>;
     fn data_dir(&self) -> &Path;
     /// GitHub's API root (a test points it at a stand-in on loopback;
-    /// `OTTO_GHA_API_BASE` does the same for a whole daemon, loopback only).
+    /// `OTTO_GHA_API_BASE` does the same for a whole daemon, see [`api_base_from`]).
     fn api_base(&self) -> String {
-        std::env::var("OTTO_GHA_API_BASE")
-            .ok()
-            .filter(|b| b.starts_with("http://127.0.0.1:"))
-            .unwrap_or_else(|| client::API.into())
+        api_base_from(
+            std::env::var("OTTO_GHA_API_BASE").ok(),
+            otto_core::e2e::isolated(),
+        )
     }
     /// Where Save to Downloads writes (the person's `~/Downloads`).
     fn downloads_dir(&self) -> Option<PathBuf> {
@@ -46,7 +46,30 @@ pub trait GhaCtx: Send + Sync + 'static {
     }
 }
 
+/// `OTTO_GHA_API_BASE` counts only inside the isolated e2e harness
+/// (`OTTO_E2E=1`) and only on loopback: a normal daemon sends the person's
+/// GitHub token to GitHub and nowhere else.
+fn api_base_from(over: Option<String>, isolated: bool) -> String {
+    over.filter(|b| isolated && b.starts_with("http://127.0.0.1:"))
+        .unwrap_or_else(|| client::API.into())
+}
+
 /// All `/gha/*` routes (handler-relative templates; nested under `/api/v1`).
 pub fn api_router(ctx: Arc<dyn GhaCtx>) -> Router {
     http::api_router(ctx)
+}
+
+#[cfg(test)]
+mod api_base_tests {
+    use super::{api_base_from, client::API};
+
+    #[test]
+    fn the_override_needs_the_isolated_harness_and_loopback() {
+        let local = || Some("http://127.0.0.1:7914/".to_string());
+        assert_eq!(api_base_from(local(), false), API, "a normal daemon");
+        assert_eq!(api_base_from(local(), true), "http://127.0.0.1:7914/");
+        let remote = Some("https://example.test/".to_string());
+        assert_eq!(api_base_from(remote, true), API, "not loopback");
+        assert_eq!(api_base_from(None, true), API);
+    }
 }
