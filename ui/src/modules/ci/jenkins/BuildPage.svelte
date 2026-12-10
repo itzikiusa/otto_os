@@ -110,6 +110,10 @@
   const tests = $derived(view.tests);
   const InputDialog = lazyComponent(() => import('./input/InputDialog.svelte'));
   const extras = buildTabs.map((t) => ({ ...t, lazy: lazyComponent(t.load) }));
+  // Ended "deploy…" stages, parallel branches too: the Environments tab reads git again when one ends.
+  const deploysEnded = $derived(
+    view.stages.stages.flatMap((s) => [s, ...s.children]).filter((s) => /deploy/i.test(s.name) && /^(success|failed|unstable|aborted)$/.test(s.status)).length,
+  );
   const shownExtras = $derived(extras.filter((t) => !t.show || t.show(controller, job)));
   const extra = $derived(shownExtras.find((t) => t.id === tab));
   const tabs = $derived([
@@ -357,7 +361,7 @@
       </div>
     {:else if extra}
       {#if extra.lazy.component}
-        <extra.lazy.component {controller} {job} number={d.number} {onpick} />
+        <extra.lazy.component {controller} {job} number={d.number} {onpick} {deploysEnded} />
       {:else}
         <div class="part-error"><LoadState variant="compact" what={extra.label} loading={!extra.lazy.error} error={extra.lazy.error ?? ''} onretry={extra.lazy.retry} empty /></div>
       {/if}

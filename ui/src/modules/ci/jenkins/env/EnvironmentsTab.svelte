@@ -9,7 +9,7 @@
   // only when the tab opens (a read under a minute old is reused) or on
   // Refresh. Kept per connection + job (envState): the two rows compared,
   // the releases filter and kind, the scroll. Phone: stacked rows.
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import Badge from '../../../../lib/components/Badge.svelte';
   import Icon from '../../../../lib/components/Icon.svelte';
   import LoadState from '../../../../lib/components/LoadState.svelte';
@@ -27,14 +27,16 @@
     /** The connection (Jenkins controller) id. */
     controller: string;
     job: string;
-    /** The build on screen (unused here; the tab registry passes it). */
+    /** The build on screen. */
     number?: number;
+    /** Its ended deploy stages: one more ending re-reads the table (no polling of its own). */
+    deploysEnded?: number;
     /** Open another build of the job (the Build column). */
     onpick?: (n: number) => void;
     /** Argo CD: what the cluster runs for a row; absent = no Live column. */
     live?: EnvLiveProvider;
   }
-  let { controller, job, onpick, live }: Props = $props();
+  let { controller, job, number, onpick, live, deploysEnded = 0 }: Props = $props();
 
   const LinkEditor = lazyComponent(() => import('./LinkEditor.svelte'));
 
@@ -70,6 +72,15 @@
     envStore.loadEnvs(controller, job, true);
     if (pair) envStore.loadCompare(controller, job, pair[0], pair[1], true);
   }
+
+  // A deploy stage of the build on screen ended: git has moved, so read it again.
+  // svelte-ignore state_referenced_locally
+  let seen = { number, deploysEnded };
+  $effect(() => {
+    const now = { number, deploysEnded };
+    if (now.number === seen.number && now.deploysEnded > seen.deploysEnded) untrack(refresh);
+    seen = now;
+  });
 
   onMount(() => {
     void envStore.loadConfig(controller);
