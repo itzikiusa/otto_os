@@ -6817,10 +6817,13 @@ stage** (`kind: "stage"`, its name and status from the jobs API; a step's lines
 are found by its `##[group]Run …` header and its start/end times against each
 line's timestamp); inside a step, `##[group]`…`##[endgroup]` is a `group` block
 (its title the group's), the step's own output after the `Run` group is a
-`shell` block (title the command), `##[error]` / `##[warning]` / `##[notice]` (and
-`::error::` style workflow commands) lines are error / warning lines with the
-marker dropped from the shown text, `[command]…` lines are `command` rows, the
-`2026-01-02T03:04:05.1234567Z ` prefix becomes `ts`, ANSI colour is kept. The
+`shell` block (title the command), `##[error]` / `##[warning]` lines (and the error /
+warning shapes the Jenkins engine knows) are error / warning lines (the
+filter's `errors` / `warnings`, `first_error`, the counts); every marker
+(`##[group]`, `##[endgroup]`, `##[error]`, `##[notice]`, `[command]`, …) stays
+in the line's text, so Find, Raw and Download show the log as GitHub wrote it
+and the page renders the markers; the `2026-01-02T03:04:05.1234567Z ` prefix
+becomes `ts` (as Jenkins' timestamper prefix does); ANSI colour is kept. The
 body detectors (HTTP, JSON, Docker, tests, stack traces, cargo / npm / go
 output, …) run on the content exactly as for Jenkins. `result` is the job's
 conclusion in Jenkins' words (`SUCCESS`, `FAILURE`, `ABORTED` for cancelled,

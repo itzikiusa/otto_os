@@ -4,6 +4,7 @@
 //! then answers over what is cached; file scans run off the async runtime.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +14,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
+use otto_core::auth::AuthUser;
+use otto_core::domain::User;
 use otto_core::redact::redact_data_text;
 use otto_core::{Error, Id};
 use serde::{Deserialize, Serialize};
@@ -40,23 +43,102 @@ const FORCE_TIME: Duration = Duration::from_secs(2);
 const WINDOW_MAX: u32 = 2_000;
 
 pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
+    log_router("/jenkins/controllers/{id}", "/jenkins/log-cache")
+}
+
+/// The log engine's routes for one provider: `{base}/log/…` (`base` holds
+/// the `{id}` segment) and the cache's `GET` / `DELETE {cache}`.
+pub fn log_router<S: LogSource + ?Sized>(base: &str, cache: &str) -> Router<Arc<S>> {
     Router::new()
-        .route("/jenkins/controllers/{id}/log/outline", get(outline))
-        .route("/jenkins/controllers/{id}/log/blocks", get(blocks))
-        .route("/jenkins/controllers/{id}/log/block", get(block))
-        .route("/jenkins/controllers/{id}/log/lines", get(lines))
-        .route("/jenkins/controllers/{id}/log/search", get(search))
-        .route("/jenkins/controllers/{id}/log/filter", get(filter))
-        .route("/jenkins/controllers/{id}/log/download", get(download))
+        .route(&format!("{base}/log/outline"), get(outline::<S>))
+        .route(&format!("{base}/log/blocks"), get(blocks::<S>))
+        .route(&format!("{base}/log/block"), get(block::<S>))
+        .route(&format!("{base}/log/lines"), get(lines::<S>))
+        .route(&format!("{base}/log/search"), get(search::<S>))
+        .route(&format!("{base}/log/filter"), get(filter::<S>))
+        .route(&format!("{base}/log/download"), get(download::<S>))
         .route(
-            "/jenkins/controllers/{id}/log/download/save",
-            post(download_save),
+            &format!("{base}/log/download/save"),
+            post(download_save::<S>),
         )
         .route(
-            "/jenkins/controllers/{id}/log/agent-outline",
-            get(agent_outline),
+            &format!("{base}/log/agent-outline"),
+            get(agent_outline::<S>),
         )
-        .route("/jenkins/log-cache", get(cache_usage).delete(cache_clear))
+        .route(cache, get(cache_usage::<S>).delete(cache_clear::<S>))
+}
+
+/// Where a provider's build logs come from (Jenkins' console, a GitHub
+/// Actions job): the routes above only read what [`LogSource::snap`] cached.
+pub trait LogSource: Send + Sync + 'static {
+    /// The build's cache; `step` = continue the download first (see [`snap`]).
+    /// `user`: the person asking (absent in a harness without auth).
+    fn snap(
+        &self,
+        user: Option<&User>,
+        id: &Id,
+        job: &str,
+        number: u64,
+        step: bool,
+    ) -> impl Future<Output = ApiResult<Snap>> + Send;
+    /// A whole-log download of a build not cached yet, streamed straight
+    /// from upstream; `None` = read it from the cache.
+    fn uncached(
+        &self,
+        user: Option<&User>,
+        id: &Id,
+        job: &str,
+        number: u64,
+    ) -> impl Future<Output = ApiResult<Option<Body>>> + Send;
+    /// The cache's root folder.
+    fn cache_root(&self) -> Option<PathBuf>;
+    /// Where Save to Downloads writes.
+    fn save_dir(&self) -> Option<PathBuf>;
+}
+
+impl LogSource for dyn JenkinsCtx {
+    fn snap(
+        &self,
+        _user: Option<&User>,
+        id: &Id,
+        job: &str,
+        number: u64,
+        step: bool,
+    ) -> impl Future<Output = ApiResult<Snap>> + Send {
+        snap(self, id, job, number, step)
+    }
+
+    async fn uncached(
+        &self,
+        _user: Option<&User>,
+        id: &Id,
+        job: &str,
+        number: u64,
+    ) -> ApiResult<Option<Body>> {
+        let root = root(self)?;
+        let entry = cache::entry(&root, id, job, number).await?;
+        if entry.lock().await.complete {
+            return Ok(None);
+        }
+        let ctl = controllers::get(&self.pool(), id).await?;
+        let c = controllers::client_for(self, &ctl).await?;
+        let resp = c
+            .get_stream(&format!(
+                "{}{}/consoleText",
+                crate::client::job_path(job),
+                number
+            ))
+            .await?;
+        Ok(Some(Body::from_stream(resp.bytes_stream())))
+    }
+
+    fn cache_root(&self) -> Option<PathBuf> {
+        self.log_cache_root()
+    }
+
+    fn save_dir(&self) -> Option<PathBuf> {
+        self.downloads_dir()
+    }
 }
 
 /// What a build read sees: the outline so far and the file it indexes.
@@ -67,10 +149,17 @@ pub struct Snap {
     pub total: Option<u64>,
     pub more: bool,
     pub complete: bool,
+    /// Upstream has no log yet (a GitHub job that has not finished).
+    pub pending: bool,
 }
 
-fn root(ctx: &dyn JenkinsCtx) -> otto_core::Result<PathBuf> {
-    ctx.log_cache_root()
+/// The person behind a request, when the router has one.
+fn who(user: &Option<Extension<AuthUser>>) -> Option<&User> {
+    user.as_ref().map(|Extension(AuthUser(u))| u)
+}
+
+fn root<S: LogSource + ?Sized>(ctx: &S) -> otto_core::Result<PathBuf> {
+    ctx.cache_root()
         .ok_or_else(|| Error::Internal("Otto has no data directory.".into()))
 }
 
@@ -100,6 +189,7 @@ pub async fn snap(
         total: e.total,
         more: e.more,
         complete: e.complete,
+        pending: false,
     })
 }
 
@@ -154,15 +244,18 @@ struct OutlineView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     first_error: Option<Pos>,
     stages: &'a [Stage],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    log_pending: bool,
 }
 
 /// GET …/log/outline — the stages, and where the download stands.
-async fn outline(
-    State(ctx): State<Arc<dyn JenkinsCtx>>,
+async fn outline<S: LogSource + ?Sized>(
+    State(ctx): State<Arc<S>>,
+    user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
     Query(q): Query<BuildQ>,
 ) -> ApiResult<Response> {
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number, true).await?;
+    let s = ctx.snap(who(&user), &id, &q.job, q.number, true).await?;
     let o = &s.o;
     Ok(Json(OutlineView {
         job: &q.job,
@@ -177,6 +270,7 @@ async fn outline(
         warnings: o.warnings,
         first_error: o.first_error.and_then(|p| o.pos(p.line)),
         stages: &o.stages,
+        log_pending: s.pending,
     })
     .into_response())
 }
@@ -194,12 +288,13 @@ struct BlocksQ {
 }
 
 /// GET …/log/blocks — a stage's top-level blocks, one page.
-async fn blocks(
-    State(ctx): State<Arc<dyn JenkinsCtx>>,
+async fn blocks<S: LogSource + ?Sized>(
+    State(ctx): State<Arc<S>>,
+    user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
     Query(q): Query<BlocksQ>,
 ) -> ApiResult<Json<Value>> {
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number, false).await?;
+    let s = ctx.snap(who(&user), &id, &q.job, q.number, false).await?;
     let o = &s.o;
     if o.stages.get(q.stage as usize).is_none() {
         return Err(Error::NotFound(format!("No stage {} in this log.", q.stage)).into());
@@ -237,12 +332,13 @@ struct BlockQ {
 }
 
 /// GET …/log/block — a block's formatted body.
-async fn block(
-    State(ctx): State<Arc<dyn JenkinsCtx>>,
+async fn block<S: LogSource + ?Sized>(
+    State(ctx): State<Arc<S>>,
+    user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
     Query(q): Query<BlockQ>,
 ) -> ApiResult<Json<Value>> {
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number, false).await?;
+    let s = ctx.snap(who(&user), &id, &q.job, q.number, false).await?;
     let o = s.o.clone();
     let b = o
         .blocks
@@ -359,12 +455,13 @@ struct LinesView {
 }
 
 /// GET …/log/lines — a window of lines (of the log, a block or a stage).
-async fn lines(
-    State(ctx): State<Arc<dyn JenkinsCtx>>,
+async fn lines<S: LogSource + ?Sized>(
+    State(ctx): State<Arc<S>>,
+    user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
     Query(q): Query<LinesQ>,
 ) -> ApiResult<Json<LinesView>> {
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number, false).await?;
+    let s = ctx.snap(who(&user), &id, &q.job, q.number, false).await?;
     let o = s.o.clone();
     let range = if let Some(b) = q.block {
         o.blocks
@@ -415,15 +512,16 @@ struct SearchQ {
 }
 
 /// GET …/log/search — every line containing `q`, counted; one page of hits.
-async fn search(
-    State(ctx): State<Arc<dyn JenkinsCtx>>,
+async fn search<S: LogSource + ?Sized>(
+    State(ctx): State<Arc<S>>,
+    user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
     Query(q): Query<SearchQ>,
 ) -> ApiResult<Json<Value>> {
     if q.q.is_empty() {
         return Err(Error::Invalid("Type something to search for.".into()).into());
     }
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number, false).await?;
+    let s = ctx.snap(who(&user), &id, &q.job, q.number, false).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     let (o, log, needle, case, offset) =
         (s.o.clone(), s.log.clone(), q.q.clone(), q.case, q.offset);
@@ -475,13 +573,14 @@ impl FilterQ {
 }
 
 /// GET …/log/filter — matching lines with their stage and block headers.
-async fn filter(
-    State(ctx): State<Arc<dyn JenkinsCtx>>,
+async fn filter<S: LogSource + ?Sized>(
+    State(ctx): State<Arc<S>>,
+    user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
     Query(q): Query<FilterQ>,
 ) -> ApiResult<Json<Value>> {
     let flt = q.filter()?;
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number, false).await?;
+    let s = ctx.snap(who(&user), &id, &q.job, q.number, false).await?;
     if let Some(st) = flt
         .stage
         .filter(|&st| s.o.stages.get(st as usize).is_none())
@@ -581,57 +680,50 @@ fn streamed(
 }
 
 /// GET …/log/download — the whole log, a stage, or a filter's result, streamed.
-async fn download(
-    State(ctx): State<Arc<dyn JenkinsCtx>>,
+async fn download<S: LogSource + ?Sized>(
+    State(ctx): State<Arc<S>>,
+    user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
     Query(q): Query<FilterQ>,
 ) -> ApiResult<Response> {
-    let (name, body) = download_body(ctx.as_ref(), &id, &q).await?;
+    let (name, body) = download_body(ctx.as_ref(), who(&user), &id, &q).await?;
     Ok(attachment(&name, body))
 }
 
 /// POST …/log/download/save — the same stream written into the person's
 /// Downloads folder (the desktop app's download; see `crate::save`).
-async fn download_save(
-    State(ctx): State<Arc<dyn JenkinsCtx>>,
+async fn download_save<S: LogSource + ?Sized>(
+    State(ctx): State<Arc<S>>,
+    user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
     Query(q): Query<FilterQ>,
 ) -> ApiResult<Json<crate::save::Saved>> {
     crate::save::person_only()?;
     let dir = ctx
-        .downloads_dir()
+        .save_dir()
         .ok_or_else(|| Error::Invalid("Otto can't find your Downloads folder.".into()))?;
-    let (name, body) = download_body(ctx.as_ref(), &id, &q).await?;
+    let (name, body) = download_body(ctx.as_ref(), who(&user), &id, &q).await?;
     Ok(Json(
         crate::save::to_dir(&dir, &name, body.into_data_stream()).await?,
     ))
 }
 
 /// The download's file name and its streamed body.
-async fn download_body(ctx: &dyn JenkinsCtx, id: &Id, q: &FilterQ) -> ApiResult<(String, Body)> {
+async fn download_body<S: LogSource + ?Sized>(
+    ctx: &S,
+    user: Option<&User>,
+    id: &Id,
+    q: &FilterQ,
+) -> ApiResult<(String, Body)> {
     let flt = q.filter()?;
     let whole = flt.is_empty();
     if whole {
-        // Not cached yet: straight from Jenkins.
-        let root = root(ctx)?;
-        let entry = cache::entry(&root, id, &q.job, q.number).await?;
-        if !entry.lock().await.complete {
-            let ctl = controllers::get(&ctx.pool(), id).await?;
-            let c = controllers::client_for(ctx, &ctl).await?;
-            let resp = c
-                .get_stream(&format!(
-                    "{}{}/consoleText",
-                    crate::client::job_path(&q.job),
-                    q.number
-                ))
-                .await?;
-            return Ok((
-                file_name(&q.job, q.number, None, false),
-                Body::from_stream(resp.bytes_stream()),
-            ));
+        // Not cached yet: straight from upstream.
+        if let Some(body) = ctx.uncached(user, id, &q.job, q.number).await? {
+            return Ok((file_name(&q.job, q.number, None, false), body));
         }
     }
-    let s = snap(ctx, id, &q.job, q.number, true).await?;
+    let s = ctx.snap(user, id, &q.job, q.number, true).await?;
     let stage_name = flt.stage.map(|st| {
         s.o.stages
             .get(st as usize)
@@ -678,12 +770,13 @@ const FAILING_MAX: usize = 10;
 /// GET …/log/agent-outline — the compact, redacted outline behind
 /// `otto.jenkins_build_outline`: stage paths, failing blocks with excerpts,
 /// and optionally one block's text.
-async fn agent_outline(
-    State(ctx): State<Arc<dyn JenkinsCtx>>,
+async fn agent_outline<S: LogSource + ?Sized>(
+    State(ctx): State<Arc<S>>,
+    user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
     Query(q): Query<AgentQ>,
 ) -> ApiResult<Json<Value>> {
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number, true).await?;
+    let s = ctx.snap(who(&user), &id, &q.job, q.number, true).await?;
     let (o, log, want) = (s.o.clone(), s.log.clone(), q.block);
     if let Some(b) = want.filter(|&b| o.blocks.get(b as usize).is_none()) {
         return Err(Error::NotFound(format!("No block {b} in this log.")).into());
@@ -809,13 +902,17 @@ fn agent_view(log: &std::path::Path, o: &Outline, want: Option<u32>) -> std::io:
 }
 
 /// GET /jenkins/log-cache — its size on disk.
-async fn cache_usage(State(ctx): State<Arc<dyn JenkinsCtx>>) -> ApiResult<Json<cache::Usage>> {
+async fn cache_usage<S: LogSource + ?Sized>(
+    State(ctx): State<Arc<S>>,
+) -> ApiResult<Json<cache::Usage>> {
     let root = root(ctx.as_ref())?;
     Ok(Json(blocking(move || Ok(cache::usage(&root))).await?))
 }
 
 /// DELETE /jenkins/log-cache — remove every cached log.
-async fn cache_clear(State(ctx): State<Arc<dyn JenkinsCtx>>) -> ApiResult<Json<cache::Cleared>> {
+async fn cache_clear<S: LogSource + ?Sized>(
+    State(ctx): State<Arc<S>>,
+) -> ApiResult<Json<cache::Cleared>> {
     let root = root(ctx.as_ref())?;
     Ok(Json(blocking(move || Ok(cache::clear(&root))).await?))
 }

@@ -1035,6 +1035,7 @@ pub fn level(line: &str) -> Level {
         "fatal:",
         "✘ [ERROR]",
         "E   ",
+        "##[error]",
     ];
     const ERR_IN: &[&str] = &[
         "[ERROR]",
@@ -1055,6 +1056,7 @@ pub fn level(line: &str) -> Level {
         "Warning:",
         "npm WARN",
         "▲ [WARNING]",
+        "##[warning]",
     ];
     const WARN_IN: &[&str] = &[
         "[WARNING]",
@@ -1106,9 +1108,14 @@ pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// `[2026-01-02T03:04:05.678Z] rest` → (Unix ms, rest); other lines unchanged.
+/// `[2026-01-02T03:04:05.678Z] rest` (Jenkins' timestamper) or
+/// `2026-01-02T03:04:05.1234567Z rest` (GitHub Actions) → (Unix ms, rest);
+/// other lines unchanged.
 pub fn split_ts(line: &str) -> (Option<i64>, &str) {
     let b = line.as_bytes();
+    if b.first().is_some_and(u8::is_ascii_digit) {
+        return split_gh_ts(line);
+    }
     if b.len() < 26 || b[0] != b'[' || b[11] != b'T' || b[24] != b'Z' || b[25] != b']' {
         return (None, line);
     }
@@ -1135,6 +1142,38 @@ pub fn split_ts(line: &str) -> (Option<i64>, &str) {
     let days = days_from_civil(y, mo, d);
     let t = ((days * 24 + h) * 60 + mi) * 60 + s;
     (Some(t * 1000 + ms), rest)
+}
+
+/// GitHub's `2026-01-02T03:04:05.1234567Z ` prefix (1–9 fraction digits).
+fn split_gh_ts(line: &str) -> (Option<i64>, &str) {
+    let b = line.as_bytes();
+    let frac = b.iter().skip(20).take_while(|c| c.is_ascii_digit()).count();
+    let z = 20 + frac;
+    if b.len() <= z
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'.'
+        || frac == 0
+        || b[z] != b'Z'
+    {
+        return (None, line);
+    }
+    let mut ms_digits = *b"000";
+    ms_digits[..frac.min(3)].copy_from_slice(&b[20..20 + frac.min(3)]);
+    let bracketed = format!(
+        "[{}.{}Z]",
+        &line[..19],
+        std::str::from_utf8(&ms_digits).unwrap_or("000")
+    );
+    let (ts, _) = split_ts(&bracketed);
+    if ts.is_none() {
+        return (None, line);
+    }
+    let rest = &line[z + 1..];
+    (ts, rest.strip_prefix(' ').unwrap_or(rest))
 }
 
 /// Days since 1970-01-01 (Howard Hinnant's `days_from_civil`).
