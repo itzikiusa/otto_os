@@ -510,6 +510,15 @@ impl otto_jenkins::JenkinsCtx for ServerCtx {
     }
 }
 
+impl otto_argocd::ArgoCdCtx for ServerCtx {
+    fn pool(&self) -> otto_state::DbPool {
+        self.pool.clone()
+    }
+    fn secrets(&self) -> &Arc<dyn otto_core::secrets::SecretStore> {
+        &self.secrets
+    }
+}
+
 /// `otto_k8s::MonitorSink` over the embedded ClickHouse usage engine.
 pub(crate) struct UsageSink(Arc<otto_usage::UsageEngine>);
 

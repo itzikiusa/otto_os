@@ -584,6 +584,11 @@ export interface McpAutoApproveRule extends McpAutoApproveRef {
   session_title?: string;
   /** True when the rule's tool is in the irreversible tier. */
   irreversible?: boolean;
+  /** Narrowing: the rule covers only calls whose resolved arguments carry
+   *  these values (per-tool rules; set on create). */
+  args_match?: Record<string, string> | null;
+  /** The rule can reach a production-tagged connection (`argocd_action`). */
+  includes_production?: boolean;
 }
 
 /** `GET /mcp/auto-approve`. */
@@ -610,6 +615,8 @@ export interface CreateMcpAutoApproveReq {
   /** Required (true) for an irreversible tool; refused on a category rule. */
   allow_irreversible?: boolean;
   note?: string;
+  /** Per-tool narrowing, e.g. `{ connection_id, app, action }`. */
+  args_match?: Record<string, string>;
 }
 
 /** `PATCH /mcp/auto-approve/{id}`. */

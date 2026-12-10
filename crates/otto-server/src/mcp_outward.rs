@@ -589,7 +589,18 @@ pub(crate) async fn governed_invoke(
                 .await
         }
         None => {
-            let as_ = if !person_only_by_agent {
+            // A tool whose route refuses an agent credential
+            // (`GOVERNED_AS_PERSON`) runs as the person once a person or
+            // their auto-approve rule approved THIS call; ungoverned, it
+            // keeps the agent binding and the route refuses it.
+            let as_person = GOVERNED_AS_PERSON.contains(&short.as_str())
+                && matches!(
+                    decision,
+                    governance::Decision::Approved | governance::Decision::AutoApproved
+                );
+            let as_ = if as_person && !person_only_by_agent {
+                SelfCallAs::Caller(None)
+            } else if !person_only_by_agent {
                 SelfCallAs::Caller(self_call_binding(auth))
             } else if person_approved {
                 // The person who approved THIS call (single-use card, bound to
@@ -713,9 +724,14 @@ impl governance::Stages for OttoStages<'_> {
     /// the second toggle. A lookup failure resolves to None ⇒ the call stays
     /// gated (fail closed).
     async fn auto_approve(&mut self) -> bool {
-        self.auto_rule =
-            crate::mcp_auto_approve::resolve_for_call(self.ctx, self.auth, self.short, self.ws)
-                .await;
+        self.auto_rule = crate::mcp_auto_approve::resolve_for_call(
+            self.ctx,
+            self.auth,
+            self.short,
+            self.ws,
+            self.arguments,
+        )
+        .await;
         if let Some(rule) = &self.auto_rule {
             // Recorded on every terminal row below (dry-run and execution alike).
             self.audit.decision_reason = Some(otto_mcp::auto_approve::audit_reason(rule));

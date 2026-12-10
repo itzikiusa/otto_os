@@ -34,6 +34,8 @@ use otto_mcp::auto_approve::{
 use otto_state::{
     AutoApproveRulePatch, McpAutoApproveRepo, McpAutoApproveRule, NewAutoApproveRule,
 };
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -104,6 +106,7 @@ fn call_for<'a>(short: &'a str) -> AutoApproveCall<'a> {
         irreversible: tool_is_irreversible(short),
         workspace_id: None,
         session_id: None,
+        args: None,
     }
 }
 
@@ -159,6 +162,7 @@ pub(crate) async fn resolve_for_call(
     auth: &AuthContext,
     short: &str,
     call_ws: Option<&str>,
+    args: &Value,
 ) -> Option<McpAutoApproveRule> {
     if !tool_is_dangerous(short) {
         return None;
@@ -195,6 +199,7 @@ pub(crate) async fn resolve_for_call(
     let mut call = call_for(short);
     call.workspace_id = ws.as_deref();
     call.session_id = session;
+    call.args = Some(args);
     aa::resolve(&rules, &call).cloned()
 }
 
@@ -224,9 +229,13 @@ pub(crate) async fn sync_catalog_toggles(
     }
     let rules = r.list().await?;
     for t in next {
-        let existing = rules
-            .iter()
-            .find(|x| x.scope == SCOPE_GLOBAL && x.target_kind == TARGET_TOOL && &x.target == t);
+        // A narrowed rule (`args_match`) is not the catalog switch.
+        let existing = rules.iter().find(|x| {
+            x.scope == SCOPE_GLOBAL
+                && x.target_kind == TARGET_TOOL
+                && &x.target == t
+                && x.args_match.is_none()
+        });
         match existing {
             Some(x) if x.enabled => {}
             Some(x) => {
@@ -253,6 +262,7 @@ pub(crate) async fn sync_catalog_toggles(
                         target: t.clone(),
                         allow_irreversible: false,
                         note: None,
+                        args_match: None,
                         created_by: user.id.clone(),
                     })
                     .await?;
@@ -296,6 +306,58 @@ pub struct CreateAutoApproveReq {
     pub allow_irreversible: bool,
     #[serde(default)]
     pub note: Option<String>,
+    /// Narrowing: the rule covers only calls whose resolved arguments carry
+    /// these values (per-tool rules only).
+    #[serde(default)]
+    pub args_match: Option<BTreeMap<String, String>>,
+}
+
+/// A narrowing names arguments the tool takes, each with a value; a
+/// category rule takes none. Pure (catalog lookup only).
+fn validate_args_match(
+    kind: &str,
+    target: &str,
+    want: Option<BTreeMap<String, String>>,
+) -> Result<Option<BTreeMap<String, String>>, Error> {
+    let Some(want) = want.filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    if kind != TARGET_TOOL {
+        return Err(Error::Invalid(
+            "args_match narrows a per-tool rule only".into(),
+        ));
+    }
+    let specs = otto_mcp::outward::otto_tool_specs();
+    let props = specs
+        .iter()
+        .find(|s| s["name"] == format!("otto.{target}"))
+        .and_then(|s| s.pointer("/inputSchema/properties"))
+        .and_then(Value::as_object);
+    for (k, v) in &want {
+        if v.trim().is_empty() || !props.is_some_and(|p| p.contains_key(k)) {
+            return Err(Error::Invalid(format!(
+                "args_match: '{k}' is not an argument of otto.{target}, or it has no value"
+            )));
+        }
+    }
+    Ok(Some(want))
+}
+
+/// Whether a rule can reach a production-tagged connection, for the tools
+/// that act on one (`argocd_action`): the connection it names is prod, or it
+/// names none and some connection is. `None` for every other rule.
+async fn includes_production(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Option<bool> {
+    if rule.target_kind != TARGET_TOOL || rule.target != "argocd_action" {
+        return None;
+    }
+    let named = rule
+        .args_match
+        .as_ref()
+        .and_then(|m| m.get("connection_id"));
+    let conns = otto_argocd::connections::list(&ctx.pool).await.ok()?;
+    Some(conns.iter().any(|c| {
+        c.environment == otto_core::domain::Environment::Prod && named.is_none_or(|id| *id == c.id)
+    }))
 }
 
 fn yes() -> bool {
@@ -350,6 +412,9 @@ async fn rule_view(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Value {
     }
     v["irreversible"] =
         json!(rule.target_kind == TARGET_TOOL && tool_is_irreversible(&rule.target));
+    if let Some(prod) = includes_production(ctx, rule).await {
+        v["includes_production"] = json!(prod);
+    }
     v
 }
 
@@ -398,6 +463,8 @@ pub async fn create_rule(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
+    let args_match = validate_args_match(req.target_kind.as_str(), &target, req.args_match.clone())
+        .map_err(ApiError)?;
     let workspace_id = nonempty(&req.workspace_id);
     let session_id = nonempty(&req.session_id);
     match req.scope.as_str() {
@@ -454,6 +521,7 @@ pub async fn create_rule(
             target,
             allow_irreversible,
             note: nonempty(&req.note),
+            args_match,
             created_by: user.id.clone(),
         })
         .await
@@ -620,6 +688,7 @@ mod tests {
             target: target.into(),
             allow_irreversible,
             note: None,
+            args_match: None,
             created_by: "u".into(),
             created_at: "now".into(),
             updated_at: "now".into(),

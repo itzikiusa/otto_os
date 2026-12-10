@@ -48,13 +48,15 @@
     "otto_api_run_automation",
     "otto_api_upsert_request",
     "otto_approve_improvement_edit",
+    "otto_argocd_action",
+    "otto_argocd_get_app",
+    "otto_argocd_list_apps",
     "otto_ask_human_approval",
     "otto_broadcast_message",
     "otto_cancel_3d_job",
     "otto_cancel_audio_job",
     "otto_cancel_production",
     "otto_cancel_workflow_run",
-    "otto_ci_environments",
     "otto_close_session",
     "otto_comment_confluence_page",
     "otto_comment_issue",
@@ -428,13 +430,15 @@
     "otto_api_run_automation",
     "otto_api_upsert_request",
     "otto_approve_improvement_edit",
+    "otto_argocd_action",
+    "otto_argocd_get_app",
+    "otto_argocd_list_apps",
     "otto_ask_human_approval",
     "otto_broadcast_message",
     "otto_cancel_3d_job",
     "otto_cancel_audio_job",
     "otto_cancel_production",
     "otto_cancel_workflow_run",
-    "otto_ci_environments",
     "otto_close_session",
     "otto_comment_confluence_page",
     "otto_comment_issue",
@@ -630,13 +634,15 @@
     "otto_add_personal_agent_schedule",
     "otto_answer_flow_question",
     "otto_approve_improvement_edit",
+    "otto_argocd_action",
+    "otto_argocd_get_app",
+    "otto_argocd_list_apps",
     "otto_ask_human_approval",
     "otto_broadcast_message",
     "otto_cancel_3d_job",
     "otto_cancel_audio_job",
     "otto_cancel_production",
     "otto_cancel_workflow_run",
-    "otto_ci_environments",
     "otto_comment_confluence_page",
     "otto_comment_issue",
     "otto_consume_broker_messages",
@@ -6015,19 +6021,89 @@
         }
       }
     },
-    "otto_ci_environments": {
+    "otto_argocd_list_apps": {
       "type": "object",
-      "required": [
-        "controller_id",
-        "job"
-      ],
       "properties": {
-        "controller_id": {
+        "connection_id": {
           "type": "string"
         },
-        "job": {
+        "project": {
+          "type": "string"
+        },
+        "q": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_argocd_get_app": {
+      "type": "object",
+      "required": [
+        "connection_id",
+        "app"
+      ],
+      "properties": {
+        "connection_id": {
           "type": "string",
-          "description": "Full name, e.g. team/svc/main"
+          "description": "Connection id or name"
+        },
+        "app": {
+          "type": "string"
+        },
+        "part": {
+          "type": "string"
+        },
+        "app_namespace": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_argocd_action": {
+      "type": "object",
+      "required": [
+        "connection_id",
+        "app",
+        "action"
+      ],
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "description": "Connection id or name"
+        },
+        "app": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "app_namespace": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "prune": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "group": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
         }
       }
     },

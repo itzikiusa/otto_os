@@ -204,7 +204,8 @@ pub const GROUPS: &[ToolGroup] = &[
         id: "jenkins",
         label: "Jenkins",
         description: "Jenkins: controllers, jobs, builds, bounded logs, the linter and the step catalogue.",
-        prefixes: &["jenkins_"],
+        // Argo CD rides with Jenkins: one CI/CD page, one group.
+        prefixes: &["jenkins_", "argocd_"],
         exact: &["ci_environments"],
     },
     ToolGroup {

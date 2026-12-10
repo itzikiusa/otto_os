@@ -351,6 +351,14 @@ pub(crate) const KINDS: &[RefKind] = &[
         )
     },
     kind(
+        "argocd_connection",
+        "Argo CD connection",
+        Scope::Global,
+        "/api/v1/argocd/connections",
+        &["name", "url"],
+        "argocd_list_apps",
+    ),
+    kind(
         "design_artifact",
         "design artifact",
         Scope::Global,
