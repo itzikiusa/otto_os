@@ -109,16 +109,29 @@ pub async fn search(
                 .iter()
                 .any(|(f, level)| *f == feature && *level >= Capability::View)
     };
+    // API requests are app-wide: every workspace the caller can read.
+    let api_reach = if can(Feature::ApiClient) {
+        crate::routes::api_client::reach(&ctx, &user, WorkspaceRole::Viewer).await?
+    } else {
+        vec![]
+    };
     let sql_fut = futures_util::future::join_all(
         otto_state::search::Source::ALL
             .into_iter()
             .filter(|s| can(s.feature()))
             .map(|source| {
-                let (pool, ws_id, q) = (ctx.pool.clone(), ws_id.clone(), q.clone());
+                let (pool, q) = (ctx.pool.clone(), q.clone());
+                let wss = match source {
+                    otto_state::search::Source::ApiRequest => api_reach.clone(),
+                    _ => vec![ws_id.clone()],
+                };
                 async move {
-                    let rows = otto_state::search::search(&pool, source, &ws_id, &q, CAP)
-                        .await
-                        .unwrap_or_default();
+                    let mut rows = Vec::new();
+                    for ws in &wss {
+                        let found = otto_state::search::search(&pool, source, ws, &q, CAP).await;
+                        rows.extend(found.unwrap_or_default());
+                    }
+                    rows.truncate(CAP);
                     let actions: &[&str] = match source {
                         otto_state::search::Source::Story => {
                             &["open", "send-to-agent", "copy-context"]

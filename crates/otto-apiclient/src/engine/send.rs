@@ -12,7 +12,7 @@ pub async fn prepare_stream_leased(
     actor: &Id,
     confirm_allowed: bool,
 ) -> Result<(reqwest::RequestBuilder, Option<LeasedSocksProxy>), String> {
-    let repo = ctx.repo();
+    let repo = ctx.repo_for(actor).await.map_err(|e| e.to_string())?;
     let (mut vars, environment, env_blob) =
         resolve_environment(ctx, &repo, wid, request.environment_id.as_ref())
             .await
@@ -55,7 +55,7 @@ pub async fn prepare_stream_leased(
     )
     .await?;
     let (proxy_res, allow_local) = tokio::join!(
-        resolve_socks_proxy_leased(ctx, wid, req.ssh_connection_id.as_ref(), actor),
+        resolve_socks_proxy_leased(ctx, req.ssh_connection_id.as_ref(), actor),
         workspace_allows_local(ctx, wid),
     );
     let proxy = proxy_res?;

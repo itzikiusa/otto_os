@@ -62,6 +62,14 @@ impl ApiRunsRepo {
         Ok(bytes)
     }
 
+    /// The workspace run `id` was recorded in (its automation's).
+    pub async fn workspace_of(&self, id: &str) -> Result<String, sqlx::Error> {
+        sqlx::query_scalar("SELECT workspace_id FROM api_automation_runs WHERE id=?")
+            .bind(id)
+            .fetch_one(&self.0)
+            .await
+    }
+
     /// The whole run (every step).
     pub async fn get(&self, wid: &str, id: &str) -> Result<ApiAutomationRun, sqlx::Error> {
         self.get_from(wid, id, 0).await
@@ -125,14 +133,28 @@ impl ApiRunsRepo {
     /// Newest-first run LIST: headers with `steps_total` / `steps_passed`
     /// and NO step results (perf F2: it returned 50 full records). A legacy
     /// row's counts come from its inline steps, which are then dropped.
+    /// Runs of every workspace in `wids` (the API client is app-wide).
     pub async fn list(
         &self,
-        wid: &str,
+        wids: &[String],
         automation: Option<&str>,
         before: Option<&str>,
     ) -> Result<Vec<ApiAutomationRun>, sqlx::Error> {
-        let rows = sqlx::query("SELECT record_json, steps_total, steps_passed, steps_in_table FROM api_automation_runs WHERE workspace_id=? AND (? IS NULL OR automation_id=?) AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT 50")
-            .bind(wid).bind(automation).bind(automation).bind(before).bind(before).fetch_all(&self.0).await?;
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT record_json, steps_total, steps_passed, steps_in_table FROM api_automation_runs WHERE workspace_id IN (");
+        let mut list = qb.separated(", ");
+        for wid in wids {
+            list.push_bind(wid);
+        }
+        qb.push(") AND (")
+            .push_bind(automation)
+            .push(" IS NULL OR automation_id=")
+            .push_bind(automation)
+            .push(") AND (")
+            .push_bind(before)
+            .push(" IS NULL OR id<")
+            .push_bind(before)
+            .push(") ORDER BY id DESC LIMIT 50");
+        let rows = qb.build().fetch_all(&self.0).await?;
         rows.iter()
             .map(|row| {
                 let mut run = decode(row)?;
@@ -342,16 +364,26 @@ mod tests {
         run.result_rows.push(0);
         repo.save(&run).await.unwrap();
         assert!(repo.get("b", "run").await.is_err());
-        assert!(repo.list("b", None, None).await.unwrap().is_empty());
+        assert!(repo
+            .list(&["b".into()], None, None)
+            .await
+            .unwrap()
+            .is_empty());
         repo.recover_interrupted().await.unwrap();
         let saved = repo.get("a", "run").await.unwrap();
         assert_eq!(saved.status, "interrupted");
         assert_eq!(saved.report.steps.len(), 1);
         assert_eq!(saved.result_rows, vec![0]);
         assert!(saved.finished_at.is_some());
-        assert_eq!(repo.list("a", Some("auto"), None).await.unwrap().len(), 1);
+        assert_eq!(
+            repo.list(&["a".into()], Some("auto"), None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(repo
-            .list("a", Some("different"), None)
+            .list(&["a".into()], Some("different"), None)
             .await
             .unwrap()
             .is_empty());
@@ -464,7 +496,7 @@ mod tests {
         );
         assert!(delta.snapshot.is_null());
 
-        let listed = repo.list("a", None, None).await.unwrap();
+        let listed = repo.list(&["a".into()], None, None).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert!(listed[0].report.steps.is_empty());
         assert_eq!(listed[0].steps_total, Some(1000));
@@ -487,7 +519,7 @@ mod tests {
         let delta = repo.get_after("a", "old", 3).await.unwrap();
         assert_eq!(delta.report.steps.len(), 1);
         assert_eq!(delta.result_ids, vec!["s3".to_string()]);
-        let listed = repo.list("a", None, None).await.unwrap();
+        let listed = repo.list(&["a".into()], None, None).await.unwrap();
         assert_eq!(listed[0].steps_total, Some(4));
         assert_eq!(listed[0].steps_passed, Some(2));
         assert!(listed[0].report.steps.is_empty());
@@ -512,7 +544,7 @@ mod tests {
         );
         assert_eq!(repo.prune_runs("a", "auto", 2).await.unwrap(), 2);
         let mut left: Vec<String> = repo
-            .list("a", None, None)
+            .list(&["a".into()], None, None)
             .await
             .unwrap()
             .into_iter()

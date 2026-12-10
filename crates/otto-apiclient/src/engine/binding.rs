@@ -356,7 +356,7 @@ pub(crate) async fn marker_owners(
         let Ok(owner) = repo.get_request(&rid.to_string()).await else {
             continue;
         };
-        if &owner.workspace_id == wid {
+        if repo.reaches(&owner.workspace_id, wid) {
             owners.push(owner);
         }
     }
@@ -688,8 +688,8 @@ pub(crate) async fn resolve_exec_auth_with_prefetched(
             .get_request(&rid.to_string())
             .await
             .map_err(|_| "auth references a secret for an unknown request".to_string())?;
-        if &request.workspace_id != wid {
-            return Err("auth references a secret outside this workspace".to_string());
+        if !repo.reaches(&request.workspace_id, wid) {
+            return Err("auth references a secret outside your API client".to_string());
         }
         let _ = field;
         blobs.insert(r.clone(), api_secrets::load_blob_async(secrets, r).await);
@@ -789,7 +789,7 @@ pub async fn unbound_oauth_secret_host(
         let Ok(owner) = repo.get_request(&rid.to_string()).await else {
             continue;
         };
-        if &owner.workspace_id != wid {
+        if !repo.reaches(&owner.workspace_id, wid) {
             continue;
         }
         let saved = owner
@@ -831,7 +831,7 @@ pub async fn saved_request_target(
     environment_id: Option<&Id>,
 ) -> Option<String> {
     let request = repo.get_request(request_id).await.ok()?;
-    if &request.workspace_id != wid {
+    if !repo.reaches(&request.workspace_id, wid) {
         return None;
     }
     let env = match environment_id {
@@ -839,7 +839,7 @@ pub async fn saved_request_target(
         None => repo.active_environment(wid).await.ok().flatten(),
     };
     let vars = env
-        .filter(|env| &env.workspace_id == wid)
+        .filter(|env| repo.reaches(&env.workspace_id, wid))
         .and_then(|env| env.variables.as_object().cloned())
         .unwrap_or_default();
     Some(approval_target(&request.method, &request.url, &vars))

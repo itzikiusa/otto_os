@@ -10,7 +10,8 @@ pub async fn list_automations(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<ApiAutomation>>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
-    Ok(Json(repo(&ctx).list_automations(&wid).await?))
+    let repo = scoped(&ctx, &user, WorkspaceRole::Viewer).await?;
+    Ok(Json(repo.list_automations(&wid).await?))
 }
 
 /// `POST /workspaces/{wid}/api-client/automations`
@@ -50,12 +51,13 @@ pub async fn update_automation(
 ) -> ApiResult<Json<ApiAutomation>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
     let repo = repo(&ctx);
-    ensure_in_workspace(&repo.get_automation(&id).await?.workspace_id, &wid)?;
+    let ws = repo.get_automation(&id).await?.workspace_id;
+    require_ws_role(&ctx, &user, &ws, WorkspaceRole::Editor).await?;
     let steps = normalize_json_array(req.steps);
     let auto = repo
         .update_automation(&id, Some(req.name.trim()), Some(&steps))
         .await?;
-    notify_changed(&ctx, &wid, "automation", Some(&id), false);
+    notify_changed(&ctx, &auto.workspace_id, "automation", Some(&id), false);
     Ok(Json(auto))
 }
 
@@ -67,9 +69,10 @@ pub async fn delete_automation(
 ) -> ApiResult<StatusCode> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
     let repo = repo(&ctx);
-    ensure_in_workspace(&repo.get_automation(&id).await?.workspace_id, &wid)?;
+    let ws = repo.get_automation(&id).await?.workspace_id;
+    require_ws_role(&ctx, &user, &ws, WorkspaceRole::Editor).await?;
     repo.delete_automation(&id).await?;
-    notify_changed(&ctx, &wid, "automation", Some(&id), true);
+    notify_changed(&ctx, &ws, "automation", Some(&id), true);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -105,7 +108,7 @@ pub async fn run_automation(
     let reports = otto_state::api_runs::ApiRunsRepo(ctx.pool.clone());
     loop {
         let report = reports
-            .get(&wid, &run.id)
+            .get(&run.workspace_id, &run.id)
             .await
             .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
         if report.status != "running" {

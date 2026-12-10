@@ -22,6 +22,8 @@ mod activity_isolation;
 mod admin_sessions;
 #[path = "agent_run_recovery.rs"]
 mod agent_run_recovery;
+#[path = "api_client_global.rs"]
+mod api_client_global;
 #[path = "auth_security.rs"]
 mod auth_security;
 #[path = "canvas_refs_api.rs"]

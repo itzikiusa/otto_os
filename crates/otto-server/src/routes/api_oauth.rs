@@ -91,9 +91,7 @@ pub async fn start(
     let request = ApiClientRepo::new(ctx.pool.clone())
         .get_request(&req.request_id)
         .await?;
-    if request.workspace_id != wid {
-        return Err(ApiError(Error::NotFound("request".into())));
-    }
+    require_ws_role(&ctx, &user, &request.workspace_id, WorkspaceRole::Editor).await?;
     let secret_fingerprint = fingerprint(
         &api_secrets::load_blob_checked_async(
             &ctx.secrets,
@@ -352,13 +350,11 @@ async fn exchange(ctx: &ServerCtx, flow: &Flow, code: &str) -> Result<(), String
     // Take SQLite's write lock before checking auth, so a concurrent Save cannot
     // be overwritten during the Keychain/row update. Only auth columns change.
     let mut tx = ctx.pool.begin().await.map_err(|e| e.to_string())?;
-    let changed =
-        sqlx::query("UPDATE api_requests SET updated_at=updated_at WHERE id=? AND workspace_id=?")
-            .bind(&flow.request_id)
-            .bind(&flow.wid)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+    let changed = sqlx::query("UPDATE api_requests SET updated_at=updated_at WHERE id=?")
+        .bind(&flow.request_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
     if changed.rows_affected() != 1 {
         return Err("Saved request was removed.".into());
     }

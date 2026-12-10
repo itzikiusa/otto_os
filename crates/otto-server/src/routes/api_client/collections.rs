@@ -9,7 +9,8 @@ pub async fn list_collections(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<ApiCollection>>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
-    Ok(Json(repo(&ctx).list_collections(&wid).await?))
+    let repo = scoped(&ctx, &user, WorkspaceRole::Viewer).await?;
+    Ok(Json(repo.list_collections(&wid).await?))
 }
 
 /// Tell the workspace's open API clients a saved object changed (perf N4) —
@@ -41,11 +42,14 @@ pub async fn create_collection(
     if req.name.trim().is_empty() {
         return Err(Error::Invalid("collection name must not be empty".into()).into());
     }
-    ensure_collection_in_workspace(&repo(&ctx), req.parent_id.as_deref(), &wid).await?;
-    let position = repo(&ctx).count_collections(&wid).await?;
+    let home = collection_home(&ctx, &user, req.parent_id.as_deref(), &wid).await?;
+    let position = scoped(&ctx, &user, WorkspaceRole::Viewer)
+        .await?
+        .count_collections(&wid)
+        .await?;
     let col = repo(&ctx)
         .create_collection(NewApiCollection {
-            workspace_id: wid,
+            workspace_id: home,
             name: req.name.trim().to_string(),
             parent_id: req.parent_id,
             position,
@@ -65,11 +69,12 @@ pub async fn update_collection(
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
     let repo = repo(&ctx);
     let existing = repo.get_collection(&id).await?;
-    ensure_in_workspace(&existing.workspace_id, &wid)?;
+    require_ws_role(&ctx, &user, &existing.workspace_id, WorkspaceRole::Editor).await?;
     // Only a CHANGED parent is validated, so a legacy row can still be renamed.
+    let mut home = existing.workspace_id.clone();
     if req.parent_id != existing.parent_id {
+        home = collection_home(&ctx, &user, req.parent_id.as_deref(), &home).await?;
         if let Some(parent) = req.parent_id.as_deref() {
-            ensure_collection_in_workspace(&repo, Some(parent), &wid).await?;
             if repo.collection_parent_would_cycle(&id, parent).await? {
                 return Err(ApiError(Error::Invalid(
                     "a collection can't be moved under itself or one of its sub-collections".into(),
@@ -77,10 +82,14 @@ pub async fn update_collection(
             }
         }
     }
-    let col = repo
+    let mut col = repo
         .update_collection(&id, Some(req.name.trim()), Some(req.parent_id.as_deref()))
         .await?;
-    notify_changed(&ctx, &wid, "collection", Some(&id), false);
+    if home != existing.workspace_id {
+        repo.rehome_collection(&id, &home).await?;
+        col.workspace_id = home;
+    }
+    notify_changed(&ctx, &col.workspace_id, "collection", Some(&id), false);
     Ok(Json(col))
 }
 
@@ -92,102 +101,33 @@ pub async fn delete_collection(
 ) -> ApiResult<StatusCode> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
     let repo = repo(&ctx);
-    ensure_in_workspace(&repo.get_collection(&id).await?.workspace_id, &wid)?;
+    let ws = repo.get_collection(&id).await?.workspace_id;
+    require_ws_role(&ctx, &user, &ws, WorkspaceRole::Editor).await?;
     repo.delete_collection(&id).await?;
-    notify_changed(&ctx, &wid, "collection", Some(&id), true);
+    notify_changed(&ctx, &ws, "collection", Some(&id), true);
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// 400 unless `collection_id` (when given) is a collection of `wid`
-/// (data-integrity-2-05). The `parent_id` / `collection_id` FKs only prove the
-/// id exists in SOME workspace: a row filed under another workspace's
-/// collection is never reached by that workspace's tree (so it vanishes from
-/// the UI), and the other workspace's delete would cascade into this one.
-/// Agents reach these routes through `otto_api_upsert_request`, so a
-/// model-chosen id is enough to trigger it.
-pub(crate) async fn ensure_collection_in_workspace(
-    repo: &ApiClientRepo,
+/// The workspace a row filed under `collection_id` lives in: that
+/// collection's (the caller needs Editor there), else `fallback`. A row and
+/// its collection always share a workspace (data-integrity-2-05): an older
+/// build shows each workspace only its own tree, and a workspace's delete
+/// cascades through it. Agents reach these routes through
+/// `otto_api_upsert_request`, so the id may be anything: a missing one is a 400.
+pub(crate) async fn collection_home(
+    ctx: &ServerCtx,
+    user: &User,
     collection_id: Option<&str>,
-    wid: &Id,
-) -> Result<(), ApiError> {
+    fallback: &Id,
+) -> Result<Id, ApiError> {
     let Some(cid) = collection_id else {
-        return Ok(());
+        return Ok(fallback.clone());
     };
-    match repo.collection_workspace(cid).await? {
-        Some(owner) if &owner == wid => Ok(()),
-        _ => Err(ApiError(Error::Invalid(format!(
-            "collection {cid} is not in this workspace"
-        )))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn two_workspaces() -> (ApiClientRepo, Id, Id) {
-        let opts = sqlx::sqlite::SqliteConnectOptions::new()
-            .in_memory(true)
-            .foreign_keys(true);
-        let pool = otto_state::DbPool::from(
-            sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(opts)
-                .await
-                .unwrap(),
-        );
-        otto_state::migrator().run(&pool).await.unwrap();
-        let now = chrono::Utc::now().to_rfc3339();
-        let (a, b) = (otto_core::new_id(), otto_core::new_id());
-        for ws in [&a, &b] {
-            sqlx::query(
-                "INSERT INTO workspaces (id, name, root_path, created_at) VALUES (?, 'ws', '/tmp', ?)",
-            )
-            .bind(ws)
-            .bind(&now)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        (ApiClientRepo::new(pool), a, b)
-    }
-
-    /// data-integrity-2-05: a parent / collection id from another workspace
-    /// (or one that doesn't exist) is rejected; one from this workspace and
-    /// "none" pass.
-    #[tokio::test]
-    async fn collection_refs_must_belong_to_the_workspace() {
-        let (repo, a, b) = two_workspaces().await;
-        let foreign = repo
-            .create_collection(NewApiCollection {
-                workspace_id: b.clone(),
-                name: "theirs".into(),
-                parent_id: None,
-                position: 0,
-            })
-            .await
-            .unwrap();
-        let own = repo
-            .create_collection(NewApiCollection {
-                workspace_id: a.clone(),
-                name: "ours".into(),
-                parent_id: None,
-                position: 0,
-            })
-            .await
-            .unwrap();
-        assert!(ensure_collection_in_workspace(&repo, None, &a)
-            .await
-            .is_ok());
-        assert!(ensure_collection_in_workspace(&repo, Some(&own.id), &a)
-            .await
-            .is_ok());
-        let err = ensure_collection_in_workspace(&repo, Some(&foreign.id), &a)
-            .await
-            .unwrap_err();
-        assert!(matches!(err.0, Error::Invalid(_)), "{:?}", err.0);
-        assert!(ensure_collection_in_workspace(&repo, Some("missing"), &a)
-            .await
-            .is_err());
-    }
+    let Some(ws) = repo(ctx).collection_workspace(cid).await? else {
+        return Err(ApiError(Error::Invalid(format!(
+            "collection {cid} does not exist"
+        ))));
+    };
+    require_ws_role(ctx, user, &ws, WorkspaceRole::Editor).await?;
+    Ok(ws)
 }

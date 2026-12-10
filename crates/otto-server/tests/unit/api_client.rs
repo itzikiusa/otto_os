@@ -228,7 +228,7 @@ async fn resolve_exec_auth_resolves_own_and_rejects_foreign() {
     )
     .await
     .unwrap_err();
-    assert!(err.contains("outside this workspace"), "{err}");
+    assert!(err.contains("outside your API client"), "{err}");
 
     // History snapshots redact markers AND plaintext to ***.
     let red = api_secrets::redact_auth(&stored.auth);
