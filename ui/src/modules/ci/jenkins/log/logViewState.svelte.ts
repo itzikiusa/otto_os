@@ -172,7 +172,7 @@ function schedule(): void {
 /** The kept state of one build (a fresh copy; the default when none). */
 export function getLogView(key: string): LogViewState {
   const st = load().get(key);
-  return st ? structuredClone(st) : defaultLogView();
+  return st ? clone(st) : defaultLogView();
 }
 
 export function hasLogView(key: string): boolean {
@@ -181,11 +181,16 @@ export function hasLogView(key: string): boolean {
 
 export function patchLogView(key: string, patch: Partial<LogViewState>): LogViewState {
   const map = load();
-  const next: LogViewState = { ...(map.get(key) ?? defaultLogView()), ...structuredClone(patch), at: Date.now() };
+  const next: LogViewState = { ...(map.get(key) ?? defaultLogView()), ...clone(patch), at: Date.now() };
   map.delete(key);
   map.set(key, next);
   schedule();
-  return structuredClone(next);
+  return clone(next);
+}
+
+/** A plain deep copy (also of a Svelte state proxy, which structuredClone refuses). */
+function clone<T>(v: T): T {
+  return JSON.parse(JSON.stringify(v)) as T;
 }
 
 export function getLogPrefs(): LogPrefs {

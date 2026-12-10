@@ -59,6 +59,7 @@
         model = new LogModel(controller, job, number);
         view = getLogView(k);
         saved = hasLogView(k);
+        findText = view.find.text;
         landed = false;
       }
     });
@@ -184,6 +185,8 @@
   /** Open what holds `line` and scroll to it. */
   function reveal(line: number, stageNo: number, block: number, center: boolean): void {
     if (!outline) return;
+    // Going somewhere stops following the end.
+    if (running && view.follow) patch({ follow: false });
     if (!raw && !filterQuery) {
       const folds = revealFolds(outline, stageNo, block);
       if (Object.keys(folds).some((k) => view.folds[k] !== true)) patch({ folds: { ...view.folds, ...folds } });
@@ -220,11 +223,14 @@
     const o = outline;
     if (!o || landed) return;
     untrack(() => {
+      const anchor = saved ? view.anchor : null;
+      // A finished log still downloading may hold its first error further on.
+      if (!anchor && !o.first_error && !o.complete && !o.more) return;
       landed = true;
       if (view.find.text) void model.runSearch(view.find.text, view.find.matchCase);
-      if (saved && view.anchor) {
-        pending = { line: view.anchor.line, offset: view.anchor.offset, center: false };
-        for (const s of o.stages) if (view.folds[`s${s.id}`] && s.lines[0] <= view.anchor.line && view.anchor.line < s.lines[1]) void model.needPage(s.id, 0);
+      if (anchor) {
+        pending = { line: anchor.line, offset: anchor.offset, center: false };
+        for (const s of o.stages) if (view.folds[`s${s.id}`] && s.lines[0] <= anchor.line && anchor.line < s.lines[1]) void model.needPage(s.id, 0);
         seek();
       } else if (o.first_error && !o.more && view.mode === 'structured') {
         reveal(o.first_error.line, o.first_error.stage, o.first_error.block, true);
@@ -246,15 +252,18 @@
   });
   function revealStage(name: string): void {
     const s = outline?.stages.find((x) => x.name === name);
-    if (!s) return;
-    if (view.folds[`s${s.id}`] !== true) patch({ folds: { ...view.folds, ...revealFolds(outline!, s.id, -1) } });
-    pending = { line: s.lines[0], offset: 0, center: false };
-    seek();
+    if (s) reveal(s.lines[0], s.id, -1, false);
   }
 
-  const follow = $derived(running && view.follow && !pending);
-  function onview(top: number, offset: number, atBottom: boolean, user: boolean): void {
+  const follow = $derived(running && view.follow);
+  function jumpEnd(): void {
     if (count === 0) return;
+    pending = null;
+    target = { index: count - 1, v: ++tv };
+    if (running) patch({ follow: true });
+  }
+  function onview(top: number, offset: number, atBottom: boolean, user: boolean): void {
+    if (count === 0 || !landed) return;
     const line = raw ? top : (rows[top]?.line ?? 0);
     // Keep the anchor relative to the first row on that line (logRows.rowForLine).
     const first = raw ? top : rowForLine(rows, line);
@@ -351,6 +360,9 @@
       { label: 'Show pipeline steps', checked: prefs.steps, action: () => setPrefs({ steps: !prefs.steps }) },
       { label: `Timestamps: ${TIME_LABEL[view.time]}`, children: (['clock', 'elapsed', 'off'] as const).map((t) => ({ label: TIME_LABEL[t], checked: view.time === t, action: () => patch({ time: t }) })) },
       ...(phone ? [{ separator: true }, { label: 'Expand all', icon: 'unfold', action: () => expandAll(true) }, { label: 'Collapse all', icon: 'fold', action: () => expandAll(false) }] : []),
+      { separator: true },
+      { label: 'Jump to first error', icon: 'warning', disabled: !outline?.first_error, action: () => { const f = outline?.first_error; if (f) reveal(f.line, f.stage, f.block, true); } },
+      { label: 'Jump to end', icon: 'arrowDown', disabled: count === 0, action: jumpEnd },
       { separator: true },
       { label: 'Open in Jenkins', icon: 'external', action: () => void openExternal(consoleUrl) },
     ]);
