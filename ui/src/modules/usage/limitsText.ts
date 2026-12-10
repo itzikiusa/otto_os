@@ -3,10 +3,11 @@
 // `node --test` can load it.
 //
 // The rule this file keeps: a percent is only ever shown next to its age.
-// A fresh snapshot reads "87% left"; a stale one "87% left 3 h ago"; a window
-// that reset after the snapshot shows no percent at all.
+// A fresh snapshot reads "87% left"; a stale one "was 87% left 3 h ago" (never
+// as the state now); a window that reset after the snapshot shows no percent.
 import type { AccountLimits, ClaudeCheck, WindowLimit } from '../../lib/api/types/usage-limits';
 import { usageProviderLabel } from './providerCoverage.ts';
+import { pluralNoun } from '../../lib/plural.ts';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -96,7 +97,7 @@ function percentLine(w: WindowLimit, stale: boolean, takenAt: string | null, now
   const reset = resetText(w, now);
   if (stale) {
     const age = ageText(takenAt, now);
-    return [age ? `${left} ${age}` : `${left} (old reading)`, reset].filter(Boolean).join(' · ');
+    return [age ? `was ${left} ${age}` : `was ${left} (old reading)`, reset].filter(Boolean).join(' · ');
   }
   return [left, reset].filter(Boolean).join(' · ');
 }
@@ -130,6 +131,30 @@ export function creditsText(c: AccountLimits['credits']): string {
   const n = Number(c.balance);
   if (c.balance === null || !Number.isFinite(n)) return '';
   return `Credits: ${n.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+}
+
+/** The login's main allowance (the windows every model shares) is used up but
+ *  it has credits, so turns go on and draw on them (Codex). */
+export function usingCredits(a: Pick<AccountLimits, 'windows' | 'credits'>, now: number): boolean {
+  const c = a.credits;
+  const balance = c?.balance == null ? NaN : Number(c.balance);
+  if (!c || !(c.unlimited || (c.has_credits && !(balance <= 0)))) return false;
+  return a.windows.some((w) => windowGroup(w) === '' && isExhausted(w, now));
+}
+
+/** The credits line: "Weekly limit reached — now using credits · Credits:
+ *  62,166.99 (read 2 min ago)" while they are being spent, else the balance,
+ *  with its age once the reading is old. '' when the login has none. */
+export function creditsLine(a: Pick<AccountLimits, 'windows' | 'credits' | 'taken_at'>, stale: boolean, now: number): string {
+  const credits = creditsText(a.credits);
+  if (!credits) return '';
+  const age = ageText(a.taken_at, now);
+  if (usingCredits(a, now)) {
+    const hit = a.windows.filter((w) => windowGroup(w) === '' && isExhausted(w, now)).map((w) => w.name);
+    const what = `${hit.join(' and ')} ${pluralNoun(hit.length, 'limit')} reached`;
+    return `${what} — now using credits · ${credits}${age ? ` (read ${age})` : ''}`;
+  }
+  return stale && age ? `${credits} (read ${age})` : credits;
 }
 
 /** Screen-reader name for one bar. */
@@ -172,7 +197,7 @@ export function providerMeter(
   const top = live.reduce((x, y) => ((y.used_percent ?? 0) > (x.used_percent ?? 0) ? y : x));
   const used = Math.round(top.used_percent ?? 0);
   const tone = used >= 95 ? 'danger' : used >= 80 || partial ? 'warning' : 'ok';
-  const lines = [`${providerName(a.provider)} · ${a.label}`, ...(summary.text ? [summary.text] : []), ...a.windows.map((w) => `${w.name}: ${windowText(w, false, a.taken_at, now)}`)];
+  const lines = [`${providerName(a.provider)} · ${a.label}`, ...(summary.text ? [summary.text] : []), ...(usingCredits(a, now) ? [creditsLine(a, false, now)] : []), ...a.windows.map((w) => `${w.name}: ${windowText(w, false, a.taken_at, now)}`)];
   return { short: windowShort(top), used, tone, lines, partial, atLimit: summary.blocked.map((g) => g.name) };
 }
 
@@ -255,9 +280,16 @@ export interface LimitSummary {
 }
 
 /** Whether the login is fully blocked, partly (some model groups), or not:
- *  full only when the main group or every group is exhausted. */
-export function limitSummary(a: Pick<AccountLimits, 'limit_reached' | 'windows'>, stale: boolean, now: number): LimitSummary {
-  if (!limitReachedShown(a, stale, now)) return { kind: 'none', blocked: [], available: [], text: '' };
+ *  full only when the main group or every group is exhausted. Not blocked
+ *  while it runs on credits (`creditsLine` says so). */
+export function limitSummary(
+  a: Pick<AccountLimits, 'limit_reached' | 'windows'> & Partial<Pick<AccountLimits, 'credits'>>,
+  stale: boolean,
+  now: number,
+): LimitSummary {
+  if (!limitReachedShown(a, stale, now) || usingCredits({ windows: a.windows, credits: a.credits ?? null }, now)) {
+    return { kind: 'none', blocked: [], available: [], text: '' };
+  }
   const groups = limitGroups(a, now);
   const blocked = groups.filter((g) => g.exhausted);
   const available = groups.filter((g) => !g.exhausted);

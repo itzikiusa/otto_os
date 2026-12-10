@@ -210,6 +210,7 @@ pub struct AccountLimits {
     /// `default` (the CLI's own home) | `config_dir` (`~/.claude-*`) | `account`.
     pub source: String,
     pub status: LimitStatus,
+    /// Why there are no numbers (`unknown`), or why a `stale` Codex row's are old.
     pub reason: Option<String>,
     /// As the CLI names it (`pro`, `plus`, …).
     pub plan: Option<String>,

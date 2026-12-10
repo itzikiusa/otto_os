@@ -551,7 +551,7 @@ ClickHouse: the numbers come from files the CLIs already write, read on demand
 
 | Login | Source | What Otto shows |
 |---|---|---|
-| Codex (default `~/.codex` / `$CODEX_HOME`, and each Codex subscription profile) | The `rate_limits` object on the newest `token_count` line of the newest rollouts (`primary` / `secondary` windows with `used_percent`, `window_minutes`, `resets_at`; `credits`; `plan_type`). Both rollout layouts; older `resets_in_seconds` and RFC 3339 `resets_at` are read too. | Each window: `% left · resets in 3 d 4 h`, plan, credits. Model-specific buckets (`limit_id` other than `codex`) appear as extra windows named after the bucket. |
+| Codex (default `~/.codex` / `$CODEX_HOME`, and each Codex subscription profile) | Live first: the login's own `codex app-server` answers `account/rateLimits/read` (no turn, no tokens; cached 5 min per `CODEX_HOME`). A subscription profile keeps its login in the Keychain, so it is asked with the same `-c forced_login_method="chatgpt" -c cli_auth_credentials_store="keyring"` its sessions run with (without them Codex answers "authentication required"). When that fails, or a turn is newer, the `rate_limits` object on the newest `token_count` line of the newest rollouts (`primary` / `secondary` windows with `used_percent`, `window_minutes`, `resets_at`; `credits`; `plan_type`). Both rollout layouts; older `resets_in_seconds` and RFC 3339 `resets_at` are read too. | Each window: `% left · resets in 3 d 4 h`, plan, credits. Model-specific buckets (`limit_id` other than `codex`) appear as extra windows named after the bucket. A used-up main window on a login with credits reads "Weekly limit reached — now using credits · Credits: 62,166.99 (read 2 min ago)" (a warning, not "new turns wait"). |
 | Codex with an API key | `rate_limits: null` | `Unknown` — "This login reports no plan limits". |
 | Claude Code (default, every `~/.claude-*`, each Claude profile) | Claude Code writes no plan limits to disk. Otto keeps the newest reading per window in memory, keyed by the login's config dir, from (1) `rate_limit_event` frames a structured (stream-json) Claude session prints, and (2) only when the owner turns on **Check with Anthropic** for that login, the login's own `claude` CLI answering the `get_usage` control request. | `5-hour`, `Weekly`, `Weekly · Opus/Sonnet/<model>` windows (newer CLIs list them in `rate_limits.limits[]`; a limit listed but not in effect, `is_active: false`, is shown dimmed with "not in effect now"; a null window is left out), plan; `Unknown` with the reason when nothing was seen or a check failed. |
 | Antigravity (root, default login) | Nothing on disk. Otto asks the installed CLI: `agy -p /usage --output-format json` answers without a turn or quota spend. | One window per quota bucket: `Gemini Models · 5-hour`, `Claude and GPT models · Weekly`, …; `Unknown` with agy's error when it fails. |
@@ -568,9 +568,12 @@ first agy turn has run.
 
 Root also sees the machine's default CLI homes; everyone sees their own
 subscription profiles (Settings ▸ Providers). **Freshness:** a reading older
-than 30 min is marked **Stale** and every percent on it carries its age ("8% left
-5 h ago"); a window whose reset time passed after the reading shows no percent
-at all ("Reset since the last reading"). The page re-reads once a minute while
+than 30 min is marked **Stale**, every percent on it is in the past tense with its
+age ("was 8% left 5 h ago"), its credits carry their age, and a stale Codex row
+says why (the live check's failure, or that Codex has not reported yet) and that
+the numbers are from the login's last turn Otto saw — use since then, in a
+terminal or on another device, is not counted; a window whose reset time passed
+after the reading shows no percent at all ("Reset since the last reading"). The page re-reads once a minute while
 visible; the daemon caches each Codex root's answer for 15 s and each agy/grok/muse
 answer for 5 min (an expired one is shown while a fresh one is fetched).
 
