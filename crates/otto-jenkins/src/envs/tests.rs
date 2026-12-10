@@ -608,6 +608,7 @@ fn an_empty_filter_bounds_the_branches_a_compare_fetches() {
         name,
         kind,
         commit: "c".repeat(40),
+        date: None,
     };
     let mut refs: Vec<RemoteRef> = (0..45)
         .map(|i| r(format!("release/1.{i:02}"), RefKind::Branch))
@@ -659,20 +660,28 @@ async fn source_commits_outside_the_filter_are_explained() {
 async fn sources_list_matching_branches_and_tags() {
     let f = fixture();
     let reader = Reader::new(&f.data);
-    let s = sources(&reader, &f.source, "release, V1").await.unwrap();
-    let names: Vec<(&str, RefKind)> = s.refs.iter().map(|r| (r.name.as_str(), r.kind)).collect();
-    assert_eq!(
-        names,
-        [("v1.0.0", RefKind::Tag), ("release/1.0.1", RefKind::Branch)]
-    );
+    let s = sources(&reader, &f.source, "release, V1", None)
+        .await
+        .unwrap();
+    // (Their order is by date: source_refs_are_newest_first_by_tag_or_commit_date.)
+    let mut got: Vec<(&str, RefKind, &str)> = s
+        .refs
+        .iter()
+        .map(|r| (r.name.as_str(), r.kind, r.commit.as_str()))
+        .collect();
+    got.sort_by_key(|g| g.0);
     // The annotated tag points at its commit, not the tag object.
-    assert_eq!(s.refs[0].commit, f.c[0]);
-    assert_eq!(s.refs[1].commit, f.c[2]);
+    assert_eq!(
+        got,
+        [
+            ("release/1.0.1", RefKind::Branch, f.c[2].as_str()),
+            ("v1.0.0", RefKind::Tag, f.c[0].as_str())
+        ]
+    );
+    assert!(s.refs.iter().all(|r| r.date.is_some()), "{:?}", s.refs);
     assert!(!s.truncated);
-    let all = sources(&reader, &f.source, "").await.unwrap();
+    let all = sources(&reader, &f.source, "", None).await.unwrap();
     assert_eq!(all.refs.len(), 4, "{:?}", all.refs);
-    // ls-remote only: nothing was fetched.
-    assert_eq!(git::cache_usage(&f.data), 0);
 }
 
 #[tokio::test]
@@ -900,4 +909,289 @@ async fn a_source_path_narrows_the_commits_to_that_folder() {
     let src = cmp.source.unwrap();
     let ahead: Vec<&str> = src.ahead.iter().map(|c| c.subject.as_str()).collect();
     assert_eq!(ahead, ["fix the cart"], "{:?}", src.note);
+}
+
+// ------------------------------------------------- network budget (counted)
+
+/// A stand-in `ssh` for `ssh://localhost/<path>` addresses: it serves the
+/// local repository at `<path>` and logs every connection — `ls-remote`,
+/// `fetch`, a lazy blob fetch inside `cat-file` — to `<path>/net.log`.
+pub(super) const FAKE_SSH: &str =
+    r#"sh -c 'eval "set -- $2"; echo "$1" >> "$2/net.log"; unset GIT_DIR; exec "$@"' fake-ssh"#;
+
+/// The fixture's repositories behind [`FAKE_SSH`].
+fn over_ssh(f: &mut Fixture) {
+    for url in [&mut f.deploy, &mut f.source] {
+        *url = url.replace("file://", "ssh://localhost");
+    }
+}
+
+/// Network gits against `url` since the last call.
+fn net(url: &str, seen: &mut usize) -> usize {
+    let log = format!("{}/net.log", url.trim_start_matches("ssh://localhost"));
+    let all = std::fs::read_to_string(log).map_or(0, |s| s.lines().count());
+    std::mem::replace(seen, all).abs_diff(all)
+}
+
+/// Commit `version` as the root values.yml of `branch` (new: an orphan) and push it.
+fn deploy_version(f: &Fixture, branch: &str, version: &str, new: bool) {
+    let work = f._tmp.path().join("deploy-work");
+    if new {
+        g(&work, &["checkout", "-q", "--orphan", branch]);
+    } else {
+        g(&work, &["checkout", "-q", branch]);
+    }
+    let yml = format!("app:\n  service:\n    version: {version}\n");
+    commit(
+        &work,
+        "values.yml",
+        &yml,
+        &format!("gateway ver: {version}"),
+    );
+    let bare = f.deploy.trim_start_matches("ssh://localhost");
+    g(&work, &["push", "-q", "-f", bare, branch]);
+}
+
+#[tokio::test]
+async fn a_read_costs_two_network_gits_whatever_the_environments() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let mut s = set();
+    s.deploy_repo = f.deploy.clone();
+    for (i, env) in ["dev", "qa", "uat"].into_iter().enumerate() {
+        let v = format!("1.0.{i}-2{i}-abcdef{i}");
+        deploy_version(&f, &format!("eu/{env}/shop/gateway"), &v, true);
+        s.presets
+            .push(preset(env, &format!("eu/{env}/{{project}}/{{name}}"), None));
+    }
+    let link = resolve(Some(&s), &link("gateway", "shop")).unwrap();
+    let reader = Reader::new(&f.data);
+    let (mut seen, mut steps) = (0, Vec::new());
+    let rows = read_environments(&reader, &link).await.unwrap();
+    let versions: std::collections::BTreeSet<_> = rows.iter().map(|r| r.version.clone()).collect();
+    assert_eq!(versions.len(), 5, "{rows:?}");
+    assert!(rows.iter().all(|r| r.version.is_some()), "{rows:?}");
+    steps.push(("first read", net(&f.deploy, &mut seen)));
+    read_environments(&reader, &link).await.unwrap();
+    steps.push(("nothing moved", net(&f.deploy, &mut seen)));
+    deploy_version(&f, "eu/qa/shop/gateway", "1.0.9-29-abcdef9", false);
+    let rows = read_environments(&reader, &link).await.unwrap();
+    assert_eq!(rows[3].version.as_deref(), Some("1.0.9-29-abcdef9"));
+    assert_eq!(rows[3].build, Some(29));
+    steps.push(("one branch moved", net(&f.deploy, &mut seen)));
+    let cmp = compare(&reader, &link, "qa", "dev").await.unwrap();
+    assert!(
+        cmp.diff.contains("+    version: 1.0.9-29-abcdef9"),
+        "{}",
+        cmp.diff
+    );
+    steps.push(("compare after a read", net(&f.deploy, &mut seen)));
+    assert_eq!(
+        steps,
+        [
+            ("first read", 2),
+            ("nothing moved", 1),
+            ("one branch moved", 2),
+            ("compare after a read", 0)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_missing_or_deleted_branch_says_so_and_the_rest_still_read() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let link = fixture_link(&f);
+    let reader = Reader::new(&f.data);
+    let mut seen = 0;
+    let rows = read_environments(&reader, &link).await.unwrap();
+    eprintln!(
+        "a read with a missing branch: {} network gits",
+        net(&f.deploy, &mut seen)
+    );
+    assert!(rows[2].error.as_deref().unwrap().contains("No such branch"));
+    assert_eq!((rows[0].build, rows[1].build), (Some(12), Some(11)));
+    // Deleted on the remote: the row says so, not the cache's old head…
+    let bare = f.deploy.trim_start_matches("ssh://localhost");
+    g(
+        Path::new(bare),
+        &["update-ref", "-d", "refs/heads/eu/production/shop/gateway"],
+    );
+    let rows = read_environments(&reader, &link).await.unwrap();
+    assert_eq!(rows[1].commit, None);
+    assert!(rows[1].error.as_deref().unwrap().contains("No such branch"));
+    assert_eq!(rows[0].build, Some(12));
+    // …and a compare does not bring it back from the cache.
+    assert!(compare(&reader, &link, "Staging", "Production")
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn the_source_card_costs_two_network_gits_then_one() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let reader = Reader::new(&f.data);
+    let (mut seen, mut steps) = (0, Vec::new());
+    let s = sources(&reader, &f.source, "release, v1", None)
+        .await
+        .unwrap();
+    assert_eq!(s.refs.len(), 2);
+    steps.push(("first read", net(&f.source, &mut seen)));
+    sources(&reader, &f.source, "release, v1", None)
+        .await
+        .unwrap();
+    steps.push(("no new ref", net(&f.source, &mut seen)));
+    let bare = f.source.trim_start_matches("ssh://localhost");
+    g(Path::new(bare), &["tag", "v1.0.2", &f.c[1]]);
+    let s = sources(&reader, &f.source, "release, v1", None)
+        .await
+        .unwrap();
+    assert_eq!(s.refs.len(), 3);
+    steps.push(("a new tag", net(&f.source, &mut seen)));
+    // A compare after the card read needs nothing from the source repository.
+    let cmp = compare(&reader, &fixture_link(&f), "Staging", "Production")
+        .await
+        .unwrap();
+    assert_eq!(cmp.source.unwrap().ahead.len(), 2);
+    steps.push(("compare after the card", net(&f.source, &mut seen)));
+    assert_eq!(
+        steps,
+        [
+            ("first read", 2),
+            ("no new ref", 1),
+            ("a new tag", 2),
+            ("compare after the card", 0)
+        ]
+    );
+}
+
+/// `git` in `dir` with author, committer and tagger dates at `date`.
+fn g_at(dir: &Path, date: &str, args: &[&str]) -> String {
+    let out = otto_git_cmd::test_git()
+        .current_dir(dir)
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[tokio::test]
+async fn source_refs_are_newest_first_by_tag_or_commit_date() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    g(&work, &["init", "-q", "-b", "main"]);
+    let at = |date: &str, msg: &str| {
+        std::fs::write(work.join("a.txt"), msg).unwrap();
+        g_at(&work, date, &["add", "a.txt"]);
+        g_at(&work, date, &["commit", "-q", "-m", msg]);
+        g(&work, &["rev-parse", "HEAD"])
+    };
+    let old = at("2026-01-01T10:00:00Z", "old");
+    let mid = at("2026-04-01T10:00:00Z", "mid");
+    let new = at("2026-06-01T10:00:00Z", "new");
+    // An annotated tag made in March on January's commit: the tag's date.
+    g_at(
+        &work,
+        "2026-03-01T10:00:00Z",
+        &["tag", "-a", "v3.02.29-Deployed", "-m", "x", &old],
+    );
+    // A lightweight tag and a branch: their commits' dates.
+    g(&work, &["tag", "6.00.06-41-abc1234-DEPLOYED", &new]);
+    g(&work, &["branch", "release/5.0", &mid]);
+    let bare = tmp.path().join("src.git");
+    g(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            work.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    serve_filters(&bare);
+    let url = format!("file://{}", bare.display());
+    let reader = Reader::new(&tmp.path().join("data"));
+    let s = sources(&reader, &url, "deployed, release", None)
+        .await
+        .unwrap();
+    let got: Vec<(&str, String)> = s
+        .refs
+        .iter()
+        .map(|r| {
+            (
+                r.name.as_str(),
+                r.date.map(|d| d.to_rfc3339()).unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "6.00.06-41-abc1234-DEPLOYED",
+                "2026-06-01T10:00:00+00:00".into()
+            ),
+            ("release/5.0", "2026-04-01T10:00:00+00:00".into()),
+            ("v3.02.29-Deployed", "2026-03-01T10:00:00+00:00".into()),
+        ]
+    );
+    // The card's fetch is the compare's: those commits are now in the cache.
+    let dir = reader.repo_dir(&url);
+    assert_eq!(
+        git::full_sha(&dir, &old[..7]).await.as_deref(),
+        Some(old.as_str())
+    );
+    // A cache that cannot be written: the list still comes back, undated, by name.
+    let blocked = tmp.path().join("blocked");
+    std::fs::write(&blocked, "a file, not a folder").unwrap();
+    let reader = Reader {
+        root: blocked,
+        net_timeout: Duration::from_secs(30),
+    };
+    let s = sources(&reader, &url, "deployed, release", None)
+        .await
+        .unwrap();
+    let got: Vec<(&str, bool)> = s
+        .refs
+        .iter()
+        .map(|r| (r.name.as_str(), r.date.is_some()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("v3.02.29-Deployed", false),
+            ("release/5.0", false),
+            ("6.00.06-41-abc1234-DEPLOYED", false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_long_source_fetch_does_not_hold_up_the_deploy_read() {
+    let f = fixture();
+    let reader = Reader::new(&f.data);
+    // The source repository's writer is busy (its first history fetch)…
+    let _busy = git::repo_lock(&reader.repo_dir(&f.source))
+        .lock_owned()
+        .await;
+    // …and the deploy repository is read meanwhile.
+    let rows = tokio::time::timeout(
+        Duration::from_secs(20),
+        read_environments(&reader, &fixture_link(&f)),
+    )
+    .await
+    .expect("the deploy read waited for the source repository's writer")
+    .unwrap();
+    assert_eq!(rows[0].build, Some(12));
 }

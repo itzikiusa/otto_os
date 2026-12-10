@@ -1,20 +1,24 @@
 //! The git reads behind the Environments tab (design §9 "How it is read").
-//! Branch heads and release names come from `git ls-remote`; the version
-//! file and head commit come from a shallow fetch of only the linked
-//! branches into a bare cache Otto owns (`<data_dir>/jenkins/env-git/
-//! <repo hash>.git`, no work tree). The cache is a partial clone of its
-//! `origin`: a fetch brings commits and trees but no file contents
-//! (`blob:none`), and git fetches only the blobs that are read — the
-//! version file at each environment's path — which is as narrow as git
-//! allows (a server without filter support sends everything, which still
-//! works). Nothing is ever pushed. Every git is
-//! otto-git-cmd's hardened command with SSH in BatchMode (it never
-//! prompts), and each one has a timeout.
+//! Every network git costs a whole SSH handshake (about 2 s on a hosted
+//! remote, and hosts refuse connection sharing), so the reads count them:
+//! one shallow `git fetch` of only the linked branches — it learns their
+//! heads and brings the commits — into a bare cache Otto owns
+//! (`<data_dir>/jenkins/env-git/<repo hash>.git`, no work tree), then one
+//! fetch of every version file the cache lacks, then local reads. The
+//! cache is a partial clone of its `origin`: commits and trees but no file
+//! contents (`blob:none`) except the version files read, which is as
+//! narrow as git allows (a server without filter support sends
+//! everything, which still works). Release names come from
+//! `git ls-remote`. Nothing is ever pushed. Every git is otto-git-cmd's
+//! hardened command with SSH in BatchMode (it never prompts), and each
+//! one has a timeout.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use otto_core::{Error, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -27,9 +31,33 @@ const LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Commits a compare lists at most per direction.
 pub const MAX_COMMITS: usize = 100;
 
-/// One writer in the cache at a time: fetches, [`clear_cache`] and
-/// Settings → Storage's clean-up.
-pub static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The cache's owners: every fetch holds it shared (and its repository's
+/// own writer lock, see [`writer`]), [`clear_cache`] and Settings →
+/// Storage's clean-up exclusively. A long fetch of one repository (a
+/// source repository's first history) so never holds up another's.
+pub static LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// One writer per cache repository, under a shared [`LOCK`].
+async fn writer(
+    dir: &Path,
+) -> (
+    tokio::sync::RwLockReadGuard<'static, ()>,
+    tokio::sync::OwnedMutexGuard<()>,
+) {
+    let shared = LOCK.read().await;
+    (shared, repo_lock(dir).lock_owned().await)
+}
+
+/// The writer lock of the cache repository at `dir`.
+pub(super) fn repo_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static DIRS: std::sync::Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    DIRS.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(dir.into())
+        .or_default()
+        .clone()
+}
 
 /// Reads one repository through the cache under `root`.
 pub struct Reader {
@@ -44,6 +72,10 @@ pub struct RemoteRef {
     pub name: String,
     pub kind: RefKind,
     pub commit: String,
+    /// An annotated tag's own date, else its commit's committer date; known
+    /// once the cache holds the ref ([`ref_dates`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -64,10 +96,21 @@ pub struct CommitInfo {
 }
 
 async fn git(dir: Option<&Path>, args: &[&str], timeout: Duration) -> Result<String> {
+    run(dir, args, timeout, true).await
+}
+
+/// [`git`]; `lazy: false` = a missing object is an error, never a fetch.
+async fn run(dir: Option<&Path>, args: &[&str], timeout: Duration, lazy: bool) -> Result<String> {
     let mut cmd = otto_git_cmd::hardened_command();
     cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    if !lazy {
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+    }
     #[cfg(test)]
     otto_git_cmd::test_hermetic(cmd.as_std_mut());
+    #[cfg(test)]
+    cmd.env("GIT_SSH_COMMAND", super::tests::FAKE_SSH)
+        .env("GIT_SSH_VARIANT", "simple");
     if let Some(d) = dir {
         cmd.arg("--git-dir").arg(d);
     }
@@ -124,12 +167,14 @@ pub fn remote_refs(out: &str) -> Vec<RemoteRef> {
                     name: b.into(),
                     kind: RefKind::Branch,
                     commit,
+                    date: None,
                 })
             } else {
                 name.strip_prefix("refs/tags/").map(|t| RemoteRef {
                     name: t.into(),
                     kind: RefKind::Tag,
                     commit,
+                    date: None,
                 })
             }
         })
@@ -162,8 +207,8 @@ impl Reader {
         self.root.join(format!("{}.git", &hash[..16]))
     }
 
-    /// The heads of `branches` on `url`: branch → commit; a branch the
-    /// remote does not have is absent.
+    /// The heads of `branches` on `url` (`ls-remote`): branch → commit; a
+    /// branch the remote does not have is absent.
     pub async fn heads(&self, url: &str, branches: &[String]) -> Result<BTreeMap<String, String>> {
         let pats: Vec<String> = branches.iter().map(|b| format!("refs/heads/{b}")).collect();
         let mut args = vec!["ls-remote", "--heads", "--", url];
@@ -194,8 +239,8 @@ impl Reader {
     }
 
     /// Bring `refs` (full ref name → commit) of `url` into the cache, fetching
-    /// only the commits it does not hold yet: `depth` 1 for a deploy
-    /// repository (its head is all that is read); `filter` defaults to
+    /// only the commits it does not hold yet: `depth` for a deploy
+    /// repository read through `ls-remote`; `filter` defaults to
     /// `blob:none` (`tree:0` for a source repository's bare history).
     /// Returns the cache's git dir.
     pub async fn fetch(
@@ -205,44 +250,31 @@ impl Reader {
         depth: Option<u32>,
         filter: Option<&str>,
     ) -> Result<PathBuf> {
-        let _w = LOCK.lock().await;
         let dir = self.repo_dir(url);
-        if !dir.join("HEAD").exists() {
-            tokio::fs::create_dir_all(&dir)
-                .await
-                .map_err(|e| Error::Internal(format!("create {}: {e}", dir.display())))?;
-            git(Some(&dir), &["init", "--bare", "-q"], LOCAL_TIMEOUT).await?;
-            for (k, v) in [
-                ("core.repositoryformatversion", "1"),
-                ("remote.origin.url", url),
-                ("remote.origin.promisor", "true"),
-                ("remote.origin.partialclonefilter", "blob:none"),
-                ("extensions.partialclone", "origin"),
-            ] {
-                git(Some(&dir), &["config", k, v], LOCAL_TIMEOUT).await?;
-            }
-        }
+        let _w = writer(&dir).await;
+        init(&dir, url).await?;
         // What the cache already holds, by the refs earlier fetches wrote
-        // (an object lookup could trigger a lazy fetch in a partial clone).
+        // (an object lookup could trigger a lazy fetch in a partial clone);
+        // an annotated tag by its peeled commit, as `ls-remote` gives it.
         let held = git(
             Some(&dir),
             &[
                 "for-each-ref",
-                "--format=%(refname) %(objectname)",
+                "--format=%(refname) %(objectname) %(*objectname)",
                 "refs/otto/",
             ],
             LOCAL_TIMEOUT,
         )
         .await?;
+        let held: Vec<Vec<&str>> = held.lines().map(|l| l.split(' ').collect()).collect();
         let mut missing = Vec::new();
         for (name, sha) in refs {
-            let local = name.strip_prefix("refs/").unwrap_or(name);
+            let local = format!("refs/otto/{}", name.strip_prefix("refs/").unwrap_or(name));
             if !held
-                .lines()
-                .any(|l| l == format!("refs/otto/{local} {sha}"))
+                .iter()
+                .any(|h| h[0] == local && h[1..].contains(&sha.as_str()))
             {
-                let local = name.strip_prefix("refs/").unwrap_or(name);
-                missing.push(format!("+{name}:refs/otto/{local}"));
+                missing.push(format!("+{name}:{local}"));
             }
         }
         if missing.is_empty() {
@@ -257,6 +289,133 @@ impl Reader {
         git(Some(&dir), &args, self.net_timeout).await?;
         Ok(dir)
     }
+
+    /// One fetch of `branches` of `url` at `depth` (`blob:none`): it learns
+    /// their heads and brings what the cache lacks, so its refs
+    /// ([`local_heads`]) are the heads. Fails as a whole, fetching nothing,
+    /// when the remote lacks one of them ([`is_missing_ref`]).
+    pub async fn fetch_branches(
+        &self,
+        url: &str,
+        branches: &[&str],
+        depth: u32,
+    ) -> Result<PathBuf> {
+        let dir = self.repo_dir(url);
+        let _w = writer(&dir).await;
+        init(&dir, url).await?;
+        let depth = format!("--depth={depth}");
+        let specs: Vec<String> = branches
+            .iter()
+            .map(|b| format!("+refs/heads/{b}:refs/otto/heads/{b}"))
+            .collect();
+        let mut args = vec![
+            "fetch",
+            "--no-tags",
+            "-q",
+            "--filter=blob:none",
+            &depth,
+            "--",
+            "origin",
+        ];
+        args.extend(specs.iter().map(String::as_str));
+        git(Some(&dir), &args, self.net_timeout).await?;
+        Ok(dir)
+    }
+
+    /// Drop the cache's refs of `branches` (gone from the remote), so no
+    /// cached read shows their old heads.
+    pub async fn forget_branches(&self, url: &str, branches: &[&str]) {
+        let dir = self.repo_dir(url);
+        let _w = writer(&dir).await;
+        for b in branches {
+            let r = format!("refs/otto/heads/{b}");
+            let _ = git(Some(&dir), &["update-ref", "-d", &r], LOCAL_TIMEOUT).await;
+        }
+    }
+
+    /// The blobs `oids` in one fetch (no negotiation: they are wanted by id).
+    pub async fn fetch_blobs(&self, url: &str, oids: &[&str]) -> Result<()> {
+        let dir = self.repo_dir(url);
+        let _w = writer(&dir).await;
+        let mut args = vec![
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "-q",
+            "--filter=blob:none",
+            "--",
+            "origin",
+        ];
+        args.extend(oids);
+        git(Some(&dir), &args, self.net_timeout).await.map(drop)
+    }
+}
+
+/// Create the cache repository for `url` at `dir` unless it exists.
+async fn init(dir: &Path, url: &str) -> Result<()> {
+    if dir.join("HEAD").exists() {
+        return Ok(());
+    }
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| Error::Internal(format!("create {}: {e}", dir.display())))?;
+    git(Some(dir), &["init", "--bare", "-q"], LOCAL_TIMEOUT).await?;
+    for (k, v) in [
+        ("core.repositoryformatversion", "1"),
+        ("remote.origin.url", url),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialclonefilter", "blob:none"),
+        ("extensions.partialclone", "origin"),
+    ] {
+        git(Some(dir), &["config", k, v], LOCAL_TIMEOUT).await?;
+    }
+    Ok(())
+}
+
+/// A fetch failed because the remote has no such branch.
+pub fn is_missing_ref(e: &Error) -> bool {
+    e.to_string().contains("couldn't find remote ref")
+}
+
+/// The branch heads the cache holds (branch → commit); empty without a cache.
+pub async fn local_heads(dir: &Path) -> BTreeMap<String, String> {
+    let args = [
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        "refs/otto/heads/",
+    ];
+    let out = run(Some(dir), &args, LOCAL_TIMEOUT, false)
+        .await
+        .unwrap_or_default();
+    out.lines()
+        .filter_map(|l| {
+            let (r, sha) = l.split_once(' ')?;
+            Some((r.strip_prefix("refs/otto/heads/")?.into(), sha.into()))
+        })
+        .collect()
+}
+
+/// When each branch and tag the cache holds was made, by its remote name
+/// (`refs/heads/…`, `refs/tags/…`): an annotated tag's date, else its
+/// commit's committer date. One local git for all of them.
+pub async fn ref_dates(dir: &Path) -> BTreeMap<String, DateTime<Utc>> {
+    let args = [
+        "for-each-ref",
+        "--format=%(refname) %(creatordate:unix)",
+        "refs/otto/",
+    ];
+    let out = run(Some(dir), &args, LOCAL_TIMEOUT, false)
+        .await
+        .unwrap_or_default();
+    out.lines()
+        .filter_map(|l| {
+            let (r, secs) = l.rsplit_once(' ')?;
+            let at = DateTime::from_timestamp(secs.parse().ok()?, 0)?;
+            Some((format!("refs/{}", r.strip_prefix("refs/otto/")?), at))
+        })
+        .collect()
 }
 
 /// One commit of the cache at `dir`.
@@ -306,13 +465,24 @@ fn parse_commits(out: &str) -> Vec<CommitInfo> {
         .collect()
 }
 
-/// `path` at commit `sha`, `None` when that commit has no such file.
-/// The blob may be fetched lazily, hence the network budget.
-pub async fn file_at(dir: &Path, sha: &str, path: &str) -> Option<String> {
+/// `path` at commit `sha`, `None` when that commit has no such file or,
+/// without `lazy`, the cache lacks its contents. With `lazy` the blob
+/// may be fetched on its own, hence the network budget.
+pub async fn file_at(dir: &Path, sha: &str, path: &str, lazy: bool) -> Option<String> {
     let spec = format!("{sha}:{path}");
-    git(Some(dir), &["cat-file", "-p", &spec], NET_TIMEOUT)
+    let budget = if lazy { NET_TIMEOUT } else { LOCAL_TIMEOUT };
+    run(Some(dir), &["cat-file", "-p", &spec], budget, lazy)
         .await
         .ok()
+}
+
+/// The blob id of `path` at commit `sha` from the trees the cache holds
+/// (its contents need not be there); `None` when there is no such file.
+pub async fn blob_id(dir: &Path, sha: &str, path: &str) -> Option<String> {
+    let spec = format!("{sha}:{path}");
+    let args = ["rev-parse", "--verify", "-q", &spec];
+    let out = run(Some(dir), &args, LOCAL_TIMEOUT, false).await.ok()?;
+    Some(out.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// The unified diff from blob `old` to blob `new`, each `<commit>:<path>`
@@ -335,14 +505,11 @@ pub async fn diff_blobs(dir: &Path, old: &str, new: &str) -> Result<String> {
 
 /// The full commit an abbreviated `sha` names in the cache, if it has it.
 pub async fn full_sha(dir: &Path, sha: &str) -> Option<String> {
+    // Never fetched on its own: a lone commit without its history would
+    // fetch its parents one by one.
     let spec = format!("{sha}^{{commit}}");
-    let out = git(
-        Some(dir),
-        &["rev-parse", "--verify", "-q", &spec],
-        LOCAL_TIMEOUT,
-    )
-    .await
-    .ok()?;
+    let args = ["rev-parse", "--verify", "-q", &spec];
+    let out = run(Some(dir), &args, LOCAL_TIMEOUT, false).await.ok()?;
     Some(out.trim().to_string()).filter(|s| !s.is_empty())
 }
 
@@ -391,7 +558,7 @@ pub fn cache_usage(data_dir: &Path) -> u64 {
 /// Remove the whole cache (it is rebuilt by the next read). Returns the
 /// bytes freed.
 pub async fn clear_cache(data_dir: &Path) -> Result<u64> {
-    let _w = LOCK.lock().await;
+    let _w = LOCK.write().await;
     let root = data_dir.join(CACHE_DIR);
     let dd = data_dir.to_path_buf();
     let freed = tokio::task::spawn_blocking(move || cache_usage(&dd))
