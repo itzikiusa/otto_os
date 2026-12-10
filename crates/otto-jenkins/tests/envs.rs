@@ -60,7 +60,11 @@ fn g(dir: &Path, args: &[&str]) {
         .args(args)
         .output()
         .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A bare deploy repository with `eu/staging/shop/gateway` at version
@@ -69,11 +73,27 @@ fn deploy_repo(root: &Path) -> String {
     let work = root.join("work");
     std::fs::create_dir_all(&work).unwrap();
     g(&work, &["init", "-q", "-b", "eu/staging/shop/gateway"]);
-    std::fs::write(work.join("values.yml"), "svc:\n  version: 2.1.0-41-abc1234\n").unwrap();
+    std::fs::write(
+        work.join("values.yml"),
+        "svc:\n  version: 2.1.0-41-abc1234\n",
+    )
+    .unwrap();
     g(&work, &["add", "values.yml"]);
-    g(&work, &["commit", "-q", "-m", "gateway ver: 2.1.0-41-abc1234"]);
+    g(
+        &work,
+        &["commit", "-q", "-m", "gateway ver: 2.1.0-41-abc1234"],
+    );
     let bare = root.join("deploy.git");
-    g(root, &["clone", "-q", "--bare", work.to_str().unwrap(), bare.to_str().unwrap()]);
+    g(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            work.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
     format!("file://{}", bare.display())
 }
 
@@ -139,9 +159,20 @@ async fn presets_and_links_drive_the_environments_tab() {
     let web = reqwest::Client::new();
 
     // Nothing linked yet: no presets, no links, and no environments.
-    let cfg: Value = web.get(format!("{ctl}/env-config")).send().await.unwrap().json().await.unwrap();
+    let cfg: Value = web
+        .get(format!("{ctl}/env-config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(cfg, json!({"presets": null, "links": {}}));
-    let r = web.get(format!("{ctl}/environments?job=shop/gateway")).send().await.unwrap();
+    let r = web
+        .get(format!("{ctl}/environments?job=shop/gateway"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 404);
 
     let presets = json!({
@@ -154,21 +185,51 @@ async fn presets_and_links_drive_the_environments_tab() {
     // An agent's credential cannot save presets or a link.
     for (path, body) in [
         ("env-presets".to_string(), presets.clone()),
-        ("env-link?job=shop/gateway".to_string(), json!({"deploy_name": "gateway"})),
+        (
+            "env-link?job=shop/gateway".to_string(),
+            json!({"deploy_name": "gateway"}),
+        ),
     ] {
-        let r = web.put(format!("{ctl}/{path}")).header("x-agent", "1").json(&body).send().await.unwrap();
+        let r = web
+            .put(format!("{ctl}/{path}"))
+            .header("x-agent", "1")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status(), 403, "{path}");
     }
-    let r = web.delete(format!("{ctl}/env-link?job=x")).header("x-agent", "1").send().await.unwrap();
+    let r = web
+        .delete(format!("{ctl}/env-link?job=x"))
+        .header("x-agent", "1")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 403);
 
     // A bad template is refused with the reason.
     let mut bad = presets.clone();
     bad["presets"][0]["branch"] = json!("eu/{env}/{name}");
-    let r = web.put(format!("{ctl}/env-presets")).json(&bad).send().await.unwrap();
+    let r = web
+        .put(format!("{ctl}/env-presets"))
+        .json(&bad)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 400);
-    let saved: Value = web.put(format!("{ctl}/env-presets")).json(&presets).send().await.unwrap().json().await.unwrap();
-    assert_eq!(saved["version_file"], "values.yml", "the default is filled in");
+    let saved: Value = web
+        .put(format!("{ctl}/env-presets"))
+        .json(&presets)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        saved["version_file"], "values.yml",
+        "the default is filled in"
+    );
 
     let r = web
         .put(format!("{ctl}/env-link?job=shop/gateway"))
@@ -186,29 +247,71 @@ async fn presets_and_links_drive_the_environments_tab() {
         .json()
         .await
         .unwrap();
-    assert_eq!(resolved["environments"][0]["branch"], "eu/staging/shop/gateway");
-    assert_eq!(resolved["environments"][0]["argocd_app"], "gateway-stg-shop");
+    assert_eq!(
+        resolved["environments"][0]["branch"],
+        "eu/staging/shop/gateway"
+    );
+    assert_eq!(
+        resolved["environments"][0]["argocd_app"],
+        "gateway-stg-shop"
+    );
 
-    let cfg: Value = web.get(format!("{ctl}/env-config")).send().await.unwrap().json().await.unwrap();
+    let cfg: Value = web
+        .get(format!("{ctl}/env-config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(cfg["presets"]["name"], "Shop");
     assert_eq!(cfg["links"]["shop/gateway"]["project"], "shop");
 
-    let env: Value = web.get(format!("{ctl}/environments?job=shop/gateway")).send().await.unwrap().json().await.unwrap();
+    let env: Value = web
+        .get(format!("{ctl}/environments?job=shop/gateway"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(env["job"], "shop/gateway");
     assert_eq!(env["rows"][0]["version"], "2.1.0-41-abc1234");
     assert_eq!(env["rows"][0]["build"], 41);
     assert_eq!(env["rows"][0]["source_commit"], "abc1234");
-    assert_eq!(env["rows"][0]["commit"]["subject"], "gateway ver: 2.1.0-41-abc1234");
+    assert_eq!(
+        env["rows"][0]["commit"]["subject"],
+        "gateway ver: 2.1.0-41-abc1234"
+    );
     assert!(env["rows"][1]["error"].is_string(), "{env}");
     assert!(env["read_at"].is_string());
     // The source card needs a source repository.
-    let r = web.get(format!("{ctl}/environments/sources?job=shop/gateway")).send().await.unwrap();
+    let r = web
+        .get(format!("{ctl}/environments/sources?job=shop/gateway"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 400);
 
-    let r = web.delete(format!("{ctl}/env-link?job=shop/gateway")).send().await.unwrap();
+    let r = web
+        .delete(format!("{ctl}/env-link?job=shop/gateway"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 204);
-    let cfg: Value = web.get(format!("{ctl}/env-config")).send().await.unwrap().json().await.unwrap();
+    let cfg: Value = web
+        .get(format!("{ctl}/env-config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(cfg["links"], json!({}));
-    let r = web.delete(format!("{ctl}/env-presets")).send().await.unwrap();
+    let r = web
+        .delete(format!("{ctl}/env-presets"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 204);
 }

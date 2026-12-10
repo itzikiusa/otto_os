@@ -43,12 +43,16 @@ pub const DEFAULT_VERSION_FILE: &str = "values.yml";
 /// Rows the source-repository card lists at most.
 pub const MAX_SOURCE_REFS: usize = 500;
 
-/// One named environment: a branch template and, optionally, the Argo CD
-/// application template (`{name}` / `{project}` fillers).
+/// One named environment: a branch template, a path template (the folder
+/// or file inside the repository; empty = its root) and, optionally, the
+/// Argo CD application template (`{name}` / `{project}` fillers). The
+/// branch may be a constant when environments are folders on one branch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvPreset {
     pub name: String,
     pub branch: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argocd_app: Option<String>,
 }
@@ -83,6 +87,10 @@ pub struct JobLink {
     pub project: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_repo: Option<String>,
+    /// The service's folder in a monorepo source repository (fillers too):
+    /// the commits between two versions are those touching it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
     /// "Name contains" words for the source repository's releases.
     #[serde(default)]
     pub releases_filter: String,
@@ -101,6 +109,13 @@ pub struct JobLink {
 pub struct ResolvedEnv {
     pub name: String,
     pub branch: String,
+    /// Folder or file in the repository, `""` = its root.
+    pub path: String,
+    /// Where the version is read: [`file_in`] of `path`.
+    pub version_path: String,
+    /// The branch and path on the git host, for a known host shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub argocd_app: Option<String>,
 }
@@ -114,6 +129,8 @@ pub struct ResolvedLink {
     pub environments: Vec<ResolvedEnv>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
     pub releases_filter: String,
 }
 
@@ -146,7 +163,9 @@ pub fn fill(template: &str, name: &str, project: &str) -> Result<String> {
             "\"{template}\" uses {{project}}: fill in the project."
         )));
     }
-    Ok(template.replace("{name}", name).replace("{project}", project))
+    Ok(template
+        .replace("{name}", name)
+        .replace("{project}", project))
 }
 
 /// A branch name git accepts and that cannot be read as an option.
@@ -159,7 +178,9 @@ fn check_branch(b: &str) -> Result<()> {
         || b.contains("@{")
         || b.contains("//")
         || b.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
         });
     if bad {
         return Err(invalid(format!("\"{b}\" is not a valid branch name.")));
@@ -167,16 +188,99 @@ fn check_branch(b: &str) -> Result<()> {
     Ok(())
 }
 
+/// A path inside a repository: relative, no `..`; trailing `/` dropped.
+fn check_path(p: &str) -> Result<String> {
+    let p = p.trim().trim_end_matches('/');
+    if p.starts_with(['/', '-'])
+        || p.split('/').any(|s| s == "..")
+        || p.contains('\\')
+        || p.chars().any(char::is_control)
+    {
+        return Err(invalid(format!(
+            "\"{p}\" is not a path inside the repository."
+        )));
+    }
+    Ok(p.into())
+}
+
+/// Where the version file of an environment at `path` is: `path` itself
+/// when its last part has a dot (it names a file), else
+/// `<path>/<version_file>`, or `version_file` at the root.
+pub fn file_in(path: &str, version_file: &str) -> String {
+    if path.is_empty() {
+        version_file.into()
+    } else if path.rsplit('/').next().is_some_and(|s| s.contains('.')) {
+        path.into()
+    } else {
+        format!("{path}/{version_file}")
+    }
+}
+
+/// A browser link to `path` on `branch` of `repo` when the address has a
+/// known host shape — GitHub, GitLab, Bitbucket Cloud or Bitbucket Server
+/// (scp-like `git@host:a/b`, `ssh://` and `http(s)://` addresses) —
+/// else `None` (the page shows plain text).
+pub fn web_url(repo: &str, branch: &str, path: &str) -> Option<String> {
+    let (host, rp) = match ["https://", "http://", "ssh://"]
+        .iter()
+        .find_map(|s| repo.strip_prefix(s))
+    {
+        Some(rest) => {
+            let (auth, p) = rest.split_once('/')?;
+            (auth.rsplit('@').next()?.split(':').next()?, p)
+        }
+        None if !repo.contains("://") => {
+            let (left, p) = repo.split_once(':')?;
+            (left.rsplit('@').next()?, p)
+        }
+        None => return None,
+    };
+    let rp = rp.trim_matches('/').trim_end_matches(".git");
+    let h = host.to_lowercase();
+    let file = path.rsplit('/').next().is_some_and(|s| s.contains('.'));
+    let join = |s: String| s.trim_end_matches('/').to_string();
+    if h.is_empty() || rp.is_empty() {
+        None
+    } else if h.contains("github") {
+        let kind = if file { "blob" } else { "tree" };
+        Some(join(format!("https://{host}/{rp}/{kind}/{branch}/{path}")))
+    } else if h.contains("gitlab") {
+        let kind = if file { "blob" } else { "tree" };
+        Some(join(format!(
+            "https://{host}/{rp}/-/{kind}/{branch}/{path}"
+        )))
+    } else if h == "bitbucket.org" {
+        Some(join(format!("https://{host}/{rp}/src/{branch}/{path}")))
+    } else if h.contains("bitbucket") {
+        // Server / Data Center: `scm/<project>/<repo>` over http, `<project>/<repo>` over ssh.
+        let (proj, name) = rp.strip_prefix("scm/").unwrap_or(rp).split_once('/')?;
+        Some(format!(
+            "https://{host}/projects/{}/repos/{name}/browse/{path}?at=refs%2Fheads%2F{}",
+            proj.to_uppercase(),
+            branch.replace('/', "%2F")
+        ))
+    } else {
+        None
+    }
+}
+
 /// A repository address git may be pointed at: no option, no remote-helper
 /// (`x::`) syntax, and no password in it (git uses the SSH key or the
 /// credential helper; the address is stored in plain text).
 pub fn check_repo_url(url: &str) -> Result<()> {
-    if url.is_empty() || url.starts_with('-') || url.contains("::") || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.contains("::")
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err(invalid(format!("\"{url}\" is not a repository address.")));
     }
     if let Some((_, rest)) = url.split_once("://") {
         let authority = rest.split('/').next().unwrap_or_default();
-        if authority.split_once('@').is_some_and(|(user, _)| user.contains(':')) {
+        if authority
+            .split_once('@')
+            .is_some_and(|(user, _)| user.contains(':'))
+        {
             return Err(invalid(
                 "Leave the password out of the address: git uses your SSH key or credential helper.",
             ));
@@ -200,8 +304,10 @@ fn check_envs(envs: &[EnvPreset]) -> Result<()> {
             return Err(invalid(format!("Two environments are named \"{name}\".")));
         }
         check_fillers(&e.branch)?;
+        check_fillers(&e.path)?;
         check_fillers(e.argocd_app.as_deref().unwrap_or_default())?;
         check_branch(&fill(e.branch.trim(), "x", "x")?)?;
+        check_path(&fill(&e.path, "x", "x")?)?;
     }
     Ok(())
 }
@@ -237,17 +343,23 @@ pub fn resolve(set: Option<&PresetSet>, link: &JobLink) -> Result<ResolvedLink> 
         .or(set.map(|s| s.presets.as_slice()))
         .unwrap_or_default();
     check_envs(envs)?;
+    let version_file =
+        pick(&link.version_file, set.map(|s| &s.version_file)).unwrap_or_else(default_version_file);
     let environments = envs
         .iter()
         .map(|e| {
             let branch = fill(e.branch.trim(), name, project)?;
             check_branch(&branch)?;
+            let path = check_path(&fill(&e.path, name, project)?)?;
             let argocd_app = trimmed(e.argocd_app.as_deref())
                 .map(|t| fill(t, name, project))
                 .transpose()?;
             Ok(ResolvedEnv {
                 name: e.name.trim().into(),
+                web_url: web_url(&deploy_repo, &branch, &path),
+                version_path: file_in(&path, &version_file),
                 branch,
+                path,
                 argocd_app,
             })
         })
@@ -256,13 +368,17 @@ pub fn resolve(set: Option<&PresetSet>, link: &JobLink) -> Result<ResolvedLink> 
     if let Some(s) = &source_repo {
         check_repo_url(s)?;
     }
+    let source_path = trimmed(link.source_path.as_deref())
+        .map(|p| check_path(&fill(p, name, project)?))
+        .transpose()?
+        .filter(|p| !p.is_empty());
     Ok(ResolvedLink {
         deploy_repo,
-        version_file: pick(&link.version_file, set.map(|s| &s.version_file))
-            .unwrap_or_else(default_version_file),
+        version_file,
         version_key: pick(&link.version_key, set.map(|s| &s.version_key)).unwrap_or_default(),
         environments,
         source_repo,
+        source_path,
         releases_filter: link.releases_filter.trim().into(),
     })
 }
@@ -380,10 +496,8 @@ fn person_only() -> Result<()> {
 /// One row of the Environments tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EnvRow {
-    pub name: String,
-    pub branch: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub argocd_app: Option<String>,
+    #[serde(flatten)]
+    pub env: ResolvedEnv,
     /// The branch head; absent when the branch is missing or unreadable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<CommitInfo>,
@@ -415,13 +529,13 @@ pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<V
         .iter()
         .map(|(b, sha)| (format!("refs/heads/{b}"), sha.clone()))
         .collect();
-    let dir = reader.fetch(&link.deploy_repo, &refs, Some(1), None).await?;
+    let dir = reader
+        .fetch(&link.deploy_repo, &refs, Some(1), None)
+        .await?;
     let mut rows = Vec::with_capacity(link.environments.len());
     for e in &link.environments {
         let mut row = EnvRow {
-            name: e.name.clone(),
-            branch: e.branch.clone(),
-            argocd_app: e.argocd_app.clone(),
+            env: e.clone(),
             commit: None,
             version: None,
             build: None,
@@ -433,7 +547,7 @@ pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<V
             Some(sha) => match git::commit(&dir, sha).await {
                 Err(err) => row.error = Some(err.to_string()),
                 Ok(c) => {
-                    let file = git::file_at(&dir, sha, &link.version_file).await;
+                    let file = git::file_at(&dir, sha, &e.version_path).await;
                     row.version = version_of(file.as_deref(), &link.version_key, &c.subject);
                     row.build = row.version.as_deref().and_then(build_of);
                     row.source_commit = row.version.as_deref().and_then(source_commit_of);
@@ -452,7 +566,7 @@ pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<V
 pub struct EnvCompare {
     pub from: EnvRow,
     pub to: EnvRow,
-    /// Unified diff of the version file, `to`'s head → `from`'s head.
+    /// Unified diff of the version file, `to`'s branch and path → `from`'s.
     pub diff: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceCompare>,
@@ -479,7 +593,7 @@ pub async fn compare(
     let rows = read_environments(reader, link).await?;
     let pick = |n: &str| {
         rows.iter()
-            .find(|r| r.name.eq_ignore_ascii_case(n))
+            .find(|r| r.env.name.eq_ignore_ascii_case(n))
             .cloned()
             .ok_or_else(|| Error::NotFound(format!("environment {n}")))
     };
@@ -488,21 +602,33 @@ pub async fn compare(
         return Err(invalid("Both environments need a branch head to compare."));
     };
     let dir = reader.repo_dir(&link.deploy_repo);
-    let diff = git::diff_file(&dir, &tc.sha, &fc.sha, &link.version_file).await?;
+    let diff = git::diff_blobs(
+        &dir,
+        &format!("{}:{}", tc.sha, to.env.version_path),
+        &format!("{}:{}", fc.sha, from.env.version_path),
+    )
+    .await?;
     let source = match &link.source_repo {
         None => None,
-        Some(repo) => Some(source_compare(reader, repo, &link.releases_filter, &from, &to).await),
+        Some(repo) => Some(source_compare(reader, repo, link, &from, &to).await),
     };
-    Ok(EnvCompare { from, to, diff, source })
+    Ok(EnvCompare {
+        from,
+        to,
+        diff,
+        source,
+    })
 }
 
 async fn source_compare(
     reader: &Reader,
     repo: &str,
-    filter: &str,
+    link: &ResolvedLink,
     from: &EnvRow,
     to: &EnvRow,
 ) -> SourceCompare {
+    let filter = link.releases_filter.as_str();
+    let path = link.source_path.as_deref();
     let mut out = SourceCompare {
         repo: repo.into(),
         ahead: Vec::new(),
@@ -515,7 +641,8 @@ async fn source_compare(
     };
     let listed = async {
         // The release branches and tags hold the deployed commits: fetch
-        // their history only (commits, no trees or files).
+        // their history only — commits, plus trees when a path narrows it;
+        // never file contents.
         let refs = reader.refs(repo).await?;
         let wanted = refs
             .iter()
@@ -528,14 +655,19 @@ async fn source_compare(
             })
             .map(|r| (full_ref(r), r.commit.clone()))
             .collect();
-        let dir = reader.fetch(repo, &wanted, None, Some("tree:0")).await?;
+        let filter = if path.is_some() {
+            "blob:none"
+        } else {
+            "tree:0"
+        };
+        let dir = reader.fetch(repo, &wanted, None, Some(filter)).await?;
         let (Some(fs), Some(ts)) = (git::full_sha(&dir, f).await, git::full_sha(&dir, t).await)
         else {
             return Ok::<_, Error>(None);
         };
         Ok(Some((
-            git::commits_between(&dir, &ts, &fs).await?,
-            git::commits_between(&dir, &fs, &ts).await?,
+            git::commits_between(&dir, &ts, &fs, path).await?,
+            git::commits_between(&dir, &fs, &ts, path).await?,
         )))
     };
     match listed.await {
@@ -603,9 +735,18 @@ pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
             "/jenkins/controllers/{id}/env-link",
             axum::routing::put(put_link).delete(delete_link),
         )
-        .route("/jenkins/controllers/{id}/environments", get(get_environments))
-        .route("/jenkins/controllers/{id}/environments/compare", get(get_compare))
-        .route("/jenkins/controllers/{id}/environments/sources", get(get_sources))
+        .route(
+            "/jenkins/controllers/{id}/environments",
+            get(get_environments),
+        )
+        .route(
+            "/jenkins/controllers/{id}/environments/compare",
+            get(get_compare),
+        )
+        .route(
+            "/jenkins/controllers/{id}/environments/sources",
+            get(get_sources),
+        )
 }
 
 /// `GET …/env-config`.
@@ -671,7 +812,14 @@ async fn put_presets(
     .execute(&ctx.pool())
     .await
     .map_err(dberr("save environment presets"))?;
-    crate::http::audit(ctx.as_ref(), &user, "env_presets_update", &id, json!({ "deploy_repo": set.deploy_repo, "presets": set.presets.len() })).await;
+    crate::http::audit(
+        ctx.as_ref(),
+        &user,
+        "env_presets_update",
+        &id,
+        json!({ "deploy_repo": set.deploy_repo, "presets": set.presets.len() }),
+    )
+    .await;
     Ok(Json(set))
 }
 
@@ -720,7 +868,14 @@ async fn put_link(
     .execute(&pool)
     .await
     .map_err(dberr("save job link"))?;
-    crate::http::audit(ctx.as_ref(), &user, "env_link_update", &id, json!({ "job": job, "deploy_repo": resolved.deploy_repo })).await;
+    crate::http::audit(
+        ctx.as_ref(),
+        &user,
+        "env_link_update",
+        &id,
+        json!({ "job": job, "deploy_repo": resolved.deploy_repo }),
+    )
+    .await;
     Ok(Json(resolved))
 }
 
@@ -738,7 +893,14 @@ async fn delete_link(
         .execute(&ctx.pool())
         .await
         .map_err(dberr("delete job link"))?;
-    crate::http::audit(ctx.as_ref(), &user, "env_link_delete", &id, json!({ "job": q.job })).await;
+    crate::http::audit(
+        ctx.as_ref(),
+        &user,
+        "env_link_delete",
+        &id,
+        json!({ "job": q.job }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

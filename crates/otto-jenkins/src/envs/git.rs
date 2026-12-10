@@ -2,7 +2,12 @@
 //! Branch heads and release names come from `git ls-remote`; the version
 //! file and head commit come from a shallow fetch of only the linked
 //! branches into a bare cache Otto owns (`<data_dir>/jenkins/env-git/
-//! <repo hash>.git`, no work tree). Nothing is ever pushed. Every git is
+//! <repo hash>.git`, no work tree). The cache is a partial clone of its
+//! `origin`: a fetch brings commits and trees but no file contents
+//! (`blob:none`), and git fetches only the blobs that are read — the
+//! version file at each environment's path — which is as narrow as git
+//! allows (a server without filter support sends everything, which still
+//! works). Nothing is ever pushed. Every git is
 //! otto-git-cmd's hardened command with SSH in BatchMode (it never
 //! prompts), and each one has a timeout.
 
@@ -114,7 +119,11 @@ pub fn remote_refs(out: &str) -> Vec<RemoteRef> {
         .into_iter()
         .filter_map(|(name, commit)| {
             if let Some(b) = name.strip_prefix("refs/heads/") {
-                Some(RemoteRef { name: b.into(), kind: RefKind::Branch, commit })
+                Some(RemoteRef {
+                    name: b.into(),
+                    kind: RefKind::Branch,
+                    commit,
+                })
             } else {
                 name.strip_prefix("refs/tags/").map(|t| RemoteRef {
                     name: t.into(),
@@ -164,21 +173,30 @@ impl Reader {
             .into_iter()
             .filter_map(|(r, sha)| {
                 let b = r.strip_prefix("refs/heads/")?;
-                branches.iter().any(|x| x == b).then(|| (b.to_string(), sha))
+                branches
+                    .iter()
+                    .any(|x| x == b)
+                    .then(|| (b.to_string(), sha))
             })
             .collect())
     }
 
     /// Every branch and tag of `url` (names and commits; no fetch).
     pub async fn refs(&self, url: &str) -> Result<Vec<RemoteRef>> {
-        let out = git(None, &["ls-remote", "--heads", "--tags", "--", url], self.net_timeout).await?;
+        let out = git(
+            None,
+            &["ls-remote", "--heads", "--tags", "--", url],
+            self.net_timeout,
+        )
+        .await?;
         Ok(remote_refs(&out))
     }
 
     /// Bring `refs` (full ref name → commit) of `url` into the cache, fetching
     /// only the commits it does not hold yet: `depth` 1 for a deploy
-    /// repository (its head is all that is read), `filter` `tree:0` for a
-    /// source repository's history. Returns the cache's git dir.
+    /// repository (its head is all that is read); `filter` defaults to
+    /// `blob:none` (`tree:0` for a source repository's bare history).
+    /// Returns the cache's git dir.
     pub async fn fetch(
         &self,
         url: &str,
@@ -193,10 +211,35 @@ impl Reader {
                 .await
                 .map_err(|e| Error::Internal(format!("create {}: {e}", dir.display())))?;
             git(Some(&dir), &["init", "--bare", "-q"], LOCAL_TIMEOUT).await?;
+            for (k, v) in [
+                ("core.repositoryformatversion", "1"),
+                ("remote.origin.url", url),
+                ("remote.origin.promisor", "true"),
+                ("remote.origin.partialclonefilter", "blob:none"),
+                ("extensions.partialclone", "origin"),
+            ] {
+                git(Some(&dir), &["config", k, v], LOCAL_TIMEOUT).await?;
+            }
         }
+        // What the cache already holds, by the refs earlier fetches wrote
+        // (an object lookup could trigger a lazy fetch in a partial clone).
+        let held = git(
+            Some(&dir),
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/otto/",
+            ],
+            LOCAL_TIMEOUT,
+        )
+        .await?;
         let mut missing = Vec::new();
         for (name, sha) in refs {
-            if !self.has_commit(&dir, sha).await {
+            let local = name.strip_prefix("refs/").unwrap_or(name);
+            if !held
+                .lines()
+                .any(|l| l == format!("refs/otto/{local} {sha}"))
+            {
                 let local = name.strip_prefix("refs/").unwrap_or(name);
                 missing.push(format!("+{name}:refs/otto/{local}"));
             }
@@ -205,21 +248,13 @@ impl Reader {
             return Ok(dir);
         }
         let depth = depth.map(|d| format!("--depth={d}"));
-        let filter = filter.map(|f| format!("--filter={f}"));
-        let mut args = vec!["fetch", "--no-tags", "-q"];
+        let filter = format!("--filter={}", filter.unwrap_or("blob:none"));
+        let mut args = vec!["fetch", "--no-tags", "-q", &filter];
         args.extend(depth.as_deref());
-        args.extend(filter.as_deref());
-        args.extend(["--", url]);
+        args.extend(["--", "origin"]);
         args.extend(missing.iter().map(String::as_str));
         git(Some(&dir), &args, self.net_timeout).await?;
         Ok(dir)
-    }
-
-    async fn has_commit(&self, dir: &Path, sha: &str) -> bool {
-        let spec = format!("{sha}^{{commit}}");
-        git(Some(dir), &["cat-file", "-e", &spec], LOCAL_TIMEOUT)
-            .await
-            .is_ok()
     }
 }
 
@@ -227,7 +262,14 @@ impl Reader {
 pub async fn commit(dir: &Path, sha: &str) -> Result<CommitInfo> {
     let out = git(
         Some(dir),
-        &["log", "-1", "--no-show-signature", "--format=%H%x00%s%x00%an%x00%cI", sha, "--"],
+        &[
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--format=%H%x00%s%x00%an%x00%cI",
+            sha,
+            "--",
+        ],
         LOCAL_TIMEOUT,
     )
     .await?;
@@ -252,17 +294,28 @@ fn parse_commits(out: &str) -> Vec<CommitInfo> {
 }
 
 /// `path` at commit `sha`, `None` when that commit has no such file.
+/// The blob may be fetched lazily, hence the network budget.
 pub async fn file_at(dir: &Path, sha: &str, path: &str) -> Option<String> {
     let spec = format!("{sha}:{path}");
-    git(Some(dir), &["cat-file", "-p", &spec], LOCAL_TIMEOUT).await.ok()
+    git(Some(dir), &["cat-file", "-p", &spec], NET_TIMEOUT)
+        .await
+        .ok()
 }
 
-/// The unified diff of `path` from commit `old` to commit `new`.
-pub async fn diff_file(dir: &Path, old: &str, new: &str, path: &str) -> Result<String> {
+/// The unified diff from blob `old` to blob `new`, each `<commit>:<path>`
+/// (two environments may be two branches, two folders, or both).
+pub async fn diff_blobs(dir: &Path, old: &str, new: &str) -> Result<String> {
     git(
         Some(dir),
-        &["diff", "--no-color", "--no-ext-diff", "--no-textconv", old, new, "--", path],
-        LOCAL_TIMEOUT,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            old,
+            new,
+        ],
+        NET_TIMEOUT,
     )
     .await
 }
@@ -270,23 +323,36 @@ pub async fn diff_file(dir: &Path, old: &str, new: &str, path: &str) -> Result<S
 /// The full commit an abbreviated `sha` names in the cache, if it has it.
 pub async fn full_sha(dir: &Path, sha: &str) -> Option<String> {
     let spec = format!("{sha}^{{commit}}");
-    let out = git(Some(dir), &["rev-parse", "--verify", "-q", &spec], LOCAL_TIMEOUT)
-        .await
-        .ok()?;
+    let out = git(
+        Some(dir),
+        &["rev-parse", "--verify", "-q", &spec],
+        LOCAL_TIMEOUT,
+    )
+    .await
+    .ok()?;
     Some(out.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// Commits reachable from `to` and not from `from`, newest first, at most
-/// [`MAX_COMMITS`].
-pub async fn commits_between(dir: &Path, from: &str, to: &str) -> Result<Vec<CommitInfo>> {
+/// [`MAX_COMMITS`]; with `path`, only those touching it.
+pub async fn commits_between(
+    dir: &Path,
+    from: &str,
+    to: &str,
+    path: Option<&str>,
+) -> Result<Vec<CommitInfo>> {
     let range = format!("{from}..{to}");
     let max = format!("--max-count={MAX_COMMITS}");
-    let out = git(
-        Some(dir),
-        &["log", &max, "--no-show-signature", "--format=%H%x00%s%x00%an%x00%cI", &range, "--"],
-        LOCAL_TIMEOUT,
-    )
-    .await?;
+    let mut args = vec![
+        "log",
+        &max,
+        "--no-show-signature",
+        "--format=%H%x00%s%x00%an%x00%cI",
+        &range,
+        "--",
+    ];
+    args.extend(path);
+    let out = git(Some(dir), &args, LOCAL_TIMEOUT).await?;
     Ok(parse_commits(&out))
 }
 
@@ -323,4 +389,3 @@ pub async fn clear_cache(data_dir: &Path) -> Result<u64> {
         Err(e) => Err(Error::Internal(format!("clear {}: {e}", root.display()))),
     }
 }
-

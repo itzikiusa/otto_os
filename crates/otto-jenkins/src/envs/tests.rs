@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::git::{self, RefKind, Reader};
+use super::git::{self, Reader, RefKind};
 use super::*;
 
 fn g(dir: &Path, args: &[&str]) -> String {
@@ -24,7 +24,9 @@ fn g(dir: &Path, args: &[&str]) -> String {
 }
 
 fn commit(work: &Path, file: &str, text: &str, msg: &str) -> String {
-    std::fs::write(work.join(file), text).unwrap();
+    let at = work.join(file);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(at, text).unwrap();
     g(work, &["add", file]);
     g(work, &["commit", "-q", "-m", msg]);
     g(work, &["rev-parse", "HEAD"])
@@ -35,6 +37,7 @@ fn preset(name: &str, branch: &str, app: Option<&str>) -> EnvPreset {
         name: name.into(),
         branch: branch.into(),
         argocd_app: app.map(String::from),
+        ..Default::default()
     }
 }
 
@@ -45,7 +48,11 @@ fn set() -> PresetSet {
         version_file: "values.yml".into(),
         version_key: "app.service.version".into(),
         presets: vec![
-            preset("Staging", "eu/staging/{project}/{name}", Some("{name}-stg-{project}")),
+            preset(
+                "Staging",
+                "eu/staging/{project}/{name}",
+                Some("{name}-stg-{project}"),
+            ),
             preset("Production", "eu/production/{project}/{name}", None),
         ],
     }
@@ -61,13 +68,21 @@ fn link(name: &str, project: &str) -> JobLink {
 
 #[test]
 fn templates_fill_name_and_project() {
-    assert_eq!(fill("eu/prod/{project}/{name}", "gateway", "shop").unwrap(), "eu/prod/shop/gateway");
-    assert_eq!(fill("deploy/{name}", "gateway", "").unwrap(), "deploy/gateway");
+    assert_eq!(
+        fill("eu/prod/{project}/{name}", "gateway", "shop").unwrap(),
+        "eu/prod/shop/gateway"
+    );
+    assert_eq!(
+        fill("deploy/{name}", "gateway", "").unwrap(),
+        "deploy/gateway"
+    );
     assert_eq!(fill("{name}-{name}", "a", "").unwrap(), "a-a");
     assert_eq!(fill("plain", "a", "b").unwrap(), "plain");
     // {project} with no project, and a filler that does not exist.
     assert!(fill("eu/{project}/{name}", "gateway", "").is_err());
-    let e = fill("{name}-{envCode}", "gateway", "shop").unwrap_err().to_string();
+    let e = fill("{name}-{envCode}", "gateway", "shop")
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("{envCode}"), "{e}");
 }
 
@@ -82,11 +97,17 @@ fn a_link_resolves_against_the_presets() {
             ResolvedEnv {
                 name: "Staging".into(),
                 branch: "eu/staging/shop/gateway".into(),
+                path: String::new(),
+                version_path: "values.yml".into(),
+                web_url: None,
                 argocd_app: Some("gateway-stg-shop".into())
             },
             ResolvedEnv {
                 name: "Production".into(),
                 branch: "eu/production/shop/gateway".into(),
+                path: String::new(),
+                version_path: "values.yml".into(),
+                web_url: None,
                 argocd_app: None
             },
         ]
@@ -108,14 +129,20 @@ fn every_field_can_be_overridden_per_job() {
     assert_eq!(r.deploy_repo, "https://example.com/acme/other.git");
     assert_eq!(r.version_file, "chart/values.yaml");
     assert_eq!(r.version_key, "image.tag");
-    assert_eq!(r.source_repo.as_deref(), Some("git@example.com:acme/wallet.git"));
+    assert_eq!(
+        r.source_repo.as_deref(),
+        Some("git@example.com:acme/wallet.git")
+    );
     assert_eq!(r.releases_filter, "release, hf");
     assert_eq!(r.environments.len(), 1);
     assert_eq!(r.environments[0].branch, "dev/by-hand");
     // Blank overrides fall back to the presets.
     let mut blank = link("wallet", "shop");
     blank.deploy_repo = Some("  ".into());
-    assert_eq!(resolve(Some(&set()), &blank).unwrap().deploy_repo, set().deploy_repo);
+    assert_eq!(
+        resolve(Some(&set()), &blank).unwrap().deploy_repo,
+        set().deploy_repo
+    );
     // No presets at all: the link carries everything itself, defaults apply.
     let mut alone = link("wallet", "");
     alone.deploy_repo = Some("/srv/deploy.git".into());
@@ -148,7 +175,9 @@ fn bad_input_is_refused() {
     ] {
         check_repo_url(url).unwrap();
     }
-    for b in ["-x", "a..b", "a b", "a:b", "a/", "/a", "a.lock", "a~1", "a^", "a@{1}", "a//b"] {
+    for b in [
+        "-x", "a..b", "a b", "a:b", "a/", "/a", "a.lock", "a~1", "a^", "a@{1}", "a//b",
+    ] {
         let mut l = link("svc", "");
         l.environments = Some(vec![preset("E", b, None)]);
         assert!(resolve(Some(&set()), &l).is_err(), "{b}");
@@ -184,7 +213,10 @@ fn ls_remote_output_parses_with_peeled_tags() {
     let refs = git::remote_refs(&out);
     assert_eq!(refs[0].kind, RefKind::Branch);
     assert_eq!(refs[0].name, "release/1.0");
-    assert_eq!((refs[1].kind, refs[1].commit.as_str()), (RefKind::Tag, c.as_str()));
+    assert_eq!(
+        (refs[1].kind, refs[1].commit.as_str()),
+        (RefKind::Tag, c.as_str())
+    );
     assert!(git::parse_ls_remote("").is_empty());
 }
 
@@ -205,21 +237,43 @@ fn the_contains_filter_is_plain_words() {
 
 #[test]
 fn versions_come_from_the_file_then_the_subject() {
-    let yml = "app:\n  service:\n    version: 1.0.1-12-abc1234\n    port: 8080\nserviceCommit: abc1234\n";
-    assert_eq!(yaml_value(yml, "app.service.version").as_deref(), Some("1.0.1-12-abc1234"));
+    let yml =
+        "app:\n  service:\n    version: 1.0.1-12-abc1234\n    port: 8080\nserviceCommit: abc1234\n";
+    assert_eq!(
+        yaml_value(yml, "app.service.version").as_deref(),
+        Some("1.0.1-12-abc1234")
+    );
     assert_eq!(yaml_value(yml, "app.service.port").as_deref(), Some("8080"));
     assert_eq!(yaml_value(yml, "app.service"), None);
     assert_eq!(yaml_value(yml, "app.missing.version"), None);
     assert_eq!(yaml_value("{not yaml", "a"), None);
     let subj = "gateway ver: 1.0.0-11-def5678 commit: def5678";
-    assert_eq!(version_from_subject(subj).as_deref(), Some("1.0.0-11-def5678"));
-    assert_eq!(version_from_subject("Version: 2.0 rolled").as_deref(), Some("2.0"));
+    assert_eq!(
+        version_from_subject(subj).as_deref(),
+        Some("1.0.0-11-def5678")
+    );
+    assert_eq!(
+        version_from_subject("Version: 2.0 rolled").as_deref(),
+        Some("2.0")
+    );
     assert_eq!(version_from_subject("bump chart"), None);
     // The key wins; a missing key, an empty key or no file use the subject.
-    assert_eq!(version_of(Some(yml), "app.service.version", subj).as_deref(), Some("1.0.1-12-abc1234"));
-    assert_eq!(version_of(Some(yml), "nope", subj).as_deref(), Some("1.0.0-11-def5678"));
-    assert_eq!(version_of(Some(yml), "", subj).as_deref(), Some("1.0.0-11-def5678"));
-    assert_eq!(version_of(None, "app.service.version", subj).as_deref(), Some("1.0.0-11-def5678"));
+    assert_eq!(
+        version_of(Some(yml), "app.service.version", subj).as_deref(),
+        Some("1.0.1-12-abc1234")
+    );
+    assert_eq!(
+        version_of(Some(yml), "nope", subj).as_deref(),
+        Some("1.0.0-11-def5678")
+    );
+    assert_eq!(
+        version_of(Some(yml), "", subj).as_deref(),
+        Some("1.0.0-11-def5678")
+    );
+    assert_eq!(
+        version_of(None, "app.service.version", subj).as_deref(),
+        Some("1.0.0-11-def5678")
+    );
     assert_eq!(version_of(None, "", "bump"), None);
 }
 
@@ -230,8 +284,14 @@ fn build_and_source_commit_come_from_the_version() {
     assert_eq!(build_of("1.2.3"), None);
     assert_eq!(build_of("334"), None);
     assert_eq!(build_of("1.2.3-rc1"), None);
-    assert_eq!(source_commit_of("6.00.10-334-732a624").as_deref(), Some("732a624"));
-    assert_eq!(source_commit_of("1.0-1-ABCDEF0123").as_deref(), Some("abcdef0123"));
+    assert_eq!(
+        source_commit_of("6.00.10-334-732a624").as_deref(),
+        Some("732a624")
+    );
+    assert_eq!(
+        source_commit_of("1.0-1-ABCDEF0123").as_deref(),
+        Some("abcdef0123")
+    );
     assert_eq!(source_commit_of("1.2.3-334"), None);
     assert_eq!(source_commit_of("1.2.3-xyz1234"), None);
     assert_eq!(source_commit_of("nodash"), None);
@@ -248,6 +308,13 @@ struct Fixture {
     c: [String; 3],
 }
 
+/// Let a local "server" answer partial-clone fetches, as hosted git does.
+fn serve_filters(bare: &Path) {
+    for k in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+        g(bare, &["config", k, "true"]);
+    }
+}
+
 fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -257,12 +324,22 @@ fn fixture() -> Fixture {
     let c1 = commit(&src_work, "a.txt", "1", "first");
     g(&src_work, &["tag", "-a", "v1.0.0", "-m", "v1.0.0"]);
     g(&src_work, &["checkout", "-q", "-b", "release/1.0.1"]);
-    let c2 = commit(&src_work, "a.txt", "2", "fix the cart");
-    let c3 = commit(&src_work, "a.txt", "3", "faster checkout");
+    let c2 = commit(&src_work, "svc/a.txt", "2", "fix the cart");
+    let c3 = commit(&src_work, "other/b.txt", "3", "faster checkout");
     g(&src_work, &["checkout", "-q", "-b", "feature/x", &c1]);
     commit(&src_work, "b.txt", "x", "wip");
     let src_bare = root.join("source.git");
-    g(root, &["clone", "-q", "--bare", src_work.to_str().unwrap(), src_bare.to_str().unwrap()]);
+    g(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            src_work.to_str().unwrap(),
+            src_bare.to_str().unwrap(),
+        ],
+    );
+    serve_filters(&src_bare);
 
     let short = |c: &str| c[..7].to_string();
     let dep_work = root.join("deploy-work");
@@ -270,16 +347,46 @@ fn fixture() -> Fixture {
     g(&dep_work, &["init", "-q", "-b", "main"]);
     let dep_bare = root.join("deploy.git");
     g(root, &["init", "-q", "--bare", dep_bare.to_str().unwrap()]);
+    serve_filters(&dep_bare);
     for (branch, build, c) in [
         ("eu/staging/shop/gateway", 12, &c3),
         ("eu/production/shop/gateway", 11, &c1),
     ] {
         g(&dep_work, &["checkout", "-q", "--orphan", branch]);
         let v = format!("1.0.1-{build}-{}", short(c));
-        let yml = format!("app:\n  service:\n    name: gateway\n    version: {v}\nserviceCommit: {}\n", short(c));
-        commit(&dep_work, "values.yml", &yml, &format!("gateway ver: {v} commit: {}", short(c)));
-        g(&dep_work, &["push", "-q", dep_bare.to_str().unwrap(), branch]);
+        let yml = format!(
+            "app:\n  service:\n    name: gateway\n    version: {v}\nserviceCommit: {}\n",
+            short(c)
+        );
+        commit(
+            &dep_work,
+            "values.yml",
+            &yml,
+            &format!("gateway ver: {v} commit: {}", short(c)),
+        );
+        g(
+            &dep_work,
+            &["push", "-q", dep_bare.to_str().unwrap(), branch],
+        );
     }
+    // Folders per environment on one branch.
+    g(&dep_work, &["checkout", "-q", "--orphan", "main"]);
+    g(&dep_work, &["rm", "-rq", "--cached", "."]);
+    for (env, build, c) in [("staging", 12, &c3), ("production", 11, &c1)] {
+        let v = format!("1.0.1-{build}-{}", short(c));
+        std::fs::create_dir_all(dep_work.join(format!("envs/{env}/gateway"))).unwrap();
+        std::fs::write(
+            dep_work.join(format!("envs/{env}/gateway/values.yml")),
+            format!("app:\n  service:\n    version: {v}\n"),
+        )
+        .unwrap();
+    }
+    g(&dep_work, &["add", "envs"]);
+    g(&dep_work, &["commit", "-q", "-m", "envs"]);
+    g(
+        &dep_work,
+        &["push", "-q", dep_bare.to_str().unwrap(), "main"],
+    );
     Fixture {
         data: root.join("data"),
         deploy: format!("file://{}", dep_bare.display()),
@@ -292,7 +399,8 @@ fn fixture() -> Fixture {
 fn fixture_link(f: &Fixture) -> ResolvedLink {
     let mut s = set();
     s.deploy_repo = f.deploy.clone();
-    s.presets.push(preset("Missing", "eu/nowhere/{project}/{name}", None));
+    s.presets
+        .push(preset("Missing", "eu/nowhere/{project}/{name}", None));
     let mut l = link("gateway", "shop");
     l.source_repo = Some(f.source.clone());
     l.releases_filter = "release, v1".into();
@@ -306,15 +414,26 @@ async fn environments_read_heads_versions_and_commits() {
     let rows = read_environments(&reader, &fixture_link(&f)).await.unwrap();
     assert_eq!(rows.len(), 3);
     let (stg, prod, missing) = (&rows[0], &rows[1], &rows[2]);
-    assert_eq!(stg.name, "Staging");
-    assert_eq!(stg.version.as_deref(), Some(format!("1.0.1-12-{}", &f.c[2][..7]).as_str()));
+    assert_eq!(stg.env.name, "Staging");
+    assert_eq!(
+        stg.version.as_deref(),
+        Some(format!("1.0.1-12-{}", &f.c[2][..7]).as_str())
+    );
     assert_eq!(stg.build, Some(12));
     assert_eq!(stg.source_commit.as_deref(), Some(&f.c[2][..7]));
-    assert_eq!(stg.argocd_app.as_deref(), Some("gateway-stg-shop"));
+    assert_eq!(stg.env.argocd_app.as_deref(), Some("gateway-stg-shop"));
     let head = stg.commit.as_ref().unwrap();
-    assert!(head.subject.starts_with("gateway ver: 1.0.1-12-"), "{}", head.subject);
+    assert!(
+        head.subject.starts_with("gateway ver: 1.0.1-12-"),
+        "{}",
+        head.subject
+    );
     assert_eq!(head.sha.len(), 40);
-    assert!(chrono::DateTime::parse_from_rfc3339(&head.date).is_ok(), "{}", head.date);
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&head.date).is_ok(),
+        "{}",
+        head.date
+    );
     assert_eq!(prod.build, Some(11));
     assert!(missing.commit.is_none() && missing.version.is_none());
     assert!(missing.error.as_deref().unwrap().contains("No such branch"));
@@ -326,12 +445,21 @@ async fn environments_read_heads_versions_and_commits() {
         head.sha.clone(),
     )]
     .into();
-    reader.fetch(&f.deploy, &heads, Some(1), None).await.unwrap();
+    reader
+        .fetch(&f.deploy, &heads, Some(1), None)
+        .await
+        .unwrap();
     std::fs::remove_dir_all(f.deploy.trim_start_matches("file://")).unwrap();
-    reader.fetch(&f.deploy, &heads, Some(1), None).await.unwrap();
+    reader
+        .fetch(&f.deploy, &heads, Some(1), None)
+        .await
+        .unwrap();
     // A new head would need it, and says what failed.
     let moved: BTreeMap<String, String> = [("refs/heads/x".to_string(), "1".repeat(40))].into();
-    assert!(reader.fetch(&f.deploy, &moved, Some(1), None).await.is_err());
+    assert!(reader
+        .fetch(&f.deploy, &moved, Some(1), None)
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -339,11 +467,18 @@ async fn a_version_file_without_the_key_falls_back_to_the_subject() {
     let f = fixture();
     let mut link = fixture_link(&f);
     link.version_key = "no.such.key".into();
-    let rows = read_environments(&Reader::new(&f.data), &link).await.unwrap();
-    assert_eq!(rows[0].version.as_deref(), Some(format!("1.0.1-12-{}", &f.c[2][..7]).as_str()));
+    let rows = read_environments(&Reader::new(&f.data), &link)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows[0].version.as_deref(),
+        Some(format!("1.0.1-12-{}", &f.c[2][..7]).as_str())
+    );
     link.version_file = "missing.yml".into();
     link.version_key = "app.service.version".into();
-    let rows = read_environments(&Reader::new(&f.data), &link).await.unwrap();
+    let rows = read_environments(&Reader::new(&f.data), &link)
+        .await
+        .unwrap();
     assert_eq!(rows[1].build, Some(11));
 }
 
@@ -352,12 +487,29 @@ async fn compare_diffs_the_version_file_and_lists_source_commits() {
     let f = fixture();
     let reader = Reader::new(&f.data);
     let link = fixture_link(&f);
-    let cmp = compare(&reader, &link, "staging", "Production").await.unwrap();
-    assert_eq!((cmp.from.name.as_str(), cmp.to.name.as_str()), ("Staging", "Production"));
+    let cmp = compare(&reader, &link, "staging", "Production")
+        .await
+        .unwrap();
+    assert_eq!(
+        (cmp.from.env.name.as_str(), cmp.to.env.name.as_str()),
+        ("Staging", "Production")
+    );
     let (old, new) = (&f.c[0][..7], &f.c[2][..7]);
-    assert!(cmp.diff.contains(&format!("-    version: 1.0.1-11-{old}")), "{}", cmp.diff);
-    assert!(cmp.diff.contains(&format!("+    version: 1.0.1-12-{new}")), "{}", cmp.diff);
-    assert!(cmp.diff.contains(&format!("+serviceCommit: {new}")), "{}", cmp.diff);
+    assert!(
+        cmp.diff.contains(&format!("-    version: 1.0.1-11-{old}")),
+        "{}",
+        cmp.diff
+    );
+    assert!(
+        cmp.diff.contains(&format!("+    version: 1.0.1-12-{new}")),
+        "{}",
+        cmp.diff
+    );
+    assert!(
+        cmp.diff.contains(&format!("+serviceCommit: {new}")),
+        "{}",
+        cmp.diff
+    );
     let src = cmp.source.unwrap();
     assert_eq!(src.note, None);
     let ahead: Vec<&str> = src.ahead.iter().map(|c| c.subject.as_str()).collect();
@@ -365,7 +517,9 @@ async fn compare_diffs_the_version_file_and_lists_source_commits() {
     assert_eq!(src.ahead[0].sha, f.c[2]);
     assert!(src.behind.is_empty());
     // The other way round: what is behind.
-    let back = compare(&reader, &link, "Production", "Staging").await.unwrap();
+    let back = compare(&reader, &link, "Production", "Staging")
+        .await
+        .unwrap();
     assert!(back.source.unwrap().ahead.is_empty());
     // Same environment: nothing changes.
     let same = compare(&reader, &link, "Staging", "Staging").await.unwrap();
@@ -383,7 +537,9 @@ async fn source_commits_outside_the_filter_are_explained() {
     let f = fixture();
     let mut link = fixture_link(&f);
     link.releases_filter = "feature".into();
-    let cmp = compare(&Reader::new(&f.data), &link, "Staging", "Production").await.unwrap();
+    let cmp = compare(&Reader::new(&f.data), &link, "Staging", "Production")
+        .await
+        .unwrap();
     let src = cmp.source.unwrap();
     assert!(src.ahead.is_empty());
     assert!(src.note.unwrap().contains("releases filter"));
@@ -395,7 +551,10 @@ async fn sources_list_matching_branches_and_tags() {
     let reader = Reader::new(&f.data);
     let s = sources(&reader, &f.source, "release, V1").await.unwrap();
     let names: Vec<(&str, RefKind)> = s.refs.iter().map(|r| (r.name.as_str(), r.kind)).collect();
-    assert_eq!(names, [("v1.0.0", RefKind::Tag), ("release/1.0.1", RefKind::Branch)]);
+    assert_eq!(
+        names,
+        [("v1.0.0", RefKind::Tag), ("release/1.0.1", RefKind::Branch)]
+    );
     // The annotated tag points at its commit, not the tag object.
     assert_eq!(s.refs[0].commit, f.c[0]);
     assert_eq!(s.refs[1].commit, f.c[2]);
@@ -423,11 +582,19 @@ async fn a_remote_that_never_answers_times_out() {
     };
     let url = format!("git://127.0.0.1:{port}/deploy.git");
     let started = Instant::now();
-    let e = reader.heads(&url, &["main".into()]).await.unwrap_err().to_string();
+    let e = reader
+        .heads(&url, &["main".into()])
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("timed out"), "{e}");
     let e = reader.refs(&url).await.unwrap_err().to_string();
     assert!(e.contains("timed out"), "{e}");
-    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
     hold.abort();
 }
 
@@ -457,4 +624,170 @@ async fn the_cache_reports_its_size_and_clears() {
     // It is rebuilt by the next read.
     let rows = read_environments(&reader, &fixture_link(&f)).await.unwrap();
     assert_eq!(rows[0].build, Some(12));
+}
+
+#[test]
+fn paths_fill_and_locate_the_version_file() {
+    let mut s = set();
+    s.presets[0].path = "apps/{project}/{name}/".into();
+    s.presets[1].path = "envs/production/{name}/values.yaml".into();
+    s.presets.push(preset("Root", "root/{name}", None));
+    let r = resolve(Some(&s), &link("gateway", "shop")).unwrap();
+    let got: Vec<(&str, &str)> = r
+        .environments
+        .iter()
+        .map(|e| (e.path.as_str(), e.version_path.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("apps/shop/gateway", "apps/shop/gateway/values.yml"),
+            (
+                "envs/production/gateway/values.yaml",
+                "envs/production/gateway/values.yaml"
+            ),
+            ("", "values.yml"),
+        ]
+    );
+    // A per-job list overrides the path like everything else.
+    let mut l = link("gateway", "shop");
+    l.version_file = Some("chart.yaml".into());
+    l.environments = Some(vec![EnvPreset {
+        name: "Prod".into(),
+        branch: "main".into(),
+        path: "deploy/{name}".into(),
+        argocd_app: None,
+    }]);
+    let r = resolve(Some(&s), &l).unwrap();
+    assert_eq!(r.environments[0].branch, "main");
+    assert_eq!(r.environments[0].version_path, "deploy/gateway/chart.yaml");
+    for bad in ["../x", "/abs", "a/../b", "{env}/x"] {
+        let mut l = link("gateway", "shop");
+        l.environments = Some(vec![EnvPreset {
+            name: "E".into(),
+            branch: "main".into(),
+            path: bad.into(),
+            argocd_app: None,
+        }]);
+        assert!(resolve(Some(&s), &l).is_err(), "{bad}");
+    }
+    // The source repository's monorepo folder fills too.
+    let mut l = link("gateway", "shop");
+    l.source_repo = Some("git@example.com:acme/mono.git".into());
+    l.source_path = Some("services/{name}/".into());
+    assert_eq!(
+        resolve(Some(&s), &l).unwrap().source_path.as_deref(),
+        Some("services/gateway")
+    );
+    l.source_path = Some("  ".into());
+    assert_eq!(resolve(Some(&s), &l).unwrap().source_path, None);
+}
+
+#[test]
+fn host_links_follow_the_remote_shape() {
+    let cases = [
+        ("git@github.com:acme/deploy.git", "eu/prod/shop/gw", "", Some("https://github.com/acme/deploy/tree/eu/prod/shop/gw")),
+        ("https://github.com/acme/deploy", "main", "apps/gw", Some("https://github.com/acme/deploy/tree/main/apps/gw")),
+        ("ssh://git@github.example.com/acme/deploy.git", "main", "apps/gw/values.yml", Some("https://github.example.com/acme/deploy/blob/main/apps/gw/values.yml")),
+        ("git@gitlab.com:acme/platform/deploy.git", "main", "apps/gw", Some("https://gitlab.com/acme/platform/deploy/-/tree/main/apps/gw")),
+        ("https://gitlab.example.com/acme/deploy.git", "main", "v.yaml", Some("https://gitlab.example.com/acme/deploy/-/blob/main/v.yaml")),
+        ("git@bitbucket.org:acme/deploy.git", "main", "apps", Some("https://bitbucket.org/acme/deploy/src/main/apps")),
+        ("ssh://git@bitbucket.example.com:7999/plat/deploy.git", "eu/prod/gw", "apps", Some("https://bitbucket.example.com/projects/PLAT/repos/deploy/browse/apps?at=refs%2Fheads%2Feu%2Fprod%2Fgw")),
+        ("https://user@bitbucket.example.com/scm/plat/deploy.git", "main", "", Some("https://bitbucket.example.com/projects/PLAT/repos/deploy/browse/?at=refs%2Fheads%2Fmain")),
+        ("git@git.example.com:acme/deploy.git", "main", "", None),
+        ("/srv/git/deploy.git", "main", "", None),
+        ("file:///srv/git/deploy.git", "main", "", None),
+    ];
+    for (repo, branch, path, want) in cases {
+        assert_eq!(web_url(repo, branch, path).as_deref(), want, "{repo}");
+    }
+    // A resolved environment carries its link.
+    let mut s = set();
+    s.deploy_repo = "git@github.com:acme/deploy.git".into();
+    s.presets[0].path = "apps/{name}".into();
+    let r = resolve(Some(&s), &link("gateway", "shop")).unwrap();
+    assert_eq!(
+        r.environments[0].web_url.as_deref(),
+        Some("https://github.com/acme/deploy/tree/eu/staging/shop/gateway/apps/gateway")
+    );
+}
+
+fn folders_link(f: &Fixture) -> ResolvedLink {
+    let mut s = set();
+    s.deploy_repo = f.deploy.clone();
+    s.presets = ["staging", "production"]
+        .into_iter()
+        .map(|e| EnvPreset {
+            name: e.into(),
+            branch: "main".into(),
+            path: format!("envs/{e}/{{name}}"),
+            argocd_app: None,
+        })
+        .collect();
+    resolve(Some(&s), &link("gateway", "")).unwrap()
+}
+
+#[tokio::test]
+async fn folders_per_environment_on_one_branch() {
+    let f = fixture();
+    let reader = Reader::new(&f.data);
+    let link = folders_link(&f);
+    let rows = read_environments(&reader, &link).await.unwrap();
+    assert_eq!(rows[0].build, Some(12));
+    assert_eq!(rows[1].build, Some(11));
+    assert_eq!(rows[0].commit, rows[1].commit, "one branch, one head");
+    let cmp = compare(&reader, &link, "staging", "production")
+        .await
+        .unwrap();
+    let (old, new) = (&f.c[0][..7], &f.c[2][..7]);
+    assert!(
+        cmp.diff.contains(&format!("-    version: 1.0.1-11-{old}")),
+        "{}",
+        cmp.diff
+    );
+    assert!(
+        cmp.diff.contains(&format!("+    version: 1.0.1-12-{new}")),
+        "{}",
+        cmp.diff
+    );
+}
+
+#[tokio::test]
+async fn the_cache_holds_no_file_it_did_not_read() {
+    let f = fixture();
+    let reader = Reader::new(&f.data);
+    let link = folders_link(&f);
+    let mut only_staging = link.clone();
+    only_staging.environments.truncate(1);
+    read_environments(&reader, &only_staging).await.unwrap();
+    let dir = reader.repo_dir(&f.deploy);
+    let blob = |p: &str| {
+        let spec = format!("refs/otto/heads/main:{p}");
+        let out = otto_git_cmd::test_git()
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .arg("--git-dir")
+            .arg(&dir)
+            .args(["cat-file", "-e", &spec])
+            .output()
+            .unwrap();
+        out.status.success()
+    };
+    assert!(blob("envs/staging/gateway/values.yml"));
+    assert!(
+        !blob("envs/production/gateway/values.yml"),
+        "fetched a file nobody read"
+    );
+}
+
+#[tokio::test]
+async fn a_source_path_narrows_the_commits_to_that_folder() {
+    let f = fixture();
+    let mut link = fixture_link(&f);
+    link.source_path = Some("svc".into());
+    let cmp = compare(&Reader::new(&f.data), &link, "Staging", "Production")
+        .await
+        .unwrap();
+    let src = cmp.source.unwrap();
+    let ahead: Vec<&str> = src.ahead.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(ahead, ["fix the cart"], "{:?}", src.note);
 }
