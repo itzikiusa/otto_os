@@ -116,7 +116,7 @@
                 {#if r.pinned}<Icon name="pin" size={12} />{/if}
                 {#if r.last}<RelTime iso={r.last.created_at} class="age" fallback="" />{/if}
               </span>
-              <span class="l2">{#if !r.nested}<span class="mono" dir="ltr">{r.repo}</span>{#if r.last} · {/if}{/if}{#if r.last}{st?.label} · #{r.last.run_number} · <span class="mono" dir="ltr">{refText(r.last)}</span>{:else if r.nested}No recent run{/if}</span>
+              <span class="l2">{#if !r.nested}<span class="mono" dir="ltr">{r.repo}</span>{#if r.last}{' · '}{/if}{/if}{#if r.last}{st?.label} · #{r.last.run_number} · <span class="mono" dir="ltr">{refText(r.last)}</span>{:else if r.nested}No recent run{/if}</span>
             </button>
           {/if}
         {/snippet}

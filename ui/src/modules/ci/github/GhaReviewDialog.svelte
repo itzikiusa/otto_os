@@ -86,7 +86,7 @@
         {#each pending as p (p.environment.id)}
           <label class="env" class:prod={p.production}>
             <input type="checkbox" checked={picked.includes(p.environment.id)} disabled={!canAnswer || busy || !p.current_user_can_approve} onchange={(e) => toggle(p.environment.id, e.currentTarget.checked)} />
-            <span class="env-name">{p.environment.name}{p.production ? ' · production' : ''}</span>
+            <span class="env-name">{p.environment.name}{p.production && p.environment.name.toLowerCase() !== 'production' ? ' · production' : ''}</span>
             <span class="hint">{p.current_user_can_approve ? (p.reviewers.length ? `Reviewers: ${p.reviewers.map((r) => r.name).join(', ')}` : '') : 'Your account can’t approve this one'}</span>
           </label>
         {/each}

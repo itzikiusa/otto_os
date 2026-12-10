@@ -178,6 +178,10 @@ test('git, input slot, kubernetes rows, groups', () => {
   assert.deepEqual(k.slice(0, 2).map((r) => (r.r === 'cells' ? r.cells[1].tone : '')), ['success', 'danger']);
   const gr = group(part('group', [0, 4], { title: 'Install', tool: 'github' }), 0, B);
   assert.ok(gr[0].r === 'fold' && gr[0].label === 'Install · 4 lines' && !gr[0].open);
+  // A group that is its whole block (a GitHub ##[group]): the block row is the fold, so its lines show as they are.
+  const whole = group(part('group', [10, 14], { title: 'Install', tool: 'azure' }), 0, blk('group', [10, 14]));
+  assert.deepEqual(whole.map((r) => r.r), ['line', 'line', 'line', 'line']);
+  assert.deepEqual(lines(whole), [10, 11, 12, 13]);
 });
 
 test('loop: one fold per check, the last one open', () => {

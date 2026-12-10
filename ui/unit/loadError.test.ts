@@ -31,6 +31,13 @@ test('keeps the daemon message for other statuses, falls back to the code', () =
   assert.equal(loadErrorText({ status: 503 }), 'The daemon answered 503.');
 });
 
+test('a provider failure reads as its sentence, without the error kind', () => {
+  const e = new FakeApiError(502, 'upstream: GitHub\'s rate limit for git account "acme" is used up until 14:44 UTC.');
+  assert.equal(loadErrorText(e), 'GitHub\'s rate limit for git account "acme" is used up until 14:44 UTC.');
+  assert.equal(loadErrorText(new FakeApiError(409, 'conflict: The artefact "coverage" has expired on GitHub.')), 'The artefact "coverage" has expired on GitHub.');
+  assert.equal(loadErrorText(new FakeApiError(400, 'invalid: Add at least one repository (owner/name).')), 'Add at least one repository (owner/name).');
+});
+
 test('an unreachable daemon (fetch TypeError) reads as such', () => {
   assert.equal(loadErrorText(new TypeError('Failed to fetch')), 'Otto can’t reach the daemon.');
 });

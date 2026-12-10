@@ -32,9 +32,13 @@ pub trait GhaCtx: Send + Sync + 'static {
     fn pool(&self) -> DbPool;
     fn secrets(&self) -> &Arc<dyn SecretStore>;
     fn data_dir(&self) -> &Path;
-    /// GitHub's API root (a test points it at a stand-in on loopback).
+    /// GitHub's API root (a test points it at a stand-in on loopback;
+    /// `OTTO_GHA_API_BASE` does the same for a whole daemon, loopback only).
     fn api_base(&self) -> String {
-        client::API.into()
+        std::env::var("OTTO_GHA_API_BASE")
+            .ok()
+            .filter(|b| b.starts_with("http://127.0.0.1:"))
+            .unwrap_or_else(|| client::API.into())
     }
     /// Where Save to Downloads writes (the person's `~/Downloads`).
     fn downloads_dir(&self) -> Option<PathBuf> {

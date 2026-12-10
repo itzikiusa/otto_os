@@ -268,6 +268,8 @@ test('phone: the run page fits 390 px, the primary action is a 44 px target in r
   await standIn(page);
   await page.setViewportSize({ width: 390, height: 844 });
   await openPage(page, 'ci');
+  // A phone opens on the list (the waiting run leads it); one tap opens the run.
+  await page.getByTestId('gha-waiting-row').click();
   await expect(page.getByTestId('gha-run')).toBeVisible({ timeout: 20_000 });
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   expect(overflow).toBeLessThanOrEqual(0);

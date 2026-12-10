@@ -39,6 +39,8 @@ export const k8s: PartRenderer = (p, i) => {
   ];
 };
 
-export const group: PartRenderer = (p, i) => [
-  { r: 'fold', line: p.lines[0], id: `p${i}.g`, label: `${str(p.data?.title) ?? p.title ?? 'Group'} · ${count(p.lines[1] - p.lines[0], 'line')}`, rows: lineRows(p.lines) },
-];
+/** A group that is the whole block (a GitHub `##[group]`) shows its lines: the block row is already its fold. */
+export const group: PartRenderer = (p, i, b) =>
+  p.lines[0] === b.lines[0] && p.lines[1] === b.lines[1]
+    ? lineRows(p.lines)
+    : [{ r: 'fold', line: p.lines[0], id: `p${i}.g`, label: `${str(p.data?.title) ?? p.title ?? 'Group'} · ${count(p.lines[1] - p.lines[0], 'line')}`, rows: lineRows(p.lines) }];
