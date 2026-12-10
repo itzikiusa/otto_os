@@ -60,8 +60,10 @@
     onselect: (id: string) => void;
     onmanage: () => void;
     switcher?: Snippet;
+    /** Every CI connection to switch to (CiPage): the phone's ⋯ "Connection" submenu. */
+    switchItems?: () => MenuItem[];
   }
-  let { connections: controllers, selected: ctrlId, onselect, onmanage, switcher }: Props = $props();
+  let { connections: controllers, selected: ctrlId, onselect, onmanage, switcher, switchItems }: Props = $props();
 
   const hidden = () => document.visibilityState === 'hidden';
   const ctrl = $derived(controllers.find((c) => c.id === ctrlId) ?? controllers[0]);
@@ -590,14 +592,9 @@
       items.push({ label: 'Copy link', icon: 'link', action: () => void copyWithToast(url, 'Link') });
     }
     if (items.length) items.push({ separator: true });
-    if (viewport.navDrawer && controllers.length > 1) {
-      items.push({
-        label: 'Connection',
-        icon: 'pipeline',
-        hint: ctrl.name,
-        children: controllers.map((c) => ({ label: c.name, checked: c.id === ctrl.id, action: () => onselect(c.id) })),
-      });
-    }
+    // The phone has no header switcher: every CI connection (Argo CD too) is here.
+    const conns = switchItems?.() ?? [];
+    if (viewport.navDrawer && conns.length > 1) items.push({ label: 'Connection', icon: 'pipeline', hint: ctrl.name, children: conns });
     items.push({ label: 'Connections…', icon: 'pipeline', action: onmanage });
     return items;
   }
