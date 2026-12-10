@@ -26,7 +26,7 @@
       <label class="cell"><span class="lbl">Branch</span><input class="input mono" dir="ltr" aria-label="Branch" placeholder="eu/production/{'{project}'}/{'{name}'}" {disabled} bind:value={r.branch} spellcheck="false" /></label>
       <label class="cell"><span class="lbl">Path</span><input class="input mono" dir="ltr" aria-label="Path" placeholder="root" {disabled} bind:value={r.path} spellcheck="false" /></label>
       <label class="cell"><span class="lbl">Argo CD application</span><input class="input mono" dir="ltr" aria-label="Argo CD application" placeholder="optional" {disabled} bind:value={r.argocd_app} spellcheck="false" /></label>
-      <button type="button" class="btn icon" aria-label="Remove {r.name || 'environment'}" title="Remove" {disabled} onclick={() => rows.splice(i, 1)}>
+      <button type="button" class="btn icon del" aria-label="Remove {r.name || 'environment'}" title="Remove" {disabled} onclick={() => rows.splice(i, 1)}>
         <Icon name="trash" size={13} />
       </button>
     </div>
@@ -83,7 +83,7 @@
     .cell:first-child {
       grid-column: 1;
     }
-    .r > .btn {
+    .del {
       grid-row: 1;
       grid-column: 2;
       align-self: end;
@@ -93,8 +93,8 @@
       font-size: var(--fs-xs);
       color: var(--text-dim);
     }
-    .input,
-    .btn {
+    .cell > input,
+    .del {
       min-block-size: 44px;
       min-inline-size: 44px;
     }

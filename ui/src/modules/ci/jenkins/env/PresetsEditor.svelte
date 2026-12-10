@@ -110,8 +110,7 @@
 
 <style>
   /* Phone: fields and buttons take a finger (44 px). */
-  .form.phone :global(:is(.input, .btn)),
-  .form.phone .linkish {
+  .form.phone :global(:is(.input, .btn)) {
     min-block-size: 44px;
   }
   .form {
