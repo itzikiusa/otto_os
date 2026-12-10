@@ -49,8 +49,12 @@ const FIELDS: &str = "number,result,building,timestamp,duration,displayName,desc
     actions[_class,parameters[_class,name,value],causes[shortDescription,userId,userName],\
     lastBuiltRevision[SHA1,branch[name]]]";
 
-/// A compiled version pattern.
-pub struct VersionPattern(Regex);
+/// A compiled version pattern; `default`: the built-in one, which also
+/// applies the branch-path rule of [`VersionPattern::version_of`].
+pub struct VersionPattern {
+    re: Regex,
+    default: bool,
+}
 
 impl VersionPattern {
     /// `None` = the default. 400 for a pattern that does not compile or is
@@ -63,13 +67,16 @@ impl VersionPattern {
         RegexBuilder::new(p)
             .size_limit(1 << 20)
             .build()
-            .map(Self)
+            .map(|re| Self {
+                re,
+                default: p == DEFAULT_VERSION_PATTERN,
+            })
             .map_err(|e| Error::Invalid(format!("The version pattern is not a valid regex: {e}")))
     }
 
     /// The group `version`, else the first group, else the whole match.
     pub fn find(&self, text: &str) -> Option<String> {
-        let c = self.0.captures(text)?;
+        let c = self.re.captures(text)?;
         c.name("version")
             .or_else(|| c.get(1))
             .or_else(|| c.get(0))
@@ -78,20 +85,53 @@ impl VersionPattern {
     }
 
     /// The display name, then the description, then each parameter value.
+    /// With the default pattern a version that stands on its own wins over
+    /// one in a branch path (`hotfix/2.0.1`, `release/1.4`), which counts
+    /// only as the path's last segment and only as a full x.y.z
+    /// (`release/6.00.10`; a two-part `release/1.4` names a release line). A
+    /// custom pattern decides by itself.
     pub fn version_of(
         &self,
         display: &str,
         description: Option<&str>,
         params: &[BuildParam],
     ) -> Option<String> {
-        self.find(display)
-            .or_else(|| description.and_then(|d| self.find(d)))
-            .or_else(|| {
+        let texts = std::iter::once(display.to_string())
+            .chain(description.map(str::to_string))
+            .chain(
                 params
                     .iter()
                     .filter_map(|p| p.value.as_ref())
-                    .find_map(|v| self.find(&value_text(v)))
-            })
+                    .map(value_text),
+            );
+        let mut in_path = None;
+        for t in texts {
+            let (free, path) = self.candidates(&t);
+            if free.is_some() {
+                return free;
+            }
+            in_path = in_path.or(path);
+        }
+        in_path
+    }
+
+    /// `(free-standing, last segment of a branch path)` versions in `text`.
+    fn candidates(&self, text: &str) -> (Option<String>, Option<String>) {
+        if !self.default {
+            return (self.find(text), None);
+        }
+        let (mut free, mut path) = (None, None);
+        for word in text.split_whitespace() {
+            match word.rsplit_once('/') {
+                None => free = free.or_else(|| self.find(word)),
+                Some((_, last)) => {
+                    if let Some(v) = self.find(last).filter(|v| v.split('.').count() >= 3) {
+                        path = Some(v);
+                    }
+                }
+            }
+        }
+        (free, path)
     }
 }
 
@@ -631,6 +671,51 @@ mod tests {
         for (name, want) in cases {
             assert_eq!(v(None, name).as_deref(), want, "{name}");
         }
+    }
+
+    /// The default rule for a branch path in a display name: a version that
+    /// stands on its own wins; in a path only the last segment counts, and
+    /// only as a full x.y.z (a two-part `release/1.4` names a release line).
+    #[test]
+    fn a_branch_path_is_not_read_as_the_version() {
+        let p = VersionPattern::new(None).unwrap();
+        let cases = [
+            (
+                "#45 - hotfix/2.0.1/2.0.45 [abc1045] by sandbox",
+                Some("2.0.45"),
+            ),
+            ("#42 - release/2.0/2.0.42 [abc1042]", Some("2.0.42")),
+            ("#7 - release/1.4 [abc1234]", None),
+            ("#8 - feature/1.4-cart [abc1234]", None),
+            ("deploy 3.2.1 from release/1.4.9", Some("3.2.1")),
+            ("#9 - hotfix/2.0.1 [abc1234]", Some("2.0.1")),
+            (
+                "#334 - release/6.00.10 [732a624] by A. Person",
+                Some("6.00.10"),
+            ),
+            (
+                "registry.example.com/shop:1.02.03-12-abc1234",
+                Some("1.02.03"),
+            ),
+            ("#3 - main/2.0.3 [abc1003]", Some("2.0.3")),
+            ("#7 - v2.4 hotfix", Some("2.4")),
+        ];
+        for (name, want) in cases {
+            assert_eq!(p.version_of(name, None, &[]).as_deref(), want, "{name}");
+        }
+        // A free-standing version in the description beats a branch path in the name.
+        assert_eq!(
+            p.version_of("#5 - release/1.4.0", Some("ships 1.4.2"), &[])
+                .as_deref(),
+            Some("1.4.2")
+        );
+        // A custom pattern decides by itself.
+        let own = VersionPattern::new(Some(r"release/(\d+\.\d+)")).unwrap();
+        assert_eq!(
+            own.version_of("#7 - release/1.4 [abc1234]", None, &[])
+                .as_deref(),
+            Some("1.4")
+        );
     }
 
     #[test]
