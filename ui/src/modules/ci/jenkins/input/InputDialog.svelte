@@ -41,8 +41,12 @@
     onclose: () => void;
     /** The answer reached Jenkins (refresh the build). */
     onanswered?: (proceeded: boolean) => void;
+    /** What the build page knows about what is approved (version, branch, stages, tests). */
+    facts?: { label: string; value: string }[];
+    /** Without CI/CD edit the step is shown read-only. */
+    canAnswer?: boolean;
   }
-  let { controller, job, number, inputId, onclose, onanswered }: Props = $props();
+  let { controller, job, number, inputId, onclose, onanswered, facts = [], canAnswer = true }: Props = $props();
   const uid = $props.id();
 
   let data = $state<JenkinsPendingInputs | null>(null);
@@ -91,7 +95,7 @@
 
   async function answer(proceed: boolean): Promise<void> {
     if (!step || busy) return;
-    if (step.production && !typedOk(step, typed, label)) return;
+    if (proceed && !typedOk(step, typed, label)) return;
     const where = `${label} #${number} on ${controller.name}`;
     const ok = await confirmer.ask(
       proceed
@@ -160,13 +164,17 @@
           <dd>{step.message || step.id}</dd>
           <dt>Build</dt>
           <dd class="mono">{label} #{number}</dd>
+          {#each facts as f (f.label)}<dt>{f.label}</dt><dd class:mono={f.label !== 'Before this step'}>{f.value}</dd>{/each}
           <dt>Controller</dt>
           <dd>{controller.name} <EnvBadge env={controller.environment} /></dd>
           {#if step.stage}<dt>Stage</dt><dd>{step.stage}</dd>{/if}
           {#if step.submitter}<dt>Who may answer</dt><dd>{step.submitter}</dd>{/if}
         </dl>
 
-        {#if !step.fillable}
+        {#if !canAnswer}
+          <p class="note" data-testid="jk-input-readonly">You can’t answer this step: answering needs edit access to CI/CD in Otto.</p>
+        {/if}
+        {#if !step.fillable && canAnswer}
           <div class="note" data-testid="jk-input-jenkins">
             <span>This step asks for a field Otto can’t fill ({step.parameters.filter((p) => !FILLABLE.has(p.kind)).map((p) => p.name).join(', ')}).</span>
             <button type="button" class="btn primary" onclick={() => void openExternal(step!.jenkins_url)}>Answer in Jenkins</button>
@@ -174,9 +182,12 @@
         {:else}
           {#each step.parameters as p (p.name)}
             {@const id = `${uid}-${p.name}`}
-            <div class="field" role={p.kind === 'boolean' || p.kind === 'multi_select' ? 'group' : undefined} aria-labelledby={`${id}-l`}>
+            {@const grouped = p.kind === 'boolean' || p.kind === 'multi_select'}
+            <div class="field" role={grouped ? 'group' : undefined} aria-labelledby={grouped ? `${id}-l` : undefined}>
               <label id={`${id}-l`} for={id} class="name">{p.name}{p.description ? ` — ${p.description}` : ''}</label>
-              {#if p.kind === 'boolean'}
+              {#if !canAnswer}
+                <span class="ro mono">{p.kind === 'password' ? '•••' : Array.isArray(p.default) ? p.default.join(', ') : String(p.default ?? '')}{p.choices?.length ? ` (${p.choices.join(' / ')})` : ''}</span>
+              {:else if p.kind === 'boolean'}
                 <div class="seg">
                   <button type="button" {id} class="opt" aria-pressed={values[p.name] === true} disabled={busy} onclick={() => (values[p.name] = true)}>Yes</button>
                   <button type="button" class="opt" aria-pressed={values[p.name] === false} disabled={busy} onclick={() => (values[p.name] = false)}>No</button>
@@ -210,9 +221,9 @@
           {/each}
         {/if}
 
-        {#if step.production}
+        {#if step.production && canAnswer}
           <div class="prod" data-testid="jk-input-prod">
-            <label for={`${uid}-typed`}><strong>This is a production step.</strong> Type the job name to confirm.</label>
+            <label for={`${uid}-typed`}><strong>This is a production step.</strong> Type <span class="mono">{label}</span> to confirm.</label>
             <input id={`${uid}-typed`} class="input mono" dir="ltr" autocomplete="off" spellcheck="false" placeholder={label} disabled={busy} bind:value={typed} />
           </div>
         {/if}
@@ -223,12 +234,12 @@
     {/if}
   </LoadState>
   {#snippet footer()}
-    {#if step}
-      <button type="button" class="btn danger-text" disabled={busy || (step.production && !typedOk(step, typed, label))} onclick={() => void answer(false)} data-testid="jk-input-abort">Abort build…</button>
+    {#if step && canAnswer}
+      <button type="button" class="btn danger-text" disabled={busy} onclick={() => void answer(false)} data-testid="jk-input-abort">Abort build…</button>
     {/if}
     <span class="spacer"></span>
-    <button type="button" class="btn" disabled={busy} onclick={cancel}>Cancel</button>
-    {#if step?.fillable}
+    <button type="button" class="btn" disabled={busy} onclick={canAnswer ? cancel : onclose}>{canAnswer ? 'Cancel' : 'Close'}</button>
+    {#if step?.fillable && canAnswer}
       <button type="button" class="btn primary" disabled={busy || !ready} onclick={() => void answer(true)} data-testid="jk-input-proceed">{busy ? 'Sending…' : step.proceed_text || 'Proceed'}</button>
     {/if}
   {/snippet}
@@ -305,6 +316,10 @@
     border-radius: var(--radius-s);
     font-size: var(--fs-s);
     cursor: pointer;
+  }
+  .ro {
+    font-size: var(--fs-s);
+    overflow-wrap: anywhere;
   }
   .ta {
     height: auto;
