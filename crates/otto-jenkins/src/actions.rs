@@ -58,6 +58,19 @@ pub async fn trigger(
     })
 }
 
+/// The result of build `number` when it is no longer running (`None`:
+/// still running), so an abort of a finished build can say so.
+pub async fn finished(c: &JenkinsClient, job: &str, number: u64) -> JResult<Option<String>> {
+    let b: serde_json::Value = c
+        .get_json(&format!(
+            "{}{number}/api/json?tree=building,result",
+            job_path(job)
+        ))
+        .await?;
+    Ok((!b["building"].as_bool().unwrap_or(false))
+        .then(|| b["result"].as_str().unwrap_or("not built").to_string()))
+}
+
 /// Abort a running build (`{build}/stop`).
 pub async fn abort(c: &JenkinsClient, job: &str, number: u64) -> JResult<()> {
     c.post_form(&format!("{}{number}/stop", job_path(job)), &[])
