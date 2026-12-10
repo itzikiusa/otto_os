@@ -348,6 +348,17 @@ fn unbalanced_markers_close_at_the_end_and_keep_every_line() {
     check_invariants(open.as_bytes(), &o);
     assert_eq!(stage(&o, "B").lines[1], 3);
     assert_eq!(stage(&o, "A").lines[1], 3);
+    // Openers that never close nest only so deep.
+    let deep: Vec<String> = (0..100)
+        .flat_map(|i| [format!("[Pipeline] {{ (S{i})"), "ERROR: x".to_string()])
+        .collect();
+    let deep = stamped(&deep.iter().map(String::as_str).collect::<Vec<_>>());
+    let o = parse_all(deep.as_bytes());
+    check_invariants(deep.as_bytes(), &o);
+    assert_eq!(
+        o.stages.iter().map(|s| s.depth).max(),
+        Some(super::parse::MAX_DEPTH as u32)
+    );
 }
 
 #[test]
@@ -944,7 +955,14 @@ async fn a_saved_outline_is_used_only_for_the_same_log_size() {
 // --- Performance ----------------------------------------------------------------
 
 fn big_log(target: usize) -> Vec<u8> {
-    let one = format!("{}{}", running_fixture(), failed_fixture());
+    // A whole build each time: the running one closed, then the failed one.
+    let closed = stamped(&[
+        "[Pipeline] }",
+        "[Pipeline] // stage",
+        "[Pipeline] }",
+        "[Pipeline] // node",
+    ]);
+    let one = format!("{}{closed}{}", running_fixture(), failed_fixture());
     let mut out = Vec::with_capacity(target + one.len());
     while out.len() < target {
         out.extend_from_slice(one.as_bytes());
@@ -982,7 +1000,10 @@ fn rss_kb() -> Option<u64> {
 }
 
 /// 100 MB fed in 1 MiB chunks: time and the process's resident memory growth
-/// stay bounded (the parser keeps its position and the open blocks, not the text).
+/// stay bounded (the parser keeps the outline, never the text). Measured
+/// with the otto-jenkins crate optimised (`--config
+/// 'profile.test.package.otto-jenkins.opt-level=2'`): ≈ 0.5 s, +260 MB for
+/// 414k blocks; the limits here also hold for an unoptimised run.
 #[test]
 #[ignore = "scale gate: cargo test -p otto-jenkins --lib -- --ignored hundred_mb"]
 fn hundred_mb_log_scan_is_bounded() {
@@ -1005,9 +1026,9 @@ fn hundred_mb_log_scan_is_bounded() {
         o.blocks.len(),
         after.saturating_sub(before) / 1024
     );
-    assert!(el < Duration::from_secs(60), "{el:?}");
+    assert!(el < Duration::from_secs(15), "{el:?}");
     assert!(
-        after.saturating_sub(before) < 600 * 1024,
+        after.saturating_sub(before) < 400 * 1024,
         "RSS grew by {} KB",
         after - before
     );

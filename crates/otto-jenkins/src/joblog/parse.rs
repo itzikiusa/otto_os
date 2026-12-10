@@ -14,6 +14,9 @@ use serde_json::Value;
 
 use super::{Block, BlockStatus, Kind, Outline, Pos, Stage, StageKind, StageStatus, CHECKPOINT};
 
+/// Deepest stage nesting kept; a deeper opener (an unbalanced log) is a
+/// plain brace, so per-line work stays bounded.
+pub const MAX_DEPTH: usize = 32;
 /// Longest title / summary text kept in the outline.
 const TITLE_MAX: usize = 200;
 /// Largest period (in blocks) of a repeated sequence folded into a loop.
@@ -112,6 +115,9 @@ struct Open {
     /// Structure lines waiting for the next block of this stage: (line, byte).
     pending: Option<(u32, u64)>,
     acc: Acc,
+    /// Blocks before this id belong to earlier stages (keeps loop folding
+    /// linear: a stage scans only the blocks made while it was open).
+    first: u32,
 }
 
 /// One line as the parser sees it.
@@ -169,6 +175,7 @@ impl Parser {
             }),
             partial: Vec::new(),
             open: vec![Open {
+                first: 0,
                 stage: 0,
                 cur: None,
                 pending: None,
@@ -242,7 +249,7 @@ impl Parser {
         }
         self.close_cur(out, 0);
         self.flush_pending(out, 0, end, end_b);
-        fold_loops(out, 0);
+        fold_loops(out, 0, 0);
         for b in &mut out.blocks {
             if matches!(b.status, BlockStatus::Running | BlockStatus::Waiting) {
                 b.status = if open_status == StageStatus::Success {
@@ -312,9 +319,10 @@ impl Parser {
         };
         self.seen_marker = true;
         let m = m.trim_end();
-        if let Some(name) = m.strip_prefix("{ (").and_then(|s| s.strip_suffix(')')) {
+        let stage = m.strip_prefix("{ (").and_then(|s| s.strip_suffix(')'));
+        if let Some(name) = stage.filter(|_| self.open.len() <= MAX_DEPTH) {
             self.open_stage(out, &ln, name);
-        } else if m == "{" {
+        } else if m == "{" || stage.is_some() {
             self.braces.push(false);
             self.absorb(out, &ln);
         } else if m == "}" {
@@ -374,6 +382,7 @@ impl Parser {
             first_error: None,
         });
         self.open.push(Open {
+            first: out.blocks.len() as u32,
             stage: id,
             cur: None,
             pending: Some((ln.n, ln.start)),
@@ -387,7 +396,7 @@ impl Parser {
         self.close_cur(out, idx);
         self.flush_pending(out, idx, end, end_b);
         let Some(o) = self.open.pop() else { return };
-        fold_loops(out, o.stage);
+        fold_loops(out, o.stage, o.first);
         let s = &mut out.stages[o.stage as usize];
         s.lines[1] = end;
         s.bytes[1] = end_b;
@@ -1145,8 +1154,13 @@ fn signature(b: &Block) -> (Kind, String) {
 /// Fold a closed stage's repeated block sequences (poll + sleep, …) into
 /// loop blocks: at least [`LOOP_MIN_REPEATS`] repetitions of a period of up
 /// to [`LOOP_MAX_PERIOD`] blocks.
-fn fold_loops(out: &mut Outline, stage: u32) {
-    let ids: Vec<u32> = out.stage_blocks(stage).iter().map(|b| b.id).collect();
+fn fold_loops(out: &mut Outline, stage: u32, first: u32) {
+    let mut own: Vec<&Block> = out.blocks[first as usize..]
+        .iter()
+        .filter(|b| b.stage == stage && b.parent.is_none())
+        .collect();
+    own.sort_by_key(|b| b.lines[0]);
+    let ids: Vec<u32> = own.iter().map(|b| b.id).collect();
     let sigs: Vec<(Kind, String)> = ids
         .iter()
         .map(|&i| signature(&out.blocks[i as usize]))
