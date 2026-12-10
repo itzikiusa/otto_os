@@ -8,6 +8,7 @@
   // line anchor, find text and hit, filters, timestamps.
   import { untrack, type Snippet } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
+  import Badge from '../../../lib/components/Badge.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
@@ -20,7 +21,7 @@
   import LogRow, { type RowCtx } from './log/LogRow.svelte';
   import { LogModel, filterKey } from './log/logModel.svelte';
   import { downloadName, type LogFilterQuery } from './log/logApi';
-  import { buildFilterRows, buildRows, focusFold, foldAll, revealFolds, rowForLine, siblingIds, stageChain, type Row } from './log/logRows';
+  import { anchorFor, buildFilterRows, buildRows, focusFold, foldAll, revealFolds, seekRow, siblingIds, stageChain, stepHit, type Row } from './log/logRows';
   import { getLogPrefs, getLogView, hasLogView, logViewKey, NO_FILTERS, patchLogView, setLogPrefs, type LogPrefs, type LogViewState } from './log/logViewState.svelte';
 
   interface Props {
@@ -35,8 +36,10 @@
     consoleUrl: string;
     /** builder jinput's approval card, shown in an input step's block. */
     inputCard?: Snippet<[Record<string, unknown>]>;
+    /** Phone: the build's primary action (Review approval… / Rebuild… / Build…), first in the bottom bar. */
+    phoneAction?: Snippet;
   }
-  let { controller, job, number, stage, consoleUrl, inputCard }: Props = $props();
+  let { controller, job, number, stage, consoleUrl, inputCard, phoneAction }: Props = $props();
 
   const KINDS: [string, string][] = [
     ['shell', 'Shell'], ['http', 'HTTP call'], ['loop', 'Loop'], ['json', 'JSON'], ['docker_build', 'Docker build'], ['docker_push', 'Docker push'],
@@ -80,6 +83,13 @@
 
   const phone = $derived(viewport.isPhone);
   const wrap = $derived(prefs.wrap ?? phone);
+  // Timestamps: what the person chose for this build, else clock time (off on a phone).
+  const time = $derived(view.time ?? (phone ? 'off' : 'clock'));
+  let findOpen = $state(false);
+  function openFind(): void {
+    findOpen = true;
+    queueMicrotask(() => findInput?.focus());
+  }
 
   const outline = $derived(model.outline);
   const running = $derived(!!outline?.more);
@@ -143,7 +153,7 @@
   async function goHit(k: number): Promise<void> {
     const s = model.search;
     if (!s || !s.count) return;
-    const n = ((k % s.count) + s.count) % s.count;
+    const n = stepHit(k, 0, s.count);
     const h = await model.hitAt(n);
     if (!h) return;
     patch({ find: { ...view.find, hit: n } });
@@ -204,12 +214,10 @@
       pending = null;
       return;
     }
-    const i = rowForLine(rows, p.line);
-    if (i < 0) return;
-    const r = rows[i];
-    const there = r.line === p.line || (rows[i + 1]?.line ?? Infinity) > p.line;
-    target = { index: i, offset: r.line === p.line ? p.offset : 0, center: p.center, v: ++tv };
-    if (there && r.t !== 'more' && r.t !== 'wait') pending = null;
+    const { index, there } = seekRow(rows, p.line);
+    if (index < 0) return;
+    target = { index, offset: rows[index].line === p.line ? p.offset : 0, center: p.center, v: ++tv };
+    if (there) pending = null;
   }
   $effect(() => {
     void rows;
@@ -264,13 +272,8 @@
   }
   function onview(top: number, offset: number, atBottom: boolean, user: boolean): void {
     if (count === 0 || !landed) return;
-    const line = raw ? top : (rows[top]?.line ?? 0);
-    // Keep the anchor relative to the first row on that line (logRows.rowForLine).
-    const first = raw ? top : rowForLine(rows, line);
-    const delta = first === top ? offset : offset + (first < top ? estimate(first) * (top - first) : 0);
-    if (user || !pending) {
-      if (view.anchor?.line !== line || view.anchor.offset !== Math.round(delta)) patch({ anchor: { line, offset: Math.round(delta) } });
-    }
+    const a = raw ? { line: top, offset: Math.round(offset) } : anchorFor(rows, top, offset, estimate);
+    if ((user || !pending) && (view.anchor?.line !== a.line || view.anchor.offset !== a.offset)) patch({ anchor: a });
     if (user) pending = null;
     if (user && running && view.follow !== atBottom) patch({ follow: atBottom });
   }
@@ -358,8 +361,17 @@
     ctxMenu.show(e, [
       { label: 'Wrap lines', checked: wrap, action: () => setPrefs({ wrap: !wrap }) },
       { label: 'Show pipeline steps', checked: prefs.steps, action: () => setPrefs({ steps: !prefs.steps }) },
-      { label: `Timestamps: ${TIME_LABEL[view.time]}`, children: (['clock', 'elapsed', 'off'] as const).map((t) => ({ label: TIME_LABEL[t], checked: view.time === t, action: () => patch({ time: t }) })) },
-      ...(phone ? [{ separator: true }, { label: 'Expand all', icon: 'unfold', action: () => expandAll(true) }, { label: 'Collapse all', icon: 'fold', action: () => expandAll(false) }] : []),
+      { label: `Timestamps: ${TIME_LABEL[time]}`, children: (['clock', 'elapsed', 'off'] as const).map((t) => ({ label: TIME_LABEL[t], checked: time === t, action: () => patch({ time: t }) })) },
+      ...(phone
+        ? [
+            { separator: true },
+            { label: 'Structured', checked: !raw, action: () => patch({ mode: 'structured' }) },
+            { label: 'Raw', checked: raw, action: () => patch({ mode: 'raw' }) },
+            ...(running ? [{ label: 'Follow', checked: view.follow, action: () => (view.follow ? patch({ follow: false }) : jumpEnd()) }] : []),
+            { label: 'Expand all', icon: 'unfold', disabled: raw, action: () => expandAll(true) },
+            { label: 'Collapse all', icon: 'fold', disabled: raw, action: () => expandAll(false) },
+          ]
+        : []),
       { separator: true },
       { label: 'Jump to first error', icon: 'warning', disabled: !outline?.first_error, action: () => { const f = outline?.first_error; if (f) reveal(f.line, f.stage, f.block, true); } },
       { label: 'Jump to end', icon: 'arrowDown', disabled: count === 0, action: jumpEnd },
@@ -368,62 +380,88 @@
     ]);
   }
   function cycleTime(): void {
-    patch({ time: view.time === 'clock' ? 'elapsed' : view.time === 'elapsed' ? 'off' : 'clock' });
+    patch({ time: time === 'clock' ? 'elapsed' : time === 'elapsed' ? 'off' : 'clock' });
   }
+  const activeFilters = $derived([filters.errors, filters.warnings, filters.stage !== null, filters.kind !== null, !!filters.contains].filter(Boolean).length);
+  const filterLabel = $derived.by(() => {
+    const f = filters;
+    const parts = [f.errors && f.warnings ? 'Errors and warnings' : f.errors ? 'Errors only' : f.warnings ? 'Warnings only' : ''];
+    if (f.stage !== null) parts.push(`Stage ${stageName(f.stage)}`);
+    if (f.kind !== null) parts.push(kindLabel(f.kind));
+    if (f.contains) parts.push(`Containing “${f.contains}”`);
+    return parts.filter(Boolean).join(' · ');
+  });
 
-  const ctx = $derived<RowCtx>({ time: view.time, start: outline?.stages[0]?.start_ms, q: model.search?.q ?? '', matchCase: view.find.matchCase, hitLine });
+  const ctx = $derived<RowCtx>({ time, start: outline?.stages[0]?.start_ms, q: model.search?.q ?? '', matchCase: view.find.matchCase, hitLine });
   const downloading = $derived(!!outline && !outline.complete && !outline.more);
   const filterCount = $derived(model.filter && !model.filter.loading ? model.filter.total : null);
 </script>
 
-{#snippet tools()}
-  <div class="find" class:active={!!findText}>
+{#snippet findField()}
+  <div class="find">
     <Icon name="search" size={12} />
     <input bind:this={findInput} dir="auto" placeholder="Find in log" aria-label="Find in log" bind:value={findText} oninput={onFind} onkeydown={onFindKey} data-testid="jk-log-find" />
     {#if search && findText}
       <span class="count mono">{search.loading ? '…' : search.count ? `${view.find.hit + 1}/${search.count.toLocaleString()}` : '0'}</span>
-      <button type="button" class="icon-btn" onclick={() => void goHit(view.find.hit - 1)} disabled={!search.count} aria-label="Previous match" title="Previous match (⇧↩)"><Icon name="chevronUp" size={12} /></button>
-      <button type="button" class="icon-btn" onclick={() => void goHit(view.find.hit + 1)} disabled={!search.count} aria-label="Next match" title="Next match (↩)"><Icon name="chevronDown" size={12} /></button>
     {/if}
-    <button type="button" class="icon-btn case" class:on={view.find.matchCase} onclick={toggleCase} aria-pressed={view.find.matchCase} aria-label="Match case" title="Match case">Aa</button>
+    {#if !phone}
+      {#if search && findText}
+        <button type="button" class="icon-btn" onclick={() => void goHit(view.find.hit - 1)} disabled={!search.count} aria-label="Previous match" title="Previous match (⇧↩)"><Icon name="chevronUp" size={12} /></button>
+        <button type="button" class="icon-btn" onclick={() => void goHit(view.find.hit + 1)} disabled={!search.count} aria-label="Next match" title="Next match (↩)"><Icon name="chevronDown" size={12} /></button>
+      {/if}
+      <button type="button" class="icon-btn case" class:on={view.find.matchCase} onclick={toggleCase} aria-pressed={view.find.matchCase} aria-label="Match case" title="Match case">Aa</button>
+    {/if}
   </div>
+{/snippet}
+
+{#snippet levelChips()}
   <button type="button" class="chip-btn" class:on={filters.errors} aria-pressed={filters.errors} onclick={() => setFilter({ errors: !filters.errors })} data-testid="jk-log-errors"><span class="dot danger"></span>Errors {outline?.errors ?? 0}</button>
   <button type="button" class="chip-btn" class:on={filters.warnings} aria-pressed={filters.warnings} onclick={() => setFilter({ warnings: !filters.warnings })}><span class="dot warning"></span>Warnings {outline?.warnings ?? 0}</button>
-  <button type="button" class="icon-btn" class:on={filters.stage !== null || filters.kind !== null || !!filters.contains} onclick={filterMenu} aria-haspopup="menu" aria-label="Filter" title="Filter: errors, warnings, a stage, a block kind, lines containing…"><Icon name="filter" size={13} /></button>
+{/snippet}
+
+{#snippet downloadButton()}
   {#if dl}
     <button type="button" class="btn small" onclick={() => dl?.ac.abort()} title="Cancel the download">{formatBytes(dl.loaded)} · Cancel</button>
   {:else}
-    <button type="button" class="icon-btn" onclick={downloadMenu} aria-haspopup="menu" aria-label="Download" title="Download the whole log, this stage or the filtered result"><Icon name="download" size={13} /></button>
+    <button type="button" class="icon-btn" onclick={downloadMenu} aria-haspopup="menu" aria-label="Download" title="Download the whole log, this stage or the filtered result"><Icon name="download" size={phone ? 16 : 13} /></button>
   {/if}
 {/snippet}
 
 <div class="log" class:phone data-testid="jk-log" {@attach findKey}>
-  <div class="bar" role="toolbar" aria-label="Log">
-    <div class="segmented" role="group" aria-label="Log view">
-      <button type="button" class:active={!raw} aria-pressed={!raw} onclick={() => patch({ mode: 'structured' })} data-testid="jk-log-structured">Structured</button>
-      <button type="button" class:active={raw} aria-pressed={raw} onclick={() => patch({ mode: 'raw' })} data-testid="jk-log-raw">Raw</button>
-    </div>
-    {#if !phone}{@render tools()}{/if}
-    <span class="grow"></span>
-    {#if outline}
-      <span class="meta" data-testid="jk-log-count">
-        {#if filterQuery}{filterCount === null ? 'Filtering…' : `${filterCount.toLocaleString()} of ${outline.lines.toLocaleString()} lines`}
-        {:else}{outline.lines.toLocaleString()} lines{/if}
-        {#if downloading}· {formatBytes(outline.fetched)}{outline.total ? ` of ${formatBytes(outline.total)}` : ''}{/if}
-      </span>
-    {/if}
-    {#if running}
-      <button type="button" class="chip-btn" class:on={view.follow} aria-pressed={view.follow} onclick={() => patch({ follow: !view.follow })} title="Keep the end of the log in view">Follow</button>
-    {/if}
-    {#if !phone}
-      <button type="button" class="icon-btn" onclick={cycleTime} aria-label="Timestamps: {TIME_LABEL[view.time]}" title="Timestamps: {TIME_LABEL[view.time]}" class:on={view.time !== 'off'}><Icon name="clock" size={13} /></button>
+  {#if !phone}
+    <div class="bar" role="toolbar" aria-label="Log">
+      <div class="segmented" role="group" aria-label="Log view">
+        <button type="button" class:active={!raw} aria-pressed={!raw} onclick={() => patch({ mode: 'structured' })} data-testid="jk-log-structured">Structured</button>
+        <button type="button" class:active={raw} aria-pressed={raw} onclick={() => patch({ mode: 'raw' })} data-testid="jk-log-raw">Raw</button>
+      </div>
+      {@render findField()}
+      {@render levelChips()}
+      <button type="button" class="icon-btn" class:on={filters.stage !== null || filters.kind !== null || !!filters.contains} onclick={filterMenu} aria-haspopup="menu" aria-label="Filter" title="Filter: errors, warnings, a stage, a block kind, lines containing…"><Icon name="filter" size={13} /></button>
+      <span class="grow"></span>
+      {#if outline}
+        <span class="meta" data-testid="jk-log-count">
+          {#if filterQuery}{filterCount === null ? 'Filtering…' : `${filterCount.toLocaleString()} of ${outline.lines.toLocaleString()} lines`}
+          {:else}{outline.lines.toLocaleString()} lines{/if}
+          {#if downloading}· {formatBytes(outline.fetched)}{outline.total ? ` of ${formatBytes(outline.total)}` : ''}{/if}
+        </span>
+      {/if}
+      {#if running}
+        <button type="button" class="chip-btn" class:on={view.follow} aria-pressed={view.follow} onclick={() => (view.follow ? patch({ follow: false }) : jumpEnd())} title="Keep the end of the log in view">Follow</button>
+      {/if}
+      <button type="button" class="icon-btn" onclick={cycleTime} aria-label="Timestamps: {TIME_LABEL[time]}" title="Timestamps: {TIME_LABEL[time]}" class:on={time !== 'off'}><Icon name="clock" size={13} /></button>
       {#if !raw}
         <button type="button" class="icon-btn" onclick={() => expandAll(true)} aria-label="Expand all" title="Expand all"><Icon name="unfold" size={13} /></button>
         <button type="button" class="icon-btn" onclick={() => expandAll(false)} aria-label="Collapse all" title="Collapse all (⌥-click a row folds its siblings)"><Icon name="fold" size={13} /></button>
       {/if}
-    {/if}
-    <button type="button" class="icon-btn" onclick={moreMenu} aria-haspopup="menu" aria-label="More log options" title="More"><Icon name="more" size={14} /></button>
-  </div>
+      {@render downloadButton()}
+      <button type="button" class="icon-btn" onclick={moreMenu} aria-haspopup="menu" aria-label="More log options" title="More"><Icon name="more" size={14} /></button>
+    </div>
+  {:else if filterQuery}
+    <div class="fbanner" data-testid="jk-log-filter-banner">
+      <span class="grow">{filterLabel}{filterCount !== null ? ` · ${filterCount.toLocaleString()} lines` : ''}</span>
+      <button type="button" class="icon-btn" onclick={() => patch({ filters: { ...NO_FILTERS } })} aria-label="Clear filters" title="Clear filters"><Icon name="x" size={16} /></button>
+    </div>
+  {/if}
 
   {#if model.error && outline}
     <div class="stale"><LoadState what="the log" error={model.error} onretry={() => model.retry()} variant="compact" empty={false} /></div>
@@ -449,7 +487,30 @@
   {/if}
 
   {#if phone}
-    <div class="bottom" role="toolbar" aria-label="Find, filter and download">{@render tools()}</div>
+    {#if findOpen}
+      <div class="chips" role="toolbar" aria-label="Find options">
+        <button type="button" class="chip-btn" class:on={view.find.matchCase} aria-pressed={view.find.matchCase} onclick={toggleCase}>Aa Match case</button>
+        {@render levelChips()}
+        <button type="button" class="chip-btn" class:on={filters.stage !== null || filters.kind !== null || !!filters.contains} onclick={filterMenu} aria-haspopup="menu">More filters</button>
+      </div>
+      <div class="bottom" role="toolbar" aria-label="Find in log">
+        {@render findField()}
+        <button type="button" class="icon-btn" onclick={() => void goHit(view.find.hit - 1)} disabled={!search?.count} aria-label="Previous match" title="Previous match"><Icon name="arrowUp" size={16} /></button>
+        <button type="button" class="icon-btn" onclick={() => void goHit(view.find.hit + 1)} disabled={!search?.count} aria-label="Next match" title="Next match"><Icon name="arrowDown" size={16} /></button>
+        <button type="button" class="btn" onclick={() => (findOpen = false)}>Done</button>
+      </div>
+    {:else}
+      <div class="bottom" role="toolbar" aria-label="Log tools">
+        {#if phoneAction}<span class="action">{@render phoneAction()}</span>{:else}<span class="grow"></span>{/if}
+        <button type="button" class="icon-btn" class:on={!!view.find.text} onclick={openFind} aria-label="Find in log" title="Find in log"><Icon name="search" size={16} /></button>
+        <button type="button" class="icon-btn badge-host" class:on={!!filterQuery} onclick={filterMenu} aria-haspopup="menu" aria-label="Filter{activeFilters ? ` (${activeFilters} on)` : ''}" title="Filter">
+          <Icon name="filter" size={16} />
+          {#if activeFilters}<span class="count-at"><Badge tone="accent" label={String(activeFilters)} /></span>{/if}
+        </button>
+        {@render downloadButton()}
+        <button type="button" class="icon-btn" onclick={moreMenu} aria-haspopup="menu" aria-label="More log options" title="More"><Icon name="more" size={16} /></button>
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -566,10 +627,36 @@
     padding: 4px 16px;
     border-bottom: 1px solid var(--separator);
   }
-  /* Phone (design §3): the bottom bar holds find, filter and download; 44 px targets. */
-  .phone .bar .meta {
-    overflow: hidden;
-    text-overflow: ellipsis;
+  /* Phone (design §3): the log gets the room; find, filter and download sit in one bottom bar; 44 px targets. */
+  .fbanner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-inline: 12px 4px;
+    background: var(--warning-soft);
+    font-size: var(--fs-s);
+    font-weight: 600;
+  }
+  .chips {
+    display: flex;
+    gap: 6px;
+    padding: 6px 12px;
+    overflow-x: auto;
+    border-top: 1px solid var(--separator);
+  }
+  .action {
+    flex: 1;
+    display: flex;
+    min-width: 0;
+  }
+  .badge-host {
+    position: relative;
+  }
+  .count-at {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-end: 0;
+    pointer-events: none;
   }
   .phone :global(.icon-btn),
   .phone .chip-btn,

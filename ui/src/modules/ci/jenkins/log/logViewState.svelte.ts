@@ -38,7 +38,8 @@ export interface LogViewState {
   anchor: LogAnchor | null;
   find: { text: string; matchCase: boolean; hit: number };
   filters: LogFilters;
-  time: TimeMode;
+  /** null = the device default (clock time; off on a phone). */
+  time: TimeMode | null;
   /** Follow the end while the build runs. */
   follow: boolean;
   /** Last touched (ms since epoch), for dropping old entries. */
@@ -68,7 +69,7 @@ export function defaultLogView(): LogViewState {
     anchor: null,
     find: { text: '', matchCase: false, hit: 0 },
     filters: { ...NO_FILTERS },
-    time: 'clock',
+    time: null,
     follow: true,
     at: 0,
   };
@@ -117,7 +118,7 @@ function repair(raw: unknown): LogViewState | null {
       kind: typeof f.kind === 'string' ? f.kind : null,
       contains: str(f.contains, ''),
     },
-    time: r.time === 'elapsed' || r.time === 'off' ? r.time : d.time,
+    time: r.time === 'clock' || r.time === 'elapsed' || r.time === 'off' ? r.time : d.time,
     follow: r.follow !== false,
     at: Number.isFinite(r.at) ? (r.at as number) : 0,
   };

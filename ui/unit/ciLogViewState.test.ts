@@ -86,7 +86,7 @@ test('a broken or hand-edited entry is repaired field by field', () => {
   assert.deepEqual(v.find, { text: '', matchCase: false, hit: 0 });
   assert.equal(v.filters.errors, false);
   assert.equal(v.filters.stage, null);
-  assert.equal(v.time, 'clock');
+  assert.equal(v.time, null);
   assert.equal(hasLogView('junk'), false);
   assert.deepEqual(getLogPrefs(), { wrap: null, steps: true });
   mem.set(LOG_VIEW_KEY, '{not json');

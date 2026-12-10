@@ -103,22 +103,26 @@
     {#if s.errors}<span class="count danger" title="Error lines">{s.errors} err</span>{/if}
     <span class="grow"></span>
     {#if s.start_ms && ctx.time !== 'off'}<span class="meta mono">{clock(s.start_ms)}</span>{/if}
-    {#if s.status === 'failed' && s.start_ms && s.end_ms}<span class="meta danger">failed after {durationText(s.end_ms - s.start_ms)}</span>
-    {:else if s.start_ms && s.end_ms}<span class="meta">{durationText(s.end_ms - s.start_ms)}</span>
-    {:else if s.status === 'skipped'}<span class="meta">not run</span>{/if}
+    {#if s.status === 'failed' && s.start_ms && s.end_ms}<span class="dur danger">failed after {durationText(s.end_ms - s.start_ms)}</span>
+    {:else if s.start_ms && s.end_ms}<span class="dur">{durationText(s.end_ms - s.start_ms)}</span>
+    {:else if s.status === 'skipped'}<span class="dur">not run</span>{/if}
   </button>
 {:else if row.t === 'block'}
   {@const b = row.block}
   <div class="lr block tone-{blockTone(b)}" style:padding-inline-start={indent} data-testid="jk-log-block-row" data-block={b.id} data-kind={b.kind}>
     <button type="button" class="hit-area" aria-expanded={row.open} onclick={(e) => ontoggle(row, e.altKey)}>
       <Icon name={row.open ? 'chevronDown' : 'chevronRight'} size={12} />
-      <Badge tone={b.status === 'failed' ? 'bad' : 'accent'} label={TAGS[b.kind] ?? b.kind.toUpperCase()} />
-      <span class="title mono" dir="auto">{b.title}</span>
-      <span class="grow"></span>
-      {#if b.errors}<span class="count danger">{b.errors} err</span>{/if}
-      {#if b.warnings}<span class="count warning">{b.warnings} warn</span>{/if}
-      {#if b.summary}<span class="summary mono tone-{blockTone(b)}">{b.summary}</span>{/if}
-      <span class="meta">{(b.lines[1] - b.lines[0]).toLocaleString()} lines{b.duration_ms ? ` · ${durationText(b.duration_ms)}` : ''}</span>
+      <span class="head">
+        <Badge tone={b.status === 'failed' ? 'bad' : 'accent'} label={TAGS[b.kind] ?? b.kind.toUpperCase()} />
+        <span class="title mono" dir="auto">{b.title}</span>
+      </span>
+      <!-- The outcome: on the right; its own line on a phone. -->
+      <span class="outcome">
+        {#if b.errors}<span class="count danger">{b.errors} err</span>{/if}
+        {#if b.warnings}<span class="count warning">{b.warnings} warn</span>{/if}
+        {#if b.summary}<span class="summary mono tone-{blockTone(b)}">{b.summary}</span>{/if}
+        <span class="dur">{(b.lines[1] - b.lines[0]).toLocaleString()} lines{b.duration_ms ? ` · ${durationText(b.duration_ms)}` : ''}</span>
+      </span>
     </button>
     {#if b.oversize && !model.forced.has(b.id)}
       <button type="button" class="btn small ghost" onclick={() => model.formatAnyway(b.id)} title="This block is over the formatting size; it is shown as plain lines">Format anyway</button>
@@ -253,6 +257,20 @@
   .block.tone-danger {
     background: var(--danger-soft);
   }
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+    min-width: 0;
+  }
+  .outcome {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+    min-width: 0;
+  }
   .title {
     min-width: 0;
     overflow: hidden;
@@ -263,6 +281,7 @@
     flex: 1;
   }
   .meta,
+  .dur,
   .count {
     flex: none;
     font-size: var(--fs-xs);
@@ -443,6 +462,19 @@
     }
     .meta {
       display: none;
+    }
+    /* A block row is two lines: the kind and what ran, then the outcome. */
+    .hit-area {
+      flex-wrap: wrap;
+      row-gap: 2px;
+      padding-block: 4px;
+    }
+    .outcome {
+      flex: 1 0 100%;
+      padding-inline-start: 20px;
+    }
+    .summary {
+      max-inline-size: 60%;
     }
   }
 </style>

@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import type { JenkinsLogBlock, JenkinsLogOutline, JenkinsLogStage } from '../src/lib/api/types/jenkinsLog.ts';
 import {
   blockOpenByDefault,
+  anchorFor,
   buildFilterRows,
   buildRows,
+  seekRow,
+  stepHit,
+  tailPatches,
   focusFold,
   foldAll,
   isOpen,
@@ -167,4 +171,56 @@ test('an oversized block stays plain lines until "Format anyway"', () => {
   assert.ok(keys(d, f).includes('l22'));
   d.forced = new Set([8]);
   assert.ok(keys(d, f).includes('b8~'));
+});
+
+test('seekRow: there once a row shows the line, or nothing loads between; not on a "more" or loading row', () => {
+  const d = fixture();
+  let rows = buildRows(d, { all: 'default', folds: { s1: true } }, { steps: false });
+  // Line 15 is inside the closed shell block b1 (10..20): its header is the place.
+  assert.deepEqual(seekRow(rows, 15), { index: rows.findIndex((r) => r.key === 'b1'), there: true });
+  // Line 25 is in the json block (8) whose body is loading → keep going.
+  rows = buildRows(d, { all: 'default', folds: { s1: true, b8: true } }, { steps: false });
+  assert.equal(seekRow(rows, 25).there, false);
+  assert.equal(rows[seekRow(rows, 25).index].t, 'wait');
+  // Line 65 sits in "Unit" whose blocks are not loaded: the "more" row, not there yet.
+  const s = seekRow(buildRows(d, DEF, { steps: false }), 65);
+  assert.equal(s.there, false);
+  assert.deepEqual(seekRow([], 3), { index: -1, there: false });
+});
+
+test('anchorFor measures from the first row on the line (where a restore lands)', () => {
+  const rows = [{ line: 0 }, { line: 10 }, { line: 10 }, { line: 10 }, { line: 11 }];
+  const h = (i: number) => [28, 26, 20, 20, 20][i];
+  assert.deepEqual(anchorFor(rows, 3, 5, h), { line: 10, offset: 5 + 20 + 26 });
+  assert.deepEqual(anchorFor(rows, 1, 4.4, h), { line: 10, offset: 4 });
+  assert.deepEqual(anchorFor(rows, 4, 0, h), { line: 11, offset: 0 });
+  // A restore of that anchor lands on the same row: first row on the line + offset.
+  const a = anchorFor(rows, 3, 5, h);
+  const first = rows.findIndex((r) => r.line === a.line);
+  let y = a.offset;
+  let i = first;
+  while (y >= h(i)) y -= h(i++);
+  assert.equal(i, 3);
+  assert.equal(y, 5);
+});
+
+test('stepHit wraps both ways', () => {
+  assert.equal(stepHit(0, -1, 5), 4);
+  assert.equal(stepHit(4, 1, 5), 0);
+  assert.equal(stepHit(2, 1, 5), 3);
+  assert.equal(stepHit(7, 0, 5), 2);
+  assert.equal(stepHit(3, 1, 0), 0);
+});
+
+test('a running build re-reads only the open tail: loaded-to-the-end stages that changed', () => {
+  const d = fixture();
+  const next = structuredClone(d.outline);
+  next.lines = 120;
+  next.stages[2] = { ...next.stages[2], lines: [30, 120], blocks: 4, status: 'running' };
+  next.stages[3] = { ...next.stages[3], lines: [60, 85] };
+  // Stage 1 (finished, unchanged) and stage 3 (not loaded) cost nothing.
+  assert.deepEqual(tailPatches(d.outline, next, d.pages), { stages: [2], lines: true });
+  d.pages.set(2, { list: d.pages.get(2)!.list, total: 9, next: 3 });
+  assert.deepEqual(tailPatches(d.outline, next, d.pages).stages, [], 'a stage not read to its end is read on scroll');
+  assert.deepEqual(tailPatches(d.outline, d.outline, d.pages), { stages: [], lines: false });
 });

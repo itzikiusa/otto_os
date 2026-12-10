@@ -11,7 +11,7 @@ import { loadErrorText } from '../../../../lib/loadError';
 import { isAbortError } from '../../../../lib/api/client';
 import type { JenkinsLogBlock, JenkinsLogLine, JenkinsLogOutline, JenkinsLogSearch, JenkinsLogFilter } from '../../../../lib/api/types';
 import { logApi, type LogApi, type LogFilterQuery } from './logApi';
-import type { BodyRow, StagePage } from './logRows';
+import { tailPatches, type BodyRow, type StagePage } from './logRows';
 import { renderBody } from './renderers';
 import { ensureHljsLanguage } from '../../../../lib/hl';
 
@@ -126,19 +126,13 @@ export class LogModel {
 
   /** A running build grew: re-read only what is open at the tail. */
   private patchTail(prev: JenkinsLogOutline, next: JenkinsLogOutline): void {
-    if (next.lines !== prev.lines) {
+    const t = tailPatches(prev, next, this.pages);
+    if (t.lines) {
       // A window read before the log grew past it may have been cut short.
       for (const [w, lines] of this.windows) if (lines.length < WINDOW) this.windows.delete(w);
       this.linesVersion++;
     }
-    const before = new Map(prev.stages.map((s) => [s.id, s]));
-    for (const s of next.stages) {
-      const p = before.get(s.id);
-      const page = this.pages.get(s.id);
-      if (!page || page.next !== undefined) continue;
-      if (p && p.blocks === s.blocks && p.lines[1] === s.lines[1] && p.status === s.status) continue;
-      void this.needPage(s.id, Math.max(0, page.list.length - 1), true);
-    }
+    for (const s of t.stages) void this.needPage(s, Math.max(0, (this.pages.get(s)?.list.length ?? 1) - 1), true);
     if (this.search && !this.search.complete) void this.runSearch(this.search.q, this.search.matchCase);
     if (this.filter && !this.filter.complete) void this.runFilter(this.filter.query);
   }

@@ -72,6 +72,75 @@ had open, else the newest build).
 Live check: `ui/e2e/desktop-jenkins-console.spec.ts` against the sandbox
 (`dev/jenkins-sandbox`), which it skips without.
 
+## The build log
+
+The **Log** tab is the structured log (design `otto-ci-redesign` §4): the
+daemon's log engine (`docs/contracts/api.md` "Jenkins log engine") parses
+the console into stages and typed blocks, and the page loads three levels
+only when they are needed — the stages, an open stage's blocks (in pages of
+500), an open block's body — and the lines themselves in windows of 500
+(at most 200 windows kept). Nothing holds the whole log, so a 100 MB console
+opens like a small one; the list is virtualized (a few hundred rows mounted
+at most). Code: `ui/src/modules/ci/jenkins/BuildLog.svelte` and
+`ui/src/modules/ci/jenkins/log/`.
+
+- **Stages and blocks.** A stage row has its status, start time and
+  duration ("failed after 2 min 41 s"); a block row is one line — its kind
+  (SH, HTTP, JSON, DOCKER, TEST, TRACE, LOOP, …), what ran, and the outcome on
+  the right (exit code, HTTP status, "→ 1.27", counts, size, duration).
+  Open by default: a stage that failed, runs or waits for input, and inside
+  it a block that failed, runs or waits; everything else is closed.
+  **Expand all / Collapse all** in the toolbar; **⌥-click** a row opens it and
+  folds its siblings. `[Pipeline]` marker blocks show with **Show pipeline
+  steps** (⋯).
+- **Block bodies.** Shell: each `+ command` is a sub-header, a column layout
+  a table. HTTP call: method, URL (a link), status; request and response
+  headers and the body on demand. Loop: one row per check with its
+  key=value fields, changed values marked; the last check open. JSON:
+  pretty, foldable nodes. Docker build: one row per step (cached / done, time
+  bar), each step's output on demand; push: layers and digest. YAML and files:
+  highlighted with Otto's highlighter, numbered, folded past 12 lines. Tests:
+  failures first, passing rows folded. Stack traces: the message, the
+  application frames, library frames folded. Application logs: time, level,
+  logger, message; long INFO runs folded. Git, Kubernetes / Helm rows, other
+  tools' fold groups. An input step's block holds the approval card. Every
+  renderer is loaded on first use; whatever a renderer does not format stays
+  its lines. A block over the daemon's formatting size stays plain lines with
+  **Format anyway**. ANSI colours are rendered (on the theme's colours) and
+  URLs are links.
+- **Toolbar** (one row): **Structured | Raw** (Raw is the untouched console,
+  windowed the same way), **Find** (searched in the daemon over the whole log:
+  count, ↩ / ⇧↩ next and previous, **Aa** match case; a hit in a closed stage
+  or block opens it), **Errors n** and **Warnings n**, the filter menu (a
+  stage, a block kind, "only lines containing…"; a filter shows each hit
+  under its stage and block), the line count (and "12 MB of 104 MB" while
+  the daemon still downloads a finished log), **Follow** while the build
+  runs, timestamps (clock, time since start, off), expand / collapse all,
+  **Download** (whole log, this stage, or the filtered result — streamed by
+  the daemon) and ⋯ (wrap lines, show pipeline steps, timestamps, jump to the
+  first error, jump to the end, open in Jenkins). ⌘F inside the log focuses
+  its find field.
+- **Where it opens.** Where you left it; else a failed build at its first
+  error (its stage and block opened); else the stage picked in the stage
+  graph; else a running build follows its end.
+- **Kept per build** (`log/logViewState.svelte.ts`, localStorage key
+  `otto_ci_logview_v1`; the last 150 builds, 30 days): Structured / Raw,
+  which stages, blocks and sub-folds you opened or closed, the scroll
+  position as a line anchor (new lines arriving do not move it), the find
+  text and current hit, the filters and the timestamps mode. Wrap and "show
+  pipeline steps" are kept for all builds.
+- **Running builds.** The outline is read again every second while the page
+  is visible (paused while hidden) until it is final; each read patches only
+  what is open at the end (the last block page of a loaded stage, an open
+  block that grew, the last window of lines).
+- **Phone.** The log gets the room: no top toolbar; one bottom bar holds the
+  build's primary action, Find, Filter (with the number of filters on),
+  Download and ⋯ (Structured / Raw, Follow, expand / collapse, wrap,
+  timestamps). Find turns the bar into the find field with ↑ ↓ and Done, the
+  Match case / Errors / Warnings chips above it. Stage and block rows are at
+  least 44 px; a block row puts its outcome on a second line; lines wrap and
+  timestamps are off by default.
+
 ## Who can use a controller
 
 A controller and its API token belong to this Otto, not to the person who

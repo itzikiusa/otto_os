@@ -279,3 +279,46 @@ export function siblingIds(rows: readonly Row[], i: number): string[] {
   }
   return out;
 }
+
+/** Scroll toward a line: the row to show, and whether it is the line's own
+ *  row (or the closest one, with nothing left to load on the way). */
+export function seekRow(rows: readonly Row[], line: number): { index: number; there: boolean } {
+  const i = rowForLine(rows, line);
+  if (i < 0) return { index: -1, there: false };
+  const r = rows[i];
+  const there = (r.line === line || (rows[i + 1]?.line ?? Infinity) > line) && r.t !== 'more' && r.t !== 'wait';
+  return { index: i, there };
+}
+
+/** The kept anchor for the first visible row `top` scrolled `offset` px:
+ *  measured from the first row on the same line (where a restore lands),
+ *  with `height(i)` for the rows in between. */
+export function anchorFor(rows: readonly { line: number }[], top: number, offset: number, height: (i: number) => number): { line: number; offset: number } {
+  const line = rows[top]?.line ?? 0;
+  let first = top;
+  let delta = offset;
+  while (first > 0 && rows[first - 1].line === line) delta += height(--first);
+  return { line, offset: Math.round(delta) };
+}
+
+/** The hit after `k` by `step` (±1), wrapping around. */
+export function stepHit(k: number, step: number, count: number): number {
+  return count > 0 ? (((k + step) % count) + count) % count : 0;
+}
+
+/** A running build's outline grew: the stages whose loaded block list must be
+ *  read again from its last block (the open tail), and whether cut-short line
+ *  windows must be dropped. Stages not loaded, or not loaded to their end,
+ *  cost nothing. */
+export function tailPatches(prev: JenkinsLogOutline, next: JenkinsLogOutline, pages: ReadonlyMap<number, StagePage>): { stages: number[]; lines: boolean } {
+  const before = new Map(prev.stages.map((s) => [s.id, s]));
+  const stages: number[] = [];
+  for (const s of next.stages) {
+    const page = pages.get(s.id);
+    if (!page || page.next !== undefined) continue;
+    const p = before.get(s.id);
+    if (p && p.blocks === s.blocks && p.lines[1] === s.lines[1] && p.status === s.status) continue;
+    stages.push(s.id);
+  }
+  return { stages, lines: next.lines !== prev.lines };
+}
