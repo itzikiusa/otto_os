@@ -357,3 +357,29 @@ async fn measure_reports_every_category_from_a_temp_data_dir() {
         "sessions, settings, … live in other tables"
     );
 }
+
+#[tokio::test]
+async fn automatic_retention_is_off_until_switched_on_and_then_cleans_only_that_category() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let ctx = ctx_at(d).await;
+    put(&d.join("tmp/old-download.zip"), "zip", 40);
+    put(&d.join("logs/old.log"), "log", 40);
+    // Default: no setting, nothing is deleted.
+    routes::run_retention(&ctx).await;
+    assert!(d.join("tmp/old-download.zip").exists() && d.join("logs/old.log").exists());
+
+    otto_state::SettingsRepo::new(ctx.pool.clone())
+        .put(
+            RETENTION_SETTING,
+            &serde_json::json!({ "caches": 30, "logs": 0, "vault-index": 7 }),
+        )
+        .await
+        .unwrap();
+    routes::run_retention(&ctx).await;
+    assert!(
+        !d.join("tmp/old-download.zip").exists(),
+        "caches: switched on"
+    );
+    assert!(d.join("logs/old.log").exists(), "logs: 0 = off");
+}

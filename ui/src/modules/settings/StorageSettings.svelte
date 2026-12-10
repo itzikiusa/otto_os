@@ -79,8 +79,7 @@
       const free = report.db_free_bytes > 0 ? ` · ${formatBytes(report.db_free_bytes)} reclaimable` : '';
       return `${formatBytes(report.db_file_bytes)}${free}`;
     }
-    const sum = groupCategories(report, group).reduce((n, c) => n + c.bytes, 0);
-    return formatBytes(group === 'usage' ? Math.max(sum, report.usage_store_bytes) : sum);
+    return formatBytes(groupCategories(report, group).reduce((n, c) => n + c.bytes, 0));
   }
 
   function toggle(id: string): void {

@@ -193,6 +193,20 @@ pub async fn run_retention(ctx: &ServerCtx) {
         let Some(cat) = category(&id).filter(|c| c.clean != super::Clean::No && d > 0) else {
             continue;
         };
+        // The hourly pass never wakes a stopped usage store; a background
+        // lease keeps a running one up until the pass is done.
+        let _lease = if cat.clean == super::Clean::ChPartitions {
+            match ctx
+                .usage
+                .clickhouse()
+                .and_then(|c| c.try_keep_awake_background())
+            {
+                Some(lease) => Some(lease),
+                None => continue,
+            }
+        } else {
+            None
+        };
         match run_clean(ctx, cat, d, true).await {
             Ok(r) if !r.items.is_empty() => {
                 removed = true;
