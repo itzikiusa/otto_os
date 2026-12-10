@@ -90,7 +90,6 @@ pub fn route_capability(p: &str, get: bool) -> Option<Capability> {
 
 /// REST routes; the server nests this under `/api/v1` and supplies the state.
 pub fn api_router(ctx: Arc<dyn ArgoCdCtx>) -> Router {
-    const APP: &str = "/argocd/connections/{id}/apps/{app}";
     Router::new()
         .route(
             "/argocd/connections",
@@ -104,18 +103,33 @@ pub fn api_router(ctx: Arc<dyn ArgoCdCtx>) -> Router {
         )
         .route("/argocd/connections/{id}/test", post(test_connection))
         .route("/argocd/connections/{id}/apps", get(list_apps))
-        .route(APP, get(get_app))
-        .route(&format!("{APP}/tree"), get(app_tree))
-        .route(&format!("{APP}/events"), get(app_events))
-        .route(&format!("{APP}/diff"), get(app_diff))
-        .route(&format!("{APP}/manifests"), get(app_manifests))
-        .route(&format!("{APP}/logs"), get(app_logs))
-        .route(&format!("{APP}/rollouts"), get(app_rollouts))
-        .route(&format!("{APP}/sync"), post(sync))
-        .route(&format!("{APP}/refresh"), post(refresh))
-        .route(&format!("{APP}/rollback"), post(rollback))
-        .route(&format!("{APP}/stop"), post(stop))
-        .route(&format!("{APP}/resource-action"), post(resource_action))
+        .route("/argocd/connections/{id}/apps/{app}", get(get_app))
+        .route("/argocd/connections/{id}/apps/{app}/tree", get(app_tree))
+        .route(
+            "/argocd/connections/{id}/apps/{app}/events",
+            get(app_events),
+        )
+        .route("/argocd/connections/{id}/apps/{app}/diff", get(app_diff))
+        .route(
+            "/argocd/connections/{id}/apps/{app}/manifests",
+            get(app_manifests),
+        )
+        .route("/argocd/connections/{id}/apps/{app}/logs", get(app_logs))
+        .route(
+            "/argocd/connections/{id}/apps/{app}/rollouts",
+            get(app_rollouts),
+        )
+        .route("/argocd/connections/{id}/apps/{app}/sync", post(sync))
+        .route("/argocd/connections/{id}/apps/{app}/refresh", post(refresh))
+        .route(
+            "/argocd/connections/{id}/apps/{app}/rollback",
+            post(rollback),
+        )
+        .route("/argocd/connections/{id}/apps/{app}/stop", post(stop))
+        .route(
+            "/argocd/connections/{id}/apps/{app}/resource-action",
+            post(resource_action),
+        )
         .with_state(ctx)
 }
 

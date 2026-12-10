@@ -57,6 +57,7 @@
     "otto_cancel_audio_job",
     "otto_cancel_production",
     "otto_cancel_workflow_run",
+    "otto_ci_environments",
     "otto_close_session",
     "otto_comment_confluence_page",
     "otto_comment_issue",
@@ -439,6 +440,7 @@
     "otto_cancel_audio_job",
     "otto_cancel_production",
     "otto_cancel_workflow_run",
+    "otto_ci_environments",
     "otto_close_session",
     "otto_comment_confluence_page",
     "otto_comment_issue",
@@ -643,6 +645,7 @@
     "otto_cancel_audio_job",
     "otto_cancel_production",
     "otto_cancel_workflow_run",
+    "otto_ci_environments",
     "otto_comment_confluence_page",
     "otto_comment_issue",
     "otto_consume_broker_messages",
@@ -6018,6 +6021,22 @@
         },
         "limit": {
           "type": "integer"
+        }
+      }
+    },
+    "otto_ci_environments": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
         }
       }
     },
