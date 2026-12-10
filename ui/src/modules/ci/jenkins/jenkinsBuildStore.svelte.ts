@@ -73,6 +73,13 @@ export class JenkinsBuildStore {
     }
   }
 
+  /** Paint a build seen before at once (page memory). */
+  show(ctrlId: string, job: string, v: JenkinsBuildViewExt, restoring: boolean): void {
+    this.prepareOpen(ctrlId, job, v.detail.number, restoring);
+    this.view = v;
+    this.applyStagesUpdate(v, true, false);
+  }
+
   private applyStagesUpdate(v: JenkinsBuildViewExt, land: boolean, finished: boolean): void {
     if (this.pendingStageId !== undefined) {
       const targetStageId = this.pendingStageId;

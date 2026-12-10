@@ -7,6 +7,19 @@ import { jenkinsApi } from '../../../lib/api/jenkins';
 import { loadErrorText } from '../../../lib/loadError';
 import type { JenkinsBuildFacts, JenkinsHistory, JenkinsResultFilter } from '../../../lib/api/types';
 import type { HistoryResult } from './jenkinsViewState';
+import { SvelteMap } from 'svelte/reactivity';
+
+/** A read younger than this is not repeated when the person comes back. */
+export const FRESH_MS = 60_000;
+/** How many jobs / builds / lists page memory keeps. */
+export const KEEP = 30;
+/** Put `k` newest in a kept map; the oldest beyond KEEP go. */
+export function keep<V>(m: Map<string, V>, k: string, v: V): void {
+  m.delete(k);
+  m.set(k, v);
+  while (m.size > KEEP) m.delete(m.keys().next().value!);
+}
+const fresh = (at: number | undefined) => Date.now() - (at ?? 0) < FRESH_MS;
 
 /** The History tab's filter words → the route's `result`. */
 const RESULT: Record<HistoryResult, JenkinsResultFilter | undefined> = {
@@ -31,6 +44,10 @@ export class JenkinsHistoryStore {
   tabError = $state('');
   /** When the History tab's list was last read (ms). */
   tabAt = 0;
+  /** Every History list read, by query (the last KEEP): a return paints it at once. */
+  readonly tabs = new SvelteMap<string, { r: JenkinsHistory; at: number }>();
+  /** Each job's newest page (the last KEEP). */
+  private recents = new Map<string, { r: JenkinsHistory; at: number }>();
   private seq = 0;
   private tabSeq = 0;
 
@@ -42,17 +59,20 @@ export class JenkinsHistoryStore {
 
   /** A job was opened (or its builds changed): read its newest page. */
   async open(ctrlId: string, job: string, isCurrent: () => boolean, refresh = true): Promise<void> {
+    const kept = this.recents.get(job);
     if (this.job !== job) {
       this.job = job;
-      this.recent = null;
+      this.recent = kept?.r ?? null;
       this.tab = null;
       this.tabKey = '';
     }
+    if (refresh && kept && fresh(kept.at)) return;
     const my = ++this.seq;
     try {
       const r = await jenkinsApi.history(ctrlId, job, { refresh, limit: 30 });
       if (my !== this.seq || !isCurrent() || this.job !== job) return;
       this.recent = r;
+      keep(this.recents, job, { r, at: Date.now() });
       this.recentError = '';
     } catch (e) {
       if (my === this.seq && isCurrent()) this.recentError = loadErrorText(e);
@@ -73,6 +93,7 @@ export class JenkinsHistoryStore {
       this.tab = more && this.tab ? { ...r, rows: [...this.tab.rows, ...r.rows] } : r;
       this.tabKey = key;
       this.tabAt = Date.now();
+      keep(this.tabs, key, { r: this.tab, at: this.tabAt });
       this.tabError = '';
     } catch (e) {
       if (my === this.tabSeq && isCurrent()) this.tabError = loadErrorText(e);

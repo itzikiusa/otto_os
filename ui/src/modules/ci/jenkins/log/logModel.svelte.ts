@@ -61,6 +61,22 @@ export function wantLang(lang: string): void {
     .then(() => hl.v++);
 }
 
+const kept = new Map<string, LogModel>();
+if (typeof window !== 'undefined') window.addEventListener('otto:auth-changed', () => kept.clear());
+
+/** The log `source` names: a finished one seen lately (the last 30) comes back whole, with no read. */
+export function logModelFor(source: Pick<LogSource, 'key' | 'api' | 'remote'>): LogModel {
+  return kept.get(source.key) ?? new LogModel(source);
+}
+
+/** Its view unmounted: a finished log is kept, any other stops. */
+export function releaseLog(m: LogModel): void {
+  kept.delete(m.key);
+  if (!m.outline?.complete || m.error) return m.dispose();
+  kept.set(m.key, m);
+  while (kept.size > 30) kept.delete(kept.keys().next().value!);
+}
+
 export class LogModel {
   outline = $state.raw<JenkinsLogOutline | null>(null);
   error = $state('');
@@ -101,7 +117,7 @@ export class LogModel {
 
   /** Read the outline; again every second while it grows (paused while hidden) until it is final. */
   start(): void {
-    if (this.poller || this.ac.signal.aborted) return;
+    if (this.poller || this.ac.signal.aborted || this.outline?.complete) return;
     const delay = (): number => this.delay();
     this.poller = pollWhileVisible((signal) => this.tick(signal), { get ms() { return delay(); }, jitter: 0, signal: this.ac.signal });
   }

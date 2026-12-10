@@ -3,9 +3,10 @@
 // its history, and the person's pins. A return to the page paints all of it in
 // the first frame — no request before paint — and refreshes in the background
 // (DESIGN §11 "Return to the CI page"). Dropped on sign-out.
-import type { JenkinsJobViewExt, JenkinsPin } from '../../../lib/api/types';
+import type { JenkinsBuildViewExt, JenkinsJobViewExt, JenkinsPin } from '../../../lib/api/types';
 import { JenkinsBuildStore } from './jenkinsBuildStore.svelte';
-import { JenkinsHistoryStore } from './jenkinsHistoryStore.svelte';
+import { JenkinsHistoryStore, keep } from './jenkinsHistoryStore.svelte';
+export { FRESH_MS } from './jenkinsHistoryStore.svelte';
 import { JenkinsTreeStore } from './jenkinsTreeStore.svelte';
 
 export interface PageMemory {
@@ -16,11 +17,21 @@ export interface PageMemory {
   jobView: { job: string; view: JenkinsJobViewExt } | null;
   /** When the tree, build list and pins were last read (ms): a return under FRESH_MS reads none again. */
   readAt: number;
+  /** Jobs' build lists and builds (`job#n`) seen lately (the last KEEP each): a return paints them at once. */
+  jobs: Map<string, { view: JenkinsJobViewExt; at: number }>;
+  builds: Map<string, { view: JenkinsBuildViewExt; at: number }>;
 }
 
-/** A read younger than this is not repeated when the person comes back. */
-export const FRESH_MS = 60_000;
+/** The open job's build list was read: kept as the open one and among the recent. */
+export function keepJob(m: PageMemory, job: string, view: JenkinsJobViewExt): void {
+  m.jobView = { job, view };
+  keep(m.jobs, job, { view, at: Date.now() });
+}
 
+/** A build's view changed (read, live tick, a tab's data): kept as is. */
+export function keepBuild(m: PageMemory, job: string, view: JenkinsBuildViewExt): void {
+  keep(m.builds, `${job}#${view.detail.number}`, { view, at: Date.now() });
+}
 const pages = new Map<string, PageMemory>();
 /** The person's pins on every connection (one list: the Pinned group shows all). */
 export const pinMemory: { pins: JenkinsPin[] | null } = { pins: null };
@@ -28,7 +39,7 @@ export const pinMemory: { pins: JenkinsPin[] | null } = { pins: null };
 export function pageMemory(controllerId: string): PageMemory {
   let m = pages.get(controllerId);
   if (!m) {
-    m = { tree: new JenkinsTreeStore(), build: new JenkinsBuildStore(), history: new JenkinsHistoryStore(), jobView: null, readAt: 0 };
+    m = { tree: new JenkinsTreeStore(), build: new JenkinsBuildStore(), history: new JenkinsHistoryStore(), jobView: null, readAt: 0, jobs: new Map(), builds: new Map() };
     pages.set(controllerId, m);
   }
   return m;

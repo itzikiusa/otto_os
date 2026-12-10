@@ -27,7 +27,7 @@
   import type { JenkinsController, JenkinsJobViewExt } from '../../../lib/api/types';
   import { jenkinsExtApi } from './jenkinsExtApi';
   import { JenkinsStatusStore } from './jenkinsStatusStore.svelte';
-  import { FRESH_MS, pageMemory, warmFor } from './jenkinsPageMemory';
+  import { FRESH_MS, keepBuild, keepJob, pageMemory, warmFor } from './jenkinsPageMemory';
   import { JenkinsPane } from './jenkinsPane.svelte';
   import { runAbort, runRebuild, runRepoScan, runStartBuild, whereText } from './jenkinsActions';
   import { startBuildCorrelate, startQueueFollow, TimerBag, type ScopedQueue } from './jenkinsFollowers';
@@ -149,10 +149,7 @@
     ]),
   );
 
-  // Mount or a controller switch restores that controller's kept view: from
-  // page memory when it still holds the saved build (painted at once, refreshed
-  // after the frame), else from the saved place (reload / restart), else the
-  // landing rule.
+  // Mount or a controller switch restores its kept view: from page memory (painted at once, refreshed after the frame), else the saved place, else landing.
   $effect(() => {
     const id = ctrlKey;
     untrack(() => {
@@ -203,9 +200,7 @@
     });
   });
 
-  // Phone: which level is shown is kept too (the back control keeps the list's
-  // scroll: both levels stay mounted). Declared after the restore above, so
-  // the mount's first run saves the restored level, not the initial "list".
+  // Phone: the level shown is kept (both stay mounted). After the restore above: its first run saves the restored level.
   $effect(() => {
     const open = phoneOpen;
     untrack(() => setJenkinsViewState(ctrl.id, { phoneBuild: open }));
@@ -262,7 +257,7 @@
     }
     for (let p = parentOf(full); p; p = parentOf(p)) treeStore.open.add(p);
     void treeStore.loadAncestors(id, full, isCtrl(id));
-    jobView = null;
+    jobView = mem.jobs.get(full)?.view ?? null;
     jobError = '';
     note = '';
     canBuildRetrying = false;
@@ -285,12 +280,12 @@
   async function loadJob(pick?: number, restoring = false, buildPrestarted = false): Promise<void> {
     const id = ctrl.id;
     const full = selected;
-    if (!full) return;
+    if (!full || (buildPrestarted && Date.now() - (mem.jobs.get(full)?.at ?? 0) < FRESH_MS)) return; // seen moments ago
     try {
       const v = await jenkinsExtApi.job(id, full);
       if (!mounted || ctrl.id !== id || selected !== full) return;
       jobView = v;
-      mem.jobView = { job: full, view: v };
+      keepJob(mem, full, v);
       mem.readAt = Date.now();
       jobError = '';
       // Preserve an explicitly requested historical build instead of replacing it with the newest.
@@ -322,11 +317,14 @@
   }
 
   async function openBuild(n: number | null, land = true, restoring = false): Promise<void> {
-    buildStore.prepareOpen(ctrl.id, selected, n, restoring);
+    const kept = n !== null && selected ? mem.builds.get(`${selected}#${n}`)?.view : undefined;
+    if (kept) buildStore.show(ctrl.id, selected!, kept, restoring);
+    else buildStore.prepareOpen(ctrl.id, selected, n, restoring);
     if (n === null || !selected) return;
     const id = ctrl.id;
     const full = selected;
-    await buildStore.loadBuild(id, full, n, buildTab, land, isBuild(id, full, n), onBuildFinished);
+    // A finished build seen before never changes: no read.
+    if (!kept || kept.detail.building) await buildStore.loadBuild(id, full, n, buildTab, land && !kept, isBuild(id, full, n), onBuildFinished);
     const d = buildStore.view?.detail;
     if (d && isBuild(id, full, n)()) pane.touch({ job: full, number: d.number, result: d.result ?? null, building: d.building });
   }
@@ -339,7 +337,7 @@
       const v = await jenkinsExtApi.job(id, full);
       if (mounted && ctrl.id === id && selected === full) {
         jobView = v;
-        mem.jobView = { job: full, view: v };
+        keepJob(mem, full, v);
         void historyStore.open(id, full, () => isCtrl(id)() && selected === full, false);
       }
     } catch {
@@ -347,6 +345,7 @@
     }
   }
 
+  $effect(() => { const v = buildStore.view; if (v && selected) untrack(() => keepBuild(mem, selected!, v)); });
   let visible = $state(!hidden());
   $effect(() => on(document, 'visibilitychange', () => (visible = !hidden())));
   // The open build runs and the window shows (hidden: nothing): status + stages every 3 s while they change, then less often (≤ 30 s; ≤ 60 s waiting for input).

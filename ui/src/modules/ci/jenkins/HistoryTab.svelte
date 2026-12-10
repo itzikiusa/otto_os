@@ -15,7 +15,8 @@
   import type { JenkinsBuildFacts } from '../../../lib/api/types';
   import { durationBars, percent, versionText } from './buildFacts';
   import type { BuildTabProps } from './buildTabs';
-  import { FRESH_MS, pageMemory } from './jenkinsPageMemory';
+  import { pageMemory } from './jenkinsPageMemory';
+  import { FRESH_MS } from './jenkinsHistoryStore.svelte';
   import { buildStatus, durationText, stageStatus } from './jenkinsModel';
   import { getJenkinsViewState, setJenkinsViewState, type HistoryResult } from './jenkinsViewState';
 
@@ -48,7 +49,7 @@
     const r = store.job === job ? store.recent?.rows[0] : undefined;
     return r ? `${r.number}:${r.building}` : '';
   });
-  const data = $derived(store.tab && store.tabKey === key ? store.tab : null);
+  const data = $derived(store.tabs.get(key)?.r ?? null);
   const isCurrent = () => true;
   const load = (more = false) => void store.loadTab(controller, job, search, result, isCurrent, more);
 
@@ -70,7 +71,7 @@
       lastKey = k;
       lastNewest = n;
       if (!first && sameKey && (known === '' || known === n)) return;
-      const kept = first && !!data && Date.now() - store.tabAt < FRESH_MS;
+      const kept = first && Date.now() - (store.tabs.get(k)?.at ?? 0) < FRESH_MS;
       const delay = first ? 0 : 250;
       first = false;
       if (kept) return;
