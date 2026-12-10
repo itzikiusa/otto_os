@@ -659,18 +659,20 @@
     inset-inline-end: 0;
     pointer-events: none;
   }
+  /* A phone's log controls take a finger (design §3: 44 px). */
   .phone :global(.icon-btn),
   .phone .chip-btn,
-  .phone .segmented button {
-    min-block-size: var(--hit-min);
-    min-inline-size: var(--hit-min);
+  .phone .segmented button,
+  .phone .bottom :global(.btn) {
+    min-block-size: 44px;
+    min-inline-size: 44px;
   }
   .phone .bottom {
     overflow-x: auto;
   }
   .phone .find {
     flex: 1;
-    height: 36px;
+    height: 44px;
   }
   .phone .find input {
     inline-size: 100%;

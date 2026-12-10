@@ -306,9 +306,10 @@
     color: var(--text-dim);
     white-space: nowrap;
   }
+  /* The outcome is shown whole; the title gives way. Only a very long one is cut. */
   .summary {
     flex: none;
-    max-inline-size: 40%;
+    max-inline-size: 40ch;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
