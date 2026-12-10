@@ -26,6 +26,7 @@ import {
 import { idePreviewMode } from '../editor/idePreviewMode.svelte';
 import { attachDialog } from '../debug/ideAttachState.svelte';
 import { ide } from '../ideStore.svelte';
+import { isGoProject } from '../goopt/ideGoOptModel';
 import {
   openGoToFile,
   openGoToLine,
@@ -94,7 +95,7 @@ const PS: readonly IdeActionHome[] = ['palette', 'search'];
 
 /** Stacked: a tool window is a pane; pick its tab without touching the workbench's
  *  persisted "dock open" preference. */
-function showTool(ctx: IdeActionCtx, tab: 'git' | 'dbwatch' | 'devices' | 'terminal' | 'problems' | 'debug' | 'console'): void {
+function showTool(ctx: IdeActionCtx, tab: 'git' | 'dbwatch' | 'devices' | 'terminal' | 'problems' | 'debug' | 'console' | 'goopt'): void {
   if (ctx.stack) {
     ide.activeBottomTab = tab;
     ctx.onShowPane?.('tools');
@@ -172,6 +173,7 @@ export const IDE_ACTIONS: readonly IdeAction[] = [
   { id: 'pythonConsole', title: 'Open Python console', group: 'Tool windows', icon: 'code', homes: ['palette', 'search', 'more'], keywords: 'repl ipython jupyter kernel variables', label: () => 'Python console', disabled: noTarget, run: (c) => showTool(c, 'console') },
   { id: 'executeInConsole', title: 'Execute selection in Python console', group: 'Run', icon: 'play', homes: ['palette', 'search'], shortcut: 'executeInConsole', keywords: 'repl run line python', disabled: () => !isPythonFile(ide.activePath), run: () => openPythonConsole(ide.getSelectionRange()?.text) },
   { id: 'dbWatch', title: 'Open live DB watch', group: 'Tool windows', icon: 'db', homes: ['palette', 'search', 'more'], keywords: 'database testcontainers mysql postgres mongo redis clickhouse diff', label: () => 'Live DB watch', disabled: noTarget, run: (c) => showTool(c, 'dbwatch') },
+  { id: 'goOptimization', title: 'Open Go optimization', group: 'Tool windows', icon: 'gauge', homes: ['palette', 'search', 'more'], keywords: 'escape analysis heap struct field alignment padding pprof profile cpu memory flame graph', label: () => 'Go optimization', when: () => isGoProject(ide.treeRootEntries.map((e) => e.name), ide.activePath), disabled: noTarget, run: (c) => showTool(c, 'goopt') },
   { id: 'mobileDevices', title: 'Open mobile devices & simulators', group: 'Tool windows', icon: 'phone', homes: ['palette', 'search', 'more'], keywords: 'ios android simulator emulator avd xcode logcat adb preview', label: () => 'Mobile devices', run: (c) => showTool(c, 'devices') },
   { id: 'security', title: 'Open project security', group: 'Tool windows', icon: 'shield', homes: ['more'], label: () => 'Security', when: (c) => Boolean(c.onOpenSecurity), run: (c) => c.onOpenSecurity?.() },
   { id: 'scratches', title: 'Open scratches', group: 'Tool windows', icon: 'workbench', homes: ['more'], label: () => 'Scratches', when: (c) => c.stack === true && Boolean(c.onOpenScratches), run: (c) => c.onOpenScratches?.() },

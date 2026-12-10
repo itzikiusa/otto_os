@@ -1,5 +1,6 @@
 <script lang="ts">
   import { projectSecurity } from './security/projectSecurity.svelte';
+  import { ideGoOpt } from './goopt/ideGoOptState.svelte';
   import { onDestroy, untrack } from 'svelte';
   import CodeEditor, { registerIdeEditorCore } from '../../lib/components/CodeEditor.svelte';
   import type * as CmIdeDepsMod from '../../lib/components/cm-ide-deps';
@@ -278,8 +279,14 @@
   };
   const primaryPeerCursors = $derived(filterByPath(ide.peerCursors, stagedPrimaryTab?.path, EMPTY_PEER_CURSORS));
   const splitPeerCursors = $derived(filterByPath(ide.peerCursors, stagedSplitTab?.path, EMPTY_PEER_CURSORS));
-  const primarySecurityFindings = $derived(filterByPath(projectSecurity.problems, stagedPrimaryTab?.path, EMPTY_SECURITY_FINDINGS));
-  const splitSecurityFindings = $derived(filterByPath(projectSecurity.problems, stagedSplitTab?.path, EMPTY_SECURITY_FINDINGS));
+  // The findings gutter also marks heap escapes when Go Optimization's "mark in the editor" is on.
+  $effect(() => {
+    const root = ide.target.root;
+    untrack(() => ideGoOpt.useProject(root));
+  });
+  const gutterFindings = $derived(ideGoOpt.annotations.length ? [...projectSecurity.problems, ...ideGoOpt.annotations] : projectSecurity.problems);
+  const primarySecurityFindings = $derived(filterByPath(gutterFindings, stagedPrimaryTab?.path, EMPTY_SECURITY_FINDINGS));
+  const splitSecurityFindings = $derived(filterByPath(gutterFindings, stagedSplitTab?.path, EMPTY_SECURITY_FINDINGS));
 
   let activeJsonPath = $state<string | null>(null);
   $effect(() => {

@@ -29,6 +29,7 @@
   import { IDE_DOCK_ON_DEMAND, ideDockOrder, ideDockTabMemory, ideDockTabVisible } from './ideDockTabs.svelte';
   import { ide, type IdeBottomTab } from './ideStore.svelte';
   import { ideFindInPath } from './search/ideFindInPathState.svelte';
+  import { isGoProject } from './goopt/ideGoOptModel';
   import { dockMaxFor, ideLayout } from './shell/ideLayout.svelte';
 
   type DockTab = IdeBottomTab | 'git';
@@ -45,6 +46,9 @@
   const IdePythonConsoleLazy = lazyComponent(() => import('./console/IdePythonConsole.svelte'));
   const IdeSqlPanelLazy = lazyComponent(() => import('./sql/IdeSqlPanel.svelte'));
   const IdeMacroPanelLazy = lazyComponent(() => import('./rust/IdeMacroPanel.svelte'));
+  const IdeGoOptPanelLazy = lazyComponent(() => import('./goopt/IdeGoOptPanel.svelte'));
+  // Go Optimization is offered for Go projects only.
+  const goProject = $derived(isGoProject(ide.treeRootEntries.map((e) => e.name), ide.activePath));
 
   interface Props {
     defaultHeight?: number;
@@ -217,6 +221,7 @@
     { id: 'console', label: 'Python Console', icon: 'code', testid: 'ide-tab-console' },
     { id: 'sql', label: 'SQL', icon: 'db', testid: 'ide-tab-sql' },
     { id: 'macro', label: 'Macro Expansion', icon: 'code', testid: 'ide-tab-macro' },
+    ...(goProject ? [{ id: 'goopt' as const, label: 'Go Optimization', icon: 'gauge' as const, testid: 'ide-tab-goopt' }] : []),
   ]));
 
   /** Does an on-demand tool hold something right now (a session, a result, an armed watch)? */
@@ -226,7 +231,7 @@
     if (id === 'find') return ideFindInPath.results.length > 0 || ideFindInPath.query.length > 0;
     if (id === 'dbwatch') return Boolean(ideDbWatch.watch || ideDbWatch.pendingTarget || ideDbWatch.prodWaiting);
     if (id === 'devices') return ideDevices.hasMobileContext;
-    if (id === 'console' || id === 'sql' || id === 'macro') return false;
+    if (id === 'console' || id === 'sql' || id === 'macro' || id === 'goopt') return false;
     return true;
   }
 
@@ -423,6 +428,8 @@
         <LazyMount lazy={IdeSqlPanelLazy} what="the SQL results" variant="panel" />
       {:else if activeDockTab === 'macro'}
         <LazyMount lazy={IdeMacroPanelLazy} what="the macro expansion" variant="panel" />
+      {:else if activeDockTab === 'goopt'}
+        <LazyMount lazy={IdeGoOptPanelLazy} what="Go optimization" variant="panel" />
       {/if}
     </div>
   {/if}

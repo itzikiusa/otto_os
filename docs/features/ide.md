@@ -1169,6 +1169,36 @@ the typed confirmation a write on a Production connection needs, and an
 approved reviewed change where access is enforced. Statements run on the
 connection's default database; qualify names or `USE` another one in the batch.
 
+### 14d. Go Optimization (escape analysis, struct layout, pprof)
+
+A Go project (a root `go.mod` / `go.work`, or a Go file open) gets a **Go Optimization** tool window in the dock
+(⋯ › Go Optimization, or ⌘K "Go optimization"). Local projects only; nothing runs until you press **Run** /
+**Capture**, and **Stop** kills the tool's whole process group. Each run uses the project's run environment
+(its Go SDK, `GOFLAGS`, `GOPRIVATE`…).
+
+- **Scope** (escape analysis and struct layout): whole project (every `go.mod` up to four levels down), uncommitted
+  Go files (from the Git status), the current file, or a custom file / folder. A file scope analyses its package and
+  keeps that file's results.
+- **Escape analysis** runs `go build -o /dev/null -gcflags=-m` and lists the compiler's notes grouped by file:
+  escapes to heap, moved to heap, leaking params (shown by default), plus stays-on-stack, inlining and other notes
+  behind the filter chips. Click a row to open the line. ⋯ › **Mark heap escapes in the editor** puts them in the
+  findings gutter. At most 20 000 notes per run.
+- **Struct layout** reads every struct's field sizes and alignments with `go/types` (a small standard-library-only
+  probe run with `go run` over `go list -export` data, so nothing is downloaded — the `fieldalignment` analyzer
+  lives in `golang.org/x/tools` and is not part of a Go install) and lists the structs a different field order makes
+  smaller: size now, smallest size, saving, fields, and the smallest order (zero-size fields first, then by
+  alignment). **Apply reorder** applies the shown draft (one undo step in an open file); a declaration like
+  `a, b int` or fields sharing a line get no draft.
+- **Profiles**: capture CPU / heap / allocations / block / mutex profiles from a test or benchmark
+  (`go test -count=1 -run … -bench … -cpuprofile …`, the test binary kept out of the project), or any profile —
+  goroutines too — from a running service's `/debug/pprof` (`go tool pprof -proto`; the service needs
+  `net/http/pprof`). Profiles are stored per project under the IDE's data (`ide-go-profiles/`, 30 profiles /
+  256 MB per project, 64 MB each). Open one for its **Top** functions (flat / cum, click to open the source line)
+  or its **Flame graph** (click a frame to zoom, the breadcrumb zooms out); switch the sample type (e.g.
+  `alloc_space` / `inuse_space`).
+- Kept per project, across page switches, reloads and restarts: the tool, scope, filters, last results, selection,
+  folded files, scroll, the selected profile, its view and zoom, and the capture form.
+
 ## API & WebSocket summary
 
 Full schemas and route tables live in [`docs/contracts/api.md`](../contracts/api.md)
@@ -1193,6 +1223,10 @@ Full schemas and route tables live in [`docs/contracts/api.md`](../contracts/api
   `GET /ide/environments`, `PUT /ide/environments`,
   `POST /ide/environments/python-venv`, `POST /ide/run-configs`,
   `DELETE /ide/run-configs/{id}`.
+- Go Optimization: `POST /ide/go-opt/escape`, `POST /ide/go-opt/structs`,
+  `POST /ide/go-opt/cancel`, `POST /ide/go-opt/profiles`,
+  `POST /ide/go-opt/profiles/capture`, `POST /ide/go-opt/profiles/view`,
+  `POST /ide/go-opt/profiles/delete`.
 - Run & DAP Debugger: `POST /ide/runs`, `GET /ide/runs/{run_id}`,
   `GET /ide/runs/{run_id}/events`, `POST /ide/runs/{run_id}/stop`,
   `GET /ide/runs/{run_id}/coverage`, `GET /ide/runs/{run_id}/history`,
