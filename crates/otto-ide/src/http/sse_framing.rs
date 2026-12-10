@@ -18,7 +18,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use crate::collab::SharedCollabFrame;
 use crate::types::{
     IdeCollabEvent, IdeCollabRoom, IdeDebugSessionSnapshot, IdeDebugState, IdeRunState,
-    IdeRunStatus,
+    IdeRunStatus, IdeRunsResp,
 };
 
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -302,6 +302,33 @@ where
     build_json_sse_response(initial, rx, latest_snapshot, |s| {
         s.status != IdeRunStatus::Running
     })
+}
+
+/// `GET /ide/runs/events`: `list()` now, then again on each change `rx` signals
+/// (only when it differs from the last frame sent).
+pub(super) fn build_runs_list_sse_response<F>(rx: broadcast::Receiver<()>, list: F) -> Response
+where
+    F: Fn() -> IdeRunsResp + Send + 'static,
+{
+    let stream = stream::unfold((rx, list, None), |(mut rx, list, last)| async move {
+        loop {
+            if last.is_some() {
+                match tokio::time::timeout(SSE_KEEPALIVE_INTERVAL, rx.recv()).await {
+                    Ok(Ok(())) | Ok(Err(RecvError::Lagged(_))) => {}
+                    Ok(Err(RecvError::Closed)) => return None,
+                    Err(_) => {
+                        let ka = Bytes::from_static(b": keepalive\n\n");
+                        return Some((Ok::<Bytes, Infallible>(ka), (rx, list, last)));
+                    }
+                }
+            }
+            let now = list();
+            if last.as_ref() != Some(&now) {
+                return Some((Ok(format_sse_data(&now)), (rx, list, Some(now))));
+            }
+        }
+    });
+    sse_headers_response(Body::from_stream(stream))
 }
 
 pub(super) fn build_run_delta_sse_response<F>(

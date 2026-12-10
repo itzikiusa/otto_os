@@ -651,7 +651,7 @@ mod tests {
                 .ctx
                 .ide()
                 .environments
-                .stop_run_for_user(&self.user, &self.run)
+                .stop_run_for_user(&self.user, &self.run, true)
                 .await;
             self.target.server.abort();
         }
@@ -936,6 +936,10 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("Only localhost targets"));
-        let _ = ctx.ide().environments.stop_run_for_user(&user, &run).await;
+        let _ = ctx
+            .ide()
+            .environments
+            .stop_run_for_user(&user, &run, true)
+            .await;
     }
 }

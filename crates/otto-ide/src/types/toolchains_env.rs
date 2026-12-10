@@ -778,6 +778,27 @@ pub struct IdeRunState {
     /// the console: no per-file report).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coverage_report: bool,
+    /// The run configuration it started from (an `auto:` id included); none for an ad-hoc run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_id: Option<String>,
+    /// Stop asked the program to exit (SIGTERM) and it has not yet: a second Stop kills it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopping: bool,
+}
+
+/// `GET /ide/runs` and each `GET /ide/runs/events` frame: the caller's runs of one
+/// project, newest first, without output or tests (the Services list).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdeRunsResp {
+    pub runs: Vec<IdeRunState>,
+}
+
+/// `POST /ide/runs/{id}/stop?force=true`: kill the process group now instead of
+/// SIGTERM and a grace period.
+#[derive(Debug, Default, Deserialize)]
+pub struct IdeStopRunQuery {
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// The line coverage a "Run with Coverage" run's report files hold (Go coverprofile, lcov,

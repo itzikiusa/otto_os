@@ -74,9 +74,9 @@ use self::projects_deps::{
 use self::runtime_debug::{
     create_python_venv, debug_command, debug_disassemble, debug_evaluate, debug_port,
     debug_processes, debug_read_memory, debug_set_variable, debug_variables, delete_run_config,
-    get_debug_session, get_run, list_debug_sessions, list_run_configs, set_debug_breakpoints,
-    start_debug_session, start_run, stop_run, stream_debug_events, stream_run_events,
-    unity_instances, upsert_run_config,
+    get_debug_session, get_run, list_debug_sessions, list_run_configs, list_runs,
+    set_debug_breakpoints, start_debug_session, start_run, stop_run, stream_debug_events,
+    stream_run_events, stream_runs, unity_instances, upsert_run_config,
 };
 use self::spring_boot::{spring_actuator, spring_devtools_restart};
 use self::test_runs::{get_run_coverage, get_run_history, get_run_history_detail};
@@ -297,7 +297,8 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
                     get(list_run_configs).post(upsert_run_config),
                 )
                 .route("/ide/run-configs/{id}", delete(delete_run_config))
-                .route("/ide/runs", post(start_run))
+                .route("/ide/runs", post(start_run).get(list_runs))
+                .route("/ide/runs/events", get(stream_runs))
                 .route("/ide/runs/{run_id}", get(get_run))
                 .route("/ide/runs/{run_id}/events", get(stream_run_events))
                 .route("/ide/runs/{run_id}/stop", post(stop_run))

@@ -569,6 +569,16 @@ export interface IdeRunState {
   coverage_summary?: string | null;
   /** The percentage comes from a report `GET /ide/runs/{id}/coverage` serves (else from the console). */
   coverage_report?: boolean;
+  /** The run configuration the run started from (`auto:` ids included); none for an ad-hoc run. */
+  config_id?: string | null;
+  /** Stop sent SIGTERM and the program has not exited yet: a second Stop kills it. */
+  stopping?: boolean;
+}
+
+/** `GET /ide/runs` / each `GET /ide/runs/events` frame: the caller's runs of the project, newest first,
+ *  without output or tests (the Services list). */
+export interface IdeRunsResp {
+  runs: IdeRunState[];
 }
 
 export interface IdeStartRunReq {

@@ -381,6 +381,9 @@ pub enum IdeDebugAction {
     SelectFrame,
     Restart,
     Stop,
+    /// Stop without the graceful `terminate`: a short `disconnect` that ends the
+    /// debuggee, then Otto's processes for the session are killed (Stop pressed twice).
+    Kill,
     /// Debug All: end the current step and start the next one.
     SkipStep,
     /// Java (the built-in JDWP bridge): build again and reload the changed method bodies
