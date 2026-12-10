@@ -3,7 +3,7 @@
 // pane's groups and filter, the landing rules and the production words.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ghaGlyph, ghaStatus, graphColumns, isProdName, landing, landingJob, paneRows, partMs, refText, runMs, type PaneRow } from '../src/modules/ci/github/ghaModel.ts';
+import { ghaGlyph, ghaStatus, graphColumns, isProdName, landing, landingJob, paneRows, partMs, refText, runMs, type PaneRow, type WorkflowsState } from '../src/modules/ci/github/ghaModel.ts';
 import type { GhaGraphNode, GhaJob, GhaRunSummary, GhaStatusResp } from '../src/lib/api/types.ts';
 
 const run = (id: number, o: Partial<GhaRunSummary> = {}): GhaRunSummary => ({
@@ -36,7 +36,7 @@ test('statuses read as words with a tone; waiting is an approval, running is liv
   assert.equal(done('failure').tone, 'danger');
   assert.equal(done('timed_out').label, 'Timed out');
   assert.equal(done('startup_failure').key, 'failed');
-  assert.equal(done('cancelled').label, 'Cancelled');
+  assert.equal(done('cancelled').label, 'Canceled');
   assert.equal(done('skipped').label, 'Skipped');
   assert.equal(ghaGlyph({ status: 'completed', conclusion: 'failure' }), 'failed');
   assert.equal(ghaGlyph({ status: 'completed', conclusion: 'cancelled' }), 'idle');
@@ -96,7 +96,7 @@ test('pane: Waiting, Pinned, Recent, then All (repositories → workflows); fold
     { repo: 'acme/shop', waiting: [run(9, { status: 'waiting', workflow_id: 12, name: 'Deploy' })], recent: [run(4, { name: 'CI' })] },
     { repo: 'acme/gateway', recent: [run(5, { repo: 'acme/gateway', workflow_id: 3, name: 'Release' })], error: 'GitHub said 404' },
   ]);
-  const workflows = new Map([
+  const workflows = new Map<string, WorkflowsState>([
     ['acme/shop', [{ id: 11, name: 'CI', path: '.github/workflows/ci.yml', state: 'active', html_url: '' }, { id: 12, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active', html_url: '' }]],
     ['acme/gateway', 'loading' as const],
   ]);

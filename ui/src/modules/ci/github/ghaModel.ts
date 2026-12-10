@@ -20,7 +20,7 @@ export function ghaStatus(s: { status: GhaStatus | string; conclusion?: GhaConcl
     case 'timed_out':
       return { key: 'failed', label: 'Timed out', tone: 'danger' };
     case 'cancelled':
-      return { key: 'cancelled', label: 'Cancelled', tone: 'neutral' };
+      return { key: 'cancelled', label: 'Canceled', tone: 'neutral' };
     case 'skipped':
       return { key: 'skipped', label: 'Skipped', tone: 'neutral' };
     case 'action_required':

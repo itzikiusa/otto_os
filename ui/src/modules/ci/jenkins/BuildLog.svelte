@@ -486,6 +486,7 @@
   {:else if count === 0}
     <p class="none">
       {#if filterQuery}{model.filter?.loading ? 'Filtering…' : 'No lines match this filter.'} <button type="button" class="btn link small" onclick={() => patch({ filters: { ...NO_FILTERS } })}>Clear filters</button>
+      {:else if outline.lines === 0 && (outline as { log_pending?: boolean }).log_pending}<span data-testid="jk-log-not-released">GitHub releases a job’s log when the job ends: it shows here as soon as GitHub has it.</span>
       {:else if outline.lines === 0}{running || downloading ? 'Nothing in the log yet.' : 'This build wrote nothing to its log.'}
       {:else}Loading…{/if}
     </p>

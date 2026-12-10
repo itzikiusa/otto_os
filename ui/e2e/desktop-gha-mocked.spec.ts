@@ -86,10 +86,12 @@ function jobLog(jobId: number) {
 interface World {
   posts: { path: string; body: unknown }[];
   logReads: string[];
+  /** Jobs whose log GitHub has not released yet (its storage answers 404 BlobNotFound for a moment after the job ends): the outline says log_pending until the stand-in releases it. */
+  unreleased: Set<number>;
 }
 
 async function standIn(page: Page): Promise<World> {
-  const w: World = { posts: [], logReads: [] };
+  const w: World = { posts: [], logReads: [], unreleased: new Set() };
   await page.route('**/api/v1/jenkins/controllers', (route) => route.fulfill({ json: [] }));
   await page.route('**/api/v1/argocd/connections', (route) => route.fulfill({ json: [] }));
   await page.route('**/api/v1/gha/**', async (route: Route) => {
@@ -116,7 +118,13 @@ async function standIn(page: Page): Promise<World> {
       w.logReads.push(rest + ' ' + qp('number'));
       const log = jobLog(Number(qp('number')));
       const n = (k: string) => Number(qp(k) ?? 0);
-      if (rest === 'log/outline') return route.fulfill({ json: { job: qp('job'), number: n('number'), ...log.outline } });
+      if (rest === 'log/outline') {
+        if (w.unreleased.has(n('number'))) {
+          const root = { id: 0, depth: 0, name: 'job', kind: 'root', status: 'running', lines: [0, 0], bytes: [0, 0], blocks: 0, errors: 0, warnings: 0 };
+          return route.fulfill({ json: { job: qp('job'), number: n('number'), fetched: 0, total: null, lines: 0, more: true, complete: false, errors: 0, warnings: 0, stages: [root], log_pending: true } });
+        }
+        return route.fulfill({ json: { job: qp('job'), number: n('number'), ...log.outline } });
+      }
       if (rest === 'log/blocks') {
         const list = log.blocks.filter((b) => b.stage === n('stage'));
         return route.fulfill({ json: { stage: n('stage'), blocks: list, total: list.length, offset: 0 } });
@@ -187,8 +195,21 @@ test('a cold start lands on the run waiting for approval: graph by needs, matrix
   await shot(page, 'mock-gha-run');
   // The deploy job has not run: GitHub has no log for it yet, and the page says so.
   await page.locator('[data-testid="gha-node"][data-node="deploy"] .head').click();
-  await expect(page.getByTestId('gha-log-pending')).toContainText('GitHub shows a job’s log only once the job has finished');
+  await expect(page.getByTestId('gha-log-pending')).toContainText('GitHub releases a job’s log when the job ends');
   expect(w.logReads.some((r) => r.endsWith(' 5004'))).toBe(false);
+});
+
+test('a finished job whose log GitHub has not released yet says so, then shows the log on its own', async ({ page }) => {
+  const w = await standIn(page);
+  w.unreleased.add(5003);
+  await openPage(page, 'ci');
+  await expect(page.getByTestId('gha-run')).toBeVisible({ timeout: 20_000 });
+  await page.locator('[data-testid="gha-node"][data-node="test"] .head').click();
+  await page.getByTestId('gha-job').filter({ hasText: 'test (mac)' }).click();
+  await expect(page.getByTestId('jk-log-not-released')).toContainText('GitHub releases a job’s log when the job ends');
+  w.unreleased.delete(5003);
+  await expect(page.getByTestId('jk-loglist')).toContainText('Run make build', { timeout: 10_000 });
+  await expect(page.getByTestId('jk-log-not-released')).toHaveCount(0);
 });
 
 test('Review approval: run facts, production needs the workflow name typed, the exact request is sent', async ({ page }) => {

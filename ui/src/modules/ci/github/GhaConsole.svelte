@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import type { GhaPin, GhaRunPage, GhaRunView, GhaStatusResp } from '../../../lib/api/types';
+  import type { GhaPin, GhaRunPage as GhaRunList, GhaRunView, GhaStatusResp } from '../../../lib/api/types';
   import type { WorkflowsState } from './ghaModel';
   // Page memory per connection (DESIGN §11 "Return to the CI page"): the
   // pane's data, the open workflow's runs and the last run read, so a return
@@ -8,7 +8,7 @@
     status?: GhaStatusResp;
     pins?: GhaPin[];
     workflows: Map<string, WorkflowsState>;
-    runs?: { wf: string; page: GhaRunPage };
+    runs?: { wf: string; page: GhaRunList };
     view?: { key: string; view: GhaRunView };
   }
   const memory = new Map<string, Mem>();
@@ -88,7 +88,7 @@
   let recent = $state.raw<GhaViewState['recent']>([]);
   let phoneRun = $state(false);
 
-  let runs = $state.raw<GhaRunPage | null>(null);
+  let runs = $state.raw<GhaRunList | null>(null);
   let runsError = $state('');
   let view = $state.raw<GhaRunView | null>(null);
   let viewError = $state('');
@@ -274,7 +274,7 @@
   }
 
   const job = $derived(view ? (view.jobs.find((j) => j.id === sel?.job) ?? landingJob(view.jobs)) : undefined);
-  const wfName = $derived(view?.run.name ?? runs?.runs[0]?.name ?? (sel ? rows.find((r) => r.kind === 'wf' && r.repo === sel!.repo && r.id === sel!.workflow) : undefined)?.name ?? '');
+  const wfName = $derived(view?.run.name ?? runs?.runs[0]?.name ?? rows.find((r): r is Extract<PaneRow, { kind: 'wf' }> => r.kind === 'wf' && r.repo === sel?.repo && r.id === sel.workflow)?.name ?? '');
 
   function keepSel(s: GhaSel): void {
     sel = s;

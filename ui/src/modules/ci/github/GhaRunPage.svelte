@@ -145,7 +145,7 @@
         <div class="pending" data-testid="gha-log-pending">
           <Icon name="clock" size={14} />
           <p>
-            <strong>{job.name}</strong> {job.status === 'queued' || job.status === 'waiting' ? 'has not started yet' : 'is running'}. GitHub shows a job’s log only once the job has finished; its steps above update live meanwhile.
+            <strong>{job.name}</strong> {job.status === 'queued' || job.status === 'waiting' ? 'has not started yet' : 'is running'}. GitHub releases a job’s log when the job ends; its steps above update live meanwhile, and the log shows here on its own.
           </p>
           {#if phoneAction && viewport.isPhone}<span class="action">{@render phoneAction()}</span>{/if}
         </div>

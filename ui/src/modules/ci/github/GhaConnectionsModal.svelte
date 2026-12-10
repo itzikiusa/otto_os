@@ -136,7 +136,7 @@
       {:else}
         <ul class="list" aria-label="Connections">
           {#each connections as c (c.id)}
-            <li class="row" data-testid="gha-connection-row">
+            <li class="gc-row" data-testid="gha-connection-row">
               <div class="head">
                 <span class="name">{c.name}</span>
                 <span class="spacer"></span>
@@ -172,11 +172,11 @@
       <div class="field">
         <label for="gc-find">Repositories</label>
         {#if repos.length}
-          <div class="chips">
+          <ul class="found picked" aria-label="Chosen repositories">
             {#each repos as r (r)}
-              <span class="chip mono" dir="ltr">{r}<button type="button" class="x" aria-label="Remove {r}" title="Remove {r}" onclick={() => toggleRepo(r)}><Icon name="x" size={11} /></button></span>
+              <li><label class="check"><input type="checkbox" checked onchange={() => toggleRepo(r)} /><span class="mono" dir="ltr">{r}</span></label></li>
             {/each}
-          </div>
+          </ul>
         {/if}
         <input id="gc-find" class="input mono" dir="ltr" type="search" bind:value={query} oninput={find} placeholder="Search your repositories, or type owner/name" autocapitalize="off" spellcheck={false} data-testid="gha-repo-find" />
         {#if canType}<button type="button" class="btn small add" onclick={() => { repos = [...repos, typed]; query = ''; find(); }}>Add {typed}</button>{/if}
@@ -184,7 +184,7 @@
           <LoadState variant="compact" what="the repositories" error={findError} onretry={find} empty />
         {:else}
           <ul class="found" aria-label="Repositories of the account" aria-busy={finding}>
-            {#each found as r (r.full_name)}
+            {#each found.filter((f) => !repos.includes(f.full_name)) as r (r.full_name)}
               <li><label class="check"><input type="checkbox" checked={repos.includes(r.full_name)} onchange={() => toggleRepo(r.full_name)} /><span class="mono" dir="ltr">{r.full_name}</span>{#if r.private}<span class="hint">private</span>{/if}</label></li>
             {:else}
               <li class="hint">{finding ? 'Searching…' : 'No repository matches.'}</li>
@@ -238,7 +238,7 @@
     border-radius: var(--radius-s);
     padding: 4px 8px;
   }
-  .row {
+  .gc-row {
     border: 1px solid var(--border);
     border-radius: var(--radius-s);
     padding: 10px 12px;
@@ -264,30 +264,8 @@
     color: var(--text-dim);
     overflow-wrap: anywhere;
   }
-  .chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding-inline: 8px 2px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    font-size: var(--fs-s);
-  }
-  .x {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-inline-size: 24px;
-    min-block-size: 24px;
-    border: 0;
-    background: none;
-    color: var(--text-dim);
-    cursor: pointer;
+  .picked {
+    max-block-size: min(160px, 25vh);
   }
   .add {
     align-self: flex-start;
@@ -300,12 +278,8 @@
     font-size: var(--fs-s);
   }
   @media (pointer: coarse) {
-    .check,
-    .x {
+    .check {
       min-block-size: 44px;
-    }
-    .x {
-      min-inline-size: 44px;
     }
   }
   .hint {

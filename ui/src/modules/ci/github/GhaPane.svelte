@@ -113,7 +113,7 @@
               <span class="l1">
                 <StatusGlyph status={r.last ? ghaGlyph(r.last) : 'idle'} size={14} />
                 <span class="name" dir="auto">{r.name}</span>
-                {#if r.pinned}<Icon name="pin" size={11} />{/if}
+                {#if r.pinned}<Icon name="pin" size={12} />{/if}
                 {#if r.last}<RelTime iso={r.last.created_at} class="age" fallback="" />{/if}
               </span>
               <span class="l2">{#if !r.nested}<span class="mono" dir="ltr">{r.repo}</span>{#if r.last} · {/if}{/if}{#if r.last}{st?.label} · #{r.last.run_number} · <span class="mono" dir="ltr">{refText(r.last)}</span>{:else if r.nested}No recent run{/if}</span>
@@ -176,7 +176,7 @@
   }
   .item.nested,
   .note.nested {
-    padding-inline-start: 30px;
+    padding-inline-start: 28px;
   }
   .item:hover {
     background: var(--hover);

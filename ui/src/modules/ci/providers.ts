@@ -38,9 +38,9 @@ export interface CiProvider {
 
 const load = () => import('./providerChunks');
 const parts = (id: keyof typeof chunks) => ({
-  list: () => load().then((m) => m.chunks[id].list()),
-  dialog: () => load().then((m) => m.chunks[id].dialog()),
-  console: () => load().then((m) => m.chunks[id].console()),
+  list: () => load().then((m): Promise<CiConnection[]> => m.chunks[id].list()),
+  dialog: () => load().then((m): ReturnType<Lazy> => m.chunks[id].dialog()),
+  console: () => load().then((m): ReturnType<Lazy> => m.chunks[id].console()),
 });
 
 export const ciProviders: readonly CiProvider[] = [

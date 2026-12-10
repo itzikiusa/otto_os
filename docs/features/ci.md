@@ -613,8 +613,12 @@ contract `docs/contracts/api.md` "GitHub Actions").
   raw, follow, download, timestamps, kept place, file:line → IDE when the
   repository is an open project), one job at a time, its steps as the
   sections. The page opens on the first failed job's first error. GitHub
-  serves a job's log only once that job has finished: while it runs, the page
-  says so and its steps update live above.
+  releases a job's log only when that job ends (a moment after, its storage
+  still answers "not found"; the daemon reads that as not released yet, not
+  as an error): while a job runs the page says so and its steps update live
+  above; finished jobs are readable while the rest of the run goes on, and a
+  job's log appears on its own once GitHub has it (Follow works per job, not
+  per line).
 - **Actions.** The header's one primary follows the run: **Review approval…**
   while a deployment waits, else **Run workflow…**. ⋯ holds Run workflow…,
   Re-run… (all jobs, failed jobs, or the job on screen; *Enable debug logging*

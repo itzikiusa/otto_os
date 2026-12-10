@@ -78,7 +78,7 @@
             <span class="nm" dir="auto">{n.name}</span>
             {#if n.matrix}<span class="count">{mine.length}</span>{/if}
             {#if !n.matrix && mine[0]}<span class="dur">{took(mine[0])}</span>{/if}
-            <Icon name={isOpen ? 'chevronUp' : 'chevronDown'} size={11} />
+            <Icon name={isOpen ? 'chevronUp' : 'chevronDown'} size={12} />
           </button>
           {#if isOpen}
             {#if n.matrix}

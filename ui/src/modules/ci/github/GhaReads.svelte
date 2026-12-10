@@ -12,6 +12,7 @@
   import { openExternal } from '../../../lib/external';
   import { loadErrorText } from '../../../lib/loadError';
   import { toastError } from '../../../lib/toastError';
+  import { plural } from '../../../lib/plural';
   import { ghaApi } from '../../../lib/api/gha';
   import type { GhaAnnotations, GhaArtifact, GhaArtifacts, GhaChanges, GhaJob, GhaRun } from '../../../lib/api/types';
   import { formatBytes, streamArtifactDownload } from '../jenkins/artifactDownload';
@@ -89,7 +90,7 @@
     <div class="part"><LoadState variant="compact" what="this tab" loading empty rows={3} /></div>
   {:else if notes}
     {#if notes.annotations.length === 0}
-      <p class="none">{failedJobs.length ? `No annotations. ${failedJobs.length} job${failedJobs.length > 1 ? 's' : ''} failed: open ${failedJobs.length > 1 ? 'one' : 'it'} in the graph to read its log.` : 'No errors, warnings or notices in this run.'}</p>
+      <p class="none">{failedJobs.length ? `No annotations. ${plural(failedJobs.length, 'job')} failed: open ${failedJobs.length > 1 ? 'one' : 'it'} in the graph to read its log.` : 'No errors, warnings or notices in this run.'}</p>
     {:else}
       <ul class="list" aria-label="Problems">
         {#each notes.annotations as a, i (i)}
@@ -117,7 +118,7 @@
     {:else}
       <ul class="list">
         {#each arts.artifacts as a (a.id)}
-          <li class="row">
+          <li class="gr-row">
             <Icon name="archive" size={14} />
             <span class="grow mono" dir="ltr">{a.name}</span>
             <span class="meta">{formatBytes(a.size_in_bytes)}</span>
@@ -138,7 +139,7 @@
     {:else}
       <ul class="list">
         {#each changes.commits as c (c.sha)}
-          <li class="row">
+          <li class="gr-row">
             <button type="button" class="btn link small mono sha" onclick={() => void copyWithToast(c.sha, 'commit SHA')} title="Copy commit SHA {c.sha}">{c.sha.slice(0, 8)}</button>
             <span class="grow" dir="auto">{c.message.split('\n')[0]}</span>
             {#if c.author}<span class="meta">{c.author}</span>{/if}
@@ -173,7 +174,7 @@
     margin: 0;
     padding: 0;
   }
-  .row,
+  .gr-row,
   .problem {
     display: flex;
     align-items: center;
@@ -250,8 +251,8 @@
     font-family: var(--font-mono);
   }
   @media (pointer: coarse) {
-    .row :global(.btn),
-    .row :global(.icon-btn),
+    .gr-row :global(.btn),
+    .gr-row :global(.icon-btn),
     .open {
       min-block-size: 44px;
     }

@@ -42,7 +42,7 @@ export async function runRerun(conn: GhaConnection, run: GhaRun, failed: boolean
 }
 
 export async function runCancel(conn: GhaConnection, run: GhaRun): Promise<GhaActionResult | null> {
-  const ok = await confirmer.ask(`GitHub stops ${runLabel(run)} in ${run.repo}; its running jobs end as Cancelled. ${sentAs(conn)}`, {
+  const ok = await confirmer.ask(`GitHub stops ${runLabel(run)} in ${run.repo}; its running jobs end as canceled. ${sentAs(conn)}`, {
     title: 'Cancel the run?',
     confirmLabel: 'Cancel run',
     cancelLabel: 'Keep running',
