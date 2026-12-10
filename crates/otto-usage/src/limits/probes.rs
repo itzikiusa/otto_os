@@ -122,7 +122,7 @@ pub async fn refresh(home: &std::path::Path, program: impl Fn(&str) -> Option<St
         super::codex::remember_program(&codex_program);
         super::codex::default_codex_home_for_probe(home).and_then(|codex_home| {
             let force = super::codex::take_force_refresh();
-            super::codex::schedule_refresh(codex_program, codex_home, force)
+            super::codex::schedule_refresh(codex_program, codex_home, force, false)
         })
     } else {
         None

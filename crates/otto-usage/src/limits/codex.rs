@@ -6,7 +6,9 @@
 //!
 //! Protocol (verified against `codex-cli 0.173.0`; spends zero tokens, Otto
 //! never reads `auth.json`):
-//!   1. spawn `codex app-server` with `CODEX_HOME=<codex_home>`;
+//!   1. spawn `codex app-server` with `CODEX_HOME=<codex_home>` (a subscription
+//!      profile's home also with its Keychain-login `-c` overrides,
+//!      [`otto_core::provider_accounts::CODEX_ACCOUNT_CONFIG`], as its sessions);
 //!   2. send `initialize` (`clientInfo: {name: "otto", version}`);
 //!   3. send `account/rateLimits/read` (`params: {}`);
 //!   4. kill the child.
@@ -200,6 +202,7 @@ pub(crate) fn schedule_refresh(
     program: String,
     codex_home: PathBuf,
     force: bool,
+    profile: bool,
 ) -> Option<(oneshot::Receiver<()>, Duration)> {
     let now = Utc::now();
     let held = reading(&codex_home);
@@ -214,14 +217,14 @@ pub(crate) fn schedule_refresh(
         }
         Some(_) if !force => {
             if FLIGHTS.try_lock(&codex_home).is_some() {
-                tokio::spawn(probe_home(program, codex_home));
+                tokio::spawn(probe_home(program, codex_home, profile));
             }
             None
         }
         _ => {
             let (tx, rx) = oneshot::channel();
             tokio::spawn(async move {
-                probe_home(program, codex_home).await;
+                probe_home(program, codex_home, profile).await;
                 let _ = tx.send(());
             });
             let budget = if force {
@@ -234,7 +237,7 @@ pub(crate) fn schedule_refresh(
     }
 }
 
-/// Refresh multiple Codex homes (e.g. per-profile accounts) concurrently,
+/// Refresh subscription-profile Codex homes concurrently,
 /// respecting the same TTL, single-flight, and bounded inline wait rules.
 pub(crate) async fn refresh_homes(program: &str, homes: &[PathBuf], force: bool) {
     let mut handles = Vec::new();
@@ -244,7 +247,7 @@ pub(crate) async fn refresh_homes(program: &str, homes: &[PathBuf], force: bool)
             continue;
         }
         seen.push(home.clone());
-        if let Some((rx, _)) = schedule_refresh(program.to_string(), home.clone(), force) {
+        if let Some((rx, _)) = schedule_refresh(program.to_string(), home.clone(), force, true) {
             handles.push(rx);
         }
     }
@@ -258,7 +261,7 @@ pub(crate) async fn refresh_homes(program: &str, homes: &[PathBuf], force: bool)
     }
 }
 
-async fn probe_home(program: String, codex_home: PathBuf) {
+async fn probe_home(program: String, codex_home: PathBuf, profile: bool) {
     let start_epoch = CACHE_EPOCH.load(Ordering::Acquire);
     let _held = FLIGHTS.lock(&codex_home).await;
     if let Some(existing) = reading(&codex_home) {
@@ -269,7 +272,7 @@ async fn probe_home(program: String, codex_home: PathBuf) {
             return;
         }
     }
-    let raw = query_codex(&program, &codex_home, CODEX_PROBE_TIMEOUT).await;
+    let raw = query_codex(&program, &codex_home, profile, CODEX_PROBE_TIMEOUT).await;
     let taken_at = Utc::now();
     let answer = raw.map(|v| parse_rate_limits(&v, taken_at));
     store_reading(codex_home, taken_at, start_epoch, answer);
@@ -310,13 +313,24 @@ fn store_reading(
 }
 
 /// Spawn `codex app-server` with `CODEX_HOME=<codex_home>`, send `initialize`
-/// then `account/rateLimits/read`, and return the JSON-RPC `result`.
+/// then `account/rateLimits/read`, and return the JSON-RPC `result`. A
+/// `profile` home is run as `otto_sessions::accounts::apply_account` runs its
+/// sessions: its Keychain login, never an exported API key.
 pub(crate) async fn query_codex(
     program: &str,
     codex_home: &Path,
+    profile: bool,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let mut cmd = super::cli::build_cli_command(program, &["app-server"], true);
+    use otto_core::provider_accounts::{ALTERNATE_AUTH_ENV, CODEX_ACCOUNT_CONFIG};
+    let config: &[&str] = if profile { &CODEX_ACCOUNT_CONFIG } else { &[] };
+    let args: Vec<&str> = config.iter().copied().chain(["app-server"]).collect();
+    let mut cmd = super::cli::build_cli_command(program, &args, true);
+    if profile {
+        for key in ALTERNATE_AUTH_ENV {
+            cmd.env_remove(key);
+        }
+    }
     let mut child = cmd
         .current_dir(std::env::temp_dir())
         .env("CODEX_HOME", codex_home)
@@ -717,7 +731,7 @@ done"#,
                 log = log.display()
             ),
         );
-        let res = query_codex(&fake, &codex_home, CODEX_PROBE_TIMEOUT)
+        let res = query_codex(&fake, &codex_home, false, CODEX_PROBE_TIMEOUT)
             .await
             .unwrap();
         assert_eq!(res["rateLimits"]["primary"]["usedPercent"], 11);
@@ -743,17 +757,77 @@ done"#,
   esac
 done"#,
         );
-        let err = query_codex(&signed_out, &codex_home, CODEX_PROBE_TIMEOUT)
+        let err = query_codex(&signed_out, &codex_home, false, CODEX_PROBE_TIMEOUT)
             .await
             .unwrap_err();
         assert!(err.contains("authentication required"), "{err}");
 
         // Hung CLI times out and is killed.
         let silent = script(dir.path(), "codex-silent", "sleep 30");
-        let err = query_codex(&silent, &codex_home, Duration::from_millis(250))
+        let err = query_codex(&silent, &codex_home, false, Duration::from_millis(250))
             .await
             .unwrap_err();
         assert!(err.contains("didn’t answer"), "{err}");
+    }
+
+    /// A subscription profile keeps its login in the Keychain, not in
+    /// `auth.json` (`otto_sessions::accounts::apply_account`): Codex answers
+    /// `account/rateLimits/read` for that home only with the same `-c`
+    /// overrides its sessions run with (codex-cli 0.175 answers -32600
+    /// "authentication required" without them), and an exported API key must
+    /// not stand in for the profile's own login.
+    #[tokio::test]
+    async fn profile_probe_uses_the_profile_keychain_login() {
+        let _g = CACHE_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("provider-accounts").join("acct-1");
+        std::fs::create_dir_all(&profile).unwrap();
+        let log = dir.path().join("argv");
+        let fake = script(
+            dir.path(),
+            "codex",
+            &format!(
+                r#"echo "$* key=$OPENAI_API_KEY" >> '{log}'
+case "$*" in
+  *'cli_auth_credentials_store="keyring"'*app-server*) signed_in=1 ;;
+  *) signed_in=0 ;;
+esac
+while read -r l; do
+  case "$l" in
+    *'"initialize"'*) echo '{{"id":1,"result":{{}}}}' ;;
+    *'"account/rateLimits/read"'*)
+      if [ $signed_in = 1 ]; then
+        echo '{{"id":2,"result":{{"rateLimits":{{"limitId":"codex","primary":{{"usedPercent":100,"windowDurationMins":10080,"resetsAt":1796896943}},"secondary":null,"credits":{{"hasCredits":true,"unlimited":false,"balance":"120.5"}},"individualLimit":null,"spendControlReached":null,"planType":"pro","rateLimitReachedType":null}}}}}}'
+      else
+        echo '{{"id":2,"error":{{"code":-32600,"message":"codex account authentication required to read rate limits"}}}}'
+      fi
+      ;;
+  esac
+done"#,
+                log = log.display()
+            ),
+        );
+        std::env::set_var("OPENAI_API_KEY", "fixture-key");
+        refresh_homes(&fake, std::slice::from_ref(&profile), true).await;
+        std::env::remove_var("OPENAI_API_KEY");
+        let argv = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            argv.starts_with(
+                r#"-c forced_login_method="chatgpt" -c cli_auth_credentials_store="keyring" app-server"#
+            ),
+            "{argv}"
+        );
+        assert!(!argv.contains("fixture-key"), "{argv}");
+        let main = reading(&profile)
+            .expect("a reading")
+            .answer
+            .expect("the profile's login answered")
+            .main
+            .expect("main bucket");
+        assert_eq!(main.windows[0].used_percent, 100.0);
+        let credits = main.credits.expect("credits");
+        assert!(credits.has_credits);
+        assert_eq!(credits.balance.as_deref(), Some("120.5"));
     }
 
     #[tokio::test]

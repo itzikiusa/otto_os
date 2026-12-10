@@ -1,6 +1,6 @@
 //! Account-isolated provider launch configuration. No credentials are read here.
 
-use otto_core::provider_accounts::ProviderAccount;
+use otto_core::provider_accounts::{ProviderAccount, ALTERNATE_AUTH_ENV, CODEX_ACCOUNT_CONFIG};
 use otto_core::{Error, Id, Result};
 use otto_pty::CommandSpec;
 use std::path::{Path, PathBuf};
@@ -46,16 +46,8 @@ pub fn login_args(provider: &str) -> Result<Vec<String>> {
 /// environment. `/usr/bin/env` receives argv directly; no shell interpolation.
 pub fn apply_account(spec: &mut CommandSpec, account: &ProviderAccount, home: &Path) -> Result<()> {
     validate_account(spec, account)?;
-    const ALTERNATE_AUTH: &[&str] = &[
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "OPENAI_API_KEY",
-        "CODEX_API_KEY",
-        "CODEX_ACCESS_TOKEN",
-    ];
     spec.env.retain(|(key, _)| {
-        !ALTERNATE_AUTH.contains(&key.as_str()) && key != "CLAUDE_CONFIG_DIR" && key != "CODEX_HOME"
+        !ALTERNATE_AUTH_ENV.contains(&key.as_str()) && key != "CLAUDE_CONFIG_DIR" && key != "CODEX_HOME"
     });
     let key = if account.provider == "claude" {
         "CLAUDE_CONFIG_DIR"
@@ -64,7 +56,7 @@ pub fn apply_account(spec: &mut CommandSpec, account: &ProviderAccount, home: &P
     };
     spec.env
         .push((key.into(), home.to_string_lossy().into_owned()));
-    let mut args: Vec<String> = ALTERNATE_AUTH
+    let mut args: Vec<String> = ALTERNATE_AUTH_ENV
         .iter()
         .flat_map(|key| ["-u".into(), (*key).into()])
         .collect();
@@ -72,16 +64,7 @@ pub fn apply_account(spec: &mut CommandSpec, account: &ProviderAccount, home: &P
     if account.provider == "codex" {
         // The SAME canonical home is used by login and every session. A
         // per-cwd shadow home would select a different macOS Keychain entry.
-        args.extend(
-            [
-                "-c",
-                "forced_login_method=\"chatgpt\"",
-                "-c",
-                "cli_auth_credentials_store=\"keyring\"",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        );
+        args.extend(CODEX_ACCOUNT_CONFIG.map(str::to_owned));
     }
     args.append(&mut spec.args);
     spec.program = "/usr/bin/env".into();
