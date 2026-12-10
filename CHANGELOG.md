@@ -16,6 +16,8 @@ from this file (`packaging/release-manifest.py notes`).
   - A first read takes two git connections whatever the number of environments (it was one per version file on top of two), a re-read takes one, and Compare reads from the cache.
   - The tab opens on the last read and refreshes behind it.
   - Source repository: each branch and tag shows its time, and the list is newest first.
+  - A **By** column: whose change each environment runs (the author of the source commit) and, where the build was approved, who approved it. Compare lists the commits between two environments also when they sit on branches the releases filter does not match.
+  - Fixed: a version whose commit id is all digits showed the commit as the build number.
 - **Approvals.**
   - Input steps with Extended Choice fields (checkboxes, multi-select, radio buttons, single select) are answered in Otto, with the step's own button caption. A shape Otto does not recognise still sends you to Jenkins.
   - The dialog names you by your Jenkins display name, and a build shows who approved or rejected each step.
