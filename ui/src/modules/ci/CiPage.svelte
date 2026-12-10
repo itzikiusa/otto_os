@@ -110,7 +110,7 @@
       {/snippet}
     </Console.component>
   {:else}
-    <PageHeader title="CI" icon="pipeline" more={entries.length > 0 ? more : undefined}>
+    <PageHeader title="CI/CD" icon="pipeline" more={entries.length > 0 ? more : undefined}>
       {#snippet badge()}
         {#if sel && EnvBadge.component}<EnvBadge.component env={sel.connection.environment} />{/if}
       {/snippet}
@@ -128,7 +128,7 @@
           onaction={canAdmin ? add : undefined}
         />
       {:else}
-        <LoadState variant="page" what="CI" loading={!EmptyState.error} error={EmptyState.error ?? ''} onretry={EmptyState.retry} />
+        <LoadState variant="page" what="CI/CD" loading={!EmptyState.error} error={EmptyState.error ?? ''} onretry={EmptyState.retry} />
       {/if}
     {:else}
       <LoadState variant="page" what="the {sel.provider.label} console" loading={!Console?.error} error={Console?.error ?? ''} onretry={Console?.retry} />

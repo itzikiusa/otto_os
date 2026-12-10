@@ -569,7 +569,7 @@
 </script>
 
 <div class="jk" class:prod data-testid="jenkins-console">
-  <PageHeader title="CI" icon="pipeline" class="jk-topbar" {more}>
+  <PageHeader title="CI/CD" icon="pipeline" class="jk-topbar" {more}>
     {#snippet badge()}
       {#if !viewport.navDrawer}{@render switcher?.()}{/if}
       <EnvBadge env={ctrl.environment} />
