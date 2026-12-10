@@ -70,7 +70,7 @@ export function sortServices(rows: readonly ServiceRow[]): ServiceRow[] {
 
 export type ServiceItem =
   | { kind: 'group'; id: string; label: string; count: number; collapsed: boolean }
-  | { kind: 'row'; row: ServiceRow };
+  | { kind: 'row'; row: ServiceRow; name: string };
 
 /** What the list renders: a "Running" group with every live service, then one group
  *  per project folder (alphabetical), the filter applied (name, kind or folder). */
@@ -97,7 +97,9 @@ export function serviceItems(
     const list = groups.get(g) ?? [];
     const isCollapsed = collapsed.includes(g);
     out.push({ kind: 'group', id: g, label: label(g), count: list.length, collapsed: isCollapsed });
-    if (!isCollapsed) for (const row of list) out.push({ kind: 'row', row });
+    // Inside its own folder's group the "[folder] " prefix of a detected name says nothing.
+    const prefix = g === LIVE_GROUP ? null : `[${label(g)}] `;
+    if (!isCollapsed) for (const row of list) out.push({ kind: 'row', row, name: prefix && row.cfg.name.startsWith(prefix) ? row.cfg.name.slice(prefix.length) : row.cfg.name });
   }
   return out;
 }

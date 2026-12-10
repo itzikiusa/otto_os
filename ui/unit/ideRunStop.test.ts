@@ -37,6 +37,17 @@ function load(opts: { post?: (path: string) => Promise<unknown>; stream?: (path:
 
 const live = (id: string, stopping = false) => ({ id, title: id, runner: 'go_run', status: 'running', stopping, output: ['a'], tests: [] });
 
+test('the toolbar Stop picks from the live runs and debug sessions when more than one is live', () => {
+  const { mod } = load();
+  const ended = { ...live('old'), status: 'stopped' };
+  assert.equal(mod.stopChoices([live('api'), ended], [{ id: 'd0', name: 'web', state: 'exited' }]), null, 'one live: Stop acts on it');
+  eq(mod.stopChoices([live('api'), live('worker', true)], [{ id: 'd1', name: 'gateway', state: 'paused' }]), [
+    { kind: 'run', id: 'api', label: 'Stop api', force: false },
+    { kind: 'run', id: 'worker', label: 'Kill worker', force: true },
+    { kind: 'debug', id: 'd1', label: 'Stop debugging gateway', force: false },
+  ]);
+});
+
 test('Stop asks; Stop again (force) kills now; a run the daemon no longer has is null', async () => {
   const { mod, posts } = load({ post: (p) => (p.includes('gone') ? Promise.reject(new ApiError(404)) : Promise.resolve({ run: live('r1', true) })) });
   assert.equal((await mod.requestRunStop('r1', false)).stopping, true);

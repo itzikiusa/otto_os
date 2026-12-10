@@ -652,7 +652,7 @@
                     <span class="tree-chevron"><Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={12} noflip /></span>
                     <span class="tree-kind is-dir is-root-icon"><Icon name={node.isPrimaryRoot && onScratches() ? 'workbench' : 'folder'} size={13} /></span>
                     <span class="tree-name side-row-title is-root-name" data-git={gitLetter ?? undefined}>{node.entry.name}</span>
-                    {#if node.subtitle}<span class="tree-root-path">{node.subtitle}</span>{/if}
+                    {#if node.subtitle}<span class="tree-root-path"><bdi dir="ltr">{node.subtitle}</bdi></span>{/if}
                     {#if dirtyDir}<span class="tree-dirty-dot" title="Contains uncommitted Git changes" aria-hidden="true"></span>{/if}
                   {:else}
                   {#if node.entry.kind === 'dir'}
@@ -747,11 +747,15 @@
   .tree-name { flex: 1; font-weight: 400; }
   .tree-row.selected .tree-name { font-weight: 600; }
   .tree-name.is-root-name { flex: 0 1 auto; font-size: var(--fs-s); font-weight: 600; color: var(--text); }
+  /* The folder name stays whole: the path only takes what is left (basis 0) and loses its
+     start, so its tail (the part that tells folders apart) stays readable. */
   .tree-root-path {
-    flex: 1 1 auto;
+    flex: 1 1 0;
     min-inline-size: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+    direction: rtl;
+    text-align: end;
     white-space: nowrap;
     font-size: var(--fs-xs);
     font-weight: 400;

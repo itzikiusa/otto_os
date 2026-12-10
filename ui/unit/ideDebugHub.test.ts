@@ -186,4 +186,12 @@ describe('IdeDebugHub: several sessions in one window', () => {
     hub.dropAll();
     assert.deepEqual(plain(calls.aborted.sort()), ['gw', 'web'], 'leaving the project ends every stream');
   });
+
+  it('after a reload the chips keep start order when the newer session is the one shown', async () => {
+    const { hub, host } = setup(new Map([['otto.ide.debugSelected:local:/ws', 'web']]));
+    // Newest first, as the daemon lists them: gw started first.
+    await hub.reattach([snap('web', 'running', { target_root: '/ws' }), snap('gw', 'running', { target_root: '/ws' })]);
+    assert.equal(host.activeDebug?.id, 'web');
+    assert.deepEqual(plain(hub.items.map((i: { id: string }) => i.id)), ['gw', 'web']);
+  });
 });

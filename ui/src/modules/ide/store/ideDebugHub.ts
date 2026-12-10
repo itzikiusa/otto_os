@@ -126,6 +126,9 @@ export class IdeDebugHub {
     await loadDebugEnvMod();
     this.apply(pick);
     for (const s of live) if (s !== pick) this.apply(s, { background: true });
+    // The shown one was applied first only to take the view: the chips keep start order.
+    const order = live.map((s) => s.id);
+    this.host.debugState.sessions = [...this.host.debugSessions].sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
   }
 
   /** Breakpoints are shared: every live session gets the list (the daemon sends each adapter its language's files). */

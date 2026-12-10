@@ -12,10 +12,25 @@
   import { ATTACH_ONLY_TITLE, UNITY_ATTACH_RUNNER, unityTargetLabel } from '../debug/ideUnityAttach';
   import { unityAttach } from '../debug/ideUnityState.svelte';
   import { ideLayout } from './ideLayout.svelte';
+  import { api } from '../../../lib/api/client';
+  import { ctxMenu } from '../../../lib/contextmenu.svelte';
+  import { stopChoices } from '../store/ideRunStop';
+  import type { IdeRunState } from '../store/ideTypes';
   import { bridgeEnvCache } from './networkBridgeGuard.svelte';
   import { formatBridgeToolbarLabel } from './networkBridgeModel';
 
   const IdeRunConfigPopoverLazy = lazyComponent(() => import('./IdeRunConfigPopover.svelte'));
+
+  // With several runs or debug sessions live, Stop lists them instead of picking the shown one.
+  async function stopClick(e: MouseEvent): Promise<void> {
+    const runs = await api.get<{ runs: IdeRunState[] }>(`/ide/runs?${ide.targetQuery()}`).then((r) => r.runs ?? [], () => []);
+    const choices = stopChoices(runs, ide.debugHub.items);
+    if (!choices) return void ide.stopActiveExecution();
+    ctxMenu.show(e, choices.map((c) => ({
+      label: c.label, icon: c.kind === 'debug' ? 'bug' : c.force ? 'zap' : 'stop',
+      action: () => void (c.kind === 'debug' ? ide.debugHub.stop(c.id) : ide.stopRun(c.id, c.force)),
+    })));
+  }
 
   let { compact = false }: { compact?: boolean } = $props();
 
@@ -142,7 +157,7 @@
       disabled={!isRunning && !isDebugging}
       aria-label={isKilling ? 'Kill active session now' : 'Stop active session (⌘F2)'}
       title={stopTitle}
-      onclick={() => void ide.stopActiveExecution()}
+      onclick={(e) => void stopClick(e)}
       data-testid="ide-stop-btn"
     >
       <Icon name={isKilling ? 'zap' : 'stop'} size={14} />
@@ -195,7 +210,7 @@
       class="icon-btn run-compact is-stop"
       data-keep
       aria-label={isKilling ? 'Kill now' : 'Stop'}
-      onclick={() => void ide.stopActiveExecution()}
+      onclick={(e) => void stopClick(e)}
       title={stopTitle}
       data-testid="ide-stop-btn"
     >
