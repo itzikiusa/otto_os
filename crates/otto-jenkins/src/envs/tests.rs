@@ -1182,9 +1182,7 @@ async fn a_long_source_fetch_does_not_hold_up_the_deploy_read() {
     let f = fixture();
     let reader = Reader::new(&f.data);
     // The source repository's writer is busy (its first history fetch)…
-    let _busy = git::repo_lock(&reader.repo_dir(&f.source))
-        .lock_owned()
-        .await;
+    let _busy = git::REPOS.lock(&reader.repo_dir(&f.source)).await;
     // …and the deploy repository is read meanwhile.
     let rows = tokio::time::timeout(
         Duration::from_secs(20),

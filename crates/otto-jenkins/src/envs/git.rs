@@ -15,7 +15,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -45,19 +44,12 @@ async fn writer(
     tokio::sync::OwnedMutexGuard<()>,
 ) {
     let shared = LOCK.read().await;
-    (shared, repo_lock(dir).lock_owned().await)
+    (shared, REPOS.lock(dir).await)
 }
 
-/// The writer lock of the cache repository at `dir`.
-pub(super) fn repo_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    static DIRS: std::sync::Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> =
-        std::sync::Mutex::new(BTreeMap::new());
-    DIRS.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(dir.into())
-        .or_default()
-        .clone()
-}
+/// The writer lock of each cache repository, by its git dir.
+pub(super) static REPOS: otto_core::keyed_lock::KeyedLocks<PathBuf> =
+    otto_core::keyed_lock::KeyedLocks::new();
 
 /// Reads one repository through the cache under `root`.
 pub struct Reader {
