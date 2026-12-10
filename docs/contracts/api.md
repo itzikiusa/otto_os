@@ -5042,6 +5042,20 @@ maps allows recovery from a missing or corrupt saved blob.
 | CP42 | PATCH /api/v1/mcp/auto-approve/{id} | mcp:admin + human credential | `{name?, enabled?, allow_irreversible?, note?}` | McpAutoApproveRule |
 | CP43 | DELETE /api/v1/mcp/auto-approve/{id} | mcp:admin + human credential | — | `204` (`404` unknown id) |
 
+**Auto-approve narrowing (`args_match`, migration 0268).** A per-tool rule may
+carry `args_match: { [argument]: string }`: it then covers only a call whose
+RESOLVED arguments (friendly references already turned into ids) carry each of
+those values, compared as strings — e.g. `otto.argocd_action` with
+`{ "connection_id": "<id>", "app": "shop", "action": "refresh" }`. Keys must be
+properties of the tool's input schema (400 otherwise); a category rule takes
+none (400). Set on create only (`POST`; delete and re-create to change it).
+Narrowed rules never count as the catalog's per-tool Auto-approve switch. The
+uniqueness of a rule includes `args_match`, so several narrowed rules can
+exist for one tool. Rule views carry `includes_production: boolean` for
+tools that act on a tagged connection (`argocd_action`): true unless
+`args_match.connection_id` names a connection whose `environment` is not
+`prod` — the settings show "includes production" on such a rule.
+
 **MCP profiles (CP44–CP48; CP24a, CP32).** Named variants of the Otto MCP connection, each exposing only a subset of the tools (`mcp_profiles`, migration 0194). `McpProfile = {id, name, description, all_tools, groups: string[], include_tools: string[], exclude_tools: string[], builtin, locked, is_default, created_by, created_at, updated_at}`. A profile's tools are its `groups` (ids from CP44's `groups`; membership is keyed by tool name in `otto_mcp::profiles::GROUPS` — every catalog tool, outward and session-native, belongs to exactly one group, test-enforced) plus `include_tools`, minus `exclude_tools`, or every tool minus `exclude_tools` when `all_tools`. Tool names are stored canonical: `otto.create_pr`, `otto_create_pr` and `create_pr` are one tool. Built-in presets (fixed ids, `builtin: true`): `full` (all tools, `locked` — never edited or deleted — and the initial default), `database`, `issues` (Jira + Confluence), `git` (Git & PRs + code review), `cloud` (AWS + Kubernetes); only `full` is locked. Exactly one profile is the default (partial unique index + a transactional switch). `McpToolFilter = {ids, label, profiles: [{id, name, all_tools, groups, include_tools, exclude_tools}]}` is the resolved UNION of several profiles (`label` joins the names with ` + `). **Where it applies:** an agent session stores its profile ids in `sessions.meta.mcp_profiles` (`string[]`, ≤16; absent/empty ⇒ the default — existing sessions included). The ids are captured at spawn into the `otto` MCP server's environment (`OTTO_MCP_PROFILES`; Codex: the creds file's `profiles`), so a change applies when the agent restarts; the session's `ottod mcp-tools` resolves them through CP24a (cached with the enable list) and LISTS only the allowed native, governed (`otto_*`), gateway (`mcp__*`) and UI tools, and refuses a call outside the set with a tool error naming the profile (audited as a failed call in `mcp_tool_calls`). `PATCH /sessions/{id}` with `meta.mcp_profiles` (`null` or ≤16 non-empty ids without `,`; otherwise `400`) is a person's call: the session's own agent credential gets `403`. External connections attach one profile with `ottod mcp-server --profile <id>[,<id>]` (or `OTTO_MCP_PROFILE`) or `POST /api/v1/mcp/http?profile=<id>`; without it they see every enabled tool, unchanged. **Governance:** a profile only NARROWS what a caller sees and may dispatch — it never grants: the per-token scope, the control-plane enable list, RBAC, personal-agent policy, approvals and auto-approve rules run exactly as before on every call it lets through. It is a tool-list narrowing, not a security boundary (the session's credential can still reach the daemon routes its owner may). Writes (CP45–CP48) need a **person's own credential** (an agent session's managed token, an internal/outward MCP token or a share token gets `403`) and are audited (`mcp.profile.create|update|delete|default`, detail = the profile).
 
 **Auto-approve rules (CP40–CP43; CP24/CP25).** A mutating (`DANGEROUS`) `otto.*` tool asks a human before each call by default. An **auto-approve rule** (`mcp_auto_approve_rules`, migration 0146) is the explicit, opt-in exception: `target_kind` `tool` (`target` = bare or `otto.`-prefixed mutating tool, stored bare) or `category` (`target` = a catalog category with ≥1 mutating tool, e.g. `Git`; covers tools added to it later), in `scope` `global` (no ids), `workspace` (`workspace_id` — matched against the call's resolved `workspace_id`, e.g. the repo's workspace for git tools, else the calling session's workspace) or `session` (`session_id` — matched against the calling credential's bound agent session; `ON DELETE CASCADE` with the session). `McpAutoApproveRule = {id, name, enabled, scope, workspace_id, session_id, target_kind, target, allow_irreversible, note, created_by, created_at, updated_at}`; GET/POST/PATCH responses add display labels `workspace_name?`, `session_title?` and `irreversible`. `McpAutoApproveRef = {id, name, scope, workspace_id, session_id, target_kind, target}`. `name` defaults to `"<target> — <scope>"`. **Guardrail:** the irreversible tier (`merge_pr`, `k8s_action`, `k8s_pod_http`, `produce_broker_message`, `aws_sqs_send`, `api_execute`, `api_run_automation`, `delete_scheduled_task`, `close_session`, `assistant_forget`, `query_db`) is never covered by a category rule (`allow_irreversible:true` on a category is a `400`), and a per-tool rule for one is a `400` unless `allow_irreversible:true` (the second explicit toggle; the flag is stored `false` for reversible tools). At call time (CP26/CP32), after the per-token scope, enable, reference resolution and pin gates, a call that would ask (DANGEROUS, no trusted token write grant, `mcp_require_approval_dangerous` on) is auto-approved when an enabled rule covers it — the most specific is recorded (session > workspace > global; tool > category). It executes with **no approval enqueued**, is audited in `mcp_call_log` with `decision:"auto_approved"` and `decision_reason:"auto-approved by policy '<name>' (<scope>, <target>[, irreversible allowed]) [rule <id>]"`, and the envelope adds `auto_approved_by: McpAutoApproveRef`. A rule lookup failure keeps the call gated. Every create/update/delete is recorded in the audit log (`mcp.auto_approve.create|update|delete`, detail = the rule). Writes (CP41–CP43, and CP25 with `approval_exempt_tools`) need a **person's own credential**: an agent session's managed token, an internal/outward MCP token or a share token gets `403` — an agent can never auto-approve its own calls.
@@ -6484,6 +6498,84 @@ Admin = the controller registry (person-only: an agent credential is refused,
 | GET /jenkins/image-digest?image=&registry= | ci:View | — | `JenkinsPinnedImage { image, digest, pinned }` — the digest the image's registry reports for its tag now (`registry`: the host a `docker.withRegistry` / `registryUrl` pulls it from; the lookup is then `<registry>/<image>`, and a value that is not a host is 400) (`HEAD /v2/<repository>/manifests/<tag>` with the OCI index / manifest-list media types, an anonymous `Bearer` token from the registry's challenge when it asks; a multi-arch image's digest is its index); `pinned` = `<image without tag>@sha256:…`, what the JX005 quick fix writes. otto-netguard `Strict`: public registries only (400 for a loopback / private / metadata address), no credentials sent (a private image is 502 with that reason), 404 for an unknown image or tag, 400 for a reference that already has a digest. Read-only |
 
 **MCP: Jenkins.** Six read-only tools (category "Jenkins"), each a self-call to its route above with that route's RBAC — no approval card, nothing writes: `otto.jenkins_list_controllers` (→ `GET /jenkins/controllers`), `otto.jenkins_list_jobs` (→ `job-list`), `otto.jenkins_get_build` (→ `build?job=&number=`), `otto.jenkins_lint` (→ `POST lint`) and `otto.jenkins_steps` (→ `steps`) are default-enabled; `otto.jenkins_build_log` (→ `log-slice`) is an opt-in read, off until an operator enables it — console content, like `otto.k8s_logs`. Controllers are global rows (`pin_global`), except `jenkins_lint`, whose `path` names a workspace file (a workspace-pinned token is held to its pin). There is no tool that starts, aborts, rebuilds or replays a build. Sessions get them through the governed bridge as `otto_jenkins_*`; review sessions do not list them.
+
+## Argo CD (`/argocd/*`)
+
+Argo CD servers Otto talks to over their REST API (`crates/otto-argocd`;
+design CI redesign §8, §10). A connection row holds the server URL, the
+environment tag, colour and the private-address opt-in; the **API token lives
+only in the Keychain** (`argocd-<id>`) and is never returned. The token is a
+local account's long-lived API key (`accounts.<name>: apiKey`, `argocd account
+generate-token`), not an SSO session; it is sent as `Authorization: Bearer`.
+Every request runs under otto-netguard exactly like Jenkins: public addresses
+only unless `allow_private` (cloud metadata and Otto's own port always
+refused), plain `http` only for loopback, redirects only within the server's
+origin, bodies capped (32 MiB). Auth is the `ci` feature: View = reads and the
+connection test, Edit = the actions, Admin = the connection registry
+(person-only, `RouteClass::Admin`). Every action route also **refuses an agent
+session's credential (403)**; an agent acts only through `otto.argocd_action`,
+whose call the control plane replays as the person once a person or an
+auto-approve rule approved it. Connection writes are audited as
+`argocd.connection_create` / `_update` / `_delete`, actions as
+`argocd.sync` / `argocd.refresh` / `argocd.rollback` / `argocd.stop` /
+`argocd.resource_action` (connection, app, every option sent).
+
+Upstream errors keep the Jenkins shape: `400` refused before sending, `404`
+the application (or resource) does not exist, `502` for everything else —
+Argo CD's 401 (token not accepted) and 403 (the account's RBAC refuses) are
+`502` with the next step in `message` (never Otto's own 401). An application
+in another namespace than Argo CD's control plane ("apps in any namespace") is
+addressed with `?app_namespace=` on every per-app route.
+
+| Method & path | Auth | Request | Response |
+|---|---|---|---|
+| GET /argocd/connections | ci:View | — | `ArgoCdConnection[]` (name-sorted) — `{ id, workspace_id?, name, url, has_token, environment: "dev"\|"staging"\|"prod", color?, allow_private, created_by?, created_at, updated_at }`; never the token |
+| POST /argocd/connections | ci:Admin | `CreateArgoCdConnectionReq { name, url, token, workspace_id?, environment?, color?, allow_private? }` | 201 `ArgoCdConnection` — `url` normalised (trailing `/`); 400 with the next step for a URL with credentials, a non-http(s) scheme, plain http to a non-loopback host, a private / loopback address without `allow_private`, or cloud metadata |
+| GET /argocd/connections/{id} | ci:View | — | `ArgoCdConnection` |
+| PATCH /argocd/connections/{id} | ci:Admin | partial `{ name?, url?, token?, workspace_id?, environment?, color?, allow_private? }` (`token` absent or empty keeps the stored one; `""` clears `color`) | `ArgoCdConnection` — a `url` on another origin needs `token` again (400 otherwise, nothing changes) |
+| DELETE /argocd/connections/{id} | ci:Admin | — | 204 — also deletes the Keychain item |
+| POST /argocd/connections/{id}/test | ci:View | — | `ArgoCdTestResp { ok, latency_ms, message, problem?, version?, username?, can_sync: "yes"\|"no"\|"unknown" }` — always 200; `GET /api/version`, `GET /api/v1/session/userinfo` (`loggedIn: false` = the token was not accepted, `problem: "auth"`) and `GET /api/v1/account/can-i/applications/sync/*`; `problem ∈ refused\|unreachable\|auth\|permission\|not_found\|redirected\|too_large\|upstream` |
+| GET /argocd/connections/{id}/apps?project=&q= | ci:View | — | `ArgoCdApp[]` (name-sorted) — `GET /api/v1/applications` (`projects=` when `project` is given; `q` = case-insensitive substring of the name, applied here), each mapped to only what a list shows: `{ name, app_namespace?, project, sync, health, health_message?, revision?, repo?, path?, chart?, target_revision?, images, destination: { server?, name?, namespace? }, auto_sync, operation?: { phase, message?, started_at?, finished_at? }, reconciled_at? }` — `sync` = `status.sync.status` (Synced, OutOfSync, Unknown), `health` = `status.health.status` (Healthy, Progressing, Degraded, Suspended, Missing, Unknown), `revision` = `status.sync.revision` (the first of `revisions` for a multi-source app), `repo`/`path`/`chart`/`target_revision` from `spec.source` (else the first of `spec.sources`), `images` = `status.summary.images`, `auto_sync` = `spec.syncPolicy.automated` present and not `enabled: false`, `operation` = `status.operationState` |
+| GET /argocd/connections/{id}/apps/{app} | ci:View | `?app_namespace=` | `ArgoCdAppDetail` = `ArgoCdApp` + `{ history: [{ id, revision, deployed_at?, deploy_started_at?, initiated_by?: { username?, automated }, source?: { repo?, path?, chart?, target_revision? } }] (newest first), conditions: [{ type, message, last_transition? }], resources: [{ group?, version, kind, namespace?, name, status?, health?, health_message?, hook, requires_pruning }], last_operation?: { phase, message?, started_at?, finished_at?, revision?, dry_run, prune, initiated_by?, results: [{ group?, kind, namespace?, name, status?, message?, hook_phase?, sync_phase? }] }, external_urls, sync_policy: { automated, prune, self_heal } }` |
+| GET /argocd/connections/{id}/apps/{app}/tree | ci:View | `?app_namespace=` | `ArgoCdTree { nodes: [{ uid, group?, version, kind, namespace?, name, parents: string[] (uids), health?: { status, message? }, images, info: [{ name, value }], created_at? }] }` — `resource-tree` without orphaned nodes. A Rollout's AnalysisRuns, Experiments and ReplicaSets are nodes like any other |
+| GET /argocd/connections/{id}/apps/{app}/events | ci:View | `?app_namespace=&resource_namespace=&resource_name=&resource_uid=` | `ArgoCdEvent[]` (newest first, ≤ 200) — `{ type, reason, message, count, first_seen?, last_seen?, object: { kind, name, namespace? }, source? }`; the application's own events, or one resource's with the `resource_*` filters |
+| GET /argocd/connections/{id}/apps/{app}/diff | ci:View | `?app_namespace=&modified_only=` | `ArgoCdDiffItem[]` (modified first, then by kind / name) — `managed-resources`: `{ group?, kind, namespace?, name, modified, hook, live?, desired? }` — `live` = `normalizedLiveState`, `desired` = `predictedLiveState` (else `targetState`), each the JSON text Argo CD returns (Secret data comes masked by Argo CD); absent = the object does not exist on that side |
+| GET /argocd/connections/{id}/apps/{app}/manifests | ci:View | `?app_namespace=&revision=` | `ArgoCdManifests { revision?, source_type?, manifests: string[] }` — the rendered desired manifests (JSON text each) at `revision` (default: the target revision) |
+| GET /argocd/connections/{id}/apps/{app}/logs | ci:View | `?app_namespace=&pod=&namespace=&container=&tail=&since_seconds=&previous=` | `ArgoCdLogs { lines: [{ pod?, time?, text }], truncated }` — one pod's log (`pods/{pod}/logs`, `follow=false`): the last `tail` lines (default 500, 1–5,000), each line redacted (`otto_core::redact::redact_data_text`). 400 without `pod` |
+| GET /argocd/connections/{id}/apps/{app}/rollouts | ci:View | `?app_namespace=` | `ArgoCdRollout[]` — every `argoproj.io/Rollout` node of the tree (≤ 20), read live (`GET …/resource`) with its actions (`GET …/resource/actions`): `{ namespace, name, health?, health_message?, strategy: "canary"\|"blue_green"\|"other", phase?, message?, paused, aborted, step?, steps?, stable_rs?, current_rs?, replicas?, ready?, updated?, available?, actions: [{ name, disabled }] }` — `paused` = `status.pauseConditions` non-empty or `spec.paused`, `aborted` = `status.abort`, `step` = `status.currentStepIndex`, `steps` = `spec.strategy.canary.steps` length. A Rollout whose read fails is listed with `message` saying why |
+| POST /argocd/connections/{id}/apps/{app}/sync | ci:Edit | `{ confirm_name, revision?, prune?, dry_run? }` (`?app_namespace=`) | `ArgoCdActionResult { message, app?: ArgoCdApp }` — `POST /api/v1/applications/{app}/sync { revision?, prune, dryRun }`. 400 unless `confirm_name` is the application's name (the UI sends it after its confirmation; on a prod connection the person types it); 403 for an agent session's credential, always; 409 when Argo CD says another operation is running |
+| POST /argocd/connections/{id}/apps/{app}/refresh | ci:Edit | `{ hard? }` (`?app_namespace=`) | `ArgoCdActionResult` — `GET /api/v1/applications/{app}?refresh=normal\|hard`; no `confirm_name` (it changes nothing in the cluster); 403 for an agent credential |
+| POST /argocd/connections/{id}/apps/{app}/rollback | ci:Edit | `{ confirm_name, id, prune?, dry_run? }` | `ArgoCdActionResult` — `POST …/rollback` to the history entry `id` (Argo CD refuses it while auto-sync is on: 409 with its reason); confirm and agent rules as sync |
+| POST /argocd/connections/{id}/apps/{app}/stop | ci:Edit | `{ confirm_name }` | `ArgoCdActionResult` — `DELETE …/operation` (terminate the running sync); 409 when none runs; confirm and agent rules as sync |
+| POST /argocd/connections/{id}/apps/{app}/resource-action | ci:Edit | `{ confirm_name, action, kind, name, namespace?, group?, version? }` | `ArgoCdActionResult` — runs an Argo CD resource action (`POST …/resource/actions/v2`, falling back to the deprecated v1 route on a server without v2). `action` is Argo CD's name: `restart`; for a Rollout also `resume` (= `kubectl argo rollouts promote`), `promote-full`, `abort`, `retry`, `pause`, `skip-current-step`; any other action the resource offers. `group`/`version` default from `kind` (Rollout → `argoproj.io/v1alpha1`; Deployment, StatefulSet, DaemonSet → `apps/v1`; else 400). Confirm and agent rules as sync |
+
+The page polls the application list and the open application only while it is
+visible (the Argo CD watch stream is not proxied).
+
+**MCP: Argo CD** (category "Argo CD"). Reads need no approval; the one action
+tool is approval-gated by default:
+
+- `otto.argocd_list_apps { connection_id?, project?, q? }` — without
+  `connection_id` the connections (`GET /argocd/connections`), with it the
+  applications. Default-enabled read.
+- `otto.argocd_get_app { connection_id, app, part?: "summary"|"tree"|"events"|"diff"|"rollouts", app_namespace? }` —
+  the route of that part (default `summary` = the detail). Default-enabled read.
+- `otto.argocd_action { connection_id, app, action, app_namespace?, revision?, prune?, dry_run?, id?, kind?, name?, namespace?, group?, version? }` —
+  `action` ∈ `sync` (revision, prune, dry_run) | `refresh` | `hard_refresh` |
+  `rollback` (id) | `stop_sync` | `restart` | `promote` (Argo CD `resume`) |
+  `promote_full` | `abort` | `retry` | `pause` | `resume` (kind defaults to
+  `Rollout`; `name` is the resource). DANGEROUS and IRREVERSIBLE (like
+  `k8s_action`): every call files an approval card unless an auto-approve
+  rule covers it — a per-tool rule with `allow_irreversible`, which
+  `args_match` can narrow to a connection, an application or an action. The
+  self-call fills `confirm_name` with the application: the approval (or the
+  rule) is the confirmation, and the approved call replays as the person
+  (`otto_mcp::outward::GOVERNED_AS_PERSON`), so the route's agent refusal
+  still holds for every ungoverned call.
+
+`connection_id` takes the connection's id or name (friendly reference
+`argocd_connection`; the sole connection when omitted from get_app / action).
+Sessions get the three tools through the governed bridge as `otto_argocd_*`.
 
 ## Resource access (connections, MCP, AWS, Kubernetes)
 
