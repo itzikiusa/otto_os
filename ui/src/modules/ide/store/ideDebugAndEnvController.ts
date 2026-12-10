@@ -615,7 +615,11 @@ export async function launchDebugSession(
   }
   const fallbackLang = host.activeTab?.language || 'go';
   const language = opts.language || languageFromRunner(cfg?.runner, fallbackLang);
-  const program = opts.launch?.program || cfg?.target_path || host.activePath || host.target.root;
+  // A configuration's target is relative to its own folder (`./cmd/orders` in an added
+  // project folder), the way its Run resolves it; the daemon reads relative to the root.
+  const rel = cfg?.target_path;
+  const cfgProgram = rel && cfg?.cwd && !/^[/~]/.test(rel) ? `${cfg.cwd.replace(/\/+$/, '')}/${rel.replace(/^\.(?:\/|$)/, '')}`.replace(/\/+$/, '') : rel;
+  const program = opts.launch?.program || cfgProgram || host.activePath || host.target.root;
   const persistedConfigId = cfg && !cfg.auto_detected && !cfg.id.startsWith('auto:') ? cfg.id : undefined;
   host.debugLoading = true;
   host.openBottomTab('debug');
