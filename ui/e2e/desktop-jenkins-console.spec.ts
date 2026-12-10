@@ -275,6 +275,48 @@ test('a reader sees no Build, on a prod controller', async ({ page }) => {
   await shot(page, 'desktop-dark-reader-prod');
 });
 
+test('an input step: a half-filled answer survives a reload, and Proceed reaches Jenkins', async ({ page }) => {
+  const job = 'acme/platform/deploy/web-declarative';
+  const { ctx, base } = api!;
+  const c = `${base}/api/v1/jenkins/controllers/${ids.builder}`;
+  const r = await ctx.post(`${c}/build`, { data: { job, confirm_name: job } });
+  test.skip(r.status() === 404, `the sandbox has no ${job} (an older casc)`);
+  expect(r.ok(), await r.text()).toBeTruthy();
+  const { queue_id } = (await r.json()) as { queue_id: number };
+  let n = 0;
+  await expect
+    .poll(async () => ((n = ((await (await ctx.get(`${c}/queue/${queue_id}`)).json()) as { build_number?: number }).build_number ?? 0)), { timeout: 90_000 })
+    .toBeGreaterThan(0);
+  await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.ci.connection', id), ids.builder);
+  await openPage(page, 'ci');
+  await page.getByTestId('jk-filter').fill('web-declarative');
+  await page.getByTestId(`jk-job-${job}`).locator('[data-side-row]').click();
+  await page.getByTestId('jk-filter').fill('');
+  await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', String(n), { timeout: 20_000 });
+  const banner = page.getByTestId('jk-input-banner');
+  await expect(banner).toContainText('Deploy web to staging?', { timeout: 60_000 });
+  const dlg = page.getByTestId('jk-input');
+  await banner.getByRole('button', { name: 'Answer…' }).click();
+  await dlg.getByRole('textbox', { name: /TAG/ }).fill(MARK);
+  await dlg.getByRole('combobox', { name: /SIZE/ }).selectOption('large');
+  // Leave and come back (a reload): the half-filled answer is kept.
+  await page.keyboard.press('Escape');
+  await page.reload();
+  await banner.getByRole('button', { name: 'Answer…' }).click();
+  await expect(dlg.getByRole('textbox', { name: /TAG/ })).toHaveValue(MARK);
+  await expect(dlg.getByRole('combobox', { name: /SIZE/ })).toHaveValue('large');
+  await expect(dlg).toContainText('input step. Your answer is sent to Jenkins as otto-builder');
+  await shot(page, 'desktop-light-input-step');
+  await page.getByTestId('jk-input-proceed').click();
+  await confirmDialog(page, 'Deploy?', 'Deploy');
+  await expect(banner).toBeHidden({ timeout: 30_000 });
+  // What Jenkins received, from the build's own log.
+  const auth = 'Basic ' + Buffer.from(`otto-builder:${sb!.env.OTTO_JS_BUILDER_TOKEN}`).toString('base64');
+  await expect
+    .poll(async () => (await fetch(`${sb!.url}/job/${job.split('/').join('/job/')}/${n}/consoleText`, { headers: { authorization: auth } })).text(), { timeout: 60_000 })
+    .toContain(`DEPLOYED TAG=${MARK} SIZE=large DRY=false`);
+});
+
 test('phone: the job list is the page, a job pushes its build', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript((id) => localStorage.setItem('otto.lastSelection.jenkins.controller', id), ids.builder);
