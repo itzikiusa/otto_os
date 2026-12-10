@@ -15,6 +15,9 @@
   import { toastError } from '../../lib/toastError';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { ciProviders, pickEntry, type CiEntry, type CiProvider } from './providers';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import { untrack } from 'svelte';
+  import { argoOpen } from './argocd/argoOpen.svelte';
 
   const consoles = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.console)]));
   const dialogs = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.dialog)]));
@@ -70,8 +73,23 @@
     if (hit) rememberSelection('ci.provider', hit.provider.id);
   }
 
-  // One provider today: Add connection opens its form (with the Provider field).
-  const add = () => (dialog = { provider: ciProviders[0], adding: true });
+  // Add connection asks which provider first (Jenkins or Argo CD), then opens
+  // that provider's form.
+  async function add(): Promise<void> {
+    const { value } = await confirmer.choose('Which kind of connection?', {
+      title: 'Add connection',
+      options: ciProviders.map((p) => ({ label: p.label, value: p.id, kind: 'normal' as const })),
+    });
+    const provider = ciProviders.find((p) => p.id === value);
+    if (provider) dialog = { provider, adding: true };
+  }
+
+  // "Open in Argo CD" from elsewhere on the page: switch to that connection
+  // (its console then takes the request).
+  $effect(() => {
+    const want = argoOpen.pending?.connection;
+    if (want && want !== sel?.connection.id && entries.some((e) => e.connection.id === want)) untrack(() => select(want));
+  });
   const manage = () => (dialog = { provider: sel?.provider ?? ciProviders[0], adding: false });
 
   function pick(e: MouseEvent): void {
@@ -81,7 +99,7 @@
       hint: provider.label,
       action: () => select(c.id),
     }));
-    if (canAdmin) items.push({ separator: true }, { label: 'Add connection…', icon: 'plus', action: add });
+    if (canAdmin) items.push({ separator: true }, { label: 'Add connection…', icon: 'plus', action: () => void add() });
     ctxMenu.show(e, items);
   }
 
@@ -123,9 +141,9 @@
           variant="page"
           icon="pipeline"
           title="No CI connection yet"
-          body={canAdmin ? 'Connect a CI server to see its jobs, builds and logs here. Otto supports Jenkins today.' : 'Ask an admin to connect a CI server.'}
+          body={canAdmin ? 'Connect a CI server to see its jobs, builds and logs here. Otto supports Jenkins and Argo CD.' : 'Ask an admin to connect a CI server.'}
           actionLabel={canAdmin ? 'Add connection' : undefined}
-          onaction={canAdmin ? add : undefined}
+          onaction={canAdmin ? () => void add() : undefined}
         />
       {:else}
         <LoadState variant="page" what="CI" loading={!EmptyState.error} error={EmptyState.error ?? ''} onretry={EmptyState.retry} />
