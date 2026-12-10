@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { lastFrame, lineSpans, stripAnsi } from '../src/modules/ci/jenkins/log/ansi.ts';
+import { lastFrame, lineSpans, markSpans, stripAnsi } from '../src/modules/ci/jenkins/log/ansi.ts';
 
 test('plain text is one span; URLs become links without their trailing punctuation', () => {
   assert.deepEqual(lineSpans('hello'), [{ text: 'hello', cls: undefined }]);
@@ -42,4 +42,16 @@ test('other escapes are dropped; a progress line keeps its last frame', () => {
   assert.equal(lastFrame('10%\r50%\r100%'), '100%');
   assert.equal(lastFrame('done\r'), 'done');
   assert.equal(lineSpans('a\rb').map((s) => s.text).join(''), 'b');
+});
+
+test('markSpans splits matches across styled spans, case-insensitive unless asked', () => {
+  const spans = lineSpans('\x1b[31mERR\x1b[0mOR: error');
+  const m = markSpans(spans, 'error', false);
+  assert.equal(m.map((s) => s.text).join(''), 'ERROR: error');
+  assert.deepEqual(m.filter((s) => s.mark).map((s) => [s.text, s.cls]), [['ERR', 'fg-red'], ['OR', undefined], ['error', undefined]]);
+  assert.deepEqual(markSpans(spans, 'error', true).filter((s) => s.mark).map((s) => s.text), ['error']);
+  assert.equal(markSpans(spans, 'zzz', false), spans);
+  assert.equal(markSpans(spans, '', false), spans);
+  const link = markSpans(lineSpans('go https://x.example.com/a now'), 'example', false);
+  assert.ok(link.some((s) => s.mark && s.href === 'https://x.example.com/a'));
 });

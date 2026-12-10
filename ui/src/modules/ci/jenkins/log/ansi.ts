@@ -8,6 +8,8 @@ export type AnsiColor = 'black' | 'red' | 'green' | 'yellow' | 'blue' | 'magenta
 
 export interface Span {
   text: string;
+  /** Inside a search match. */
+  mark?: boolean;
   /** Space-separated classes: `fg-red`, `bg-red`, `b`, `dim`, `i`, `u`. */
   cls?: string;
   href?: string;
@@ -128,5 +130,32 @@ export function lineSpans(line: string): Span[] {
     at = m.index + m[0].length;
   }
   if (at < text.length) linkify(text.slice(at), classes(sgr), out);
+  return out;
+}
+
+/** Split spans so each occurrence of `q` is its own span with `mark` (search highlight). */
+export function markSpans(spans: Span[], q: string, matchCase: boolean): Span[] {
+  if (!q) return spans;
+  const full = spans.map((s) => s.text).join('');
+  const hay = matchCase ? full : full.toLowerCase();
+  const needle = matchCase ? q : q.toLowerCase();
+  const ranges: [number, number][] = [];
+  for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + needle.length)) ranges.push([at, at + needle.length]);
+  if (!ranges.length) return spans;
+  const out: Span[] = [];
+  let pos = 0;
+  let r = 0;
+  for (const s of spans) {
+    const end = pos + s.text.length;
+    let cur = pos;
+    while (cur < end) {
+      while (r < ranges.length && ranges[r][1] <= cur) r++;
+      const inMark = r < ranges.length && ranges[r][0] <= cur;
+      const stop = Math.min(end, inMark ? ranges[r][1] : r < ranges.length ? ranges[r][0] : end);
+      out.push({ ...s, text: s.text.slice(cur - pos, stop - pos), ...(inMark ? { mark: true } : {}) });
+      cur = stop;
+    }
+    pos = end;
+  }
   return out;
 }

@@ -56,7 +56,11 @@ export type Row =
   | { t: 'more'; key: string; depth: number; line: number; stage: number; offset: number }
   /** A block whose body is loading. */
   | { t: 'wait'; key: string; depth: number; line: number; block: number }
-  | { t: 'body'; key: string; depth: number; line: number; block: number; body: BodyRow; fold?: { id: string; open: boolean } };
+  | { t: 'body'; key: string; depth: number; line: number; block: number; body: BodyRow; fold?: { id: string; open: boolean } }
+  /** Filter results: a hit's stage and block, kept for context… */
+  | { t: 'ctx'; key: string; depth: number; line: number; path: string; block?: JenkinsLogBlock }
+  /** …and the hit itself. */
+  | { t: 'hit'; key: string; depth: number; line: number; text: string; ts?: number };
 
 export interface FoldState {
   all: 'default' | 'open' | 'closed';
@@ -72,9 +76,11 @@ export interface StagePage {
 export interface LogData {
   outline: JenkinsLogOutline;
   /** A stage's loaded blocks, contiguous from the first. */
-  pages: Map<number, StagePage>;
+  pages: ReadonlyMap<number, StagePage>;
   /** A block's formatted body (blocks that need no formatting are not here). */
-  bodies: Map<number, BodyRow[]>;
+  bodies: ReadonlyMap<number, BodyRow[]>;
+  /** Oversized blocks formatted anyway. */
+  forced?: ReadonlySet<number>;
 }
 
 export interface RowOptions {
@@ -87,8 +93,8 @@ export const blockId = (id: number) => `b${id}`;
 
 /** Kinds whose body is just their lines: no `…/log/block` call. */
 const PLAIN = new Set(['plain', 'echo', 'step', 'marker', 'setup', 'sleep']);
-export function needsBody(b: JenkinsLogBlock): boolean {
-  return !PLAIN.has(b.kind) && !b.oversize;
+export function needsBody(b: JenkinsLogBlock, forced?: ReadonlySet<number>): boolean {
+  return !PLAIN.has(b.kind) && (!b.oversize || !!forced?.has(b.id));
 }
 
 /** §4.2: a finished, successful stage is closed; one that failed, runs or waits is open. */
@@ -158,7 +164,7 @@ function pushBlock(out: Row[], d: LogData, f: FoldState, b: JenkinsLogBlock, dep
   const open = isOpen(f, key, blockOpenByDefault(b));
   out.push({ t: 'block', key, depth, line: b.lines[0], block: b, open });
   if (!open) return;
-  if (!needsBody(b)) {
+  if (!needsBody(b, d.forced)) {
     for (let i = b.lines[0]; i < b.lines[1]; i++) out.push({ t: 'body', key: `l${i}`, depth: depth + 1, line: i, block: b.id, body: { r: 'line', line: i } });
     return;
   }
@@ -214,6 +220,33 @@ export function buildRows(d: LogData, f: FoldState, o: RowOptions): Row[] {
   }
   const out: Row[] = [];
   if (root) pushStageItems(out, d, f, o, root, children, 0);
+  return out;
+}
+
+/** "Build › Unit": a stage's path (the root has none). */
+export function stagePath(outline: JenkinsLogOutline, id: number): string {
+  const byId = new Map(outline.stages.map((s) => [s.id, s]));
+  return stageChain(outline, id)
+    .map((s) => byId.get(s)?.name ?? '')
+    .join(' › ');
+}
+
+/** The filter's rows: each hit under its stage and block header (once per run of hits). */
+export function buildFilterRows(
+  outline: JenkinsLogOutline,
+  f: { hits: { line: number; stage: number; block: number; text: string; ts?: number }[]; blocks: ReadonlyMap<number, JenkinsLogBlock>; next?: number },
+): Row[] {
+  const out: Row[] = [];
+  let at = '';
+  for (const h of f.hits) {
+    const here = `${h.stage}/${h.block}`;
+    if (here !== at) {
+      at = here;
+      out.push({ t: 'ctx', key: `c${h.line}`, depth: 0, line: h.line, path: stagePath(outline, h.stage), block: f.blocks.get(h.block) });
+    }
+    out.push({ t: 'hit', key: `h${h.line}`, depth: 1, line: h.line, text: h.text, ts: h.ts });
+  }
+  if (f.next !== undefined) out.push({ t: 'more', key: `f>${f.next}`, depth: 0, line: f.hits.at(-1)?.line ?? 0, stage: -1, offset: f.next });
   return out;
 }
 

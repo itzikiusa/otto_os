@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { JenkinsLogBlock, JenkinsLogOutline, JenkinsLogStage } from '../src/lib/api/types/jenkinsLog.ts';
 import {
   blockOpenByDefault,
+  buildFilterRows,
   buildRows,
   focusFold,
   foldAll,
@@ -10,7 +11,9 @@ import {
   revealFolds,
   rowForLine,
   siblingIds,
+  stagePath,
   stageOpenByDefault,
+  type BodyRow,
   type FoldState,
   type LogData,
   type StagePage,
@@ -24,7 +27,8 @@ const block = (id: number, st: number, kind: JenkinsLogBlock['kind'], lines: [nu
 });
 
 /** setup (root) · Build (ok: sh, json) · Test (failed: sh failed, nested "Unit" running) · post (root). */
-function fixture(): LogData {
+type Data = LogData & { pages: Map<number, StagePage>; bodies: Map<number, BodyRow[]>; forced?: Set<number> };
+function fixture(): Data {
   const outline: JenkinsLogOutline = {
     job: 'svc-gateway', number: 7, fetched: 100, lines: 100, more: false, complete: true, errors: 1, warnings: 0,
     first_error: { line: 45, stage: 2, block: 3 },
@@ -133,4 +137,34 @@ test('sub-folds in a body follow their own default and the person’s choice', (
   assert.deepEqual(k.filter((x) => x.startsWith('b3/p0.out.')), ['b3/p0.out.0', 'b3/p0.out.1']);
   // Expand all does not open sub-folds (they can be huge).
   assert.ok(!keys(d, foldAll(true)).some((x) => x.startsWith('b3/p0.out.')));
+});
+
+test('filter rows keep each run of hits under its stage path and block header; paging adds a "more" row', () => {
+  const d = fixture();
+  assert.equal(stagePath(d.outline, 3), 'Test › Unit');
+  assert.equal(stagePath(d.outline, 0), '');
+  const b3 = d.pages.get(2)!.list[0];
+  const rows = buildFilterRows(d.outline, {
+    hits: [
+      { line: 31, stage: 2, block: 3, text: 'ERROR a' },
+      { line: 33, stage: 2, block: 3, text: 'ERROR b' },
+      { line: 65, stage: 3, block: 6, text: 'ERROR c' },
+    ],
+    blocks: new Map([[3, b3]]),
+    next: 3,
+  });
+  assert.deepEqual(rows.map((r) => r.t), ['ctx', 'hit', 'hit', 'ctx', 'hit', 'more']);
+  assert.ok(rows[0].t === 'ctx' && rows[0].path === 'Test' && rows[0].block === b3);
+  assert.ok(rows[3].t === 'ctx' && rows[3].path === 'Test › Unit' && rows[3].block === undefined);
+  assert.equal(buildFilterRows(d.outline, { hits: [], blocks: new Map() }).length, 0);
+});
+
+test('an oversized block stays plain lines until "Format anyway"', () => {
+  const d = fixture();
+  const big = { ...d.pages.get(1)!.list[2], oversize: true };
+  d.pages.set(1, { list: [big], total: 1 });
+  const f = { all: 'default' as const, folds: { s1: true, b8: true } };
+  assert.ok(keys(d, f).includes('l22'));
+  d.forced = new Set([8]);
+  assert.ok(keys(d, f).includes('b8~'));
 });
