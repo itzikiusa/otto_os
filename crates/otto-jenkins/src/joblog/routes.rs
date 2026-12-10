@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use otto_core::redact::redact_data_text;
 use otto_core::{Error, Id};
@@ -48,6 +48,10 @@ pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
         .route("/jenkins/controllers/{id}/log/search", get(search))
         .route("/jenkins/controllers/{id}/log/filter", get(filter))
         .route("/jenkins/controllers/{id}/log/download", get(download))
+        .route(
+            "/jenkins/controllers/{id}/log/download/save",
+            post(download_save),
+        )
         .route(
             "/jenkins/controllers/{id}/log/agent-outline",
             get(agent_outline),
@@ -561,15 +565,38 @@ async fn download(
     Path(id): Path<Id>,
     Query(q): Query<FilterQ>,
 ) -> ApiResult<Response> {
+    let (name, body) = download_body(ctx.as_ref(), &id, &q).await?;
+    Ok(attachment(&name, body))
+}
+
+/// POST …/log/download/save — the same stream written into the person's
+/// Downloads folder (the desktop app's download; see `crate::save`).
+async fn download_save(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<FilterQ>,
+) -> ApiResult<Json<crate::save::Saved>> {
+    crate::save::person_only()?;
+    let dir = ctx
+        .downloads_dir()
+        .ok_or_else(|| Error::Invalid("Otto can't find your Downloads folder.".into()))?;
+    let (name, body) = download_body(ctx.as_ref(), &id, &q).await?;
+    Ok(Json(
+        crate::save::to_dir(&dir, &name, body.into_data_stream()).await?,
+    ))
+}
+
+/// The download's file name and its streamed body.
+async fn download_body(ctx: &dyn JenkinsCtx, id: &Id, q: &FilterQ) -> ApiResult<(String, Body)> {
     let flt = q.filter()?;
     let whole = flt.is_empty();
     if whole {
         // Not cached yet: straight from Jenkins.
-        let root = root(ctx.as_ref())?;
-        let entry = cache::entry(&root, &id, &q.job, q.number).await?;
+        let root = root(ctx)?;
+        let entry = cache::entry(&root, id, &q.job, q.number).await?;
         if !entry.lock().await.complete {
-            let ctl = controllers::get(&ctx.pool(), &id).await?;
-            let c = controllers::client_for(ctx.as_ref(), &ctl).await?;
+            let ctl = controllers::get(&ctx.pool(), id).await?;
+            let c = controllers::client_for(ctx, &ctl).await?;
             let resp = c
                 .get_stream(&format!(
                     "{}{}/consoleText",
@@ -577,13 +604,13 @@ async fn download(
                     q.number
                 ))
                 .await?;
-            return Ok(attachment(
-                &file_name(&q.job, q.number, None, false),
+            return Ok((
+                file_name(&q.job, q.number, None, false),
                 Body::from_stream(resp.bytes_stream()),
             ));
         }
     }
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
+    let s = snap(ctx, id, &q.job, q.number).await?;
     let stage_name = flt.stage.map(|st| {
         s.o.stages
             .get(st as usize)
@@ -610,7 +637,7 @@ async fn download(
         }
         read::scan_filter(&log, &o, &flt, |_, raw, _, _| send(raw) && send(b"\n"))
     });
-    Ok(attachment(&name, body))
+    Ok((name, body))
 }
 
 #[derive(Debug, Deserialize)]

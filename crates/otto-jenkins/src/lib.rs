@@ -27,6 +27,7 @@ pub mod reads;
 pub mod registry;
 pub mod replay;
 pub mod rules;
+pub mod save;
 pub mod steps;
 
 use std::sync::Arc;
@@ -48,6 +49,10 @@ pub trait JenkinsCtx: Send + Sync + 'static {
     /// Where the Jenkins log cache lives (`<data_dir>/jenkins-logs`).
     fn log_cache_root(&self) -> Option<std::path::PathBuf> {
         joblog::cache::default_root()
+    }
+    /// Where Save to Downloads writes (the person's `~/Downloads`).
+    fn downloads_dir(&self) -> Option<std::path::PathBuf> {
+        save::downloads_dir()
     }
 }
 

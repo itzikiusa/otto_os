@@ -87,6 +87,10 @@ pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
         .route("/jenkins/controllers/{id}/log", get(log))
         .route("/jenkins/controllers/{id}/stage-log", get(stage_log))
         .route("/jenkins/controllers/{id}/artifact", get(artifact))
+        .route(
+            "/jenkins/controllers/{id}/artifact/save",
+            post(artifact_save),
+        )
         .route("/jenkins/controllers/{id}/abort", post(abort))
         .route("/jenkins/controllers/{id}/rebuild", post(rebuild))
 }
@@ -756,6 +760,24 @@ async fn artifact(
         out.headers_mut().insert(header::CONTENT_LENGTH, len.into());
     }
     Ok(out)
+}
+
+/// POST …/artifact/save — the artefact written into the person's Downloads
+/// folder (the desktop app's download; see `crate::save`).
+async fn artifact_save(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<ArtifactQ>,
+) -> ApiResult<Json<crate::save::Saved>> {
+    crate::save::person_only()?;
+    let dir = ctx
+        .downloads_dir()
+        .ok_or_else(|| Error::Invalid("Otto can't find your Downloads folder.".into()))?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
+    let resp = builds::download_artifact(&c, &q.job, q.number, &q.path).await?;
+    Ok(Json(
+        crate::save::to_dir(&dir, &download_name(&q.path), resp.bytes_stream()).await?,
+    ))
 }
 
 /// POST …/build — start `job` (a multibranch project: scan it).
