@@ -633,12 +633,34 @@ async fn run_stop_and_run_config_delete_http_routes_work_end_to_end() {
     )
     .await;
     assert_eq!(st_stop, StatusCode::OK, "stop run failed: {stop_body}");
-    assert_eq!(stop_body["run"]["status"], "stopped");
+    // Stop asks (SIGTERM): the run says it is stopping until `sleep` has ended.
+    assert_eq!(stop_body["run"]["stopping"], true, "{stop_body}");
 
-    let (st_poll, poll_body) =
-        send_json(&app, Method::GET, &format!("/ide/runs/{run_id}"), None).await;
-    assert_eq!(st_poll, StatusCode::OK);
-    assert_eq!(poll_body["run"]["status"], "stopped");
+    // The Services list has it, under its configuration (`/ide/runs/events`'s
+    // neighbour `/ide/runs/{run_id}` still routes, see below).
+    let (st_runs, runs_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/ide/runs?kind=local&root={ws_enc}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_runs, StatusCode::OK, "list runs failed: {runs_body}");
+    assert_eq!(runs_body["runs"][0]["id"], run_id.as_str());
+    assert_eq!(runs_body["runs"][0]["config_id"], cfg_id.as_str());
+
+    let mut poll_body = serde_json::Value::Null;
+    for _ in 0..100 {
+        let (st_poll, body) =
+            send_json(&app, Method::GET, &format!("/ide/runs/{run_id}"), None).await;
+        assert_eq!(st_poll, StatusCode::OK);
+        poll_body = body;
+        if poll_body["run"]["status"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(poll_body["run"]["status"], "stopped", "{poll_body}");
 
     // 3. Delete the saved run config via `DELETE /ide/run-configs/{id}` and verify removal:
     let (st_del, del_body) = send_json(

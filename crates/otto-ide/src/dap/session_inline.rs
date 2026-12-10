@@ -623,6 +623,27 @@ pub(super) async fn stop_entry(entry: &SessionEntry) {
     entry.mark_terminated();
 }
 
+/// How long Kill waits for the adapter's `disconnect` before killing its processes.
+const KILL_DISCONNECT: Duration = Duration::from_millis(250);
+
+/// Kill (Stop pressed twice): no graceful `terminate`, a short `disconnect` that ends
+/// the debuggee, then the session's processes are killed. It never waits on the
+/// lifecycle lock: a boot in flight is cancelled, and a Stop already tearing the
+/// connection down ends it within its own bounded timeouts.
+pub(super) async fn kill_entry(entry: &SessionEntry) {
+    entry.bump_generation();
+    entry.targets.clear();
+    let conn = entry.conn.write().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(conn) = conn {
+        conn.wire.retire();
+        let args = json!({ "terminateDebuggee": !conn.attached });
+        let _ = tokio::time::timeout(KILL_DISCONNECT, conn.wire.request("disconnect", Some(args)))
+            .await;
+        conn.shutdown_immediately();
+    }
+    entry.mark_terminated();
+}
+
 /// Graceful `terminate`/`disconnect` allowed per session on daemon shutdown.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(1200);
 /// How long shutdown waits for a cancelled boot to let go of the session.

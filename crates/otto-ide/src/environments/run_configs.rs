@@ -484,7 +484,30 @@ impl EnvironmentManager {
             .ok_or_else(|| Error::NotFound(format!("IDE test history session '{session_id}'")))
     }
 
-    pub async fn stop_run_for_user(&self, user: &User, run_id: &str) -> Result<IdeRunState> {
+    /// The caller's runs of the project `project_key`, newest first, without output or
+    /// tests: the IDE's Services list.
+    pub fn list_runs_for_user(&self, user: &User, project_key: &str) -> Vec<IdeRunState> {
+        let mut runs: Vec<(u64, IdeRunState)> = self
+            .runs
+            .iter()
+            .filter(|e| can_access_run(e.value(), user))
+            .filter_map(|e| Some((e.value().seq, e.value().summary_in(project_key)?)))
+            .collect();
+        runs.sort_by_key(|r| std::cmp::Reverse(r.0));
+        runs.into_iter().map(|(_, r)| r).collect()
+    }
+
+    pub fn subscribe_run_changes(&self) -> broadcast::Receiver<()> {
+        self.run_changes.subscribe()
+    }
+
+    /// Stop a run: SIGTERM and a grace period, or `force` (or a second Stop) to kill it now.
+    pub async fn stop_run_for_user(
+        &self,
+        user: &User,
+        run_id: &str,
+        force: bool,
+    ) -> Result<IdeRunState> {
         let snap = {
             let entry = self
                 .runs
@@ -495,7 +518,7 @@ impl EnvironmentManager {
                     "cannot stop an IDE run owned by another user".into(),
                 ));
             }
-            entry.value().stop()
+            entry.value().stop(force)
         };
         evict_finished_runs(&self.runs);
         Ok(snap)
@@ -690,16 +713,15 @@ impl EnvironmentManager {
                     .get(otto_security::passive::CONFIG_KEY)
                     .map(|url| (req.target.project_key(), config_id.clone(), url.clone()))
             });
+        let mut state = RunStateInner::new(run_id.clone(), title, cfg.runner, started_at);
+        state.config_id = Some(cfg.id.clone()).filter(|id| !id.is_empty());
+        state.project_key = req.target.project_key();
+        state.changes = Some(self.run_changes.clone());
         let handle = Arc::new(ActiveRunHandle {
             seq,
             owner_user_id,
             security_audit,
-            state: Mutex::new(RunStateInner::new(
-                run_id.clone(),
-                title,
-                cfg.runner,
-                started_at,
-            )),
+            state: Mutex::new(state),
             stop_tx,
             events_tx,
         });
@@ -712,6 +734,7 @@ impl EnvironmentManager {
         );
         self.runs.insert(run_id, Arc::clone(&handle));
         evict_finished_runs(&self.runs);
+        let _ = self.run_changes.send(());
 
         let runs_clone = Arc::clone(&self.runs);
         let history = Arc::clone(&self.test_history);

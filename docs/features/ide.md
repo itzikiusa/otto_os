@@ -369,6 +369,32 @@ secret environment variable values stored in the macOS Keychain via
   `python`, `shell`, `compound`, `custom`), launched in the **Run** bottom dock
   (`POST /ide/runs`) with live output and structured test-result trees, or
   stopped via `POST /ide/runs/{run_id}/stop`.
+- **Stop, then Stop again to kill.** Stop sends SIGTERM to a local run's whole
+  process group and gives the program 30 s to shut down (a Go service can take
+  ~15 s to drain); meanwhile the run says **Stopping…** and the Stop button turns
+  into **Kill** (the Run panel, the toolbar and Services). A second press
+  (`?force=true`) SIGKILLs the whole group at once; nobody pressing it, the group
+  is killed when the 30 s end. **Restart** (the Run panel's Re-run on a live run)
+  stops, waits for the end and starts again; pressed while the old program is
+  still stopping it kills it now, then starts once. For a debug session the
+  second Stop is `kill`: no graceful `terminate`, a short `disconnect` that
+  ends the debuggee, then its processes are killed. A remote (SSH) run's `ssh`
+  is killed at the first Stop, as before.
+- **Services** (bottom dock, shown while the project has run configurations):
+  every run configuration of the open project (saved and detected), one row each
+  with its kind and state — Running, Debugging, Paused, Stopping…, Exited (code),
+  Stopped — and Run / Debug, or Stop / Restart while it runs. Several services
+  run at once. Live services sit in **Running** at the top, the rest
+  alphabetically (case-insensitive) in one group per project folder; a filter
+  matches the name, kind or folder. Clicking a service with a run shows its
+  output in the Run panel, a debugging one its debug session. ⋯ has **Save
+  configuration** for a detected one (it then stays in the list) and **Edit
+  configurations…**. Run states come from one `GET /ide/runs/events` stream
+  while the list is on screen (no polling). Filter, selection, scroll and
+  collapsed groups are kept per project (local storage, the 40 most recent
+  projects). On a phone each row has one action (Run, or Stop/Kill) plus ⋯.
+  Saved configurations live in the daemon's database per project
+  (`ide_run_configs`); nothing starts on its own.
 - Maven / Gradle runs read the JUnit XML reports the run wrote (`TEST-*.xml`
   under `**/target/surefire-reports` and `**/build/test-results/**`) for one row
   per test with its time and failure message, instead of the console's one row
@@ -1219,7 +1245,8 @@ Full schemas and route tables live in [`docs/contracts/api.md`](../contracts/api
   `POST /ide/environments/python-venv`, `POST /ide/run-configs`,
   `DELETE /ide/run-configs/{id}`.
 - Run & DAP Debugger: `POST /ide/runs`, `GET /ide/runs/{run_id}`,
-  `GET /ide/runs/{run_id}/events`, `POST /ide/runs/{run_id}/stop`,
+  `GET /ide/runs/{run_id}/events`, `POST /ide/runs/{run_id}/stop?force=`,
+  `GET /ide/runs`, `GET /ide/runs/events` (Services),
   `GET /ide/runs/{run_id}/coverage`, `GET /ide/runs/{run_id}/history`,
   `POST /ide/debug/sessions`,
   `GET /ide/debug/sessions`, `GET /ide/debug/sessions/{id}`,

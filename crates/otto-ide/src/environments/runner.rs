@@ -23,8 +23,8 @@ pub(super) use super::runner_cmd::{
 };
 use super::runner_parsers::{collect_junit_xml_results, IncrementalTestTracker};
 use super::runner_proc::{
-    cleanup_remaining_process_group, kill_child_process_group, run_remote_before_launch,
-    spawn_run_child, ChildProcessGroupGuard,
+    cleanup_remaining_process_group, run_remote_before_launch, spawn_run_child,
+    stop_child_process_group, ChildProcessGroupGuard, STOP_GRACE,
 };
 use super::runner_steps::{
     run_local_before_launch, unless_stopped, StepOutcome, BEFORE_LAUNCH_TIMEOUT,
@@ -77,6 +77,14 @@ pub(super) struct RunStateInner {
     last_delta_output_seq: u64,
     last_delta_tests_seq: u64,
     last_delta_tests_len: usize,
+    /// The configuration the run started from and its project: the Services list.
+    pub(super) config_id: Option<String>,
+    pub(super) project_key: String,
+    /// Stop sent SIGTERM; `kill_requested`: a second Stop (or a forced one) kills now.
+    stopping: bool,
+    pub(super) kill_requested: bool,
+    /// Wakes `GET /ide/runs/events` when the run starts stopping or ends.
+    pub(super) changes: Option<broadcast::Sender<()>>,
 }
 
 impl RunStateInner {
@@ -106,6 +114,17 @@ impl RunStateInner {
             last_delta_output_seq: 0,
             last_delta_tests_seq: 0,
             last_delta_tests_len: 0,
+            config_id: None,
+            project_key: String::new(),
+            stopping: false,
+            kill_requested: false,
+            changes: None,
+        }
+    }
+
+    fn notify_changed(&self) {
+        if let Some(tx) = &self.changes {
+            let _ = tx.send(());
         }
     }
 
@@ -194,6 +213,8 @@ impl RunStateInner {
                 None => self.parser.coverage_summary.clone(),
             },
             coverage_report: self.coverage.is_some(),
+            config_id: self.config_id.clone(),
+            stopping: self.stopping,
         }
     }
 
@@ -260,6 +281,8 @@ impl RunStateInner {
                 None => self.parser.coverage_summary.clone(),
             },
             coverage_report: self.coverage.is_some(),
+            config_id: self.config_id.clone(),
+            stopping: self.stopping,
         }
     }
 }
@@ -283,6 +306,16 @@ impl ActiveRunHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .to_snapshot(tail_lines)
+    }
+
+    /// The run as the Services list shows it (no output, no tests) if it belongs to
+    /// `project_key`.
+    pub(super) fn summary_in(&self, project_key: &str) -> Option<IdeRunState> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.project_key == project_key).then(|| IdeRunState {
+            tests: Vec::new(),
+            ..guard.to_snapshot(Some(0))
+        })
     }
 
     pub(super) fn run_id(&self) -> String {
@@ -337,14 +370,23 @@ impl ActiveRunHandle {
         (snap, rx)
     }
 
-    pub(super) fn stop(&self) -> IdeRunState {
-        let _ = self.stop_tx.send(true);
+    /// Stop: the program gets SIGTERM and [`STOP_GRACE`] to exit. `force`, or Stop
+    /// again while it is stopping, kills its process group at once.
+    pub(super) fn stop(&self, force: bool) -> IdeRunState {
         let (snap, delta_opt) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.status == IdeRunStatus::Running {
-                guard.status = IdeRunStatus::Stopped;
-                guard.push_line("[Stopped by user]".into());
+            if guard.status == IdeRunStatus::Running && !guard.kill_requested {
+                if force || guard.stopping {
+                    guard.kill_requested = true;
+                    guard.push_line("[Killed by user]".into());
+                } else {
+                    guard.push_line("[Stopping: Stop again to kill]".into());
+                }
+                guard.stopping = true;
+                guard.notify_changed();
             }
+            // Sent under the lock: the runner reads `kill_requested` when this wakes it.
+            let _ = self.stop_tx.send(true);
             let snap = guard.to_snapshot(None);
             let delta = (guard.delta_events_tx.receiver_count() > 0).then(|| {
                 (
@@ -630,7 +672,10 @@ pub(super) async fn execute_run_task(
             }
             _ = stop_rx.changed() => {
                 drop(ssh_stdin.take());
-                kill_child_process_group(&mut child, pid, is_local).await;
+                let h = Arc::clone(&handle);
+                let kill_now = move || h.state.lock().map(|g| g.kill_requested).unwrap_or(true);
+                stop_child_process_group(&mut child, pid, is_local, kill_now, &mut stop_rx, STOP_GRACE)
+                    .await;
                 pg_guard.disarmed = true;
                 None
             }
@@ -941,6 +986,8 @@ pub(super) fn finish_run(
         guard.exit_code = exit_code;
         guard.duration_ms = Some(elapsed.as_millis() as u64);
         guard.active_local_pid = None;
+        guard.stopping = false;
+        guard.notify_changed();
         guard.compact_on_finish();
         let full = (handle.events_tx.receiver_count() > 0).then(|| guard.to_snapshot(Some(500)));
         let delta = (guard.delta_events_tx.receiver_count() > 0).then(|| {

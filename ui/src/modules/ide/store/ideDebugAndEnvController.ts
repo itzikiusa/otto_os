@@ -18,7 +18,6 @@ import {
 import {
   attachDebugSessionStream,
   debugRevealTarget,
-  mergeRunStreamEvent,
   normalizeIncomingDebugSnapshot,
   refreshWatchValues,
   resetForNewDebugSession,
@@ -42,6 +41,8 @@ export {
 };
 import { liveDebugTwin } from '../debug/ideDebugSessions';
 import { toolOutdatedNotice, updateDelveAndRetry } from './ideToolchainJobs';
+import { followIdeRun } from './ideRunFollow';
+export { followIdeRun };
 export { createProjectPythonVenv, installToolchainJob, toolOutdatedNotice } from './ideToolchainJobs';
 import {
   collabGuestPost, defaultRunnerForLanguage, GUTTER_TARGET_ID, IdeCollabHttpError, ideTargetKey, streamIdeSse, type IdeBottomTab,
@@ -422,7 +423,7 @@ function resolveModuleSdkOverride(host: DebugAndEnvHost, candidatePath?: string 
 export async function launchIdeRun(
   host: DebugAndEnvHost,
   // `rerunFailedOf`: run only the tests that run failed.
-  opts: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean; confirmProdTargets?: boolean; rerunFailedOf?: string },
+  opts: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean; confirmProdTargets?: boolean; rerunFailedOf?: string; stayOnTab?: boolean },
   prevPoller: Poller | null,
   prevSseCtl: AbortController | null = null,
 ): Promise<{ poller: Poller | null; sseCtl: AbortController | null }> {
@@ -471,7 +472,7 @@ export async function launchIdeRun(
       }
     : undefined;
   try {
-    host.openBottomTab('run');
+    if (!opts.stayOnTab) host.openBottomTab('run');
     const resp = await api.post<{ run: IdeRunState }>('/ide/runs', {
       target: host.targetPayload,
       project_folders: host.projectRoots.map((r) => r.path),
@@ -487,7 +488,6 @@ export async function launchIdeRun(
       ...(opts.confirmProdTargets ? { confirm_prod_targets: true } : {}),
     });
     if (stale()) { prevPoller?.stop(); prevSseCtl?.abort(); return { poller: null, sseCtl: null }; }
-    host.activeRun = resp.run;
     rememberLaunchedConfig(host, rawId);
     host.recordRunLaunch?.(resp.run.id, {
       configId: cfgId,
@@ -496,52 +496,7 @@ export async function launchIdeRun(
       coverage: wantCoverage || undefined,
       cwd: selectedCfg?.cwd || rawAdhoc?.cwd || repoInfo.path || host.target.root,
     });
-    prevPoller?.stop();
-    prevSseCtl?.abort();
-    const sseCtl = new AbortController();
-    let sseActive = false;
-    let pollerRef: Poller | null = null;
-    const stopBoth = (): void => { sseCtl.abort(); pollerRef?.stop(); };
-    const applyRunState = (incoming: IdeRunState): void => {
-      if (stale()) { stopBoth(); return; }
-      const boundedOutput = incoming.output.length > 2000 ? incoming.output.slice(-2000) : incoming.output;
-      const liveRun: IdeRunState = boundedOutput === incoming.output ? incoming : { ...incoming, output: boundedOutput };
-      host.activeRun = liveRun;
-      if (liveRun.status !== 'running') {
-        const archived = liveRun.output.length > 200 ? { ...liveRun, output: liveRun.output.slice(-200) } : liveRun;
-        host.runsHistory = [archived, ...host.runsHistory.filter((x) => x.id !== archived.id)].slice(0, 8);
-        stopBoth();
-      }
-    };
-    void streamIdeSse(`/ide/runs/${encodeURIComponent(resp.run.id)}/events?deltas=true`, {}, sseCtl.signal, (raw) => {
-      if (stale()) { stopBoth(); return; }
-      try {
-        const nextSnap = mergeRunStreamEvent(host.activeRun, resp.run.id, JSON.parse(raw));
-        if (nextSnap) { sseActive = true; applyRunState(nextSnap); }
-      } catch { /* heartbeat */ }
-    }, () => { if (stale()) { stopBoth(); return; } sseActive = true; }).catch(() => {}).finally(() => { sseActive = false; });
-    pollerRef = pollWhileVisible(async (signal) => {
-      if (stale()) { stopBoth(); return; }
-      if (sseActive && host.activeRun?.status === 'running') return;
-      try {
-        const r = await api.bg.get<{ run: IdeRunState }>(`/ide/runs/${encodeURIComponent(resp.run.id)}`, signal);
-        if (stale()) { stopBoth(); return; }
-        applyRunState(r.run);
-      } catch (e) {
-        if (signal.aborted || stale()) { if (stale()) stopBoth(); return; }
-        if (e instanceof ApiError && e.status === 404) {
-          if (host.activeRun && host.activeRun.id === resp.run.id) {
-            const evicted: IdeRunState = { ...host.activeRun, status: 'failed' };
-            host.activeRun = evicted;
-            const archived = evicted.output.length > 200 ? { ...evicted, output: evicted.output.slice(-200) } : evicted;
-            host.runsHistory = [archived, ...host.runsHistory.filter((x) => x.id !== archived.id)].slice(0, 8);
-          }
-          toasts.error('Run ended unexpectedly', 'Run state is no longer available on the daemon.');
-          stopBoth();
-        }
-      }
-    }, { ms: 750, floorMs: 500, immediate: false });
-    return { poller: pollerRef, sseCtl };
+    return followIdeRun(host, resp.run, stale, prevPoller, prevSseCtl);
   } catch (e) {
     if (stale()) { prevPoller?.stop(); prevSseCtl?.abort(); return { poller: null, sseCtl: null }; }
     toastError('Couldn’t start run', e);
@@ -749,7 +704,7 @@ export async function sendDebugAction(
   session: IdeDebugSessionSnapshot | null = host.activeDebug, // the shown one unless the switcher names another
 ): Promise<void> {
   // While Apply code changes rebuilds, the bridge would run a step only after the build.
-  if (!session || (hotSwapRun.busy && action !== 'stop' && action !== 'restart')) return;
+  if (!session || (hotSwapRun.busy && action !== 'stop' && action !== 'kill' && action !== 'restart')) return;
   try {
     if (host.collabIsGuest && host.collabRoom && host.collabPeerId && host.collabPeerSecret) {
       const resp = await collabGuestPost<{ session: IdeDebugSessionSnapshot }>(

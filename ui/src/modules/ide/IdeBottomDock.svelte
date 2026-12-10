@@ -45,6 +45,7 @@
   const IdePythonConsoleLazy = lazyComponent(() => import('./console/IdePythonConsole.svelte'));
   const IdeSqlPanelLazy = lazyComponent(() => import('./sql/IdeSqlPanel.svelte'));
   const IdeMacroPanelLazy = lazyComponent(() => import('./rust/IdeMacroPanel.svelte'));
+  const IdeServicesPanelLazy = lazyComponent(() => import('./services/IdeServicesPanel.svelte'));
 
   interface Props {
     defaultHeight?: number;
@@ -171,6 +172,7 @@
   const allDockTabs = $derived<readonly TabItem<DockTab>[]>(ideDockOrder<TabItem<DockTab>>([
     { id: 'debug', label: 'Debug', icon: 'bug', count: debugCount, testid: 'ide-tab-debug' },
     { id: 'run', label: stack ? 'Run' : 'Run & tests', icon: 'play', count: runCount, testid: 'ide-tab-run' },
+    { id: 'services', label: 'Services', icon: 'server', testid: 'ide-tab-services' },
     {
       id: 'git',
       label: 'Git',
@@ -226,6 +228,7 @@
     if (id === 'find') return ideFindInPath.results.length > 0 || ideFindInPath.query.length > 0;
     if (id === 'dbwatch') return Boolean(ideDbWatch.watch || ideDbWatch.pendingTarget || ideDbWatch.prodWaiting);
     if (id === 'devices') return ideDevices.hasMobileContext;
+    if (id === 'services') return ide.runConfigs.length > 0;
     if (id === 'console' || id === 'sql' || id === 'macro') return false;
     return true;
   }
@@ -421,6 +424,8 @@
         <LazyMount lazy={IdePythonConsoleLazy} what="the Python console" variant="panel" />
       {:else if activeDockTab === 'sql'}
         <LazyMount lazy={IdeSqlPanelLazy} what="the SQL results" variant="panel" />
+      {:else if activeDockTab === 'services'}
+        <LazyMount lazy={IdeServicesPanelLazy} what="the services list" variant="panel" />
       {:else if activeDockTab === 'macro'}
         <LazyMount lazy={IdeMacroPanelLazy} what="the macro expansion" variant="panel" />
       {/if}

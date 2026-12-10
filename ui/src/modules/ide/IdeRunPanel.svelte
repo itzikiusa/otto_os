@@ -205,11 +205,13 @@
     return memo?.cwd ?? memo?.adhoc?.cwd ?? null;
   });
   const isRunning = $derived(!historySession && shownRun?.status === 'running');
+  /** Stop was pressed and the program is still ending: Stop / Restart kill now. */
+  const stoppingRun = $derived(isRunning && Boolean(shownRun?.stopping));
 
   const runBadge = $derived.by((): { label: string; tone: BadgeTone; live: boolean; dot: boolean } => {
     const src = historySession ?? shownRun;
     if (!src) return { label: 'Idle', tone: 'neutral', live: false, dot: false };
-    if (src.status === 'running') return { label: 'Running', tone: 'info', live: true, dot: true };
+    if (src.status === 'running') return stoppingRun ? { label: 'Stopping…', tone: 'warn', live: true, dot: true } : { label: 'Running', tone: 'info', live: true, dot: true };
     if (src.status === 'passed') return { label: 'Passed', tone: 'ok', live: false, dot: true };
     if (src.status === 'failed') {
       const reason = historySession ? '' : failedReason(shownRun!);
@@ -584,8 +586,8 @@
       {#if tests.length > 0}
         <button type="button" class="run-pane-toggle" class:is-on={showTestsPane} aria-pressed={showTestsPane} title={showTestsPane ? 'Hide test tree column' : 'Show test tree column'} onclick={() => (showTestsPane = !showTestsPane)}>Tests ({tests.length})</button>
       {/if}
-      <button type="button" class="btn small run-compact-btn" disabled={!ide.hasTarget || isRunning} title={!ide.hasTarget ? 'Select a workspace target to run' : isRunning ? 'A run is currently in progress' : 'Re-run'} onclick={() => void ide.rerunRun(shownRun.id)} data-testid="ide-run-rerun"><Icon name="refresh" size={12} /><span>Re-run</span></button>
-      <button type="button" class="icon-btn" aria-label="Stop run" title="Stop run" disabled={!isRunning} onclick={() => void ide.stopRun(shownRun.id)}><Icon name="stop" size={13} /></button>
+      <button type="button" class="btn small run-compact-btn" disabled={!ide.hasTarget} title={!ide.hasTarget ? 'Select a workspace target to run' : stoppingRun ? 'Kill it now and run again' : isRunning ? 'Stop, then run again (press again to kill)' : 'Re-run'} onclick={() => void ide.restartRun(shownRun.id)} data-testid="ide-run-rerun"><Icon name="refresh" size={12} /><span>{stoppingRun ? 'Kill & restart' : isRunning ? 'Restart' : 'Re-run'}</span></button>
+      <button type="button" class="icon-btn" class:run-kill={stoppingRun} aria-label={stoppingRun ? 'Kill run now' : 'Stop run'} title={stoppingRun ? 'Still stopping: kill it now' : 'Stop run (press again to kill)'} disabled={!isRunning} onclick={() => void ide.stopRun(shownRun.id, stoppingRun)} data-testid="ide-run-stop"><Icon name={stoppingRun ? 'zap' : 'stop'} size={13} /></button>
     </header>
 
     {#if detectedServers.length > 0}
@@ -762,6 +764,7 @@
   .run-pane-toggle:hover { background: var(--hover); color: var(--text); }
   .run-pane-toggle.is-on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); }
   .run-compact-btn { block-size: 22px; padding-block: 0; flex-shrink: 0; }
+  .run-kill { color: var(--danger); background: var(--danger-soft); }
   .run-devsrv-bar {
     display: flex; align-items: center; gap: 6px; padding-block: 4px; padding-inline: 8px;
     border-block-end: 1px solid var(--border); background: var(--surface-2); flex-shrink: 0;

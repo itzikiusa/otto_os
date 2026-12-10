@@ -460,6 +460,8 @@ fn finished(id: &str, title: &str, tests: usize) -> IdeRunState {
         coverage_pct: None,
         coverage_summary: None,
         coverage_report: false,
+        config_id: None,
+        stopping: false,
     }
 }
 

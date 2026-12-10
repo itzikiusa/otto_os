@@ -23,6 +23,9 @@
   let triggerEl = $state<HTMLButtonElement | undefined>(undefined);
 
   const isRunning = $derived(ide.activeRun?.status === 'running');
+  /** Stop was pressed and the run or debug session is still ending: Stop again kills it. */
+  const isKilling = $derived((isRunning && Boolean(ide.activeRun?.stopping)) || ide.debugStopping);
+  const stopTitle = $derived(isKilling ? 'Still stopping: kill it now' : 'Stop active session (⌘F2; press again to kill)');
   const isDebugging = $derived(
     Boolean(ide.activeDebug && ide.activeDebug.state !== 'terminated' && ide.activeDebug.state !== 'error'),
   );
@@ -137,12 +140,12 @@
       class="icon-btn run-stop-btn"
       class:is-live={isRunning || isDebugging}
       disabled={!isRunning && !isDebugging}
-      aria-label="Stop active session (⌘F2)"
-      title="Stop active session (⌘F2)"
+      aria-label={isKilling ? 'Kill active session now' : 'Stop active session (⌘F2)'}
+      title={stopTitle}
       onclick={() => void ide.stopActiveExecution()}
       data-testid="ide-stop-btn"
     >
-      <Icon name="stop" size={14} />
+      <Icon name={isKilling ? 'zap' : 'stop'} size={14} />
     </button>
 
     {#if !narrowWorkbench}
@@ -191,12 +194,12 @@
       type="button"
       class="icon-btn run-compact is-stop"
       data-keep
-      aria-label="Stop"
+      aria-label={isKilling ? 'Kill now' : 'Stop'}
       onclick={() => void ide.stopActiveExecution()}
-      title="Stop active session"
+      title={stopTitle}
       data-testid="ide-stop-btn"
     >
-      <Icon name="stop" size={16} />
+      <Icon name={isKilling ? 'zap' : 'stop'} size={16} />
     </button>
   {:else}
     <button

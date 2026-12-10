@@ -23,7 +23,7 @@ pub(super) use super::session_entry::{
 };
 pub use super::session_inline::compute_inline_values;
 pub(super) use super::session_inline::mark_resumed;
-use super::session_inline::{build_session_title, shutdown_entry, stop_entry};
+use super::session_inline::{build_session_title, kill_entry, shutdown_entry, stop_entry};
 use super::session_inspect::{
     select_frame_and_refresh, sync_all_breakpoints, sync_breakpoints_everywhere,
 };
@@ -787,6 +787,11 @@ impl DapManager {
                 evict_terminated_sessions(&self.sessions);
                 return Ok(entry.read_snapshot());
             }
+            IdeDebugAction::Kill => {
+                kill_entry(&entry).await;
+                evict_terminated_sessions(&self.sessions);
+                return Ok(entry.read_snapshot());
+            }
             IdeDebugAction::Restart => return self.restart_entry(&entry).await,
             IdeDebugAction::SkipStep => {
                 if !skip_step(&self.sessions, &entry).await {
@@ -850,6 +855,7 @@ impl DapManager {
             IdeDebugAction::SelectFrame
             | IdeDebugAction::Restart
             | IdeDebugAction::Stop
+            | IdeDebugAction::Kill
             | IdeDebugAction::SkipStep
             | IdeDebugAction::HotSwap => {}
         }

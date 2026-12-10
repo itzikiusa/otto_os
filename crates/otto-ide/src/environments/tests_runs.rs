@@ -343,7 +343,7 @@ async fn stopping_run_kills_entire_unix_process_group_leaving_zero_orphans() {
         .parse()
         .unwrap();
 
-    handle.stop();
+    handle.stop(false);
     task.await.unwrap();
 
     let alive = Command::new("/bin/kill")
@@ -663,10 +663,10 @@ fn a_tests_folder_without_python_gets_no_pytest_config() {
 }
 
 #[cfg(unix)]
-type RunMap = Arc<DashMap<String, Arc<ActiveRunHandle>>>;
+pub(super) type RunMap = Arc<DashMap<String, Arc<ActiveRunHandle>>>;
 
 #[cfg(unix)]
-fn local_run_handle(id: &str) -> (RunMap, Arc<ActiveRunHandle>, watch::Receiver<bool>) {
+pub(super) fn local_run_handle(id: &str) -> (RunMap, Arc<ActiveRunHandle>, watch::Receiver<bool>) {
     let runs: RunMap = Arc::new(DashMap::new());
     let (stop_tx, stop_rx) = watch::channel(false);
     let (events_tx, _) = broadcast::channel(32);
@@ -688,7 +688,7 @@ fn local_run_handle(id: &str) -> (RunMap, Arc<ActiveRunHandle>, watch::Receiver<
 }
 
 #[cfg(unix)]
-fn sh_run_config(script: &str, before_launch: Option<String>) -> IdeRunConfig {
+pub(super) fn sh_run_config(script: &str, before_launch: Option<String>) -> IdeRunConfig {
     IdeRunConfig {
         id: "rc_sh".into(),
         name: "sh".into(),
@@ -701,7 +701,7 @@ fn sh_run_config(script: &str, before_launch: Option<String>) -> IdeRunConfig {
 }
 
 #[cfg(unix)]
-async fn pid_alive(pid: u32) -> bool {
+pub(super) async fn pid_alive(pid: u32) -> bool {
     Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
         .stderr(std::process::Stdio::null())
@@ -787,7 +787,7 @@ async fn stop_during_before_launch_kills_the_hook_group_and_skips_the_program() 
     }
     let hook_pid = hook_pid.expect("before_launch never started");
 
-    handle.stop();
+    handle.stop(false);
     tokio::time::timeout(Duration::from_secs(2), task)
         .await
         .expect("run task kept waiting on the hook after Stop")
