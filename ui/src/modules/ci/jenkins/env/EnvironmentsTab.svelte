@@ -3,7 +3,8 @@
   // the version git says it should run (the head of its branch + path in the
   // deploy repository), the build inside that version, when it changed, the
   // branch and path (a link on GitHub / GitLab / Bitbucket), the head commit,
-  // and a Live column only when an Argo CD provider is passed in. Pick two
+  // and a Live column when Argo CD knows a row's application (argoLinks.ts,
+  // loaded only when a row names one; a `live` prop overrides). Pick two
   // rows to compare them; the source repository's releases sit below. Read
   // only when the tab opens (a read under a minute old is reused) or on
   // Refresh. Kept per connection + job (envState): the two rows compared,
@@ -49,6 +50,17 @@
   const presetName = $derived(cfg?.presets?.name || 'presets');
   const ownEnvs = $derived(!!cfg?.links[job]?.environments);
   const pair = $derived(picked.length === 2 && data ? picked : null);
+
+  let argoLive = $state<EnvLiveProvider | undefined>();
+  const liveOf = $derived(live ?? argoLive);
+  $effect(() => {
+    const rows = data?.rows;
+    if (live || !rows?.some((r) => r.argocd_app)) return;
+    void import('../../argocd/argoLinks')
+      .then((m) => m.argoEnvLive(rows))
+      .then((f) => (argoLive = rows.some((r) => f(r)) ? f : undefined), () => {});
+  });
+  const openArgo = (app: string) => void import('../../argocd/argoLinks').then((m) => m.openInArgoCd(app));
 
   function pick(name: string): void {
     picked = togglePick(picked, name);
@@ -97,7 +109,7 @@
           <span class="dim">{picked.length === 2 ? '' : 'Pick two to compare'}</span>
         </div>
       {/if}
-      <div class="table" class:phone={viewport.isPhone} class:with-live={!!live} role="table" aria-label="Environments">
+      <div class="table" class:phone={viewport.isPhone} class:with-live={!!liveOf} role="table" aria-label="Environments">
         {#if !viewport.isPhone}
           <div class="erow head" role="row">
             <span role="columnheader"><span class="sr-only">Compare</span></span>
@@ -107,12 +119,12 @@
             <span role="columnheader">Changed</span>
             <span role="columnheader">Branch · path</span>
             <span role="columnheader">Commit</span>
-            {#if live}<span role="columnheader">Live (Argo CD)</span>{/if}
+            {#if liveOf}<span role="columnheader">Live (Argo CD)</span>{/if}
           </div>
         {/if}
         {#each data.rows as r (r.name)}
           {@const on = picked.includes(r.name)}
-          {@const state = live?.(r)}
+          {@const state = liveOf?.(r)}
           <div class="erow" class:on role="row" data-env={r.name}>
             <span role="cell">
               <button type="button" class="pick" aria-pressed={on} aria-label="Compare {r.name}" title="Compare {r.name}" onclick={() => pick(r.name)}>
@@ -135,8 +147,13 @@
               {:else}<span title={locationText(r)}>{locationText(r)}</span>{/if}
             </span>
             <span role="cell" class="mono dim" title={r.commit?.subject}>{shortSha(r.commit?.sha)}</span>
-            {#if live}
-              <span role="cell">{#if state}<Badge tone={state.tone} label={state.label} />{/if}</span>
+            {#if liveOf}
+              <span role="cell">
+                {#if state && r.argocd_app && !live}
+                  {@const app = r.argocd_app}
+                  <button type="button" class="linkish" title="Open {app} in Argo CD" onclick={() => openArgo(app)}><Badge tone={state.tone} label={state.label} /></button>
+                {:else if state}<Badge tone={state.tone} label={state.label} />{/if}
+              </span>
             {/if}
           </div>
         {/each}
