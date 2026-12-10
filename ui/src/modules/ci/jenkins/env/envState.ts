@@ -3,6 +3,7 @@
 // the tab's scroll), per connection + job and per window. In memory for an
 // instant return, saved to localStorage (debounced) for a reload or restart;
 // entries untouched for 30 days are dropped.
+import type { JenkinsEnvironments } from '../../../../lib/api/types';
 import { lsGet, lsSet } from '../../../../lib/storage';
 import { winKey } from '../../../../lib/win';
 
@@ -59,6 +60,37 @@ export function setEnvViewState(controller: string, job: string, patch: Partial<
   loaded().set(keyOf(controller, job), next);
   timer ??= setTimeout(flushEnvViewState, SAVE_MS);
   return next;
+}
+
+// The last environments read per connection + job, shared by the windows, so
+// the tab opens on it at once after a reload or restart while a new read runs.
+// The newest MAX_READS are kept, none older than MAX_AGE_MS.
+const READS = 'otto.ci.jenkins.env.reads.v1';
+export const MAX_READS = 20;
+type Reads = Record<string, JenkinsEnvironments>;
+
+function readsOnDisk(): Reads {
+  try {
+    const cutoff = Date.now() - MAX_AGE_MS;
+    const raw = JSON.parse(lsGet(READS) ?? '{}') as Reads;
+    return Object.fromEntries(Object.entries(raw).filter(([, r]) => Date.parse(r?.read_at) >= cutoff));
+  } catch {
+    return {};
+  }
+}
+function saveReads(all: Reads): void {
+  const newest = Object.entries(all).sort(([, a], [, b]) => Date.parse(b.read_at) - Date.parse(a.read_at));
+  lsSet(READS, JSON.stringify(Object.fromEntries(newest.slice(0, MAX_READS))));
+}
+export function lastEnvRead(controller: string, job: string): JenkinsEnvironments | null {
+  return readsOnDisk()[keyOf(controller, job)] ?? null;
+}
+export function keepEnvRead(controller: string, job: string, read: JenkinsEnvironments): void {
+  saveReads({ ...readsOnDisk(), [keyOf(controller, job)]: read });
+}
+/** A link or presets change: the connection's kept reads are stale. */
+export function dropEnvReads(controller: string): void {
+  saveReads(Object.fromEntries(Object.entries(readsOnDisk()).filter(([k]) => !k.startsWith(`${controller}\n`))));
 }
 
 /** Tap a row to compare: toggles it; a third pick drops the oldest. */
