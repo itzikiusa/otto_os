@@ -16,9 +16,12 @@ export class JenkinsTreeStore {
   readonly folderLoading = new SvelteSet<string>();
   folderErrors = $state<Record<string, string>>({});
   private seq = 0;
+  /** The whole tree (4 levels) was read for the filter on this controller. */
+  deep = false;
 
   reset(): void {
     this.seq++;
+    this.deep = false;
     this.tree = [];
     this.loading = true;
     this.error = '';
@@ -37,11 +40,11 @@ export class JenkinsTreeStore {
     this.folderErrors = next;
   }
 
-  async load(ctrlId: string, isCurrent: () => boolean): Promise<PagedJenkinsJob[] | null> {
+  async load(ctrlId: string, isCurrent: () => boolean, depth?: number): Promise<PagedJenkinsJob[] | null> {
     const my = ++this.seq;
     this.loading = this.tree.length === 0;
     try {
-      const page = await jenkinsExtApi.jobsPage(ctrlId);
+      const page = await jenkinsExtApi.jobsPage(ctrlId, depth ? { depth } : undefined);
       if (my !== this.seq || !isCurrent()) return null;
       const merged = keepLoaded(page.jobs, this.tree);
       if (page.has_more && this.tree.length > merged.length) {

@@ -8,7 +8,7 @@ import { loadSource } from './sourceHarness.ts';
 type Job = { full_name: string; name: string; kind: string; children?: Job[] };
 
 function setup() {
-  const reads: Array<{ folder?: string }> = [];
+  const reads: Array<{ folder?: string; depth?: number }> = [];
   const pages: Record<string, Job[]> = {
     '': [{ full_name: 'acme', name: 'acme', kind: 'folder', children: [
       { full_name: 'acme/fleet', name: 'fleet', kind: 'folder' },
@@ -26,7 +26,7 @@ function setup() {
     return null;
   };
   const { JenkinsTreeStore } = loadSource(new URL('../src/modules/ci/jenkins/jenkinsTreeStore.svelte.ts', import.meta.url), {
-    './jenkinsExtApi': { jenkinsExtApi: { jobsPage: async (_c: string, o: { folder?: string } = {}) => { reads.push(o); return { jobs: structuredClone(pages[o.folder ?? '']), has_more: false }; } } },
+    './jenkinsExtApi': { jenkinsExtApi: { jobsPage: async (_c: string, o: { folder?: string; depth?: number } = {}) => { reads.push(o); return { jobs: structuredClone(pages[o.folder ?? '']), has_more: false }; } } },
     './jenkinsModel': { findJob, isContainer: (j: Job) => j.kind === 'folder', keepLoaded: (jobs: Job[]) => jobs },
   });
   return { store: new JenkinsTreeStore(), reads, findJob };
@@ -52,4 +52,15 @@ test('closed folders and loaded ones are not read', async () => {
   await store.load('c1', () => true);
   await settle();
   assert.deepEqual(reads.map((r) => r.folder), [undefined]);
+});
+
+test('the filter reads four levels deep; a controller switch allows it again', async () => {
+  const { store, reads } = setup();
+  await store.load('c1', () => true, 4);
+  assert.equal(reads[0].depth, 4);
+  await store.load('c1', () => true);
+  assert.equal(reads[1].depth, undefined, 'the usual read stays shallow');
+  store.deep = true;
+  store.reset();
+  assert.equal(store.deep, false);
 });
