@@ -5,7 +5,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 /** The module runs in its own realm: compare plain copies. */
-const eq = (actual: unknown, expected: unknown, msg?: string) => assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected, msg);
+const eq = (actual: unknown, expected: unknown, msg?: string): void => {
+  const plain: unknown = JSON.parse(JSON.stringify(actual));
+  if (msg === undefined) assert.deepEqual(plain, expected);
+  else assert.deepEqual(plain, expected, msg);
+};
 import { deferred, loadSource } from './sourceHarness.ts';
 
 class ApiError extends Error {
