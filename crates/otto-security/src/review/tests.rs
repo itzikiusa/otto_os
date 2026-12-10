@@ -8,7 +8,7 @@ use otto_core::secrets::SecretStore;
 use otto_core::Error;
 use otto_state::DbPool;
 
-use super::fixture::{Fixture, ALICE, BOB, CBO_TOKEN};
+use super::fixture::{Fixture, ALICE, BOB, PARTNER_TOKEN};
 use super::profiles::{
     self, Extract, Inject, InjectAs, Kind, LoginSpec, ProfileSpec, Role, Secret, Source,
 };
@@ -404,7 +404,7 @@ async fn confirming_binds_a_fresh_resolve_and_a_scope_edit_clears_it() {
             .is_some(),
         "a rate edit keeps it"
     );
-    spec.base_url = e.fixture.cbo_url();
+    spec.base_url = e.fixture.partner_url();
     assert!(
         targets::update(&e.pool, &api.id, spec)
             .await
@@ -748,8 +748,8 @@ async fn credentials_never_reach_the_log_a_response_or_tracing() {
         .clone();
     let e = env().await;
     let api = e.target("api", &e.fixture.api_url(), |_| {}).await;
-    let cbo = e
-        .target("cbo", &e.fixture.cbo_url(), |s| {
+    let partner = e
+        .target("partner", &e.fixture.partner_url(), |s| {
             s.expected = vec![targets::Expected {
                 method: "HEAD".into(),
                 status: 405,
@@ -764,17 +764,17 @@ async fn credentials_never_reach_the_log_a_response_or_tracing() {
         kind: Kind::Static,
         inject: Inject {
             as_: InjectAs::Header,
-            name: "jwt-auth".into(),
+            name: "x-partner-key".into(),
         },
         ..ProfileSpec::default()
     };
     profiles::create(
         &e.pool,
         &e.secrets,
-        &cbo.id,
+        &partner.id,
         ops,
         Secret::Static {
-            value: CBO_TOKEN.into(),
+            value: PARTNER_TOKEN.into(),
         },
     )
     .await
@@ -795,8 +795,16 @@ async fn credentials_never_reach_the_log_a_response_or_tracing() {
             .await
             .unwrap(),
     );
-    outcomes.push(e.send(&cbo, Some("ops"), "GET", "/v1/me").await.unwrap());
-    outcomes.push(e.send(&cbo, Some("ops"), "HEAD", "/v1/me").await.unwrap());
+    outcomes.push(
+        e.send(&partner, Some("ops"), "GET", "/v1/me")
+            .await
+            .unwrap(),
+    );
+    outcomes.push(
+        e.send(&partner, Some("ops"), "HEAD", "/v1/me")
+            .await
+            .unwrap(),
+    );
     let statuses: Vec<u16> = outcomes.iter().map(|o| o.status).collect();
     assert_eq!(statuses, [200, 200, 200, 200, 405]);
     assert!(
@@ -829,7 +837,7 @@ async fn credentials_never_reach_the_log_a_response_or_tracing() {
         ("tracing", traced.lock().unwrap().clone()),
         ("profile rows", format!("{rows:?}")),
     ];
-    let secrets = [ALICE.1, CBO_TOKEN]
+    let secrets = [ALICE.1, PARTNER_TOKEN]
         .into_iter()
         .map(String::from)
         .chain(issued);
@@ -1080,9 +1088,9 @@ mod checks_and_cases {
         for (name, role, value, logout) in [
             ("admin", Role::Primary, "role-primary-9f1", vec![]),
             (
-                "player",
+                "member",
                 Role::Secondary,
-                "picked-player-3c7",
+                "picked-member-3c7",
                 vec!["/api/session/logout".to_string()],
             ),
         ] {
@@ -1122,15 +1130,15 @@ while IFS= read -r line || [ -n "$line" ]; do
   esac
 done < "$LIST"
 [ -n "$OK" ] || exit 90
-case "$(cat "$FILE")" in *role-primary-9f1*) exit 94 ;; *picked-player-3c7*) ;; *) exit 95 ;; esac
+case "$(cat "$FILE")" in *role-primary-9f1*) exit 94 ;; *picked-member-3c7*) ;; *) exit 95 ;; esac
 printf '%s\n' '{"template-id":"scoped","matched-at":"'"$FIRST"'","info":{"name":"Scoped","severity":"low","description":"d","tags":["exposure"]}}'
 "#;
         let tools = e.dir.path().canonicalize().unwrap().join("tools");
         let (nuclei_dir, _) = crate::dast::tests::setup_cached_nuclei(&tools, script, true);
         crate::dast::tests::write_fresh_nuclei_markers(&nuclei_dir).await;
         let scans = crate::SecurityScans::new(&tools);
-        let player = Picks {
-            primary: Some("player".into()),
+        let member = Picks {
+            primary: Some("member".into()),
             secondary: None,
         };
         let paths: Vec<String> = [
@@ -1146,7 +1154,7 @@ printf '%s\n' '{"template-id":"scoped","matched-at":"'"$FIRST"'","info":{"name":
             &e.client,
             "run-1",
             &target,
-            &player,
+            &member,
             &e.dir.path().canonicalize().unwrap(),
             &paths,
             &crate::ScanSettings::default(),
@@ -1186,28 +1194,28 @@ printf '%s\n' '{"template-id":"scoped","matched-at":"'"$FIRST"'","info":{"name":
         let e = env().await;
         let mut found = Vec::new();
         for (name, expected) in [
-            ("cbo-plain", vec![]),
+            ("partner-plain", vec![]),
             (
-                "cbo",
+                "partner",
                 vec![Expected {
                     method: "HEAD".into(),
                     status: 405,
-                    note: "NewCBOSessionGuard".into(),
+                    note: "PartnerSessionGuard".into(),
                 }],
             ),
         ] {
-            let cbo = e
-                .target(name, &e.fixture.cbo_url(), |s| s.expected = expected)
+            let partner = e
+                .target(name, &e.fixture.partner_url(), |s| s.expected = expected)
                 .await;
             let header = Inject {
                 as_: InjectAs::Header,
-                name: "jwt-auth".into(),
+                name: "x-partner-key".into(),
             };
             let secret = Secret::Static {
-                value: CBO_TOKEN.into(),
+                value: PARTNER_TOKEN.into(),
             };
             e.profile(
-                &cbo,
+                &partner,
                 "operator",
                 Role::Primary,
                 Kind::Static,
@@ -1222,7 +1230,7 @@ printf '%s\n' '{"template-id":"scoped","matched-at":"'"$FIRST"'","info":{"name":
             let report = checks::run(
                 &e.client,
                 "run-1",
-                &cbo,
+                &partner,
                 &operator,
                 &[route("GET", "/v1/me")],
             )

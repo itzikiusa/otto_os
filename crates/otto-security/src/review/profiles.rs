@@ -52,7 +52,7 @@ pub struct Extract {
 
 /// The login request the person wrote: a path on the target and a body
 /// template with `{{username}}`, `{{password}}` and `{{var}}` from `vars`
-/// (non-secret, e.g. a brand id; also substituted into the path).
+/// (non-secret, e.g. a tenant id; also substituted into the path).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LoginSpec {
@@ -174,7 +174,7 @@ pub fn secret_key(profile_id: &str) -> String {
     format!("security-auth-{profile_id}")
 }
 
-/// `player@site.com` → `pl…@…`; a static token shows nothing.
+/// `member@site.com` → `me…@…`; a static token shows nothing.
 fn hint(secret: &Secret) -> String {
     match secret {
         Secret::Login { username, .. } => {

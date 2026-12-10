@@ -16,7 +16,7 @@ import { apiCtx, tempDir } from './seed';
 const FIXTURE = fileURLToPath(new URL('./fixtures/security-targets.mjs', import.meta.url));
 const ALICE = ['alice', 'alice-Pa55-7f3c9e'];
 const BOB = ['bob', 'bob-Pa55-2a81d4'];
-const CBO_TOKEN = 'cbo-static-4b1e2f90aa';
+const PARTNER_TOKEN = 'partner-static-4b1e2f90aa';
 
 async function post(ctx: APIRequestContext, url: string, data: unknown): Promise<any> {
   const r = await ctx.post(url, { data });
@@ -36,7 +36,7 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
   // The two origins, and every token the api hands out.
   const fixture = spawn(process.execPath, [FIXTURE], { stdio: ['pipe', 'pipe', 'inherit'] });
   const tokens: string[] = [];
-  const urls = new Promise<{ apiUrl: string; cboUrl: string }>((resolve) => {
+  const urls = new Promise<{ apiUrl: string; partnerUrl: string }>((resolve) => {
     let buf = '';
     fixture.stdout.on('data', (d: Buffer) => {
       buf += d.toString();
@@ -51,14 +51,14 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
   });
   let dispose = async () => {};
   try {
-    const { apiUrl, cboUrl } = await urls;
+    const { apiUrl, partnerUrl } = await urls;
     const { ctx, base } = await apiCtx();
     dispose = () => ctx.dispose();
     // A git repository with the two services' sources (the route discovery reads them).
     const root = tempDir('otto-e2e-security-');
     const sources: Record<string, string> = {
       api: "const router = express.Router();\nrouter.get('/api/public/orders', listOrders);\nrouter.get('/api/my/orders', requireAuth, myOrders);\nrouter.get('/api/orders/:id', requireAuth, getOrder);\nrouter.get('/api/legacy/me', requireAuth, legacyMe);\n",
-      cbo: "const router = express.Router();\nrouter.get('/v1/me', requireAuth, me);\n",
+      partner: "const router = express.Router();\nrouter.get('/v1/me', requireAuth, me);\n",
     };
     for (const [repo, code] of Object.entries(sources)) {
       mkdirSync(join(root, repo));
@@ -75,11 +75,11 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
         name, base_url, repo_path: join(root, name), environment: 'local', unsafe_methods_ok: false, path_excludes: [], expected: [], rate_rps: 20,
       });
     const api = await target('api', apiUrl);
-    const cbo = await target('cbo', cboUrl);
+    const partner = await target('partner', partnerUrl);
     const alice = await post(ctx, `${base}/api/v1/security-targets/${api.id}/profiles`, login('alice', 'primary', ALICE));
     await post(ctx, `${base}/api/v1/security-targets/${api.id}/profiles`, login('bob', 'secondary', BOB));
-    await post(ctx, `${base}/api/v1/security-targets/${cbo.id}/profiles`, {
-      name: 'operator', role: 'primary', kind: 'static', login: null, inject: { as: 'header', name: 'jwt-auth' }, secret: { value: CBO_TOKEN },
+    await post(ctx, `${base}/api/v1/security-targets/${partner.id}/profiles`, {
+      name: 'operator', role: 'primary', kind: 'static', login: null, inject: { as: 'header', name: 'x-partner-key' }, secret: { value: PARTNER_TOKEN },
     });
 
     const errors: string[] = [];
@@ -90,7 +90,7 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
     }, workspaceId);
     await page.goto('/#/threads/new');
     await expect(page.getByTestId('new-thread-stage')).toBeVisible({ timeout: 45_000 });
-    await page.getByTestId('new-thread-input').fill('/security Review the api and the cbo\nOTTO_FAKE: reply {"declined":{"reason":"not in this test"}}');
+    await page.getByTestId('new-thread-input').fill('/security Review the api and the partner\nOTTO_FAKE: reply {"declined":{"reason":"not in this test"}}');
     await expect(page.getByTestId('flow-quick-config')).toContainText('Security Review');
     await page.getByTestId('flow-security-open').click();
 
@@ -102,7 +102,7 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
     await page.getByTestId('srs-next').click();
 
     // 2. Targets: pick both, review and confirm each one's loopback address.
-    for (const t of [api, cbo]) {
+    for (const t of [api, partner]) {
       const row = wizard.getByTestId(`srs-target-${t.id}`);
       await row.getByLabel(`Include ${t.name}`).check();
       await expect(row.getByTestId(`srs-target-state-${t.id}`)).toHaveText('Not confirmed');
@@ -129,7 +129,7 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
     const summary = wizard.getByTestId('srs-summary');
     await expect(summary).toContainText(`api: ${apiUrl}`);
     await expect(summary).toContainText('as alice, bob');
-    await expect(summary).toContainText(`cbo: ${cboUrl}`);
+    await expect(summary).toContainText(`partner: ${partnerUrl}`);
     await expect(wizard.getByTestId('srs-block')).toHaveCount(0);
     const started = page.waitForResponse((r) => /\/thread-flows\/start$/.test(r.url()) && r.request().method() === 'POST');
     await page.getByTestId('srs-start').click();
@@ -148,7 +148,7 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
     expect(idor, JSON.stringify(snap.findings.map((f: any) => [f.lens, f.meta?.target, f.verdict]))).toBeTruthy();
     expect(idor.verdict).toBe('confirmed');
     expect(idor.meta.request_ids).toHaveLength(2);
-    expect(snap.findings.some((f: any) => f.meta?.target === 'cbo'), 'Otto reported on the second target too').toBe(true);
+    expect(snap.findings.some((f: any) => f.meta?.target === 'partner'), 'Otto reported on the second target too').toBe(true);
 
     // Findings: the confirmed IDOR, with the two requests that show it.
     await monitor.getByTestId('flow-tab-review').click();
@@ -174,7 +174,7 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
     const sarif = JSON.parse(sarifText);
     expect(sarif.version).toBe('2.1.0');
     expect(JSON.stringify(sarif.runs[0].results)).toContain('otto:d6');
-    for (const secret of [ALICE[1], BOB[1], CBO_TOKEN, ...tokens]) expect(sarifText.includes(secret), 'a credential in the SARIF export').toBe(false);
+    for (const secret of [ALICE[1], BOB[1], PARTNER_TOKEN, ...tokens]) expect(sarifText.includes(secret), 'a credential in the SARIF export').toBe(false);
     expect(errors, 'no page errors').toEqual([]);
   } finally {
     fixture.kill();

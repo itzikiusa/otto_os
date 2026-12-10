@@ -7,7 +7,7 @@
 //!   bearer, an `x-auth` header or that cookie. `GET /api/orders/{id}` has an
 //!   IDOR (any account reads any order), `/api/public/orders` needs no login,
 //!   `/api/legacy/me` accepts `alg: none` tokens, `/api/echo` reflects the token.
-//! * **cbo** — every route needs the static header `jwt-auth: `[`CBO_TOKEN`];
+//! * **partner** — every route needs the static header `x-partner-key: `[`PARTNER_TOKEN`];
 //!   `HEAD` is 405 by design; `GET /v1/me`.
 
 use std::collections::HashMap;
@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 pub const ALICE: (&str, &str) = ("alice", "alice-Pa55-7f3c9e");
 pub const BOB: (&str, &str) = ("bob", "bob-Pa55-2a81d4");
-pub const CBO_TOKEN: &str = "cbo-static-4b1e2f90aa";
+pub const PARTNER_TOKEN: &str = "partner-static-4b1e2f90aa";
 /// Order id → owner (1 = alice, 2 = bob).
 const ORDERS: [(u32, u32); 3] = [(1, 1), (2, 2), (3, 1)];
 
@@ -38,7 +38,7 @@ struct State {
 
 pub struct Fixture {
     pub api: SocketAddr,
-    pub cbo: SocketAddr,
+    pub partner: SocketAddr,
     state: Arc<State>,
 }
 
@@ -46,16 +46,20 @@ impl Fixture {
     pub async fn start() -> Self {
         let state = Arc::<State>::default();
         let api = serve(state.clone(), false).await;
-        let cbo = serve(state.clone(), true).await;
-        Self { api, cbo, state }
+        let partner = serve(state.clone(), true).await;
+        Self {
+            api,
+            partner,
+            state,
+        }
     }
 
     pub fn api_url(&self) -> String {
         format!("http://{}", self.api)
     }
 
-    pub fn cbo_url(&self) -> String {
-        format!("http://{}", self.cbo)
+    pub fn partner_url(&self) -> String {
+        format!("http://{}", self.partner)
     }
 
     /// Login attempts, failed ones included.
@@ -88,7 +92,7 @@ impl Fixture {
     }
 }
 
-async fn serve(state: Arc<State>, cbo: bool) -> SocketAddr {
+async fn serve(state: Arc<State>, partner: bool) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind fixture");
@@ -97,7 +101,7 @@ async fn serve(state: Arc<State>, cbo: bool) -> SocketAddr {
         while let Ok((sock, _)) = listener.accept().await {
             let state = state.clone();
             tokio::spawn(async move {
-                let _ = conn(sock, &state, cbo).await;
+                let _ = conn(sock, &state, partner).await;
             });
         }
     });
@@ -113,7 +117,7 @@ struct Req {
 
 type Resp = (u16, Vec<(&'static str, String)>, Value);
 
-async fn conn(sock: TcpStream, state: &State, cbo: bool) -> std::io::Result<()> {
+async fn conn(sock: TcpStream, state: &State, partner: bool) -> std::io::Result<()> {
     let mut reader = BufReader::new(sock);
     let mut line = String::new();
     reader.read_line(&mut line).await?;
@@ -153,8 +157,8 @@ async fn conn(sock: TcpStream, state: &State, cbo: bool) -> std::io::Result<()> 
         headers,
         body,
     };
-    let (status, extra, json) = if cbo {
-        cbo_route(&req)
+    let (status, extra, json) = if partner {
+        partner_route(&req)
     } else {
         api_route(state, &req)
     };
@@ -175,11 +179,11 @@ async fn conn(sock: TcpStream, state: &State, cbo: bool) -> std::io::Result<()> 
     sock.shutdown().await
 }
 
-fn cbo_route(req: &Req) -> Resp {
+fn partner_route(req: &Req) -> Resp {
     if req.method == "HEAD" {
         return (405, vec![], json!({}));
     }
-    if req.headers.get("jwt-auth").map(String::as_str) != Some(CBO_TOKEN) {
+    if req.headers.get("x-partner-key").map(String::as_str) != Some(PARTNER_TOKEN) {
         return (401, vec![], json!({"error": "unauthorized"}));
     }
     match req.path.as_str() {
