@@ -49,13 +49,13 @@ test('memory keeps the last 30 and drops the oldest', () => {
   assert.equal([...m.keys()].at(-1), 'k15', 'touched: newest');
 });
 
-test('a finished log comes back whole; a running one is stopped and made anew', () => {
-  const mod = loadSource(
+function logMod(reads: string[] = []) {
+  return loadSource(
     new URL('../src/modules/ci/jenkins/log/logModel.svelte.ts', import.meta.url),
     {
       'lib/poll': { pollWhileVisible: () => ({ stop() {}, now() {} }) },
       'lib/loadError': { loadErrorText: String },
-      'lib/api/client': { isAbortError: () => false },
+      'lib/api/client': { isAbortError: () => false, api: { long: { get: async (url: string) => (reads.push(url), { complete: false, lines: 1, fetched: 1, stages: [] }) }, get: async () => ({ blocks: [] }) } },
       'modules/ci/jenkins/log/logRows': { tailPatches: () => ({ lines: false, stages: [] }) },
       'lib/components/terminalLinks': { scanTerminalLinks: () => [] },
       'lib/pathLinks/open': {},
@@ -68,6 +68,10 @@ test('a finished log comes back whole; a running one is stopped and made anew', 
     {},
     { relative: true },
   );
+}
+
+test('a finished log comes back whole; a running one is stopped and made anew', () => {
+  const mod = logMod();
   const src = (key: string) => ({ key, api: {} });
   const done = mod.logModelFor(src('a#1'));
   done.outline = { complete: true, lines: 3 };
@@ -77,4 +81,13 @@ test('a finished log comes back whole; a running one is stopped and made anew', 
   live.outline = { complete: false, lines: 3 };
   mod.releaseLog(live);
   assert.notEqual(mod.logModelFor(src('a#2')), live, 'a running log is read anew');
+});
+
+test('opening a build on its Log tab reads the outline beside the build, once', async () => {
+  const reads: string[] = [];
+  const mod = logMod(reads);
+  mod.primeJenkinsLog('c1', 'svc', 9);
+  mod.primeJenkinsLog('c1', 'svc', 9);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(reads.filter((u) => u.includes('/log/outline')).length, 1, 'one read');
 });

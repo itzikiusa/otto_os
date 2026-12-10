@@ -10,7 +10,8 @@ import { pollWhileVisible, type Poller } from '../../../../lib/poll';
 import { loadErrorText } from '../../../../lib/loadError';
 import { isAbortError } from '../../../../lib/api/client';
 import type { JenkinsLogBlock, JenkinsLogLine, JenkinsLogOutline, JenkinsLogSearch, JenkinsLogFilter } from '../../../../lib/api/types';
-import type { LogApi, LogFilterQuery, LogSource } from './logApi';
+import { logApi, type LogApi, type LogFilterQuery, type LogSource } from './logApi';
+import { logViewKey } from './logViewState.svelte';
 import { tailPatches, type BodyRow, type StagePage } from './logRows';
 import { scanTerminalLinks } from '../../../../lib/components/terminalLinks';
 import { getCachedPathLink, resolvePathLinksBatch } from '../../../../lib/pathLinks/open';
@@ -69,6 +70,13 @@ export function logModelFor(source: Pick<LogSource, 'key' | 'api' | 'remote'>): 
   return kept.get(source.key) ?? new LogModel(source);
 }
 
+/** A Jenkins build is being opened on its Log tab: read its outline beside the build (the view takes this model when it mounts). */
+export function primeJenkinsLog(controller: string, job: string, n: number): void {
+  const m = logModelFor({ key: logViewKey(controller, job, n), api: logApi(controller, job, n) });
+  kept.set(m.key, m);
+  m.prime();
+}
+
 /** Its view unmounted: a finished log is kept, any other stops. */
 export function releaseLog(m: LogModel): void {
   kept.delete(m.key);
@@ -104,6 +112,7 @@ export class LogModel {
   private searchAc: AbortController | null = null;
   private filterAc: AbortController | null = null;
   private poller: Poller | null = null;
+  private priming = false;
   /** Outline reads in a row that found nothing new. */
   private quiet = 0;
   /** The build waits for an input step: its log is read at most once a minute. */
@@ -119,7 +128,14 @@ export class LogModel {
   start(): void {
     if (this.poller || this.ac.signal.aborted || this.outline?.complete) return;
     const delay = (): number => this.delay();
-    this.poller = pollWhileVisible((signal) => this.tick(signal), { get ms() { return delay(); }, jitter: 0, signal: this.ac.signal });
+    this.poller = pollWhileVisible((signal) => this.tick(signal), { get ms() { return delay(); }, jitter: 0, signal: this.ac.signal, immediate: !this.outline && !this.priming });
+  }
+
+  /** One outline read, no polling (`primeJenkinsLog`). */
+  prime(): void {
+    if (this.outline || this.priming || this.poller) return;
+    this.priming = true;
+    void this.tick(this.ac.signal).finally(() => (this.priming = false));
   }
 
   /** 1 s while the log grows; a quiet log is read less and less often (8 s at most, 60 s while the build waits for input). */

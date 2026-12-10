@@ -28,6 +28,7 @@
   import { jenkinsExtApi } from './jenkinsExtApi';
   import { JenkinsStatusStore } from './jenkinsStatusStore.svelte';
   import { FRESH_MS, keepBuild, keepJob, pageMemory, warmFor } from './jenkinsPageMemory';
+  import { primeJenkinsLog } from './log/logModel.svelte';
   import { JenkinsPane } from './jenkinsPane.svelte';
   import { runAbort, runRebuild, runRepoScan, runStartBuild, whereText } from './jenkinsActions';
   import { startBuildCorrelate, startQueueFollow, TimerBag, type ScopedQueue } from './jenkinsFollowers';
@@ -66,7 +67,6 @@
   const canEdit = $derived(auth.can('ci', 'edit'));
 
   let mounted = true;
-  // Per connection, kept across mounts (page memory): a return paints at once.
   const mem = $derived(pageMemory(ctrlKey));
   const treeStore = $derived(mem.tree);
   const buildStore = $derived(mem.build);
@@ -323,7 +323,7 @@
     if (n === null || !selected) return;
     const id = ctrl.id;
     const full = selected;
-    // A finished build seen before never changes: no read.
+    if (buildTab === 'log') primeJenkinsLog(id, full, n);
     if (!kept || kept.detail.building) await buildStore.loadBuild(id, full, n, buildTab, land && !kept, isBuild(id, full, n), onBuildFinished);
     const d = buildStore.view?.detail;
     if (d && isBuild(id, full, n)()) pane.touch({ job: full, number: d.number, result: d.result ?? null, building: d.building });
