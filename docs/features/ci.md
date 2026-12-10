@@ -145,8 +145,9 @@ search". Code: `crates/otto-jenkins/src/facts.rs` (the cache), `history.rs`
 - **A controller by name.** Every `/jenkins/controllers/{id}/…` route (and
   so every agent tool that calls one) takes the controller's name as well as
   its id; a name two controllers share is refused with their ids.
-- Removing a controller removes its pins and cached facts. The cache has no
-  size cap yet.
+- Removing a controller removes its pins and cached facts. Per job the cache
+  keeps the newest 300 builds (ten History pages): a refresh that writes new
+  builds drops the older ones, and paging back reads them from Jenkins again.
 
 ## The build log
 
