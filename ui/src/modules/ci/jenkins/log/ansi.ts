@@ -115,8 +115,26 @@ export function stripAnsi(line: string): string {
   return line.replace(ESC, '');
 }
 
+// GitHub Actions' markers at a line's start: the daemon keeps them in the text
+// (Find, Raw and Download show the log as GitHub wrote it); a row shows a word.
+const GH = /^(?:##\[(group|endgroup|error|warning|notice|debug|command)\]|\[(command)\])/;
+const GH_LABEL: Record<string, Span | null> = {
+  error: { text: 'Error: ', cls: 'fg-red b' },
+  warning: { text: 'Warning: ', cls: 'fg-yellow b' },
+  notice: { text: 'Notice: ', cls: 'fg-blue b' },
+  debug: { text: 'Debug: ', cls: 'dim' },
+  command: { text: '$ ', cls: 'dim' },
+  group: { text: '▸ ', cls: 'dim' },
+  endgroup: null,
+};
+
 export function lineSpans(line: string): Span[] {
   const text = lastFrame(line);
+  const gh = GH.exec(text);
+  if (gh) {
+    const label = GH_LABEL[gh[1] ?? gh[2]];
+    return label ? [label, ...lineSpans(text.slice(gh[0].length))] : [];
+  }
   const out: Span[] = [];
   if (!text.includes('\x1b')) {
     linkify(text, undefined, out);
