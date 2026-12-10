@@ -109,6 +109,15 @@ pub struct BuildQ {
     pub number: u64,
 }
 
+/// A page with `next_offset` only when there is a next page (the contract's
+/// `next_offset?`: the UI reads a `null` as "more to load" and asks again).
+fn paged(mut v: Value, next: Option<usize>) -> Json<Value> {
+    if let Some(n) = next {
+        v["next_offset"] = n.into();
+    }
+    Json(v)
+}
+
 fn oversize(b: &Block) -> bool {
     b.bytes[1] - b.bytes[0] > FORMAT_MAX_BYTES || b.lines[1] - b.lines[0] > FORMAT_MAX_LINES
 }
@@ -203,8 +212,9 @@ async fn blocks(
         .map(|b| header_of(b))
         .collect();
     let next = (offset + page.len() < all.len()).then_some(offset + page.len());
-    Ok(Json(
-        json!({ "stage": q.stage, "blocks": page, "total": all.len(), "offset": offset, "next_offset": next }),
+    Ok(paged(
+        json!({ "stage": q.stage, "blocks": page, "total": all.len(), "offset": offset }),
+        next,
     ))
 }
 
@@ -411,8 +421,9 @@ async fn search(
     let (count, hits) =
         blocking(move || read::search(&log, &o, &needle, case, offset, limit)).await?;
     let next = (offset + hits.len() < count).then_some(offset + hits.len());
-    Ok(Json(
-        json!({ "q": q.q, "count": count, "hits": hits, "offset": q.offset, "next_offset": next, "complete": s.complete }),
+    Ok(paged(
+        json!({ "q": q.q, "count": count, "hits": hits, "offset": q.offset, "complete": s.complete }),
+        next,
     ))
 }
 
@@ -479,8 +490,9 @@ async fn filter(
         .map(header_of)
         .collect();
     let next = (offset + hits.len() < total).then_some(offset + hits.len());
-    Ok(Json(
-        json!({ "total": total, "hits": hits, "blocks": headers, "offset": offset, "next_offset": next, "complete": s.complete }),
+    Ok(paged(
+        json!({ "total": total, "hits": hits, "blocks": headers, "offset": offset, "complete": s.complete }),
+        next,
     ))
 }
 
