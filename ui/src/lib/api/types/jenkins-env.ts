@@ -78,6 +78,9 @@ export interface JenkinsEnvRow extends JenkinsEnvResolved {
   version?: string;
   build?: number;
   source_commit?: string;
+  /** That source commit (its author: whose change this is), from the source
+   *  repository's cache; absent while the cache lacks it. */
+  source?: JenkinsEnvCommit;
   error?: string;
 }
 

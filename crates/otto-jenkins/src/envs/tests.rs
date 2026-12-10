@@ -413,6 +413,10 @@ async fn environments_read_heads_versions_and_commits() {
     let f = fixture();
     let reader = Reader::new(&f.data);
     let rows = read_environments(&reader, &fixture_link(&f)).await.unwrap();
+    // No source card read yet: whose change it is stays unknown, never fetched.
+    let rows = with_sources(&reader, &fixture_link(&f), rows).await;
+    assert!(rows.iter().all(|r| r.source.is_none()), "{rows:?}");
+    assert!(!reader.repo_dir(&f.source).exists());
     assert_eq!(rows.len(), 3);
     let (stg, prod, missing) = (&rows[0], &rows[1], &rows[2]);
     assert_eq!(stg.env.name, "Staging");
@@ -1055,13 +1059,26 @@ async fn the_source_card_costs_two_network_gits_then_one() {
         .unwrap();
     assert_eq!(cmp.source.unwrap().ahead.len(), 2);
     steps.push(("compare after the card", net(&f.source, &mut seen)));
+    // The table names whose change each row deploys from that cache, locally.
+    let link = fixture_link(&f);
+    let rows = read_environments(&reader, &link).await.unwrap();
+    let rows = with_sources(&reader, &link, rows).await;
+    let src = rows[0].source.as_ref().unwrap();
+    assert_eq!(
+        (src.sha.as_str(), src.author.as_str()),
+        (f.c[2].as_str(), "Test")
+    );
+    assert_eq!(src.subject, "faster checkout");
+    assert!(rows[2].source.is_none());
+    steps.push(("table after the card", net(&f.source, &mut seen)));
     assert_eq!(
         steps,
         [
             ("first read", 2),
             ("no new ref", 1),
             ("a new tag", 2),
-            ("compare after the card", 0)
+            ("compare after the card", 0),
+            ("table after the card", 0)
         ]
     );
 }

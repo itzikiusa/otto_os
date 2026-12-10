@@ -8,7 +8,9 @@
 import { api } from '../../../../lib/api/client';
 import { loadErrorText } from '../../../../lib/loadError';
 import { dropEnvReads, keepEnvRead, lastEnvRead } from './envState';
+import { inputApi } from '../input/inputApi';
 import type {
+  JenkinsAnsweredInput,
   JenkinsEnvCompare,
   JenkinsEnvConfig,
   JenkinsEnvironments,
@@ -57,6 +59,10 @@ class EnvStore {
   envs = $state<Record<string, Loaded<JenkinsEnvironments>>>({});
   sources = $state<Record<string, Loaded<JenkinsEnvSources>>>({});
   compares = $state<Record<string, Loaded<JenkinsEnvCompare>>>({});
+  /** Answered steps per controller + job + build: read once (a deployed
+   *  build's approvals do not change), after the rows paint. */
+  approvals = $state<Record<string, JenkinsAnsweredInput[]>>({});
+  #approving = new Set<string>();
   /** Connections whose config read started (once per window). */
   #asked = new Set<string>();
 
@@ -119,6 +125,22 @@ class EnvStore {
   }
   loadCompare(controller: string, job: string, from: string, to: string, force = false): void {
     this.#run(this.compares, keyOf(controller, job), `${from}\n${to}`, force, () => envApi.compare(controller, job, from, to));
+  }
+
+  /** The answered steps of `builds`, one read per build never read before. */
+  loadApprovals(controller: string, job: string, builds: number[]): void {
+    for (const n of new Set(builds)) {
+      const key = `${keyOf(controller, job)}\n${n}`;
+      if (this.#approving.has(key)) continue;
+      this.#approving.add(key);
+      inputApi.answered(controller, job, n).then(
+        (steps) => (this.approvals[key] = steps),
+        () => this.#approving.delete(key),
+      );
+    }
+  }
+  approvalsOf(controller: string, job: string, build: number): JenkinsAnsweredInput[] {
+    return this.approvals[`${keyOf(controller, job)}\n${build}`] ?? [];
   }
 
   /** After a link or presets change: every read of that connection is stale. */

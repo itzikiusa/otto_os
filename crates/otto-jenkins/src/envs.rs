@@ -517,6 +517,10 @@ pub struct EnvRow {
     pub build: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_commit: Option<String>,
+    /// That source commit (its author: whose change this is), from the
+    /// source repository's cache; absent while the cache lacks it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<CommitInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -648,6 +652,7 @@ async fn rows_at(
                 version: None,
                 build: None,
                 source_commit: None,
+                source: None,
                 error: None,
             };
             match r {
@@ -668,6 +673,25 @@ async fn rows_at(
             row
         })
         .collect()
+}
+
+/// Each row's source commit as the source repository's cache holds it
+/// (the source card's fetch brings that history): local reads only, never a
+/// fetch, so the table costs no network git more.
+async fn with_sources(reader: &Reader, link: &ResolvedLink, mut rows: Vec<EnvRow>) -> Vec<EnvRow> {
+    let Some(repo) = &link.source_repo else {
+        return rows;
+    };
+    let dir = reader.repo_dir(repo);
+    let found = join_all(rows.iter().map(|r| async {
+        let sha = git::full_sha(&dir, r.source_commit.as_deref()?).await?;
+        git::commit(&dir, &sha).await.ok()
+    }))
+    .await;
+    for (r, s) in rows.iter_mut().zip(found) {
+        r.source = s;
+    }
+    rows
 }
 
 /// Why a branch head gave no version, for the row's inline error.
@@ -1109,7 +1133,8 @@ async fn get_environments(
     Query(q): Query<JobQ>,
 ) -> ApiResult<Json<Environments>> {
     let link = linked(&ctx.pool(), &id, &q.job).await?;
-    let rows = read_environments(&Reader::new(ctx.data_dir()), &link).await?;
+    let reader = Reader::new(ctx.data_dir());
+    let rows = with_sources(&reader, &link, read_environments(&reader, &link).await?).await;
     Ok(Json(Environments {
         job: q.job,
         link,
