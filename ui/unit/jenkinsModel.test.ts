@@ -1,22 +1,17 @@
 // Jenkins console model (modules/ci/jenkins/jenkinsModel.ts): the tree's
-// visible rows, the job the page opens on, the stage the log lands on, the
-// capped log buffer.
+// visible rows, the job the page opens on, the stage the log lands on.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  appendLog,
   buildStatus,
   computePopoverPlacement,
-  emptyLog,
   isRebuildCauseFor,
   jobLabel,
   keepLoaded,
   landingStage,
-  logRows,
   openingJob,
   stageAccessibleLabel,
   stageTooltip,
-  stripAnsi,
   visibleRows,
   type PagedJenkinsJob,
 } from '../src/modules/ci/jenkins/jenkinsModel.ts';
@@ -71,16 +66,6 @@ test('the log lands on the failing parallel branch, not its parent; else the run
   assert.equal(landingStage([st('Build', 'success')]), null);
 });
 
-test('the log buffer keeps whole lines, the unfinished tail, and only the last lines', () => {
-  const buf = emptyLog();
-  appendLog(buf, 'a\nb', 3);
-  assert.deepEqual(logRows(buf), ['a', 'b']);
-  appendLog(buf, 'c\nd\ne\n', 3);
-  assert.deepEqual(buf.lines, ['bc', 'd', 'e']);
-  assert.equal(buf.dropped, 1);
-  assert.deepEqual(logRows(buf), ['bc', 'd', 'e']);
-});
-
 test('build results read as words', () => {
   assert.equal(buildStatus(b(1, 1, null, true)).label, 'Running');
   assert.equal(buildStatus(b(1, 1, 'FAILURE')).label, 'Failed');
@@ -115,37 +100,6 @@ test('a branch job reads as its real name and filters by it', () => {
 });
 
 // U25: colours, OSC 8 links and charset selects all leave the line.
-test('a console line loses every escape sequence', () => {
-  assert.equal(stripAnsi('\u001b[1;31merror\u001b[0m done'), 'error done');
-  assert.equal(stripAnsi('see \u001b]8;;https://x.test\u001b\\the docs\u001b]8;;\u001b\\ now'), 'see the docs now');
-  assert.equal(stripAnsi('\u001b]0;title\u0007\u001b(Bline\u001b='), 'line');
-  assert.equal(stripAnsi('plain [1;31m text'), 'plain [1;31m text');
-});
-
-test('long lines without newlines cannot defeat log byte retention', () => {
-  const buf = emptyLog();
-  // Stream 3 chunks of 100 chars without any newline under a 64-byte line cap.
-  appendLog(buf, 'a'.repeat(100), 100, 64, 256);
-  appendLog(buf, 'b'.repeat(100), 100, 64, 256);
-  appendLog(buf, 'c'.repeat(50) + '\nnext line\n', 100, 64, 256);
-  assert.equal(buf.partial, '');
-  assert.equal(buf.partialTruncated, false);
-  assert.equal(buf.lines.length, 2);
-  assert.ok(buf.lines[0].startsWith('a'.repeat(64)));
-  assert.ok(buf.lines[0].includes('truncated'));
-  assert.equal(buf.lines[1], 'next line');
-  assert.equal(buf.omittedBytes, (100 - 64) + 100 + 50);
-
-  // Total byte cap evicts oldest lines even when line count is below `keep`.
-  const buf2 = emptyLog();
-  for (let i = 0; i < 20; i++) {
-    appendLog(buf2, `L${String(i).padStart(2, '0')}-${'x'.repeat(40)}\n`, 100, 64, 200);
-  }
-  assert.ok(buf2.bytes <= 200, `expected <= 200 bytes, got ${buf2.bytes}`);
-  assert.ok(buf2.dropped > 0);
-  assert.ok(buf2.lines[buf2.lines.length - 1].startsWith('L19-'));
-});
-
 test('rebuild correlation rejects prefix matches like #123 for #12', () => {
   assert.equal(isRebuildCauseFor(['Rebuilt #12'], 12, 'rebuild'), true);
   assert.equal(isRebuildCauseFor(['Rebuilt #123'], 12, 'rebuild'), false);

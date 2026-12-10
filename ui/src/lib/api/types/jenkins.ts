@@ -394,17 +394,6 @@ export interface JenkinsBuildViewExt extends Omit<JenkinsBuildView, 'detail' | '
   tests?: JenkinsTestSummaryExt | null;
 }
 
-export interface JenkinsLogExt extends JenkinsLog {
-  omitted_bytes?: number;
-}
-
-export interface JenkinsStageLogExt extends JenkinsStageLog {
-  next_offset?: number;
-  truncated?: boolean;
-  incremental?: boolean;
-  omitted_bytes?: number;
-}
-
 export interface JenkinsBuildExtrasResp {
   changes: JenkinsBuildDetail['changes'];
   artifacts: JenkinsBuildDetail['artifacts'];
@@ -515,6 +504,7 @@ export interface JenkinsFillState {
   started_at?: string;
   finished_at?: string;
   error?: string;
+}
 
 // ---- Input steps (approvals), design ci-redesign §5 ----
 
