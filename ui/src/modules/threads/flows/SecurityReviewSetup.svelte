@@ -17,6 +17,7 @@
   import PathField from '../../../lib/components/PathField.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
+  import { announceShown } from '../../../lib/announce.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { toasts } from '../../../lib/toast.svelte';
@@ -192,7 +193,7 @@
 </script>
 
 {#snippet fail(at: string)}
-  {#if failure?.at === at}<p class="srs-err" role="alert" data-testid="srs-error">{failure.text}</p>{/if}
+  {#if failure?.at === at}<p class="srs-err" dir="auto" use:announceShown={{ text: failure.text, assertive: true }} data-testid="srs-error">{failure.text}</p>{/if}
 {/snippet}
 
 <Modal title="Set up security review" width={680} height={620} {onclose} dismissable={!busy}>
@@ -291,7 +292,7 @@
               </select>
             </label>
             <label class="srs-field"><span>Requests per second</span>
-              {#if d.environment === 'production'}<input class="input" value="1" disabled />{:else}<input class="input" type="number" min="1" max="20" bind:value={d.rate_rps} />{/if}
+              {#if d.environment === 'production'}<input class="input" dir="ltr" value="1" disabled />{:else}<input class="input" type="number" min="1" max="20" bind:value={d.rate_rps} />{/if}
             </label>
           </div>
           <div class="srs-field"><span>Repository{#if root}<span class="srs-dim"> · a folder inside <span class="mono">{root}</span></span>{/if}</span>

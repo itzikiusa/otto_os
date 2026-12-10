@@ -33,7 +33,10 @@
   const security = $derived(preset.id === SECURITY_PRESET_ID);
   /** The wizard as the person left it (re-read when it closes). */
   let keptVersion = $state(0);
-  const kept = $derived.by(() => (keptVersion, keptSetup(workspaceId)));
+  const kept = $derived.by(() => {
+    void keptVersion;
+    return keptSetup(workspaceId);
+  });
   function closeSetup(): void {
     setupAt = null;
     keptVersion++;

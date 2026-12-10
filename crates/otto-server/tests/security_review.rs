@@ -489,7 +489,10 @@ async fn post_as(
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 /// The set-up wizard's "Add target" exactly as it sends it for a Production
@@ -528,16 +531,26 @@ async fn the_wizard_s_production_target_is_saved_and_a_refusal_says_what_to_pick
     assert_eq!(saved["rate_rps"], 1.0);
     assert_eq!(saved["allowed_methods"], json!(["GET", "HEAD", "OPTIONS"]));
     assert_eq!(saved["path_excludes"], json!([]));
-    assert_eq!(saved["confirmation"], Value::Null, "a new target is unconfirmed");
+    assert_eq!(
+        saved["confirmation"],
+        Value::Null,
+        "a new target is unconfirmed"
+    );
     assert_eq!(saved["profiles"], json!([]));
 
     let outside = temp.path().join("elsewhere");
     let (status, refused) = post_as(&app, &user, &uri, body("other", &outside)).await;
     assert_eq!(status, 400, "{refused}");
     let text = refused.to_string();
-    assert!(text.contains(root.to_str().unwrap()), "names the workspace folder: {text}");
+    assert!(
+        text.contains(root.to_str().unwrap()),
+        "names the workspace folder: {text}"
+    );
 
     let (status, missing) = post_as(&app, &user, &uri, body("gone", &root.join("nope"))).await;
     assert_eq!(status, 400, "{missing}");
-    assert!(missing.to_string().contains("There is no folder at"), "{missing}");
+    assert!(
+        missing.to_string().contains("There is no folder at"),
+        "{missing}"
+    );
 }
