@@ -96,6 +96,8 @@ export interface JenkinsEnvCompare {
     ahead: JenkinsEnvCommit[];
     behind: JenkinsEnvCommit[];
     note?: string;
+    /** With an empty releases filter and many branches: which were searched. */
+    limited?: string;
   };
 }
 

@@ -164,7 +164,7 @@
           <EnvCompareCard {controller} {job} from={pair[0]} to={pair[1]} onswap={() => { picked = [pair[1], pair[0]]; setEnvViewState(controller, job, { compare: picked }); }} />
         {/if}
         {#if link?.source_repo}
-          <SourceRefs {controller} {job} repo={link.source_repo} saved={link.releases_filter} rows={data.rows} />
+          <div class="wide"><SourceRefs {controller} {job} repo={link.source_repo} saved={link.releases_filter} rows={data.rows} /></div>
         {/if}
       </div>
     {/if}
@@ -297,6 +297,10 @@
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
     gap: 12px;
     align-items: start;
+  }
+  .wide {
+    grid-column: 1 / -1;
+    min-width: 0;
   }
   .phone-head {
     display: flex;

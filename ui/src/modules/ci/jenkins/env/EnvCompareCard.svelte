@@ -22,7 +22,12 @@
   $effect(() => envStore.loadCompare(controller, job, from, to));
   const cmp = $derived(envStore.compare(controller, job));
   const data = $derived(cmp.key === `${from}\n${to}` ? cmp.data : null);
-  const lines = $derived((data?.diff ?? '').split('\n').filter((l, i, all) => l || i < all.length - 1));
+  // git's file headers repeat the paths shown above the diff: hunks only.
+  const lines = $derived.by(() => {
+    const all = (data?.diff ?? '').split('\n').filter((l, i, a) => l || i < a.length - 1);
+    const hunk = all.findIndex((l) => l.startsWith('@@'));
+    return hunk > 0 ? all.slice(hunk) : all;
+  });
 </script>
 
 <section class="ecard" aria-label="Compare {from} and {to}" data-testid="jk-env-compare">
@@ -43,6 +48,7 @@
       {#if mode === 'source' && data.source}
         {@const s = data.source}
         {#if s.note}<p class="dim note">{s.note}</p>{/if}
+        {#if s.limited}<p class="dim note">{s.limited}</p>{/if}
         {#if !s.note && !s.ahead.length}
           <p class="dim note">No source commits are in {from} and not in {to}{s.behind.length ? ` (${to} has ${plural(s.behind.length, 'commit')} that ${from} does not)` : ''}.</p>
         {/if}
