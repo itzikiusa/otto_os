@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace } from './seed';
-import { editorSelectAll, expectFullyInViewport, openPage } from './helpers';
+import { editorSelectAll, expectFullyInViewport, expectInBuildLog, openPage } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Jenkins "Try on controller (Replay)…" and "Diagnose with an agent" — REAL
@@ -161,10 +161,9 @@ test('IDE: Try on controller replays the unsaved Jenkinsfile on its job, after t
   await expect.poll(async () => Number(await build.getAttribute('data-number')), { timeout: 60_000 }).toBeGreaterThan(base);
   await expect(build).toContainText(`Replayed #${base}`);
   await expect(build).toHaveAttribute('data-result', 'succeeded', { timeout: 90_000 });
-  // The edit ran: the Build stage's own log (the whole log is virtualized).
-  await page.locator('[data-testid="jk-stage"][data-stage="Build"]').click();
-  await expect(page.getByTestId('jk-log')).toContainText(MARK, { timeout: 30_000 });
-  await expect(page.getByTestId('jk-log')).toContainText('would deploy with: kubectl apply');
+  // The edit ran: found in the log (the daemon searches it; a hit opens its block).
+  await expectInBuildLog(page, MARK);
+  await expectInBuildLog(page, 'would deploy with: kubectl apply');
   await shot(page, 'desktop-light-replayed-build');
 });
 
