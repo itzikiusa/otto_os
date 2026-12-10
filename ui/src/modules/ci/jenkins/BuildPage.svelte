@@ -30,6 +30,7 @@
   import InputCard from './input/InputCard.svelte';
   import { answeredText, type BuildInputs } from './input/buildInputs.svelte';
   import { buildStatus, durationText } from './jenkinsModel';
+  import { auth } from '../../../lib/stores/auth.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { getJenkinsViewState, setJenkinsViewState, type JenkinsBuildTab } from './jenkinsViewState';
 
@@ -105,7 +106,7 @@
     ontab?.(next);
   }
   const d = $derived(view.detail);
-  const st = $derived(buildStatus(d));
+  const st = $derived(inputs?.pending.length ? { key: 'waiting', label: 'Waiting for input', tone: 'warning' as const } : buildStatus(d));
   const elapsed = $derived(d.building ? Math.max(0, now() - d.timestamp) : d.duration_ms);
   const tests = $derived(view.tests);
   const InputDialog = lazyComponent(() => import('./input/InputDialog.svelte'));
@@ -125,6 +126,18 @@
   let factsOpen = $state(false);
   const folded = $derived(viewport.isPhone && !factsOpen);
   const graphView = $derived(view.stages.source === 'graph_view');
+  /** What the approval dialog shows is being approved (what this page already holds). */
+  const approvalFacts = $derived.by(() => {
+    const at = view.stages.stages.findIndex((s) => s.status === 'paused');
+    const top = at < 0 ? view.stages.stages : view.stages.stages.slice(0, at);
+    const done = top.filter((s) => s.status === 'success').length;
+    const branch = (d.branch ?? '').replace(/^refs\/remotes\/origin\//, '');
+    return [
+      { label: 'Version', value: version ?? '' },
+      { label: 'Branch', value: [branch, d.revision?.slice(0, 7)].filter(Boolean).join(' @ ') },
+      { label: 'Before this step', value: [top.length ? `${done} of ${top.length} stages passed` : '', tests ? `${tests.passed + tests.failed + tests.skipped} tests, ${tests.failed} failed` : ''].filter(Boolean).join(' · ') },
+    ].filter((f) => f.value);
+  });
   const shownParams = $derived(d.parameters.map((p) => `${p.name}=${p.secret ? '••• (set)' : String(p.value ?? '')}`));
 
   function pickStage(s: JenkinsStage): void {
@@ -223,7 +236,7 @@
   <InputCard message={String(d.message ?? 'Input requested')} waiting={!answeredText(d)} production={step?.production} answered={answeredText(d)} onreview={step ? () => inputs?.review(step.id) : undefined} />
 {/snippet}
 {#if inputs?.open && InputDialog.component}
-  <InputDialog.component controller={inputs.ctrl()} {job} number={d.number} inputId={inputs.open} onclose={() => inputs && (inputs.open = null)} onanswered={() => inputs?.answered()} />
+  <InputDialog.component controller={inputs.ctrl()} {job} number={d.number} inputId={inputs.open} facts={approvalFacts} canAnswer={auth.can('ci', 'edit')} onclose={() => inputs && (inputs.open = null)} onanswered={() => inputs?.answered()} />
 {/if}
 
 <div class="build" data-testid="jk-build" data-number={d.number} data-result={st.key}>

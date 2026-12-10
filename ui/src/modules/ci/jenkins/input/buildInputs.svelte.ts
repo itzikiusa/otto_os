@@ -24,12 +24,14 @@ export class BuildInputs {
   /** The step the dialog is open on. */
   open = $state<string | null>(null);
   private rev = $state(0);
-  /** `ctrl\njob\nnumber` of a build that waits, else '' (a string, so a live poll that changes nothing reads nothing). */
+  /** `ctrl\njob\nnumber\npaused stages` of a build that waits, else '' (a string, so a live poll that changes nothing reads nothing; the
+   *  paused stages are in it so a build that moves on to its next input step reads that one). */
   private readonly key = $derived.by(() => {
     const { ctrl, job, view, waiting } = this.at();
     const n = view?.detail.number;
-    const waits = !!view?.detail.building && (view.stages.stages.some((s) => s.status === 'paused') || waiting.some((w) => w.job === job && w.number === n));
-    return waits && job && n !== undefined ? `${ctrl.id}\n${job}\n${n}` : '';
+    const paused = (view?.stages.stages ?? []).flatMap((s) => [s, ...s.children]).filter((s) => s.status === 'paused').map((s) => s.id);
+    const waits = !!view?.detail.building && (paused.length > 0 || waiting.some((w) => w.job === job && w.number === n));
+    return waits && job && n !== undefined ? `${ctrl.id}\n${job}\n${n}\n${paused.join(',')}` : '';
   });
 
   constructor(

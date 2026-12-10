@@ -49,6 +49,14 @@
 
   const groups = $derived(pane.groups(tree.tree));
   const allCount = $derived(leafCount(tree.tree));
+  // The filter searches every job, not only the folders opened so far: the
+  // first text reads the tree four levels deep (one request per controller).
+  $effect(() => {
+    if (pane.filter.trim() && !tree.deep) {
+      tree.deep = true;
+      void tree.load(controller, isCurrent, 4);
+    }
+  });
 
   function openEntry(en: GroupEntry): void {
     if (en.controller) jenkinsOpen.open({ controller: en.controller, job: en.job, number: en.number ?? undefined });

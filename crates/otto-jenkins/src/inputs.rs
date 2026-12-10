@@ -573,13 +573,12 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// A run URL (`…/job/team/job/app/5/`) as (`team/app`, 5), relative to
-/// the controller base; `None` for anything else.
+/// the controller base; `None` for anything else. Only the path counts:
+/// Jenkins writes its configured root URL, which differs from the one Otto
+/// uses behind a proxy or a tunnel (nothing is fetched from it).
 fn run_of(base: &reqwest::Url, url: &str) -> Option<WaitingBuild> {
     let full = base.join(url).ok()?;
-    let rel = full
-        .path()
-        .strip_prefix(base.path())
-        .filter(|_| full.origin() == base.origin())?;
+    let rel = full.path().strip_prefix(base.path())?;
     let segs: Vec<&str> = rel.trim_end_matches('/').split('/').collect();
     let (number, path) = segs.split_last()?;
     if path.is_empty() || path.len() % 2 != 0 || path.chunks(2).any(|p| p[0] != "job") {
@@ -661,8 +660,13 @@ mod tests {
             None
         );
         assert_eq!(
-            run_of(&base, "https://other.example.com/jenkins/job/a/1/"),
-            None
+            run_of(&base, "http://10.0.0.5:8080/jenkins/job/a/1/"),
+            Some(WaitingBuild {
+                job: "a".into(),
+                number: 1
+            }),
+            "Jenkins' own root URL (a proxy or tunnel in between)"
         );
+        assert_eq!(run_of(&base, "https://ci.example.com/other/job/a/1/"), None);
     }
 }

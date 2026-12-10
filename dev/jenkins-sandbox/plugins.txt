@@ -17,3 +17,5 @@ junit:1458.1460.vd53b_087eeb_2c
 ws-cleanup:0.49
 timestamper:1.30
 job-dsl:3752.vb_199526b_20c3
+# Multi-select input fields the way pipelines usually declare them (extendedChoice).
+extended-choice-parameter:388.ve7b_d0b_920e10

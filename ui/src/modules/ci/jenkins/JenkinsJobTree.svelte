@@ -323,10 +323,12 @@
           {:else if item.kind === 'entry'}
             {@const en = item.entry}
             {@const st = en.build ? buildStatus(en.build) : null}
+            {@const label = jobLabel(en.job)}
+            <!-- The job's own name leads (a narrow pane cuts the end); its folder goes last. -->
             <SideRow
               status={item.group === 'waiting' ? 'approval' : st ? GLYPH[st.key] : 'idle'}
-              title={jobLabel(en.job)}
-              meta={[en.where, en.number ?? en.build?.number ? `#${en.number ?? en.build?.number}` : '', en.note ?? st?.label ?? ''].filter(Boolean).join(' · ')}
+              title={label.slice(label.lastIndexOf('/') + 1)}
+              meta={[en.where, en.number ?? en.build?.number ? `#${en.number ?? en.build?.number}` : '', en.note ?? st?.label ?? '', label.slice(0, Math.max(0, label.lastIndexOf('/')))].filter(Boolean).join(' · ')}
               selected={!en.where && en.job === selected}
               menu={entrymenu ? () => entrymenu(en) : undefined}
               testid="jk-{item.group}-{en.job}"

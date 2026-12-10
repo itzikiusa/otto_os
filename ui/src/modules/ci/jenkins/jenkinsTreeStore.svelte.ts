@@ -3,7 +3,7 @@
 import { SvelteSet } from 'svelte/reactivity';
 import { loadErrorText } from '../../../lib/loadError';
 import { jenkinsExtApi } from './jenkinsExtApi';
-import { findJob, keepLoaded, type PagedJenkinsJob } from './jenkinsModel';
+import { findJob, isContainer, keepLoaded, type PagedJenkinsJob } from './jenkinsModel';
 
 export class JenkinsTreeStore {
   tree = $state<PagedJenkinsJob[]>([]);
@@ -16,9 +16,12 @@ export class JenkinsTreeStore {
   readonly folderLoading = new SvelteSet<string>();
   folderErrors = $state<Record<string, string>>({});
   private seq = 0;
+  /** The whole tree (4 levels) was read for the filter on this controller. */
+  deep = false;
 
   reset(): void {
     this.seq++;
+    this.deep = false;
     this.tree = [];
     this.loading = true;
     this.error = '';
@@ -37,11 +40,11 @@ export class JenkinsTreeStore {
     this.folderErrors = next;
   }
 
-  async load(ctrlId: string, isCurrent: () => boolean): Promise<PagedJenkinsJob[] | null> {
+  async load(ctrlId: string, isCurrent: () => boolean, depth?: number): Promise<PagedJenkinsJob[] | null> {
     const my = ++this.seq;
     this.loading = this.tree.length === 0;
     try {
-      const page = await jenkinsExtApi.jobsPage(ctrlId);
+      const page = await jenkinsExtApi.jobsPage(ctrlId, depth ? { depth } : undefined);
       if (my !== this.seq || !isCurrent()) return null;
       const merged = keepLoaded(page.jobs, this.tree);
       if (page.has_more && this.tree.length > merged.length) {
@@ -60,6 +63,7 @@ export class JenkinsTreeStore {
       }
       this.tree = merged;
       this.error = '';
+      this.loadOpen(ctrlId, isCurrent);
       return merged;
     } catch (e) {
       if (my === this.seq && isCurrent()) this.error = loadErrorText(e);
@@ -98,12 +102,22 @@ export class JenkinsTreeStore {
       j.children_has_more = page.has_more;
       j.children_next_offset = page.has_more ? (page.next_offset ?? page.jobs.length) : undefined;
       this.tree = [...this.tree];
+      this.loadOpen(ctrlId, isCurrent);
     } catch (e) {
       if (isCurrent()) {
         this.folderErrors = { ...this.folderErrors, [j.full_name]: loadErrorText(e) };
       }
     } finally {
       this.folderLoading.delete(j.full_name);
+    }
+  }
+
+  /** Folders kept open (a reload, a restart) whose children the tree read did
+   *  not bring: read them, so an open folder never shows empty. */
+  private loadOpen(ctrlId: string, isCurrent: () => boolean): void {
+    for (const full of this.open) {
+      const j = findJob(this.tree, full);
+      if (j && isContainer(j) && !j.children) void this.loadFolder(ctrlId, j, isCurrent);
     }
   }
 

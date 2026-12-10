@@ -113,3 +113,131 @@ jobs:
           }
         }
       }
+      // ── CI/CD page fixtures (approvals, history, lists). No dollar-brace
+      // anywhere: JCasC would interpolate it, so the scripts concatenate.
+      folder('acme') { description('Nested folders for the CI/CD page') }
+  # Job DSL resolves a parent only once an earlier script created it.
+  - script: |
+      folder('acme/platform')
+      folder('acme/fleet') { description('Many small jobs (lists, filter speed)') }
+  - script: |
+      folder('acme/platform/deploy')
+  - script: |
+      (1..60).each { i ->
+        pipelineJob('acme/fleet/svc-' + String.format('%02d', i)) {
+          definition { cps { sandbox(true); script("pipeline { agent none; stages { stage('Build') { steps { echo 'ok' } } } }") } }
+        }
+      }
+      // Every input-step parameter kind; a production-named stage; the build's
+      // version in its display name as real pipelines write it.
+      pipelineJob('acme/platform/deploy/svc-gateway-release') {
+        description('Approval with every parameter kind, then a production deploy')
+        definition { cps { sandbox(true); script('''
+      def v = '1.4.' + env.BUILD_NUMBER
+      currentBuild.displayName = '#' + env.BUILD_NUMBER + ' - release/' + v + ' [abc1234] by sandbox'
+      stage('Build') { echo 'building ' + v }
+      stage('Approve release') {
+        def picked = input(id: 'Release', message: 'Release svc-gateway ' + v + '?', ok: 'Release',
+          submitter: 'admin,otto-builder',
+          parameters: [
+            string(name: 'TICKET', defaultValue: 'OPS-1', description: 'Change ticket'),
+            text(name: 'NOTES', defaultValue: 'line one', description: 'Release notes'),
+            booleanParam(name: 'SMOKE', defaultValue: true, description: 'Run smoke tests'),
+            choice(name: 'REGION', choices: ['eu', 'us', 'ap'], description: 'Region'),
+            password(name: 'DEPLOY_KEY', defaultValue: 'sandbox-default', description: 'Deploy key')
+          ])
+        echo 'ANSWER TICKET=' + picked.TICKET + ' NOTES=' + picked.NOTES.replace('\\n', '|') + ' SMOKE=' + picked.SMOKE + ' REGION=' + picked.REGION + ' DEPLOY_KEY_SET=' + (picked.DEPLOY_KEY != null)
+      }
+      stage('Deploy to production') {
+        input(id: 'Prod', message: 'Deploy ' + v + ' to production?', ok: 'Deploy')
+        echo 'deployed ' + v
+      }
+      ''') } }
+      }
+      // A multi-select as pipelines usually declare one (Extended Choice):
+      // its choices are not in the input API, so Otto sends this to Jenkins.
+      pipelineJob('acme/platform/deploy/multi-select') {
+        definition { cps { sandbox(true); script('''
+      stage('Pick') {
+        def s = input(id: 'Pick', message: 'Which services?', parameters: [
+          extendedChoice(name: 'SERVICES', type: 'PT_CHECKBOX', value: 'api,web,worker', defaultValue: 'api', multiSelectDelimiter: ',', description: 'Services')
+        ])
+        echo 'ANSWER SERVICES=' + s
+      }
+      ''') } }
+      }
+      // Declarative input (stage directive).
+      pipelineJob('acme/platform/deploy/web-declarative') {
+        definition { cps { sandbox(true); script('''
+      pipeline {
+        agent none
+        stages {
+          stage('Build') { steps { echo 'build' } }
+          stage('Deploy to staging') {
+            input {
+              message 'Deploy web to staging?'
+              ok 'Deploy'
+              parameters {
+                string(name: 'TAG', defaultValue: 'latest', description: 'Image tag')
+                choice(name: 'SIZE', choices: ['small', 'large'], description: 'Size')
+                booleanParam(name: 'DRY', defaultValue: false, description: 'Dry run')
+              }
+            }
+            steps { echo 'DEPLOYED TAG=' + TAG + ' SIZE=' + SIZE + ' DRY=' + DRY }
+          }
+        }
+      }
+      ''') } }
+      }
+      // A failing test stage (JUnit report with one failure).
+      pipelineJob('team/tests-fail') {
+        definition { cps { sandbox(true); script('''
+      pipeline {
+        agent { label 'linux' }
+        stages {
+          stage('Build') { steps { echo 'build ok' } }
+          stage('Test') {
+            steps {
+              writeFile file: 'reports/t.xml', text: '<testsuite name="shop" tests="2" failures="1"><testcase classname="shop.Cart" name="adds"/><testcase classname="shop.Cart" name="totals"><failure message="expected 3 but was 2">AssertionError</failure></testcase></testsuite>'
+              junit 'reports/*.xml'
+              error 'tests failed'
+            }
+          }
+        }
+      }
+      ''') } }
+      }
+      // A long poll loop (log that keeps growing).
+      pipelineJob('team/long-poll') {
+        parameters { stringParam('LOOPS', '400', 'Iterations (2 s each)') }
+        definition { cps { sandbox(true); script('''
+      pipeline {
+        agent none
+        stages {
+          stage('Wait for rollout') {
+            steps { script { for (int i = 1; i <= (params.LOOPS ?: '400').toInteger(); i++) { echo 'waiting for rollout of svc-gateway: ' + i + ' of ' + params.LOOPS; sleep 2 } } }
+          }
+        }
+      }
+      ''') } }
+      }
+      // Many builds (history, picker, find): a branch parameter, a version,
+      // a flaky test stage. up.sh queues 45 builds once.
+      pipelineJob('acme/shop-build') {
+        logRotator { numToKeep(200) }
+        parameters {
+          stringParam('gitBranch', 'main', 'Branch to build')
+          choiceParam('ENV', ['dev', 'staging'], 'Target')
+          stringParam('NOTE', '', 'Free text (keeps queued builds apart)')
+        }
+        definition { cps { sandbox(true); script('''
+      pipeline {
+        agent none
+        stages {
+          stage('Build') { steps { script { currentBuild.displayName = '#' + env.BUILD_NUMBER + ' - ' + params.gitBranch + '/2.0.' + env.BUILD_NUMBER + ' [abc' + (1000 + env.BUILD_NUMBER.toInteger()) + '] by sandbox' } } }
+          stage('Test') { steps { script { if (env.BUILD_NUMBER.toInteger() % 5 == 0) { error 'flaky test' } } } }
+          stage('Publish') { steps { echo 'published' } }
+        }
+      }
+      ''') } }
+      }
