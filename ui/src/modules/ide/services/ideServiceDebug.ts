@@ -2,6 +2,7 @@
 // (`ide.debugHub`) as { id, config id, state, stopping }; `select` / `stop` /
 // `restart` act on one session by id (Stop or Restart twice kills: IdeDebugHub).
 
+import { lsGet, lsSet } from '../../../lib/storage';
 import { ide } from '../ideStore.svelte';
 
 export interface ServiceDebugSession {
@@ -14,8 +15,12 @@ export interface ServiceDebugSession {
 }
 
 /** A detected (`auto:`) configuration is debugged as an ad-hoc launch, so its session
- *  carries no config id: the first new session after a row's Debug press is that row's. */
-const byRow = new Map<string, string>();
+ *  carries no config id: the first new session after a row's Debug press is that row's.
+ *  Kept (session id → config id, the newest 50) so a reload still shows it as Debugging. */
+const ROWS_KEY = 'otto.ide.servicesDebugRows';
+const byRow = new Map<string, string>(((): [string, string][] => {
+  try { return Object.entries(JSON.parse(lsGet(ROWS_KEY) ?? '{}') as Record<string, string>); } catch { return []; }
+})());
 let pending: { configId: string; before: Set<string> } | null = null;
 
 export function serviceDebugSessions(): ServiceDebugSession[] {
@@ -23,7 +28,11 @@ export function serviceDebugSessions(): ServiceDebugSession[] {
   const out: ServiceDebugSession[] = [];
   for (const s of ide.debugHub.items) {
     if (s.state === 'exited') continue;
-    if (pending && !pending.before.has(s.id)) { byRow.set(s.id, pending.configId); pending = null; }
+    if (pending && !pending.before.has(s.id)) {
+      byRow.set(s.id, pending.configId);
+      pending = null;
+      lsSet(ROWS_KEY, JSON.stringify(Object.fromEntries([...byRow].slice(-50))));
+    }
     out.push({ id: s.id, configId: s.config_id ?? byRow.get(s.id) ?? null, state: s.state, stopping: stopping.includes(s.id) });
   }
   return out;

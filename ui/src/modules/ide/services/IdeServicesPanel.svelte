@@ -45,8 +45,10 @@
     const on = (dockVisible?.() ?? true) && Boolean(ide.target.root) && !ide.collabIsGuest;
     void ide.target.kind; void ide.target.connection_id;
     if (!on) return;
-    untrack(() => ideServicesLive.connect(ide.targetQuery()));
-    return () => ideServicesLive.disconnect();
+    // After a reload the debug sessions are followed from here too, so their rows say Debugging.
+    const ctl = new AbortController();
+    untrack(() => { ideServicesLive.connect(ide.targetQuery()); void ide.debugHub.followLive(ctl.signal); });
+    return () => { ctl.abort(); ideServicesLive.disconnect(); };
   });
   // The detected configurations come with the full environment load: once per project
   // (a failed one shows Retry instead of trying again by itself).
