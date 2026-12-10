@@ -16,7 +16,7 @@ use otto_flows::security::Verdict;
 use otto_flows::types::{RunStatus, StartThreadFlowReq};
 use otto_flows::{FlowsService, RuntimeFlowExecutor, SecurityHost};
 use otto_ide::http::security_targets::{review_job, review_targets};
-use otto_security::review::fixture::{Fixture, ALICE, BOB, CBO_TOKEN};
+use otto_security::review::fixture::{Fixture, ALICE, BOB, PARTNER_TOKEN};
 use otto_security::review::profiles::{
     self, Extract, Inject, InjectAs, Kind, LoginSpec, ProfileSpec, Role, Secret, Source,
 };
@@ -136,7 +136,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
         .create("sec-review", "unused", "Reviewer", true)
         .await
         .unwrap();
-    // Two repositories the route discovery reads: the api's and the cbo's.
+    // Two repositories the route discovery reads: the api's and the partner's.
     let root = temp.path().join("ws");
     for (repo, code) in [
         (
@@ -148,7 +148,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
              router.get('/api/legacy/me', requireAuth, legacyMe);\n",
         ),
         (
-            "cbo",
+            "partner",
             "const router = express.Router();\nrouter.get('/v1/me', requireAuth, me);\n",
         ),
     ] {
@@ -180,19 +180,19 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
         kind: Kind::Static,
         inject: Inject {
             as_: InjectAs::Header,
-            name: "jwt-auth".into(),
+            name: "x-partner-key".into(),
         },
         ..ProfileSpec::default()
     };
-    let (cbo, cbo_accounts) = target(
+    let (partner, partner_accounts) = target(
         &pool,
         &secrets,
         owner,
-        ("cbo", fixture.cbo_url(), &root.join("cbo")),
+        ("partner", fixture.partner_url(), &root.join("partner")),
         vec![(
             operator,
             Secret::Static {
-                value: CBO_TOKEN.into(),
+                value: PARTNER_TOKEN.into(),
             },
         )],
     )
@@ -274,7 +274,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
         preset_id: "/security".into(),
         root_session_id: None,
         title: Some("Review the gateways".into()),
-        prompt: "Review the api and the cbo\nOTTO_FAKE: reply {\"declined\":{\"reason\":\"not allowed here\"}}"
+        prompt: "Review the api and the partner\nOTTO_FAKE: reply {\"declined\":{\"reason\":\"not allowed here\"}}"
             .into(),
         cwd: ws.root_path.clone(),
         skills: vec![],
@@ -287,7 +287,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
                 "lanes": ["access_control", "exposure"],
                 "targets": [
                     {"target_id": api, "primary": api_accounts[0], "secondary": api_accounts[1]},
-                    {"target_id": cbo, "primary": cbo_accounts[0]},
+                    {"target_id": partner, "primary": partner_accounts[0]},
                 ],
                 "fix": false,
             },
@@ -331,7 +331,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
             .filter(|f| f.meta.get("target").and_then(Value::as_str) == Some(target))
             .collect()
     };
-    for target in ["api", "cbo"] {
+    for target in ["api", "partner"] {
         assert!(
             !on(target).is_empty(),
             "no daemon finding on {target}: {:#?}",
@@ -379,7 +379,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
     secrets_seen.extend([
         ALICE.1.into(),
         BOB.1.into(),
-        CBO_TOKEN.into(),
+        PARTNER_TOKEN.into(),
         UNPICKED.into(),
     ]);
     let mut transcripts = String::new();

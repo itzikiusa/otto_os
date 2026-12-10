@@ -280,20 +280,20 @@ fn versions_come_from_the_file_then_the_subject() {
 
 #[test]
 fn build_and_source_commit_come_from_the_version() {
-    assert_eq!(build_of("6.00.10-334-732a624"), Some(334));
+    assert_eq!(build_of("4.12.3-217-5e0c9ab"), Some(217));
     assert_eq!(build_of("26.12.08-7-0a1b2c3d"), Some(7));
     assert_eq!(build_of("1.2.3"), None);
-    assert_eq!(build_of("334"), None);
+    assert_eq!(build_of("217"), None);
     assert_eq!(build_of("1.2.3-rc1"), None);
     assert_eq!(
-        source_commit_of("6.00.10-334-732a624").as_deref(),
-        Some("732a624")
+        source_commit_of("4.12.3-217-5e0c9ab").as_deref(),
+        Some("5e0c9ab")
     );
     assert_eq!(
         source_commit_of("1.0-1-ABCDEF0123").as_deref(),
         Some("abcdef0123")
     );
-    assert_eq!(source_commit_of("1.2.3-334"), None);
+    assert_eq!(source_commit_of("1.2.3-217"), None);
     assert_eq!(source_commit_of("1.2.3-xyz1234"), None);
     assert_eq!(source_commit_of("nodash"), None);
 }

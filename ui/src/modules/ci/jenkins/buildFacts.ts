@@ -23,7 +23,7 @@ export function pickerBuilds(rows: readonly JenkinsBuildFacts[], filter: PickFil
   return rows.filter((r) => !r.building || filter === 'all').filter(keep).slice(0, max);
 }
 
-/** "#334 · 1.02.03 · Failed" — what a picker row and a search hit say first. */
+/** "#217 · 1.02.03 · Failed" — what a picker row and a search hit say first. */
 export function buildLabel(b: JenkinsBuildFacts | (JenkinsBuildSummary & { display_name?: string; version?: string })): string {
   return [`#${b.number}`, versionText(b), buildStatus(b).label].filter(Boolean).join(' · ');
 }

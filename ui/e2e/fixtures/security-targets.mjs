@@ -7,13 +7,13 @@
 //   cookie. GET /api/orders/{id} has an IDOR (any account reads any order),
 //   /api/public/orders needs no login, /api/legacy/me accepts alg none.
 //   The spec mirrors the accounts below.
-// * cbo: every route needs the static header `jwt-auth: CBO_TOKEN`; HEAD is
+// * partner: every route needs the static header `x-partner-key: PARTNER_TOKEN`; HEAD is
 //   405 by design; GET /v1/me.
 import { createServer } from 'node:http';
 
 const ALICE = ['alice', 'alice-Pa55-7f3c9e'];
 const BOB = ['bob', 'bob-Pa55-2a81d4'];
-const CBO_TOKEN = 'cbo-static-4b1e2f90aa';
+const PARTNER_TOKEN = 'partner-static-4b1e2f90aa';
 /** Order id → owner (1 = alice, 2 = bob). */
 const ORDERS = [[1, 1], [2, 2], [3, 1]];
 
@@ -86,18 +86,18 @@ async function startSecurityTargets(onIssue) {
     const order = id && ORDERS.find(([o]) => o === Number(id));
     return order ? [200, {}, { id: order[0], owner: order[1] }] : [404, {}, { error: 'not found' }];
   });
-  const cbo = await listen((req) => {
+  const partner = await listen((req) => {
     if (req.method === 'HEAD') return [405, {}, {}];
-    if (req.headers['jwt-auth'] !== CBO_TOKEN) return [401, {}, { error: 'unauthorized' }];
+    if (req.headers['x-partner-key'] !== PARTNER_TOKEN) return [401, {}, { error: 'unauthorized' }];
     return req.url === '/v1/me' ? [200, {}, { operator: 'ops' }] : [404, {}, { error: 'not found' }];
   });
   const url = (s) => `http://127.0.0.1:${s.address().port}`;
-  return { apiUrl: url(api), cboUrl: url(cbo) };
+  return { apiUrl: url(api), partnerUrl: url(partner) };
 }
 
 // Run as a child of the spec (`node security-targets.mjs`): one JSON line
 // with both URLs, then one per issued token; it exits with its parent.
-const { apiUrl, cboUrl } = await startSecurityTargets((token) => console.log(JSON.stringify({ token })));
-console.log(JSON.stringify({ apiUrl, cboUrl }));
+const { apiUrl, partnerUrl } = await startSecurityTargets((token) => console.log(JSON.stringify({ token })));
+console.log(JSON.stringify({ apiUrl, partnerUrl }));
 process.stdin.resume();
 process.stdin.on('end', () => process.exit(0));
