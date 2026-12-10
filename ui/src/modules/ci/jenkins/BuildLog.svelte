@@ -240,7 +240,7 @@
         pending = { line: anchor.line, offset: anchor.offset, center: false };
         for (const s of o.stages) if (view.folds[`s${s.id}`] && s.lines[0] <= anchor.line && anchor.line < s.lines[1]) void model.needPage(s.id, 0);
         seek();
-      } else if (o.first_error && !o.more && view.mode === 'structured') {
+      } else if (o.first_error && !o.more && o.result !== 'SUCCESS' && view.mode === 'structured') {
         reveal(o.first_error.line, o.first_error.stage, o.first_error.block, true);
       } else if (stage) {
         revealStage(stage.name);
