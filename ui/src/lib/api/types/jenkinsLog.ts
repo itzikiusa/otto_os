@@ -74,7 +74,7 @@ export interface JenkinsLogOutline {
  * `fields` by kind: shell { command, commands, exit_code? } · http { method, url,
  * status?, reason? } · echo { messages } · sleep { seconds } · loop { checks,
  * period, seconds?, last? } · docker_build { steps, cached, image? } · docker_push
- * { layers, pushed, existed, digest? } · tests { passed, failed, skipped } ·
+ * { layers, pushed | pulled, existed, digest? } · tests { passed, failed, skipped } ·
  * input { message, outcome: 'waiting' | 'approved' | 'aborted', by? } · git
  * { commit?, branch?, subject?, remote? (without user:token) } · setup { template?, libraries? } · step { steps }.
  */
@@ -116,7 +116,7 @@ export interface JenkinsLogBlocks {
  * - yaml / file: { language: 'yaml' | 'dockerfile' | 'properties' | 'env' | 'xml' | 'sql' | 'groovy' | 'shell', name? }
  * - table: { header: string[], rows: string[][] }
  * - docker_build: { steps: { id: string, name: string, instruction: string, cached: boolean, done: boolean, error: boolean, seconds?: number, lines: JenkinsLogRange }[], image? }
- * - docker_push: { layers, pushed, existed, digest?, tag? }
+ * - docker_push: { layers, pushed, pulled, existed, digest?, tag? }   (title 'docker pull' or 'docker push')
  * - tests: { framework: 'go' | 'maven' | 'gradle' | 'junit' | 'karma' | 'jest' | 'playwright', passed, failed, skipped, coverage?, rows: { name: string, result: 'pass' | 'fail' | 'skip', seconds?: number, coverage?: string, line: number }[] }   (failures first, ≤ 500 rows)
  * - frontend: { chunks: { name: string, size: string, raw?: string }[], diagnostics: { level: 'error' | 'warning', file?: string, line?: number, message: string, at: number }[] }
  * - stack: { language: 'java' | 'go' | 'python' | 'node', message: string, frames: number, app_frames: number[] }   (line indexes of application frames)

@@ -641,6 +641,46 @@ fn detector_docker_build() {
     all_plain("#1 alone");
 }
 
+/// A pull says what it pulled, not "0 pushed" (block summary and body).
+#[test]
+fn a_docker_pull_says_pulled() {
+    let text = [
+        "[Pipeline] sh",
+        "+ docker pull registry.example.com/shop:1.2",
+        "1.2: Pulling from shop",
+        "aae373e1143e: Pulling fs layer",
+        "ac12dc9708de: Pulling fs layer",
+        "bd34ee1a2b3c: Already exists",
+        "aae373e1143e: Pull complete",
+        "ac12dc9708de: Pull complete",
+        "Digest: sha256:abc123",
+        "Status: Downloaded newer image for registry.example.com/shop:1.2",
+        "",
+    ]
+    .join("\n");
+    let o = parse_all(text.as_bytes());
+    let b = o
+        .blocks
+        .iter()
+        .find(|b| b.kind == Kind::DockerPush)
+        .unwrap();
+    assert_eq!(b.summary.as_deref(), Some("2 pulled · 1 existed"));
+    assert_eq!(b.fields["pulled"], 2);
+    let p = only(
+        &text.lines().skip(2).collect::<Vec<_>>().join("\n"),
+        Kind::DockerPush,
+    );
+    let d = p.data.unwrap();
+    assert_eq!(
+        (
+            d["pulled"].as_u64(),
+            d["pushed"].as_u64(),
+            d["existed"].as_u64()
+        ),
+        (Some(2), Some(0), Some(1))
+    );
+}
+
 #[test]
 fn detector_docker_push() {
     let p = only(&SETUP_AND_BUILD[30..36].join("\n"), Kind::DockerPush);

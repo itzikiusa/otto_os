@@ -439,7 +439,7 @@ impl Detect<'_> {
             return None;
         }
         let mut ids: HashSet<&str> = HashSet::new();
-        let (mut pushed, mut existed) = (0u32, 0u32);
+        let (mut pushed, mut pulled, mut existed) = (0u32, 0u32, 0u32);
         let mut digest = None;
         let mut tag = None;
         let mut pulling = false;
@@ -448,7 +448,8 @@ impl Detect<'_> {
             if let Some(st) = layer_state(s) {
                 ids.insert(&s[..12]);
                 match st {
-                    "Pushed" | "Pull complete" => pushed += 1,
+                    "Pushed" => pushed += 1,
+                    "Pull complete" => pulled += 1,
                     "Layer already exists" | "Already exists" => existed += 1,
                     _ => {}
                 }
@@ -461,7 +462,8 @@ impl Detect<'_> {
                 pulling = true;
             }
         }
-        let mut data = json!({ "layers": ids.len(), "pushed": pushed, "existed": existed });
+        let mut data =
+            json!({ "layers": ids.len(), "pushed": pushed, "pulled": pulled, "existed": existed });
         if let Some(d) = digest {
             data["digest"] = d.into();
         }

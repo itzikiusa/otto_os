@@ -52,7 +52,7 @@ export const dockerPush: PartRenderer = (p, i) => {
   const layers = num(d.layers);
   const out: BodyRow[] = [];
   if (str(d.tag)) out.push({ r: 'kv', line: p.lines[0], k: 'Image', v: str(d.tag)! });
-  if (layers !== undefined) out.push({ r: 'kv', line: p.lines[0], k: 'Layers', v: `${count(layers, 'layer')} · ${num(d.pushed) ?? 0} pushed · ${num(d.existed) ?? 0} already existed` });
+  if (layers !== undefined) out.push({ r: 'kv', line: p.lines[0], k: 'Layers', v: `${count(layers, 'layer')} · ${p.title === 'docker pull' ? `${num(d.pulled) ?? 0} pulled` : `${num(d.pushed) ?? 0} pushed`} · ${num(d.existed) ?? 0} already existed` });
   if (str(d.digest)) out.push({ r: 'kv', line: p.lines[0], k: 'Digest', v: str(d.digest)! });
   return [...out, ...outputFold(p.lines, `p${i}.out`, 'Progress output')];
 };

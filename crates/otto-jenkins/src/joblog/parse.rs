@@ -100,6 +100,7 @@ struct Acc {
     cached: u32,
     push: u32,
     pushed: u32,
+    pulled: u32,
     existed: u32,
     tests: u32,
     passed: u32,
@@ -713,7 +714,8 @@ impl Parser {
             acc.push += 1;
             match state {
                 "Pushed" => acc.pushed += 1,
-                "Layer already exists" => acc.existed += 1,
+                "Pull complete" => acc.pulled += 1,
+                "Layer already exists" | "Already exists" => acc.existed += 1,
                 _ => {}
             }
         } else if let Some(i) = t.find("digest: sha256:") {
@@ -753,10 +755,15 @@ impl Parser {
                 ));
             }
             Kind::DockerPush => {
-                set_in(b, "layers", (acc.pushed + acc.existed).into());
-                set_in(b, "pushed", acc.pushed.into());
+                let (n, did) = if acc.pulled > acc.pushed {
+                    (acc.pulled, "pulled")
+                } else {
+                    (acc.pushed, "pushed")
+                };
+                set_in(b, "layers", (n + acc.existed).into());
+                set_in(b, did, n.into());
                 set_in(b, "existed", acc.existed.into());
-                b.summary = Some(format!("{} pushed · {} existed", acc.pushed, acc.existed));
+                b.summary = Some(format!("{n} {did} · {} existed", acc.existed));
             }
             Kind::Tests => {
                 set_in(b, "passed", acc.passed.into());
