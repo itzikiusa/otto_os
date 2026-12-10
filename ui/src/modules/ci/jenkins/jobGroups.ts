@@ -16,6 +16,10 @@ export interface GroupEntry {
   note?: string;
   /** Trailing time, epoch ms. */
   at?: number;
+  /** Another connection's name: the entry lives there (a click switches). */
+  where?: string;
+  /** That connection's id. */
+  controller?: string;
 }
 
 export type GroupRow =
@@ -48,7 +52,7 @@ export function groupRows(
     if (!hits.length) return;
     const open = !!q || !collapsed.has(group);
     head.push({ kind: 'group', key: `g:${group}`, group, label: GROUP_LABEL[group], count: hits.length, open, depth: 0 });
-    if (open) for (const entry of hits) head.push({ kind: 'entry', key: `${group}:${entry.job}#${entry.number ?? ''}`, group, entry, depth: 0 });
+    if (open) for (const entry of hits) head.push({ kind: 'entry', key: `${group}:${entry.controller ? `${entry.controller}|` : ''}${entry.job}#${entry.number ?? ''}`, group, entry, depth: 0 });
   };
   add('waiting', groups.waiting);
   add('pinned', groups.pinned);

@@ -1,0 +1,340 @@
+<script lang="ts">
+  // The build page's History tab (DESIGN §3, §7; mockup 3): the job's summary
+  // strip (success rate, median duration, the stage that fails most, duration
+  // bars newest on the right), a search and a result filter, then one row per
+  // build with a tick per stage — from the daemon's build-facts cache, paged.
+  // Kept per connection (jenkinsViewState "history"): search, filter, scroll
+  // and the row picked; the list itself stays in page memory, so a return
+  // paints at once and refreshes once after the frame. Phone: stacked rows.
+  import { untrack } from 'svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
+  import StatusGlyph, { type GlyphStatus } from '../../../lib/components/StatusGlyph.svelte';
+  import VirtualList from '../../../lib/components/VirtualList.svelte';
+  import { rel } from '../../../lib/stores/now.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
+  import type { JenkinsBuildFacts } from '../../../lib/api/types';
+  import { durationBars, percent, versionText } from './buildFacts';
+  import type { BuildTabProps } from './buildTabs';
+  import { pageMemory } from './jenkinsPageMemory';
+  import { buildStatus, durationText, stageStatus } from './jenkinsModel';
+  import { getJenkinsViewState, setJenkinsViewState, type HistoryResult } from './jenkinsViewState';
+
+  let { controller, job, number, onpick }: BuildTabProps = $props();
+
+  // svelte-ignore state_referenced_locally
+  const store = pageMemory(controller).history;
+  // svelte-ignore state_referenced_locally
+  const kept = getJenkinsViewState(controller)?.history;
+  let search = $state(kept?.search ?? '');
+  let result = $state<HistoryResult>(kept?.result ?? 'all');
+  const keep = (patch: Partial<NonNullable<typeof kept>>) => {
+    const prev = getJenkinsViewState(controller)?.history ?? { search: '', result: 'all' as const, scroll: 0, selected: null };
+    setJenkinsViewState(controller, { history: { ...prev, ...patch } });
+  };
+
+  const FILTERS: { id: HistoryResult; label: string }[] = [
+    { id: 'all', label: 'All' },
+    { id: 'success', label: 'Succeeded' },
+    { id: 'failure', label: 'Failed' },
+    { id: 'running', label: 'Running' },
+    { id: 'aborted', label: 'Aborted' },
+  ];
+  const GLYPH: Record<string, GlyphStatus> = { running: 'running', succeeded: 'success', failed: 'failed', unstable: 'needs', aborted: 'idle', not_built: 'idle', none: 'idle' };
+
+  const key = $derived(`${job}\n${search.trim()}\n${result}`);
+  const data = $derived(store.tab && store.tabKey === key ? store.tab : null);
+  const isCurrent = () => true;
+  const load = (more = false) => void store.loadTab(controller, job, search, result, isCurrent, more);
+
+  // First paint from memory when it holds this query; one read after the
+  // frame either way (new builds since), and on every change of the query.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let first = true;
+  $effect(() => {
+    void key;
+    untrack(() => {
+      clearTimeout(timer);
+      const delay = first ? 0 : 250;
+      first = false;
+      timer = setTimeout(() => requestAnimationFrame(() => load()), delay);
+    });
+    return () => clearTimeout(timer);
+  });
+
+  const s = $derived(data?.summary);
+  const bars = $derived(s ? durationBars(s.durations) : []);
+  const rows = $derived(data?.rows ?? []);
+  const phone = $derived(viewport.isPhone);
+
+  // Kept scroll: restored once the rows are there, saved as it changes.
+  let wrap = $state<HTMLElement | null>(null);
+  let restored = false;
+  $effect(() => {
+    if (restored || !wrap || rows.length === 0) return;
+    restored = true;
+    const list = wrap.querySelector<HTMLElement>('.h-list');
+    if (list && kept?.scroll) list.scrollTop = kept.scroll;
+  });
+  function onScroll(e: Event): void {
+    const t = e.target as HTMLElement;
+    if (restored && t.classList?.contains('h-list')) keep({ scroll: t.scrollTop });
+  }
+
+  function pick(r: JenkinsBuildFacts): void {
+    keep({ selected: r.number });
+    if (r.number !== number) onpick(r.number);
+  }
+
+  const tickTone = (st: string) => stageStatus(st).tone;
+  const resultWord = (r: JenkinsBuildFacts) => {
+    const word = buildStatus(r).label;
+    const failed = r.stages?.find((t) => t.status === 'failed' || t.status === 'failure' || t.status === 'paused');
+    return failed && !r.building && r.result !== 'SUCCESS' ? `${word} · ${failed.name}` : r.building && failed ? `Waiting · ${failed.name}` : word;
+  };
+</script>
+
+<div class="hist" bind:this={wrap} onscrollcapture={onScroll} data-testid="jk-history">
+  {#if s && s.builds > 0}
+    <div class="strip">
+      <div class="card"><b>{percent(s.success_rate)}</b><span>succeeded · last {s.builds} builds</span></div>
+      <div class="card"><b>{s.median_duration_ms !== undefined ? durationText(s.median_duration_ms) : '—'}</b><span>median duration</span></div>
+      <div class="card">
+        {#if s.failing_stage}<b dir="auto">{s.failing_stage.name}</b><span>fails most often · {s.failing_stage.failures} of {s.failing_stage.of_failures} failures</span>
+        {:else}<b>—</b><span>no failing stage</span>{/if}
+      </div>
+      <div class="card">
+        <div class="bars" aria-hidden="true">
+          {#each bars as bar (bar.number)}<i class="bar tone-{buildStatus({ result: bar.result, building: false }).tone}" style:block-size="{Math.round(bar.h * 100)}%"></i>{/each}
+        </div>
+        <span>duration, newest on the right</span>
+      </div>
+    </div>
+  {/if}
+
+  <div class="filters">
+    <input
+      class="input search"
+      type="search"
+      dir="auto"
+      aria-label="Search builds"
+      placeholder="Search builds: version, branch, commit, person, parameter"
+      bind:value={search}
+      oninput={(e) => keep({ search: e.currentTarget.value })}
+      data-testid="jk-history-search"
+    />
+    <div class="segmented" role="group" aria-label="Result">
+      {#each FILTERS as f (f.id)}
+        <button type="button" class:active={result === f.id} aria-pressed={result === f.id} onclick={() => { result = f.id; keep({ result: f.id }); }}>{f.label}</button>
+      {/each}
+    </div>
+    {#if data}<span class="count">{data.rows.length} of {data.total}{data.more_in_jenkins ? '+' : ''} builds</span>{/if}
+  </div>
+  {#if data?.refresh_error}<p class="note">Jenkins did not answer; showing what Otto has. {data.refresh_error}</p>{/if}
+
+  {#if store.tabError && !data}
+    <div class="pad"><LoadState variant="compact" what="the history" error={store.tabError} onretry={() => load()} empty /></div>
+  {:else if !data}
+    <div class="pad"><LoadState variant="compact" what="the history" loading empty rows={4} /></div>
+  {:else if rows.length === 0}
+    <p class="note">{search.trim() || result !== 'all' ? 'No builds match.' : 'No builds of this job yet.'}</p>
+  {:else}
+    {#if !phone}
+      <div class="row head" aria-hidden="true">
+        <span>Build</span><span>Version</span><span>Result</span><span>Branch</span><span>Commit</span><span>Started by</span><span>When</span><span>Duration</span><span>Stages</span>
+      </div>
+    {/if}
+    <VirtualList items={rows} estimateHeight={phone ? 64 : 36} class="h-list" key={(r) => r.number}>
+      {#snippet row(r)}
+        {@const st = buildStatus(r)}
+        <button type="button" class="row" class:phone class:sel={r.number === number} aria-current={r.number === number ? 'true' : undefined} onclick={() => pick(r)} data-testid="jk-history-row-{r.number}">
+          {#if phone}
+            <span class="l1"><StatusGlyph status={GLYPH[st.key]} /> <b>#{r.number}</b> <span class="mono">{versionText(r)}</span> <span class="dim">{resultWord(r)}</span></span>
+            <span class="l2 dim">{[r.started_by, rel(r.timestamp, { compact: true }), r.building ? '' : durationText(r.duration_ms)].filter(Boolean).join(' · ')}</span>
+          {:else}
+            <span class="c-num"><StatusGlyph status={GLYPH[st.key]} /> <b>#{r.number}</b></span>
+            <span class="mono ell">{versionText(r)}</span>
+            <span class="ell">{resultWord(r)}</span>
+            <span class="mono ell" dir="auto">{r.branch ?? ''}</span>
+            <span class="mono">{r.commit?.slice(0, 7) ?? ''}</span>
+            <span class="ell" dir="auto">{r.started_by ?? ''}</span>
+            <span class="dim">{rel(r.timestamp)}</span>
+            <span class="dim">{r.building ? '' : durationText(r.duration_ms)}</span>
+          {/if}
+          <span class="ticks" aria-label={r.stages ? r.stages.map((t) => `${t.name}: ${stageStatus(t.status).label}`).join(', ') : undefined}>
+            {#each r.stages ?? [] as t, i (i)}<i class="tick tone-{tickTone(t.status)}" title="{t.name} · {stageStatus(t.status).label}"></i>{/each}
+          </span>
+        </button>
+      {/snippet}
+    </VirtualList>
+    {#if data.next_offset !== undefined}
+      <div class="pad"><button type="button" class="btn small" disabled={store.tabMore} onclick={() => load(true)}>{store.tabMore ? 'Loading…' : 'Load older builds'}</button></div>
+    {/if}
+  {/if}
+</div>
+
+<style>
+  .hist {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+  }
+  .strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 8px;
+    padding: 10px 16px 4px;
+  }
+  .card {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    padding: 8px 12px;
+    border: 1px solid var(--separator);
+    border-radius: 8px;
+  }
+  .card b {
+    font-size: var(--fs-l);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .card span {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .bars {
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    block-size: 26px;
+  }
+  .bar {
+    flex: 1;
+    max-inline-size: 8px;
+    border-radius: 1px;
+    background: var(--separator);
+  }
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px;
+  }
+  .search {
+    flex: 1 1 220px;
+    min-width: 0;
+  }
+  .segmented {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  .count,
+  .dim {
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .count {
+    margin-inline-start: auto;
+  }
+  .note {
+    margin: 0;
+    padding: 6px 16px;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .pad {
+    padding: 6px 16px;
+  }
+  .hist :global(.h-list) {
+    flex: 1;
+    min-height: 0;
+  }
+  .row {
+    display: grid;
+    grid-template-columns: 90px minmax(80px, 1.2fr) minmax(90px, 1.4fr) minmax(80px, 1.2fr) 70px minmax(70px, 1fr) 90px 80px minmax(80px, 1fr);
+    align-items: center;
+    gap: 8px;
+    inline-size: 100%;
+    block-size: 36px;
+    padding: 0 16px;
+    border: 0;
+    border-bottom: 1px solid var(--separator);
+    background: transparent;
+    color: var(--text);
+    font-size: var(--fs-s);
+    text-align: start;
+    cursor: pointer;
+  }
+  .row:hover {
+    background: var(--hover);
+  }
+  .row.sel {
+    background: var(--sel-fill);
+  }
+  .row:focus-visible {
+    outline: 2px solid var(--accent-solid);
+    outline-offset: -2px;
+  }
+  .row.head {
+    block-size: 28px;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    cursor: default;
+  }
+  .row.head:hover {
+    background: transparent;
+  }
+  .row.phone {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: center;
+    gap: 4px;
+    block-size: 64px;
+  }
+  .l1,
+  .l2,
+  .c-num {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ell {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ticks {
+    display: flex;
+    gap: 2px;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .tick {
+    flex: none;
+    inline-size: 6px;
+    block-size: 12px;
+    border-radius: 1px;
+    background: var(--separator);
+  }
+  .tone-success {
+    background: var(--success);
+  }
+  .tone-danger {
+    background: var(--danger);
+  }
+  .tone-warning {
+    background: var(--warning);
+  }
+  .tone-info {
+    background: var(--info);
+  }
+</style>

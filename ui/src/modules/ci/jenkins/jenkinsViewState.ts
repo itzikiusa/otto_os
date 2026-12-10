@@ -16,7 +16,7 @@ export type JenkinsBuildTab = 'log' | 'tests' | 'artefacts' | 'changes' | 'envir
 export type JobGroup = 'waiting' | 'pinned' | 'recent' | 'all';
 
 /** History's result filter (the same words as the build picker's). */
-export type HistoryResult = 'all' | 'success' | 'failure' | 'waiting' | 'aborted';
+export type HistoryResult = 'all' | 'success' | 'failure' | 'running' | 'aborted';
 
 export interface RecentJob {
   job: string;

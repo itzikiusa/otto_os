@@ -3,6 +3,7 @@
 // - Running-build polling fetches ONLY lightweight status + stages.
 // - Tests failures, artefacts, and change sets load lazily on tab open with
 //   independent targeted retry that preserves the build, tab, and log position.
+import { ApiError } from '../../../lib/api/client';
 import { loadErrorText } from '../../../lib/loadError';
 import type { JenkinsBuildViewExt, JenkinsStage } from '../../../lib/api/types';
 import { jenkinsExtApi } from './jenkinsExtApi';
@@ -22,6 +23,8 @@ export class JenkinsBuildStore {
   number = $state<number | null>(null);
   view = $state<JenkinsBuildViewExt | null>(null);
   viewError = $state('');
+  /** Jenkins no longer has the build (404): the console falls back to the newest. */
+  missing = $state(false);
   stage = $state<JenkinsStage | null>(null);
   stagesRetrying = $state(false);
   testsLoading = $state(false);
@@ -37,6 +40,7 @@ export class JenkinsBuildStore {
     this.number = null;
     this.view = null;
     this.viewError = '';
+    this.missing = false;
     this.stage = null;
     this.stagesRetrying = false;
     this.testsLoading = false;
@@ -52,6 +56,7 @@ export class JenkinsBuildStore {
     this.number = n;
     this.view = null;
     this.viewError = '';
+    this.missing = false;
     this.extrasError = '';
     this.extrasLoading = false;
     this.testsLoading = false;
@@ -136,6 +141,7 @@ export class JenkinsBuildStore {
         this.missed++;
       } else {
         this.viewError = loadErrorText(e);
+        this.missing = e instanceof ApiError && e.status === 404;
       }
     }
   }

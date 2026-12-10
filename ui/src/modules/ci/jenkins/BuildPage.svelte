@@ -1,9 +1,12 @@
 <script lang="ts">
-  // The build page (design §3): a header row (status, build, duration,
-  // cause, branch / commit, parameters), the stage graph (parallel branches
-  // stacked), then Log · Tests · Artefacts · Changes. A failed build opens
-  // on its failing stage's log (the console picks the stage).
-  import { untrack } from 'svelte';
+  // The build page (CI/CD DESIGN §3): the facts row (status, the build picker,
+  // version, duration, who, branch and commit; the parameters behind one chip
+  // — on a phone the row folds to status, number and version), the state
+  // banner slot, the stage graph (parallel branches stacked, scrolling
+  // sideways), then Log · Tests · Artefacts · Changes and the registered tabs
+  // (buildTabs.ts: Environments, History). A failed build opens on its failing
+  // stage's log (the console picks the stage).
+  import { untrack, type Snippet } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import StatusBadge from '../../../lib/components/StatusBadge.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
@@ -14,7 +17,12 @@
   import { now } from '../../../lib/stores/now.svelte';
   import { toastError } from '../../../lib/toastError';
   import { jenkinsApi } from '../../../lib/api/jenkins';
-  import type { JenkinsBuildSummary, JenkinsBuildViewExt, JenkinsStage } from '../../../lib/api/types';
+  import type { JenkinsBuildFacts, JenkinsBuildSummary, JenkinsBuildViewExt, JenkinsStage } from '../../../lib/api/types';
+  import { rel } from '../../../lib/stores/now.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
+  import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import { buildHint, buildLabel, pickerBuilds, versionText, type PickFilter } from './buildFacts';
+  import { buildTabs } from './buildTabs';
   import { formatBytes, streamArtifactDownload } from './artifactDownload';
   import StageGraph from './StageGraph.svelte';
   import BuildLog from './BuildLog.svelte';
@@ -26,6 +34,12 @@
     controller: string;
     job: string;
     builds: JenkinsBuildSummary[];
+    /** The job's newest cached builds (history): the picker's rows. */
+    recent?: JenkinsBuildFacts[];
+    /** This build's cached facts (version, who started it). */
+    facts?: JenkinsBuildFacts;
+    /** The state banner (an input step waiting, …): above the stage bar. */
+    banner?: Snippet;
     view: JenkinsBuildViewExt;
     /** The stage whose log is shown; null = the whole log. */
     stage: JenkinsStage | null;
@@ -56,6 +70,9 @@
     controller,
     job,
     builds,
+    recent = [],
+    facts,
+    banner,
     view,
     stage,
     onstage,
@@ -87,12 +104,21 @@
   const st = $derived(buildStatus(d));
   const elapsed = $derived(d.building ? Math.max(0, now() - d.timestamp) : d.duration_ms);
   const tests = $derived(view.tests);
+  const extras = buildTabs.map((t) => ({ ...t, lazy: lazyComponent(t.load) }));
+  const shownExtras = $derived(extras.filter((t) => !t.show || t.show(controller, job)));
+  const extra = $derived(shownExtras.find((t) => t.id === tab));
   const tabs = $derived([
-    { id: 'log' as const, label: 'Log' },
-    { id: 'tests' as const, label: 'Tests', count: tests ? (tests.failed ? `${tests.failed} failed` : tests.passed) : undefined },
-    { id: 'artefacts' as const, label: 'Artefacts', count: d.artifacts.length || undefined },
-    { id: 'changes' as const, label: 'Changes', count: d.changes.length || undefined },
+    { id: 'log' as Tab, label: 'Log' },
+    { id: 'tests' as Tab, label: 'Tests', count: tests ? (tests.failed ? `${tests.failed} failed` : tests.passed) : undefined },
+    { id: 'artefacts' as Tab, label: 'Artefacts', count: d.artifacts.length || undefined },
+    { id: 'changes' as Tab, label: 'Changes', count: d.changes.length || undefined },
+    ...shownExtras.map((t) => ({ id: t.id, label: t.label })),
   ]);
+  const version = $derived(versionText(facts ?? d));
+  const who = $derived(facts?.started_by ?? d.causes[0]);
+  /** Phone: the facts row folds to status, number and version. */
+  let factsOpen = $state(false);
+  const folded = $derived(viewport.isPhone && !factsOpen);
   const graphView = $derived(view.stages.source === 'graph_view');
   /** "OS=linux › Build": the selected stage and its parent (a matrix cell's
    *  stages share names); the whole path is the button's title. */
@@ -115,11 +141,30 @@
     onstage(s);
   }
 
-  /** The build switcher: the header's menu button, not a native select (redesign.md "HeaderChrome"). */
+  /** The build picker (DESIGN §3, mockup 3b): the last builds with result,
+   *  version, who, when and duration; All / Failed / Succeeded; a link to
+   *  History. The shared menu (clamped, scrolls, a sheet on the phone). */
+  let pickFilter = $state<PickFilter>('all');
   function pickBuild(e: MouseEvent): void {
-    const list = builds.some((b) => b.number === d.number) ? builds : [d, ...builds];
-    const items = list.map((b) => ({ label: `#${b.number} · ${buildStatus(b).label}`, checked: b.number === d.number, action: () => (b.number !== d.number ? onpick(b.number) : undefined) }));
-    ctxMenu.show(e, items, { filter: list.length > 8, filterPlaceholder: 'Find a build' });
+    const anchor = e.currentTarget as HTMLElement;
+    const show = () => {
+      const filters: { id: PickFilter; label: string }[] = [
+        { id: 'all', label: 'All builds' },
+        { id: 'failure', label: 'Failed' },
+        { id: 'success', label: 'Succeeded' },
+      ];
+      const head = filters.map((f) => ({ label: f.label, checked: pickFilter === f.id, pinned: true, action: () => { pickFilter = f.id; queueMicrotask(show); } }));
+      const rows = recent.length
+        ? pickerBuilds(recent, pickFilter).map((b) => ({ label: buildLabel(b), hint: buildHint(b, (ms) => rel(ms, { compact: true })), checked: b.number === d.number, action: () => (b.number !== d.number ? onpick(b.number) : undefined) }))
+        : (builds.some((b) => b.number === d.number) ? builds : [d, ...builds]).map((b) => ({ label: `#${b.number} · ${buildStatus(b).label}`, checked: b.number === d.number, action: () => (b.number !== d.number ? onpick(b.number) : undefined) }));
+      const tail = shownExtras.some((t) => t.id === 'history') ? [{ separator: true, pinned: true }, { label: 'Open full history', icon: 'clock', pinned: true, action: () => setTab('history') }] : [];
+      ctxMenu.showAt(anchor, [...head, { separator: true, pinned: true }, ...(rows.length ? rows : [{ label: 'No builds match', disabled: true }]), ...tail], { filter: rows.length > 8, filterPlaceholder: 'Find a build' });
+    };
+    show();
+  }
+
+  function showParams(e: MouseEvent): void {
+    ctxMenu.show(e, shownParams.map((p, i) => ({ label: p, title: p, action: () => void copyWithToast(String(d.parameters[i].secret ? '' : (d.parameters[i].value ?? '')), d.parameters[i].name), disabled: d.parameters[i].secret })));
   }
 
   interface ActiveDownload {
@@ -178,8 +223,13 @@
   <div class="head">
     <StatusBadge status={st} testid="jk-build-status" />
     <button type="button" class="btn small ghost num" aria-haspopup="menu" aria-label="Build #{d.number}: pick another build" title="Pick a build" onclick={pickBuild} data-testid="jk-build-pick">#{d.number}<Icon name="chevronDown" size={12} /></button>
+    {#if version}<span class="version mono" title={d.display_name} data-testid="jk-build-version">{version}</span>{/if}
+    {#if viewport.isPhone}
+      <button type="button" class="icon-btn" aria-expanded={factsOpen} aria-label={factsOpen ? 'Fewer details' : 'More details'} title={factsOpen ? 'Fewer details' : 'More details'} onclick={() => (factsOpen = !factsOpen)}><Icon name={factsOpen ? 'chevronUp' : 'chevronDown'} size={14} /></button>
+    {/if}
+    {#if !folded}
     <span class="meta" title="Duration">{durationText(elapsed)}{d.building && d.estimated_duration_ms > 0 ? ` of about ${durationText(d.estimated_duration_ms)}` : ''}</span>
-    {#if d.causes.length}<span class="meta">{d.causes.join(' · ')}</span>{/if}
+    {#if who}<span class="meta" title={d.causes.join(' · ')}><Icon name="user" size={12} /> {who}</span>{/if}
     {#if d.branch || d.revision}
       <span class="meta mono" title={d.revision}>
         <Icon name="branch" size={12} /> {(d.branch ?? '').replace(/^refs\/remotes\/origin\//, '')}{d.revision ? ` @ ${d.revision.slice(0, 8)}` : ''}
@@ -188,11 +238,18 @@
         {/if}
       </span>
     {/if}
-    {#each shownParams as p, i (i)}<Badge variant="outline" label={p} title={p} />{/each}
+    {#if shownParams.length === 1}
+      <Badge variant="outline" label={shownParams[0]} title={shownParams[0]} />
+    {:else if shownParams.length > 1}
+      <button type="button" class="btn small ghost" aria-haspopup="menu" onclick={showParams} data-testid="jk-build-params">{shownParams.length} parameters<Icon name="chevronDown" size={12} /></button>
+    {/if}
+    {/if}
     {#if ondiagnose && !d.building && (d.result === 'FAILURE' || d.result === 'UNSTABLE')}
       <button type="button" class="btn small diag" onclick={ondiagnose} data-testid="jk-diagnose-btn"><Icon name="assistant" size={12} />Diagnose with an agent…</button>
     {/if}
   </div>
+
+  {#if banner}{@render banner()}{/if}
 
   {#if view.stages_error}
     <div class="part-error" data-testid="jk-stages-error">
@@ -309,6 +366,12 @@
           </ul>
         {/if}
       </div>
+    {:else if extra}
+      {#if extra.lazy.component}
+        <extra.lazy.component {controller} {job} number={d.number} {onpick} />
+      {:else}
+        <div class="part-error"><LoadState variant="compact" what={extra.label} loading={!extra.lazy.error} error={extra.lazy.error ?? ''} onretry={extra.lazy.retry} empty /></div>
+      {/if}
     {:else}
       <div class="scroll" data-testid="jk-changes">
         {#if extrasError && d.extras_loaded === false}
@@ -355,6 +418,16 @@
   .num {
     font-weight: 600;
     font-variant-numeric: tabular-nums;
+  }
+  .version {
+    padding: 1px 6px;
+    border: 1px solid var(--separator);
+    border-radius: 4px;
+    font-size: var(--fs-s);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .meta {
     display: inline-flex;
