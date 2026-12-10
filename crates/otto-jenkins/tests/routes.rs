@@ -51,6 +51,9 @@ impl JenkinsCtx for Ctx {
     fn secrets(&self) -> &Arc<dyn SecretStore> {
         &self.secrets
     }
+    fn data_dir(&self) -> &std::path::Path {
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+    }
 }
 
 /// A stand-in controller: answers each request with `reply(request line)`
