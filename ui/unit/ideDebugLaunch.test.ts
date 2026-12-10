@@ -135,6 +135,17 @@ describe('I2-01 the controller launches what the selector shows', () => {
     assert.equal(posted[0].body.config_id, undefined);
   });
 
+  it('a configuration in an added project folder debugs its target in that folder, as Run does', async () => {
+    const posted: Array<{ url: string; body: any }> = [];
+    const api = { post: async (url: string, body: any) => { posted.push({ url, body }); return { session: { id: `dbg_${posted.length}`, state: 'starting', output: [], breakpoints: [], stack_frames: [] } }; } };
+    const cfg = (id: string, target_path: string, cwd = '/ws/orders/') => ({ id, name: id, runner: 'go_run', args: ['run', target_path], env_overrides: {}, auto_detected: true, cwd, target_path });
+    const configs = [cfg('auto:cmd', './cmd/orders'), cfg('auto:dot', '.'), cfg('auto:abs', '/ws/orders/cmd/x'), cfg('auto:hidden', '.tools/gen'), cfg('auto:nocwd', './cmd/y', '')];
+    const m = modules(api);
+    const host = debugHost({ runConfigs: configs, projectRoots: [{ path: '/ws/app', name: 'app', isPrimary: true }, { path: '/ws/orders', name: 'orders', isPrimary: false }] });
+    for (const c of configs) await m.ctl.launchDebugSession(host, { configId: c.id }, () => {});
+    assert.deepEqual(posted.map((p) => p.body.launch.program), ['/ws/orders/cmd/orders', '/ws/orders', '/ws/orders/cmd/x', '/ws/orders/.tools/gen', './cmd/y']);
+  });
+
   it('Run on a README falls back to the last used config, and remembers launched configs', async () => {
     const posted: Array<{ url: string; body: any }> = [];
     const api = {

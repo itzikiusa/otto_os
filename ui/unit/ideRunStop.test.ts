@@ -71,6 +71,17 @@ test('the Run panel run: a live Stop answer keeps following it, an ended one arc
   assert.equal(host.activeRun.id, 'r1');
 });
 
+test('a kill answer that lands after the run’s end frame does not bring it back', async () => {
+  const { mod } = load({ post: () => Promise.resolve({ run: live('r1', true) }) });
+  const ended = { ...live('r1'), status: 'stopped', stopping: false };
+  const host = { target: { kind: 'local', root: '/w' }, activeRun: ended, runsHistory: [] as unknown[] };
+  let dropped = 0;
+  await mod.stopIdeRun(host, 'r1', true, () => void dropped++);
+  assert.equal(host.activeRun.status, 'stopped');
+  assert.equal(host.activeRun.stopping, false);
+  assert.equal(dropped, 0);
+});
+
 test('Restart stops, waits for the end, then starts once; a second Restart kills now', async () => {
   const end = deferred<void>();
   const streamed: string[] = [];
