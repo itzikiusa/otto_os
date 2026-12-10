@@ -162,7 +162,8 @@ pub fn summary(rows: &[BuildFacts]) -> Summary {
         let ticks = f.stages.as_deref().unwrap_or_default();
         let tick = ticks
             .iter()
-            .find(|t| t.status == "failed")
+            // Graph View says "failure", Stage View "failed".
+            .find(|t| matches!(t.status.as_str(), "failed" | "failure"))
             .or_else(|| ticks.iter().find(|t| t.status == "unstable"));
         if let Some(t) = tick {
             match counts.iter_mut().find(|(n, _)| *n == t.name) {
@@ -709,7 +710,7 @@ mod tests {
             build(2, Some("UNSTABLE"), 20),
             build(1, Some("ABORTED"), 50),
         ];
-        rows[1].stages = Some(vec![tick("Build", "success"), tick("Test", "failed")]);
+        rows[1].stages = Some(vec![tick("Build", "success"), tick("Test", "failure")]);
         rows[3].stages = Some(vec![tick("Build", "failed"), tick("Test", "skipped")]);
         rows[4].stages = Some(vec![tick("Build", "success"), tick("Test", "unstable")]);
         let s = summary(&rows);
