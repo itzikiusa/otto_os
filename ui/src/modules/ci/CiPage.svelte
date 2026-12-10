@@ -16,8 +16,6 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { ciProviders, pickEntry, type CiEntry, type CiProvider } from './providers';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { untrack } from 'svelte';
-  import { argoOpen } from './argocd/argoOpen.svelte';
 
   const consoles = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.console)]));
   const dialogs = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.dialog)]));
@@ -84,11 +82,13 @@
     if (provider) dialog = { provider, adding: true };
   }
 
-  // "Open in Argo CD" from elsewhere on the page: switch to that connection
-  // (its console then takes the request).
+  // A request to show one connection ("Open in Argo CD" from a Jenkins build,
+  // argocd/argoOpen.svelte.ts): its console then takes the request. An event,
+  // not an import, so the page chunk stays small.
   $effect(() => {
-    const want = argoOpen.pending?.connection;
-    if (want && want !== sel?.connection.id && entries.some((e) => e.connection.id === want)) untrack(() => select(want));
+    const on = (e: Event) => select((e as CustomEvent<string>).detail);
+    window.addEventListener('otto:ci-select', on);
+    return () => window.removeEventListener('otto:ci-select', on);
   });
   const manage = () => (dialog = { provider: sel?.provider ?? ciProviders[0], adding: false });
 

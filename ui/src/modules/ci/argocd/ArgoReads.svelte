@@ -38,6 +38,9 @@
 
   const podId = (n: ArgoCdNode) => `${n.namespace ?? ''}/${n.name}`;
   const logPod = $derived(pods.find((n) => podId(n) === pod) ?? pods[0] ?? null);
+  // A string: the tree is read again every poll (new node objects), and only
+  // another pod may read the logs again.
+  const logPodKey = $derived(logPod ? podId(logPod) : null);
   const loaded = $derived(kind === 'diff' ? diff : kind === 'events' ? events : kind === 'logs' ? logs : manifests);
 
   async function load(): Promise<void> {
@@ -56,7 +59,7 @@
   }
   // Once when the tab opens, again when the Logs tab's pod changes.
   $effect(() => {
-    void logPod?.uid;
+    if (kind === 'logs') void logPodKey;
     untrack(() => void load());
   });
 
@@ -123,7 +126,7 @@
           {#if kind === 'events' && events}
             <ul class="list">
               {#each events as ev, i (i)}
-                <li class="row">
+                <li class="ev-row">
                   <Icon name={ev.type === 'Warning' ? 'warning' : 'info'} size={12} />
                   <div class="col">
                     <span><b class:warn={ev.type === 'Warning'}>{ev.reason}</b> <span class="dim">{ev.object.kind} {ev.object.name}{ev.count > 1 ? ` · ×${ev.count}` : ''} · <RelTime iso={ev.last_seen ?? ev.first_seen} /></span></span>
@@ -141,7 +144,7 @@
                     <span class="kind">{d.kind}</span>
                     <span class="mono name" dir="ltr">{d.namespace ? `${d.namespace}/` : ''}{d.name}</span>
                     <span class="grow"></span>
-                    {#if !d.live}<span class="chip">only in git</span>{:else if !d.desired}<span class="chip">only in the cluster</span>{:else if d.modified}<span class="chip warn">differs</span>{:else}<span class="dim">same</span>{/if}
+                    {#if !d.live}<span class="chip">only in git</span>{:else if !d.desired}<span class="chip">only in the cluster</span>{:else if d.modified}<span class="chip differs">differs</span>{:else}<span class="dim">same</span>{/if}
                   </button>
                   {#if open.has(i)}
                     {#if DiffView.component}
@@ -232,7 +235,7 @@
     margin: 0;
     padding: 0;
   }
-  .row {
+  .ev-row {
     display: flex;
     gap: 8px;
     align-items: flex-start;
@@ -281,7 +284,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .chip.warn {
+  .differs {
     color: var(--warning);
   }
   .ibody {

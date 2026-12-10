@@ -288,3 +288,51 @@ the value is still masked.
 
 The project-wide **Security → Pipeline rules** source (baseline, SARIF,
 schedules) and the other JX rules come in a later release.
+
+## Argo CD on the CI/CD page
+
+Argo CD is the page's second provider (`ui/src/modules/ci/argocd/`; the daemon
+side, routes and agent tools: [argocd.md](./argocd.md), contract
+`docs/contracts/api.md` "Argo CD").
+
+- **Connection.** Add connection → **Argo CD**: name, server URL, a local
+  account's API token (`argocd account generate-token --account <name>`, not an
+  SSO login; kept in the Keychain), environment tag and the private-address
+  opt-in. **Test** shows the Argo CD version, the account it saw and whether it
+  may sync. The header's connection switcher lists Jenkins controllers and Argo
+  CD servers together; ⋯ → **Connections…** manages the selected kind.
+- **Applications.** Filter text (name, project or destination namespace), the
+  **All / Out of sync / Unhealthy** chips, groups by project that fold, two-line
+  rows (name; sync, health, version = the first image's tag, age). Virtualized.
+  The page opens on the application you left, else the first one listed.
+- **Application.** Status row (sync, health, version, revision, last sync,
+  auto-sync), a running or failed operation and the conditions, then tabs:
+  **Resources** (the resource tree as foldable rows with each node's health,
+  the sync status of the top-level resources, and each Rollout's strategy, step
+  and replicas above it), **History** (each sync, **Roll back…** on the earlier
+  ones), **Diff** (live against desired per resource), **Events**, **Logs** (one
+  pod's last 500 lines) and **Manifest**. Diff, Events, Logs and Manifest are
+  read when their tab opens and on Reload.
+- **Actions.** The header's one primary is **Sync…** (revision, prune, dry run);
+  ⋯ holds Refresh, Hard refresh, Roll back… (opens History), Stop sync… and each
+  Rollout's own verbs (Promote, Promote full, Abort, Retry, Pause, …, as Argo CD
+  offers them); a node's ⋯ (or right-click) has Restart for a workload, the
+  Rollout verbs and Show logs for a pod. Every action confirms what it does, on
+  which application and who sees it; on a **prod** connection everything that
+  changes the cluster asks you to type the application's name (Refresh and Hard
+  refresh only re-read git and do not). Actions need CI Edit; nothing runs on
+  its own.
+- **Updates** only while the page is visible: the list every 60 s, the open
+  application every 20 s (4 s while a sync runs or it is progressing).
+- **Kept state** per connection and window, across page switches, reloads and
+  restarts: the application, tab, filter and chip, folded groups, folded tree
+  nodes per application, the list's and tabs' scroll, the Logs pod and the
+  phone's level.
+- **Phone.** Applications, then the application (‹ Apps); a bottom bar with
+  Sync…, Refresh and **Actions…**, a sheet listing every action with what it
+  does (unavailable ones say why).
+- **Elsewhere on the page** (`argocd/argoLinks.ts`): `openInArgoCd(name)` opens
+  an application by name from a Jenkins build, and `argoLiveFor(names)` reads
+  what each named application runs (sync, health, revision, images, version)
+  for the Environments tab's Live column — one list read per connection, kept
+  30 s.

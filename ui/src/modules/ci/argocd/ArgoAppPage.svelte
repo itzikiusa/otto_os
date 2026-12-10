@@ -79,6 +79,7 @@
     { id: 'manifest', label: 'Manifest' },
   ]);
 
+  const ti = $derived(tabs.findIndex((t) => t.id === p.tab));
   const podId = (n: ArgoCdNode) => `${n.namespace ?? ''}/${n.name}`;
   const targetOf = (n: ArgoCdNode): ArgoTarget => ({ kind: n.kind, name: n.name, namespace: n.namespace, group: n.group, version: n.version });
 
@@ -113,12 +114,13 @@
     {#if appVersion(a)}<span class="ver mono" dir="ltr" title={a.images.join('\n')}>{appVersion(a)}</span>{/if}
     {#if a.revision && shortRev(a.revision) !== appVersion(a)}<span class="dim mono" dir="ltr" title={a.revision}><Icon name="commit" size={12} /> {shortRev(a.revision)}</span>{/if}
     {#if lastAt}<span class="dim"><Icon name="clock" size={12} /> synced <RelTime iso={lastAt} /></span>{/if}
+    {#if a.destination.namespace}<span class="dim mono" dir="ltr" title={a.destination.server ?? a.destination.name}>→ {a.destination.name ?? ''}{a.destination.name ? '/' : ''}{a.destination.namespace}</span>{/if}
     {#if a.auto_sync}<span class="dim">auto-sync</span>{/if}
   </header>
   {#if running}
-    <p class="line info" role="status"><span class="spinner" style:--spinner-size="12px" aria-hidden="true"></span> {a.operation?.phase === 'Terminating' ? 'Stopping the sync…' : 'Sync running'}{a.operation?.message ? ` — ${a.operation.message}` : ''}</p>
+    <p class="line info"><span class="spinner" style:--spinner-size="12px" aria-hidden="true"></span> {a.operation?.phase === 'Terminating' ? 'Stopping the sync…' : 'Sync running'}{a.operation?.message ? ` — ${a.operation.message}` : ''}</p>
   {:else if failedOp}
-    <p class="line danger" role="status"><Icon name="warning" size={12} /> Last sync {failedOp.phase.toLowerCase()}{failedOp.message ? `: ${failedOp.message}` : ''}</p>
+    <p class="line danger"><Icon name="warning" size={12} /> Last sync {failedOp.phase.toLowerCase()}{failedOp.message ? `: ${failedOp.message}` : ''}</p>
   {/if}
   {#each p.detail?.conditions ?? [] as c (c.type + c.message)}
     <p class="line warning"><Icon name="warning" size={12} /> {c.type}: {c.message}</p>
@@ -129,7 +131,7 @@
 
   <Tabs tabs={tabs} value={p.tab} onchange={p.ontab} label="Application" idBase="argo-tab" testid="argo-tabs" />
 
-  <div class="panel" role="tabpanel" id="argo-tab-panel-{tabs.findIndex((t) => t.id === p.tab)}">
+  <div class="panel" role="tabpanel" id="argo-tab-panel-{ti}" aria-labelledby="argo-tab-tab-{ti}">
     {#if p.tab === 'resources'}
       {#if !p.tree}
         <LoadState what="the resource tree" loading={!p.error} error={p.error} empty onretry={p.onretry} />
@@ -210,7 +212,7 @@
               {#if i === 0}
                 <span class="chip">current</span>
               {:else if p.canEdit}
-                <button type="button" class="btn small" disabled={!!blocked} title={blocked ?? `Roll back to #${h.id}`} onclick={() => p.onrollback(h)}>Roll back…</button>
+                <button type="button" class="btn small rb-btn" disabled={!!blocked} title={blocked ?? `Roll back to #${h.id}`} onclick={() => p.onrollback(h)}>Roll back…</button>
               {/if}
             </li>
           {/each}
@@ -227,9 +229,9 @@
 
   {#if phone}
     <footer class="bar">
-      {#if p.canEdit}<button type="button" class="btn primary grow-btn" disabled={!p.detail} onclick={p.onsync} data-testid="argo-sync-phone">Sync…</button>{/if}
-      <button type="button" class="btn icon-44" aria-label="Refresh" title="Refresh" disabled={!p.canEdit} onclick={p.onrefresh}><Icon name="refresh" size={16} /></button>
-      <button type="button" class="btn" disabled={!p.detail} onclick={p.onactions} data-testid="argo-actions-phone">Actions…</button>
+      {#if p.canEdit}<button type="button" class="btn primary bar-btn grow-btn" disabled={!p.detail} onclick={p.onsync} data-testid="argo-sync-phone">Sync…</button>{/if}
+      <button type="button" class="btn bar-btn icon-44" aria-label="Refresh" title="Refresh" disabled={!p.canEdit} onclick={p.onrefresh}><Icon name="refresh" size={16} /></button>
+      <button type="button" class="btn bar-btn" disabled={!p.detail} onclick={p.onactions} data-testid="argo-actions-phone">Actions…</button>
     </footer>
   {/if}
 </section>
@@ -321,12 +323,12 @@
   }
   .steps {
     display: inline-flex;
-    gap: 3px;
+    gap: 4px;
   }
   .step {
     inline-size: 14px;
     block-size: 6px;
-    border-radius: 3px;
+    border-radius: 999px;
     background: var(--surface-2);
     border: 1px solid var(--border);
   }
@@ -380,7 +382,7 @@
     font-size: var(--fs-xs);
     font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: 0.03em;
+    letter-spacing: 0.06em;
     color: var(--text-dim);
   }
   .nname {
@@ -431,7 +433,7 @@
     padding: 8px 12px;
     border-block-start: 1px solid var(--separator);
   }
-  .bar .btn {
+  .bar-btn {
     min-block-size: 44px;
   }
   .grow-btn {
@@ -447,7 +449,7 @@
     inline-size: 44px;
     block-size: 44px;
   }
-  .phone .history .btn {
+  .phone .rb-btn {
     min-block-size: 44px;
   }
   .mono {

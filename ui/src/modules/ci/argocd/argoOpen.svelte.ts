@@ -1,8 +1,8 @@
 // Open the CI/CD page on one Argo CD application from anywhere (a Jenkins
 // deploy stage's "Open in Argo CD", the Environments tab's Live column): the
 // application becomes that connection's kept selection, the page shell
-// (CiPage) switches to the connection, and the Argo CD console takes the
-// request — also when the page is already mounted.
+// (CiPage) switches to the connection (`otto:ci-select`), and the Argo CD
+// console takes the request — also when the page is already mounted.
 import { router } from '../../../lib/router.svelte';
 import { rememberSelection } from '../../../lib/lastSelection';
 import { selectArgoApp, setArgoViewState } from './argoViewState';
@@ -23,6 +23,8 @@ class ArgoOpen {
     rememberSelection('ci.connection', req.connection);
     rememberSelection('ci.provider', 'argocd');
     this.pending = req;
+    // The page shell switches to the connection when it is already open (CiPage).
+    window.dispatchEvent(new CustomEvent('otto:ci-select', { detail: req.connection }));
     router.go('ci');
   }
 

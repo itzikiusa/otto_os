@@ -11,6 +11,8 @@
   import StatusBadge from '../../../lib/components/StatusBadge.svelte';
   import RelTime from '../../../lib/components/RelTime.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
+  import { radioKey } from '../../../lib/radioKey';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { appRows, appVersion, chipCounts, healthTone, syncTone, type AppChip, type AppRow } from './argoModel';
   import { keepScroll } from './keepScroll';
@@ -53,33 +55,28 @@
       dir="auto"
       type="search"
       aria-label="Filter applications"
-      placeholder={q ? '' : 'Filter applications…'}
+      placeholder="Filter applications…"
       value={q}
       oninput={(e) => onq(e.currentTarget.value)}
       data-testid="argo-filter"
     />
-    {#if q}<span class="of" aria-live="polite">{shown} of {apps.length}</span>{/if}
+    {#if q}<span class="of">{shown} of {apps.length}</span>{/if}
   {/snippet}
   {#snippet filterRow()}
     <div class="chips" role="radiogroup" aria-label="Show">
       {#each CHIPS as c (c.id)}
         {@const n = c.id === 'all' ? null : counts[c.id]}
-        <button type="button" class="chip-btn" class:on={chip === c.id} role="radio" aria-checked={chip === c.id} onclick={() => onchip(c.id)}>
+        <button type="button" class="chip-btn" class:on={chip === c.id} role="radio" aria-checked={chip === c.id} tabindex={chip === c.id ? 0 : -1} onkeydown={radioKey} onclick={() => onchip(c.id)}>
           {c.label}{#if n !== null}&nbsp;<span class="n">{n}</span>{/if}
         </button>
       {/each}
     </div>
   {/snippet}
-  {#if error}
-    <div class="stale" role="status">
-      <Icon name="warning" size={12} /><span>Couldn’t refresh: {error}</span>
-      <button type="button" class="btn small ghost" onclick={onretry}>Retry</button>
-    </div>
-  {/if}
-  {#if rows.length === 0}
-    <p class="none">No application matches.{#if q || chip !== 'all'} <button type="button" class="btn link small" onclick={() => { onq(''); onchip('all'); }}>Show all</button>{/if}</p>
-  {:else}
-    <div class="wrap" use:keepScroll={{ top: scroll, ready: rows.length > 0, onscroll, inner: '.vlist' }}>
+  <div class="wrap" use:keepScroll={{ top: scroll, ready: rows.length > 0, onscroll, inner: '.vlist' }}>
+    <LoadState what="the applications" {error} {onretry} variant="compact" />
+    {#if rows.length === 0}
+      <p class="none">No application matches.{#if q || chip !== 'all'} <button type="button" class="btn link small" onclick={() => { onq(''); onchip('all'); }}>Show all</button>{/if}</p>
+    {:else}
       <VirtualList items={rows} estimateHeight={rowH} class="argo-vlist" key={(r: AppRow) => (r.kind === 'group' ? `g:${r.project}` : r.key)}>
         {#snippet row(r: AppRow)}
           {#if r.kind === 'group'}
@@ -96,6 +93,7 @@
               class:sel={r.key === selected}
               style:block-size="{rowH}px"
               aria-current={r.key === selected ? 'true' : undefined}
+              title="{a.name} · {a.project} · {a.destination.name ?? a.destination.server ?? ''} {a.destination.namespace ?? ''}{a.revision ? ` · ${a.revision}` : ''}"
               onclick={() => onselect(r.key)}
               data-side-row
               data-testid="argo-app-row"
@@ -113,8 +111,8 @@
           {/if}
         {/snippet}
       </VirtualList>
-    </div>
-  {/if}
+    {/if}
+  </div>
 </ListPane>
 
 <style>
@@ -141,6 +139,12 @@
     font-size: var(--fs-s);
     cursor: pointer;
   }
+  @media (pointer: coarse) {
+    .chip-btn {
+      min-block-size: 44px;
+      padding: 0 14px;
+    }
+  }
   .chip-btn.on {
     background: var(--accent-soft);
     border-color: var(--accent-line);
@@ -150,7 +154,7 @@
     font-variant-numeric: tabular-nums;
   }
   .wrap {
-    flex: 1;
+    block-size: 100%;
     min-block-size: 0;
     display: flex;
     flex-direction: column;
@@ -179,7 +183,7 @@
     font-size: var(--fs-xs);
     font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.06em;
   }
   .gname {
     flex: 1;
@@ -191,7 +195,7 @@
   .app {
     flex-direction: column;
     justify-content: center;
-    gap: 3px;
+    gap: 2px;
     border-radius: var(--radius-s);
   }
   .app:hover {
@@ -230,19 +234,6 @@
     white-space: nowrap;
     font-size: var(--fs-xs);
     color: var(--text-dim);
-  }
-  .stale {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 12px;
-    font-size: var(--fs-xs);
-    color: var(--warning);
-  }
-  .stale span {
-    flex: 1;
-    min-inline-size: 0;
-    overflow-wrap: anywhere;
   }
   .none {
     margin: 0;

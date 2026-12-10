@@ -34,17 +34,18 @@ export const whereText = (conn: Pick<ArgoCdConnection, 'name'>, app: string, tar
 /** Refreshes only re-read git and the cluster; everything else changes the cluster. */
 export const changesCluster = (id: string): boolean => id !== 'refresh' && id !== 'hard_refresh';
 
-/** Argo CD's resource actions as the page names them. */
-export const RESOURCE_ACTIONS: Record<string, { label: string; about: string; icon: IconName; danger?: boolean }> = {
-  restart: { label: 'Restart', about: 'Restart the pods, one at a time.', icon: 'refresh' },
-  resume: { label: 'Promote', about: 'Resume the rollout: go on to the next step.', icon: 'arrowUp' },
-  'promote-full': { label: 'Promote full', about: 'Skip the remaining steps: the new version takes all traffic.', icon: 'arrowUp' },
-  abort: { label: 'Abort rollout', about: 'Stop the update and go back to the stable version.', icon: 'x', danger: true },
-  retry: { label: 'Retry', about: 'Start the aborted update again.', icon: 'refresh' },
-  pause: { label: 'Pause', about: 'Hold the rollout where it is.', icon: 'pause' },
-  'skip-current-step': { label: 'Skip current step', about: 'Move past the current step.', icon: 'arrowUp' },
+/** Argo CD's resource actions as the page names them (`verb`: the confirm
+ *  button; a menu row adds "…" since it opens that confirmation). */
+export const RESOURCE_ACTIONS: Record<string, { verb: string; about: string; icon: IconName; danger?: boolean }> = {
+  restart: { verb: 'Restart', about: 'Restart the pods, one at a time.', icon: 'refresh' },
+  resume: { verb: 'Promote', about: 'Resume the rollout: go on to the next step.', icon: 'arrowUp' },
+  'promote-full': { verb: 'Promote full', about: 'Skip the remaining steps: the new version takes all traffic.', icon: 'arrowUp' },
+  abort: { verb: 'Abort rollout', about: 'Stop the update and go back to the stable version.', icon: 'x', danger: true },
+  retry: { verb: 'Retry', about: 'Start the aborted update again.', icon: 'refresh' },
+  pause: { verb: 'Pause', about: 'Hold the rollout where it is.', icon: 'pause' },
+  'skip-current-step': { verb: 'Skip current step', about: 'Move past the current step.', icon: 'arrowUp' },
 };
-export const resourceActionLabel = (name: string): string => RESOURCE_ACTIONS[name]?.label ?? sentenceCase(name);
+export const resourceActionLabel = (name: string): string => RESOURCE_ACTIONS[name]?.verb ?? sentenceCase(name);
 
 const APP_ACTIONS: Record<Exclude<AppActionId, 'sync'>, { verb: string; what: string; danger?: boolean }> = {
   refresh: { verb: 'Refresh', what: 'Compare git with the cluster again. Nothing in the cluster changes.' },
@@ -118,7 +119,7 @@ export function appActionItems(o: {
       items.push({
         id: `${r.namespace}/${r.name}:${a.name}`,
         label: `${resourceActionLabel(a.name)}…`,
-        about: spec?.about ?? `Argo CD's ${a.name} action`,
+        about: spec?.about ?? `Argo CD’s ${a.name} action`,
         icon: spec?.icon ?? 'zap',
         danger: spec?.danger,
         disabled: edit ?? (a.disabled ? 'Not available in this state' : undefined),
@@ -150,7 +151,7 @@ export async function runAppAction(conn: ArgoCdConnection, ref: ArgoAppRef, id: 
 
 /** Roll back to one history entry, after the confirmation. */
 export async function runRollback(conn: ArgoCdConnection, ref: ArgoAppRef, entry: ArgoCdHistoryEntry): Promise<ArgoCdActionResult | null> {
-  const what = `Deploy history entry #${entry.id} (revision ${shortRev(entry.revision)}) again. Argo CD applies that revision's manifests; auto-sync stays off.`;
+  const what = `Deploy history entry #${entry.id} (revision ${shortRev(entry.revision)}) again. Argo CD applies that revision’s manifests; auto-sync stays off.`;
   if (!(await confirmProd(confirmFor(conn, ref.app, { id: 'rollback', verb: 'Roll back', what, danger: true })))) return null;
   try {
     return done('Rollback started', conn, ref.app, await argocdApi.rollback(ref, { confirm_name: ref.app, id: entry.id }));
@@ -164,7 +165,7 @@ export async function runRollback(conn: ArgoCdConnection, ref: ArgoAppRef, entry
 export async function runResourceAction(conn: ArgoCdConnection, ref: ArgoAppRef, action: string, target: ArgoTarget): Promise<ArgoCdActionResult | null> {
   const spec = RESOURCE_ACTIONS[action];
   const verb = resourceActionLabel(action);
-  const ok = await confirmProd(confirmFor(conn, ref.app, { id: action, verb, what: spec?.about ?? `Run Argo CD's ${action} action.`, danger: spec?.danger, target }));
+  const ok = await confirmProd(confirmFor(conn, ref.app, { id: action, verb, what: spec?.about ?? `Run Argo CD’s ${action} action.`, danger: spec?.danger, target }));
   if (!ok) return null;
   try {
     const r = await argocdApi.resourceAction(ref, { confirm_name: ref.app, action, ...target });

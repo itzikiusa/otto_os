@@ -20,7 +20,6 @@
   import { loadErrorText } from '../../../lib/loadError';
   import { argocdApi } from '../../../lib/api/argocd';
   import type { ArgoCdConnection, ArgoCdProof, ArgoCdTestResp, Environment } from '../../../lib/api/types';
-  import { forgetArgoLinks } from './argoLinks';
 
   interface Props {
     /** The CI page's Argo CD connections (providers.ts list). */
@@ -98,7 +97,6 @@
       toasts.success(editing === 'new' ? 'Connection added' : 'Connection saved', saved.name);
       editing = null;
       token = '';
-      forgetArgoLinks();
       onchange();
       void test(saved);
     } catch (e) {
@@ -117,7 +115,6 @@
     try {
       await argocdApi.deleteConnection(c.id);
       toasts.success('Connection removed', c.name);
-      forgetArgoLinks();
       onchange();
     } catch (e) {
       toasts.error('Couldn’t remove the connection', loadErrorText(e));
@@ -134,7 +131,7 @@
         <EmptyState
           icon="helm"
           title="No Argo CD connection yet"
-          body="Add an Argo CD server with a local account's API token."
+          body="Add an Argo CD server with a local account’s API token."
           actionLabel={canAdmin ? 'Add connection' : undefined}
           onaction={canAdmin ? () => openForm('new') : undefined}
         />
