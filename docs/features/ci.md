@@ -302,7 +302,8 @@ Agents read a job's parameters, recent builds and pending inputs
 (`otto_jenkins_wait_build`). Two actions — `otto_jenkins_build` (with
 `dry_run` to check without sending) and `otto_jenkins_build_action` (abort,
 rebuild, proceed or abort an input step) — are off until enabled under MCP →
-Otto server, and every call waits for your approval. The card names the
+Otto server, and every call waits for your approval — also from an MCP
+token with a write grant, which skips the card for other writes. The card names the
 controller, PRODUCTION when it is, the values and the Jenkins user. An
 auto-approve rule for one of them needs the irreversible toggle and can be
 narrowed to a controller and job; a rule that can reach production says

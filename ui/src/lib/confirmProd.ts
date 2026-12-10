@@ -28,6 +28,8 @@ export interface ProdConfirm {
   title?: string;
   /** Red confirm button. Defaults to true on prod, false elsewhere. */
   danger?: boolean;
+  /** The action only reads (a refresh): the PRODUCTION line says so. */
+  readOnly?: boolean;
 }
 
 const PREVIEW_MAX = 400;
@@ -51,10 +53,10 @@ export function isProdEnv(env: string | null | undefined): boolean {
 }
 
 /** Build the dialog body (exported for tests / previews). */
-export function prodMessage(o: Pick<ProdConfirm, 'env' | 'where' | 'what' | 'typed'>): string {
+export function prodMessage(o: Pick<ProdConfirm, 'env' | 'where' | 'what' | 'typed' | 'readOnly'>): string {
   const prod = isProdEnv(o.env);
   const lines: string[] = [];
-  if (prod) lines.push('PRODUCTION — this changes live data.');
+  if (prod) lines.push(o.readOnly ? 'PRODUCTION — this only re-reads; nothing live changes.' : 'PRODUCTION — this changes live data.');
   lines.push(`Where: ${o.where}`);
   if (o.what) {
     const w = o.what.trim();
