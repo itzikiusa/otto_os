@@ -161,6 +161,11 @@
               <Badge label={scope} title={scope} />
               {#if rule.allow_irreversible}<Badge tone="bad" label="Irreversible allowed" />{/if}
               {#if rule.irreversible && !rule.allow_irreversible}<Badge label="Inactive — irreversible not confirmed" />{/if}
+              {#if rule.args_match && Object.keys(rule.args_match).length}
+                {@const only = Object.entries(rule.args_match).map(([k, v]) => `${k}=${v}`).join(', ')}
+                <Badge label={`Only ${only}`} title={`Covers only calls with ${only}`} />
+              {/if}
+              {#if rule.includes_production}<Badge tone="bad" label="Includes production" title="This rule can run actions on a production target without asking" />{/if}
             </span>
           </span>
           <button

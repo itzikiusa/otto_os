@@ -17,6 +17,9 @@ export interface JenkinsController {
   allow_private: boolean;
   /** Regex the build version is read with; absent = JENKINS_DEFAULT_VERSION_PATTERN. */
   version_pattern?: string;
+  /** Production pattern: comma-separated words; an input step whose message,
+   *  id or stage contains one asks for the job's name (default `prod`). */
+  prod_pattern?: string;
   created_by?: string;
   created_at: string;
   updated_at: string;
@@ -34,6 +37,8 @@ export interface CreateJenkinsControllerReq {
   allow_private?: boolean;
   /** `""` = back to the default. */
   version_pattern?: string;
+  /** `""` = only the controller's `prod` tag counts. */
+  prod_pattern?: string;
 }
 
 /** `PATCH /jenkins/controllers/{id}`: `token` absent/empty keeps the stored
@@ -116,6 +121,8 @@ export interface JenkinsAgent {
 export interface JenkinsStatus {
   queue: JenkinsQueueItem[];
   agents: { busy_executors: number; total_executors: number; agents: JenkinsAgent[] };
+  /** Builds paused on an input step ("Waiting for input"), same request. */
+  waiting_input?: JenkinsWaitingBuild[];
 }
 
 /** `GET …/queue/{item}`. */
@@ -508,4 +515,62 @@ export interface JenkinsFillState {
   started_at?: string;
   finished_at?: string;
   error?: string;
+
+// ---- Input steps (approvals), design ci-redesign §5 ----
+
+/** A build paused on an input step (`JenkinsStatus.waiting_input`). */
+export interface JenkinsWaitingBuild {
+  job: string;
+  number: number;
+}
+
+/** One field of an input step. */
+export interface JenkinsInputParam {
+  name: string;
+  /** string | text | boolean | choice | password | multi_select, or Jenkins'
+   *  own type name for a kind Otto cannot fill. */
+  kind: string;
+  description?: string;
+  /** Never set for a password. */
+  default?: unknown;
+  choices?: string[];
+}
+
+/** One pending `input` step of a build. */
+export interface JenkinsInputStep {
+  id: string;
+  message: string;
+  /** The OK caption (`ok:`; Jenkins' default "Proceed"). */
+  proceed_text: string;
+  /** Who may answer (users / groups, comma-separated); absent = Job/Build. */
+  submitter?: string;
+  parameters: JenkinsInputParam[];
+  /** The stage the build waits in. */
+  stage?: string;
+  /** Ask for the job's name before proceeding or aborting. */
+  production: boolean;
+  /** Every field is one Otto can fill; else answer it in Jenkins. */
+  fillable: boolean;
+  /** Jenkins' own page for this build's inputs. */
+  jenkins_url: string;
+}
+
+/** `GET /jenkins/controllers/{id}/input?job=&number=`. */
+export interface JenkinsPendingInputs {
+  job: string;
+  number: number;
+  /** The Jenkins user every answer is sent as. */
+  as_user: string;
+  environment: Environment;
+  prod_pattern: string;
+  inputs: JenkinsInputStep[];
+}
+
+/** `POST …/input/proceed` and `…/input/abort` (`values` proceed only). */
+export interface JenkinsInputAnswerReq {
+  job: string;
+  number: number;
+  input_id?: string;
+  values?: Record<string, string | boolean | string[]>;
+  confirm_name: string;
 }

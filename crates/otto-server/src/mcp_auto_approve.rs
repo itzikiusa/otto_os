@@ -347,6 +347,9 @@ fn validate_args_match(
 /// that act on one (`argocd_action`): the connection it names is prod, or it
 /// names none and some connection is. `None` for every other rule.
 async fn includes_production(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Option<bool> {
+    if rule.target_kind == TARGET_TOOL && rule.target.starts_with("jenkins_") {
+        return jenkins_includes_production(ctx, rule).await;
+    }
     if rule.target_kind != TARGET_TOOL || rule.target != "argocd_action" {
         return None;
     }
@@ -358,6 +361,37 @@ async fn includes_production(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Opti
     Some(conns.iter().any(|c| {
         c.environment == otto_core::domain::Environment::Prod && named.is_none_or(|id| *id == c.id)
     }))
+}
+
+/// For a rule on a Jenkins action: can it auto-approve a production target?
+/// Yes unless narrowed to a controller that is not tagged `prod` and whose
+/// production pattern cannot match (empty; or, for `jenkins_build` narrowed
+/// to a job, the job's name has none of its words — an input step's own
+/// message and stage are only known when it waits). `None` = not Jenkins.
+async fn jenkins_includes_production(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Option<bool> {
+    if !otto_mcp::outward::GOVERNED_AS_PERSON.contains(&rule.target.as_str()) {
+        return None;
+    }
+    let arg = |k: &str| rule.args_match.as_ref()?.get(k).cloned();
+    let Some(id) = arg("controller_id") else {
+        return Some(true);
+    };
+    let Ok(c) = otto_jenkins::controllers::get(&ctx.pool, &id).await else {
+        return Some(true);
+    };
+    if c.environment == otto_core::domain::Environment::Prod {
+        return Some(true);
+    }
+    let pattern = c.prod_pattern.trim();
+    Some(
+        !pattern.is_empty()
+            && match (rule.target.as_str(), arg("job")) {
+                ("jenkins_build", Some(job)) => {
+                    otto_jenkins::inputs::matches_pattern(pattern, &job)
+                }
+                _ => true,
+            },
+    )
 }
 
 fn yes() -> bool {

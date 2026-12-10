@@ -40,6 +40,11 @@ pub struct JenkinsController {
     /// ([`crate::facts::DEFAULT_VERSION_PATTERN`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version_pattern: Option<String>,
+    /// Production pattern (migration 0271): an input step whose message, id
+    /// or stage contains one of these comma-separated words asks for the
+    /// job's name before it proceeds (`crate::inputs`). Default `prod`.
+    #[serde(default)]
+    pub prod_pattern: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_by: Option<Id>,
     pub created_at: DateTime<Utc>,
@@ -65,6 +70,8 @@ pub struct CreateControllerReq {
     pub allow_private: Option<bool>,
     #[serde(default)]
     pub version_pattern: Option<String>,
+    #[serde(default)]
+    pub prod_pattern: Option<String>,
 }
 
 /// `PATCH /jenkins/controllers/{id}`: every field optional; `token` absent
@@ -81,6 +88,8 @@ pub struct PatchControllerReq {
     pub allow_private: Option<bool>,
     /// `""` = back to the default.
     pub version_pattern: Option<String>,
+    /// `""` = only the controller's `prod` tag counts.
+    pub prod_pattern: Option<String>,
 }
 
 fn secret_ref_for(id: &Id) -> String {
@@ -113,6 +122,7 @@ fn from_row(r: &sqlx::sqlite::SqliteRow) -> Result<JenkinsController> {
         color: r.get("color"),
         allow_private: r.get::<i64, _>("allow_private") != 0,
         version_pattern: r.get("version_pattern"),
+        prod_pattern: r.get("prod_pattern"),
         created_by: r.get("created_by"),
         created_at: ts(&r.get::<String, _>("created_at"))?,
         updated_at: ts(&r.get::<String, _>("updated_at"))?,
@@ -135,7 +145,7 @@ fn check_target(url: &str, allow_private: bool) -> Result<String> {
 
 pub async fn list(pool: &DbPool) -> Result<Vec<JenkinsController>> {
     let rows = sqlx::query(
-        "SELECT id, workspace_id, name, url, username, secret_ref, environment, color, allow_private, version_pattern, created_by, created_at, updated_at \
+        "SELECT id, workspace_id, name, url, username, secret_ref, environment, color, allow_private, version_pattern, prod_pattern, created_by, created_at, updated_at \
          FROM jenkins_controllers ORDER BY name COLLATE NOCASE",
     )
         .fetch_all(pool)
@@ -149,7 +159,7 @@ pub async fn list(pool: &DbPool) -> Result<Vec<JenkinsController>> {
 /// refused with their ids.
 pub async fn get(pool: &DbPool, id: &Id) -> Result<JenkinsController> {
     let rows = sqlx::query(
-        "SELECT id, workspace_id, name, url, username, secret_ref, environment, color, allow_private, version_pattern, created_by, created_at, updated_at \
+        "SELECT id, workspace_id, name, url, username, secret_ref, environment, color, allow_private, version_pattern, prod_pattern, created_by, created_at, updated_at \
          FROM jenkins_controllers WHERE id = ?1 OR name = ?1 COLLATE NOCASE ORDER BY id = ?1 DESC",
     )
         .bind(id)
@@ -198,7 +208,7 @@ pub async fn create(
     let now = fmt(Utc::now());
     let inserted = sqlx::query(
         "INSERT INTO jenkins_controllers (id, workspace_id, name, url, username, secret_ref, environment, color, \
-         allow_private, version_pattern, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+         allow_private, version_pattern, prod_pattern, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&id)
     .bind(&workspace_id)
@@ -210,6 +220,7 @@ pub async fn create(
     .bind(clean(req.color))
     .bind(allow_private as i64)
     .bind(&pattern)
+    .bind(req.prod_pattern.map_or_else(|| "prod".into(), |p| p.trim().to_string()))
     .bind(actor)
     .bind(&now)
     .bind(&now)
@@ -272,7 +283,7 @@ pub async fn update(
     }
     sqlx::query(
         "UPDATE jenkins_controllers SET workspace_id = ?, name = ?, url = ?, username = ?, secret_ref = ?, \
-         environment = ?, color = ?, allow_private = ?, version_pattern = ?, updated_at = ? WHERE id = ?",
+         environment = ?, color = ?, allow_private = ?, version_pattern = ?, prod_pattern = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&workspace_id)
     .bind(&name)
@@ -283,6 +294,7 @@ pub async fn update(
     .bind(&color)
     .bind(allow_private as i64)
     .bind(&pattern)
+    .bind(req.prod_pattern.map_or(cur.prod_pattern.clone(), |p| p.trim().to_string()))
     .bind(fmt(Utc::now()))
     .bind(id)
     .execute(&ctx.pool())
@@ -739,6 +751,7 @@ mod tests {
             color: None,
             allow_private: false,
             version_pattern: None,
+            prod_pattern: "prod".into(),
             created_by: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),

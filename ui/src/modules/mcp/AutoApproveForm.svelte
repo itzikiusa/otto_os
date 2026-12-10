@@ -54,6 +54,15 @@
   let sessionId = $state(initScope?.session_id ?? '');
   let name = $state('');
   let ackIrreversible = $state(false);
+  /** Narrowing for a per-tool rule: `controller_id=…, job=…`. */
+  let onlyWhen = $state('');
+  const argsMatch = $derived.by(() => {
+    const pairs = onlyWhen
+      .split(',')
+      .map((p) => p.split('=').map((s) => s.trim()))
+      .filter(([k, v]) => k && v);
+    return pairs.length ? Object.fromEntries(pairs) : undefined;
+  });
   let saving = $state(false);
 
   const allTools = $derived(
@@ -93,6 +102,7 @@
         target_kind: kind,
         target,
         allow_irreversible: irreversible ? ackIrreversible : undefined,
+        args_match: kind === 'tool' ? argsMatch : undefined,
       });
       toasts.success('Auto-approve rule created', kind === 'category' ? `${category} writes` : `otto.${tool}`);
       await onsaved();
@@ -194,6 +204,14 @@
       <span>Name</span>
       <input dir="auto" bind:value={name} placeholder="Optional — shown in the audit trail" />
     </label>
+
+    {#if kind === 'tool'}
+      <label class="field">
+        <span>Only when</span>
+        <input dir="ltr" class="mono" bind:value={onlyWhen} placeholder="Optional — e.g. controller_id=<id>, job=team/app" data-testid="mcp-auto-approve-only" />
+        <span class="hint">Argument values, comma-separated: the rule covers only calls carrying all of them.</span>
+      </label>
+    {/if}
 
     {#if irreversible}
       <div class="danger-box" role="note">

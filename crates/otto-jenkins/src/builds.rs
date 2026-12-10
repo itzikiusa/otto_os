@@ -55,6 +55,17 @@ fn build_path(job: &str, number: u64) -> String {
     format!("{}{number}/", job_path(job))
 }
 
+/// One build's state (number, result, building, start, duration).
+pub async fn summary(c: &JenkinsClient, job: &str, number: u64) -> JResult<BuildSummary> {
+    let raw: RawBuild = c
+        .get_json(&format!(
+            "{}api/json?tree=number,result,building,timestamp,duration",
+            build_path(job, number)
+        ))
+        .await?;
+    Ok(raw.into())
+}
+
 /// The newest `limit` builds of `job`, newest first.
 pub async fn list_builds(c: &JenkinsClient, job: &str, limit: usize) -> JResult<Vec<BuildSummary>> {
     #[derive(Deserialize)]

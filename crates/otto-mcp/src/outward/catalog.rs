@@ -191,6 +191,8 @@ pub const DEFAULT_ENABLED: &[&str] = &[
     "jenkins_lint",
     "jenkins_steps",
     "ci_environments",
+    "jenkins_get_job",
+    "jenkins_wait_build",
     // (Vault v2 structural reads removed — Vault feature disabled.)
     // Argo CD reads (`ci`: View).
     "argocd_list_apps",
@@ -316,6 +318,9 @@ pub const DANGEROUS: &[&str] = &[
     // Mobile Simulators & Emulators controls (`browser`: Edit, reversible).
     "sim_action",
     "sim_input",
+    // Jenkins actions (`jenkins`: Edit; replayed as the person once approved).
+    "jenkins_build",
+    "jenkins_build_action",
     // Argo CD sync / rollback / stop / Rollout verbs (`ci`: Edit).
     "argocd_action",
 ];
@@ -346,6 +351,10 @@ pub const IRREVERSIBLE: &[&str] = &[
     "query_db",
     // Removes the clip row and its audio file.
     "delete_voice_clip",
+    // A started build deploys, an aborted one or an answered input step
+    // cannot be taken back.
+    "jenkins_build",
+    "jenkins_build_action",
     // A sync / rollback / Rollout verb against a live cluster through Argo CD.
     "argocd_action",
 ];
@@ -385,7 +394,7 @@ pub const NATIVE_SESSION_WRITERS: &[&str] = &[
 /// auto-approve rule covered it — the approval is the confirmation — and
 /// otherwise keeps the agent binding, which the route refuses. Each entry
 /// must also be in [`DANGEROUS`].
-pub const GOVERNED_AS_PERSON: &[&str] = &["argocd_action"];
+pub const GOVERNED_AS_PERSON: &[&str] = &["argocd_action", "jenkins_build", "jenkins_build_action"];
 
 /// Governed tools whose self-call target is a PERSON-ONLY (Admin-class)
 /// route: deciding an improvement edit is the governed twin of the Admin
@@ -655,6 +664,7 @@ pub const OPT_IN_READS: &[&str] = &[
     "k8s_logs",
     "sim_logs",
     "jenkins_build_log",
+    "jenkins_build_outline",
     // (search_memory + Vault v2 content reads removed — Vault feature disabled.)
 ];
 
@@ -2163,6 +2173,11 @@ pub async fn detail_with_target(pool: &otto_state::DbPool, tool: &str, args: &Va
                 .map(|a| ("AWS account", a.name, a.environment)),
             None => None,
         }
+    } else if short.starts_with("jenkins_") {
+        if let Some(d) = jenkins_target(pool, &detail, args).await {
+            return d;
+        }
+        None
     } else {
         None
     };
@@ -2201,6 +2216,36 @@ pub async fn detail_with_target(pool: &otto_state::DbPool, tool: &str, args: &Va
     }
 }
 
+/// A Jenkins action's card: the controller by name, PRODUCTION when it is
+/// tagged so or the job (or input step) matches its production pattern, and
+/// the Jenkins user the action is sent as.
+async fn jenkins_target(pool: &otto_state::DbPool, detail: &str, args: &Value) -> Option<String> {
+    let id = args.get("controller_id").and_then(Value::as_str)?;
+    let (name, env, user, pattern): (String, String, String, String) = sqlx::query_as(
+        "SELECT name, environment, username, prod_pattern FROM jenkins_controllers WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .ok()??;
+    let named = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let hay = format!("{} {}", named("job"), named("input_id"));
+    let prod = env == "prod"
+        || pattern
+            .split(',')
+            .map(|w| w.trim().to_lowercase())
+            .any(|w| !w.is_empty() && hay.contains(&w));
+    Some(format!(
+        "{}Jenkins '{name}': {detail} — sent as Jenkins user '{user}'",
+        if prod { "PRODUCTION · " } else { "" }
+    ))
+}
+
 /// Build the human-facing approval detail. For scheduled-task create/update it
 /// surfaces the prompt + cadence + destination so the approver knows exactly what
 /// recurring autonomous capability they are granting (security review fix).
@@ -2211,6 +2256,7 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> String {
         .or_else(|| super::flows::dangerous_detail(short, args))
         .or_else(|| super::goals::dangerous_detail(short, args))
         .or_else(|| super::simulators::dangerous_detail(short, args))
+        .or_else(|| super::jenkins::dangerous_detail(short, args))
         .or_else(|| super::argocd::dangerous_detail(short, args))
     {
         return d;

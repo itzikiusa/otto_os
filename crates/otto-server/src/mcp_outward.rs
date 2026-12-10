@@ -433,7 +433,9 @@ pub(crate) async fn governed_invoke(
         }
     }
 
-    let dangerous = DANGEROUS.contains(&short.as_str());
+    // A `jenkins_build` dry run sends nothing: a read, no card.
+    let dangerous = DANGEROUS.contains(&short.as_str())
+        && !otto_mcp::outward::jenkins::is_preview(&short, arguments);
     // A `kind='mcp'` token carrying an EXPLICIT write grant (`allow_writes`) has
     // already cleared this decision at issue time: someone deliberately minted a
     // read+write token for this caller. Re-prompting per call asks the same

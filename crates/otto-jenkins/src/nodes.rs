@@ -100,6 +100,10 @@ pub struct Agents {
     pub busy_executors: u64,
     pub total_executors: u64,
     pub agents: Vec<Agent>,
+    /// Builds paused on input (read in the same request; the status route
+    /// answers it at its top level).
+    #[serde(skip)]
+    pub waiting_input: Vec<crate::inputs::WaitingBuild>,
 }
 
 /// Minimal executor & online-agent counts (for the strip while the popover is closed).
@@ -111,10 +115,16 @@ pub struct AgentsCounts {
     pub total: usize,
 }
 
+/// [`agents_counts`] plus the builds paused on input, from the same request.
+pub type CountsAndWaiting = (AgentsCounts, Vec<crate::inputs::WaitingBuild>);
+
 /// Count-only projection of agents (`offline` flags + executor totals, no labels/reasons).
-pub async fn agents_counts(c: &JenkinsClient) -> JResult<AgentsCounts> {
+pub async fn agents_counts(c: &JenkinsClient) -> JResult<CountsAndWaiting> {
     let v: Value = c
-        .get_json("computer/api/json?tree=busyExecutors,totalExecutors,computer[offline]")
+        .get_json(&format!(
+            "computer/api/json?tree=busyExecutors,totalExecutors,computer[offline,{}]",
+            crate::inputs::WAITING_TREE
+        ))
         .await?;
     let computers = v
         .get("computer")
@@ -126,27 +136,31 @@ pub async fn agents_counts(c: &JenkinsClient) -> JResult<AgentsCounts> {
         .iter()
         .filter(|n| !n.get("offline").and_then(Value::as_bool).unwrap_or(false))
         .count();
-    Ok(AgentsCounts {
-        busy_executors: v
-            .get("busyExecutors")
-            .and_then(Value::as_u64)
-            .unwrap_or_default(),
-        total_executors: v
-            .get("totalExecutors")
-            .and_then(Value::as_u64)
-            .unwrap_or_default(),
-        online,
-        total,
-    })
+    Ok((
+        AgentsCounts {
+            busy_executors: v
+                .get("busyExecutors")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            total_executors: v
+                .get("totalExecutors")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            online,
+            total,
+        },
+        crate::inputs::waiting_from_computers(c.base(), &v),
+    ))
 }
 
 /// All nodes with their state and labels.
 pub async fn agents(c: &JenkinsClient) -> JResult<Agents> {
     let v: Value = c
-        .get_json(
+        .get_json(&format!(
             "computer/api/json?tree=busyExecutors,totalExecutors,computer[displayName,offline,\
-             temporarilyOffline,offlineCauseReason,numExecutors,idle,assignedLabels[name]]",
-        )
+             temporarilyOffline,offlineCauseReason,numExecutors,idle,assignedLabels[name],{}]",
+            crate::inputs::WAITING_TREE
+        ))
         .await?;
     let agents = v
         .get("computer")
@@ -184,6 +198,7 @@ pub async fn agents(c: &JenkinsClient) -> JResult<Agents> {
         })
         .collect();
     Ok(Agents {
+        waiting_input: crate::inputs::waiting_from_computers(c.base(), &v),
         busy_executors: v
             .get("busyExecutors")
             .and_then(Value::as_u64)

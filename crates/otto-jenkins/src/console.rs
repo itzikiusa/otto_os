@@ -311,6 +311,9 @@ pub struct JenkinsStatus {
     pub queue_has_more: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agents_has_more: Option<bool>,
+    /// Builds paused on an input step (the jobs pane's "Waiting for input"),
+    /// read in the same `computer` request as the agents.
+    pub waiting_input: Vec<crate::inputs::WaitingBuild>,
 }
 
 async fn status(
@@ -322,14 +325,16 @@ async fn status(
     if q.summary == Some(true) {
         let (qc, ac) = tokio::join!(nodes::queue_count(&c), nodes::agents_counts(&c));
         let qc = qc?;
-        let ac = ac?;
+        let (ac, waiting_input) = ac?;
         return Ok(Json(JenkinsStatus {
             queue: Vec::new(),
             agents: Agents {
                 busy_executors: ac.busy_executors,
                 total_executors: ac.total_executors,
                 agents: Vec::new(),
+                waiting_input: Vec::new(),
             },
+            waiting_input,
             summary_only: Some(true),
             queue_count: Some(qc),
             agents_online: Some(ac.online),
@@ -341,6 +346,7 @@ async fn status(
     let (queue, agents) = tokio::join!(nodes::queue(&c), nodes::agents(&c));
     let mut queue = queue?;
     let mut agents = agents?;
+    let waiting_input = std::mem::take(&mut agents.waiting_input);
     let queue_count = queue.len();
     let agents_total = agents.agents.len();
     let agents_online = agents.agents.iter().filter(|a| !a.offline).count();
@@ -374,6 +380,7 @@ async fn status(
         agents_total: Some(agents_total),
         queue_has_more,
         agents_has_more,
+        waiting_input,
     }))
 }
 

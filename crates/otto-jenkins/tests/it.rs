@@ -7,6 +7,8 @@ mod catalog_live;
 mod envs;
 #[path = "facts.rs"]
 mod facts;
+#[path = "inputs.rs"]
+mod inputs;
 #[path = "routes.rs"]
 mod routes;
 #[path = "sandbox.rs"]

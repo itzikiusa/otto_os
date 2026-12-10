@@ -48,6 +48,8 @@ mod ide_ssh_and_rbac;
 mod impersonation;
 #[path = "jenkins_agent.rs"]
 mod jenkins_agent;
+#[path = "jenkins_agent_tools.rs"]
+mod jenkins_agent_tools;
 #[path = "k8s_backfill_budget.rs"]
 mod k8s_backfill_budget;
 #[path = "k8s_monitor_clickhouse.rs"]

@@ -123,6 +123,25 @@ pub const REF_ARGS: &[(&str, &str, &str)] = &[
     ("k8s_action", "cluster_id", "k8s_cluster"),
     ("k8s_pod_http", "cluster_id", "k8s_cluster"),
     ("k8s_pod_actions_list", "cluster_id", "k8s_cluster"),
+    // A Jenkins controller by name or id.
+    ("jenkins_list_jobs", "controller_id", "jenkins_controller"),
+    ("jenkins_get_build", "controller_id", "jenkins_controller"),
+    ("jenkins_build_log", "controller_id", "jenkins_controller"),
+    ("jenkins_lint", "controller_id", "jenkins_controller"),
+    ("jenkins_steps", "controller_id", "jenkins_controller"),
+    ("jenkins_get_job", "controller_id", "jenkins_controller"),
+    (
+        "jenkins_build_outline",
+        "controller_id",
+        "jenkins_controller",
+    ),
+    ("jenkins_wait_build", "controller_id", "jenkins_controller"),
+    ("jenkins_build", "controller_id", "jenkins_controller"),
+    (
+        "jenkins_build_action",
+        "controller_id",
+        "jenkins_controller",
+    ),
     ("argocd_get_app", "connection_id", "argocd_connection"),
     ("argocd_action", "connection_id", "argocd_connection"),
 ];

@@ -351,6 +351,14 @@ pub(crate) const KINDS: &[RefKind] = &[
         )
     },
     kind(
+        "jenkins_controller",
+        "Jenkins controller",
+        Scope::Global,
+        "/api/v1/jenkins/controllers",
+        &["name", "url"],
+        "jenkins_list_controllers",
+    ),
+    kind(
         "argocd_connection",
         "Argo CD connection",
         Scope::Global,

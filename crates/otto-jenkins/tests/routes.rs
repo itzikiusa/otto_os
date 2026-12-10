@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Default)]
-struct MemSecrets(Mutex<HashMap<String, String>>);
+pub(crate) struct MemSecrets(Mutex<HashMap<String, String>>);
 
 impl SecretStore for MemSecrets {
     fn put(&self, key: &str, value: &str) -> otto_core::Result<()> {
