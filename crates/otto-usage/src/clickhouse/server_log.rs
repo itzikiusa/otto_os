@@ -4,16 +4,17 @@
 //! wedges after ENOSPC — see `write_server_config`). Its stdout/stderr used to
 //! go to /dev/null, so a start that failed under memory pressure left nothing
 //! but "server did not answer /ping". The output now goes to
-//! `<data dir>/server/clickhouse-console.log`, rotated to `.1` at spawn once it
-//! passes [`LOG_CAP`], and the lines a failed start wrote are quoted into the
-//! engine's `start_error`. A plain file descriptor that hits ENOSPC only fails
-//! the write; nothing in the server retries it.
+//! `<data dir>/server/clickhouse-console.log`, bounded by [`ServerLog::rotate`]
+//! (at spawn and on the engine's idle-check tick, so a server repeating one
+//! error for days cannot grow it), and the lines a failed start wrote are
+//! quoted into the engine's `start_error`. A plain file descriptor that hits
+//! ENOSPC only fails the write; nothing in the server retries it.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-/// Rotate the log at spawn once it is this large (one `.1` generation kept).
+/// Rotate the log once it is this large (one `.1` generation kept).
 pub(super) const LOG_CAP: u64 = 256 * 1024;
 /// How much of the file a failed start quotes from (the tail of its output).
 const TAIL_BYTES: u64 = 4 * 1024;
@@ -46,9 +47,7 @@ impl ServerLog {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        if std::fs::metadata(&self.path).is_ok_and(|m| m.len() > LOG_CAP) {
-            std::fs::rename(&self.path, self.path.with_extension("log.1"))?;
-        }
+        self.rotate()?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -56,6 +55,37 @@ impl ServerLog {
         let start = file.metadata()?.len();
         let err = file.try_clone()?;
         Ok((Stdio::from(file), Stdio::from(err), start))
+    }
+
+    /// Past [`LOG_CAP`], keep the log's last `LOG_CAP` bytes as `.1` and
+    /// empty the live file IN PLACE: the running server writes through an
+    /// O_APPEND descriptor, so its next line lands at the new end (a rename
+    /// would leave it writing to the renamed file without bound). The log and
+    /// `.1` together stay under ~2 × LOG_CAP plus one check's worth of output.
+    pub(super) fn rotate(&self) -> std::io::Result<()> {
+        let old = self.path.with_extension("log.1");
+        // A `.1` from a build that rotated by rename can be any size.
+        if std::fs::metadata(&old).is_ok_and(|m| m.len() > LOG_CAP) {
+            std::fs::remove_file(&old)?;
+        }
+        let mut f = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let len = f.metadata()?.len();
+        if len <= LOG_CAP {
+            return Ok(());
+        }
+        let mut tail = Vec::with_capacity(LOG_CAP as usize);
+        f.seek(SeekFrom::Start(len - LOG_CAP))?;
+        (&mut f).take(LOG_CAP).read_to_end(&mut tail)?;
+        std::fs::write(&old, tail)?;
+        f.set_len(0)
     }
 
     /// The last non-empty lines written since `since`, joined with ` | `
@@ -132,11 +162,59 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = ServerLog::new(dir.path());
         drop(log.open());
-        write_through(&log.path, &"x".repeat(LOG_CAP as usize + 1));
+        write_through(&log.path, &format!("{}END", "x".repeat(LOG_CAP as usize)));
         let (_o, _e, start) = log.open();
         assert_eq!(start, 0, "an over-cap log starts over");
-        let rotated = log.path.with_extension("log.1");
-        assert!(std::fs::metadata(rotated).unwrap().len() > LOG_CAP);
+        let rotated = std::fs::read(log.path.with_extension("log.1")).unwrap();
+        assert_eq!(rotated.len() as u64, LOG_CAP, "only the tail is kept");
+        assert!(rotated.ends_with(b"END"));
+    }
+
+    /// The runaway case: one server run repeating an error for days. The
+    /// server's O_APPEND handle stays open across rotations, and the total
+    /// on disk stays bounded however much it writes.
+    #[test]
+    fn a_running_server_cannot_grow_the_log_without_bound() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let log = ServerLog::new(dir.path());
+        let (_o, _e, _) = log.open();
+        let mut server = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log.path)
+            .unwrap();
+        let line = "Code: 1000. DB::Exception: the same error again\n";
+        for chunk in 0..40 {
+            for _ in 0..(LOG_CAP as usize / line.len()) {
+                server.write_all(line.as_bytes()).unwrap();
+            }
+            writeln!(server, "chunk {chunk}").unwrap();
+            log.rotate().unwrap();
+            let live = std::fs::metadata(&log.path).unwrap().len();
+            let old = std::fs::metadata(log.path.with_extension("log.1"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            assert!(live <= LOG_CAP && old <= LOG_CAP, "{live} + {old}");
+        }
+        // The server keeps writing into the live file after a rotation.
+        server.write_all(b"after\n").unwrap();
+        assert_eq!(std::fs::read(&log.path).unwrap(), b"after\n");
+        let old = std::fs::read_to_string(log.path.with_extension("log.1")).unwrap();
+        assert!(old.ends_with("chunk 39\n"), "the newest lines are kept");
+    }
+
+    #[test]
+    fn rotate_cuts_an_oversized_old_generation_and_leaves_small_logs_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = ServerLog::new(dir.path());
+        log.rotate().unwrap(); // no file yet: nothing to do
+        drop(log.open());
+        let old = log.path.with_extension("log.1");
+        std::fs::write(&old, vec![b'x'; LOG_CAP as usize * 3]).unwrap();
+        write_through(&log.path, "small\n");
+        log.rotate().unwrap();
+        assert!(!old.exists(), "a huge .1 from an older build goes");
+        assert_eq!(std::fs::read_to_string(&log.path).unwrap(), "small\n");
     }
 
     #[test]

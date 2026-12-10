@@ -415,6 +415,14 @@ impl ClickHouse {
         ))
     }
 
+    /// Keep the server's console log bounded while it runs (blocking file IO:
+    /// call from a blocking-pool thread). Errors only skip this tick.
+    pub fn rotate_console_log(&self) {
+        if let Err(e) = ServerLog::new(&self.data_dir).rotate() {
+            tracing::debug!("usage: clickhouse console log rotation failed: {e}");
+        }
+    }
+
     /// Idle-stop the server when nothing is in flight and the last request
     /// ended at least `idle_after` ago. Returns whether it parked. The SIGTERM
     /// path flushes cleanly; the data dir lock is released, so the lazy
