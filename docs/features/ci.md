@@ -131,7 +131,7 @@ search". Code: `crates/otto-jenkins/src/facts.rs` (the cache), `history.rs`
   happen when a job is opened, for pinned jobs on the page's 15 s status tick,
   and in "Search all jobs". Nothing else polls.
 - **Version.** Read with a per-controller regex (`version_pattern` on the
-  controller) from the display name, then the description, then the
+  controller, **Version pattern** in Connections… → edit) from the display name, then the description, then the
   parameter values. The default reads `1.02.03` from
   `#12 - release/1.02.03 [abc1234] by someone` and from an image tag
   `1.02.03-12-abc1234`. Changing the pattern re-reads the cached builds.

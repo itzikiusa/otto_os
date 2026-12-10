@@ -38,6 +38,7 @@
   import { runAbort, runRebuild, runRepoScan, runStartBuild, whereText } from './jenkinsActions';
   import { startBuildCorrelate, startQueueFollow, TimerBag, type ScopedQueue } from './jenkinsFollowers';
   import BuildPage from './BuildPage.svelte';
+  import { hasEnvironments, loadLinkEditor } from './env';
   import JobsPane from './JobsPane.svelte';
   import ParamsModal from './ParamsModal.svelte';
   import QueuePopover from './QueuePopover.svelte';
@@ -50,6 +51,7 @@
   const Replay = lazyComponent(() => import('../../../lib/jenkins/ReplayModal.svelte'));
   const Diagnose = lazyComponent(() => import('./JenkinsDiagnoseAside.svelte'));
   const FindBuilds = lazyComponent(() => import('./FindBuilds.svelte'));
+  const LinkEditor = lazyComponent(loadLinkEditor);
 
   interface Props {
     connections: JenkinsController[];
@@ -97,6 +99,7 @@
   let paramsError = $state('');
   let popAnchor = $state<HTMLElement | null>(null);
   let replayOpen = $state(false);
+  let linkOpen = $state(false);
   let diagnoseFor = $state<{ job: string; number: number } | null>(null);
   let handedOff = false;
 
@@ -175,6 +178,7 @@
       paramsError = '';
       diagnoseFor = null;
       replayOpen = false;
+      linkOpen = false;
       handedOff = jenkinsOpen.pending?.controller === id;
       jobError = '';
       canBuildRetrying = false;
@@ -579,6 +583,8 @@
       if (items.length) items.push({ separator: true });
       const pinned = pane.pinnedHere.has(selected);
       items.push({ label: pinned ? 'Unpin' : 'Pin', icon: 'pin', action: () => void pane.togglePin(selected!, !pinned) });
+      // A linked job edits its link from the Environments tab.
+      if (canEdit && job && !isContainer(job) && !hasEnvironments(ctrl.id, selected)) items.push({ label: 'Link deploy repository…', icon: 'link', action: () => (linkOpen = true) });
       items.push({ label: 'Open in Jenkins', icon: 'external', action: () => void openExternal(url) });
       items.push({ label: 'Copy link', icon: 'link', action: () => void copyWithToast(url, 'Link') });
     }
@@ -762,6 +768,9 @@
 {/if}
 {#if paramsOpen && selected && jobView}
   <ParamsModal job={selected} params={jobView.parameters} busy={paramsBusy} error={paramsError} onsubmit={(v) => void confirmBuild(v)} onclose={() => { paramsOpen = false; paramsError = ''; }} />
+{/if}
+{#if linkOpen && selected && LinkEditor.component}
+  <LinkEditor.component controller={ctrl.id} job={selected} onclose={() => (linkOpen = false)} />
 {/if}
 {#if replayOpen && selected && buildStore.number !== null && Replay.component}
   <Replay.component controller={ctrl} script={null} job={selected} number={buildStore.number} onclose={() => (replayOpen = false)} onstarted={replayStarted} />

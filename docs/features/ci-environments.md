@@ -28,7 +28,8 @@ Code: `crates/otto-jenkins/src/envs.rs` (model, routes) and `envs/git.rs`
    Only `{name}` and `{project}` exist as fillers. The version file is read
    at the path itself when its last part has a dot (it names a file), else at
    `<path>/<version file>`.
-2. **Link the job.** Give its **deploy name** (fills `{name}` — the name of the
+2. **Link the job** (the build page's ⋯ → **Link deploy repository…**; once
+   linked, the job has an **Environments** tab and edits its link there). Give its **deploy name** (fills `{name}` — the name of the
    service as it appears in the deploy repository) and **project** (fills
    `{project}`). Every field can still be changed for this job: **Change for
    this job…** turns the preset list into the job's own (skip an environment,

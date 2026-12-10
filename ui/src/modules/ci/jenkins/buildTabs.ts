@@ -3,6 +3,7 @@
 // Every tab gets BuildTabProps and loads on first open (bundle budget).
 import type { Component } from 'svelte';
 import type { JenkinsBuildTab } from './jenkinsViewState';
+import { hasEnvironments } from './env';
 
 export interface BuildTabProps {
   /** The connection (Jenkins controller) id. */
@@ -23,6 +24,6 @@ export interface BuildTabDef {
 }
 
 export const buildTabs: readonly BuildTabDef[] = [
-  // SLOT (builder jenv): { id: 'environments', label: 'Environments', load: () => import('./EnvironmentsTab.svelte'), show: (controller, job) => /* the job has a linked repository */ },
+  { id: 'environments', label: 'Environments', load: () => import('./env/EnvironmentsTab.svelte'), show: hasEnvironments },
   { id: 'history', label: 'History', load: () => import('./HistoryTab.svelte') },
 ];
