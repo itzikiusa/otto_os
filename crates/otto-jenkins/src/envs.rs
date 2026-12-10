@@ -13,13 +13,17 @@
 //! JSON body leaves room for more.
 //!
 //! The reads (`git`) run only when the page asks (the tab opened, Refresh),
-//! never on a timer. Writes need CI Edit and refuse an agent's credential.
+//! never on a timer, and count network gits (each costs an SSH handshake):
+//! a table read is one or two whatever the number of environments, a
+//! compare reads the rows from the cache, the source card one or two.
+//! Writes need CI Edit and refuse an agent's credential.
 
 pub mod git;
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
+use std::path::Path as FsPath;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -37,6 +41,7 @@ use sqlx::Row;
 
 use crate::http::ApiResult;
 use crate::{controllers, JenkinsCtx};
+use futures_util::future::join_all;
 use git::{CommitInfo, Reader, RefKind, RemoteRef};
 
 pub const DEFAULT_VERSION_FILE: &str = "values.yml";
@@ -529,41 +534,127 @@ pub struct Environments {
 /// find when each folder last changed (the heads alone otherwise).
 pub const PATH_DEPTH: u32 = 100;
 
-/// Read every environment's branch head: `ls-remote`, a fetch of the heads
-/// the cache lacks (depth 1, or [`PATH_DEPTH`] when a path needs its last
-/// change), then the commit and the version file.
+/// Read every environment: one fetch of the linked branches (depth 1, or
+/// [`PATH_DEPTH`] when a path needs its last change), which also learns
+/// their heads, then [`rows_at`]. Only when the remote lacks a branch
+/// (that fetch then fails as a whole) are the heads read with `ls-remote`
+/// and the others fetched, and a branch gone from the remote is dropped
+/// from the cache. Network gits: one when nothing moved, two when a head
+/// moved (the version files in one fetch), whatever the number of rows.
 pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<Vec<EnvRow>> {
-    let branches: Vec<String> = link.environments.iter().map(|e| e.branch.clone()).collect();
-    let heads = reader.heads(&link.deploy_repo, &branches).await?;
-    let refs = heads
+    let url = &link.deploy_repo;
+    let branches: std::collections::BTreeSet<&str> = link
+        .environments
         .iter()
-        .map(|(b, sha)| (format!("refs/heads/{b}"), sha.clone()))
+        .map(|e| e.branch.as_str())
         .collect();
+    let branches: Vec<&str> = branches.into_iter().collect();
     let paths = link.environments.iter().any(|e| !e.path.is_empty());
     let depth = if paths { PATH_DEPTH } else { 1 };
-    let dir = reader
-        .fetch(&link.deploy_repo, &refs, Some(depth), None)
-        .await?;
-    let mut rows = Vec::with_capacity(link.environments.len());
-    for e in &link.environments {
-        let mut row = EnvRow {
-            env: e.clone(),
-            commit: None,
-            changed: None,
-            version: None,
-            build: None,
-            source_commit: None,
-            error: None,
+    let dir = match reader.fetch_branches(url, &branches, depth).await {
+        Ok(dir) => dir,
+        Err(e) if git::is_missing_ref(&e) => {
+            let owned: Vec<String> = branches.iter().map(|b| b.to_string()).collect();
+            let heads = reader.heads(url, &owned).await?;
+            let gone: Vec<&str> = branches
+                .iter()
+                .copied()
+                .filter(|b| !heads.contains_key(*b))
+                .collect();
+            reader.forget_branches(url, &gone).await;
+            let refs = heads
+                .iter()
+                .map(|(b, sha)| (format!("refs/heads/{b}"), sha.clone()))
+                .collect();
+            reader.fetch(url, &refs, Some(depth), None).await?
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(rows_at(reader, &dir, link, &git::local_heads(&dir).await).await)
+}
+
+/// The rows from the cache's heads, with no network unless it lacks a
+/// branch ([`read_environments`] then) or a version file.
+pub async fn cached_environments(reader: &Reader, link: &ResolvedLink) -> Result<Vec<EnvRow>> {
+    let dir = reader.repo_dir(&link.deploy_repo);
+    let heads = git::local_heads(&dir).await;
+    if link
+        .environments
+        .iter()
+        .all(|e| heads.contains_key(&e.branch))
+    {
+        Ok(rows_at(reader, &dir, link, &heads).await)
+    } else {
+        read_environments(reader, link).await
+    }
+}
+
+/// The rows at `heads` (branch → commit) of the cache at `dir`: each
+/// environment's head, last change and version file read locally, all
+/// environments at once; the version files the cache lacks come in one
+/// fetch (each on its own, lazily, if the server refuses that).
+async fn rows_at(
+    reader: &Reader,
+    dir: &FsPath,
+    link: &ResolvedLink,
+    heads: &BTreeMap<String, String>,
+) -> Vec<EnvRow> {
+    let local = link.environments.iter().map(|e| async move {
+        let sha = heads.get(&e.branch)?;
+        let commit = git::commit(dir, sha).await;
+        let changed = match e.path.as_str() {
+            "" => None,
+            p => git::last_change(dir, sha, p).await,
         };
-        match heads.get(&e.branch) {
-            None => row.error = Some("No such branch in the deploy repository.".into()),
-            Some(sha) => match git::commit(&dir, sha).await {
-                Err(err) => row.error = Some(err.to_string()),
-                Ok(c) => {
-                    if !e.path.is_empty() {
-                        row.changed = git::last_change(&dir, sha, &e.path).await;
-                    }
-                    let file = git::file_at(&dir, sha, &e.version_path).await;
+        let file = git::file_at(dir, sha, &e.version_path, false).await;
+        let blob = match file {
+            Some(_) => None,
+            None => git::blob_id(dir, sha, &e.version_path).await,
+        };
+        Some((sha, commit, changed, file, blob))
+    });
+    let mut read = join_all(local).await;
+    let lacking: Vec<&str> = read
+        .iter()
+        .flatten()
+        .filter_map(|r| r.4.as_deref())
+        .collect();
+    if !lacking.is_empty() {
+        let _ = reader.fetch_blobs(&link.deploy_repo, &lacking).await;
+        let files = read
+            .iter()
+            .zip(&link.environments)
+            .map(|(r, e)| async move {
+                match r {
+                    Some((sha, .., Some(_))) => git::file_at(dir, sha, &e.version_path, true).await,
+                    _ => None,
+                }
+            });
+        let files = join_all(files).await;
+        for (r, f) in read.iter_mut().zip(files) {
+            if let Some(r) = r.as_mut().filter(|r| r.4.is_some()) {
+                r.3 = f;
+            }
+        }
+    }
+    link.environments
+        .iter()
+        .zip(read)
+        .map(|(e, r)| {
+            let mut row = EnvRow {
+                env: e.clone(),
+                commit: None,
+                changed: None,
+                version: None,
+                build: None,
+                source_commit: None,
+                error: None,
+            };
+            match r {
+                None => row.error = Some("No such branch in the deploy repository.".into()),
+                Some((_, Err(err), ..)) => row.error = Some(err.to_string()),
+                Some((_, Ok(c), changed, file, _)) => {
+                    row.changed = changed;
                     let subject = &row.changed.as_ref().unwrap_or(&c).subject;
                     row.version = version_of(file.as_deref(), &link.version_key, subject);
                     if row.version.is_none() {
@@ -573,11 +664,10 @@ pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<V
                     row.source_commit = row.version.as_deref().and_then(source_commit_of);
                     row.commit = Some(c);
                 }
-            },
-        }
-        rows.push(row);
-    }
-    Ok(rows)
+            }
+            row
+        })
+        .collect()
 }
 
 /// Why a branch head gave no version, for the row's inline error.
@@ -653,14 +743,22 @@ pub async fn compare(
     from: &str,
     to: &str,
 ) -> Result<EnvCompare> {
-    let rows = read_environments(reader, link).await?;
+    // The two rows as the tab's read left them in the cache.
     let pick = |n: &str| {
-        rows.iter()
-            .find(|r| r.env.name.eq_ignore_ascii_case(n))
+        link.environments
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(n))
             .cloned()
             .ok_or_else(|| Error::NotFound(format!("environment {n}")))
     };
-    let (from, to) = (pick(from)?, pick(to)?);
+    let pair = ResolvedLink {
+        environments: vec![pick(from)?, pick(to)?],
+        ..link.clone()
+    };
+    let [from, to]: [EnvRow; 2] = cached_environments(reader, &pair)
+        .await?
+        .try_into()
+        .map_err(|_| Error::Internal("compare read two rows".into()))?;
     let (Some(fc), Some(tc)) = (&from.commit, &to.commit) else {
         return Err(invalid("Both environments need a branch head to compare."));
     };
@@ -705,25 +803,31 @@ async fn source_compare(
     };
     let limited_out = &mut out.limited;
     let listed = async {
-        // The release branches and tags hold the deployed commits: fetch
-        // their history only — commits, plus trees when a path narrows it;
-        // never file contents.
-        let refs = reader.refs(repo).await?;
-        let (picked, limited) = compare_refs(&refs, filter);
-        *limited_out = limited;
-        let wanted = picked
-            .into_iter()
-            .map(|r| (full_ref(r), r.commit.clone()))
-            .collect();
-        let filter = if path.is_some() {
-            "blob:none"
+        // Both commits already in the cache (the source card or an earlier
+        // compare fetched their whole history): no network.
+        let dir = reader.repo_dir(repo);
+        let local = (git::full_sha(&dir, f).await, git::full_sha(&dir, t).await);
+        let (fs, ts) = if let (Some(fs), Some(ts)) = local {
+            (fs, ts)
         } else {
-            "tree:0"
-        };
-        let dir = reader.fetch(repo, &wanted, None, Some(filter)).await?;
-        let (Some(fs), Some(ts)) = (git::full_sha(&dir, f).await, git::full_sha(&dir, t).await)
-        else {
-            return Ok::<_, Error>(None);
+            // The release branches and tags hold the deployed commits: fetch
+            // their history only — commits, plus trees when a path narrows
+            // it; never file contents.
+            let refs = reader.refs(repo).await?;
+            let (picked, limited) = compare_refs(&refs, filter);
+            *limited_out = limited;
+            let wanted = picked
+                .into_iter()
+                .map(|r| (full_ref(r), r.commit.clone()))
+                .collect();
+            let dir = reader
+                .fetch(repo, &wanted, None, Some(history_filter(path)))
+                .await?;
+            let (Some(fs), Some(ts)) = (git::full_sha(&dir, f).await, git::full_sha(&dir, t).await)
+            else {
+                return Ok::<_, Error>(None);
+            };
+            (fs, ts)
         };
         Ok(Some((
             git::commits_between(&dir, &ts, &fs, path).await?,
@@ -745,6 +849,16 @@ async fn source_compare(
     out
 }
 
+/// What a source repository's history fetch brings: commits, plus trees
+/// when a folder narrows the commits; never file contents.
+fn history_filter(path: Option<&str>) -> &'static str {
+    if path.is_some() {
+        "blob:none"
+    } else {
+        "tree:0"
+    }
+}
+
 fn full_ref(r: &RemoteRef) -> String {
     match r.kind {
         RefKind::Branch => format!("refs/heads/{}", r.name),
@@ -763,8 +877,17 @@ pub struct EnvSources {
 }
 
 /// The source repository's branches and tags whose name matches `filter`
-/// (`git ls-remote`, no fetch), names descending.
-pub async fn sources(reader: &Reader, repo: &str, filter: &str) -> Result<EnvSources> {
+/// (`git ls-remote`; the first [`MAX_SOURCE_REFS`] by name descending),
+/// newest first. Their dates are local reads once the cache holds them:
+/// one fetch of what it lacks, the same history a compare fetches
+/// (`path`: the link's source folder), so the next compare needs none.
+/// When that fetch fails the list comes back undated, by name.
+pub async fn sources(
+    reader: &Reader,
+    repo: &str,
+    filter: &str,
+    path: Option<&str>,
+) -> Result<EnvSources> {
     let mut refs: Vec<RemoteRef> = reader
         .refs(repo)
         .await?
@@ -774,6 +897,21 @@ pub async fn sources(reader: &Reader, repo: &str, filter: &str) -> Result<EnvSou
     refs.sort_by(|a, b| b.name.cmp(&a.name));
     let truncated = refs.len() > MAX_SOURCE_REFS;
     refs.truncate(MAX_SOURCE_REFS);
+    let wanted = refs
+        .iter()
+        .map(|r| (full_ref(r), r.commit.clone()))
+        .collect();
+    if let Ok(dir) = reader
+        .fetch(repo, &wanted, None, Some(history_filter(path)))
+        .await
+    {
+        let dates = git::ref_dates(&dir).await;
+        for r in &mut refs {
+            r.date = dates.get(&full_ref(r)).copied();
+        }
+        // Newest first; undated last, by name.
+        refs.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.name.cmp(&a.name)));
+    }
     Ok(EnvSources {
         repo: repo.into(),
         filter: filter.into(),
@@ -1004,5 +1142,6 @@ async fn get_sources(
         .ok_or_else(|| invalid("No source repository is linked to this job."))?;
     let filter = q.filter.unwrap_or(link.releases_filter);
     let reader = Reader::new(ctx.data_dir());
-    Ok(Json(sources(&reader, &repo, filter.trim()).await?))
+    let path = link.source_path.as_deref();
+    Ok(Json(sources(&reader, &repo, filter.trim(), path).await?))
 }

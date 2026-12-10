@@ -614,7 +614,7 @@ pub async fn clean(
             // The CI caches' owners: no deploy repository is fetched while
             // the clean-up runs, and no build stays in memory over removed files.
             let _fetches = match cat.id {
-                "ci-env-git" => Some(otto_jenkins::envs::git::LOCK.lock().await),
+                "ci-env-git" => Some(otto_jenkins::envs::git::LOCK.write().await),
                 _ => None,
             };
             let logs = cat.id == "ci-logs";

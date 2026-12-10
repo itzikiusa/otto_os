@@ -3,8 +3,11 @@
 // per window, again after a save), and per job the environments, the source
 // repository's releases and a compare — read only when the tab opens (and
 // then only if the last read is older than FRESH_MS) or on Refresh. No timer.
+// The last environments read is kept on disk (envState): after a reload or
+// restart the tab shows it at once while the new read runs.
 import { api } from '../../../../lib/api/client';
 import { loadErrorText } from '../../../../lib/loadError';
+import { dropEnvReads, keepEnvRead, lastEnvRead } from './envState';
 import type {
   JenkinsEnvCompare,
   JenkinsEnvConfig,
@@ -96,7 +99,12 @@ class EnvStore {
     return this.envs[keyOf(controller, job)] ?? empty();
   }
   loadEnvs(controller: string, job: string, force = false): void {
-    this.#run(this.envs, keyOf(controller, job), 'all', force, () => envApi.environments(controller, job));
+    const key = keyOf(controller, job);
+    const last = this.envs[key] ? null : lastEnvRead(controller, job);
+    if (last) this.envs[key] = { data: last, error: null, loading: false, at: 0, key: 'all' };
+    this.#run(this.envs, key, 'all', force, () =>
+      envApi.environments(controller, job).then((read) => (keepEnvRead(controller, job, read), read)),
+    );
   }
 
   source(controller: string, job: string): Loaded<JenkinsEnvSources> {
@@ -115,6 +123,7 @@ class EnvStore {
 
   /** After a link or presets change: every read of that connection is stale. */
   forget(controller: string): void {
+    dropEnvReads(controller);
     for (const map of [this.envs, this.sources, this.compares] as Record<string, Loaded<unknown>>[]) {
       for (const k of Object.keys(map)) if (k.startsWith(`${controller}\n`)) delete map[k];
     }

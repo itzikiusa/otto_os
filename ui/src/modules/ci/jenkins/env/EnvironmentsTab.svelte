@@ -6,8 +6,8 @@
   // and a Live column when Argo CD knows a row's application (argoLinks.ts,
   // loaded only when a row names one; a `live` prop overrides). Pick two
   // rows to compare them; the source repository's releases sit below. Read
-  // only when the tab opens (a read under a minute old is reused) or on
-  // Refresh. Kept per connection + job (envState): the two rows compared,
+  // only when the tab opens (a read under a minute old is reused; an older
+  // one, kept on disk too, shows at once while it refreshes) or on Refresh. Kept per connection + job (envState): the two rows compared,
   // the releases filter and kind, the scroll. Phone: stacked rows.
   import { onMount, tick, untrack } from 'svelte';
   import Badge from '../../../../lib/components/Badge.svelte';
@@ -105,7 +105,7 @@
       </span>
     {/if}
     <span class="spacer"></span>
-    {#if data}<span class="dim">read <RelTime iso={data.read_at} /></span>{/if}
+    {#if data}<span class="dim" data-testid="jk-env-read-at">read <RelTime iso={data.read_at} />{#if env.loading} · refreshing…{/if}</span>{/if}
     <button type="button" class="btn" disabled={env.loading} onclick={refresh} data-testid="jk-env-refresh">
       <Icon name="refresh" size={13} /> {env.loading ? 'Reading…' : 'Refresh'}
     </button>

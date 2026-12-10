@@ -108,6 +108,9 @@ export interface JenkinsEnvSourceRef {
   name: string;
   kind: 'branch' | 'tag';
   commit: string;
+  /** RFC 3339: an annotated tag's date, else its commit's committer date;
+   *  absent when the daemon could not fetch them (the list is then by name). */
+  date?: string;
 }
 
 export interface JenkinsEnvSources {

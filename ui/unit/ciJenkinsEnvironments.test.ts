@@ -2,7 +2,8 @@
 // its kept state — the two rows compared, the releases filter and kind, the
 // scroll — survives leaving and returning (memory), a reload / restart
 // (disk), stays per window and per connection + job, and old entries drop by
-// age; plus the pure helpers the tab renders with.
+// age; the last environments read kept on disk (bounded, dropped on a link
+// change); plus the pure helpers the tab renders with.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
@@ -85,6 +86,42 @@ test('picking rows to compare toggles and keeps the last two', () => {
   assert.deepEqual(p, ['Prod', 'Staging'], 'a third pick drops the oldest');
   p = plain(v.togglePick(p, 'Prod'));
   assert.deepEqual(p, ['Staging']);
+});
+
+const read = (job: string, readAt: number) => ({
+  job,
+  link: { deploy_repo: 'git@example.com:acme/deploy.git', version_file: 'values.yml', version_key: '', environments: [], releases_filter: '' },
+  rows: [{ name: 'Prod', branch: `eu/prod/${job}`, path: '', version_path: 'values.yml', version: '1.0.1-12-abc1234' }],
+  read_at: new Date(readAt).toISOString(),
+});
+
+test('the last environments read survives a reload; a link change drops it', () => {
+  const ls = disk();
+  const v = boot(ls);
+  assert.equal(v.lastEnvRead('c1', 'gateway'), null);
+  v.keepEnvRead('c1', 'gateway', read('gateway', Date.now()));
+  v.keepEnvRead('c2', 'gateway', read('gateway', Date.now()));
+  // A restart, in another window too: the rows are there at once.
+  const after = boot(ls, 'w2');
+  assert.equal(plain(after.lastEnvRead('c1', 'gateway')).rows[0].version, '1.0.1-12-abc1234');
+  // forget(c1) (a link or presets save): c1's reads go, c2's stay.
+  after.dropEnvReads('c1');
+  assert.equal(boot(ls).lastEnvRead('c1', 'gateway'), null);
+  assert.ok(boot(ls).lastEnvRead('c2', 'gateway'));
+});
+
+test('kept reads are bounded: the newest MAX_READS, none older than 30 days, bad disk ignored', () => {
+  const ls = disk();
+  const v = boot(ls);
+  v.keepEnvRead('c1', 'stale', read('stale', Date.now() - 31 * 24 * 3600 * 1000));
+  assert.equal(v.lastEnvRead('c1', 'stale'), null, 'too old to show');
+  for (let i = 0; i <= v.MAX_READS; i++) v.keepEnvRead('c1', `job${i}`, read(`job${i}`, Date.now() - (v.MAX_READS - i) * 1000));
+  assert.equal(v.lastEnvRead('c1', 'job0'), null, 'the oldest went');
+  assert.ok(v.lastEnvRead('c1', `job${v.MAX_READS}`));
+  assert.equal(Object.keys(JSON.parse(ls.getItem('otto.ci.jenkins.env.reads.v1')!)).length, v.MAX_READS);
+  const bad = disk();
+  bad.setItem('otto.ci.jenkins.env.reads.v1', '{not json');
+  assert.equal(boot(bad).lastEnvRead('c1', 'x'), null);
 });
 
 const row = (name: string, source_commit?: string): JenkinsEnvRow => ({
