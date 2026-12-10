@@ -217,6 +217,12 @@
     }
     const { index, there } = seekRow(rows, p.line);
     if (index < 0) return;
+    // The line sits inside a closed fold of its block's body: open it, seek again.
+    const r = rows[index];
+    if (r.t === 'body' && r.fold && !r.fold.open && there) {
+      patch({ folds: { ...view.folds, [r.fold.id]: true } });
+      return;
+    }
     target = { index, offset: rows[index].line === p.line ? p.offset : 0, center: p.center, v: ++tv };
     // A body still loading above would push the line down when it lands: seek again then.
     if (there && !rows.slice(0, index).some((r) => r.t === 'wait')) pending = null;
