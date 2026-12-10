@@ -38,6 +38,7 @@ export * from './types/integrations';
 export * from './types/issue-update';
 export * from './types/jenkins';
 export * from './types/jenkins-env';
+export * from './types/jenkinsLog';
 export * from './types/k8s';
 export * from './types/k8s-monitor';
 export * from './types/machine';
