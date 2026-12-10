@@ -4544,6 +4544,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "otto-gha"
+version = "0.7.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "futures-util",
+ "otto-core",
+ "otto-jenkins",
+ "otto-netguard",
+ "otto-state",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "otto-git"
 version = "0.7.0"
 dependencies = [
