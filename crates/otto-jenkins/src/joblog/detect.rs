@@ -36,7 +36,10 @@ pub struct Part {
 /// Split lines (timestamps already removed; ANSI kept) starting at line
 /// index `first` into parts, giving up at `deadline`.
 pub fn parts(lines: &[String], first: u32, deadline: Instant) -> Vec<Part> {
-    let clean: Vec<String> = lines.iter().map(|l| strip_ansi(l).trim_end().to_string()).collect();
+    let clean: Vec<String> = lines
+        .iter()
+        .map(|l| strip_ansi(l).trim_end().to_string())
+        .collect();
     let mut d = Detect {
         l: &clean,
         first,
@@ -73,6 +76,9 @@ pub fn parts(lines: &[String], first: u32, deadline: Instant) -> Vec<Part> {
     }
     out
 }
+
+/// Whether a line closes the open group.
+type Close<'a> = Box<dyn Fn(&str) -> bool + 'a>;
 
 struct Detect<'a> {
     l: &'a [String],
@@ -131,36 +137,61 @@ impl Detect<'_> {
 
     /// The run of lines from `i` while `f` holds (at most [`MAX_RUN`]).
     fn run(&self, i: usize, f: impl Fn(&str) -> bool) -> usize {
-        self.l[i..].iter().take(MAX_RUN).take_while(|l| f(l)).count()
+        self.l[i..]
+            .iter()
+            .take(MAX_RUN)
+            .take_while(|l| f(l))
+            .count()
     }
 
     // --- Other tools' fold markers -------------------------------------
 
     fn group(&self, i: usize) -> Option<(usize, Part)> {
         let t = self.l[i].trim_start();
-        let (tool, title, close): (&str, &str, Box<dyn Fn(&str) -> bool>) =
-            if let Some(r) = t.strip_prefix("::group::") {
-                ("github", r, Box::new(|s: &str| s.trim_start().starts_with("::endgroup::")))
-            } else if let Some(r) = t.strip_prefix("##[group]") {
-                ("azure", r, Box::new(|s: &str| s.trim_start().starts_with("##[endgroup]")))
-            } else if let Some(r) = t.strip_prefix("section_start:") {
-                // section_start:<ts>:<name>[collapsed=true]\r\e[0KTitle
-                let name = r.split(':').nth(1).unwrap_or("").split('[').next().unwrap_or("");
-                let title = r.rsplit("[0K").next().unwrap_or(name);
-                let end = format!(":{name}");
-                ("gitlab", title, Box::new(move |s: &str| {
+        let (tool, title, close): (&str, &str, Close) = if let Some(r) = t.strip_prefix("::group::")
+        {
+            (
+                "github",
+                r,
+                Box::new(|s: &str| s.trim_start().starts_with("::endgroup::")),
+            )
+        } else if let Some(r) = t.strip_prefix("##[group]") {
+            (
+                "azure",
+                r,
+                Box::new(|s: &str| s.trim_start().starts_with("##[endgroup]")),
+            )
+        } else if let Some(r) = t.strip_prefix("section_start:") {
+            // section_start:<ts>:<name>[collapsed=true]\r\e[0KTitle
+            let name = r
+                .split(':')
+                .nth(1)
+                .unwrap_or("")
+                .split('[')
+                .next()
+                .unwrap_or("");
+            let title = r.rsplit("[0K").next().unwrap_or(name);
+            let end = format!(":{name}");
+            (
+                "gitlab",
+                title,
+                Box::new(move |s: &str| {
                     s.trim_start().starts_with("section_end:") && s.contains(&end)
-                }))
-            } else if let Some(r) = t.strip_prefix("##teamcity[blockOpened name='") {
-                let name = r.split('\'').next().unwrap_or("").to_string();
-                let close = format!("##teamcity[blockClosed name='{name}'");
-                ("teamcity", r.split('\'').next().unwrap_or(""), Box::new(move |s: &str| s.contains(&close)))
-            } else if let Some(r) = t.strip_prefix("travis_fold:start:") {
-                let close = format!("travis_fold:end:{r}");
-                ("travis", r, Box::new(move |s: &str| s.contains(&close)))
-            } else {
-                return None;
-            };
+                }),
+            )
+        } else if let Some(r) = t.strip_prefix("##teamcity[blockOpened name='") {
+            let name = r.split('\'').next().unwrap_or("").to_string();
+            let close = format!("##teamcity[blockClosed name='{name}'");
+            (
+                "teamcity",
+                r.split('\'').next().unwrap_or(""),
+                Box::new(move |s: &str| s.contains(&close)),
+            )
+        } else {
+            let r = t.strip_prefix("travis_fold:start:")?;
+            let close = format!("travis_fold:end:{r}");
+            ("travis", r, Box::new(move |s: &str| s.contains(&close)))
+        };
         // Unbalanced: the group closes at the block's end.
         let end = self.l[i + 1..]
             .iter()
@@ -168,7 +199,14 @@ impl Detect<'_> {
             .position(|s| close(s))
             .map_or(self.l.len().min(i + 1 + MAX_RUN), |j| i + 1 + j + 1);
         let title = title.trim().to_string();
-        Some((end - i, part(Kind::Group, Some(title.clone()), Some(json!({ "title": title, "tool": tool })))))
+        Some((
+            end - i,
+            part(
+                Kind::Group,
+                Some(title.clone()),
+                Some(json!({ "title": title, "tool": tool })),
+            ),
+        ))
     }
 
     // --- HTTP -------------------------------------------------------------
@@ -214,14 +252,22 @@ impl Detect<'_> {
         let req_line = t.strip_prefix("> ")?;
         let mut it = req_line.split_whitespace();
         let method = it.next()?;
-        if !matches!(method, "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS") {
+        if !matches!(
+            method,
+            "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS"
+        ) {
             return None;
         }
         let path = it.next().unwrap_or("").to_string();
         let len = self.run(i, |s| {
             let s = s.trim_start();
-            s.starts_with("> ") || s.starts_with("< ") || s.starts_with("* ") || s == ">" || s == "<"
-                || s.starts_with("{ [") || s.starts_with("} [")
+            s.starts_with("> ")
+                || s.starts_with("< ")
+                || s.starts_with("* ")
+                || s == ">"
+                || s == "<"
+                || s.starts_with("{ [")
+                || s.starts_with("} [")
         });
         let (mut req, mut resp) = (Vec::new(), Vec::new());
         let mut host = String::new();
@@ -244,13 +290,20 @@ impl Detect<'_> {
                 }
             }
         }
-        let url = if host.is_empty() { path } else { format!("{host}{path}") };
+        let url = if host.is_empty() {
+            path
+        } else {
+            format!("{host}{path}")
+        };
         let mut data = json!({ "method": method, "url": url, "request_headers": req, "response_headers": resp });
         if let Some(code) = status {
             data["status"] = code.into();
             data["reason"] = reason.into();
         }
-        Some((len, part(Kind::Http, Some(format!("{method} {url}")), Some(data))))
+        Some((
+            len,
+            part(Kind::Http, Some(format!("{method} {url}")), Some(data)),
+        ))
     }
 
     // --- Docker -----------------------------------------------------------
@@ -292,16 +345,25 @@ impl Detect<'_> {
                     st["error"] = true.into();
                 } else if let Some(r) = rest.strip_prefix("naming to ") {
                     image = Some(r.trim_end_matches(" done").to_string());
-                } else if st["instruction"] == "" && !rest.is_empty() && !rest.starts_with(char::is_numeric) {
+                } else if st["instruction"] == ""
+                    && !rest.is_empty()
+                    && !rest.starts_with(char::is_numeric)
+                {
                     st["instruction"] = rest.into();
                 }
             }
-            let steps: Vec<Value> = order.into_iter().filter_map(|id| steps.remove(&id)).collect();
+            let steps: Vec<Value> = order
+                .into_iter()
+                .filter_map(|id| steps.remove(&id))
+                .collect();
             let mut data = json!({ "steps": steps });
             if let Some(img) = image {
                 data["image"] = img.into();
             }
-            return Some((len, part(Kind::DockerBuild, Some("docker build".into()), Some(data))));
+            return Some((
+                len,
+                part(Kind::DockerBuild, Some("docker build".into()), Some(data)),
+            ));
         }
         // Classic builder: "Step 1/9 : FROM …", " ---> abc", " ---> Using cache".
         let (pos, instr) = t.strip_prefix("Step ")?.split_once(" : ")?;
@@ -314,7 +376,12 @@ impl Detect<'_> {
         let mut j = i + 1;
         while j < self.l.len() && j - i < MAX_RUN && quiet < 2000 {
             let s = self.l[j].trim_start();
-            if s.starts_with("Step ") || s.starts_with("---> ") || s.starts_with("Successfully built") || s.starts_with("Successfully tagged") || s.starts_with("Removing intermediate container") {
+            if s.starts_with("Step ")
+                || s.starts_with("---> ")
+                || s.starts_with("Successfully built")
+                || s.starts_with("Successfully tagged")
+                || s.starts_with("Removing intermediate container")
+            {
                 last = j;
                 quiet = 0;
             } else {
@@ -343,7 +410,10 @@ impl Detect<'_> {
         if let Some(img) = image {
             data["image"] = img.into();
         }
-        Some((last + 1 - i, part(Kind::DockerBuild, Some("docker build".into()), Some(data))))
+        Some((
+            last + 1 - i,
+            part(Kind::DockerBuild, Some("docker build".into()), Some(data)),
+        ))
     }
 
     fn docker_push(&self, i: usize) -> Option<(usize, Part)> {
@@ -354,10 +424,14 @@ impl Detect<'_> {
                 || s.contains(": digest: sha256:")
                 || s.starts_with("Digest: sha256:")
                 || s.starts_with("Status: ")
-                || (s.contains(": Pulling from ") && !s.contains(' '.to_string().repeat(2).as_str()))
+                || (s.contains(": Pulling from ")
+                    && !s.contains(' '.to_string().repeat(2).as_str()))
         };
         let t = self.l[i].trim_start();
-        if layer_state(t).is_none() && !t.starts_with("The push refers to repository") && !t.contains(": Pulling from ") {
+        if layer_state(t).is_none()
+            && !t.starts_with("The push refers to repository")
+            && !t.contains(": Pulling from ")
+        {
             return None;
         }
         let len = self.run(i, is);
@@ -394,7 +468,11 @@ impl Detect<'_> {
         if let Some(t) = tag {
             data["tag"] = t.into();
         }
-        let title = if pulling { "docker pull" } else { "docker push" };
+        let title = if pulling {
+            "docker pull"
+        } else {
+            "docker push"
+        };
         Some((len, part(Kind::DockerPush, Some(title.into()), Some(data))))
     }
 
@@ -463,7 +541,10 @@ impl Detect<'_> {
         if end == i && json_log(&value).is_some() {
             return None;
         }
-        Some((end + 1 - i, part(Kind::Json, None, Some(json!({ "value": value })))))
+        Some((
+            end + 1 - i,
+            part(Kind::Json, None, Some(json!({ "value": value }))),
+        ))
     }
 
     // --- Tests ------------------------------------------------------------
@@ -490,7 +571,9 @@ impl Detect<'_> {
         let mut framework = "";
         let mut coverage: Option<String> = None;
         for k in i..=last {
-            let Some(r) = test_row(&self.l[k]) else { continue };
+            let Some(r) = test_row(&self.l[k]) else {
+                continue;
+            };
             if framework.is_empty() {
                 framework = r.framework;
             }
@@ -539,16 +622,27 @@ impl Detect<'_> {
             ("python", len)
         } else if t.starts_with("panic: ") || t.starts_with("fatal error: ") {
             let len = 1 + self.run(i + 1, |s| {
-                s.is_empty() || s.starts_with('\t') || s.starts_with("goroutine ") || s.ends_with(')')
-                    || s.starts_with("[recovered]") || s.starts_with("exit status ")
+                s.is_empty()
+                    || s.starts_with('\t')
+                    || s.starts_with("goroutine ")
+                    || s.ends_with(')')
+                    || s.starts_with("[recovered]")
+                    || s.starts_with("exit status ")
             });
             ("go", len)
         } else if !is_frame(t) && self.l.get(i + 1).is_some_and(|s| is_frame(s)) {
             let len = 1 + self.run(i + 1, |s| {
-                is_frame(s) || s.starts_with("Caused by:") || s.starts_with("Caused:") || s.starts_with("Also:")
-                    || s.trim_start().starts_with("Suppressed:") || s.trim_start().starts_with("... ")
+                is_frame(s)
+                    || s.starts_with("Caused by:")
+                    || s.starts_with("Caused:")
+                    || s.starts_with("Also:")
+                    || s.trim_start().starts_with("Suppressed:")
+                    || s.trim_start().starts_with("... ")
             });
-            let node = self.l.get(i + 1).is_some_and(|s| s.contains(".js:") || s.contains(".ts:") || s.contains("node:"));
+            let node = self
+                .l
+                .get(i + 1)
+                .is_some_and(|s| s.contains(".js:") || s.contains(".ts:") || s.contains("node:"));
             (if node { "node" } else { "java" }, len)
         } else {
             return None;
@@ -578,7 +672,8 @@ impl Detect<'_> {
                 app.push(self.line_no(k));
             }
         }
-        let data = json!({ "language": lang, "message": message, "frames": frames, "app_frames": app });
+        let data =
+            json!({ "language": lang, "message": message, "frames": frames, "app_frames": app });
         Some((len, part(Kind::Stack, Some(message), Some(data))))
     }
 
@@ -592,9 +687,12 @@ impl Detect<'_> {
         let mut diags = Vec::new();
         for k in i..i + len {
             match frontend_line(&self.l[k]) {
-                Some(Front::Chunk(name, size, raw)) => chunks.push(json!({ "name": name, "size": size, "raw": raw })),
+                Some(Front::Chunk(name, size, raw)) => {
+                    chunks.push(json!({ "name": name, "size": size, "raw": raw }))
+                }
                 Some(Front::Diag(level, file, line, message)) => {
-                    let mut d = json!({ "level": level, "message": message, "at": self.line_no(k) });
+                    let mut d =
+                        json!({ "level": level, "message": message, "at": self.line_no(k) });
                     if let Some(f) = file {
                         d["file"] = f.into();
                     }
@@ -614,7 +712,14 @@ impl Detect<'_> {
         } else {
             format!("{} chunks", chunks.len())
         };
-        Some((len, part(Kind::Frontend, Some(title), Some(json!({ "chunks": chunks, "diagnostics": diags })))))
+        Some((
+            len,
+            part(
+                Kind::Frontend,
+                Some(title),
+                Some(json!({ "chunks": chunks, "diagnostics": diags })),
+            ),
+        ))
     }
 
     // --- Tables -----------------------------------------------------------
@@ -625,7 +730,9 @@ impl Detect<'_> {
         let fits = |s: &str| {
             !s.trim().is_empty()
                 && s.len() >= starts[starts.len() - 1]
-                && starts[1..].iter().all(|&c| s.is_char_boundary(c) && s.is_char_boundary(c - 1) && &s[c - 1..c] == " ")
+                && starts[1..].iter().all(|&c| {
+                    s.is_char_boundary(c) && s.is_char_boundary(c - 1) && &s[c - 1..c] == " "
+                })
         };
         let rows = self.run(i + 1, fits);
         if rows == 0 {
@@ -642,7 +749,14 @@ impl Detect<'_> {
         };
         let header = cut(h);
         let body: Vec<Vec<String>> = self.l[i + 1..i + 1 + rows].iter().map(|s| cut(s)).collect();
-        Some((rows + 1, part(Kind::Table, None, Some(json!({ "header": header, "rows": body })))))
+        Some((
+            rows + 1,
+            part(
+                Kind::Table,
+                None,
+                Some(json!({ "header": header, "rows": body })),
+            ),
+        ))
     }
 
     // --- Files ------------------------------------------------------------
@@ -652,16 +766,33 @@ impl Detect<'_> {
         let (lang, len) = if t.starts_with("FROM ") {
             let len = self.run(i, |s| {
                 let s = s.trim_start();
-                s.is_empty() || s.starts_with('#') || DOCKERFILE.iter().any(|k| s.starts_with(k)) || s.starts_with("&&") || s.starts_with('-')
+                s.is_empty()
+                    || s.starts_with('#')
+                    || DOCKERFILE.iter().any(|k| s.starts_with(k))
+                    || s.starts_with("&&")
+                    || s.starts_with('-')
             });
             ("dockerfile", trim_blank_end(&self.l[i..i + len]))
-        } else if t.starts_with("<?xml") || (t.starts_with('<') && t[1..].starts_with(|c: char| c.is_ascii_alphabetic())) {
-            let tag: String = t[1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':' || *c == '?').collect();
+        } else if t.starts_with("<?xml")
+            || (t.starts_with('<') && t[1..].starts_with(|c: char| c.is_ascii_alphabetic()))
+        {
+            let tag: String = t[1..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':' || *c == '?')
+                .collect();
             let close = format!("</{tag}>");
             let end = if t.starts_with("<?xml") {
-                self.l[i..].iter().take(MAX_RUN).rposition(|s| s.trim_start().starts_with("</")).map(|k| k + 1)
+                self.l[i..]
+                    .iter()
+                    .take(MAX_RUN)
+                    .rposition(|s| s.trim_start().starts_with("</"))
+                    .map(|k| k + 1)
             } else {
-                self.l[i..].iter().take(MAX_RUN).position(|s| s.contains(&close)).map(|k| k + 1)
+                self.l[i..]
+                    .iter()
+                    .take(MAX_RUN)
+                    .position(|s| s.contains(&close))
+                    .map(|k| k + 1)
             }?;
             if end < 2 {
                 return None;
@@ -670,14 +801,33 @@ impl Detect<'_> {
         } else if t.starts_with("#!/") {
             ("shell", self.run(i, |s| !s.trim().is_empty()))
         } else if env_line(t).is_some() {
-            let len = self.run(i, |s| env_line(s).is_some() || s.trim_start().starts_with('#'));
+            let len = self.run(i, |s| {
+                env_line(s).is_some() || s.trim_start().starts_with('#')
+            });
             if len < 3 {
                 return None;
             }
-            let upper = env_line(t).is_some_and(|k| k.bytes().all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit()));
+            let upper = env_line(t).is_some_and(|k| {
+                k.bytes()
+                    .all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit())
+            });
             (if upper { "env" } else { "properties" }, len)
-        } else if ["SELECT ", "INSERT ", "UPDATE ", "DELETE FROM ", "CREATE ", "ALTER ", "WITH "].iter().any(|k| t.starts_with(k)) {
-            let end = self.l[i..].iter().take(200).position(|s| s.trim_end().ends_with(';'))?;
+        } else if [
+            "SELECT ",
+            "INSERT ",
+            "UPDATE ",
+            "DELETE FROM ",
+            "CREATE ",
+            "ALTER ",
+            "WITH ",
+        ]
+        .iter()
+        .any(|k| t.starts_with(k))
+        {
+            let end = self.l[i..]
+                .iter()
+                .take(200)
+                .position(|s| s.trim_end().ends_with(';'))?;
             ("sql", end + 1)
         } else {
             return None;
@@ -685,7 +835,14 @@ impl Detect<'_> {
         if len < 2 {
             return None;
         }
-        Some((len, part(Kind::File, Some(lang.into()), Some(json!({ "language": lang })))))
+        Some((
+            len,
+            part(
+                Kind::File,
+                Some(lang.into()),
+                Some(json!({ "language": lang })),
+            ),
+        ))
     }
 
     fn yaml(&self, i: usize) -> Option<(usize, Part)> {
@@ -699,7 +856,10 @@ impl Detect<'_> {
         if len < if doc { 2 } else { 3 } {
             return None;
         }
-        Some((len, part(Kind::Yaml, None, Some(json!({ "language": "yaml" })))))
+        Some((
+            len,
+            part(Kind::Yaml, None, Some(json!({ "language": "yaml" }))),
+        ))
     }
 
     // --- key=value, application logs ---------------------------------------
@@ -715,7 +875,12 @@ impl Detect<'_> {
             let fields = logfmt(&self.l[k]);
             let keys: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
             let changed: Vec<&String> = match prev.get(&keys) {
-                Some(p) => fields.iter().zip(p).filter(|(a, b)| a.1 != b.1).map(|(a, _)| &a.0).collect(),
+                Some(p) => fields
+                    .iter()
+                    .zip(p)
+                    .filter(|(a, b)| a.1 != b.1)
+                    .map(|(a, _)| &a.0)
+                    .collect(),
                 None => Vec::new(),
             };
             rows.push(json!({ "line": self.line_no(k), "fields": fields, "changed": changed }));
@@ -733,7 +898,8 @@ impl Detect<'_> {
         let rows: Vec<Value> = (i..(i + len).min(i + MAX_ROWS))
             .filter_map(|k| {
                 let r = app_row(&self.l[k])?;
-                let mut v = json!({ "line": self.line_no(k), "level": r.level, "message": r.message });
+                let mut v =
+                    json!({ "line": self.line_no(k), "level": r.level, "message": r.message });
                 if let Some(t) = r.time {
                     v["time"] = t.into();
                 }
@@ -763,7 +929,10 @@ impl Detect<'_> {
                 let mut it = r.splitn(2, ' ');
                 data["commit"] = it.next().unwrap_or("").into();
                 if let Some(b) = it.next() {
-                    data["branch"] = b.trim_matches(|c| c == '(' || c == ')').trim_start_matches("refs/remotes/origin/").into();
+                    data["branch"] = b
+                        .trim_matches(|c| c == '(' || c == ')')
+                        .trim_start_matches("refs/remotes/origin/")
+                        .into();
                 }
             } else if let Some(m) = s.strip_prefix("Commit message: ") {
                 data["subject"] = m.trim_matches('"').into();
@@ -780,7 +949,11 @@ impl Detect<'_> {
 
     fn input(&self, i: usize) -> Option<(usize, Part)> {
         let t = self.l[i].trim();
-        let starts = t == "Input requested" || self.l.get(i + 1).is_some_and(|s| s.trim() == "Proceed or Abort");
+        let starts = t == "Input requested"
+            || self
+                .l
+                .get(i + 1)
+                .is_some_and(|s| s.trim() == "Proceed or Abort");
         if !starts {
             return None;
         }
@@ -796,7 +969,9 @@ impl Detect<'_> {
             let o = if let Some(b) = s.strip_prefix("Approved by ") {
                 Some(("approved", b))
             } else {
-                s.strip_prefix("Aborted by ").or_else(|| s.strip_prefix("Rejected by ")).map(|b| ("aborted", b))
+                s.strip_prefix("Aborted by ")
+                    .or_else(|| s.strip_prefix("Rejected by "))
+                    .map(|b| ("aborted", b))
             };
             if let Some((what, who)) = o {
                 outcome = what;
@@ -809,7 +984,10 @@ impl Detect<'_> {
         if let Some(b) = by {
             data["by"] = b.into();
         }
-        Some((end - i, part(Kind::Input, Some(message.to_string()), Some(data))))
+        Some((
+            end - i,
+            part(Kind::Input, Some(message.to_string()), Some(data)),
+        ))
     }
 
     fn k8s(&self, i: usize) -> Option<(usize, Part)> {
@@ -818,7 +996,9 @@ impl Detect<'_> {
         let rows: Vec<Value> = (i..(i + len).min(i + MAX_ROWS))
             .filter_map(|k| {
                 let (resource, outcome) = k8s_row(&self.l[k])?;
-                (!resource.is_empty()).then(|| json!({ "line": self.line_no(k), "resource": resource, "outcome": outcome }))
+                (!resource.is_empty()).then(
+                    || json!({ "line": self.line_no(k), "resource": resource, "outcome": outcome }),
+                )
             })
             .collect();
         Some((len, part(Kind::K8s, None, Some(json!({ "rows": rows })))))
@@ -828,13 +1008,21 @@ impl Detect<'_> {
 /// A `+ cmd` xtrace line.
 fn command(t: &str) -> Option<(usize, Part)> {
     let cmd = t.strip_prefix("+ ")?;
-    Some((1, part(Kind::Command, Some(cmd.to_string()), Some(json!({ "command": cmd })))))
+    Some((
+        1,
+        part(
+            Kind::Command,
+            Some(cmd.to_string()),
+            Some(json!({ "command": cmd })),
+        ),
+    ))
 }
 
 /// `Name: value` with a header-like name.
 fn header(s: &str) -> Option<(&str, &str)> {
     let (k, v) = s.split_once(": ")?;
-    (!k.is_empty() && k.len() <= 64 && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')).then_some((k, v))
+    (!k.is_empty() && k.len() <= 64 && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+        .then_some((k, v))
 }
 
 struct TestRow {
@@ -862,31 +1050,55 @@ fn secs(s: &str) -> Option<f64> {
     if let Some(ms) = s.strip_suffix("ms") {
         return ms.trim().parse::<f64>().ok().map(|v| v / 1000.0);
     }
-    s.trim_end_matches(" s").trim_end_matches('s').trim().parse().ok()
+    s.trim_end_matches(" s")
+        .trim_end_matches('s')
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// A line one of the common test runners prints for a test or a summary.
 fn test_row(line: &str) -> Option<TestRow> {
     let t = line.trim_start();
     // go test
-    for (p, r) in [("--- PASS: ", "pass"), ("--- FAIL: ", "fail"), ("--- SKIP: ", "skip")] {
+    for (p, r) in [
+        ("--- PASS: ", "pass"),
+        ("--- FAIL: ", "fail"),
+        ("--- SKIP: ", "skip"),
+    ] {
         if let Some(rest) = t.strip_prefix(p) {
             let (name, time) = rest.rsplit_once(" (").unwrap_or((rest, ""));
             return Some(row("go", name, r, secs(time)));
         }
     }
     if let Some(rest) = t.strip_prefix("ok ").or_else(|| t.strip_prefix("FAIL\t")) {
-        let parts: Vec<&str> = rest.split('\t').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let parts: Vec<&str> = rest
+            .split('\t')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
         let name = parts.first()?;
         if name.contains(' ') {
             return None;
         }
-        let mut r = row("go", name, if t.starts_with("ok") { "pass" } else { "fail" }, parts.get(1).and_then(|s| secs(s)));
-        r.coverage = parts.iter().find_map(|p| p.strip_prefix("coverage: ")).map(|c| c.split_whitespace().next().unwrap_or("").to_string());
+        let mut r = row(
+            "go",
+            name,
+            if t.starts_with("ok") { "pass" } else { "fail" },
+            parts.get(1).and_then(|s| secs(s)),
+        );
+        r.coverage = parts
+            .iter()
+            .find_map(|p| p.strip_prefix("coverage: "))
+            .map(|c| c.split_whitespace().next().unwrap_or("").to_string());
         return Some(r);
     }
     // Maven Surefire / Failsafe
-    let m = t.strip_prefix("[INFO] ").or_else(|| t.strip_prefix("[ERROR] ")).or_else(|| t.strip_prefix("[WARNING] ")).unwrap_or(t);
+    let m = t
+        .strip_prefix("[INFO] ")
+        .or_else(|| t.strip_prefix("[ERROR] "))
+        .or_else(|| t.strip_prefix("[WARNING] "))
+        .unwrap_or(t);
     if let Some(rest) = m.strip_prefix("Tests run: ") {
         let num = |key: &str| -> u64 {
             rest.split(", ")
@@ -895,34 +1107,69 @@ fn test_row(line: &str) -> Option<TestRow> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0)
         };
-        let run: u64 = rest.split(',').next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let run: u64 = rest
+            .split(',')
+            .next()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
         let failed = num("Failures: ") + num("Errors: ");
         let skipped = num("Skipped: ");
         if let Some((_, class)) = rest.split_once(" - in ") {
-            let time = rest.split("Time elapsed: ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse().ok());
-            return Some(row("maven", class, if failed > 0 { "fail" } else { "pass" }, time));
+            let time = rest
+                .split("Time elapsed: ")
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse().ok());
+            return Some(row(
+                "maven",
+                class,
+                if failed > 0 { "fail" } else { "pass" },
+                time,
+            ));
         }
         let mut r = row("maven", "", "pass", None);
         r.summary = Some((run.saturating_sub(failed + skipped), failed, skipped));
         return Some(r);
     }
     if m.ends_with("<<< FAILURE!") || m.ends_with("<<< ERROR!") {
-        let name = m.split("  Time elapsed").next().unwrap_or(m).split(" -- Time elapsed").next().unwrap_or(m);
+        let name = m
+            .split("  Time elapsed")
+            .next()
+            .unwrap_or(m)
+            .split(" -- Time elapsed")
+            .next()
+            .unwrap_or(m);
         return Some(row("maven", name, "fail", None));
     }
     // Gradle: "com.acme.FooTest > bar() PASSED"
-    for (p, r) in [(" PASSED", "pass"), (" FAILED", "fail"), (" SKIPPED", "skip")] {
+    for (p, r) in [
+        (" PASSED", "pass"),
+        (" FAILED", "fail"),
+        (" SKIPPED", "skip"),
+    ] {
         if let Some(name) = t.strip_suffix(p).filter(|n| n.contains(" > ")) {
             return Some(row("gradle", name, r, None));
         }
     }
     // Jest / Vitest
-    for (p, r) in [("✓ ", "pass"), ("√ ", "pass"), ("✕ ", "fail"), ("✘ ", "fail"), ("× ", "fail"), ("○ skipped ", "skip")] {
+    for (p, r) in [
+        ("✓ ", "pass"),
+        ("√ ", "pass"),
+        ("✕ ", "fail"),
+        ("✘ ", "fail"),
+        ("× ", "fail"),
+        ("○ skipped ", "skip"),
+    ] {
         if let Some(rest) = t.strip_prefix(p) {
             if rest.contains(" › ") || rest.starts_with(|c: char| c.is_ascii_digit()) {
                 // Playwright: "✓  1 [chromium] › a.spec.ts:3:5 › title (1.2s)"
                 let (name, time) = rest.rsplit_once(" (").unwrap_or((rest, ""));
-                return Some(row("playwright", name.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' '), r, secs(time)));
+                return Some(row(
+                    "playwright",
+                    name.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' '),
+                    r,
+                    secs(time),
+                ));
             }
             let (name, time) = rest.rsplit_once(" (").unwrap_or((rest, ""));
             return Some(row("jest", name, r, secs(time)));
@@ -941,11 +1188,24 @@ fn test_row(line: &str) -> Option<TestRow> {
         return Some(r);
     }
     // Karma: "Executed 12 of 14 (2 FAILED) (skipped 1) (0.4 secs / 0.3 secs)"
-    if t.contains("Executed ") && t.contains(" of ") && (t.contains("SUCCESS") || t.contains("FAILED") || t.contains("secs")) {
+    if t.contains("Executed ")
+        && t.contains(" of ")
+        && (t.contains("SUCCESS") || t.contains("FAILED") || t.contains("secs"))
+    {
         let after = t.split("Executed ").nth(1)?;
         let run: u64 = after.split_whitespace().next()?.parse().ok()?;
-        let failed: u64 = after.split(" FAILED").next().and_then(|s| s.rsplit('(').next()).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-        let skipped: u64 = after.split("(skipped ").nth(1).and_then(|s| s.split(')').next()).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let failed: u64 = after
+            .split(" FAILED")
+            .next()
+            .and_then(|s| s.rsplit('(').next())
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let skipped: u64 = after
+            .split("(skipped ")
+            .nth(1)
+            .and_then(|s| s.split(')').next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         let mut r = row("karma", "", "pass", None);
         r.summary = Some((run.saturating_sub(failed), failed, skipped));
         return Some(r);
@@ -961,11 +1221,32 @@ fn is_frame(s: &str) -> bool {
 /// Frames from the JDK, Jenkins, Groovy, Go's runtime, node_modules, site-packages.
 fn library_frame(s: &str) -> bool {
     const LIB: &[&str] = &[
-        "at java.", "at javax.", "at jdk.", "at sun.", "at org.codehaus.groovy", "at org.jenkinsci.",
-        "at hudson.", "at jenkins.", "at com.cloudbees.", "at org.springframework.", "at kotlin.",
-        "at scala.", "at groovy.", "at PluginClassLoader", "at org.junit.", "at org.apache.maven.",
-        "at ___cps", "node_modules", "node:internal", "site-packages", "/lib/python", "/go/pkg/mod/",
-        "/usr/local/go/", "runtime/", "at Object.<anonymous>", "at Module.",
+        "at java.",
+        "at javax.",
+        "at jdk.",
+        "at sun.",
+        "at org.codehaus.groovy",
+        "at org.jenkinsci.",
+        "at hudson.",
+        "at jenkins.",
+        "at com.cloudbees.",
+        "at org.springframework.",
+        "at kotlin.",
+        "at scala.",
+        "at groovy.",
+        "at PluginClassLoader",
+        "at org.junit.",
+        "at org.apache.maven.",
+        "at ___cps",
+        "node_modules",
+        "node:internal",
+        "site-packages",
+        "/lib/python",
+        "/go/pkg/mod/",
+        "/usr/local/go/",
+        "runtime/",
+        "at Object.<anonymous>",
+        "at Module.",
     ];
     LIB.iter().any(|l| s.contains(l))
 }
@@ -980,16 +1261,27 @@ enum Front {
 fn frontend_line(line: &str) -> Option<Front> {
     let t = line.trim();
     let low = t.to_ascii_lowercase();
-    if low.contains("chunk files") && t.contains('|') || low.starts_with("initial total") || low.starts_with("lazy chunk files") {
+    if low.contains("chunk files") && t.contains('|')
+        || low.starts_with("initial total")
+        || low.starts_with("lazy chunk files")
+    {
         return Some(Front::Header);
     }
     // Angular table rows: "main.js | main | 1.2 MB | 300 kB"
-    if t.matches(" | ").count() >= 2 && (t.contains(".js") || t.contains(".css") || t.contains(".mjs")) {
+    if t.matches(" | ").count() >= 2
+        && (t.contains(".js") || t.contains(".css") || t.contains(".mjs"))
+    {
         let cols: Vec<&str> = t.split('|').map(str::trim).collect();
-        return Some(Front::Chunk(cols[0].to_string(), cols.get(2).unwrap_or(&"").to_string(), cols.get(2).unwrap_or(&"").to_string()));
+        return Some(Front::Chunk(
+            cols[0].to_string(),
+            cols.get(2).unwrap_or(&"").to_string(),
+            cols.get(2).unwrap_or(&"").to_string(),
+        ));
     }
     // Vite: "dist/assets/index-abc.js   12.34 kB │ gzip: 4.10 kB"
-    if (t.starts_with("dist/") || t.starts_with("build/")) && (t.ends_with(" kB") || t.contains(" kB │") || t.contains(" kB |") || t.ends_with(" MB")) {
+    if (t.starts_with("dist/") || t.starts_with("build/"))
+        && (t.ends_with(" kB") || t.contains(" kB │") || t.contains(" kB |") || t.ends_with(" MB"))
+    {
         let mut it = t.split_whitespace();
         let name = it.next()?.to_string();
         let size = it.take(2).collect::<Vec<_>>().join(" ");
@@ -1002,12 +1294,26 @@ fn frontend_line(line: &str) -> Option<Front> {
         let (_col, l, file) = (lp.next(), lp.next(), lp.next());
         if let (Some(l), Some(file)) = (l.and_then(|l| l.parse::<u64>().ok()), file) {
             if msg.starts_with("error") || msg.starts_with("warning") {
-                let level = if msg.starts_with("error") { "error" } else { "warning" };
-                return Some(Front::Diag(level, Some(file.to_string()), Some(l), msg.to_string()));
+                let level = if msg.starts_with("error") {
+                    "error"
+                } else {
+                    "warning"
+                };
+                return Some(Front::Diag(
+                    level,
+                    Some(file.to_string()),
+                    Some(l),
+                    msg.to_string(),
+                ));
             }
         }
     }
-    for (p, level) in [("✘ [ERROR] ", "error"), ("▲ [WARNING] ", "warning"), ("ERROR in ", "error"), ("WARNING in ", "warning")] {
+    for (p, level) in [
+        ("✘ [ERROR] ", "error"),
+        ("▲ [WARNING] ", "warning"),
+        ("ERROR in ", "error"),
+        ("WARNING in ", "warning"),
+    ] {
         if let Some(msg) = t.strip_prefix(p) {
             return Some(Front::Diag(level, None, None, msg.to_string()));
         }
@@ -1038,25 +1344,51 @@ fn header_columns(h: &str) -> Option<Vec<usize>> {
             k += 1;
         }
     }
-    let upper = h.split("  ").map(str::trim).filter(|c| !c.is_empty()).all(|c| {
-        c.bytes().any(|x| x.is_ascii_uppercase()) && !c.bytes().any(|x| x.is_ascii_lowercase())
-    });
+    let upper = h
+        .split("  ")
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .all(|c| {
+            c.bytes().any(|x| x.is_ascii_uppercase()) && !c.bytes().any(|x| x.is_ascii_lowercase())
+        });
     (starts.len() >= 3 && upper).then_some(starts)
 }
 
 const DOCKERFILE: &[&str] = &[
-    "FROM ", "RUN ", "COPY ", "ADD ", "WORKDIR ", "ENV ", "ARG ", "CMD ", "ENTRYPOINT ", "EXPOSE ",
-    "USER ", "LABEL ", "VOLUME ", "HEALTHCHECK ", "SHELL ", "ONBUILD ", "STOPSIGNAL ",
+    "FROM ",
+    "RUN ",
+    "COPY ",
+    "ADD ",
+    "WORKDIR ",
+    "ENV ",
+    "ARG ",
+    "CMD ",
+    "ENTRYPOINT ",
+    "EXPOSE ",
+    "USER ",
+    "LABEL ",
+    "VOLUME ",
+    "HEALTHCHECK ",
+    "SHELL ",
+    "ONBUILD ",
+    "STOPSIGNAL ",
 ];
 
 fn trim_blank_end(lines: &[String]) -> usize {
-    lines.iter().rposition(|s| !s.trim().is_empty()).map_or(0, |k| k + 1)
+    lines
+        .iter()
+        .rposition(|s| !s.trim().is_empty())
+        .map_or(0, |k| k + 1)
 }
 
 /// `KEY=value` (one pair, no spaces in the key): .env / .properties lines.
 fn env_line(s: &str) -> Option<&str> {
     let (k, _) = s.split_once('=')?;
-    (!k.is_empty() && !s.starts_with(' ') && k.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')) && kv_pairs(s) <= 1)
+    (!k.is_empty()
+        && !s.starts_with(' ')
+        && k.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+        && kv_pairs(s) <= 1)
         .then_some(k)
 }
 
@@ -1067,7 +1399,8 @@ fn yaml_key(s: &str) -> bool {
         return false;
     };
     !k.is_empty()
-        && k.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-' | b'"' | b'\''))
+        && k.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-' | b'"' | b'\''))
         && (v.is_empty() || v.starts_with(' '))
         && !v.starts_with(" //")
 }
@@ -1096,7 +1429,11 @@ pub fn logfmt(s: &str) -> Vec<(String, String)> {
                 None => (after, ""),
             }
         };
-        if !key.is_empty() && key.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')) {
+        if !key.is_empty()
+            && key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+        {
             out.push((key.to_string(), val.to_string()));
         }
         rest = next;
@@ -1114,16 +1451,33 @@ struct AppRow {
     message: String,
 }
 
-const LEVELS: &[&str] = &["TRACE", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL"];
+const LEVELS: &[&str] = &[
+    "TRACE", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL",
+];
 
 fn json_log(v: &Value) -> Option<AppRow> {
     let o = v.as_object()?;
-    let level = o.get("level").or_else(|| o.get("severity")).and_then(Value::as_str)?;
-    let msg = o.get("msg").or_else(|| o.get("message")).and_then(Value::as_str)?;
+    let level = o
+        .get("level")
+        .or_else(|| o.get("severity"))
+        .and_then(Value::as_str)?;
+    let msg = o
+        .get("msg")
+        .or_else(|| o.get("message"))
+        .and_then(Value::as_str)?;
     Some(AppRow {
-        time: o.get("time").or_else(|| o.get("ts")).or_else(|| o.get("@timestamp")).and_then(Value::as_str).map(str::to_string),
+        time: o
+            .get("time")
+            .or_else(|| o.get("ts"))
+            .or_else(|| o.get("@timestamp"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
         level: level.to_ascii_uppercase(),
-        logger: o.get("logger").or_else(|| o.get("caller")).and_then(Value::as_str).map(str::to_string),
+        logger: o
+            .get("logger")
+            .or_else(|| o.get("caller"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
         message: msg.chars().take(500).collect(),
     })
 }
@@ -1133,12 +1487,20 @@ fn json_log(v: &Value) -> Option<AppRow> {
 fn app_row(s: &str) -> Option<AppRow> {
     let t = s.trim_start();
     if t.starts_with('{') && t.ends_with('}') {
-        return serde_json::from_str::<Value>(t).ok().as_ref().and_then(json_log);
+        return serde_json::from_str::<Value>(t)
+            .ok()
+            .as_ref()
+            .and_then(json_log);
     }
     if let Some(rest) = t.strip_prefix('[') {
         let (lvl, msg) = rest.split_once("] ")?;
         if LEVELS.contains(&lvl) {
-            return Some(AppRow { time: None, level: lvl.into(), logger: None, message: msg.chars().take(500).collect() });
+            return Some(AppRow {
+                time: None,
+                level: lvl.into(),
+                logger: None,
+                message: msg.chars().take(500).collect(),
+            });
         }
         return None;
     }
@@ -1169,17 +1531,37 @@ fn app_row(s: &str) -> Option<AppRow> {
         Some((l, m)) if !l.contains(' ') => (Some(l.to_string()), m),
         _ => (None, after),
     };
-    Some(AppRow { time: Some(time), level: lvl.into(), logger, message: message.chars().take(500).collect() })
+    Some(AppRow {
+        time: Some(time),
+        level: lvl.into(),
+        logger,
+        message: message.chars().take(500).collect(),
+    })
 }
 
 fn git_line(s: &str) -> bool {
     const P: &[&str] = &[
-        "> git ", "Checking out Revision ", "Fetching changes from", "Fetching upstream changes",
-        "Cloning repository", "Cloning the remote Git repository", "Avoid second fetch",
-        "Commit message:", "First time build", "using credential", "Obtained Jenkinsfile from",
-        "Selected Git installation", "The recommended git tool is", "Attempting to resolve",
-        "Found match:", "Verifying host key", "using GIT_SSH", "Lightweight checkout",
-        "Fetching without tags", "Previous HEAD position was", "HEAD is now at",
+        "> git ",
+        "Checking out Revision ",
+        "Fetching changes from",
+        "Fetching upstream changes",
+        "Cloning repository",
+        "Cloning the remote Git repository",
+        "Avoid second fetch",
+        "Commit message:",
+        "First time build",
+        "using credential",
+        "Obtained Jenkinsfile from",
+        "Selected Git installation",
+        "The recommended git tool is",
+        "Attempting to resolve",
+        "Found match:",
+        "Verifying host key",
+        "using GIT_SSH",
+        "Lightweight checkout",
+        "Fetching without tags",
+        "Previous HEAD position was",
+        "HEAD is now at",
     ];
     let t = s.trim_start();
     P.iter().any(|p| t.starts_with(p))
@@ -1189,11 +1571,28 @@ fn git_line(s: &str) -> bool {
 fn k8s_row(s: &str) -> Option<(String, String)> {
     let t = s.trim();
     const OUTCOMES: &[&str] = &[
-        "configured", "created", "unchanged", "deleted", "patched", "restarted", "rolled back",
-        "serverside-applied", "labeled", "annotated", "scaled", "image updated", "condition met",
+        "configured",
+        "created",
+        "unchanged",
+        "deleted",
+        "patched",
+        "restarted",
+        "rolled back",
+        "serverside-applied",
+        "labeled",
+        "annotated",
+        "scaled",
+        "image updated",
+        "condition met",
     ];
     if let Some((res, outcome)) = t.split_once(' ') {
-        if res.contains('/') && !res.contains("://") && res.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'.' | b'-' | b'_')) && OUTCOMES.iter().any(|o| outcome.starts_with(o)) {
+        if res.contains('/')
+            && !res.contains("://")
+            && res
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'.' | b'-' | b'_'))
+            && OUTCOMES.iter().any(|o| outcome.starts_with(o))
+        {
             return Some((res.to_string(), outcome.to_string()));
         }
     }
@@ -1210,9 +1609,22 @@ fn k8s_row(s: &str) -> Option<(String, String)> {
     }
     if let Some(r) = t.strip_prefix("Release \"") {
         let (name, rest) = r.split_once('"')?;
-        return Some((format!("release/{name}"), rest.trim().trim_end_matches(". Happy Helming!").trim_start_matches("has been ").to_string()));
+        return Some((
+            format!("release/{name}"),
+            rest.trim()
+                .trim_end_matches(". Happy Helming!")
+                .trim_start_matches("has been ")
+                .to_string(),
+        ));
     }
-    for p in ["NAME: ", "LAST DEPLOYED: ", "NAMESPACE: ", "STATUS: ", "REVISION: ", "TEST SUITE: "] {
+    for p in [
+        "NAME: ",
+        "LAST DEPLOYED: ",
+        "NAMESPACE: ",
+        "STATUS: ",
+        "REVISION: ",
+        "TEST SUITE: ",
+    ] {
         if t.starts_with(p) {
             return Some((String::new(), t.to_string()));
         }

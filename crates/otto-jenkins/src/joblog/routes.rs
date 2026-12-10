@@ -48,7 +48,10 @@ pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
         .route("/jenkins/controllers/{id}/log/search", get(search))
         .route("/jenkins/controllers/{id}/log/filter", get(filter))
         .route("/jenkins/controllers/{id}/log/download", get(download))
-        .route("/jenkins/controllers/{id}/log/agent-outline", get(agent_outline))
+        .route(
+            "/jenkins/controllers/{id}/log/agent-outline",
+            get(agent_outline),
+        )
         .route("/jenkins/log-cache", get(cache_usage).delete(cache_clear))
 }
 
@@ -87,7 +90,9 @@ pub async fn snap(ctx: &dyn JenkinsCtx, id: &Id, job: &str, number: u64) -> ApiR
     })
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> ApiResult<T> {
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> ApiResult<T> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| Error::Internal(format!("Jenkins log read: {e}")))?
@@ -130,7 +135,11 @@ struct OutlineView<'a> {
 }
 
 /// GET …/log/outline — the stages, and where the download stands.
-async fn outline(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Query(q): Query<BuildQ>) -> ApiResult<Response> {
+async fn outline(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<BuildQ>,
+) -> ApiResult<Response> {
     let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
     let o = &s.o;
     Ok(Json(OutlineView {
@@ -163,7 +172,11 @@ struct BlocksQ {
 }
 
 /// GET …/log/blocks — a stage's top-level blocks, one page.
-async fn blocks(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Query(q): Query<BlocksQ>) -> ApiResult<Json<Value>> {
+async fn blocks(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<BlocksQ>,
+) -> ApiResult<Json<Value>> {
     let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
     let o = &s.o;
     if o.stages.get(q.stage as usize).is_none() {
@@ -173,13 +186,22 @@ async fn blocks(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Quer
     let limit = q.limit.unwrap_or(200).clamp(1, 1000);
     let mut offset = q.offset.min(all.len());
     if let Some(line) = q.at_line {
-        if let Some(i) = all.iter().position(|b| b.lines[0] <= line && line < b.lines[1]) {
+        if let Some(i) = all
+            .iter()
+            .position(|b| b.lines[0] <= line && line < b.lines[1])
+        {
             offset = i / limit * limit;
         }
     }
-    let page: Vec<Block> = all[offset..].iter().take(limit).map(|b| header_of(b)).collect();
+    let page: Vec<Block> = all[offset..]
+        .iter()
+        .take(limit)
+        .map(|b| header_of(b))
+        .collect();
     let next = (offset + page.len() < all.len()).then_some(offset + page.len());
-    Ok(Json(json!({ "stage": q.stage, "blocks": page, "total": all.len(), "offset": offset, "next_offset": next })))
+    Ok(Json(
+        json!({ "stage": q.stage, "blocks": page, "total": all.len(), "offset": offset, "next_offset": next }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,7 +214,11 @@ struct BlockQ {
 }
 
 /// GET …/log/block — a block's formatted body.
-async fn block(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Query(q): Query<BlockQ>) -> ApiResult<Json<Value>> {
+async fn block(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<BlockQ>,
+) -> ApiResult<Json<Value>> {
     let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
     let o = s.o.clone();
     let b = o
@@ -213,7 +239,9 @@ async fn block(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Query
         data: None,
     };
     if !fits {
-        return Ok(Json(json!({ "block": header_of(&b), "parts": [plain()], "formatted": false })));
+        return Ok(Json(
+            json!({ "block": header_of(&b), "parts": [plain()], "formatted": false }),
+        ));
     }
     let (log, bb) = (s.log.clone(), b.clone());
     let deadline = Instant::now() + if q.force { FORCE_TIME } else { FORMAT_TIME };
@@ -229,7 +257,9 @@ async fn block(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Query
         })
     })
     .await?;
-    Ok(Json(json!({ "block": header_of(&b), "parts": parts, "formatted": true })))
+    Ok(Json(
+        json!({ "block": header_of(&b), "parts": parts, "formatted": true }),
+    ))
 }
 
 /// A loop's body: one part per check, with its key=value line(s) as rows and
@@ -237,7 +267,12 @@ async fn block(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Query
 fn loop_parts(o: &Outline, l: &Block, texts: &[String]) -> Vec<Part> {
     let mut members: Vec<&Block> = o.blocks.iter().filter(|b| b.parent == Some(l.id)).collect();
     members.sort_by_key(|b| b.lines[0]);
-    let period = l.fields.get("period").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+    let period = l
+        .fields
+        .get("period")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
     let mut prev: BTreeMap<Vec<String>, Vec<(String, String)>> = BTreeMap::new();
     members
         .chunks(period)
@@ -246,7 +281,9 @@ fn loop_parts(o: &Outline, l: &Block, texts: &[String]) -> Vec<Part> {
             let mut rows = Vec::new();
             let mut title = it[0].title.clone();
             for n in lines[0]..lines[1] {
-                let t = strip_ansi(&texts[(n - l.lines[0]) as usize]).trim().to_string();
+                let t = strip_ansi(&texts[(n - l.lines[0]) as usize])
+                    .trim()
+                    .to_string();
                 if !t.contains('=') || super::parse::kv_pairs(&t) < 3 {
                     continue;
                 }
@@ -254,7 +291,14 @@ fn loop_parts(o: &Outline, l: &Block, texts: &[String]) -> Vec<Part> {
                 let keys: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
                 let changed: Vec<String> = prev
                     .get(&keys)
-                    .map(|p| fields.iter().zip(p).filter(|(a, b)| a.1 != b.1).map(|(a, _)| a.0.clone()).collect())
+                    .map(|p| {
+                        fields
+                            .iter()
+                            .zip(p)
+                            .filter(|(a, b)| a.1 != b.1)
+                            .map(|(a, _)| a.0.clone())
+                            .collect()
+                    })
                     .unwrap_or_default();
                 if rows.is_empty() {
                     title = super::parse::clip(&t);
@@ -292,13 +336,23 @@ struct LinesView {
 }
 
 /// GET …/log/lines — a window of lines (of the log, a block or a stage).
-async fn lines(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Query(q): Query<LinesQ>) -> ApiResult<Json<LinesView>> {
+async fn lines(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<LinesQ>,
+) -> ApiResult<Json<LinesView>> {
     let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
     let o = s.o.clone();
     let range = if let Some(b) = q.block {
-        o.blocks.get(b as usize).map(|b| b.lines).ok_or_else(|| Error::NotFound(format!("No block {b} in this log.")))?
+        o.blocks
+            .get(b as usize)
+            .map(|b| b.lines)
+            .ok_or_else(|| Error::NotFound(format!("No block {b} in this log.")))?
     } else if let Some(st) = q.stage {
-        o.stages.get(st as usize).map(|s| s.lines).ok_or_else(|| Error::NotFound(format!("No stage {st} in this log.")))?
+        o.stages
+            .get(st as usize)
+            .map(|s| s.lines)
+            .ok_or_else(|| Error::NotFound(format!("No stage {st} in this log.")))?
     } else {
         [0, o.lines]
     };
@@ -308,7 +362,10 @@ async fn lines(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Query
             let t = t.clamp(1, WINDOW_MAX);
             (range[1].saturating_sub(t).max(range[0]), t)
         }
-        None => (q.from.unwrap_or(range[0]).clamp(range[0], range[1]), q.count.unwrap_or(500).clamp(1, WINDOW_MAX)),
+        None => (
+            q.from.unwrap_or(range[0]).clamp(range[0], range[1]),
+            q.count.unwrap_or(500).clamp(1, WINDOW_MAX),
+        ),
     };
     let count = count.min(range[1] - from);
     let total = o.lines;
@@ -335,16 +392,24 @@ struct SearchQ {
 }
 
 /// GET …/log/search — every line containing `q`, counted; one page of hits.
-async fn search(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Query(q): Query<SearchQ>) -> ApiResult<Json<Value>> {
+async fn search(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<SearchQ>,
+) -> ApiResult<Json<Value>> {
     if q.q.is_empty() {
         return Err(Error::Invalid("Type something to search for.".into()).into());
     }
     let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    let (o, log, needle, case, offset) = (s.o.clone(), s.log.clone(), q.q.clone(), q.case, q.offset);
-    let (count, hits) = blocking(move || read::search(&log, &o, &needle, case, offset, limit)).await?;
+    let (o, log, needle, case, offset) =
+        (s.o.clone(), s.log.clone(), q.q.clone(), q.case, q.offset);
+    let (count, hits) =
+        blocking(move || read::search(&log, &o, &needle, case, offset, limit)).await?;
     let next = (offset + hits.len() < count).then_some(offset + hits.len());
-    Ok(Json(json!({ "q": q.q, "count": count, "hits": hits, "offset": q.offset, "next_offset": next, "complete": s.complete })))
+    Ok(Json(
+        json!({ "q": q.q, "count": count, "hits": hits, "offset": q.offset, "next_offset": next, "complete": s.complete }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -368,7 +433,10 @@ struct FilterQ {
 impl FilterQ {
     fn filter(&self) -> otto_core::Result<Filter> {
         let kind = match self.kind.as_deref().filter(|k| !k.is_empty()) {
-            Some(k) => Some(Kind::parse(k).ok_or_else(|| Error::Invalid(format!("Unknown block kind \"{k}\".")))?),
+            Some(k) => Some(
+                Kind::parse(k)
+                    .ok_or_else(|| Error::Invalid(format!("Unknown block kind \"{k}\".")))?,
+            ),
             None => None,
         };
         Ok(Filter {
@@ -383,10 +451,17 @@ impl FilterQ {
 }
 
 /// GET …/log/filter — matching lines with their stage and block headers.
-async fn filter(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Query(q): Query<FilterQ>) -> ApiResult<Json<Value>> {
+async fn filter(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<FilterQ>,
+) -> ApiResult<Json<Value>> {
     let flt = q.filter()?;
     let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
-    if let Some(st) = flt.stage.filter(|&st| s.o.stages.get(st as usize).is_none()) {
+    if let Some(st) = flt
+        .stage
+        .filter(|&st| s.o.stages.get(st as usize).is_none())
+    {
         return Err(Error::NotFound(format!("No stage {st} in this log.")).into());
     }
     let limit = q.limit.unwrap_or(500).clamp(1, 2000);
@@ -394,19 +469,34 @@ async fn filter(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Quer
     let (total, hits) = blocking(move || read::filter(&log, &o, &flt, offset, limit)).await?;
     let mut ids: Vec<u32> = hits.iter().map(|h| h.block).collect();
     ids.dedup();
-    let headers: Vec<Block> = ids.iter().filter_map(|&b| s.o.blocks.get(b as usize)).map(header_of).collect();
+    let headers: Vec<Block> = ids
+        .iter()
+        .filter_map(|&b| s.o.blocks.get(b as usize))
+        .map(header_of)
+        .collect();
     let next = (offset + hits.len() < total).then_some(offset + hits.len());
-    Ok(Json(json!({ "total": total, "hits": hits, "blocks": headers, "offset": offset, "next_offset": next, "complete": s.complete })))
+    Ok(Json(
+        json!({ "total": total, "hits": hits, "blocks": headers, "offset": offset, "next_offset": next, "complete": s.complete }),
+    ))
 }
 
 /// The file name a download offers: `<job's last segment>-<number>…log`.
 fn file_name(job: &str, number: u64, stage: Option<&str>, filtered: bool) -> String {
     let safe = |s: &str| -> String {
         s.chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect()
     };
-    let mut name = format!("{}-{number}", safe(job.rsplit('/').next().unwrap_or("build")));
+    let mut name = format!(
+        "{}-{number}",
+        safe(job.rsplit('/').next().unwrap_or("build"))
+    );
     if let Some(s) = stage {
         name.push('-');
         name.push_str(&safe(s));
@@ -421,8 +511,14 @@ fn file_name(job: &str, number: u64, stage: Option<&str>, filtered: bool) -> Str
 fn attachment(name: &str, body: Body) -> Response {
     (
         [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+            (
+                header::CONTENT_TYPE,
+                "text/plain; charset=utf-8".to_string(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CACHE_CONTROL, "no-store".to_string()),
         ],
@@ -433,7 +529,9 @@ fn attachment(name: &str, body: Body) -> Response {
 
 /// A body fed by a blocking producer through a small channel: the file is
 /// read in pieces and never held whole.
-fn streamed(produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) -> std::io::Result<()> + Send + 'static) -> Body {
+fn streamed(
+    produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) -> std::io::Result<()> + Send + 'static,
+) -> Body {
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(8);
     tokio::task::spawn_blocking(move || {
         let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
@@ -458,7 +556,11 @@ fn streamed(produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) -> std::io::Resu
 }
 
 /// GET …/log/download — the whole log, a stage, or a filter's result, streamed.
-async fn download(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Query(q): Query<FilterQ>) -> ApiResult<Response> {
+async fn download(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<FilterQ>,
+) -> ApiResult<Response> {
     let flt = q.filter()?;
     let whole = flt.is_empty();
     if whole {
@@ -469,16 +571,30 @@ async fn download(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Qu
             let ctl = controllers::get(&ctx.pool(), &id).await?;
             let c = controllers::client_for(ctx.as_ref(), &ctl).await?;
             let resp = c
-                .get_stream(&format!("{}{}/consoleText", crate::client::job_path(&q.job), q.number))
+                .get_stream(&format!(
+                    "{}{}/consoleText",
+                    crate::client::job_path(&q.job),
+                    q.number
+                ))
                 .await?;
-            return Ok(attachment(&file_name(&q.job, q.number, None, false), Body::from_stream(resp.bytes_stream())));
+            return Ok(attachment(
+                &file_name(&q.job, q.number, None, false),
+                Body::from_stream(resp.bytes_stream()),
+            ));
         }
     }
     let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
     let stage_name = flt.stage.map(|st| {
-        s.o.stages.get(st as usize).map_or_else(|| format!("stage-{st}"), |s| s.name.clone())
+        s.o.stages
+            .get(st as usize)
+            .map_or_else(|| format!("stage-{st}"), |s| s.name.clone())
     });
-    let filtered = !whole && !(flt.stage.is_some() && !flt.errors && !flt.warnings && flt.kind.is_none() && flt.contains.is_none());
+    let filtered = !whole
+        && !(flt.stage.is_some()
+            && !flt.errors
+            && !flt.warnings
+            && flt.kind.is_none()
+            && flt.contains.is_none());
     let name = file_name(&q.job, q.number, stage_name.as_deref(), filtered);
     let (o, log) = (s.o.clone(), s.log.clone());
     let body = streamed(move |send| {
@@ -514,7 +630,11 @@ const FAILING_MAX: usize = 10;
 /// GET …/log/agent-outline — the compact, redacted outline behind
 /// `otto.jenkins_build_outline`: stage paths, failing blocks with excerpts,
 /// and optionally one block's text.
-async fn agent_outline(State(ctx): State<Arc<dyn JenkinsCtx>>, Path(id): Path<Id>, Query(q): Query<AgentQ>) -> ApiResult<Json<Value>> {
+async fn agent_outline(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<AgentQ>,
+) -> ApiResult<Json<Value>> {
     let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
     let (o, log, want) = (s.o.clone(), s.log.clone(), q.block);
     if let Some(b) = want.filter(|&b| o.blocks.get(b as usize).is_none()) {
@@ -539,7 +659,13 @@ fn path_of(o: &Outline, mut id: u32) -> String {
 }
 
 /// Plain text of lines (no timestamps, no ANSI), capped in lines and bytes.
-fn text_of(log: &std::path::Path, o: &Outline, from: u32, to: u32, max_bytes: usize) -> std::io::Result<(String, bool)> {
+fn text_of(
+    log: &std::path::Path,
+    o: &Outline,
+    from: u32,
+    to: u32,
+    max_bytes: usize,
+) -> std::io::Result<(String, bool)> {
     let mut out = String::new();
     let mut cut = false;
     read::each(log, o, from, to, |_, raw| {
@@ -586,17 +712,29 @@ fn agent_view(log: &std::path::Path, o: &Outline, want: Option<u32>) -> std::io:
     for b in failing {
         // Around its first error line, else its last lines.
         let mut first_err = None;
-        read::each(log, o, b.lines[0], b.lines[1].min(b.lines[0] + 50_000), |n, raw| {
-            let text = String::from_utf8_lossy(raw);
-            if level(split_ts(&text).1) == Level::Error {
-                first_err = Some(n);
-                return false;
-            }
-            true
-        })?;
+        read::each(
+            log,
+            o,
+            b.lines[0],
+            b.lines[1].min(b.lines[0] + 50_000),
+            |n, raw| {
+                let text = String::from_utf8_lossy(raw);
+                if level(split_ts(&text).1) == Level::Error {
+                    first_err = Some(n);
+                    return false;
+                }
+                true
+            },
+        )?;
         let (from, to) = match first_err {
-            Some(n) => (n.saturating_sub(EXCERPT_LINES / 2).max(b.lines[0]), (n + EXCERPT_LINES / 2).min(b.lines[1])),
-            None => (b.lines[1].saturating_sub(EXCERPT_LINES).max(b.lines[0]), b.lines[1]),
+            Some(n) => (
+                n.saturating_sub(EXCERPT_LINES / 2).max(b.lines[0]),
+                (n + EXCERPT_LINES / 2).min(b.lines[1]),
+            ),
+            None => (
+                b.lines[1].saturating_sub(EXCERPT_LINES).max(b.lines[0]),
+                b.lines[1],
+            ),
         };
         let (text, _) = text_of(log, o, from, to, EXCERPT_BYTES)?;
         let mut f = json!({

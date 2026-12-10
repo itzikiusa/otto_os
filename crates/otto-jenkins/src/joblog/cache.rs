@@ -80,18 +80,27 @@ fn live() -> std::sync::MutexGuard<'static, HashMap<PathBuf, (Shared, Instant)>>
 
 /// A controller id as a folder name (Otto's ids are letters, digits and `-`).
 fn safe_id(id: &str) -> Option<&str> {
-    (!id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
-        .then_some(id)
+    (!id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
+    .then_some(id)
 }
 
 /// FNV-1a: a stable file name for a job's full name.
 fn fnv(s: &str) -> u64 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// `<root>/<controller>/<job hash>-<number>` (no extension).
 pub fn stem(root: &Path, controller: &str, job: &str, number: u64) -> Option<PathBuf> {
-    Some(root.join(safe_id(controller)?).join(format!("{:016x}-{number}", fnv(job))))
+    Some(
+        root.join(safe_id(controller)?)
+            .join(format!("{:016x}-{number}", fnv(job))),
+    )
 }
 
 fn with_ext(stem: &Path, ext: &str) -> PathBuf {
@@ -102,7 +111,12 @@ fn with_ext(stem: &Path, ext: &str) -> PathBuf {
 
 /// The cache entry of one build: from memory, else from disk (a finished
 /// build's file and outline), else a new empty one.
-pub async fn entry(root: &Path, controller: &str, job: &str, number: u64) -> otto_core::Result<Shared> {
+pub async fn entry(
+    root: &Path,
+    controller: &str,
+    job: &str,
+    number: u64,
+) -> otto_core::Result<Shared> {
     let stem = stem(root, controller, job, number)
         .ok_or_else(|| otto_core::Error::Invalid("Invalid controller id.".into()))?;
     if let Some((e, used)) = live().get_mut(&stem) {
@@ -137,7 +151,8 @@ pub async fn entry(root: &Path, controller: &str, job: &str, number: u64) -> ott
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await;
+                    let _ = tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                        .await;
                 }
             }
             tokio::fs::write(&log, b"").await.map_err(io_err)?;
@@ -167,7 +182,11 @@ pub async fn entry(root: &Path, controller: &str, job: &str, number: u64) -> ott
             map.remove(&old);
         }
     }
-    Ok(map.entry(stem).or_insert((shared, Instant::now())).0.clone())
+    Ok(map
+        .entry(stem)
+        .or_insert((shared, Instant::now()))
+        .0
+        .clone())
 }
 
 fn io_err(e: std::io::Error) -> otto_core::Error {
@@ -193,7 +212,13 @@ fn load_finished(log: &Path, outline_path: &Path) -> Option<(Outline, u64)> {
 /// [`SYNC_MAX_TIME`], appending the cleaned text to the file and feeding the
 /// parser. Once Jenkins has sent everything and stopped writing, the outline
 /// is final and saved.
-pub async fn sync(e: &mut Entry, c: &JenkinsClient, job: &str, number: u64, root: &Path) -> JResult<()> {
+pub async fn sync(
+    e: &mut Entry,
+    c: &JenkinsClient,
+    job: &str,
+    number: u64,
+    root: &Path,
+) -> JResult<()> {
     if e.complete {
         return Ok(());
     }
@@ -203,7 +228,12 @@ pub async fn sync(e: &mut Entry, c: &JenkinsClient, job: &str, number: u64, root
         e.fetched
     );
     let mut resp = c.get_stream(&path).await?;
-    let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
     let total: Option<u64> = header("x-text-size").and_then(|v| v.parse().ok());
     let more = header("x-more-data").as_deref() == Some("true");
     let mut file = tokio::fs::OpenOptions::new()
@@ -221,7 +251,11 @@ pub async fn sync(e: &mut Entry, c: &JenkinsClient, job: &str, number: u64, root
                 ended = true;
                 break;
             }
-            Err(err) => return Err(JenkinsError::Unreachable(format!("Reading the console from Jenkins failed ({err})."))),
+            Err(err) => {
+                return Err(JenkinsError::Unreachable(format!(
+                    "Reading the console from Jenkins failed ({err})."
+                )))
+            }
         };
         e.carry.extend_from_slice(&chunk);
         let (used, clean) = clean_prefix(&e.carry, false);
@@ -246,7 +280,12 @@ pub async fn sync(e: &mut Entry, c: &JenkinsClient, job: &str, number: u64, root
     Ok(())
 }
 
-async fn append(e: &mut Entry, file: &mut tokio::fs::File, used: usize, clean: &[u8]) -> JResult<()> {
+async fn append(
+    e: &mut Entry,
+    file: &mut tokio::fs::File,
+    used: usize,
+    clean: &[u8],
+) -> JResult<()> {
     if used == 0 {
         return Ok(());
     }
@@ -350,7 +389,9 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
 }
 
 fn rfind(h: &[u8], n: &[u8]) -> Option<usize> {
-    (0..=h.len().checked_sub(n.len())?).rev().find(|&i| h[i] == n[0] && h[i..].starts_with(n))
+    (0..=h.len().checked_sub(n.len())?)
+        .rev()
+        .find(|&i| h[i] == n[0] && h[i..].starts_with(n))
 }
 
 /// The cache's size on disk.
@@ -376,13 +417,22 @@ fn files(root: &Path) -> Vec<(PathBuf, u64, bool, SystemTime)> {
         return Vec::new();
     };
     for ctl in ctls.flatten() {
-        let Ok(files) = std::fs::read_dir(ctl.path()) else { continue };
+        let Ok(files) = std::fs::read_dir(ctl.path()) else {
+            continue;
+        };
         for f in files.flatten() {
             let p = f.path();
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-            let Some(base) = name.split('.').next() else { continue };
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(base) = name.split('.').next() else {
+                continue;
+            };
             let Ok(meta) = f.metadata() else { continue };
-            let slot = by_stem.entry(ctl.path().join(base)).or_insert((0, false, SystemTime::UNIX_EPOCH));
+            let slot =
+                by_stem
+                    .entry(ctl.path().join(base))
+                    .or_insert((0, false, SystemTime::UNIX_EPOCH));
             slot.0 += meta.len();
             if name.ends_with(".outline.json") {
                 slot.1 = true;
@@ -392,7 +442,10 @@ fn files(root: &Path) -> Vec<(PathBuf, u64, bool, SystemTime)> {
             }
         }
     }
-    by_stem.into_iter().map(|(k, (b, f, m))| (k, b, f, m)).collect()
+    by_stem
+        .into_iter()
+        .map(|(k, (b, f, m))| (k, b, f, m))
+        .collect()
 }
 
 /// The cache's size (Settings → Storage).
@@ -435,7 +488,11 @@ pub fn evict(root: &Path, cap: u64, keep: &Path) {
         if !finished || stem == keep {
             continue;
         }
-        let name = stem.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+        let name = stem
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
         live().retain(|k, _| k != &stem);
         for ext in [".log", ".outline.json"] {
             let _ = std::fs::remove_file(stem.with_file_name(format!("{name}{ext}")));

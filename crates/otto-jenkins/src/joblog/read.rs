@@ -26,7 +26,13 @@ pub struct Line {
 /// Raw lines `[from, to)` of the parsed part of the file, each without its
 /// newline, handed to `f` with its index; `f` returns false to stop.
 #[allow(clippy::disallowed_methods)]
-pub fn each(path: &Path, o: &Outline, from: u32, to: u32, mut f: impl FnMut(u32, &[u8]) -> bool) -> std::io::Result<()> {
+pub fn each(
+    path: &Path,
+    o: &Outline,
+    from: u32,
+    to: u32,
+    mut f: impl FnMut(u32, &[u8]) -> bool,
+) -> std::io::Result<()> {
     let to = to.min(o.lines);
     if from >= to {
         return Ok(());
@@ -107,7 +113,10 @@ impl<'a> Cursor<'a> {
         while self.leaves.get(self.i).is_some_and(|b| b.lines[1] <= line) {
             self.i += 1;
         }
-        self.leaves.get(self.i).copied().filter(|b| b.lines[0] <= line)
+        self.leaves
+            .get(self.i)
+            .copied()
+            .filter(|b| b.lines[0] <= line)
     }
 }
 
@@ -137,8 +146,19 @@ pub struct Hit {
 }
 
 /// Count every line containing `q` and keep the page `[offset, offset + limit)`.
-pub fn search(path: &Path, o: &Outline, q: &str, case: bool, offset: usize, limit: usize) -> std::io::Result<(usize, Vec<Hit>)> {
-    let needle = if case { q.to_string() } else { q.to_lowercase() };
+pub fn search(
+    path: &Path,
+    o: &Outline,
+    q: &str,
+    case: bool,
+    offset: usize,
+    limit: usize,
+) -> std::io::Result<(usize, Vec<Hit>)> {
+    let needle = if case {
+        q.to_string()
+    } else {
+        q.to_lowercase()
+    };
     let mut cur = Cursor::new(o);
     let (mut count, mut hits, mut scratch) = (0usize, Vec::new(), String::new());
     each(path, o, 0, o.lines, |n, raw| {
@@ -184,7 +204,11 @@ pub struct Filter {
 
 impl Filter {
     pub fn is_empty(&self) -> bool {
-        !self.errors && !self.warnings && self.stage.is_none() && self.kind.is_none() && self.contains.is_none()
+        !self.errors
+            && !self.warnings
+            && self.stage.is_none()
+            && self.kind.is_none()
+            && self.contains.is_none()
     }
 }
 
@@ -210,7 +234,13 @@ pub fn scan_filter(
         Some(s) => o.stages.get(s as usize).map_or([0, 0], |s| s.lines),
         None => [0, o.lines],
     };
-    let needle = flt.contains.as_ref().map(|c| if flt.case { c.clone() } else { c.to_lowercase() });
+    let needle = flt.contains.as_ref().map(|c| {
+        if flt.case {
+            c.clone()
+        } else {
+            c.to_lowercase()
+        }
+    });
     let mut cur = Cursor::new(o);
     let mut scratch = String::new();
     each(path, o, range[0], range[1], |n, raw| {
@@ -240,7 +270,13 @@ pub fn scan_filter(
 }
 
 /// Count the matching lines and keep the page `[offset, offset + limit)`.
-pub fn filter(path: &Path, o: &Outline, flt: &Filter, offset: usize, limit: usize) -> std::io::Result<(usize, Vec<FilterHit>)> {
+pub fn filter(
+    path: &Path,
+    o: &Outline,
+    flt: &Filter,
+    offset: usize,
+    limit: usize,
+) -> std::io::Result<(usize, Vec<FilterHit>)> {
     let (mut total, mut hits) = (0usize, Vec::new());
     scan_filter(path, o, flt, |n, raw, stage, block| {
         if total >= offset && hits.len() < limit {

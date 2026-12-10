@@ -24,12 +24,47 @@ const LOOP_MIN_REPEATS: usize = 3;
 /// Steps that only wrap others (`withCredentials { … }`): their marker lines
 /// are structure, not blocks.
 const NEUTRAL: &[&str] = &[
-    "Start", "End", "stage", "parallel", "node", "withCredentials", "withEnv", "dir", "timeout",
-    "retry", "script", "withDockerContainer", "withDockerRegistry", "withDockerServer",
-    "container", "podTemplate", "ansiColor", "timestamps", "lock", "sshagent", "withBuildUser",
-    "configFileProvider", "ws", "catchError", "warnError", "wrap", "withMaven", "withAWS",
-    "withKubeConfig", "withSonarQubeEnv", "waitUntil", "withContext", "isUnix", "withGradle",
-    "withNPM", "withPythonEnv", "tool", "envVarsForTool", "unstash", "stash", "deleteDir",
+    "Start",
+    "End",
+    "stage",
+    "parallel",
+    "node",
+    "withCredentials",
+    "withEnv",
+    "dir",
+    "timeout",
+    "retry",
+    "script",
+    "withDockerContainer",
+    "withDockerRegistry",
+    "withDockerServer",
+    "container",
+    "podTemplate",
+    "ansiColor",
+    "timestamps",
+    "lock",
+    "sshagent",
+    "withBuildUser",
+    "configFileProvider",
+    "ws",
+    "catchError",
+    "warnError",
+    "wrap",
+    "withMaven",
+    "withAWS",
+    "withKubeConfig",
+    "withSonarQubeEnv",
+    "waitUntil",
+    "withContext",
+    "isUnix",
+    "withGradle",
+    "withNPM",
+    "withPythonEnv",
+    "tool",
+    "envVarsForTool",
+    "unstash",
+    "stash",
+    "deleteDir",
 ];
 
 /// Steps that always start their own block.
@@ -220,7 +255,9 @@ impl Parser {
         // A failed build with no failed stage: the shell step whose exit code
         // was printed late, else the stage of its first error.
         if open_status == StageStatus::Failed
-            && !out.stages[1..].iter().any(|s| s.status == StageStatus::Failed)
+            && !out.stages[1..]
+                .iter()
+                .any(|s| s.status == StageStatus::Failed)
         {
             if let Some((s, code)) = self.late_exit {
                 mark_exit(out, s, code);
@@ -254,7 +291,7 @@ impl Parser {
     fn line(&mut self, out: &mut Outline, raw: &[u8], newline: bool) {
         let n = out.lines;
         let start = out.bytes;
-        if n % CHECKPOINT == 0 {
+        if n.is_multiple_of(CHECKPOINT) {
             out.checkpoints.push(start);
         }
         let end = start + raw.len() as u64 + u64::from(newline);
@@ -383,7 +420,15 @@ impl Parser {
         if let Some((s, sb)) = o.pending.take() {
             if s < end {
                 let id = out.blocks.len() as u32;
-                let mut b = new_block(id, o.stage, Kind::Marker, String::new(), [s, end], [sb, end_b], None);
+                let mut b = new_block(
+                    id,
+                    o.stage,
+                    Kind::Marker,
+                    String::new(),
+                    [s, end],
+                    [sb, end_b],
+                    None,
+                );
                 b.status = BlockStatus::Ok;
                 out.blocks.push(b);
                 out.stages[o.stage as usize].blocks += 1;
@@ -397,7 +442,15 @@ impl Parser {
         let o = &mut self.open[idx];
         let (s, sb) = o.pending.take().unwrap_or((ln.n, ln.start));
         let id = out.blocks.len() as u32;
-        out.blocks.push(new_block(id, o.stage, kind, title, [s, ln.n + 1], [sb, ln.end], ln.ts));
+        out.blocks.push(new_block(
+            id,
+            o.stage,
+            kind,
+            title,
+            [s, ln.n + 1],
+            [sb, ln.end],
+            ln.ts,
+        ));
         out.stages[o.stage as usize].blocks += 1;
         o.cur = Some(id);
         o.acc = Acc::default();
@@ -448,7 +501,11 @@ impl Parser {
                 id
             }
             None => {
-                let kind = if step == "echo" { Kind::Echo } else { Kind::Step };
+                let kind = if step == "echo" {
+                    Kind::Echo
+                } else {
+                    Kind::Step
+                };
                 let id = self.start_block(out, ln, kind, step.to_string());
                 self.open[idx].acc.light = true;
                 id
@@ -556,7 +613,13 @@ impl Parser {
             b.status = BlockStatus::Failed;
         }
         match b.kind {
-            Kind::Shell | Kind::Plain | Kind::Step | Kind::Echo | Kind::DockerBuild | Kind::DockerPush | Kind::Tests => {}
+            Kind::Shell
+            | Kind::Plain
+            | Kind::Step
+            | Kind::Echo
+            | Kind::DockerBuild
+            | Kind::DockerPush
+            | Kind::Tests => {}
             Kind::Http => return http_signal(b, t),
             Kind::Git => return git_signal(b, t),
             Kind::Sleep => {
@@ -600,7 +663,11 @@ impl Parser {
                 } else if t.starts_with("Started by ") && !b.fields.contains_key("cause") {
                     set_in(b, "cause", clip(t).into());
                 }
-                let tpl = b.fields.get("template").and_then(Value::as_str).map(str::to_owned);
+                let tpl = b
+                    .fields
+                    .get("template")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 if let Some(tpl) = tpl {
                     b.summary = Some(clip(&format!("{tpl} · {} libraries", acc.libraries)));
                 }
@@ -671,7 +738,10 @@ impl Parser {
             Kind::DockerBuild => {
                 set_in(b, "steps", acc.docker_steps.into());
                 set_in(b, "cached", acc.cached.into());
-                b.summary = Some(format!("{} steps · {} cached", acc.docker_steps, acc.cached));
+                b.summary = Some(format!(
+                    "{} steps · {} cached",
+                    acc.docker_steps, acc.cached
+                ));
             }
             Kind::DockerPush => {
                 set_in(b, "layers", (acc.pushed + acc.existed).into());
@@ -835,9 +905,20 @@ pub fn layer_state(t: &str) -> Option<&'static str> {
         return None;
     }
     const STATES: &[&str] = &[
-        "Pushed", "Layer already exists", "Preparing", "Waiting", "Pushing", "Mounted from",
-        "Pull complete", "Already exists", "Pulling fs layer", "Downloading", "Download complete",
-        "Verifying Checksum", "Extracting", "Retrying in",
+        "Pushed",
+        "Layer already exists",
+        "Preparing",
+        "Waiting",
+        "Pushing",
+        "Mounted from",
+        "Pull complete",
+        "Already exists",
+        "Pulling fs layer",
+        "Downloading",
+        "Download complete",
+        "Verifying Checksum",
+        "Extracting",
+        "Retrying in",
     ];
     STATES.iter().find(|s| state.starts_with(**s)).copied()
 }
@@ -853,7 +934,10 @@ pub fn test_signal(t: &str) -> Option<(u32, u32, u32)> {
     if t.starts_with("--- SKIP:") {
         return Some((0, 0, 1));
     }
-    if t.starts_with("=== RUN") || t.starts_with("FAIL\t") || (t.starts_with("ok ") && t.contains('\t')) {
+    if t.starts_with("=== RUN")
+        || t.starts_with("FAIL\t")
+        || (t.starts_with("ok ") && t.contains('\t'))
+    {
         return Some((0, 0, 0));
     }
     // Maven Surefire summary: "Tests run: 12, Failures: 1, Errors: 0, Skipped: 2".
@@ -873,7 +957,11 @@ pub fn test_signal(t: &str) -> Option<(u32, u32, u32)> {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     };
-    let run: u32 = r.split(',').next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    let run: u32 = r
+        .split(',')
+        .next()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
     let failed = num("Failures: ") + num("Errors: ");
     let skipped = num("Skipped: ");
     Some((run.saturating_sub(failed + skipped), failed, skipped))
@@ -905,16 +993,47 @@ pub fn level(line: &str) -> Level {
     let t = strip_ansi(line);
     let t = t.trim_start();
     const ERR_START: &[&str] = &[
-        "ERROR", "FATAL", "--- FAIL", "FAIL\t", "panic:", "npm ERR!", "Error:", "error:",
-        "Traceback (most recent call last)", "fatal:", "✘ [ERROR]", "E   ",
+        "ERROR",
+        "FATAL",
+        "--- FAIL",
+        "FAIL\t",
+        "panic:",
+        "npm ERR!",
+        "Error:",
+        "error:",
+        "Traceback (most recent call last)",
+        "fatal:",
+        "✘ [ERROR]",
+        "E   ",
     ];
     const ERR_IN: &[&str] = &[
-        "[ERROR]", " ERROR ", "level=error", "\"level\":\"error\"", " error TS",
-        "script returned exit code ", "Exception: ", "Exception in thread", "BUILD FAILURE",
+        "[ERROR]",
+        " ERROR ",
+        "level=error",
+        "\"level\":\"error\"",
+        " error TS",
+        "script returned exit code ",
+        "Exception: ",
+        "Exception in thread",
+        "BUILD FAILURE",
         "<<< FAILURE!",
     ];
-    const WARN_START: &[&str] = &["WARNING", "WARN ", "warning:", "Warning:", "npm WARN", "▲ [WARNING]"];
-    const WARN_IN: &[&str] = &["[WARNING]", "[WARN]", " WARN ", "level=warn", "\"level\":\"warn", "DEPRECATED"];
+    const WARN_START: &[&str] = &[
+        "WARNING",
+        "WARN ",
+        "warning:",
+        "Warning:",
+        "npm WARN",
+        "▲ [WARNING]",
+    ];
+    const WARN_IN: &[&str] = &[
+        "[WARNING]",
+        "[WARN]",
+        " WARN ",
+        "level=warn",
+        "\"level\":\"warn",
+        "DEPRECATED",
+    ];
     if ERR_START.iter().any(|p| t.starts_with(p)) {
         return Level::Error;
     }
@@ -1028,7 +1147,10 @@ fn signature(b: &Block) -> (Kind, String) {
 /// to [`LOOP_MAX_PERIOD`] blocks.
 fn fold_loops(out: &mut Outline, stage: u32) {
     let ids: Vec<u32> = out.stage_blocks(stage).iter().map(|b| b.id).collect();
-    let sigs: Vec<(Kind, String)> = ids.iter().map(|&i| signature(&out.blocks[i as usize])).collect();
+    let sigs: Vec<(Kind, String)> = ids
+        .iter()
+        .map(|&i| signature(&out.blocks[i as usize]))
+        .collect();
     let n = ids.len();
     let mut i = 0;
     while i < n {

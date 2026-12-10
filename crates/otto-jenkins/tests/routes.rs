@@ -446,7 +446,6 @@ async fn the_diagnosis_redacts_every_field() {
     assert!(v["redacted"].as_u64().unwrap() >= 4, "{v}");
 }
 
-
 // --- Log engine (/log/*) -------------------------------------------------------
 
 /// A console as Jenkins sends it: timestamps, a hidden console note, CRLF.
@@ -456,7 +455,11 @@ fn console(lines: &[&str]) -> String {
         .enumerate()
         .map(|(i, l)| format!("[2026-01-02T03:04:{:02}.000Z] {l}\r\n", i % 60))
         .collect::<String>()
-        .replacen("Started by", "\u{1b}[8mha:////4AmC+LCAA=\u{1b}[0mStarted by", 1)
+        .replacen(
+            "Started by",
+            "\u{1b}[8mha:////4AmC+LCAA=\u{1b}[0mStarted by",
+            1,
+        )
 }
 
 const FAILED: &[&str] = &[
@@ -516,26 +519,49 @@ async fn a_finished_log_is_fetched_once_and_served_from_the_cache() {
     })
     .await;
     let (base, id, ctx) = otto(jenkins.port).await;
-    let q = |route: &str, extra: &str| format!("{base}/jenkins/controllers/{id}/log/{route}?job=team/app&number=7{extra}");
+    let q = |route: &str, extra: &str| {
+        format!("{base}/jenkins/controllers/{id}/log/{route}?job=team/app&number=7{extra}")
+    };
 
     let o = get_json(q("outline", "")).await;
     assert_eq!(o["complete"], true, "{o}");
     assert_eq!(o["lines"], FAILED.len());
     assert_eq!(o["result"], "FAILURE");
-    let names: Vec<&str> = o["stages"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    let names: Vec<&str> = o["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
     assert_eq!(names, ["", "Build", "Test"]);
     assert_eq!(o["stages"][2]["status"], "failed");
     assert_eq!(o["first_error"]["stage"], 2);
 
     let blocks = get_json(q("blocks", "&stage=2")).await;
-    let sh = blocks["blocks"].as_array().unwrap().iter().find(|b| b["kind"] != "marker").unwrap().clone();
+    let sh = blocks["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["kind"] != "marker")
+        .unwrap()
+        .clone();
     assert_eq!(sh["status"], "failed", "{blocks}");
     let one = get_json(q("block", &format!("&block={}", sh["id"]))).await;
     assert_eq!(one["formatted"], true);
-    assert!(one["parts"].as_array().unwrap().iter().any(|p| p["kind"] == "command"), "{one}");
+    assert!(
+        one["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["kind"] == "command"),
+        "{one}"
+    );
 
     let lines = get_json(q("lines", "&from=0&count=2")).await;
-    assert_eq!(lines["lines"][0]["text"], "Started by user dev", "the console note is gone");
+    assert_eq!(
+        lines["lines"][0]["text"], "Started by user dev",
+        "the console note is gone"
+    );
     assert_eq!(lines["lines"][0]["ts"], 1_767_323_040_000i64);
     let tail = get_json(q("lines", "&tail=1")).await;
     assert_eq!(tail["lines"][0]["text"], "Finished: FAILURE");
@@ -551,36 +577,87 @@ async fn a_finished_log_is_fetched_once_and_served_from_the_cache() {
     assert_eq!(f["total"], errors, "{f}");
     assert!(errors >= 3);
     let range = &o["stages"][1]["lines"];
-    let (from, to) = (range[0].as_u64().unwrap() as usize, range[1].as_u64().unwrap() as usize);
-    let in_build = FAILED[from..to].iter().filter(|l| l.to_lowercase().contains("build")).count();
+    let (from, to) = (
+        range[0].as_u64().unwrap() as usize,
+        range[1].as_u64().unwrap() as usize,
+    );
+    let in_build = FAILED[from..to]
+        .iter()
+        .filter(|l| l.to_lowercase().contains("build"))
+        .count();
     let f = get_json(q("filter", "&stage=1&contains=BUILD")).await;
     assert_eq!(f["total"], in_build, "{f}");
-    assert!(f["hits"].as_array().unwrap().iter().all(|h| h["stage"] == 1));
+    assert!(f["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|h| h["stage"] == 1));
 
     let d = reqwest::get(q("download", "")).await.unwrap();
-    assert_eq!(d.headers()["content-disposition"], "attachment; filename=\"app-7.log\"");
-    assert_eq!(d.text().await.unwrap(), text.replace("\r\n", "\n").replacen("\u{1b}[8mha:////4AmC+LCAA=\u{1b}[0m", "", 1));
+    assert_eq!(
+        d.headers()["content-disposition"],
+        "attachment; filename=\"app-7.log\""
+    );
+    assert_eq!(
+        d.text().await.unwrap(),
+        text.replace("\r\n", "\n")
+            .replacen("\u{1b}[8mha:////4AmC+LCAA=\u{1b}[0m", "", 1)
+    );
     let d = reqwest::get(q("download", "&errors=true")).await.unwrap();
-    assert_eq!(d.headers()["content-disposition"], "attachment; filename=\"app-7-filtered.log\"");
+    assert_eq!(
+        d.headers()["content-disposition"],
+        "attachment; filename=\"app-7-filtered.log\""
+    );
     assert_eq!(d.text().await.unwrap().lines().count(), errors);
 
     let a = get_json(q("agent-outline", &format!("&block={}", sh["id"]))).await;
     assert_eq!(a["failing"][0]["stage"], "Test", "{a}");
-    assert!(a["failing"][0]["excerpt"].as_str().unwrap().contains("cart total is wrong"));
+    assert!(a["failing"][0]["excerpt"]
+        .as_str()
+        .unwrap()
+        .contains("cart total is wrong"));
     let build = get_json(q("blocks", "&stage=1")).await;
-    let make = build["blocks"].as_array().unwrap().iter().find(|b| b["kind"] != "marker").unwrap()["id"].clone();
+    let make = build["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["kind"] != "marker")
+        .unwrap()["id"]
+        .clone();
     let b1 = get_json(q("agent-outline", &format!("&block={make}"))).await;
-    assert!(b1["block_text"]["text"].as_str().unwrap().contains("make build"), "{b1}");
+    assert!(
+        b1["block_text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("make build"),
+        "{b1}"
+    );
     assert!(b1["redacted"].as_u64().unwrap() >= 1);
-    assert!(!b1.to_string().contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"), "{b1}");
+    assert!(
+        !b1.to_string()
+            .contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+        "{b1}"
+    );
 
-    assert_eq!(jenkins.seen.lock().unwrap().len(), 1, "{:?}", jenkins.seen.lock().unwrap());
+    assert_eq!(
+        jenkins.seen.lock().unwrap().len(),
+        1,
+        "{:?}",
+        jenkins.seen.lock().unwrap()
+    );
 
     // Usage, then clear.
     let u = get_json(format!("{base}/jenkins/log-cache")).await;
     assert_eq!(u["builds"], 1);
     assert!(u["bytes"].as_u64().unwrap() > text.len() as u64 / 2);
-    let c: Value = reqwest::Client::new().delete(format!("{base}/jenkins/log-cache")).send().await.unwrap().json().await.unwrap();
+    let c: Value = reqwest::Client::new()
+        .delete(format!("{base}/jenkins/log-cache"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(c["removed_builds"], 1);
     assert!(!ctx.logs.path().join(&id).exists());
 }
@@ -597,7 +674,9 @@ async fn a_running_log_continues_from_the_raw_offset() {
     let jenkins = fake(move |line| {
         if line.starts_with("GET /job/team/job/app/7/logText/progressiveText?start=0 ") {
             progressive(0, &a, first, true)
-        } else if line.starts_with(&format!("GET /job/team/job/app/7/logText/progressiveText?start={first} ")) {
+        } else if line.starts_with(&format!(
+            "GET /job/team/job/app/7/logText/progressiveText?start={first} "
+        )) {
             progressive(first, &b, total, false)
         } else {
             http("500 Server Error", "", b"")
@@ -626,8 +705,25 @@ async fn log_reads_refuse_unknown_blocks_and_kinds() {
     let size = text.len() as u64;
     let jenkins = fake(move |_| progressive(0, &text, size, false)).await;
     let (base, id, _) = otto(jenkins.port).await;
-    let q = |route: &str, extra: &str| format!("{base}/jenkins/controllers/{id}/log/{route}?job=team/app&number=7{extra}");
-    assert_eq!(reqwest::get(q("block", "&block=999")).await.unwrap().status(), 404);
-    assert_eq!(reqwest::get(q("filter", "&kind=nope")).await.unwrap().status(), 400);
-    assert_eq!(reqwest::get(q("search", "&q=")).await.unwrap().status(), 400);
+    let q = |route: &str, extra: &str| {
+        format!("{base}/jenkins/controllers/{id}/log/{route}?job=team/app&number=7{extra}")
+    };
+    assert_eq!(
+        reqwest::get(q("block", "&block=999"))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        reqwest::get(q("filter", "&kind=nope"))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        reqwest::get(q("search", "&q=")).await.unwrap().status(),
+        400
+    );
 }

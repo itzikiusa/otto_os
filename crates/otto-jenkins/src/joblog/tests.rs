@@ -12,20 +12,30 @@ use super::*;
 
 /// Every invariant the routes rely on.
 pub(crate) fn check_invariants(text: &[u8], o: &Outline) {
-    let lines = text.split(|&b| b == b'\n').count() as u32 - u32::from(text.ends_with(b"\n") || text.is_empty());
+    let lines = text.split(|&b| b == b'\n').count() as u32
+        - u32::from(text.ends_with(b"\n") || text.is_empty());
     assert_eq!(o.lines, lines, "line count in = line count out");
     assert_eq!(o.bytes, text.len() as u64, "every byte is covered");
     // Leaf blocks cover every line exactly once, in order, bytes too.
     let mut next = 0u32;
     let mut next_b = 0u64;
     for b in o.blocks.iter().filter(|b| b.kind != Kind::Loop) {
-        assert_eq!(b.lines[0], next, "leaf {} starts where the last ended", b.id);
+        assert_eq!(
+            b.lines[0], next,
+            "leaf {} starts where the last ended",
+            b.id
+        );
         assert_eq!(b.bytes[0], next_b, "leaf {} bytes", b.id);
         assert!(b.lines[1] > b.lines[0], "leaf {} has a line", b.id);
         next = b.lines[1];
         next_b = b.bytes[1];
         let s = &o.stages[b.stage as usize];
-        assert!(s.lines[0] <= b.lines[0] && b.lines[1] <= s.lines[1], "leaf {} in stage {}", b.id, s.id);
+        assert!(
+            s.lines[0] <= b.lines[0] && b.lines[1] <= s.lines[1],
+            "leaf {} in stage {}",
+            b.id,
+            s.id
+        );
         assert_eq!(o.leaf_at(b.lines[0]).map(|l| l.id), Some(b.id));
         assert_eq!(o.leaf_at(b.lines[1] - 1).map(|l| l.id), Some(b.id));
     }
@@ -40,10 +50,19 @@ pub(crate) fn check_invariants(text: &[u8], o: &Outline) {
         assert!(members.iter().all(|m| m.stage == l.stage));
     }
     for s in &o.stages {
-        assert_eq!(s.blocks as usize, o.stage_blocks(s.id).len(), "stage {} block count", s.id);
+        assert_eq!(
+            s.blocks as usize,
+            o.stage_blocks(s.id).len(),
+            "stage {} block count",
+            s.id
+        );
         if let Some(p) = s.parent {
             let p = &o.stages[p as usize];
-            assert!(p.lines[0] <= s.lines[0] && s.lines[1] <= p.lines[1], "stage {} in its parent", s.id);
+            assert!(
+                p.lines[0] <= s.lines[0] && s.lines[1] <= p.lines[1],
+                "stage {} in its parent",
+                s.id
+            );
             assert_eq!(s.depth, p.depth + 1);
         }
     }
@@ -60,7 +79,13 @@ fn stamped(lines: &[&str]) -> String {
     lines
         .iter()
         .enumerate()
-        .map(|(i, l)| format!("[2026-01-02T03:{:02}:{:02}.000Z] {l}\n", i / 60 % 60, i % 60))
+        .map(|(i, l)| {
+            format!(
+                "[2026-01-02T03:{:02}:{:02}.000Z] {l}\n",
+                i / 60 % 60,
+                i % 60
+            )
+        })
         .collect()
 }
 
@@ -129,7 +154,10 @@ fn poll(i: usize) -> Vec<String> {
         "[Pipeline] httpRequest".into(),
         "[Pipeline] echo".into(),
         "GET URL response code: 200".into(),
-        format!("[INFO] App state: sync.status=Synced app.health={} revision=r{i}", if i < 3 { "Progressing" } else { "Healthy" }),
+        format!(
+            "[INFO] App state: sync.status=Synced app.health={} revision=r{i}",
+            if i < 3 { "Progressing" } else { "Healthy" }
+        ),
         "[Pipeline] sleep".into(),
         format!("Sleeping for {} sec", 5 + i),
     ]
@@ -137,7 +165,11 @@ fn poll(i: usize) -> Vec<String> {
 
 /// A running build: built, deployed (with a poll loop), waiting on input.
 fn running_fixture() -> String {
-    let mut l: Vec<String> = SETUP_AND_BUILD.iter().chain(DEPLOY).map(|s| s.to_string()).collect();
+    let mut l: Vec<String> = SETUP_AND_BUILD
+        .iter()
+        .chain(DEPLOY)
+        .map(|s| s.to_string())
+        .collect();
     for i in 0..4 {
         l.extend(poll(i));
     }
@@ -193,7 +225,10 @@ fn failed_fixture() -> String {
 }
 
 fn stage<'a>(o: &'a Outline, name: &str) -> &'a Stage {
-    o.stages.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no stage {name}"))
+    o.stages
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no stage {name}"))
 }
 
 #[test]
@@ -208,7 +243,11 @@ fn a_running_build_has_its_stages_blocks_loop_and_waiting_input() {
     assert_eq!(o.stages[0].status, StageStatus::Running);
     assert_eq!(stage(&o, "Build").status, StageStatus::Success);
     assert_eq!(stage(&o, "Approve").status, StageStatus::Waiting);
-    assert_eq!(o.stages[0].start_ms, Some(1_767_322_800_000), "2026-01-02T03:00:00Z");
+    assert_eq!(
+        o.stages[0].start_ms,
+        Some(1_767_322_800_000),
+        "2026-01-02T03:00:00Z"
+    );
 
     let setup = &o.blocks[0];
     assert_eq!(setup.kind, Kind::Setup);
@@ -222,7 +261,10 @@ fn a_running_build_has_its_stages_blocks_loop_and_waiting_input() {
 
     let build = o.stage_blocks(stage(&o, "Build").id);
     assert_eq!(build[0].kind, Kind::DockerBuild);
-    assert_eq!(build[0].title, "docker build -t registry.example.com/svc-gateway:1.2.3 .");
+    assert_eq!(
+        build[0].title,
+        "docker build -t registry.example.com/svc-gateway:1.2.3 ."
+    );
     assert_eq!(build[0].fields["cached"], 1);
     assert_eq!(build[1].kind, Kind::DockerPush);
     assert_eq!(build[1].fields["digest"], "sha256:abc123");
@@ -230,12 +272,25 @@ fn a_running_build_has_its_stages_blocks_loop_and_waiting_input() {
 
     let deploy = o.stage_blocks(stage(&o, "Deploy").id);
     let http = deploy.iter().find(|b| b.kind == Kind::Http).unwrap();
-    assert_eq!(http.title, "POST https://argocd.example.com/api/v1/applications/svc-gateway/sync");
+    assert_eq!(
+        http.title,
+        "POST https://argocd.example.com/api/v1/applications/svc-gateway/sync"
+    );
     assert_eq!(http.fields["status"], 200);
-    let lp = deploy.iter().find(|b| b.kind == Kind::Loop).expect("the poll folds into a loop");
+    let lp = deploy
+        .iter()
+        .find(|b| b.kind == Kind::Loop)
+        .expect("the poll folds into a loop");
     assert_eq!(lp.fields["checks"], 4);
     assert_eq!(lp.fields["period"], 4);
-    assert!(lp.fields["last"].as_str().unwrap().contains("app.health=Healthy"), "{:?}", lp.fields);
+    assert!(
+        lp.fields["last"]
+            .as_str()
+            .unwrap()
+            .contains("app.health=Healthy"),
+        "{:?}",
+        lp.fields
+    );
     assert_eq!(lp.duration_ms, Some(32_000), "to the next line's time");
 
     let input = o.stage_blocks(stage(&o, "Approve").id)[0];
@@ -259,7 +314,10 @@ fn a_failed_build_names_its_failing_step_stage_and_skipped_stage() {
     assert_eq!(t.kind, Kind::Tests);
     assert_eq!(t.status, BlockStatus::Failed);
     assert_eq!(t.fields["failed"], 1);
-    assert_eq!(t.fields["exit_code"], 1, "the late exit code names the step");
+    assert_eq!(
+        t.fields["exit_code"], 1,
+        "the late exit code names the step"
+    );
     assert_eq!(t.summary.as_deref(), Some("exit 1"));
     let first = o.first_error.unwrap();
     assert_eq!(o.stages[first.stage as usize].name, "Test");
@@ -315,7 +373,11 @@ fn parallel_branches_are_siblings() {
     let o = parse_all(text.as_bytes());
     check_invariants(text.as_bytes(), &o);
     let checks = stage(&o, "Checks").id;
-    let lint = o.stages.iter().find(|s| s.name == "lint" && s.kind == StageKind::Branch).unwrap();
+    let lint = o
+        .stages
+        .iter()
+        .find(|s| s.name == "lint" && s.kind == StageKind::Branch)
+        .unwrap();
     let unit = o.stages.iter().find(|s| s.name == "unit").unwrap();
     assert_eq!(lint.parent, Some(checks));
     assert_eq!(unit.parent, Some(checks));
@@ -351,16 +413,51 @@ impl Rng {
 }
 
 const POOL: &[&str] = &[
-    "[Pipeline] stage", "[Pipeline] { (Build)", "[Pipeline] { (Branch: a)", "[Pipeline] { (Branch: b)",
-    "[Pipeline] {", "[Pipeline] }", "[Pipeline] // stage", "[Pipeline] sh", "[Pipeline] echo",
-    "[Pipeline] httpRequest", "[Pipeline] sleep", "[Pipeline] input", "[Pipeline] withEnv",
-    "[Pipeline] readYaml", "[Pipeline] error", "[Pipeline] End of Pipeline", "+ make build", "ok",
-    "ERROR: boom", "#1 [a 1/2] RUN x", "#1 DONE 0.1s", "--- FAIL: TestX (0.1s)", "--- PASS: TestY (0s)",
-    "abcdef123456: Pushed", "Approved by dev", "Aborted by dev", "Finished: FAILURE", "Finished: SUCCESS",
-    "Stage \"Build\" skipped due to earlier failure(s)", "a=1 b=2 c=3", "script returned exit code 2",
-    "HttpMethod: GET", "URL: https://example.com/x", "Response Code: HTTP/1.1 404 Not Found",
-    "Sleeping for 5 sec", "", "   ", "ü ünïcode ✓", "\u{1b}[31mred\u{1b}[0m", "{\"a\": [1, 2]}", "{", "}",
-    "WARNING: careful", "\tat com.acme.X.y(X.java:1)", "Checking out Revision 0123456789ab (main)",
+    "[Pipeline] stage",
+    "[Pipeline] { (Build)",
+    "[Pipeline] { (Branch: a)",
+    "[Pipeline] { (Branch: b)",
+    "[Pipeline] {",
+    "[Pipeline] }",
+    "[Pipeline] // stage",
+    "[Pipeline] sh",
+    "[Pipeline] echo",
+    "[Pipeline] httpRequest",
+    "[Pipeline] sleep",
+    "[Pipeline] input",
+    "[Pipeline] withEnv",
+    "[Pipeline] readYaml",
+    "[Pipeline] error",
+    "[Pipeline] End of Pipeline",
+    "+ make build",
+    "ok",
+    "ERROR: boom",
+    "#1 [a 1/2] RUN x",
+    "#1 DONE 0.1s",
+    "--- FAIL: TestX (0.1s)",
+    "--- PASS: TestY (0s)",
+    "abcdef123456: Pushed",
+    "Approved by dev",
+    "Aborted by dev",
+    "Finished: FAILURE",
+    "Finished: SUCCESS",
+    "Stage \"Build\" skipped due to earlier failure(s)",
+    "a=1 b=2 c=3",
+    "script returned exit code 2",
+    "HttpMethod: GET",
+    "URL: https://example.com/x",
+    "Response Code: HTTP/1.1 404 Not Found",
+    "Sleeping for 5 sec",
+    "",
+    "   ",
+    "ü ünïcode ✓",
+    "\u{1b}[31mred\u{1b}[0m",
+    "{\"a\": [1, 2]}",
+    "{",
+    "}",
+    "WARNING: careful",
+    "\tat com.acme.X.y(X.java:1)",
+    "Checking out Revision 0123456789ab (main)",
 ];
 
 fn random_log(rng: &mut Rng) -> Vec<u8> {
@@ -368,7 +465,14 @@ fn random_log(rng: &mut Rng) -> Vec<u8> {
     let mut out = Vec::new();
     for _ in 0..n {
         if rng.below(3) == 0 {
-            out.extend_from_slice(format!("[2026-01-02T03:04:{:02}.{:03}Z] ", rng.below(60), rng.below(1000)).as_bytes());
+            out.extend_from_slice(
+                format!(
+                    "[2026-01-02T03:04:{:02}.{:03}Z] ",
+                    rng.below(60),
+                    rng.below(1000)
+                )
+                .as_bytes(),
+            );
         }
         match rng.below(20) {
             0 => out.extend(std::iter::repeat_n(b'x', rng.below(5000))),
@@ -458,7 +562,10 @@ fn body(text: &str) -> Vec<Part> {
 
 fn only(text: &str, kind: Kind) -> Part {
     let ps = body(text);
-    ps.iter().find(|p| p.kind == kind).cloned().unwrap_or_else(|| panic!("no {kind:?} in {ps:?}"))
+    ps.iter()
+        .find(|p| p.kind == kind)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {kind:?} in {ps:?}"))
 }
 
 fn all_plain(text: &str) {
@@ -490,7 +597,10 @@ fn detector_http_plugin_and_curl() {
 
 #[test]
 fn detector_json() {
-    let p = only("{\n  \"name\": \"svc-gateway\",\n  \"tags\": [\"a\", \"b}\"]\n}\nafter", Kind::Json);
+    let p = only(
+        "{\n  \"name\": \"svc-gateway\",\n  \"tags\": [\"a\", \"b}\"]\n}\nafter",
+        Kind::Json,
+    );
     assert_eq!(p.lines, [10, 14]);
     assert_eq!(p.data.unwrap()["value"]["tags"][1], "b}");
     // Unbalanced, trailing text, or not JSON: plain.
@@ -518,7 +628,14 @@ fn detector_docker_build() {
 fn detector_docker_push() {
     let p = only(&SETUP_AND_BUILD[29..35].join("\n"), Kind::DockerPush);
     let d = p.data.unwrap();
-    assert_eq!((d["layers"].as_u64(), d["pushed"].as_u64(), d["existed"].as_u64()), (Some(2), Some(1), Some(1)));
+    assert_eq!(
+        (
+            d["layers"].as_u64(),
+            d["pushed"].as_u64(),
+            d["existed"].as_u64()
+        ),
+        (Some(2), Some(1), Some(1))
+    );
     assert_eq!(d["digest"], "sha256:abc123");
     all_plain("aae373e1143e: Preparing");
 }
@@ -533,14 +650,27 @@ fn detector_tests() {
     let mvn = only("[INFO] Tests run: 3, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.5 s - in com.acme.ShopTest\n[ERROR] testCart(com.acme.ShopTest)  Time elapsed: 0.1 s  <<< FAILURE!\n[ERROR] Tests run: 3, Failures: 1, Errors: 0, Skipped: 1", Kind::Tests);
     let d = mvn.data.unwrap();
     assert_eq!(d["framework"], "maven");
-    assert_eq!((d["passed"].as_u64(), d["failed"].as_u64(), d["skipped"].as_u64()), (Some(1), Some(1), Some(1)));
-    let jest = only("  ✓ adds items (5 ms)\n  ✕ removes items (2 ms)\nTests:       1 failed, 1 passed, 2 total", Kind::Tests);
+    assert_eq!(
+        (
+            d["passed"].as_u64(),
+            d["failed"].as_u64(),
+            d["skipped"].as_u64()
+        ),
+        (Some(1), Some(1), Some(1))
+    );
+    let jest = only(
+        "  ✓ adds items (5 ms)\n  ✕ removes items (2 ms)\nTests:       1 failed, 1 passed, 2 total",
+        Kind::Tests,
+    );
     assert_eq!(jest.data.unwrap()["framework"], "jest");
     let pw = only("  ✓  1 [chromium] › cart.spec.ts:3:5 › opens (1.2s)\n  ✘  2 [chromium] › cart.spec.ts:9:5 › pays (3.0s)", Kind::Tests);
     assert_eq!(pw.data.unwrap()["framework"], "playwright");
     let karma = only("Chrome Headless: Executed 5 of 6 (1 FAILED) (skipped 1) (0.4 secs / 0.3 secs)\nChrome Headless: Executed 6 of 6 (1 FAILED) (skipped 1) (0.5 secs / 0.3 secs)", Kind::Tests);
     assert_eq!(karma.data.unwrap()["failed"], 1);
-    let gradle = only("com.acme.CartTest > adds() PASSED\ncom.acme.CartTest > pays() FAILED", Kind::Tests);
+    let gradle = only(
+        "com.acme.CartTest > adds() PASSED\ncom.acme.CartTest > pays() FAILED",
+        Kind::Tests,
+    );
     assert_eq!(gradle.data.unwrap()["framework"], "gradle");
     all_plain("--- PASS: TestOnlyOne (0.01s)");
 }
@@ -551,7 +681,11 @@ fn detector_stack_traces() {
     let d = java.data.unwrap();
     assert_eq!(d["language"], "java");
     assert_eq!(d["frames"], 2);
-    assert_eq!(d["app_frames"], serde_json::json!([12]), "the JDK frame is a library frame");
+    assert_eq!(
+        d["app_frames"],
+        serde_json::json!([12]),
+        "the JDK frame is a library frame"
+    );
     let go = only("panic: runtime error: index out of range\n\ngoroutine 1 [running]:\nmain.main()\n\t/src/acme/main.go:12 +0x1d\nexit status 2", Kind::Stack);
     assert_eq!(go.data.unwrap()["language"], "go");
     let py = only("Traceback (most recent call last):\n  File \"/app/shop.py\", line 3, in <module>\n    pay()\nValueError: no cart", Kind::Stack);
@@ -569,7 +703,10 @@ fn detector_frontend() {
     let d = diag.data.unwrap();
     assert_eq!(d["diagnostics"][0]["file"], "src/app/cart.ts");
     assert_eq!(d["diagnostics"][0]["line"], 12);
-    let vite = only("dist/assets/index-abc.js   12.34 kB │ gzip: 4.10 kB", Kind::Frontend);
+    let vite = only(
+        "dist/assets/index-abc.js   12.34 kB │ gzip: 4.10 kB",
+        Kind::Frontend,
+    );
     assert_eq!(vite.data.unwrap()["chunks"][0]["size"], "12.34 kB");
     all_plain("Initial build done");
 }
@@ -578,16 +715,25 @@ fn detector_frontend() {
 fn detector_table() {
     let p = only("NAME                READY   STATUS    RESTARTS   AGE\nsvc-gateway-1       1/1     Running   0          2d\nshop-2              0/1     Pending   3          1h\n\nafter", Kind::Table);
     let d = p.data.unwrap();
-    assert_eq!(d["header"], serde_json::json!(["NAME", "READY", "STATUS", "RESTARTS", "AGE"]));
+    assert_eq!(
+        d["header"],
+        serde_json::json!(["NAME", "READY", "STATUS", "RESTARTS", "AGE"])
+    );
     assert_eq!(d["rows"][1][2], "Pending");
     all_plain("Name   Ready   Status\nshop   1/1     Running");
 }
 
 #[test]
 fn detector_files() {
-    let df = only("FROM alpine:3\nRUN apk add curl \\\n  && rm -rf /var/cache\nCOPY app /app\nCMD [\"/app\"]", Kind::File);
+    let df = only(
+        "FROM alpine:3\nRUN apk add curl \\\n  && rm -rf /var/cache\nCOPY app /app\nCMD [\"/app\"]",
+        Kind::File,
+    );
     assert_eq!(df.data.unwrap()["language"], "dockerfile");
-    let xml = only("<?xml version=\"1.0\"?>\n<project>\n  <name>shop</name>\n</project>", Kind::File);
+    let xml = only(
+        "<?xml version=\"1.0\"?>\n<project>\n  <name>shop</name>\n</project>",
+        Kind::File,
+    );
     assert_eq!(xml.data.unwrap()["language"], "xml");
     let env = only("APP_NAME=shop\nAPP_PORT=8080\nLOG_LEVEL=info", Kind::File);
     assert_eq!(env.data.unwrap()["language"], "env");
@@ -598,7 +744,10 @@ fn detector_files() {
 
 #[test]
 fn detector_yaml() {
-    let p = only("service_name: svc-gateway\nproject_name: shop\ncustom_subdomains:\n- api\n", Kind::Yaml);
+    let p = only(
+        "service_name: svc-gateway\nproject_name: shop\ncustom_subdomains:\n- api\n",
+        Kind::Yaml,
+    );
     assert_eq!(p.lines, [10, 14]);
     all_plain("Service name is: shop\nURL: https://example.com/x");
 }
@@ -636,9 +785,15 @@ fn detector_git() {
 
 #[test]
 fn detector_input() {
-    let p = only("Deploy to production?\nProceed or Abort\nApproved by dev", Kind::Input);
+    let p = only(
+        "Deploy to production?\nProceed or Abort\nApproved by dev",
+        Kind::Input,
+    );
     let d = p.data.unwrap();
-    assert_eq!((d["outcome"].as_str(), d["by"].as_str()), (Some("approved"), Some("dev")));
+    assert_eq!(
+        (d["outcome"].as_str(), d["by"].as_str()),
+        (Some("approved"), Some("dev"))
+    );
     let w = only("Input requested\nProceed or Abort", Kind::Input);
     assert_eq!(w.data.unwrap()["outcome"], "waiting");
     all_plain("Deploy to production?");
@@ -650,7 +805,10 @@ fn detector_k8s() {
     let d = p.data.unwrap();
     assert_eq!(d["rows"][0]["resource"], "deployment.apps/svc-gateway");
     assert_eq!(d["rows"][2]["outcome"], "rolled out");
-    let helm = only("Release \"shop\" has been upgraded. Happy Helming!\nNAME: shop\nSTATUS: deployed", Kind::K8s);
+    let helm = only(
+        "Release \"shop\" has been upgraded. Happy Helming!\nNAME: shop\nSTATUS: deployed",
+        Kind::K8s,
+    );
     assert_eq!(helm.data.unwrap()["rows"][0]["outcome"], "upgraded");
     all_plain("https://example.com/a configured");
 }
@@ -663,11 +821,17 @@ fn detector_fold_markers_of_other_tools() {
     // Unbalanced: closes at the block's end.
     let open = only("##[group]Build\nmake\nmake test", Kind::Group);
     assert_eq!(open.lines, [10, 13]);
-    let tc = only("##teamcity[blockOpened name='compile']\nx\n##teamcity[blockClosed name='compile']", Kind::Group);
+    let tc = only(
+        "##teamcity[blockOpened name='compile']\nx\n##teamcity[blockClosed name='compile']",
+        Kind::Group,
+    );
     assert_eq!(tc.title.as_deref(), Some("compile"));
     let gl = only("section_start:1700000000:build[collapsed=true]\r\u{1b}[0KBuild it\nmake\nsection_end:1700000000:build", Kind::Group);
     assert_eq!(gl.data.unwrap()["tool"], "gitlab");
-    let tr = only("travis_fold:start:install\nx\ntravis_fold:end:install", Kind::Group);
+    let tr = only(
+        "travis_fold:start:install\nx\ntravis_fold:end:install",
+        Kind::Group,
+    );
     assert_eq!(tr.title.as_deref(), Some("install"));
 }
 
@@ -697,7 +861,10 @@ fn console_notes_are_stripped_across_any_chunk_boundary() {
     let raw = b"Started by user \x1b[8mha:////4AmC+LCAA=\x1b[0mdev\r\nline two\r\n\x1b[8mha:AAAA\x1b[0m[Pipeline] sh\r\n+ ls\n";
     let (n, once) = clean_prefix(raw, true);
     assert_eq!(n, raw.len());
-    assert_eq!(once, b"Started by user dev\nline two\n[Pipeline] sh\n+ ls\n");
+    assert_eq!(
+        once,
+        b"Started by user dev\nline two\n[Pipeline] sh\n+ ls\n"
+    );
     for cut in 0..raw.len() {
         let mut carry = raw[..cut].to_vec();
         let (used, mut out) = clean_prefix(&carry, false);
@@ -750,7 +917,9 @@ async fn a_saved_outline_is_used_only_for_the_same_log_size() {
     std::fs::write(&log, &text).unwrap();
     let saved = serde_json::json!({ "fetched": 99, "outline": o });
     std::fs::write(stem.with_extension("outline.json"), saved.to_string()).unwrap();
-    let e = super::cache::entry(dir.path(), "c1", "team/app", 7).await.unwrap();
+    let e = super::cache::entry(dir.path(), "c1", "team/app", 7)
+        .await
+        .unwrap();
     let e = e.lock().await;
     assert!(e.complete);
     assert_eq!(e.fetched, 99);
@@ -759,16 +928,23 @@ async fn a_saved_outline_is_used_only_for_the_same_log_size() {
     let stem2 = super::cache::stem(dir.path(), "c1", "team/app", 8).unwrap();
     std::fs::write(stem2.with_extension("log"), format!("{text}more\n")).unwrap();
     std::fs::write(stem2.with_extension("outline.json"), saved.to_string()).unwrap();
-    let e2 = super::cache::entry(dir.path(), "c1", "team/app", 8).await.unwrap();
+    let e2 = super::cache::entry(dir.path(), "c1", "team/app", 8)
+        .await
+        .unwrap();
     let e2 = e2.lock().await;
     assert!(!e2.complete);
-    assert_eq!(std::fs::metadata(stem2.with_extension("log")).unwrap().len(), 0);
+    assert_eq!(
+        std::fs::metadata(stem2.with_extension("log"))
+            .unwrap()
+            .len(),
+        0
+    );
 }
 
 // --- Performance ----------------------------------------------------------------
 
 fn big_log(target: usize) -> Vec<u8> {
-    let one = format!("{}{}", running_fixture().replace("Proceed or Abort\n", "Proceed or Abort\n"), failed_fixture());
+    let one = format!("{}{}", running_fixture(), failed_fixture());
     let mut out = Vec::with_capacity(target + one.len());
     while out.len() < target {
         out.extend_from_slice(one.as_bytes());
@@ -786,12 +962,22 @@ fn benchmark_structure_scan() {
     let o = parse_all(&text);
     let el = t.elapsed();
     let mb_s = text.len() as f64 / 1e6 / el.as_secs_f64();
-    eprintln!("structure scan: {} bytes, {} lines in {el:?} = {mb_s:.1} MB/s; {} stages, {} blocks", text.len(), o.lines, o.stages.len(), o.blocks.len());
+    eprintln!(
+        "structure scan: {} bytes, {} lines in {el:?} = {mb_s:.1} MB/s; {} stages, {} blocks",
+        text.len(),
+        o.lines,
+        o.stages.len(),
+        o.blocks.len()
+    );
     assert!(mb_s > 4.0, "scan regressed to {mb_s:.1} MB/s");
 }
 
+#[allow(clippy::disallowed_methods)]
 fn rss_kb() -> Option<u64> {
-    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().ok()?;
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()?;
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
@@ -813,12 +999,22 @@ fn hundred_mb_log_scan_is_bounded() {
     let el = t.elapsed();
     let after = rss_kb().unwrap_or(0);
     let o = p.outline();
-    eprintln!("100 MB: {} lines, {} blocks in {el:?}; RSS +{} MB", o.lines, o.blocks.len(), after.saturating_sub(before) / 1024);
+    eprintln!(
+        "100 MB: {} lines, {} blocks in {el:?}; RSS +{} MB",
+        o.lines,
+        o.blocks.len(),
+        after.saturating_sub(before) / 1024
+    );
     assert!(el < Duration::from_secs(60), "{el:?}");
-    assert!(after.saturating_sub(before) < 600 * 1024, "RSS grew by {} KB", after - before);
+    assert!(
+        after.saturating_sub(before) < 600 * 1024,
+        "RSS grew by {} KB",
+        after - before
+    );
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn samples_local_measurement() {
     let Ok(dir) = std::env::var("OTTO_JENKINS_SAMPLES_DIR") else {
         return;
@@ -838,17 +1034,28 @@ fn samples_local_measurement() {
     for (i, (text, o)) in texts.iter().zip(&outs).enumerate() {
         check_invariants(text, o);
         let mut rng = Rng(i as u64 + 7);
-        assert_eq!(*o, chunked(text, &mut rng), "sample #{i}: chunked parse differs");
+        assert_eq!(
+            *o,
+            chunked(text, &mut rng),
+            "sample #{i}: chunked parse differs"
+        );
         lines += o.lines;
         blocks += o.blocks.len();
         top += o.blocks.iter().filter(|b| b.parent.is_none()).count();
         stages += o.stages.len();
-        let failed = o.stages.iter().filter(|s| s.status == StageStatus::Failed).count();
+        let failed = o
+            .stages
+            .iter()
+            .filter(|s| s.status == StageStatus::Failed)
+            .count();
         eprintln!(
             "#{i}: {} lines, {} stages, {} blocks ({} top), result {:?}, errors {}, failed stages {failed}",
             o.lines, o.stages.len(), o.blocks.len(), o.blocks.iter().filter(|b| b.parent.is_none()).count(), o.result, o.errors
         );
     }
-    let saved: usize = outs.iter().map(|o| serde_json::to_vec(o).unwrap().len()).sum();
+    let saved: usize = outs
+        .iter()
+        .map(|o| serde_json::to_vec(o).unwrap().len())
+        .sum();
     eprintln!("ALL: {} files, {total} bytes, {lines} lines, {stages} stages, {blocks} blocks ({top} top-level), parse {el:?}, outlines {saved} bytes", files.len());
 }
