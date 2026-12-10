@@ -149,6 +149,10 @@
   .list {
     max-block-size: 50vh;
   }
+  /* The list scrolls inside its box: past ten refs it overflowed the card. */
+  .list > :global(.vlist) {
+    block-size: 100%;
+  }
   .ref {
     display: grid;
     grid-template-columns: minmax(0, 2fr) 72px 56px 72px minmax(0, 2fr);
