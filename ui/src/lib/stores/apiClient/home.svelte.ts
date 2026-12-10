@@ -1,7 +1,7 @@
 // The API client's home workspace. The daemon lists the person's rows of ALL
 // their workspaces whichever workspace a path names, so the store sticks to
 // one: the workspace active when this device first opened the API client
-// (kept across restarts; the active one again once it is gone). Switching the
+// (kept across restarts; another once it is gone). Switching the
 // active workspace therefore reloads and resets nothing. The home files new
 // top-level rows and holds the page's settings and the device-local view
 // state (open tabs, folded folders).
@@ -10,6 +10,8 @@ import type { Id } from '../../api/types';
 import { foldsKey, tabsKey, type PersistedTabs } from './model';
 
 const HOME_KEY = 'otto_api_home_v1';
+/** `SCRATCH_WORKSPACE_ID` (lib/stores/sessionScope.ts). */
+const SCRATCH = 'scratch';
 
 export class ApiHome {
   private saved: Id | null = $state(readHome());
@@ -17,7 +19,10 @@ export class ApiHome {
   id(): Id | null {
     const saved = this.saved;
     if (saved && (!ws.listSettled || ws.workspaces.some((w) => w.id === saved))) return saved;
-    return ws.currentId;
+    // No home yet / it was removed: the active workspace, else (Scratch is
+    // active) the first one, else Scratch itself — whose API-client path the
+    // daemon serves as the person's API home (`scratch_api_home`).
+    return ws.currentId ?? ws.workspaces[0]?.id ?? (ws.listSettled ? SCRATCH : null);
   }
   private get workspace() { const id = this.id(); return ws.workspaces.find((w) => w.id === id); }
   get settings() { return this.workspace?.settings?.api_client; }

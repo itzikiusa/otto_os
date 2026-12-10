@@ -525,3 +525,103 @@ async fn removing_a_workspace_loses_no_api_item() {
     assert_eq!(d.names(t, "wc", "environments").await, ["dev-wa", "dev-wb"]);
     assert_eq!(d.names(t, "wc", "history/summaries").await.len(), 3);
 }
+
+/// With Scratch active (no workspace open, or none left) the API client
+/// still works: the Scratch path is served as the caller's API home — lists
+/// show their whole reach, a new top-level item lands in their oldest
+/// workspace (never in Scratch, which every user can write), and a send uses
+/// any reachable environment's Keychain secret. With no workspace at all: 409.
+#[tokio::test]
+async fn the_scratch_path_serves_the_api_home() {
+    use wiremock::matchers::{header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(header("authorization", "Bearer secret-of-wb"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .mount(&upstream)
+        .await;
+    let d = boot().await;
+    let (_, env_b) = seed(&d, &upstream.uri()).await;
+    let t = &d.alice;
+    assert_eq!(d.names(t, "scratch", "collections").await, ["Shop", "Shop"]);
+    assert_eq!(
+        d.names(t, "scratch", "environments").await,
+        ["dev-wa", "dev-wb"]
+    );
+    assert_eq!(d.names(t, "scratch", "history/summaries").await.len(), 2);
+    let col = d
+        .ok(
+            "POST",
+            t,
+            "/workspaces/scratch/api-client/collections?x=1",
+            Some(json!({"name": "From scratch"})),
+        )
+        .await;
+    assert_eq!(
+        col["workspace_id"], "wa",
+        "filed in the oldest workspace, not Scratch"
+    );
+    let renamed = d
+        .ok(
+            "PATCH",
+            t,
+            &format!(
+                "/workspaces/scratch/api-client/collections/{}",
+                col["id"].as_str().unwrap()
+            ),
+            Some(json!({"name": "Renamed"})),
+        )
+        .await;
+    assert_eq!(renamed["name"], "Renamed");
+    let resp = d
+        .ok(
+            "POST",
+            t,
+            "/workspaces/scratch/api-client/execute",
+            Some(
+                json!({"method": "GET", "url": "{{base}}/wb", "environment_id": env_b,
+                "headers": [{"key": "Authorization", "value": "Bearer {{TOKEN}}"}]}),
+            ),
+        )
+        .await;
+    assert_eq!(resp["status"], 200, "{resp}");
+    assert_eq!(d.names(t, "wb", "history/summaries").await.len(), 3);
+    let in_scratch: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM api_collections WHERE workspace_id = 'scratch')
+              + (SELECT COUNT(*) FROM api_history WHERE workspace_id = 'scratch')",
+    )
+    .fetch_one(&d.pool)
+    .await
+    .unwrap();
+    assert_eq!(in_scratch, 0);
+
+    // A member: their own workspace is the home; they see only their reach.
+    assert_eq!(d.names(&d.bob, "scratch", "collections").await, ["Shop"]);
+    let mine = d
+        .ok(
+            "POST",
+            &d.bob,
+            "/workspaces/scratch/api-client/collections",
+            Some(json!({"name": "Bob's"})),
+        )
+        .await;
+    assert_eq!(mine["workspace_id"], "wb");
+
+    // No workspace at all: nowhere safe to keep API items.
+    let carol = user(&d.pool, "carol", false, &[]).await;
+    let (st, body) = d
+        .send(
+            "GET",
+            &carol,
+            "/workspaces/scratch/api-client/collections",
+            None,
+        )
+        .await;
+    assert_eq!(st, 409, "{body}");
+    // Every other family stays closed under Scratch.
+    let (st, _) = d
+        .send("GET", t, "/workspaces/scratch/connections", None)
+        .await;
+    assert_eq!(st, 404);
+}

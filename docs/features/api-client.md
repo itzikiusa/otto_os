@@ -57,6 +57,12 @@ workspace is active. Switching the active workspace reloads and resets nothing.
   both stay; the collections tree and the environment picker show the origin
   workspace as a small label next to such names only.
 - **One active environment** app-wide: activating one deactivates the rest.
+- **Scratch / no workspace open.** The page still works: the home is the
+  active workspace, else the first one, else Scratch's path, which the
+  daemon serves as your API home (the oldest workspace where you are Editor,
+  a removed one included). Nothing is ever filed in Scratch — every user can
+  write there. With no workspace at all the daemon answers 409 ("add a
+  workspace to use the API client").
 - **Removing a workspace loses nothing.** Otto's workspace delete is a
   remove (an archive, restorable from *Removed workspaces…*); no API row is
   deleted or moved. Its collections, requests, environments (with their
