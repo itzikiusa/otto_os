@@ -49,8 +49,8 @@ removes what the selection finds.
 | Database snapshots | Copies of `otto.db` taken before upgrades. |
 | Caches | Build outputs, downloads and scratch folders. |
 | Logs | Log files not written to within the window. |
-| CI/CD deploy repositories | The Environments tab's git copy of a deploy repository not read within the window (fetched again on the next read). |
-| CI/CD build logs | A Jenkins console (and its parsed outline) in `<data_dir>/jenkins-logs` not read within the window (read from Jenkins again when next opened). |
+| CI/CD deploy repositories | The Environments tab's git copy of a deploy repository not fetched into within the window (fetched again on the next read; a fetch in progress finishes first). |
+| CI/CD build logs | A Jenkins console (and its parsed outline) in `<data_dir>/jenkins-logs`, per controller folder, with no build fetched within the window (read from Jenkins again when next opened, also when it was held in memory). |
 
 A ClickHouse partition goes only when its newest row is older than the window;
 a folder or file only when nothing inside it changed within the window. After
