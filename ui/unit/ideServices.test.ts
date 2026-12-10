@@ -83,6 +83,15 @@ test('the Running group holds every live service, then folders alphabetically; f
   assert.equal(folded[2].collapsed, true);
 });
 
+test('rows in their own folder drop the "[folder]" prefix; the Running group keeps it', () => {
+  const m = load();
+  const configs = [cfg('a', '[shop] Go Run shop', 'go_run', '/w/shop'), cfg('b', '[shop] Go Test shop', 'go_test', '/w/shop'), cfg('c', '[shopfront] web', 'npm', '/w/shop')];
+  const rows = m.serviceRows(configs, [run('r1', 'a', 'running')], [], groupOf);
+  const shown = m.serviceItems(rows, '', [], (g: string) => g.split('/').pop())
+    .map((i: { kind: string; id?: string; name?: string }) => (i.kind === 'group' ? `[${i.id}]` : i.name));
+  eq(shown, ['[live]', '[shop] Go Run shop', '[/w/shop]', 'Go Test shop', '[shopfront] web']);
+});
+
 test('stays cheap at 500 services', () => {
   const m = load();
   const configs = Array.from({ length: 500 }, (_, i) => cfg(`c${i}`, `svc-${(i * 7919) % 500}`, 'go_run', `/w/r${i % 9}`));

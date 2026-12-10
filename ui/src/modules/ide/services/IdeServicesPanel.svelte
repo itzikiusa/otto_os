@@ -169,7 +169,7 @@
             <div class="svc-row" class:is-selected={view.selected === row.cfg.id} role="listitem" oncontextmenu={(e) => { e.preventDefault(); rowMenu(e, row); }}>
               <button type="button" class="svc-main" title={row.run || row.debug ? `${row.cfg.name}: show ${row.debug ? 'the debug session' : 'its output'}` : row.cfg.name} onclick={() => openRow(row)}>
                 <span class="svc-dot" data-state={row.state} aria-hidden="true"></span>
-                <span class="svc-name ellipsis" dir="auto">{row.cfg.name}</span>
+                <span class="svc-name ellipsis" dir="auto">{it.name}</span>
                 {#if !phone}<span class="svc-kind dim ellipsis" dir="ltr">{row.cfg.runner.replaceAll('_', ' ')}</span>{/if}
                 <span class="svc-state" data-state={row.state}>{stateLabel(row)}</span>
               </button>
@@ -240,4 +240,8 @@
     .svc-act { min-inline-size: 44px; block-size: 44px; }
     .svc-row { contain-intrinsic-size: auto 44px; }
   }
+  /* A phone gets touch-size rows even when it reports a fine pointer. */
+  .phone :is(.svc-main, .svc-group) { min-block-size: 44px; }
+  .phone .svc-act { min-inline-size: 44px; block-size: 44px; }
+  .phone .svc-row { contain-intrinsic-size: auto 44px; }
 </style>
