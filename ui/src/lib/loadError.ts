@@ -28,8 +28,8 @@ export function loadErrorText(e: unknown): string {
     if (e.status === 404) return 'It no longer exists, or this daemon doesn’t serve it.';
     // A size limit's sentence is the cause ("This conversation is too large…").
     if (e.status === 413) return (e.message ?? '').replace(/^payload too large:\s*/i, '') || 'It is too large to show here.';
-    // The daemon's error kind ("upstream: …") is not part of the sentence.
-    const msg = (e.message ?? '').replace(/^upstream:\s*/i, '');
+    // The daemon's error kind ("upstream: …", "conflict: …") is not part of the sentence.
+    const msg = (e.message ?? '').replace(/^(upstream|conflict|invalid):\s*/i, '');
     return msg || `The daemon answered ${e.status}.`;
   }
   // `fetch` rejects with a TypeError when the daemon is unreachable.
