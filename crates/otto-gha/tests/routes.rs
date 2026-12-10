@@ -160,6 +160,33 @@ fn github(port: u16, m: &Method, uri: &str, inm: &str) -> Response {
     let path = uri.split('?').next().unwrap_or_default();
     let r = "/repos/acme/shop";
     match (m.as_str(), path) {
+        ("GET", p) if p == format!("{r}/actions/workflows") => reply(200, json!({"total_count":2,"workflows":[
+            {"id":5,"name":"Deploy","path":".github/workflows/deploy.yml","state":"active","html_url":"x"},
+            {"id":4,"name":"CI","path":".github/workflows/ci.yml","state":"active","html_url":"y"}]})),
+        ("GET", p) if p == format!("{r}/actions/workflows/4/runs") => {
+            let mut newest = run_json(103, "completed", Some("failure"), 1);
+            newest["head_sha"] = json!("def456");
+            reply(200, json!({"total_count":45,"workflow_runs":[newest, run_json(102, "completed", Some("success"), 1)]}))
+        }
+        ("GET", p) if p == format!("{r}/actions/runs/103/attempts/1/jobs") => reply(200, json!({"total_count":1,"jobs":[
+            job_json(21, "lint", "completed", Some("failure"))]})),
+        ("GET", p) if p == format!("{r}/check-runs/21/annotations") => reply(200, json!([
+            {"annotation_level":"warning","message":"unused import","path":"src/a.rs","start_line":3,"end_line":3},
+            {"annotation_level":"failure","message":"token ghp_abcdefghijklmnopqrstuvwxyz0123456789 leaked","title":"Leak","path":"src/b.rs","start_line":9,"end_line":9}])),
+        ("GET", p) if p == format!("{r}/actions/runs/103/artifacts") => reply(200, json!({"total_count":2,"artifacts":[
+            {"id":61,"name":"report","size_in_bytes":4,"expired":false,"created_at":"2026-01-02T03:05:00Z"},
+            {"id":62,"name":"old build","size_in_bytes":9,"expired":true}]})),
+        ("GET", p) if p == format!("{r}/actions/artifacts/61") => reply(200, json!({"id":61,"name":"report","expired":false})),
+        ("GET", p) if p == format!("{r}/actions/artifacts/62") => reply(200, json!({"id":62,"name":"old build","expired":true})),
+        ("GET", p) if p == format!("{r}/actions/artifacts/61/zip") => (
+            StatusCode::FOUND,
+            [("location", format!("http://localhost:{port}/storage/a61.zip?sig=x"))],
+        )
+            .into_response(),
+        ("GET", "/storage/a61.zip") => (StatusCode::OK, "PK\u{3}\u{4}").into_response(),
+        ("GET", p) if p == format!("{r}/compare/abc123...def456") => reply(200, json!({"total_commits":2,"html_url":"cmp",
+            "commits":[{"sha":"c1","commit":{"message":"First","author":{"name":"Dev One","date":"2026-01-01T00:00:00Z"}}},
+                       {"sha":"def456","commit":{"message":"Second","author":{"name":"Dev Two","date":"2026-01-02T00:00:00Z"}}}]})),
         ("GET", p) if p == format!("{r}/actions/runs") => {
             if inm == "W/\"runs-1\"" {
                 return StatusCode::NOT_MODIFIED.into_response();
@@ -184,7 +211,11 @@ fn github(port: u16, m: &Method, uri: &str, inm: &str) -> Response {
         ("GET", p) if p == format!("{r}/actions/runs/100") => reply(200, run_json(100, "waiting", None, 1)),
         ("GET", p) if p == format!("{r}/actions/runs/101") => reply(200, run_json(101, "in_progress", None, 2)),
         ("GET", p) if p == format!("{r}/actions/runs/102") => reply(200, run_json(102, "completed", Some("success"), 1)),
-        ("GET", p) if p == format!("{r}/actions/runs/103") => reply(200, run_json(103, "completed", Some("failure"), 1)),
+        ("GET", p) if p == format!("{r}/actions/runs/103") => {
+            let mut v = run_json(103, "completed", Some("failure"), 1);
+            v["head_sha"] = json!("def456");
+            reply(200, v)
+        }
         ("GET", p) if p == format!("{r}/actions/runs/101/attempts/2/jobs") => reply(200, json!({"total_count":3,"jobs":[
             job_json(7, "build", "completed", Some("failure")),
             job_json(8, "test (linux)", "in_progress", None),
@@ -838,4 +869,91 @@ async fn a_log_github_has_not_released_yet_is_pending_and_read_once_it_is() {
     assert!(v.get("log_pending").is_none(), "{v}");
     assert_eq!(v["lines"], 6);
     assert_eq!(JOB_10_ASKS.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn the_other_reads_ask_github_what_its_docs_say() {
+    let o = otto().await;
+    let (st, w) = o.get("/workflows?repo=acme/shop").await;
+    assert_eq!(st, 200, "{w}");
+    assert_eq!(w[0]["name"], "CI", "sorted by name: {w}");
+    assert_eq!(
+        o.fake.seen()[0].uri,
+        "/repos/acme/shop/actions/workflows?per_page=100"
+    );
+
+    o.fake.clear();
+    let (_, runs) = o
+        .get("/runs?repo=acme/shop&workflow_id=4&branch=main&status=failure&per_page=20&page=2")
+        .await;
+    assert_eq!(
+        o.fake.seen()[0].uri,
+        "/repos/acme/shop/actions/workflows/4/runs?branch=main&status=failure&per_page=20&page=2"
+    );
+    assert_eq!(runs["total"], 45);
+    assert_eq!(runs["next_page"], 3);
+    let (_, last) = o
+        .get("/runs?repo=acme/shop&workflow_id=4&per_page=20&page=3")
+        .await;
+    assert!(
+        last.get("next_page").is_none(),
+        "no key on the last page: {last}"
+    );
+
+    let (st, a) = o.get("/run/annotations?repo=acme/shop&run_id=103").await;
+    assert_eq!(st, 200, "{a}");
+    assert_eq!(
+        a["annotations"][0]["level"], "failure",
+        "failures first: {a}"
+    );
+    assert_eq!(a["annotations"][0]["job_name"], "lint");
+    assert!(
+        !a.to_string()
+            .contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+        "redacted: {a}"
+    );
+
+    let (_, arts) = o.get("/run/artifacts?repo=acme/shop&run_id=103").await;
+    assert_eq!(arts["artifacts"][1]["expired"], true);
+    o.fake.clear();
+    let resp = reqwest::get(format!(
+        "{}/gha/connections/{}/artifact?repo=acme/shop&artifact_id=61",
+        o.base, o.conn
+    ))
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()["content-disposition"],
+        "attachment; filename=\"report.zip\""
+    );
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"PK\x03\x04");
+    let storage = o
+        .fake
+        .seen()
+        .into_iter()
+        .find(|s| s.path() == "/storage/a61.zip")
+        .unwrap();
+    assert_eq!(storage.auth, "", "the token never goes to the storage host");
+    let (st, e) = o.get("/artifact?repo=acme/shop&artifact_id=62").await;
+    assert_eq!(st, 409, "expired: {e}");
+
+    let (st, ch) = o.get("/run/changes?repo=acme/shop&run_id=103").await;
+    assert_eq!(st, 200, "{ch}");
+    assert_eq!(ch["base_sha"], "abc123");
+    assert_eq!(ch["commits"][0]["sha"], "def456", "newest first: {ch}");
+    assert_eq!(ch["commits"][1]["author"], "Dev One");
+
+    let (st, h) = o.get("/history?repo=acme/shop&workflow_id=4").await;
+    assert_eq!(st, 200, "{h}");
+    assert_eq!(h["scanned"], 2);
+    assert_eq!(h["success_rate"], 0.5);
+    assert_eq!(
+        h["most_failing_job"],
+        json!({"name":"lint","failures":1,"of":1})
+    );
+    let (_, f) = o
+        .get("/history?repo=acme/shop&workflow_id=4&status=success")
+        .await;
+    assert_eq!(f["total"], 1);
 }
