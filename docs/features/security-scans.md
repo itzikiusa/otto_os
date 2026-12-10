@@ -151,8 +151,10 @@ review** in the composer. The set-up has three steps:
    default; the run is read-only and has no fix steps) or **Fix confirmed
    findings**.
 2. **Targets.** Pick saved targets or add one: name, base URL, repository (a
-   folder inside the workspace's folder; **Browse…** opens there, and a
-   refusal names that folder), environment (Local, Staging or Production;
+   folder inside any of your workspaces' folders, or inside a repository
+   registered in one; the field suggests each workspace's folder,
+   **Browse…** opens in this workspace's folder or the folder already
+   typed, and a refusal says what is allowed), environment (Local, Staging or Production;
    the form says what Production gets: GET, HEAD and OPTIONS at 1 req/s),
    allowed methods, requests per second, paths never to request (prefilled
    with `*/logout*`, `*/delete*`, `*/password*` and `*/reset*`) and

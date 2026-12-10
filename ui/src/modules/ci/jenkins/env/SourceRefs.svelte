@@ -2,12 +2,15 @@
   // The source repository card (DESIGN §9 "Source repository", mockup 8 ①):
   // its release and hotfix branches and tags by a plain "name contains"
   // filter (comma-separated words, any of them, not case-sensitive, not a
-  // pattern), read with `git ls-remote` when the tab opens and on Refresh.
-  // Each row: name, kind, commit, and the environments whose version was
-  // built from that commit. Kept: the filter text and the kind.
+  // pattern), read when the tab opens and on Refresh, newest first. Each
+  // row: name, when it was made (an annotated tag's date, else its commit's;
+  // none when the daemon could not fetch them), kind, commit, and the
+  // environments whose version was built from that commit. Kept: the filter
+  // text and the kind.
   import { untrack } from 'svelte';
   import Badge from '../../../../lib/components/Badge.svelte';
   import LoadState from '../../../../lib/components/LoadState.svelte';
+  import RelTime from '../../../../lib/components/RelTime.svelte';
   import VirtualList from '../../../../lib/components/VirtualList.svelte';
   import type { JenkinsEnvRow } from '../../../../lib/api/types';
   import { envStore } from './envStore.svelte';
@@ -23,6 +26,9 @@
     rows: readonly JenkinsEnvRow[];
   }
   let { controller, job, repo, saved, rows }: Props = $props();
+  // The rows' versions: the read fetches and names their source commits (the
+  // table's By column), found by tip or release even outside the filter.
+  const commitsOf = (rs: readonly JenkinsEnvRow[]) => rs.flatMap((r) => (r.source_commit && r.version ? [r.version] : []));
 
   // svelte-ignore state_referenced_locally
   const kept = getEnvViewState(controller, job);
@@ -38,7 +44,7 @@
     const f = filter.trim();
     untrack(() => {
       clearTimeout(timer);
-      const go = () => envStore.loadSources(controller, job, f);
+      const go = () => envStore.loadSources(controller, job, f, false, commitsOf(rows));
       if (first) go();
       else timer = setTimeout(go, 400);
       first = false;
@@ -82,7 +88,7 @@
       {/each}
     </div>
   </header>
-  <LoadState what="the source repository" loading={src.loading} error={src.error} empty={!refs.length} onretry={() => envStore.loadSources(controller, job, filter.trim(), true)}>
+  <LoadState what="the source repository" loading={src.loading} error={src.error} empty={!refs.length} onretry={() => envStore.loadSources(controller, job, filter.trim(), true, commitsOf(rows))}>
     {#snippet emptyView()}<p class="dim note">Nothing matches “{filter}”.</p>{/snippet}
     <div class="list" style:block-size="{Math.min(refs.length, 10) * 36}px">
       <VirtualList items={refs} estimateHeight={36} key={(r) => `${r.kind}:${r.name}`}>
@@ -90,6 +96,7 @@
           {@const envs = runningIn(r, rows)}
           <div class="ref">
             <span class="mono name" title={r.name}>{r.name}</span>
+            <span class="dim"><RelTime iso={r.date} fallback="" /></span>
             <span class="dim">{r.kind}</span>
             <span class="mono dim">{shortSha(r.commit)}</span>
             <span class="envs">{#each envs as e (e)}<Badge tone="ok" label={e} />{/each}</span>
@@ -143,9 +150,13 @@
   .list {
     max-block-size: 50vh;
   }
+  /* The list scrolls inside its box: past ten refs it overflowed the card. */
+  .list > :global(.vlist) {
+    block-size: 100%;
+  }
   .ref {
     display: grid;
-    grid-template-columns: minmax(0, 2fr) 56px 72px minmax(0, 2fr);
+    grid-template-columns: minmax(0, 2fr) 72px 56px 72px minmax(0, 2fr);
     gap: 8px;
     align-items: center;
     block-size: 36px;
@@ -165,10 +176,10 @@
   }
   @media (max-width: 640px) {
     .ref {
-      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-columns: minmax(0, 1fr) auto auto;
     }
-    .ref > :nth-child(2),
-    .ref > :nth-child(3) {
+    .ref > :nth-child(3),
+    .ref > :nth-child(4) {
       display: none;
     }
   }

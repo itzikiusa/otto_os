@@ -60,6 +60,8 @@ export interface JenkinsLogOutline {
   more: boolean;
   /** The whole console is cached and the build finished: this outline is final (served from disk next time). */
   complete: boolean;
+  /** A running build: how soon asking again can show something new (1 s while the log grows, up to 15 s quiet or waiting for input). */
+  poll_after_ms?: number;
   /** From the "Finished: X" line. */
   result?: 'SUCCESS' | 'FAILURE' | 'UNSTABLE' | 'ABORTED' | 'NOT_BUILT';
   errors: number;

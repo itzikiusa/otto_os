@@ -105,8 +105,11 @@ pub struct ScanReport {
 #[async_trait::async_trait]
 pub trait SecurityHost: Send + Sync + 'static {
     /// Check that every target is in `workspace`, confirmed and unexpired and
-    /// its accounts belong to it, and return the authorization context.
-    async fn admit(&self, workspace: &Id, cfg: &SecurityRunConfig) -> Result<String>;
+    /// its accounts belong to it, and return the authorization context and
+    /// the targets' repositories (checked against the person's workspaces
+    /// when each target was saved).
+    async fn admit(&self, workspace: &Id, cfg: &SecurityRunConfig)
+    -> Result<(String, Vec<String>)>;
     /// The deterministic checks (D1–D10) for the run's set-up. Until a host
     /// has them, the scan notes that none ran.
     async fn scan(
@@ -136,8 +139,9 @@ pub trait SecurityHost: Send + Sync + 'static {
             "Test cases are not in this build of Otto.".into(),
         ))
     }
-    /// The run's targets for the agents' context file: names, URLs, methods,
-    /// excluded paths, account names and roles. Never a credential.
+    /// The run's targets for the agents' context file: names, URLs,
+    /// repositories, methods, excluded paths, account names and roles. Never
+    /// a credential.
     async fn targets(&self, run: &ThreadFlowRun, cfg: &SecurityRunConfig) -> Result<Value>;
     /// One redacted request record of the run's log.
     async fn request(&self, run: &Id, request_id: &str) -> Result<Value>;
@@ -219,13 +223,17 @@ pub(crate) async fn admit(
             "only a signed-in person can start a security review against live targets".into(),
         ));
     }
-    // The source checks read these folders: only the workspace's own.
-    for repo in &mut sec.repos {
-        *repo = crate::api::checkout_scope(&service.store.pool, workspace, repo).await?;
-    }
     let host = service.security_host()?;
+    let mut target_repos = Vec::new();
     if !sec.targets.is_empty() {
-        sec.authorization = host.admit(workspace, sec).await?;
+        (sec.authorization, target_repos) = host.admit(workspace, sec).await?;
+    }
+    // The source checks read these folders: the workspace's own, or a
+    // target's repository, which may be in another of the person's workspaces.
+    for repo in &mut sec.repos {
+        if !target_repos.contains(repo) {
+            *repo = crate::api::checkout_scope(&service.store.pool, workspace, repo).await?;
+        }
     }
     let (fix, pentest) = (sec.fix, !sec.targets.is_empty());
     if pentest && !config.steps.iter().any(|s| s.key == PENTEST_STEP) {

@@ -4725,6 +4725,7 @@ dependencies = [
  "otto-state",
  "regex",
  "reqwest",
+ "scraper",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5393,7 +5394,7 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.7.14"
+version = "0.7.15"
 dependencies = [
  "axum",
  "axum-server",

@@ -51,6 +51,7 @@ export interface SecurityTarget {
 export interface UpsertSecurityTarget {
   name: string;
   base_url: string;
+  /** A folder inside any workspace the caller can open, or inside a repository registered in one. */
   repo_path: string;
   environment: SecurityEnvironment;
   unsafe_methods_ok?: boolean;

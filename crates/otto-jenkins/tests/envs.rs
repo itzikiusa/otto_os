@@ -293,6 +293,45 @@ async fn presets_and_links_drive_the_environments_tab() {
         .unwrap();
     assert_eq!(r.status(), 400);
 
+    // With one, the source read names the commits asked for that its fetch
+    // brought (whose change a row deploys); unknown ones are left out.
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    g(&src, &["init", "-q", "-b", "release/2.1"]);
+    g(
+        &src,
+        &["commit", "-q", "--allow-empty", "-m", "faster checkout"],
+    );
+    let out = otto_git_cmd::test_git()
+        .current_dir(&src)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let link = json!({"deploy_name": "gateway", "project": "shop", "releases_filter": "release",
+        "source_repo": format!("file://{}", src.display())});
+    let r = web
+        .put(format!("{ctl}/env-link?job=shop/gateway"))
+        .json(&link)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let short = &sha[..7];
+    let s: Value = web
+        .get(format!(
+            "{ctl}/environments/sources?job=shop/gateway&commits={short},abc1234"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s["commits"][short]["author"], "Test", "{s}");
+    assert_eq!(s["commits"][short]["sha"], sha.as_str());
+    assert!(s["commits"].get("abc1234").is_none(), "{s}");
+
     let r = web
         .delete(format!("{ctl}/env-link?job=shop/gateway"))
         .send()

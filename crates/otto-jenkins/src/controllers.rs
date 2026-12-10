@@ -352,8 +352,10 @@ impl Drop for CachedToken {
 }
 
 /// TTL for cached Keychain API tokens (invalidated on `update`/`delete` and
-/// bypassed on 401 retry). Eliminates macOS Keychain XPC on 1 s / 3 s polls.
-const TOKEN_CACHE_TTL: Duration = Duration::from_secs(60);
+/// bypassed on 401 retry). Only Otto writes the item, so the TTL is long: a
+/// page opened after an idle hour still skips the Keychain XPC (100 ms+ each,
+/// and a page opening asks for it from 5 requests at once).
+const TOKEN_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// One HTTP client (connection pool) + short-TTL zeroized API token per
 /// controller version, so the console's 1 s log tick and 3 s refresh reuse an
@@ -363,6 +365,18 @@ static HTTP: LazyLock<Mutex<HashMap<Id, Versioned>>> = LazyLock::new(Mutex::defa
 type Versioned = (DateTime<Utc>, reqwest::Client);
 type TokenCacheEntry = (DateTime<Utc>, Instant, CachedToken);
 static TOKENS: LazyLock<Mutex<HashMap<Id, TokenCacheEntry>>> = LazyLock::new(Mutex::default);
+/// Concurrent misses read the Keychain once: the rest wait, then hit the cache.
+static TOKEN_READ: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The cached token of `controller`'s current version.
+fn cached_token(controller: &JenkinsController) -> Option<String> {
+    let mut tokens = TOKENS.lock().unwrap_or_else(|p| p.into_inner());
+    tokens.retain(|_, (_, at, _)| at.elapsed() < TOKEN_CACHE_TTL);
+    tokens
+        .get(&controller.id)
+        .filter(|(ver, _, _)| *ver == controller.updated_at)
+        .map(|(_, _, tok)| tok.to_string_copy())
+}
 
 fn forget_token(id: &Id) {
     TOKENS.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
@@ -391,17 +405,12 @@ async fn client_for_inner(
     controller: &JenkinsController,
     force_fresh: bool,
 ) -> std::result::Result<(JenkinsClient, bool), JenkinsError> {
-    let cached_token = if force_fresh {
-        None
-    } else {
-        let mut tokens = TOKENS.lock().unwrap_or_else(|p| p.into_inner());
-        tokens.retain(|_, (_, at, _)| at.elapsed() < TOKEN_CACHE_TTL);
-        tokens
-            .get(&controller.id)
-            .filter(|(ver, _, _)| *ver == controller.updated_at)
-            .map(|(_, _, tok)| tok.to_string_copy())
+    let hit = || (!force_fresh).then(|| cached_token(controller)).flatten();
+    let _reading = match hit() {
+        None => Some(TOKEN_READ.lock().await),
+        Some(_) => None,
     };
-    let (token, from_cache) = match cached_token {
+    let (token, from_cache) = match hit() {
         Some(tok) => (tok, true),
         None => {
             let tok = match &controller.secret_ref {

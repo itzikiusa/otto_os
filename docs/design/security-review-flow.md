@@ -166,7 +166,7 @@ SecurityTarget {
   id, workspace_id, created_by,
   name,                      // "player-gw"
   base_url,                  // https://gateway.stgmultbrand.com  (origin + optional base path)
-  repo_path,                 // /Users/…/go_gateway — must be inside a workspace folder
+  repo_path,                 // /Users/…/go_gateway — inside a folder or registered repo of any workspace the person can open
   environment,               // local | staging | production (label; production = see open questions)
   allow_private,             // resolves to RFC1918/VPN space (corporate staging) — explicit
   allowed_methods,           // default ["GET","HEAD","OPTIONS"]
@@ -486,7 +486,7 @@ review" button opening a `Modal` with three steps (the owner's 1–3):
    fix confirmed findings (the existing task → implement → verify → review
    tail).
 2. **Targets.** Pick saved targets or add one: name, base URL, repository
-   (folder picker limited to workspace folders), environment, methods
+   (any of the person's workspaces; the field suggests their folders), environment, methods
    (state-changing = explicit checkbox with the warning), rate, excludes
    (prefilled; route discovery suggests logout/delete-like paths), expected
    behaviours. "Review and confirm" resolves the host and shows the addresses;
@@ -662,7 +662,7 @@ when stale (by snapshot revision):
 | `repos.md` | repository roots (relative to the flow folder and absolute), branch, git status, manifests, two-level folders (fix ii) |
 | `findings.json` | every finding with status, verdict, evidence ids |
 | `phases.md` | each earlier step's full summary |
-| `security/` | targets and profile *names*, routes per target, threat model, lane checklist, case results (Security Review only; never a credential) |
+| `security/` | targets (with each one's repository path) and profile *names*, routes per target, threat model, lane checklist, case results (Security Review only; never a credential) |
 
 The prompt carries only the path and a **short summary** (counts, the first
 few titles, what to look at): e.g. "Checklist: 137 checks (41 high) in

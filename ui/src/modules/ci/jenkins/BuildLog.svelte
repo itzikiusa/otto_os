@@ -20,7 +20,7 @@
   import { formatBytes, streamArtifactDownload } from './artifactDownload';
   import LogList, { type ScrollTarget } from './log/LogList.svelte';
   import LogRow, { type RowCtx } from './log/LogRow.svelte';
-  import { LogModel, filterKey } from './log/logModel.svelte';
+  import { logModelFor, releaseLog, type LogModel, filterKey } from './log/logModel.svelte';
   import { downloadName, type LogFilterQuery, type LogSource } from './log/logApi';
   import { anchorFor, buildFilterRows, buildRows, focusFold, foldAll, revealFolds, seekRow, siblingIds, stageChain, stepHit, type Row } from './log/logRows';
   import { getLogPrefs, getLogView, hasLogView, NO_FILTERS, patchLogView, setLogPrefs, type LogPrefs, type LogViewState } from './log/logViewState.svelte';
@@ -34,8 +34,10 @@
     inputCard?: Snippet<[Record<string, unknown>]>;
     /** Phone: the build's primary action (Review approval… / Rebuild… / Build…), first in the bottom bar. */
     phoneAction?: Snippet;
+    /** The build waits for an input step: its log is read rarely. */
+    paused?: boolean;
   }
-  let { source, stage, inputCard, phoneAction }: Props = $props();
+  let { source, stage, inputCard, phoneAction, paused = false }: Props = $props();
 
   const KINDS: [string, string][] = [
     ['shell', 'Shell'], ['http', 'HTTP call'], ['loop', 'Loop'], ['json', 'JSON'], ['docker_build', 'Docker build'], ['docker_push', 'Docker push'],
@@ -52,13 +54,13 @@
   let view = $state<LogViewState>(untrack(() => getLogView(key)));
   let saved = untrack(() => hasLogView(key));
   let prefs = $state<LogPrefs>(getLogPrefs());
-  let model = $state.raw<LogModel>(untrack(() => new LogModel(source)));
+  let model = $state.raw<LogModel>(untrack(() => logModelFor(source)));
   $effect.pre(() => {
     const k = key;
     untrack(() => {
       if (model.key !== k) {
-        model.dispose();
-        model = new LogModel(source);
+        releaseLog(model);
+        model = logModelFor(source);
         view = getLogView(k);
         saved = hasLogView(k);
         findText = view.find.text;
@@ -71,8 +73,9 @@
     // Untracked: the first tick reads the model's outline synchronously, and a
     // tracked read would dispose the model (and stop its poller) when it lands.
     untrack(() => m.start());
-    return () => m.dispose();
+    return () => releaseLog(m);
   });
+  $effect(() => model.setSlow(paused));
 
   function patch(p: Partial<LogViewState>): void {
     Object.assign(view, p);

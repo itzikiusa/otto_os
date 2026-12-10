@@ -277,7 +277,18 @@
     {/if}
   </div>
 
-  {#if inputs?.pending.length}<InputBanner inputs={inputs.pending} onreview={(id) => inputs?.review(id)} />{/if}
+  {#if inputs?.pending.length}
+    <InputBanner inputs={inputs.pending} onreview={(id) => inputs?.review(id)} />
+  {:else if inputs?.done.length}
+    <ul class="answered" data-testid="jk-input-answered">
+      {#each inputs.done as a, i (i)}
+        <li>
+          <Icon name={a.outcome === 'approved' ? 'check' : 'x'} size={12} />
+          {a.outcome === 'approved' ? 'Approved' : 'Rejected'} by <strong title={a.by_id}>{a.by}</strong> · {rel(a.at_ms)}{a.stage ? ` · ${a.stage}` : ''}
+        </li>
+      {/each}
+    </ul>
+  {/if}
 
   {#if view.stages_error}
     <div class="part-error" data-testid="jk-stages-error">
@@ -297,7 +308,7 @@
   <div class="panel" role="tabpanel" id="jk-build-panel-{tab}" aria-labelledby="jk-build-tab-{tab}">
     {#if tab === 'log'}
       {#key `${controller}|${job}|${d.number}`}
-        <BuildLog source={{ key: logViewKey(controller, job, d.number), api: logApi(controller, job, d.number), stem: buildStem(job, d.number), open: { label: 'Open in Jenkins', url: `${buildUrl}console` } }} {stage} inputCard={inputs ? inputCard : undefined} {phoneAction} />
+        <BuildLog source={{ key: logViewKey(controller, job, d.number), api: logApi(controller, job, d.number), stem: buildStem(job, d.number), open: { label: 'Open in Jenkins', url: `${buildUrl}console` } }} {stage} inputCard={inputs ? inputCard : undefined} {phoneAction} paused={!!inputs?.pending.length} />
       {/key}
     {:else if tab === 'tests'}
       <div class="scroll" use:keepScroll={'tests'} data-testid="jk-tests">
@@ -424,6 +435,23 @@
   }
   .diag {
     margin-inline-start: auto;
+  }
+  .answered {
+    margin: 0;
+    padding: 2px 16px 6px;
+    list-style: none;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .answered li {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .answered strong {
+    color: var(--text);
+    font-weight: 500;
   }
   .num {
     font-weight: 600;

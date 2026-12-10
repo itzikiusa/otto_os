@@ -16,6 +16,7 @@
   import { durationBars, percent, versionText } from './buildFacts';
   import type { BuildTabProps } from './buildTabs';
   import { pageMemory } from './jenkinsPageMemory';
+  import { FRESH_MS } from './jenkinsHistoryStore.svelte';
   import { buildStatus, durationText, stageStatus } from './jenkinsModel';
   import { getJenkinsViewState, setJenkinsViewState, type HistoryResult } from './jenkinsViewState';
 
@@ -46,27 +47,39 @@
   // the job's newest page then): read the list again — no polling of its own.
   const newest = $derived.by(() => {
     const r = store.job === job ? store.recent?.rows[0] : undefined;
-    return `${number}\n${r ? `${r.number}:${r.building}` : ''}`;
+    return r ? `${r.number}:${r.building}` : '';
   });
-  const data = $derived(store.tab && store.tabKey === key ? store.tab : null);
+  const data = $derived(store.tabs.get(key)?.r ?? null);
   const isCurrent = () => true;
   const load = (more = false) => void store.loadTab(controller, job, search, result, isCurrent, more);
 
   // First paint from memory when it holds this query; one read after the
   // frame either way (new builds since), and on every change of the query.
+  // Picking a build reads nothing; the job's newest page arriving after the
+  // first read (not a new build) reads nothing; a list read under FRESH_MS
+  // ago (a return to the tab) is not read again.
   let timer: ReturnType<typeof setTimeout> | undefined;
   let first = true;
+  let lastKey = '';
+  let lastNewest = '';
   $effect(() => {
-    void key;
-    void newest;
+    const k = key;
+    const n = newest;
     untrack(() => {
-      clearTimeout(timer);
+      const known = lastNewest;
+      const sameKey = k === lastKey;
+      lastKey = k;
+      lastNewest = n;
+      if (!first && sameKey && (known === '' || known === n)) return;
+      const kept = first && Date.now() - (store.tabs.get(k)?.at ?? 0) < FRESH_MS;
       const delay = first ? 0 : 250;
       first = false;
+      if (kept) return;
+      clearTimeout(timer);
       timer = setTimeout(() => requestAnimationFrame(() => load()), delay);
     });
-    return () => clearTimeout(timer);
   });
+  $effect(() => () => clearTimeout(timer));
 
   const s = $derived(data?.summary);
   const bars = $derived(s ? durationBars(s.durations) : []);

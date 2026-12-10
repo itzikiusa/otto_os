@@ -78,6 +78,9 @@ export interface JenkinsEnvRow extends JenkinsEnvResolved {
   version?: string;
   build?: number;
   source_commit?: string;
+  /** That source commit (its author: whose change this is), from the source
+   *  repository's cache; absent while the cache lacks it. */
+  source?: JenkinsEnvCommit;
   error?: string;
 }
 
@@ -108,6 +111,9 @@ export interface JenkinsEnvSourceRef {
   name: string;
   kind: 'branch' | 'tag';
   commit: string;
+  /** RFC 3339: an annotated tag's date, else its commit's committer date;
+   *  absent when the daemon could not fetch them (the list is then by name). */
+  date?: string;
 }
 
 export interface JenkinsEnvSources {
@@ -115,4 +121,6 @@ export interface JenkinsEnvSources {
   filter: string;
   refs: JenkinsEnvSourceRef[];
   truncated: boolean;
+  /** The asked `commits` (rows' `source_commit`) the cache holds after this read. */
+  commits?: Record<string, JenkinsEnvCommit>;
 }

@@ -3,9 +3,14 @@
 // per window, again after a save), and per job the environments, the source
 // repository's releases and a compare — read only when the tab opens (and
 // then only if the last read is older than FRESH_MS) or on Refresh. No timer.
+// The last environments read is kept on disk (envState): after a reload or
+// restart the tab shows it at once while the new read runs.
 import { api } from '../../../../lib/api/client';
 import { loadErrorText } from '../../../../lib/loadError';
+import { dropEnvReads, keepEnvRead, lastEnvRead } from './envState';
+import { inputApi } from '../input/inputApi';
 import type {
+  JenkinsAnsweredInput,
   JenkinsEnvCompare,
   JenkinsEnvConfig,
   JenkinsEnvironments,
@@ -34,8 +39,10 @@ export const envApi = {
     api.long.get<JenkinsEnvCompare>(
       `${ctl(c)}/environments/compare?${jq(job)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
     ),
-  sources: (c: string, job: string, filter: string) =>
-    api.long.get<JenkinsEnvSources>(`${ctl(c)}/environments/sources?${jq(job)}&filter=${encodeURIComponent(filter)}`),
+  sources: (c: string, job: string, filter: string, commits: string[] = []) =>
+    api.long.get<JenkinsEnvSources>(
+      `${ctl(c)}/environments/sources?${jq(job)}&filter=${encodeURIComponent(filter)}&commits=${encodeURIComponent(commits.join(','))}`,
+    ),
 };
 
 export interface Loaded<T> {
@@ -54,6 +61,10 @@ class EnvStore {
   envs = $state<Record<string, Loaded<JenkinsEnvironments>>>({});
   sources = $state<Record<string, Loaded<JenkinsEnvSources>>>({});
   compares = $state<Record<string, Loaded<JenkinsEnvCompare>>>({});
+  /** Answered steps per controller + job + build: read once (a deployed
+   *  build's approvals do not change), after the rows paint. */
+  approvals = $state<Record<string, JenkinsAnsweredInput[]>>({});
+  #approving = new Set<string>();
   /** Connections whose config read started (once per window). */
   #asked = new Set<string>();
 
@@ -96,14 +107,20 @@ class EnvStore {
     return this.envs[keyOf(controller, job)] ?? empty();
   }
   loadEnvs(controller: string, job: string, force = false): void {
-    this.#run(this.envs, keyOf(controller, job), 'all', force, () => envApi.environments(controller, job));
+    const key = keyOf(controller, job);
+    const last = this.envs[key] ? null : lastEnvRead(controller, job);
+    if (last) this.envs[key] = { data: last, error: null, loading: false, at: 0, key: 'all' };
+    this.#run(this.envs, key, 'all', force, () =>
+      envApi.environments(controller, job).then((read) => (keepEnvRead(controller, job, read), read)),
+    );
   }
 
   source(controller: string, job: string): Loaded<JenkinsEnvSources> {
     return this.sources[keyOf(controller, job)] ?? empty();
   }
-  loadSources(controller: string, job: string, filter: string, force = false): void {
-    this.#run(this.sources, keyOf(controller, job), filter, force, () => envApi.sources(controller, job, filter));
+  /** `commits`: the rows' versions; their source commits are fetched and named after the read. */
+  loadSources(controller: string, job: string, filter: string, force = false, commits: string[] = []): void {
+    this.#run(this.sources, keyOf(controller, job), filter, force, () => envApi.sources(controller, job, filter, commits));
   }
 
   compare(controller: string, job: string): Loaded<JenkinsEnvCompare> {
@@ -113,8 +130,25 @@ class EnvStore {
     this.#run(this.compares, keyOf(controller, job), `${from}\n${to}`, force, () => envApi.compare(controller, job, from, to));
   }
 
+  /** The answered steps of `builds`, one read per build never read before. */
+  loadApprovals(controller: string, job: string, builds: number[]): void {
+    for (const n of new Set(builds)) {
+      const key = `${keyOf(controller, job)}\n${n}`;
+      if (this.#approving.has(key)) continue;
+      this.#approving.add(key);
+      inputApi.answered(controller, job, n).then(
+        (steps) => (this.approvals[key] = steps),
+        () => this.#approving.delete(key),
+      );
+    }
+  }
+  approvalsOf(controller: string, job: string, build: number): JenkinsAnsweredInput[] {
+    return this.approvals[`${keyOf(controller, job)}\n${build}`] ?? [];
+  }
+
   /** After a link or presets change: every read of that connection is stale. */
   forget(controller: string): void {
+    dropEnvReads(controller);
     for (const map of [this.envs, this.sources, this.compares] as Record<string, Loaded<unknown>>[]) {
       for (const k of Object.keys(map)) if (k.startsWith(`${controller}\n`)) delete map[k];
     }

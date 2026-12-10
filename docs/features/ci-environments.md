@@ -55,6 +55,20 @@ not held by your agent fails instead of waiting.
   branch head; with folders on one branch, the last commit that touched the
   environment's folder (the Live column still compares Argo CD with the head).
   A missing branch, file or key shows why instead of a version.
+- **By**: whose change the row deploys, the author of the version's source
+  commit, read from the source repository's cache (which the releases card
+  below fetches, and whose read names the rows' commits right after its fetch;
+  no extra network git for the table). While the cache lacks
+  that commit, or with no source repository, it names the deploy commit's
+  author; the tooltip says which (commit, subject, author, date). Beneath it,
+  for a row with a build, **approved by** the person who answered that
+  build's input step (`GET …/input/answered`, read once per build after the
+  rows paint): the last approval whose stage or message names every word of
+  the environment's name; else the last one at or before the row's change
+  (tooltip: "Approved the build"); else, with no change time, every approver
+  of the build. A row deployed before any approval (staging) shows none.
+  Jenkins does not export an answered step's submitted values, so a `farm`
+  pick cannot name the environment. Phone: the line under the location.
 - A **Live** column appears only when an Argo CD provider is passed to the tab;
   without one it is absent.
 - **Compare**: pick two rows. The card shows what moving the first one's version
@@ -64,12 +78,16 @@ not held by your agent fails instead of waiting.
   hex tail of each version is its source commit; with a folder, only commits
   touching it). **Swap** reverses the direction. With an empty releases filter
   the compare searches only the last 30 branches by name, and the card says so.
-- **Source repository**: its branches and tags matching the filter, with the
-  commit and the environments whose version was built from it. Branches / Tags
-  narrows the kind.
+- **Source repository**: its branches and tags matching the filter, newest
+  first, each with when it was made (an annotated tag's own date, else its
+  commit's; hover for the exact time), the commit and the environments whose
+  version was built from it. Branches / Tags narrows the kind.
 
 The tab keeps, per connection and job, the two rows compared, the filter and
-kind, and its scroll — across tabs, pages, windows, reloads and restarts.
+kind, and its scroll — across tabs, pages, windows, reloads and restarts. It
+also keeps the last environments read (the newest 20 connection + job reads,
+none older than 30 days, dropped when the link or presets change): the tab
+opens on it at once, "read … ago · refreshing…", while the new read runs.
 
 ## How it is read
 
@@ -77,19 +95,52 @@ Only when the tab opens (a read under a minute old is shown again without a new
 one), on **Refresh**, or when a "deploy…" stage of the build on screen ends (from
 the stages the build page already follows) — never on a timer.
 
-1. `git ls-remote` for the environment branches' heads.
-2. A fetch of only the heads the cache does not hold yet (depth 1; 100 commits
-   when an environment has a path, to find when its folder last changed), into a bare
-   repository Otto owns: `<data dir>/jenkins/env-git/<hash of the URL>.git`. The
-   cache is a partial clone (`blob:none`): commits and trees come down, file
-   contents only when read, so only the version files at the environments'
-   paths are fetched. A server without partial-clone support sends the whole
-   snapshot, which still works.
-3. The head commit and the version file of each environment, read locally.
+Every network git costs a whole SSH handshake (about 2 s against a hosted
+remote; hosts refuse SSH connection sharing), so a read keeps them few: **two
+for a first read and one when nothing moved, whatever the number of
+environments.**
 
-The source card uses `git ls-remote` only. A compare with a source repository
-fetches the history of the matching release branches and tags (commits only;
-trees too when a folder narrows it).
+1. One `git fetch` of the environment branches (depth 1; 100 commits when an
+   environment has a path, to find when its folder last changed) into a bare
+   repository Otto owns: `<data dir>/jenkins/env-git/<hash of the URL>.git`. It
+   learns the heads and brings what the cache lacks in one go; the refs it
+   writes are the heads. The cache is a partial clone (`blob:none`): commits
+   and trees come down, file contents only when read. A server without
+   partial-clone support sends the whole snapshot, which still works.
+2. One fetch of every version file (by its id, from the trees already there)
+   the cache does not hold yet — none when nothing moved. If the server
+   refuses that, each file is fetched on its own when read.
+3. The head commit, last change and version file of each environment, read
+   locally, all environments at once.
+
+When a linked branch does not exist, that fetch fails as a whole: the heads
+are then read with `git ls-remote` and the other branches fetched (two more
+network gits), the row says "No such branch", and a branch deleted on the
+remote is dropped from the cache.
+
+A **compare** reads its two rows from the cache the table's read left (no
+network; it reads the deploy repository only when the cache lacks a branch,
+e.g. after a Storage clean-up). Its source half needs nothing from the
+network once both source commits are in the cache (after the source card or
+an earlier compare); otherwise it lists the release branches and tags
+(`ls-remote`) and fetches the history of the matching ones (commits only;
+trees too when a folder narrows it), plus, whatever the filter, the refs that
+hold a source commit the cache lacks: the branches and tags whose tip is that
+commit, else (the branch moved on) the first 10 branches whose name contains
+the version's release (`6.00.09` in `6.00.09-370-879dcda3`).
+
+The **source card** lists the refs with `git ls-remote` (the first 500 by name
+when more match), then fetches the history of the listed ones the cache lacks
+in one fetch — the same history a compare fetches, so the next compare needs
+none — and reads all their dates with one local git. The rows' source commits
+ride in that fetch the same way (by tip, else by release), so the table's By
+column and the compare find them even when the filter matches only marker
+tags on other commits; the card still lists only the filter's refs. A re-read with no new
+ref is one network git, a new tag two. If that fetch fails or times out, the
+list comes back undated, by name. The table and the card are separate
+requests: the table never waits for the card, and a long first history fetch
+of the source repository does not hold up the deploy repository's fetches
+(each cache repository has its own writer lock).
 
 Every git call is the daemon's hardened git (no hooks, no fsmonitor, no `ext::`
 transport, no prompts) with a 30 s budget per network call and 10 s per local
@@ -116,8 +167,10 @@ the next read fetches what it needs again.
   (`<release>-<build>-<commit>`); other shapes show the version without them.
 - Otto does not yet suggest the deploy name and presets from a build's log, nor
   refresh when a deploy stage ends; Refresh does.
-- The source card does not show when a branch changed or its last build (that
-  needs a fetch, or the build-facts cache).
+- The source card does not show a branch's last build (that needs the
+  build-facts cache). Its first read of a big repository with an empty filter
+  fetches the history of up to 500 refs (commits only); past the 30 s budget
+  it shows the names without dates, and tries again on the next read.
 
 ## Troubleshooting
 
@@ -127,4 +180,4 @@ the next read fetches what it needs again.
 | "timed out after 30s" | The git host did not answer; check the address and your network / VPN. |
 | A row says "No such branch" | The filled branch does not exist: check the deploy name, project and template, or type the branch for this job. |
 | Version shows "—" | The version key is not in the file at that path and the commit subject has no `ver:`; fix the key or the path. |
-| Source commits: "… is not on a branch or tag the releases filter matches" | Widen the releases filter so it includes the branches the versions were built from. |
+| Source commits: "… is not in the source repository's history Otto read …" | The commit is on no branch or tag the filter matches, no ref has it as its tip, and no branch is named for its release: it may be on a branch that no longer exists. Widen the releases filter to include the branch it was built from, if there is one. |

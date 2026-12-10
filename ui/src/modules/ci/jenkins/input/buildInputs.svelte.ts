@@ -2,7 +2,7 @@
 // the log's card, the dialog) and the console's header ("Review approval…").
 // Read once when the build shows paused or the status lists it
 // (`status.waiting_input`), and again after an answer — no polling of its own.
-import type { JenkinsBuildViewExt, JenkinsController, JenkinsInputStep } from '../../../../lib/api/types';
+import type { JenkinsAnsweredInput, JenkinsBuildViewExt, JenkinsController, JenkinsInputStep } from '../../../../lib/api/types';
 import type { GroupEntry } from '../jobGroups';
 import { inputApi } from './inputApi';
 
@@ -21,6 +21,9 @@ export function answeredText(d: Record<string, unknown>): string | undefined {
 
 export class BuildInputs {
   pending = $state.raw<JenkinsInputStep[]>([]);
+  /** The steps the build has answered (who, when), read once per build and
+   *  again when it finishes or after an answer. */
+  done = $state.raw<JenkinsAnsweredInput[]>([]);
   /** The step the dialog is open on. */
   open = $state<string | null>(null);
   private rev = $state(0);
@@ -34,10 +37,28 @@ export class BuildInputs {
     return waits && job && n !== undefined ? `${ctrl.id}\n${job}\n${n}\n${paused.join(',')}` : '';
   });
 
+  private readonly doneKey = $derived.by(() => {
+    const { ctrl, job, view } = this.at();
+    return job && view ? `${ctrl.id}\n${job}\n${view.detail.number}\n${view.detail.building}` : '';
+  });
+
   constructor(
     private readonly at: () => InputsAt,
     private readonly onanswer: () => void,
   ) {
+    $effect(() => {
+      const key = this.doneKey;
+      void this.rev;
+      this.done = [];
+      if (!key) return;
+      const [id, job, n] = key.split('\n');
+      let live = true;
+      inputApi.answered(id, job, Number(n)).then(
+        (a) => { if (live) this.done = a; },
+        () => {},
+      );
+      return () => { live = false; };
+    });
     $effect(() => {
       const key = this.key;
       void this.rev;

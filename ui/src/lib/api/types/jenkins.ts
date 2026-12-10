@@ -517,8 +517,10 @@ export interface JenkinsWaitingBuild {
 /** One field of an input step. */
 export interface JenkinsInputParam {
   name: string;
-  /** string | text | boolean | choice | password | multi_select, or Jenkins'
-   *  own type name for a kind Otto cannot fill. */
+  /** string | text | boolean | choice | password | multi_select | radio, or
+   *  Jenkins' own type name for a kind Otto cannot fill. Extended Choice
+   *  checkboxes / multi-select come as multi_select, radio buttons as radio,
+   *  a single select as choice. */
   kind: string;
   description?: string;
   /** Never set for a password. */
@@ -551,9 +553,25 @@ export interface JenkinsPendingInputs {
   number: number;
   /** The Jenkins user every answer is sent as. */
   as_user: string;
+  /** That user's display name, when Jenkins has one other than the id. */
+  as_user_name?: string;
   environment: Environment;
   prod_pattern: string;
   inputs: JenkinsInputStep[];
+}
+
+/** `GET /jenkins/controllers/{id}/input/answered?job=&number=`: one input step
+ *  the build has answered (a finished build's list never changes). */
+export interface JenkinsAnsweredInput {
+  stage: string;
+  /** Only for a step without fields (Jenkins logs its message then). */
+  message?: string;
+  outcome: 'approved' | 'rejected';
+  /** Display name. */
+  by: string;
+  by_id?: string;
+  /** When it was answered (epoch ms). */
+  at_ms: number;
 }
 
 /** `POST …/input/proceed` and `…/input/abort` (`values` proceed only). */

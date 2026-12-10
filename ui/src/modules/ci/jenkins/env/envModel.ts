@@ -1,5 +1,5 @@
 // Pure helpers of the Environments tab (DESIGN §9).
-import type { JenkinsEnvRow, JenkinsEnvSourceRef } from '../../../../lib/api/types';
+import type { JenkinsAnsweredInput, JenkinsEnvRow, JenkinsEnvSourceRef } from '../../../../lib/api/types';
 import type { BadgeTone } from '../../../../lib/status';
 
 export const shortSha = (sha?: string | null): string => (sha ?? '').slice(0, 7);
@@ -8,6 +8,40 @@ export const shortSha = (sha?: string | null): string => (sha ?? '').slice(0, 7)
 export function runningIn(ref: JenkinsEnvSourceRef, rows: readonly JenkinsEnvRow[]): string[] {
   const c = ref.commit.toLowerCase();
   return rows.filter((r) => r.source_commit && c.startsWith(r.source_commit)).map((r) => r.name);
+}
+
+/** Whose change a row deploys: the source commit's author, else the deploy
+ *  commit's (the tooltip says which, with commit, subject and date). */
+export function changeBy(r: JenkinsEnvRow): { name: string; title: string } | null {
+  const [c, what] = r.source ? [r.source, 'Source commit'] : [r.changed ?? r.commit, 'Deploy commit'];
+  if (!c) return null;
+  return { name: c.author, title: `${what} ${shortSha(c.sha)} · ${c.subject}\n${c.author} · ${new Date(c.date).toLocaleString()}` };
+}
+
+/** Who approved the build a row deploys, from that build's answered steps:
+ *  the last approval whose stage or message names the environment (every
+ *  word of its name), else the last one at or before the row's change, else
+ *  (no change time) every approver. None for a row deployed before any. */
+export function approvalFor(
+  env: string,
+  changed: string | undefined,
+  steps: readonly JenkinsAnsweredInput[],
+): { by: string; title: string } | null {
+  const ok = steps.filter((s) => s.outcome === 'approved');
+  const words = env.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const names = (s: JenkinsAnsweredInput) => {
+    const text = new Set(`${s.stage} ${s.message ?? ''}`.toLowerCase().split(/[^a-z0-9]+/));
+    return words.length > 0 && words.every((w) => text.has(w));
+  };
+  const when = (s: JenkinsAnsweredInput) => new Date(s.at_ms).toLocaleString();
+  const named = ok.filter(names).at(-1);
+  if (named) return { by: named.by, title: `Approved by ${named.by} in “${named.stage}” · ${when(named)}` };
+  if (changed) {
+    const before = ok.filter((s) => s.at_ms <= Date.parse(changed)).at(-1);
+    return before ? { by: before.by, title: `Approved the build (the last approval before this change) · ${before.stage} · ${when(before)}` } : null;
+  }
+  const all = [...new Set(ok.map((s) => s.by))];
+  return all.length ? { by: all.join(', '), title: `Approved the build: ${all.join(', ')}` } : null;
 }
 
 /** "name contains" words of a filter, lower-cased (comma-separated). */

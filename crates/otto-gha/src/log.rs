@@ -594,6 +594,7 @@ fn ready(o: Arc<Outline>, log: PathBuf) -> Snap {
         more: false,
         complete: true,
         pending: false,
+        poll_after_ms: None,
         o,
         log,
     }
@@ -645,6 +646,7 @@ impl LogSource for dyn GhaCtx {
             more: true,
             complete: false,
             pending: true,
+            poll_after_ms: None,
         };
         if j.status != "completed" {
             return Ok(pending());

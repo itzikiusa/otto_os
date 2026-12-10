@@ -2,11 +2,12 @@
 // its kept state — the two rows compared, the releases filter and kind, the
 // scroll — survives leaving and returning (memory), a reload / restart
 // (disk), stays per window and per connection + job, and old entries drop by
-// age; plus the pure helpers the tab renders with.
+// age; the last environments read kept on disk (bounded, dropped on a link
+// change); plus the pure helpers the tab renders with.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
-import { diffLineKind, filterWords, locationText, runningIn, shortSha } from '../src/modules/ci/jenkins/env/envModel.ts';
+import { approvalFor, changeBy, diffLineKind, filterWords, locationText, runningIn, shortSha } from '../src/modules/ci/jenkins/env/envModel.ts';
 import type { JenkinsEnvRow } from '../src/lib/api/types/jenkins-env.ts';
 
 const STATE = new URL('../src/modules/ci/jenkins/env/envState.ts', import.meta.url);
@@ -87,6 +88,42 @@ test('picking rows to compare toggles and keeps the last two', () => {
   assert.deepEqual(p, ['Staging']);
 });
 
+const read = (job: string, readAt: number) => ({
+  job,
+  link: { deploy_repo: 'git@example.com:acme/deploy.git', version_file: 'values.yml', version_key: '', environments: [], releases_filter: '' },
+  rows: [{ name: 'Prod', branch: `eu/prod/${job}`, path: '', version_path: 'values.yml', version: '1.0.1-12-abc1234' }],
+  read_at: new Date(readAt).toISOString(),
+});
+
+test('the last environments read survives a reload; a link change drops it', () => {
+  const ls = disk();
+  const v = boot(ls);
+  assert.equal(v.lastEnvRead('c1', 'gateway'), null);
+  v.keepEnvRead('c1', 'gateway', read('gateway', Date.now()));
+  v.keepEnvRead('c2', 'gateway', read('gateway', Date.now()));
+  // A restart, in another window too: the rows are there at once.
+  const after = boot(ls, 'w2');
+  assert.equal(plain(after.lastEnvRead('c1', 'gateway')).rows[0].version, '1.0.1-12-abc1234');
+  // forget(c1) (a link or presets save): c1's reads go, c2's stay.
+  after.dropEnvReads('c1');
+  assert.equal(boot(ls).lastEnvRead('c1', 'gateway'), null);
+  assert.ok(boot(ls).lastEnvRead('c2', 'gateway'));
+});
+
+test('kept reads are bounded: the newest MAX_READS, none older than 30 days, bad disk ignored', () => {
+  const ls = disk();
+  const v = boot(ls);
+  v.keepEnvRead('c1', 'stale', read('stale', Date.now() - 31 * 24 * 3600 * 1000));
+  assert.equal(v.lastEnvRead('c1', 'stale'), null, 'too old to show');
+  for (let i = 0; i <= v.MAX_READS; i++) v.keepEnvRead('c1', `job${i}`, read(`job${i}`, Date.now() - (v.MAX_READS - i) * 1000));
+  assert.equal(v.lastEnvRead('c1', 'job0'), null, 'the oldest went');
+  assert.ok(v.lastEnvRead('c1', `job${v.MAX_READS}`));
+  assert.equal(Object.keys(JSON.parse(ls.getItem('otto.ci.jenkins.env.reads.v1')!)).length, v.MAX_READS);
+  const bad = disk();
+  bad.setItem('otto.ci.jenkins.env.reads.v1', '{not json');
+  assert.equal(boot(bad).lastEnvRead('c1', 'x'), null);
+});
+
 const row = (name: string, source_commit?: string): JenkinsEnvRow => ({
   name,
   branch: `eu/${name}/svc`,
@@ -109,4 +146,40 @@ test('the small formatters', () => {
   assert.equal(locationText({ branch: 'main', path: 'apps/gw' }), 'main · apps/gw');
   assert.equal(locationText({ branch: 'eu/prod/gw', path: '' }), 'eu/prod/gw');
   assert.deepEqual(['+a', '-b', ' c', '@@ -1 +1 @@', '+++ b/x', '--- a/x', 'diff --git'].map(diffLineKind), ['add', 'del', 'ctx', 'meta', 'meta', 'meta', 'meta']);
+});
+
+test('whose change: the source commit author, else the deploy commit, and the tooltip says which', () => {
+  const c = (sha: string, author: string) => ({ sha, subject: 'faster checkout', author, date: '2026-05-01T10:00:00Z' });
+  const row = { name: 'Production', branch: 'b', path: '', version_path: 'v', commit: c('d1d1d1d1d1', 'Deploy Bot') } as JenkinsEnvRow;
+  const dep = changeBy(row)!;
+  assert.equal(dep.name, 'Deploy Bot');
+  assert.match(dep.title, /^Deploy commit d1d1d1d · faster checkout\nDeploy Bot · /);
+  const src = changeBy({ ...row, source: c('abcabcabca', 'Ada Lovelace') })!;
+  assert.equal(src.name, 'Ada Lovelace');
+  assert.match(src.title, /^Source commit abcabca /);
+  assert.equal(changeBy({ ...row, commit: undefined }), null);
+});
+
+test('who approved: the step naming the environment, else the last before the change, else all', () => {
+  const at = (iso: string) => Date.parse(iso);
+  const steps = [
+    { stage: 'Approve staging', outcome: 'approved' as const, by: 'Ada Admin', at_ms: at('2026-05-01T09:00:00Z') },
+    { stage: 'Gate', message: 'Deploy 1.4.1 to production EU?', outcome: 'approved' as const, by: 'Grace Hopper', at_ms: at('2026-05-01T11:00:00Z') },
+    { stage: 'Gate', outcome: 'rejected' as const, by: 'Linus Nobody', at_ms: at('2026-05-01T11:30:00Z') },
+    { stage: 'Deploy prod-us', outcome: 'approved' as const, by: 'Alan Turing', at_ms: at('2026-05-01T12:00:00Z') },
+  ];
+  // Named: every word of the environment's name in the stage or message.
+  assert.equal(approvalFor('Production EU', '2026-05-01T13:00:00Z', steps)?.by, 'Grace Hopper');
+  assert.equal(approvalFor('prod-us', '2026-05-01T13:00:00Z', steps)?.by, 'Alan Turing');
+  assert.match(approvalFor('prod-us', undefined, steps)!.title, /in “Deploy prod-us”/);
+  // Not named: the last approval at or before the row's change.
+  const before = approvalFor('Production APAC', '2026-05-01T11:45:00Z', steps)!;
+  assert.equal(before.by, 'Grace Hopper');
+  assert.match(before.title, /^Approved the build \(the last approval before this change\)/);
+  // Deployed before any approval (staging of the same build): nothing.
+  assert.equal(approvalFor('QA', '2026-05-01T08:00:00Z', steps), null);
+  // No change time: every approver of the build; rejections never count.
+  assert.equal(approvalFor('QA', undefined, steps)?.by, 'Ada Admin, Grace Hopper, Alan Turing');
+  assert.equal(approvalFor('QA', undefined, [steps[2]]), null);
+  assert.equal(approvalFor('Production', undefined, []), null);
 });

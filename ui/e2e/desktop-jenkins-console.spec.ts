@@ -308,7 +308,7 @@ test('an input step: a half-filled answer survives a reload, and Proceed reaches
   await banner.getByRole('button', { name: 'Answer…' }).click();
   await expect(dlg.getByRole('textbox', { name: /TAG/ })).toHaveValue(MARK);
   await expect(dlg.getByRole('combobox', { name: /SIZE/ })).toHaveValue('large');
-  await expect(dlg).toContainText('input step. Your answer is sent to Jenkins as otto-builder');
+  await expect(dlg).toContainText('input step. Your answer is sent to Jenkins as Otto Builder');
   await shot(page, 'desktop-light-input-step');
   await page.getByTestId('jk-input-proceed').click();
   await confirmDialog(page, 'Deploy?', 'Deploy');

@@ -101,7 +101,7 @@ fn answer(jobs: &Mutex<HashMap<String, Job>>, line: &str) -> Vec<u8> {
             return http(
                 "200 OK",
                 "",
-                json!({"lastBuild": {"number": job.newest}})
+                json!({"lastBuild": build_json(job.newest, job.running.contains(&job.newest))})
                     .to_string()
                     .as_bytes(),
             );
@@ -197,11 +197,14 @@ async fn a_finished_build_is_fetched_once_and_a_quiet_refresh_costs_one_request(
     get(h.clone()).await;
     assert!(take(&j).is_empty());
 
-    // Forced, nothing new: lastBuild + the one running build.
+    // Forced, nothing new: lastBuild alone (it reads the running #40 whole).
     get(format!("{h}&refresh=true")).await;
     let seen = take(&j);
-    assert_eq!(seen.len(), 2, "{seen:?}");
-    assert!(seen[1].contains("/job/api/40/api/json"), "{seen:?}");
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].contains("lastBuild[number,result,building"),
+        "{seen:?}"
+    );
 
     // #40 finished, #41 started: lastBuild + a one-build page + #40.
     {
@@ -222,7 +225,7 @@ async fn a_finished_build_is_fetched_once_and_a_quiet_refresh_costs_one_request(
     );
     jobs.lock().unwrap().get_mut("api").unwrap().running.clear();
     get(format!("{h}&refresh=true")).await;
-    assert_eq!(take(&j).len(), 2, "lastBuild + #41 once more");
+    assert_eq!(take(&j).len(), 1, "lastBuild alone: it carries #41");
     get(format!("{h}&refresh=true")).await;
     assert_eq!(take(&j).len(), 1, "everything finished: one request");
 
@@ -251,7 +254,8 @@ async fn a_finished_build_is_fetched_once_and_a_quiet_refresh_costs_one_request(
     for n in 1..=39 {
         assert_eq!(served.get(&n), Some(&1), "#{n}: {served:?}");
     }
-    assert_eq!(served.get(&40), Some(&3));
+    // (The forced refresh read the running #40 through the lastBuild probe.)
+    assert_eq!(served.get(&40), Some(&2));
 
     // Filters and paging run on the cache.
     let v = get(format!("{h}&result=failure&limit=3")).await;
@@ -342,7 +346,11 @@ async fn stage_ticks_are_fetched_lazily_and_kept_for_finished_builds() {
         v["summary"]["failing_stage"],
         json!({"name": "Test", "failures": 2, "of_failures": 2})
     );
-    // Again: only the running #12 is asked.
+    // Again within a second: the running #12's stages are shared too.
+    get(format!("{h}&limit=3&stages=true")).await;
+    assert!(!take(&j).iter().any(|l| l.contains("stages/tree")));
+    // Later: only the running #12 is asked.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     get(format!("{h}&limit=3&stages=true")).await;
     let seen = take(&j);
     assert_eq!(
@@ -477,8 +485,12 @@ async fn pins_are_per_person_idempotent_and_refresh_on_the_tick() {
     assert_eq!(rows, 1);
     assert!(take(&j).is_empty(), "pinning sends nothing to Jenkins");
 
+    // The tick answers what is cached at once and refreshes behind it.
     let list = get(format!("{base}/jenkins/pins?refresh=true")).await;
+    assert!(list[0].get("last_build").is_none(), "{list}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(take(&j).len(), 2, "lastBuild + one page");
+    let list = get(format!("{base}/jenkins/pins")).await;
     assert_eq!(list[0]["last_build"]["number"], 3);
     // The next tick within 15 s asks nothing.
     get(format!("{base}/jenkins/pins?refresh=true&controller={id}")).await;
