@@ -105,12 +105,17 @@
     "otto_git_pr_review",
     "otto_git_status",
     "otto_instructions_propose",
+    "otto_jenkins_build",
+    "otto_jenkins_build_action",
     "otto_jenkins_build_log",
+    "otto_jenkins_build_outline",
     "otto_jenkins_get_build",
+    "otto_jenkins_get_job",
     "otto_jenkins_lint",
     "otto_jenkins_list_controllers",
     "otto_jenkins_list_jobs",
     "otto_jenkins_steps",
+    "otto_jenkins_wait_build",
     "otto_list_3d_jobs",
     "otto_list_3d_providers",
     "otto_list_agent_rooms",
@@ -484,12 +489,17 @@
     "otto_git_pr_review",
     "otto_git_status",
     "otto_instructions_propose",
+    "otto_jenkins_build",
+    "otto_jenkins_build_action",
     "otto_jenkins_build_log",
+    "otto_jenkins_build_outline",
     "otto_jenkins_get_build",
+    "otto_jenkins_get_job",
     "otto_jenkins_lint",
     "otto_jenkins_list_controllers",
     "otto_jenkins_list_jobs",
     "otto_jenkins_steps",
+    "otto_jenkins_wait_build",
     "otto_list_3d_jobs",
     "otto_list_3d_providers",
     "otto_list_agent_rooms",
@@ -674,12 +684,17 @@
     "otto_get_thread_flow",
     "otto_get_workflow",
     "otto_git_status",
+    "otto_jenkins_build",
+    "otto_jenkins_build_action",
     "otto_jenkins_build_log",
+    "otto_jenkins_build_outline",
     "otto_jenkins_get_build",
+    "otto_jenkins_get_job",
     "otto_jenkins_lint",
     "otto_jenkins_list_controllers",
     "otto_jenkins_list_jobs",
     "otto_jenkins_steps",
+    "otto_jenkins_wait_build",
     "otto_list_3d_jobs",
     "otto_list_3d_providers",
     "otto_list_audio_jobs",
@@ -6009,6 +6024,128 @@
         },
         "limit": {
           "type": "integer"
+        }
+      }
+    },
+    "otto_jenkins_get_job": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        }
+      }
+    },
+    "otto_jenkins_build_outline": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job",
+        "number"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        },
+        "number": {
+          "type": "integer"
+        },
+        "block": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_jenkins_wait_build": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job",
+        "number"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        },
+        "number": {
+          "type": "integer"
+        },
+        "timeout_s": {
+          "type": "integer"
+        }
+      }
+    },
+    "otto_jenkins_build": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "parameters": {
+          "type": "object"
+        },
+        "dry_run": {
+          "type": "boolean"
+        }
+      }
+    },
+    "otto_jenkins_build_action": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job",
+        "number",
+        "action"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        },
+        "number": {
+          "type": "integer"
+        },
+        "action": {
+          "enum": [
+            "abort",
+            "rebuild",
+            "input_proceed",
+            "input_abort"
+          ]
+        },
+        "input_id": {
+          "type": "string"
+        },
+        "values": {
+          "type": "object"
         }
       }
     },

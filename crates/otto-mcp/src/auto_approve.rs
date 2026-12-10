@@ -20,6 +20,7 @@
 
 use otto_core::Error;
 use otto_state::McpAutoApproveRule;
+use serde_json::Value;
 
 use crate::outward::{mutating_categories, tool_category, tool_is_dangerous, tool_is_irreversible};
 
@@ -43,6 +44,20 @@ pub struct AutoApproveCall<'a> {
     pub workspace_id: Option<&'a str>,
     /// The calling agent session, when the credential is bound to one.
     pub session_id: Option<&'a str>,
+    /// The call's resolved arguments (a narrowed rule matches them); `None`
+    /// never satisfies a narrowed rule.
+    pub args: Option<&'a Value>,
+}
+
+/// A narrowed rule (`args_match`, e.g. `{"controller_id": …, "job": …}`)
+/// covers only a call whose arguments carry every listed value; a rule
+/// without one covers any arguments. A malformed narrowing covers nothing.
+fn args_ok(rule: &McpAutoApproveRule, call: &AutoApproveCall) -> bool {
+    match (&rule.args_match, call.args) {
+        (None, _) => true,
+        (Some(Value::Object(want)), Some(args)) => want.iter().all(|(k, v)| args.get(k) == Some(v)),
+        _ => false,
+    }
 }
 
 /// Does `rule` cover `call`? Pure; ignores nothing but ordering.
@@ -59,6 +74,9 @@ pub fn covers(rule: &McpAutoApproveRule, call: &AutoApproveCall) -> bool {
         _ => false, // unknown scope: fail closed
     };
     if !in_scope {
+        return false;
+    }
+    if !args_ok(rule, call) {
         return false;
     }
     match rule.target_kind.as_str() {
@@ -111,10 +129,14 @@ pub fn audit_reason(rule: &McpAutoApproveRule) -> String {
         _ => format!("tool otto.{}", rule.target),
     };
     format!(
-        "auto-approved by policy '{}' ({}, {}{}) [rule {}]",
+        "auto-approved by policy '{}' ({}, {}{}{}) [rule {}]",
         rule.name,
         scope_label(rule),
         target,
+        rule.args_match
+            .as_ref()
+            .map(|m| format!(", only {m}"))
+            .unwrap_or_default(),
         if rule.allow_irreversible {
             ", irreversible allowed"
         } else {
@@ -181,6 +203,32 @@ pub fn validate_target(
     }
 }
 
+/// Validate a narrowing: only on a per-tool rule, a non-empty object of
+/// argument → string / number / boolean (an empty or null one = none).
+pub fn validate_args_match(kind: &str, m: Option<Value>) -> Result<Option<Value>, Error> {
+    let m = match m {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(o)) if o.is_empty() => return Ok(None),
+        Some(m) => m,
+    };
+    if kind != TARGET_TOOL {
+        return Err(Error::Invalid(
+            "args_match narrows a per-tool rule only (target_kind 'tool')".into(),
+        ));
+    }
+    let ok = m.as_object().is_some_and(|o| {
+        o.iter().all(|(k, v)| {
+            !k.trim().is_empty() && (v.is_string() || v.is_number() || v.is_boolean())
+        })
+    });
+    if !ok {
+        return Err(Error::Invalid(
+            "args_match must be an object of argument → string, number or boolean".into(),
+        ));
+    }
+    Ok(Some(m))
+}
+
 /// The name a rule gets when none is given: `"<target> — <scope>"`.
 pub fn default_name(kind: &str, target: &str, scope: &str) -> String {
     let what = if kind == TARGET_CATEGORY {
@@ -211,6 +259,7 @@ mod tests {
             target_kind: kind.into(),
             target: target.into(),
             allow_irreversible: false,
+            args_match: None,
             note: None,
             created_by: "u".into(),
             created_at: "now".into(),
@@ -225,6 +274,7 @@ mod tests {
             irreversible: false,
             workspace_id: Some("ws1"),
             session_id: Some("s1"),
+            args: None,
         }
     }
 
@@ -311,5 +361,42 @@ mod tests {
         let reason = audit_reason(&r);
         assert!(reason.starts_with("auto-approved by policy '01ABC'"));
         assert!(reason.contains("workspace ws1") && reason.contains("category 'Git'"));
+    }
+
+    #[test]
+    fn a_narrowed_rule_covers_only_its_controller_and_job() {
+        let mut r = rule("n", SCOPE_GLOBAL, TARGET_TOOL, "jenkins_build");
+        r.allow_irreversible = true;
+        r.args_match = Some(serde_json::json!({"controller_id": "c1", "job": "team/app"}));
+        let mut c = call("jenkins_build", "Jenkins");
+        c.irreversible = true;
+        let same =
+            serde_json::json!({"controller_id": "c1", "job": "team/app", "parameters": {"A": "1"}});
+        let other_job = serde_json::json!({"controller_id": "c1", "job": "team/lib"});
+        let other_ctl = serde_json::json!({"controller_id": "c2", "job": "team/app"});
+        c.args = Some(&same);
+        assert!(covers(&r, &c));
+        c.args = Some(&other_job);
+        assert!(!covers(&r, &c));
+        c.args = Some(&other_ctl);
+        assert!(!covers(&r, &c));
+        // No arguments to match: never covered (fail closed).
+        c.args = None;
+        assert!(!covers(&r, &c));
+        assert!(audit_reason(&r).contains("only {"));
+        // Validation: per-tool only, scalar values; empty = none.
+        assert!(
+            validate_args_match(TARGET_CATEGORY, Some(serde_json::json!({"job": "x"}))).is_err()
+        );
+        assert!(validate_args_match(TARGET_TOOL, Some(serde_json::json!({"job": ["x"]}))).is_err());
+        assert_eq!(
+            validate_args_match(TARGET_TOOL, Some(serde_json::json!({}))).unwrap(),
+            None
+        );
+        assert!(
+            validate_args_match(TARGET_TOOL, Some(serde_json::json!({"job": "x"})))
+                .unwrap()
+                .is_some()
+        );
     }
 }

@@ -433,7 +433,9 @@ pub(crate) async fn governed_invoke(
         }
     }
 
-    let dangerous = DANGEROUS.contains(&short.as_str());
+    // A `jenkins_build` dry run sends nothing: a read, no card.
+    let dangerous = DANGEROUS.contains(&short.as_str())
+        && !otto_mcp::outward::jenkins::is_preview(&short, arguments);
     // A `kind='mcp'` token carrying an EXPLICIT write grant (`allow_writes`) has
     // already cleared this decision at issue time: someone deliberately minted a
     // read+write token for this caller. Re-prompting per call asks the same
@@ -589,7 +591,14 @@ pub(crate) async fn governed_invoke(
                 .await
         }
         None => {
-            let as_ = if !person_only_by_agent {
+            // A Jenkins action cleared the gate (a person's approval or an
+            // operator's rule): it runs as the person — the console routes
+            // refuse an agent credential, so this is an agent's only way in.
+            let as_person =
+                dangerous && otto_mcp::outward::jenkins::ACT_AS_PERSON.contains(&short.as_str());
+            let as_ = if as_person {
+                SelfCallAs::Caller(None)
+            } else if !person_only_by_agent {
                 SelfCallAs::Caller(self_call_binding(auth))
             } else if person_approved {
                 // The person who approved THIS call (single-use card, bound to
@@ -713,9 +722,14 @@ impl governance::Stages for OttoStages<'_> {
     /// the second toggle. A lookup failure resolves to None ⇒ the call stays
     /// gated (fail closed).
     async fn auto_approve(&mut self) -> bool {
-        self.auto_rule =
-            crate::mcp_auto_approve::resolve_for_call(self.ctx, self.auth, self.short, self.ws)
-                .await;
+        self.auto_rule = crate::mcp_auto_approve::resolve_for_call(
+            self.ctx,
+            self.auth,
+            self.short,
+            self.ws,
+            self.arguments,
+        )
+        .await;
         if let Some(rule) = &self.auto_rule {
             // Recorded on every terminal row below (dry-run and execution alike).
             self.audit.decision_reason = Some(otto_mcp::auto_approve::audit_reason(rule));

@@ -102,6 +102,7 @@ pub fn api_router(ctx: Arc<dyn JenkinsCtx>) -> Router {
         .merge(crate::replay::router())
         .merge(crate::diagnose::router())
         .merge(crate::inputs::router())
+        .merge(crate::agent::router())
         .with_state(ctx)
 }
 

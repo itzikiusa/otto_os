@@ -1256,6 +1256,8 @@ impl McpService {
                 irreversible: crate::outward::tool_is_irreversible(bare_tool),
                 workspace_id,
                 session_id: None,
+                // A preview has no arguments: a narrowed rule is not assumed.
+                args: None,
             };
             match auto_approve::resolve(&aa_rules, &aa_call) {
                 Some(rule) => {
@@ -2323,6 +2325,7 @@ done
                 target_kind: "tool".into(),
                 target: "delete_repo".into(),
                 allow_irreversible: false,
+                args_match: None,
                 enabled: true,
                 note: None,
                 created_by: "root".into(),

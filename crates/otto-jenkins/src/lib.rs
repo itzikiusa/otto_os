@@ -9,6 +9,7 @@
 //! `pipeline`). The `/jenkins/*` router (`http.rs`) is backed by
 //! [`JenkinsCtx`]; otto-server implements it in `modules/ctx_impls.rs`.
 pub mod actions;
+pub mod agent;
 pub mod assist;
 pub mod builds;
 pub mod catalog;

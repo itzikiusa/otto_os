@@ -104,6 +104,7 @@ fn call_for<'a>(short: &'a str) -> AutoApproveCall<'a> {
         irreversible: tool_is_irreversible(short),
         workspace_id: None,
         session_id: None,
+        args: None,
     }
 }
 
@@ -113,6 +114,8 @@ fn rule_covers_tool(rule: &McpAutoApproveRule, short: &str) -> bool {
     let mut call = call_for(short);
     call.workspace_id = rule.workspace_id.as_deref();
     call.session_id = rule.session_id.as_deref();
+    // A narrowed rule covers its tool for the calls it names.
+    call.args = rule.args_match.as_ref();
     aa::covers(rule, &call)
 }
 
@@ -122,6 +125,7 @@ fn rule_covers_tool(rule: &McpAutoApproveRule, short: &str) -> bool {
 pub(crate) fn is_active_catalog_toggle(rule: &McpAutoApproveRule) -> bool {
     rule.scope == SCOPE_GLOBAL
         && rule.target_kind == TARGET_TOOL
+        && rule.args_match.is_none()
         && rule_covers_tool(rule, &rule.target)
 }
 
@@ -159,6 +163,7 @@ pub(crate) async fn resolve_for_call(
     auth: &AuthContext,
     short: &str,
     call_ws: Option<&str>,
+    args: &Value,
 ) -> Option<McpAutoApproveRule> {
     if !tool_is_dangerous(short) {
         return None;
@@ -195,6 +200,7 @@ pub(crate) async fn resolve_for_call(
     let mut call = call_for(short);
     call.workspace_id = ws.as_deref();
     call.session_id = session;
+    call.args = Some(args);
     aa::resolve(&rules, &call).cloned()
 }
 
@@ -224,9 +230,12 @@ pub(crate) async fn sync_catalog_toggles(
     }
     let rules = r.list().await?;
     for t in next {
-        let existing = rules
-            .iter()
-            .find(|x| x.scope == SCOPE_GLOBAL && x.target_kind == TARGET_TOOL && &x.target == t);
+        let existing = rules.iter().find(|x| {
+            x.scope == SCOPE_GLOBAL
+                && x.target_kind == TARGET_TOOL
+                && x.args_match.is_none()
+                && &x.target == t
+        });
         match existing {
             Some(x) if x.enabled => {}
             Some(x) => {
@@ -252,6 +261,7 @@ pub(crate) async fn sync_catalog_toggles(
                         target_kind: TARGET_TOOL.into(),
                         target: t.clone(),
                         allow_irreversible: false,
+                        args_match: None,
                         note: None,
                         created_by: user.id.clone(),
                     })
@@ -294,6 +304,10 @@ pub struct CreateAutoApproveReq {
     pub target: String,
     #[serde(default)]
     pub allow_irreversible: bool,
+    /// Narrow a per-tool rule to calls carrying these argument values
+    /// (e.g. `{"controller_id": …, "job": …}`).
+    #[serde(default)]
+    pub args_match: Option<Value>,
     #[serde(default)]
     pub note: Option<String>,
 }
@@ -350,7 +364,49 @@ async fn rule_view(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Value {
     }
     v["irreversible"] =
         json!(rule.target_kind == TARGET_TOOL && tool_is_irreversible(&rule.target));
+    if let Some(prod) = includes_production(ctx, rule).await {
+        v["includes_production"] = json!(prod);
+    }
     v
+}
+
+/// For a rule on a Jenkins action: can it auto-approve a production target?
+/// Yes unless narrowed to a controller that is not tagged `prod` and whose
+/// production pattern cannot match (empty; or, for `jenkins_build` narrowed
+/// to a job, the job's name has none of its words — an input step's own
+/// message and stage are only known when it waits). `None` = not Jenkins.
+async fn includes_production(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Option<bool> {
+    if rule.target_kind != TARGET_TOOL
+        || !otto_mcp::outward::jenkins::ACT_AS_PERSON.contains(&rule.target.as_str())
+    {
+        return None;
+    }
+    let arg = |k: &str| {
+        rule.args_match
+            .as_ref()?
+            .get(k)?
+            .as_str()
+            .map(str::to_string)
+    };
+    let Some(id) = arg("controller_id") else {
+        return Some(true);
+    };
+    let Ok(c) = otto_jenkins::controllers::get(&ctx.pool, &id).await else {
+        return Some(true);
+    };
+    if c.environment == otto_core::domain::Environment::Prod {
+        return Some(true);
+    }
+    let pattern = c.prod_pattern.trim();
+    Some(
+        !pattern.is_empty()
+            && match (rule.target.as_str(), arg("job")) {
+                ("jenkins_build", Some(job)) => {
+                    otto_jenkins::inputs::matches_pattern(pattern, &job)
+                }
+                _ => true,
+            },
+    )
 }
 
 /// `GET /mcp/auto-approve` — every rule (with display labels) + the catalog a
@@ -398,6 +454,8 @@ pub async fn create_rule(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
+    let args_match = aa::validate_args_match(req.target_kind.as_str(), req.args_match.clone())
+        .map_err(ApiError)?;
     let workspace_id = nonempty(&req.workspace_id);
     let session_id = nonempty(&req.session_id);
     match req.scope.as_str() {
@@ -453,6 +511,7 @@ pub async fn create_rule(
             target_kind: req.target_kind.clone(),
             target,
             allow_irreversible,
+            args_match,
             note: nonempty(&req.note),
             created_by: user.id.clone(),
         })
@@ -619,6 +678,7 @@ mod tests {
             target_kind: kind.into(),
             target: target.into(),
             allow_irreversible,
+            args_match: None,
             note: None,
             created_by: "u".into(),
             created_at: "now".into(),
