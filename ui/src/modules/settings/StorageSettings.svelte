@@ -402,7 +402,7 @@
   @media (pointer: coarse) {
     .cat-row,
     .controls select,
-    .controls .btn {
+    .controls :global(.btn) {
       min-block-size: 44px;
     }
   }
