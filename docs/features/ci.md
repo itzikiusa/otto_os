@@ -69,12 +69,9 @@ instead of on the kept build.
   Running / Aborted**, and one row per build with a tick per stage, so where
   each build stopped shows at a glance; **Load older builds** pages on. A stage graph or test report Jenkins
   fails to answer shows its own one-line error; the rest of the page stays.
-  Artefacts download whatever their size (streamed through the daemon). The log is the
-  **whole log** or **this stage** (named with its parent, "OS=linux ›
-  Build"; with Stage View only there is no stage switch and the page says
-  why); a failed build lands on its failing stage — the innermost failing
-  branch, not its parent — and the log follows its end while you are at the
-  bottom. While a build runs, a refresh Jenkins fails to answer keeps the
+  Artefacts download whatever their size (streamed through the daemon). The log
+  is described in [The build log](#the-build-log); picking a stage in the graph
+  opens that stage in it. While a build runs, a refresh Jenkins fails to answer keeps the
   page as it was with **Reconnecting…** and tries again, slower each time
   (up to 30 s). A parameter kind Otto cannot fill (File, Credentials,
   plugin kinds) shows read-only in the Build form and Jenkins uses its
@@ -85,13 +82,9 @@ instead of on the kept build.
   user may build the job (Jenkins draws its Build link for it). Rebuild is
   Jenkins' own (`replay/rebuild`): the same script and parameters, passwords
   included. The API refuses all three for an agent session's credential.
-- **Load.** One log poller per build in a window, every 1 s while the page
-  is visible and 5 s while hidden, stopping when Jenkins says the log is
-  complete; the pane keeps the last 2,000 lines (plus what is on screen) and
-  says how many earlier lines it let go, with **Open the full log in
-  Jenkins**. A long log opens at its last 1 MiB ("Earlier lines are not kept
-  here"), so a log of any size opens without reading it whole. A running build's header and stages are re-read every 3 s (5 s
-  hidden); the strip every 15 s while visible.
+- **Load.** A running build's header and stages are re-read every 3 s (5 s
+  hidden); the strip every 15 s while visible. The log reads itself (see
+  [The build log](#the-build-log)).
 - **Kept state.** Per connection and per window, in memory and on disk
   (entries older than 30 days are dropped; sign-out clears them): the job,
   build, stage and tab, the filter, folded groups and open folders, the

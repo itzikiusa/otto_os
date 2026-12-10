@@ -120,20 +120,6 @@
   let factsOpen = $state(false);
   const folded = $derived(viewport.isPhone && !factsOpen);
   const graphView = $derived(view.stages.source === 'graph_view');
-  /** "OS=linux › Build": the selected stage and its parent (a matrix cell's
-   *  stages share names); the whole path is the button's title. */
-  const stagePath = $derived.by(() => {
-    const path = (list: JenkinsStage[], id: string): string[] | null => {
-      for (const s of list) {
-        if (s.id === id) return [s.name];
-        const sub = path(s.children, id);
-        if (sub) return [s.name, ...sub];
-      }
-      return null;
-    };
-    return stage ? (path(view.stages.stages, stage.id) ?? [stage.name]).join(' › ') : '';
-  });
-  const stageShort = $derived(stagePath.split(' › ').slice(-2).join(' › '));
   const shownParams = $derived(d.parameters.map((p) => `${p.name}=${p.secret ? '••• (set)' : String(p.value ?? '')}`));
 
   function pickStage(s: JenkinsStage): void {
@@ -276,24 +262,6 @@
 
   <div class="panel" role="tabpanel" id="jk-build-panel-{tab}" aria-labelledby="jk-build-tab-{tab}">
     {#if tab === 'log'}
-      {#if graphView}
-        <div class="log-bar">
-          <div class="segmented" role="group" aria-label="Log">
-            <button type="button" class:active={!stage} aria-pressed={!stage} onclick={() => onstage(null)} data-testid="jk-log-whole">Whole log</button>
-            <button
-              type="button"
-              class:active={!!stage}
-              aria-pressed={!!stage}
-              title={stage ? stagePath : 'Pick a stage in the graph'}
-              onclick={() => { const first = view.stages.stages[0]; if (first) onstage(first); }}
-              data-testid="jk-log-stage"
-              class="stage-btn"
-            >{stage ? `This stage: ${stageShort}` : 'This stage'}</button>
-          </div>
-        </div>
-      {:else if view.stages.source === 'stage_view'}
-        <p class="notice" data-testid="jk-log-whole-only">The whole log: a stage’s own log needs the Pipeline Graph View plugin on this controller.</p>
-      {/if}
       {#key `${controller}|${job}|${d.number}`}
         <BuildLog {controller} {job} number={d.number} {stage} {refresh} consoleUrl="{buildUrl}console" />
       {/key}
@@ -464,24 +432,6 @@
     flex-direction: column;
     flex: 1;
     min-height: 0;
-  }
-  .log-bar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 16px;
-  }
-  .log-bar .segmented {
-    min-width: 0;
-    max-width: 100%;
-  }
-  .log-bar .segmented button {
-    white-space: nowrap;
-  }
-  .stage-btn {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
   .scroll {
     flex: 1;
