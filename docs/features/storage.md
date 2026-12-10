@@ -80,7 +80,8 @@ retention changes as `storage.retention`.
 ## For developers: adding a category
 
 Categories are one registry, `CATEGORIES` in
-`crates/otto-server/src/storage/mod.rs`. A cache in a folder of the data dir
+`crates/otto-storage/src/lib.rs` (the `/admin/storage*` handlers are
+`crates/otto-server/src/storage.rs`; the host glue is `StorageCtx`). A cache in a folder of the data dir
 needs one entry:
 
 ```rust

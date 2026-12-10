@@ -229,19 +229,47 @@ fn partition_selection_keeps_to_the_category_and_quotes_the_drop() {
     );
 }
 
-async fn ctx_at(dir: &Path) -> crate::state::ServerCtx {
-    let pool = otto_state::db::open(&dir.join("otto.db")).await.unwrap();
-    crate::state::ServerCtx::for_tests(&pool, dir.to_path_buf()).await
+struct Ctx {
+    pool: DbPool,
+    dir: std::path::PathBuf,
 }
 
-async fn exec(ctx: &crate::state::ServerCtx, sql: &str) {
+impl StorageCtx for Ctx {
+    fn pool(&self) -> &DbPool {
+        &self.pool
+    }
+    fn data_dir(&self) -> &Path {
+        &self.dir
+    }
+    fn clickhouse(&self) -> Option<Arc<ClickHouse>> {
+        None
+    }
+    fn audit(&self, entry: NewAuditEntry) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            otto_state::AuditRepo::new(self.pool.clone())
+                .insert(entry)
+                .await
+                .unwrap();
+        })
+    }
+}
+
+async fn ctx_at(dir: &Path) -> Ctx {
+    let pool = otto_state::db::open(&dir.join("otto.db")).await.unwrap();
+    Ctx {
+        pool,
+        dir: dir.to_path_buf(),
+    }
+}
+
+async fn exec(ctx: &Ctx, sql: &str) {
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(&ctx.pool)
         .await
         .unwrap();
 }
 
-async fn flow_run(ctx: &crate::state::ServerCtx, id: &str, status: &str, days: i64) {
+async fn flow_run(ctx: &Ctx, id: &str, status: &str, days: i64) {
     let t = otto_state::convert::fmt(Utc::now() - chrono::Duration::days(days));
     exec(
         ctx,
@@ -366,7 +394,7 @@ async fn automatic_retention_is_off_until_switched_on_and_then_cleans_only_that_
     put(&d.join("tmp/old-download.zip"), "zip", 40);
     put(&d.join("logs/old.log"), "log", 40);
     // Default: no setting, nothing is deleted.
-    routes::run_retention(&ctx).await;
+    run_retention(&ctx).await;
     assert!(d.join("tmp/old-download.zip").exists() && d.join("logs/old.log").exists());
 
     otto_state::SettingsRepo::new(ctx.pool.clone())
@@ -376,7 +404,7 @@ async fn automatic_retention_is_off_until_switched_on_and_then_cleans_only_that_
         )
         .await
         .unwrap();
-    routes::run_retention(&ctx).await;
+    run_retention(&ctx).await;
     assert!(
         !d.join("tmp/old-download.zip").exists(),
         "caches: switched on"

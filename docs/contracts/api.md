@@ -3721,7 +3721,7 @@ Asked by the update dialog before "Restart to update" (and usable by any restart
   table) and `system.parts` (ClickHouse, waking a parked store once without
   keeping it awake) off the async runtime; the result is cached until a
   refresh or a clean-up. Nothing measures at start-up or for another page.
-- **Categories** come from one registry (`crates/otto-server/src/storage/mod.rs`,
+- **Categories** come from one registry (`crates/otto-storage/src/lib.rs`,
   `CATEGORIES`): `database` (reviews, flows, run history, self-improvement,
   vault index, memories, activity trail, audit & event logs, other tables),
   `usage` (usage history, Kubernetes monitoring, telemetry, usage store files)
