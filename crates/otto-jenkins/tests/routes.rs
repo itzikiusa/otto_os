@@ -44,6 +44,8 @@ pub(crate) struct Ctx {
     secrets: Arc<dyn SecretStore>,
     /// The log cache, in a temp dir per test.
     logs: Arc<tempfile::TempDir>,
+    /// Save to Downloads writes here.
+    downloads: Arc<tempfile::TempDir>,
 }
 
 impl JenkinsCtx for Ctx {
@@ -58,6 +60,9 @@ impl JenkinsCtx for Ctx {
     }
     fn log_cache_root(&self) -> Option<std::path::PathBuf> {
         Some(self.logs.path().to_path_buf())
+    }
+    fn downloads_dir(&self) -> Option<std::path::PathBuf> {
+        Some(self.downloads.path().to_path_buf())
     }
 }
 
@@ -130,6 +135,7 @@ pub(crate) async fn otto(jenkins: u16) -> (String, String, Ctx) {
         pool,
         secrets: Arc::new(MemSecrets::default()),
         logs: Arc::new(tempfile::tempdir().unwrap()),
+        downloads: Arc::new(tempfile::tempdir().unwrap()),
     };
     let c = controllers::create(
         &ctx,
@@ -729,4 +735,120 @@ async fn log_reads_refuse_unknown_blocks_and_kinds() {
         reqwest::get(q("search", "&q=")).await.unwrap().status(),
         400
     );
+}
+
+/// Save to Downloads (the desktop app's download): a multi-megabyte log is
+/// written into the Downloads folder under the download's name, byte for
+/// byte what GET …/log/download serves; a second save never overwrites; a
+/// stage and an artefact keep their names (an artefact never as a dotfile).
+#[tokio::test]
+async fn save_writes_the_download_into_the_downloads_folder() {
+    let mut lines: Vec<String> = FAILED.iter().map(|l| l.to_string()).collect();
+    let filler: Vec<String> = (0..60_000)
+        .map(|i| format!("build step {i} wrote some output to the console"))
+        .collect();
+    lines.splice(6..6, filler);
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let text = console(&refs);
+    assert!(text.len() > 4 * 1024 * 1024, "{}", text.len());
+    let size = text.len() as u64;
+    let raw = text.clone();
+    let jenkins = fake(move |line| {
+        if line.starts_with("GET /job/team/job/app/7/logText/progressiveText?start=0 ") {
+            progressive(0, &text, size, false)
+        } else if line.starts_with("GET /job/team/job/app/7/consoleText ") {
+            http("200 OK", "", raw.as_bytes())
+        } else if line.starts_with("GET /job/team/job/app/7/artifact/out/.env ") {
+            http("200 OK", "", b"artefact")
+        } else {
+            http("404 Not Found", "", b"")
+        }
+    })
+    .await;
+    let (base, id, ctx) = otto(jenkins.port).await;
+    let web = reqwest::Client::new();
+    let q = |route: &str, extra: &str| {
+        format!("{base}/jenkins/controllers/{id}/{route}?job=team/app&number=7{extra}")
+    };
+    let save = |url: String| {
+        let web = web.clone();
+        async move {
+            let r = web.post(&url).send().await.unwrap();
+            let status = r.status();
+            let v: Value = r.json().await.unwrap();
+            assert!(status.is_success(), "{url}: {status} {v}");
+            v
+        }
+    };
+    let dl = ctx.downloads.path();
+
+    // Not cached yet: straight from Jenkins' consoleText.
+    let v = save(q("log/download/save", "")).await;
+    assert_eq!(v["path"], dl.join("app-7.log").to_string_lossy().as_ref());
+    assert_eq!(v["bytes"], size);
+    std::fs::remove_file(dl.join("app-7.log")).unwrap();
+
+    // Cached: the cleaned log, as GET …/log/download serves it.
+    assert_eq!(get_json(q("log/outline", "")).await["complete"], true);
+    let served = reqwest::get(q("log/download", ""))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let v = save(q("log/download/save", "")).await;
+    assert_eq!(v["path"], dl.join("app-7.log").to_string_lossy().as_ref());
+    assert_eq!(v["bytes"], served.len());
+    assert_eq!(std::fs::read(dl.join("app-7.log")).unwrap(), served);
+
+    let v = save(q("log/download/save", "")).await;
+    assert_eq!(
+        v["path"],
+        dl.join("app-7 (1).log").to_string_lossy().as_ref()
+    );
+    assert_eq!(std::fs::read(dl.join("app-7.log")).unwrap(), served, "kept");
+
+    let v = save(q("log/download/save", "&stage=1")).await;
+    assert_eq!(
+        v["path"],
+        dl.join("app-7-Build.log").to_string_lossy().as_ref()
+    );
+    let stage = std::fs::read_to_string(dl.join("app-7-Build.log")).unwrap();
+    assert!(stage.contains("build step 59999 wrote"));
+    assert!(!stage.contains("cart total is wrong"));
+
+    let v = save(q("artifact/save", "&path=out/.env")).await;
+    assert_eq!(v["path"], dl.join("_env").to_string_lossy().as_ref());
+    assert_eq!(std::fs::read(dl.join("_env")).unwrap(), b"artefact");
+}
+
+/// Save to Downloads writes on the daemon host: an agent session's
+/// credential is refused before anything is read or written.
+#[tokio::test]
+async fn an_agent_credential_cannot_save_to_downloads() {
+    let jenkins = fake(|_| http("200 OK", "", b"x")).await;
+    let (base, id, ctx) = otto(jenkins.port).await;
+    let web = reqwest::Client::new();
+    for route in ["log/download/save", "artifact/save"] {
+        let r = web
+            .post(format!(
+                "{base}/jenkins/controllers/{id}/{route}?job=team/app&number=7&path=out/a.bin"
+            ))
+            .header("x-agent", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{route}");
+        let v: Value = r.json().await.unwrap();
+        assert!(
+            v["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(otto_jenkins::save::AGENT_REFUSED),
+            "{route}: {v}"
+        );
+    }
+    assert!(jenkins.seen.lock().unwrap().is_empty());
+    let mut left = tokio::fs::read_dir(ctx.downloads.path()).await.unwrap();
+    assert!(left.next_entry().await.unwrap().is_none());
 }

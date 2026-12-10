@@ -196,6 +196,14 @@ at most). Code: `ui/src/modules/ci/jenkins/BuildLog.svelte` and
   the daemon) and ⋯ (wrap lines, show pipeline steps, timestamps, jump to the
   first error, jump to the end, open in Jenkins). ⌘F inside the log focuses
   its find field.
+- **Where a download goes** (the log, and artefacts alike). In the desktop
+  app the daemon writes the file straight into `~/Downloads`
+  (`POST …/log/download/save`, `POST …/artifact/save`) and Finder shows
+  it: nothing passes through the page, whatever its size; an existing file
+  is never overwritten (`app-7 (1).log`); Cancel removes the part written.
+  In a browser with a save picker (Chrome, Edge) it streams to the file you
+  pick. Elsewhere (Safari, Firefox, a phone) the page still collects it and
+  stops at 128 MB: open the build in Jenkins for a bigger file.
 - **Where it opens.** Where you left it; else a failed build at its first
   error (its stage and block opened); else the stage picked in the stage
   graph; else a running build follows its end.
