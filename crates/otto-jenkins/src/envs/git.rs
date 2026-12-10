@@ -27,8 +27,9 @@ const LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Commits a compare lists at most per direction.
 pub const MAX_COMMITS: usize = 100;
 
-/// One writer in the cache at a time: fetches and [`clear_cache`].
-static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// One writer in the cache at a time: fetches, [`clear_cache`] and
+/// Settings → Storage's clean-up.
+pub static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Reads one repository through the cache under `root`.
 pub struct Reader {

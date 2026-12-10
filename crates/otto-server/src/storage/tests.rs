@@ -382,4 +382,32 @@ async fn automatic_retention_is_off_until_switched_on_and_then_cleans_only_that_
         "caches: switched on"
     );
     assert!(d.join("logs/old.log").exists(), "logs: 0 = off");
+    let audited: Vec<String> =
+        sqlx::query_scalar("SELECT target FROM audit_log WHERE action = 'storage.clean'")
+            .fetch_all(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(audited, ["caches"], "an automatic clean-up is audited");
+}
+
+#[tokio::test]
+async fn cleaning_build_logs_forgets_the_builds_held_in_memory() {
+    use otto_jenkins::joblog::cache;
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = ctx_at(tmp.path()).await;
+    let root = tmp.path().join(cache::DIR);
+    let held = cache::entry(&root, "ctl", "shop/main", 7).await.unwrap();
+    let log = held.lock().await.log.clone();
+    age(&log, 40);
+    age(log.parent().unwrap(), 40);
+    let r = clean(&ctx, category("ci-logs").unwrap(), 30, true)
+        .await
+        .unwrap();
+    assert_eq!(r.items.len(), 1, "{:?}", r.items);
+    assert!(!log.exists());
+    // The next read starts over (a new, empty file) instead of the kept
+    // entry pointing at the removed one.
+    let again = cache::entry(&root, "ctl", "shop/main", 7).await.unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&held, &again));
+    assert!(log.exists());
 }
