@@ -51,6 +51,7 @@ export * from './types/sessions';
 export * from './types/simulators';
 export * from './types/skills-context';
 export * from './types/skills-eval';
+export * from './types/storage';
 export * from './types/telemetry';
 export * from './types/thread-flows';
 export * from './types/transcript';

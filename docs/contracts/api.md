@@ -3677,6 +3677,52 @@ Asked by the update dialog before "Restart to update" (and usable by any restart
   pins the WAL, so the writer is never parked for the full 5 s). The writer
   sets `journal_size_limit = 64 MiB`.
 
+## Storage (Settings → Storage)
+
+| Method & path | Auth | Request | Response |
+|---|---|---|---|
+| GET /admin/storage | root | `?refresh=true` re-measures | `StorageReport {computed_at, data_dir_bytes, db_file_bytes, db_free_bytes, usage_store_bytes, usage_store_note: string\|null, categories: StorageCategory[]}`; `StorageCategory` = `{id, label, group: "database"\|"usage"\|"files", hint, bytes, parts: {label, bytes}[] (largest first, ≤ 12), cleanable, retention_days (0 = off)}` |
+| POST /admin/storage/{id}/clean | root; deleting needs a person's own credential | `{older_than_days: 1..3650, dry_run?: bool, confirm?: bool}` — `dry_run: true` is the preview; otherwise `confirm: true` is required | `StorageCleanReport {category, older_than_days, applied, items: {kind: "rows"\|"partition"\|"folder"\|"file", what, count, bytes}[], total_bytes, compaction: "reclaimed"\|"next_restart"\|null}` · 400 size-only category / window out of range / no `confirm` · 404 unknown id · 409 a clean-up already runs (or the usage store is not running) |
+| PUT /admin/storage/{id}/retention | root, a person's own credential | `{days: 0 \| 1..3650}` (0 = off) | `{id, days}` · 400 size-only category |
+
+- **Measured on demand only.** The first `GET` (or `?refresh=true`) walks the
+  data dir and reads `dbstat` (otto.db, per table, indexes counted with their
+  table) and `system.parts` (ClickHouse, waking a parked store once without
+  keeping it awake) off the async runtime; the result is cached until a
+  refresh or a clean-up. Nothing measures at start-up or for another page.
+- **Categories** come from one registry (`crates/otto-server/src/storage/mod.rs`,
+  `CATEGORIES`): `database` (reviews, flows, run history, self-improvement,
+  vault index, memories, activity trail, audit & event logs, other tables),
+  `usage` (usage history, Kubernetes monitoring, telemetry, usage store files)
+  and `files` (database snapshots, caches, logs, toolchains & SDKs, tools &
+  binaries, design assets, provider accounts, updates, other files). Every
+  table and data-dir entry is counted once; what no category claims lands in
+  the store's "other" category.
+- **Clean-ups** (`cleanable`), each "older than N days"; the preview and the
+  delete run the same selection:
+  - `reviews`: finished (`done`/`error`/`cancelled`) reviews created before
+    the cutoff lose their retry artifacts (`review_agent_prompts`,
+    `review_diffs`, `review_run_context`); those no finding points at (first
+    seen, last seen, current) are deleted with their comments and proof packs.
+    Running reviews and findings are never touched.
+  - `flows`: `completed`/`failed`/`cancelled` runs finished before the cutoff
+    whose worktree folder is already gone, with every child row and their
+    evidence folder.
+  - `usage`, `k8s-monitoring`, `telemetry`: whole ClickHouse partitions whose
+    newest row is older than the window (`ALTER TABLE … DROP PARTITION ID`).
+    The daily usage totals are not part of `usage`.
+  - `backups`, `caches`, `logs`: entries of the category's folders (or its
+    files) with nothing inside modified within the window. Symlinks are
+    removed as links, never followed.
+  Rows deleted from otto.db are given back through the existing compaction:
+  `reclaimed` (incremental vacuum now, the file was compacted before) or
+  `next_restart` (the offline compaction is scheduled; see Database
+  maintenance). Audited as `storage.clean`.
+- **Automatic retention** per cleanable category: setting `storage_retention`
+  = `{"<id>": days}`, absent (off) for every category by default. The hourly
+  data-retention pass runs the same clean-up for each switched-on category.
+  Audited as `storage.retention`.
+
 ## Secret storage
 
 | Method & path | Auth | Request | Response |
