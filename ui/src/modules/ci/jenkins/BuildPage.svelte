@@ -166,7 +166,7 @@
         ? pickerBuilds(recent, pickFilter).map((b) => ({ label: buildLabel(b), hint: buildHint(b, (ms) => rel(ms, { compact: true })), checked: b.number === d.number, action: () => (b.number !== d.number ? onpick(b.number) : undefined) }))
         : (builds.some((b) => b.number === d.number) ? builds : [d, ...builds]).map((b) => ({ label: `#${b.number} · ${buildStatus(b).label}`, checked: b.number === d.number, action: () => (b.number !== d.number ? onpick(b.number) : undefined) }));
       const tail = shownExtras.some((t) => t.id === 'history') ? [{ separator: true, pinned: true }, { label: 'Open full history', icon: 'clock', pinned: true, action: () => setTab('history') }] : [];
-      ctxMenu.showAt(anchor, [...head, { separator: true, pinned: true }, ...(rows.length ? rows : [{ label: 'No builds match', disabled: true }]), ...tail], { filter: rows.length > 8, filterPlaceholder: 'Find a build' });
+      ctxMenu.showAt(anchor, [...head, { separator: true, pinned: true }, ...(rows.length ? rows : [{ label: 'No builds match', disabled: true }]), ...tail], { filter: rows.length > 8, filterPlaceholder: 'Find a build', wide: true });
     };
     show();
   }

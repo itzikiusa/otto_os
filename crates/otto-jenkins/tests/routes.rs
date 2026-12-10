@@ -214,6 +214,51 @@ async fn an_agent_credential_cannot_build_abort_rebuild_or_replay() {
     );
 }
 
+/// Abort on a build that already finished says so plainly (409) and sends
+/// no stop; a running build is stopped.
+#[tokio::test]
+async fn aborting_a_finished_build_says_nothing_was_aborted() {
+    let jenkins = fake(|line| {
+        if line.contains("/7/api/json") {
+            http("200 OK", "", br#"{"building":false,"result":"SUCCESS"}"#)
+        } else if line.contains("/8/api/json") {
+            http("200 OK", "", br#"{"building":true,"result":null}"#)
+        } else {
+            http("200 OK", "", b"{}")
+        }
+    })
+    .await;
+    let (base, id, _) = otto(jenkins.port).await;
+    let web = reqwest::Client::new();
+    let abort = |n: u64| {
+        web.post(format!("{base}/jenkins/controllers/{id}/abort"))
+            .json(&json!({"job": "team/app", "number": n, "confirm_name": "team/app"}))
+            .send()
+    };
+    let r = abort(7).await.unwrap();
+    assert_eq!(r.status(), 409);
+    let v: Value = r.json().await.unwrap();
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("team/app #7 already finished (SUCCESS): nothing was aborted."),
+        "{v}"
+    );
+    let stops = || {
+        jenkins
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("/stop"))
+            .count()
+    };
+    assert_eq!(stops(), 0);
+    assert_eq!(abort(8).await.unwrap().status(), 204);
+    assert_eq!(stops(), 1);
+}
+
 /// B1: the stored token belongs to its address. Moving the controller to
 /// another origin without a token is refused and changes nothing; the same
 /// origin (another path) keeps it; a new origin with a new token is fine.

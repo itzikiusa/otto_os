@@ -575,7 +575,7 @@
   );
 
   function more(): MenuItem[] {
-    const items: MenuItem[] = [];
+    const items: MenuItem[] = viewport.isPhone && mayBuild && job && !isContainer(job) ? [{ label: jobView?.parameters.length ? 'Build…' : 'Build', icon: 'play', action: startBuild }] : []; // phone: the header is ⋯ only
     if (selected && buildStore.view && mayBuild) {
       if (buildStore.view.detail.building) items.push({ label: `Abort #${buildStore.view.detail.number}…`, icon: 'stop', danger: true, action: () => void abort() });
       if (job?.kind === 'pipeline') items.push({ label: `Rebuild #${buildStore.view.detail.number}…`, icon: 'refresh', action: () => void rebuild() });
@@ -613,7 +613,7 @@
       {#if !viewport.navDrawer}{@render switcher?.()}{/if}
       <EnvBadge env={ctrl.environment} />
     {/snippet}
-    {#snippet actions()}{#if !(viewport.isPhone && inputs.pending.length)}{@render primaryAction()}{/if}{/snippet}
+    {#snippet actions()}{#if !viewport.isPhone}{@render primaryAction()}{/if}{/snippet}
   </PageHeader>
 
   <PageBody fill padded={false}>
@@ -627,7 +627,7 @@
             {pane}
             tree={treeStore}
             status={statusStore}
-            {selected}
+            {selected} selectedNumber={buildStore.number}
             isCurrent={isCtrl(ctrl.id)}
             onopen={(full, n) => {
               phoneOpen = true;

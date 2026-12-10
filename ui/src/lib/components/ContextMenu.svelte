@@ -549,6 +549,7 @@
     class="ctx-menu glass-raised"
     class:ctx-ready={ready}
     class:ctx-filterable={ctxMenu.filter}
+    class:ctx-wide={ctxMenu.wide}
     style="left:{cx}px;top:{cy}px;max-height:{maxH}px;--ctx-max-width:{maxW}px"
     role="menu"
     aria-label="Context menu"
@@ -764,6 +765,7 @@
   @media (pointer: coarse), (max-width: 1024px) {
     .ctx-menu { background: var(--surface); backdrop-filter: none; -webkit-backdrop-filter: none; max-inline-size: min(300px, var(--ctx-max-width)); }
   }
+  .ctx-menu.ctx-wide { max-inline-size: min(360px, var(--ctx-max-width)); }
   @media (pointer: coarse) {
     .ctx-keys { display: none; }
     .ctx-item { min-height: 40px; padding-block: 6px; padding-inline: 10px 12px; }

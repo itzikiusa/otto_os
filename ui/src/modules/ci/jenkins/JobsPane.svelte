@@ -22,6 +22,8 @@
     tree: JenkinsTreeStore;
     status: JenkinsStatusStore;
     selected: string | null;
+    /** The build on screen (a Waiting row of another build of the job is not it). */
+    selectedNumber?: number | null;
     isCurrent: () => boolean;
     /** Open a job (and that build, else its newest). */
     onopen: (job: string, number?: number) => void;
@@ -33,7 +35,7 @@
     onscan?: (job: string) => void;
     jobUrl: (job: string) => string;
   }
-  let { controller, pane, tree, status, selected, isCurrent, onopen, onretrytree, onrefresh, onfind, onstrip, onscan, jobUrl }: Props = $props();
+  let { controller, pane, tree, status, selected, selectedNumber = null, isCurrent, onopen, onretrytree, onrefresh, onfind, onstrip, onscan, jobUrl }: Props = $props();
 
   function rowmenu(j: JenkinsJobExt): MenuItem[] {
     const items: MenuItem[] = [];
@@ -104,6 +106,7 @@
     open={tree.open}
     filter={pane.filter}
     {selected}
+    {selectedNumber}
     treeError={tree.error}
     folderLoading={tree.folderLoading}
     folderErrors={tree.folderErrors}

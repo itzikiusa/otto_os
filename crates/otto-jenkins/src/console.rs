@@ -861,6 +861,13 @@ async fn abort(
 ) -> ApiResult<axum::http::StatusCode> {
     let (ctl, c) = open(ctx.as_ref(), &id).await?;
     check_confirm(&ctl, &req.job, "abort", req.confirm_name.as_deref())?;
+    // A stop on a finished build does nothing: say so instead of "ok".
+    if let Some(result) = actions::finished(&c, &req.job, req.number).await? {
+        return Err(ApiErr(otto_core::Error::Conflict(format!(
+            "{} #{} already finished ({result}): nothing was aborted.",
+            req.job, req.number
+        ))));
+    }
     actions::abort(&c, &req.job, req.number).await?;
     audit(
         ctx.as_ref(),

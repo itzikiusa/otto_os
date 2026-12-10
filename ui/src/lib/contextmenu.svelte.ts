@@ -44,6 +44,8 @@ export interface MenuOptions {
   /** Max non-pinned items shown at once (0 = unlimited). The rest collapse
    *  into a "+N more" hint until the query narrows the list. */
   maxVisible?: number;
+  /** A wider menu (to 360 px) for rows whose words must all show. */
+  wide?: boolean;
 }
 
 export interface AnchorOptions extends MenuOptions {
@@ -78,6 +80,7 @@ class ContextMenuStore {
   filter = $state(false);
   filterPlaceholder = $state('Filter…');
   maxVisible = $state(0);
+  wide = $state(false);
   query = $state('');
   /** Bumped on every open, so a menu re-opened in the same tick (a ⋯ row
    *  whose action opens another menu) is re-measured and re-focused. */
@@ -132,6 +135,7 @@ class ContextMenuStore {
     this.filter = opts?.filter ?? false;
     this.filterPlaceholder = opts?.filterPlaceholder ?? 'Filter…';
     this.maxVisible = opts?.maxVisible ?? 0;
+    this.wide = opts?.wide ?? false;
     this.query = '';
   }
 

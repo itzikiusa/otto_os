@@ -542,8 +542,9 @@ pub async fn create_rule(
             ))))
         }
     }
-    let name =
-        nonempty(&req.name).unwrap_or_else(|| default_name(&req.target_kind, &target, &req.scope));
+    let name = nonempty(&req.name).unwrap_or_else(|| {
+        default_name(&req.target_kind, &target, &req.scope, args_match.as_ref())
+    });
     let rule = repo(&ctx)
         .create(NewAutoApproveRule {
             name,
