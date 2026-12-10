@@ -1155,6 +1155,11 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/ide/environments/bridge-test"
                     | "/ide/environments/python-venv"
                     | "/ide/deps/action"
+                    // Go Optimization builds the project and runs its tests.
+                    | "/ide/go-opt/escape"
+                    | "/ide/go-opt/structs"
+                    | "/ide/go-opt/profiles/capture"
+                    | "/ide/go-opt/profiles/delete"
                     | "/ide/runs"
                     | "/ide/debug/sessions"
                     | "/ide/spring/devtools-restart"

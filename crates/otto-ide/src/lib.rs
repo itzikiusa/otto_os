@@ -16,6 +16,7 @@ pub mod environments;
 pub mod fs_watch;
 pub mod go_build_cache;
 pub mod go_build_tags;
+pub mod go_opt;
 pub mod gutter;
 pub mod http;
 pub mod java_workspace;
