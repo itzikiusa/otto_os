@@ -513,8 +513,6 @@ pub(crate) async fn governed_invoke(
         .auto_rule
         .as_ref()
         .map(crate::mcp_auto_approve::envelope_ref);
-    // A person approved THIS call.
-    let person_approved = decision == governance::Decision::Approved;
     // Armed until a finalize below runs: a call dropped mid-flight (the
     // client cancelled or timed out on `/mcp/http`, the bridge gave up) used
     // to leave its row `allowed`, `ok=0`, with no error, forever.
@@ -584,48 +582,16 @@ pub(crate) async fn governed_invoke(
             }
         });
     }
-    let result = match directory_kind(&short) {
-        // Cross-workspace list tools: the `agent_refs` directory (as the
-        // caller, pin applied), not a single-workspace route.
-        Some(kind) => {
-            let ws = arguments
-                .get("workspace_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            crate::agent_refs::directory_json(ctx, auth, kind, ws, session_ws.as_deref().or(ws))
-                .await
-        }
-        None => {
-            // A tool whose route refuses an agent credential
-            // (`GOVERNED_AS_PERSON`) runs as the person once a person or
-            // their auto-approve rule approved THIS call; ungoverned, it
-            // keeps the agent binding and the route refuses it.
-            let as_person = GOVERNED_AS_PERSON.contains(&short.as_str())
-                && matches!(
-                    decision,
-                    governance::Decision::Approved | governance::Decision::AutoApproved
-                );
-            let as_ = if as_person && !person_only_by_agent {
-                SelfCallAs::Caller(None)
-            } else if !person_only_by_agent {
-                SelfCallAs::Caller(self_call_binding(auth))
-            } else if person_approved {
-                // The person who approved THIS call (single-use card, bound to
-                // the args hash and the requesting session) decided it.
-                SelfCallAs::Caller(None)
-            } else {
-                SelfCallAs::Refused
-            };
-            match as_ {
-                SelfCallAs::Caller(binding) => {
-                    execute_otto_tool(ctx, user, &short, arguments, binding).await
-                }
-                SelfCallAs::Refused => Err(Error::Forbidden(format!(
-                    "{short} needs a person's approval when an agent calls it"
-                ))),
-            }
-        }
-    };
+    let result = execute_decided(
+        ctx,
+        auth,
+        &short,
+        arguments,
+        decision,
+        person_only_by_agent,
+        session_ws.as_deref(),
+    )
+    .await;
     let latency = started.elapsed().as_millis() as i64;
     match result {
         Ok(value) => {
@@ -659,6 +625,58 @@ pub(crate) async fn governed_invoke(
             }
             Ok(env)
         }
+    }
+}
+
+/// Run a call the governance stages let through: a cross-workspace list tool
+/// reads the `agent_refs` directory; any other tool is the self-call, as
+/// the caller or — when a person (or their auto-approve rule) decided THIS
+/// call — as the person.
+async fn execute_decided(
+    ctx: &ServerCtx,
+    auth: &AuthContext,
+    short: &str,
+    arguments: &Value,
+    decision: governance::Decision,
+    person_only_by_agent: bool,
+    session_ws: Option<&str>,
+) -> otto_core::Result<Value> {
+    if let Some(kind) = directory_kind(short) {
+        // Cross-workspace list tools: the `agent_refs` directory (as the
+        // caller, pin applied), not a single-workspace route.
+        let ws = arguments
+            .get("workspace_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        return crate::agent_refs::directory_json(ctx, auth, kind, ws, session_ws.or(ws)).await;
+    }
+    // A tool whose route refuses an agent credential
+    // (`GOVERNED_AS_PERSON`) runs as the person once a person or
+    // their auto-approve rule approved THIS call; ungoverned, it
+    // keeps the agent binding and the route refuses it.
+    let as_person = GOVERNED_AS_PERSON.contains(&short)
+        && matches!(
+            decision,
+            governance::Decision::Approved | governance::Decision::AutoApproved
+        );
+    let as_ = if as_person && !person_only_by_agent {
+        SelfCallAs::Caller(None)
+    } else if !person_only_by_agent {
+        SelfCallAs::Caller(self_call_binding(auth))
+    } else if decision == governance::Decision::Approved {
+        // The person who approved THIS call (single-use card, bound to
+        // the args hash and the requesting session) decided it.
+        SelfCallAs::Caller(None)
+    } else {
+        SelfCallAs::Refused
+    };
+    match as_ {
+        SelfCallAs::Caller(binding) => {
+            execute_otto_tool(ctx, &auth.effective_user, short, arguments, binding).await
+        }
+        SelfCallAs::Refused => Err(Error::Forbidden(format!(
+            "{short} needs a person's approval when an agent calls it"
+        ))),
     }
 }
 
