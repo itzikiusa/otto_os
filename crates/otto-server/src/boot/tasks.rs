@@ -524,6 +524,9 @@ fn spawn_data_retention(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
                 Ok(_) => {}
                 Err(e) => tracing::warn!("retention prune failed: {e}"),
             }
+            // Settings → Storage: the automatic retentions the person switched
+            // on (none by default).
+            crate::storage::routes::run_retention(&ctx).await;
             // Expired credentials (14-daemon-perf P10): a week of grace
             // past expiry, then gone; the cache drops each hash too.
             match auth.purge_expired(7).await {

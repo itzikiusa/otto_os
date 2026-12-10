@@ -433,6 +433,9 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
             | "/admin/secrets/secure"
             | "/admin/secrets/reset-store" => Require(Settings, Admin),
             "/admin/sessions" => Require(Users, Admin),
+            _ if p == "/admin/storage" || p.starts_with("/admin/storage/") => {
+                Require(Settings, Admin)
+            }
             _ if p.starts_with("/admin/sessions/") || p.starts_with("/admin/impersonate") => {
                 Require(Users, Admin)
             }

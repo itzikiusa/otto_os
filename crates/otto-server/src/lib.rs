@@ -83,6 +83,7 @@ pub mod skill_eval;
 pub mod skill_review;
 pub mod spa;
 pub mod state;
+pub mod storage;
 pub mod telemetry;
 #[cfg(any(test, debug_assertions, feature = "test-util"))]
 pub mod test_support;

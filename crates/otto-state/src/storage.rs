@@ -1,0 +1,200 @@
+//! Settings → Storage, the `otto.db` side: bytes per table (SQLite's
+//! `dbstat`) and the row cleaners of the two groups whose old rows can go
+//! without touching anything a person still works with — finished code reviews
+//! and finished Thread Flow runs. A cleaner is a list of [`RowStep`]s run by
+//! [`run_steps`]: the preview and the delete go through the same WHERE
+//! clauses, so the preview counts exactly the rows the delete removes.
+//!
+//! Safety, enforced in the steps themselves:
+//! - only terminal rows (a review `done` / `error` / `cancelled`, a flow run
+//!   `completed` / `failed` / `cancelled`) older than the cutoff;
+//! - a review that a finding still points at (first seen, last seen or
+//!   current) keeps its row, comments and proof packs — only its retry
+//!   artifacts (prompts, diffs, run context) go, which the hourly retention
+//!   already prunes after `review_retry_days`;
+//! - children are deleted explicitly before their parent, so nothing depends
+//!   on `ON DELETE CASCADE` being enabled, and nothing outside the listed
+//!   tables is touched.
+
+use otto_core::Result;
+use serde::Serialize;
+
+use crate::convert::dberr;
+use crate::retention::{RetentionRepo, BATCH};
+use crate::DbPool;
+
+/// Bytes one table holds on disk (its indexes counted with it). FTS5 shadow
+/// tables (`vault_fts_data`, …) appear under their own names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TableBytes {
+    pub table: String,
+    pub bytes: i64,
+}
+
+/// Every table's bytes, largest first. Reads every page of the file once
+/// (`dbstat` in aggregate mode): run it on demand, never on a hot path.
+pub async fn table_bytes(pool: &DbPool) -> Result<Vec<TableBytes>> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT COALESCE(m.tbl_name, s.name) AS t, SUM(s.pgsize) AS b \
+         FROM dbstat('main', 1) s LEFT JOIN sqlite_master m ON m.name = s.name \
+         GROUP BY t ORDER BY b DESC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(dberr("storage: table bytes"))?;
+    Ok(rows
+        .into_iter()
+        .map(|(table, bytes)| TableBytes { table, bytes })
+        .collect())
+}
+
+/// One table's rows a cleaner removes: `DELETE FROM {table} WHERE {filter}`,
+/// where `?1` in the filter is the cleaner's one bind.
+#[derive(Debug, Clone)]
+pub struct RowStep {
+    pub table: &'static str,
+    pub filter: String,
+}
+
+/// What one step removes (preview) or removed (apply). `bytes` is the
+/// table's share by row count — an estimate, rows vary in size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RowsGone {
+    pub table: String,
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+/// Count (and with `apply`, delete in small batches) the rows each step
+/// selects, in order. Steps whose filter selects nothing are left out.
+pub async fn run_steps(
+    pool: &DbPool,
+    steps: &[RowStep],
+    bind: &str,
+    apply: bool,
+) -> Result<Vec<RowsGone>> {
+    let mut out = Vec::new();
+    for s in steps {
+        let (t, f) = (s.table, &s.filter);
+        // `t` and `f` are compile-time text from this module; the
+        // only input is `bind`.
+        let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {t} WHERE {f}"
+        )))
+        .bind(bind)
+        .fetch_one(pool)
+        .await
+        .map_err(dberr("storage: count"))?;
+        if rows == 0 {
+            continue;
+        }
+        let bytes = share_bytes(pool, t, rows).await?;
+        let rows = if apply {
+            RetentionRepo::new(pool.clone())
+                .delete_batched(
+                    &format!(
+                        "DELETE FROM {t} WHERE rowid IN \
+                         (SELECT rowid FROM {t} WHERE {f} LIMIT {BATCH})"
+                    ),
+                    &[bind],
+                    "storage: clean",
+                )
+                .await?
+        } else {
+            rows as u64
+        };
+        out.push(RowsGone {
+            table: t.to_string(),
+            rows,
+            bytes,
+        });
+    }
+    Ok(out)
+}
+
+/// `rows` of `table`'s total, as a share of the table's own b-tree bytes.
+async fn share_bytes(pool: &DbPool, table: &str, rows: i64) -> Result<u64> {
+    let (bytes, total): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT (SELECT COALESCE(SUM(pgsize), 0) FROM dbstat('main', 1) WHERE name = ?1), \
+                (SELECT COUNT(*) FROM {table})"
+    )))
+    .bind(table)
+    .fetch_one(pool)
+    .await
+    .map_err(dberr("storage: table share"))?;
+    Ok((bytes.max(0) as u128 * rows as u128 / total.max(1) as u128) as u64)
+}
+
+/// Finished reviews created before `?1` (RFC 3339 cutoff; `julianday` also
+/// reads the older `YYYY-MM-DD HH:MM:SS` form).
+const OLD_REVIEWS: &str = "SELECT id FROM pr_reviews WHERE status IN ('done','error','cancelled') \
+     AND julianday(created_at) < julianday(?1)";
+
+/// Code reviews older than the cutoff: every finished review's retry
+/// artifacts, then — for the ones no finding points at — the review itself
+/// with its comments and proof packs.
+pub fn review_steps() -> Vec<RowStep> {
+    let unreferenced = format!(
+        "{OLD_REVIEWS} \
+         AND id NOT IN (SELECT review_id FROM review_findings WHERE review_id IS NOT NULL) \
+         AND id NOT IN (SELECT first_seen_review_id FROM review_findings WHERE first_seen_review_id IS NOT NULL) \
+         AND id NOT IN (SELECT last_seen_review_id FROM review_findings WHERE last_seen_review_id IS NOT NULL)"
+    );
+    let artifacts =
+        ["review_agent_prompts", "review_diffs", "review_run_context"].map(|table| RowStep {
+            table,
+            filter: format!("review_id IN ({OLD_REVIEWS})"),
+        });
+    let whole = ["review_proof_packs", "pr_review_comments"].map(|table| RowStep {
+        table,
+        filter: format!("review_id IN ({unreferenced})"),
+    });
+    artifacts
+        .into_iter()
+        .chain(whole)
+        .chain([RowStep {
+            table: "pr_reviews",
+            filter: format!("id IN ({unreferenced})"),
+        }])
+        .collect()
+}
+
+/// Ids of Thread Flow runs that finished (or last changed) before `cutoff`.
+pub async fn finished_flow_runs(pool: &DbPool, cutoff: &str) -> Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT id FROM thread_flow_runs WHERE status IN ('completed','failed','cancelled') \
+         AND julianday(COALESCE(finished_at, updated_at)) < julianday(?1) ORDER BY id",
+    )
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await
+    .map_err(dberr("storage: finished flow runs"))
+}
+
+/// The given flow runs (bind: a JSON array of run ids) with every child row.
+pub fn flow_steps() -> Vec<RowStep> {
+    const IDS: &str = "(SELECT value FROM json_each(?1))";
+    [
+        "thread_flow_steps",
+        "thread_flow_tasks",
+        "thread_flow_questions",
+        "thread_flow_findings",
+        "thread_flow_agents",
+        "thread_flow_events",
+        "thread_flow_checks",
+    ]
+    .map(|table| RowStep {
+        table,
+        filter: format!("run_id IN {IDS}"),
+    })
+    .into_iter()
+    .chain([RowStep {
+        table: "thread_flow_runs",
+        filter: format!("id IN {IDS}"),
+    }])
+    .collect()
+}
+
+#[cfg(test)]
+#[path = "storage_tests.rs"]
+mod tests;

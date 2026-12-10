@@ -67,6 +67,7 @@ pub mod settings;
 pub mod skill_evals;
 pub mod skill_reviews;
 pub mod slack_as_me_defaults;
+pub mod storage;
 pub mod users;
 pub mod vault_docs_runs;
 pub mod workflow_last_runs;
