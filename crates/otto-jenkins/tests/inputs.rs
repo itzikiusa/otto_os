@@ -275,6 +275,48 @@ async fn proceed_posts_the_values_to_the_url_jenkins_returned() {
     assert_eq!(detail["production"], true);
 }
 
+/// A paused build's live read is kept for the paused TTL, and an answer
+/// given in Otto drops it: the very next read asks Jenkins again.
+#[tokio::test]
+async fn an_answer_drops_what_was_kept_of_the_paused_build() {
+    let stages = json!({"data": {"stages": [{"id": "9", "name": "Approve", "state": "PAUSED"}]}})
+        .to_string();
+    let detail = json!({"number": 5, "building": true, "displayName": "#5"}).to_string();
+    let routes = BTreeMap::from([
+        ("/job/team/job/app/5/stages/tree".to_string(), stages),
+        (
+            "/job/team/job/app/5/api/json?tree=number,result,building,timestamp,duration,estimatedDuration,displayName".to_string(),
+            detail,
+        ),
+    ]);
+    let (base, id, _, seen, _) =
+        setup_with(json!([step("Deploy1", "Deploy?", PROCEED)]), None, routes).await;
+    let live = format!("{base}/jenkins/controllers/{id}/build?job=team/app&number=5&mode=live");
+    let stage_reads = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("/5/stages/tree"))
+            .count()
+    };
+    let v: Value = reqwest::get(&live).await.unwrap().json().await.unwrap();
+    assert_eq!(v["stages"]["stages"][0]["status"], "paused", "{v}");
+    reqwest::get(&live).await.unwrap();
+    assert_eq!(stage_reads(), 1, "paused: the second read is kept");
+    let r = reqwest::Client::new()
+        .post(format!("{base}/jenkins/controllers/{id}/input/proceed"))
+        .json(
+            &json!({"job":"team/app","number":5,"confirm_name":"team/app",
+            "values":{"SMOKE":false,"REGION":"us","NOTES":"x"}}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204, "{}", r.text().await.unwrap());
+    reqwest::get(&live).await.unwrap();
+    assert_eq!(stage_reads(), 2, "the answer dropped the kept read");
+}
+
 fn url_decode(s: &str) -> String {
     let s = s.replace('+', " ");
     let b = s.as_bytes();
