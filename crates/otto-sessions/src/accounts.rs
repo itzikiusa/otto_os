@@ -47,7 +47,9 @@ pub fn login_args(provider: &str) -> Result<Vec<String>> {
 pub fn apply_account(spec: &mut CommandSpec, account: &ProviderAccount, home: &Path) -> Result<()> {
     validate_account(spec, account)?;
     spec.env.retain(|(key, _)| {
-        !ALTERNATE_AUTH_ENV.contains(&key.as_str()) && key != "CLAUDE_CONFIG_DIR" && key != "CODEX_HOME"
+        !ALTERNATE_AUTH_ENV.contains(&key.as_str())
+            && key != "CLAUDE_CONFIG_DIR"
+            && key != "CODEX_HOME"
     });
     let key = if account.provider == "claude" {
         "CLAUDE_CONFIG_DIR"
