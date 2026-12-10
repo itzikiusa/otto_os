@@ -22,8 +22,8 @@ function disk() {
 /** One app start: the module fresh, on the given disk and window. */
 function boot(ls: ReturnType<typeof disk>, win = 'main') {
   return loadSource(VIEW, {
-    '../../../lib/storage': { lsGet: (k: string) => ls.getItem(k), lsSet: (k: string, v: string) => ls.setItem(k, v), lsRemove: (k: string) => ls.removeItem(k) },
-    '../../../lib/win': { winKey: (k: string) => (win === 'main' ? k : `otto_win_${win}::${k}`) },
+    '../../../lib/storage.ts': { lsGet: (k: string) => ls.getItem(k), lsSet: (k: string, v: string) => ls.setItem(k, v), lsRemove: (k: string) => ls.removeItem(k) },
+    '../../../lib/win.ts': { winKey: (k: string) => (win === 'main' ? k : `otto_win_${win}::${k}`) },
   });
 }
 

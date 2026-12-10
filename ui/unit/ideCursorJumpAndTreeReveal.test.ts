@@ -321,6 +321,7 @@ describe('Part 1: Cursor jump root-cause fixes', () => {
           saveBuildToolPrefsLocal: () => {}, saveLastIdeRoot: () => {}, loadLastSshTarget: () => null, shouldSkipLocalTargetSwitch: () => false,
         },
         './store/ideDebugHub': { IdeDebugHub: class { dropAll() {} } },
+        './store/ideRunStop': { restartRun: async () => {}, showIdeRun: () => {}, stopIdeRun: async () => null },
         './store/ideBufferPerf': {
           applyFallbackPrefixSuffix: (s: string) => s, computeFallbackSelection: () => null,
           IdeBufferPerfController: class { flushAll() {} evictPaths() {} isTabDirty() { return false; } cancelHiddenLoads() {} liveBuffers = new Map(); },

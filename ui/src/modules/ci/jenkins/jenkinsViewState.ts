@@ -6,8 +6,8 @@
 // an instant return (the console paints from it before any request) and saved
 // to localStorage (debounced, flushed when the page hides) so a reload or a
 // restart lands in the same place. Entries untouched for 30 days are dropped.
-import { lsGet, lsRemove, lsSet } from '../../../lib/storage';
-import { winKey } from '../../../lib/win';
+import { lsGet, lsRemove, lsSet } from '../../../lib/storage.ts';
+import { winKey } from '../../../lib/win.ts';
 
 /** The build page's tabs; a registered extra tab adds its own id. */
 export type JenkinsBuildTab = 'log' | 'tests' | 'artefacts' | 'changes' | 'environments' | 'history';

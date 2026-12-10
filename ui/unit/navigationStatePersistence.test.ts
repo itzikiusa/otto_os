@@ -321,13 +321,15 @@ test('jenkinsViewState preserves job, build number, stageId (including Whole log
   setJenkinsViewState('ctrl-a', { job: 'team/deploy', number: 42, stageId: 'stage-3', tab: 'tests' });
   setJenkinsViewState('ctrl-b', { job: 'nightly', number: 7, stageId: null, tab: 'changes' });
 
-  assert.deepEqual(getJenkinsViewState('ctrl-a'), {
+  // The kept state holds more (pane, find, history…); these four are what this test is about.
+  const pick = (s: ReturnType<typeof getJenkinsViewState>) => s && { job: s.job, number: s.number, stageId: s.stageId, tab: s.tab };
+  assert.deepEqual(pick(getJenkinsViewState('ctrl-a')), {
     job: 'team/deploy',
     number: 42,
     stageId: 'stage-3',
     tab: 'tests',
   });
-  assert.deepEqual(getJenkinsViewState('ctrl-b'), {
+  assert.deepEqual(pick(getJenkinsViewState('ctrl-b')), {
     job: 'nightly',
     number: 7,
     stageId: null,
