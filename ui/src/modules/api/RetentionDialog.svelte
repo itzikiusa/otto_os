@@ -1,5 +1,5 @@
 <script lang="ts">
-  // History retention (workspace setting, opt-in): keep the newest N requests
+  // History retention (the home workspace's setting, opt-in): keep the newest N requests
   // and/or drop requests older than D days, and the newest N runs per
   // automation. 0 = no limit. Saving applies the limits right away.
   import Modal from '../../lib/components/Modal.svelte';
@@ -52,7 +52,7 @@
 </script>
 
 <Modal title="History retention" width={420} {onclose}>
-  <p class="lead">Every request you send is kept in this workspace’s history, including response bodies. Limit how much is kept; older requests are deleted for good.</p>
+  <p class="lead">Every request you send is kept in history, including response bodies. Limit how much is kept; older requests are deleted for good.</p>
   {#if gauge}
     <p class="gauge">
       Now: {gauge.history_rows.toLocaleString()} requests ({formatBytes(gauge.history_bytes)}) · {gauge.run_rows.toLocaleString()} automation runs ({formatBytes(gauge.run_bytes)})

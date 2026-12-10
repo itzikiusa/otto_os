@@ -22,6 +22,7 @@ function createLiveStub() {
  *  other parts read its helpers. */
 const PARTS = {
   model: '../src/lib/stores/apiClient/model.ts',
+  'home.svelte': '../src/lib/stores/apiClient/home.svelte.ts',
   curl: '../src/lib/stores/apiClient/curl.ts',
   'tabs.svelte': '../src/lib/stores/apiClient/tabs.svelte.ts',
   'cookies.svelte': '../src/lib/stores/apiClient/cookies.svelte.ts',

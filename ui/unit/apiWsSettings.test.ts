@@ -20,6 +20,7 @@ function setup(settings: unknown) {
   const ws: Record<string, any> = {
     currentId: 'A',
     current: { id: 'A', settings },
+    get workspaces() { return this.current ? [{ ...this.current, my_role: 'admin' }] : []; },
     patchSettings: async (wsId: string, patch: unknown) => { patches.push({ wsId, patch }); },
   };
   const parts = apiClientParts();

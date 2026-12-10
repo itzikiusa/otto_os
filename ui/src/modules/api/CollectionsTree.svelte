@@ -14,8 +14,9 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import MethodTag, { methodWord } from './MethodTag.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
+  /** The API client's home workspace: stable across workspace switches. */
+  const homeWs = $derived(apiClient.wsId());
   import { authedBlobUrl } from '../../lib/api/client';
-  import { ws } from '../../lib/stores/workspace.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
@@ -65,14 +66,14 @@
     return `otto_api_col_collapsed:${wid ?? ''}`;
   }
   function saveCollapsed(): void {
-    const wid = ws.currentId;
+    const wid = homeWs;
     if (!wid) return;
     try { localStorage.setItem(collapsedStorageKey(wid), JSON.stringify(collapsed)); }
     catch { /* quota / private browsing */ }
   }
-  // Load persisted folder collapse state per workspace (U43).
+  // Load persisted folder collapse state (U43; one slot per home workspace).
   $effect(() => {
-    const wid = ws.currentId;
+    const wid = homeWs;
     if (wid === collapsedWs) return;
     collapsedWs = wid;
     if (!wid) { collapsed = {}; return; }
@@ -84,7 +85,8 @@
       collapsed = {};
     }
   });
-  const canEdit = $derived(ws.myRole !== 'viewer');
+  const canEdit = $derived(apiClient.home.canEdit);
+  const origins = $derived(apiClient.home.origins(apiClient.collections, (c) => c.parent_id ?? ''));
   // Rows compare against this derived, NOT `apiClient.draft.requestId`: the
   // draft is replaced on every keystroke in the builder, and a derived only
   // notifies when its value changes — so typing no longer re-runs every row.
@@ -303,7 +305,7 @@
   // re-stringifying the entire specification in the webview.
   let exportingColId = $state<string | null>(null);
   async function exportOpenApi(col: ApiCollection): Promise<void> {
-    const wsId = ws.currentId;
+    const wsId = homeWs;
     if (!wsId || exportingColId === col.id) return;
     exportingColId = col.id;
     let url = '';
@@ -504,6 +506,7 @@
         <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} />
         <Icon name="folder" size={14} />
         <span class="side-row-title col-name" title={node.col.name}>{node.col.name}</span>
+        {#if origins.get(node.col.id)}<span class="origin ellipsis" title="From {origins.get(node.col.id)}">{origins.get(node.col.id)}</span>{/if}
         <span class="side-row-trailing count" title="{node.count} requests">{node.count}</span>
       </button>
       <button class="icon-btn side-row-more" tabindex="-1" title="Actions for {node.col.name}" aria-label="Actions for {node.col.name}" onclick={(e) => collectionMenu(e, node.col)}>
@@ -652,5 +655,12 @@
     color: var(--text);
     background: var(--sel-fill);
     border-color: var(--separator);
+  }
+  /* Origin workspace — only on rows whose names collide (originLabels). */
+  .origin {
+    flex: none;
+    max-inline-size: 40%;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
 </style>

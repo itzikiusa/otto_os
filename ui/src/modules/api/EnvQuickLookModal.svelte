@@ -4,7 +4,6 @@
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
@@ -17,7 +16,7 @@
   let { onclose, onmanage }: Props = $props();
 
   const env = $derived(apiClient.activeEnv);
-  const canEdit = $derived(ws.myRole !== 'viewer');
+  const canEdit = $derived(apiClient.home.canEdit);
   const envPlain = $derived(env ? Object.entries(env.variables).sort(([a], [b]) => a.localeCompare(b)) : []);
   const envSecrets = $derived(env ? [...env.secret_keys].sort((a, b) => a.localeCompare(b)) : []);
   const sessionEntries = $derived(Object.entries(apiClient.runtimeVars).sort(([a], [b]) => a.localeCompare(b)));

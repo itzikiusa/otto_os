@@ -8,8 +8,8 @@
   //   └────────────────────────────┴───────────────────────────────────────────┘
   //
   // The left pane only lists things; whatever you EDIT (a request, the
-  // environments, an automation) opens in the main area. A brand-new
-  // workspace shows an onboarding empty state instead of an empty editor.
+  // environments, an automation) opens in the main area. An empty API client
+  // shows an onboarding empty state instead of an empty editor.
   import { paneResizer, RESIZE_TITLE, RESIZE_TITLE_VERTICAL } from '../../lib/paneResizer';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
@@ -36,6 +36,8 @@
   import EnvQuickLookModal from './EnvQuickLookModal.svelte';
   import ApiTabBar from './ApiTabBar.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
+  /** The API client's home workspace: stable across workspace switches. */
+  const homeWs = $derived(apiClient.wsId());
   import { apiStream } from '../../lib/stores/apiStream.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
@@ -172,13 +174,14 @@
     await changeView({ kind: 'automation', id });
   }
 
-  // Load everything when the workspace changes. Keyed on the workspace ONLY:
-  // loadAll's synchronous prologue reads (and rewrites) the open tabs, which
-  // must not become dependencies of this effect. Same-workspace remounts keep
-  // the remembered view (environments / automation / request) intact.
+  // Load everything once per home workspace (app-wide lists — switching the
+  // active workspace changes nothing here). Keyed on the home ONLY: loadAll's
+  // synchronous prologue reads (and rewrites) the open tabs, which must not
+  // become dependencies of this effect. Remounts keep the remembered view
+  // (environments / automation / request) intact.
   // Automations load lazily when the Automations sidebar tab or view is open (P63).
   $effect(() => {
-    const wid = ws.currentId;
+    const wid = homeWs;
     if (wid) {
       untrack(() => {
         if (apiPageState.syncWorkspace(wid)) {
@@ -191,7 +194,7 @@
     }
   });
   $effect(() => {
-    const wid = ws.currentId;
+    const wid = homeWs;
     const needsAutomations = side === 'automations' || view.kind === 'automation' || view.kind === 'automations';
     if (wid && needsAutomations) {
       untrack(() => void apiClient.loadAutomations());
@@ -218,20 +221,19 @@
     }
   });
 
-  // Open on an item: the first time this device opens a workspace's API client
+  // Open on an item: the first time this device opens the API client
   // (no persisted tab slot yet — e.g. requests came from Git sync or another
   // Mac), land on the most recently edited saved request instead of an empty
   // "Untitled" draft. Once tabs have been persisted (including "I closed them
   // all") they are restored as the user left them; this never overrides that.
-  // The slot key mirrors apiClient's `otto_api_tabs_v1:<workspace>`.
+  // The slot key mirrors apiClient's `otto_api_tabs_v1:<home workspace>`.
   let autoOpenedFor: string | null = null;
   $effect(() => {
-    const wid = ws.currentId;
+    const wid = homeWs;
     const reqs = apiClient.requests;
     // A `#/api/<id>` link wins over the "most recent" landing.
     if (routePending) return;
     if (!wid || autoOpenedFor === wid || apiClient.loading || reqs.length === 0) return;
-    if (reqs[0].workspace_id !== wid) return;
     untrack(() => {
       autoOpenedFor = wid;
       let persisted = true;
@@ -259,9 +261,9 @@
       return;
     }
     const reqs = apiClient.requests;
-    const loaded = !apiClient.loading && (reqs.length === 0 || reqs[0].workspace_id === ws.currentId);
+    const loaded = !apiClient.loading;
     if (!reqs.some((r) => r.id === id)) {
-      // Unknown once loaded (deleted / another workspace): let the page own the URL.
+      // Unknown once loaded (deleted / out of reach): let the page own the URL.
       if (loaded) routePending = null;
       return;
     }
@@ -297,7 +299,7 @@
   });
 
   // ── onboarding ─────────────────────────────────────────────────────────────
-  // A workspace with nothing in it (no saved requests, collections, history or
+  // An API client with nothing in it (no saved requests, collections, history or
   // edited tab) opens on "Create your first request", not an empty editor.
   let started = $state(false);
   const onboarding = $derived(
@@ -326,7 +328,7 @@
     if (saved) openEnvironments(saved.id);
   }
   function envMenu(e: MouseEvent): void {
-    const canEdit = ws.myRole !== 'viewer';
+    const canEdit = apiClient.home.canEdit;
     const items: MenuItem[] = apiClient.environments.map((env) => ({
       label: env.name,
       icon: env.is_active ? 'check' : 'dot',
@@ -546,12 +548,12 @@
             <button class="btn ghost" onclick={() => (importOpen = true)}><Icon name="download" size={13} />Import from curl, Postman or OpenAPI…</button>
             <button class="btn ghost" onclick={tryExample}><Icon name="play" size={13} />Try an example request</button>
           </div>
-          <p class="onboard-note">Requests go out from Otto’s daemon, so browser CORS rules don’t apply. Localhost and private networks are blocked unless a workspace admin allows them.</p>
+          <p class="onboard-note">Requests go out from Otto’s daemon, so browser CORS rules don’t apply. Localhost and private networks are blocked unless an admin allows them.</p>
         </EmptyState>
       </div>
     {:else}
-      <!-- Busy while this workspace's lists are in flight: the editor is usable
-           meanwhile, and an untouched empty workspace swaps to onboarding once
+      <!-- Busy while the lists are in flight: the editor is usable
+           meanwhile, and an untouched empty API client swaps to onboarding once
            they settle. -->
       <div class="api-page" aria-busy={apiClient.listsPending}>
         <ListDetail module="api" name={sideLabel} open={phoneOpen} onback={() => (phoneOpen = false)} legacy={{ w: 'otto_api_side_width' }}>

@@ -20,7 +20,6 @@
   import MethodTag from './MethodTag.svelte';
   import StatusChip from './StatusChip.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { confirmProd } from '../../lib/confirmProd';
@@ -38,7 +37,7 @@
   }
   let { automationId, ondeleted }: Props = $props();
 
-  const canEdit = $derived(ws.myRole !== 'viewer');
+  const canEdit = $derived(apiClient.home.canEdit);
   const automation = $derived(apiClient.automations.find((a) => a.id === automationId) ?? null);
 
   // Working copy (edits aren't live until Save).

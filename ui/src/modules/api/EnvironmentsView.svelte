@@ -11,7 +11,6 @@
   import SideRow from '../../lib/components/side/SideRow.svelte';
   import { plural } from '../../lib/plural';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -25,7 +24,7 @@
   }
   let { initialId = null }: Props = $props();
 
-  const canEdit = $derived(ws.myRole !== 'viewer');
+  const canEdit = $derived(apiClient.home.canEdit);
   // svelte-ignore state_referenced_locally
   let selectedId = $state<Id | null>(initialId);
   // Phone: the list is the page until an environment is opened ("‹ Environments").
@@ -173,7 +172,7 @@
     if (!env) return false;
     const submittedRows = rows;
     const submittedGeneration = editorGeneration;
-    const workspaceId = ws.currentId;
+    const workspaceId = apiClient.wsId();
     const variables: Record<string, string> = {};
     const secret_keys: string[] = [];
     const secret_values: Record<string, string> = {};
@@ -194,7 +193,7 @@
     }
     saving = true;
     const saved = await apiClient.saveEnvironment({ name: env.name, variables, secret_keys, secret_values, secret_renames }, env.id);
-    if (!saved || selected?.id !== env.id || loadedFor !== env.id || ws.currentId !== workspaceId) return false;
+    if (!saved || selected?.id !== env.id || loadedFor !== env.id || apiClient.wsId() !== workspaceId) return false;
     if (rows === submittedRows || (editorGeneration !== submittedGeneration && !dirty)) {
       seed(saved);
     } else {
@@ -219,13 +218,13 @@
   export async function create(): Promise<void> {
     if (!(await approveLeave())) return;
     const generation = editorGeneration;
-    const workspaceId = ws.currentId;
+    const workspaceId = apiClient.wsId();
     const name = await confirmer.promptText('Name', { title: 'New environment', confirmLabel: 'Create', initial: '' });
-    if (!name || ws.currentId !== workspaceId) return;
+    if (!name || apiClient.wsId() !== workspaceId) return;
     const saved = await apiClient.saveEnvironment({ name }, undefined);
     // Creating another environment must not overwrite edits or a selection
     // made while its request was in flight.
-    if (saved && !dirty && editorGeneration === generation && ws.currentId === workspaceId) {
+    if (saved && !dirty && editorGeneration === generation && apiClient.wsId() === workspaceId) {
       selectedId = saved.id;
       seed(saved);
     }
@@ -244,7 +243,7 @@
   }
   async function secureAll(): Promise<void> {
     if (!(await confirmer.ask(
-      'Move every plaintext credential in this workspace into the macOS Keychain: auth tokens and passwords in saved requests, and environment variables whose names look secret (token, secret, password, api key…). They are masked from then on.',
+      'Move every plaintext credential in your API client into the macOS Keychain: auth tokens and passwords in saved requests, and environment variables whose names look secret (token, secret, password, api key…). They are masked from then on.',
       { title: 'Secure plaintext secrets', confirmLabel: 'Secure secrets', danger: false },
     ))) return;
     await apiClient.secureAll();

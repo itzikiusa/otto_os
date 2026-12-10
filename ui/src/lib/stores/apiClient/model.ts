@@ -208,6 +208,11 @@ export function tabsKey(wid: Id): string {
   return `otto_api_tabs_v1:${wid}`;
 }
 /** Re-entering the API page within this long of a successful load reuses it. */
+/** The API page's folded folders (CollectionsTree), per home workspace. */
+export function foldsKey(wid: Id): string {
+  return `otto_api_col_collapsed:${wid}`;
+}
+
 export const RELOAD_FRESH_MS = 60_000;
 /** Full saved requests kept after open (tabs' rows are always kept). */
 export const FULL_REQUESTS_MAX = 64;
