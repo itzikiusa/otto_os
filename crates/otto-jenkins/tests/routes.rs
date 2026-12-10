@@ -811,6 +811,36 @@ async fn a_running_log_read_in_steps_keeps_every_line_once() {
     }
 }
 
+/// Following a running build costs one Jenkins request per outline poll: the
+/// page's other views of it (blocks, block, lines, search, filter) read the
+/// cache instead of each asking Jenkins again.
+#[tokio::test]
+async fn the_views_of_a_running_build_read_the_cache() {
+    let raw = console(FAILED).replace("\r\n", "\n");
+    let text = raw.clone().into_bytes();
+    let jenkins = fake(move |line| jenkins_progressive(&text, line, true)).await;
+    let (base, id, _) = otto(jenkins.port).await;
+    let q = |route: &str, extra: &str| {
+        format!("{base}/jenkins/controllers/{id}/log/{route}?job=team/app&number=7{extra}")
+    };
+    let o = get_json(q("outline", "")).await;
+    assert_eq!(o["complete"], false);
+    let seen = || jenkins.seen.lock().unwrap().len();
+    assert_eq!(seen(), 1);
+    for (route, extra) in [
+        ("blocks", "&stage=0"),
+        ("block", "&block=0"),
+        ("lines", "&from=0&count=50"),
+        ("search", "&q=error"),
+        ("filter", "&errors=true"),
+    ] {
+        get_json(q(route, extra)).await;
+        assert_eq!(seen(), 1, "{route} asked Jenkins");
+    }
+    get_json(q("outline", "")).await;
+    assert_eq!(seen(), 2, "the next poll continues the download");
+}
+
 /// A finished log larger than one sync's byte budget, from a controller that
 /// sends CRLF: the later steps start at the file offset where the earlier
 /// ones stopped, so every line arrives once and in order.
