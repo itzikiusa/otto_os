@@ -510,6 +510,8 @@ impl DapManager {
         let meta = (id.clone(), title, language, adapter);
         let entry = SessionEntry::new(seq, meta, initial_output, req.clone(), ctx);
         self.sessions.insert(id, entry.clone());
+        let _ = entry.peers.set(Arc::downgrade(&self.sessions));
+        entry.resync_peers();
         evict_terminated_sessions(&self.sessions);
         entry
     }

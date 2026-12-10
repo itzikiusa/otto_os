@@ -24,6 +24,10 @@
     }),
   );
 
+  // With several debug sessions: the one these buttons drive, before where it stopped.
+  const name = $derived(ide.debugSessions.length > 1 ? ide.debugHub.items.find((i) => i.selected)?.name : undefined);
+  const where = $derived([name, bar.where || 'Running…'].filter(Boolean).join(' · '));
+
   // A stop ends the step (the bar then shows from the paused state itself).
   $effect(() => {
     if (ide.activeDebug?.state !== 'running') stepping = false;
@@ -70,7 +74,7 @@
     <button type="button" class="tdb-btn" aria-label="Step into" title="Step into" disabled={!bar.paused} onclick={() => step(ide.stepInto)} data-testid="ide-touch-debug-step-into"><Icon name="stepInto" size={16} /></button>
     <button type="button" class="tdb-btn" aria-label="Step out" title="Step out" disabled={!bar.paused} onclick={() => step(ide.stepOut)} data-testid="ide-touch-debug-step-out"><Icon name="stepOut" size={16} /></button>
     <button type="button" class="tdb-btn tdb-stop" aria-label="Stop debug session" title="Stop debug session" onclick={() => void ide.stopDebug()} data-testid="ide-touch-debug-stop"><Icon name="stop" size={16} /></button>
-    <span class="tdb-where mono" dir="ltr" use:announceShown={bar.where || 'Running…'} data-testid="ide-touch-debug-where">{bar.where || 'Running…'}</span>
+    <span class="tdb-where mono" dir="ltr" use:announceShown={where} title={where} data-testid="ide-touch-debug-where">{where}</span>
   </div>
 {/if}
 
