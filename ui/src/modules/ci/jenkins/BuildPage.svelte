@@ -422,7 +422,7 @@
   .version {
     padding: 1px 6px;
     border: 1px solid var(--separator);
-    border-radius: 4px;
+    border-radius: var(--radius-s);
     font-size: var(--fs-s);
     max-width: 100%;
     overflow: hidden;

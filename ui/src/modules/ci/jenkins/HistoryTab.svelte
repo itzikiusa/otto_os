@@ -96,13 +96,13 @@
 <div class="hist" bind:this={wrap} onscrollcapture={onScroll} data-testid="jk-history">
   {#if s && s.builds > 0}
     <div class="strip">
-      <div class="card"><b>{percent(s.success_rate)}</b><span>succeeded · last {s.builds} builds</span></div>
-      <div class="card"><b>{s.median_duration_ms !== undefined ? durationText(s.median_duration_ms) : '—'}</b><span>median duration</span></div>
-      <div class="card">
+      <div class="h-card"><b>{percent(s.success_rate)}</b><span>succeeded · last {s.builds} builds</span></div>
+      <div class="h-card"><b>{s.median_duration_ms !== undefined ? durationText(s.median_duration_ms) : '—'}</b><span>median duration</span></div>
+      <div class="h-card">
         {#if s.failing_stage}<b dir="auto">{s.failing_stage.name}</b><span>fails most often · {s.failing_stage.failures} of {s.failing_stage.of_failures} failures</span>
         {:else}<b>—</b><span>no failing stage</span>{/if}
       </div>
-      <div class="card">
+      <div class="h-card">
         <div class="bars" aria-hidden="true">
           {#each bars as bar (bar.number)}<i class="bar tone-{buildStatus({ result: bar.result, building: false }).tone}" style:block-size="{Math.round(bar.h * 100)}%"></i>{/each}
         </div>
@@ -139,14 +139,14 @@
     <p class="note">{search.trim() || result !== 'all' ? 'No builds match.' : 'No builds of this job yet.'}</p>
   {:else}
     {#if !phone}
-      <div class="row head" aria-hidden="true">
+      <div class="h-row head" aria-hidden="true">
         <span>Build</span><span>Version</span><span>Result</span><span>Branch</span><span>Commit</span><span>Started by</span><span>When</span><span>Duration</span><span>Stages</span>
       </div>
     {/if}
     <VirtualList items={rows} estimateHeight={phone ? 64 : 36} class="h-list" key={(r) => r.number}>
       {#snippet row(r)}
         {@const st = buildStatus(r)}
-        <button type="button" class="row" class:phone class:sel={r.number === number} aria-current={r.number === number ? 'true' : undefined} onclick={() => pick(r)} data-testid="jk-history-row-{r.number}">
+        <button type="button" class="h-row" class:phone class:sel={r.number === number} aria-current={r.number === number ? 'true' : undefined} onclick={() => pick(r)} data-testid="jk-history-row-{r.number}">
           {#if phone}
             <span class="l1"><StatusGlyph status={GLYPH[st.key]} /> <b>#{r.number}</b> <span class="mono">{versionText(r)}</span> <span class="dim">{resultWord(r)}</span></span>
             <span class="l2 dim">{[r.started_by, rel(r.timestamp, { compact: true }), r.building ? '' : durationText(r.duration_ms)].filter(Boolean).join(' · ')}</span>
@@ -167,7 +167,7 @@
       {/snippet}
     </VirtualList>
     {#if data.next_offset !== undefined}
-      <div class="pad"><button type="button" class="btn small" disabled={store.tabMore} onclick={() => load(true)}>{store.tabMore ? 'Loading…' : 'Load older builds'}</button></div>
+      <div class="pad"><button type="button" class="btn small" disabled={store.tabMore} onclick={() => load(true)}>{store.tabMore ? 'Loading older builds…' : 'Load older builds'}</button></div>
     {/if}
   {/if}
 </div>
@@ -185,22 +185,22 @@
     gap: 8px;
     padding: 10px 16px 4px;
   }
-  .card {
+  .h-card {
     display: flex;
     flex-direction: column;
     gap: 2px;
     min-width: 0;
     padding: 8px 12px;
     border: 1px solid var(--separator);
-    border-radius: 8px;
+    border-radius: var(--radius-m);
   }
-  .card b {
+  .h-card b {
     font-size: var(--fs-l);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .card span {
+  .h-card span {
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
@@ -252,7 +252,7 @@
     flex: 1;
     min-height: 0;
   }
-  .row {
+  .h-row {
     display: grid;
     grid-template-columns: 90px minmax(80px, 1.2fr) minmax(90px, 1.4fr) minmax(80px, 1.2fr) 70px minmax(70px, 1fr) 90px 80px minmax(80px, 1fr);
     align-items: center;
@@ -268,26 +268,26 @@
     text-align: start;
     cursor: pointer;
   }
-  .row:hover {
+  .h-row:hover {
     background: var(--hover);
   }
-  .row.sel {
+  .h-row.sel {
     background: var(--sel-fill);
   }
-  .row:focus-visible {
-    outline: 2px solid var(--accent-solid);
+  .h-row:focus-visible {
+    outline: 2px solid var(--accent-text);
     outline-offset: -2px;
   }
-  .row.head {
+  .h-row.head {
     block-size: 28px;
     color: var(--text-dim);
     font-size: var(--fs-xs);
     cursor: default;
   }
-  .row.head:hover {
+  .h-row.head:hover {
     background: transparent;
   }
-  .row.phone {
+  .h-row.phone {
     display: flex;
     flex-direction: column;
     align-items: stretch;

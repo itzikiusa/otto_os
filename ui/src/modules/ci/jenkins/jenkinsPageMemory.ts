@@ -29,6 +29,11 @@ export function pageMemory(controllerId: string): PageMemory {
   return m;
 }
 
+/** The kept build is still in memory: a return paints it without a request. */
+export function warmFor(m: PageMemory, saved: { job: string | null; number: number | null } | null): boolean {
+  return !!saved?.job && m.tree.tree.length > 0 && m.jobView?.job === saved.job && !!m.build.view && m.build.number === saved.number;
+}
+
 export function clearPageMemory(): void {
   pages.clear();
   pinMemory.pins = null;

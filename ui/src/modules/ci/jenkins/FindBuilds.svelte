@@ -6,6 +6,8 @@
   // reads at a time, with progress, cancellable). Opened from ⌘K, the jobs
   // pane's ⋯, or text in the jobs filter + Tab.
   import Modal from '../../../lib/components/Modal.svelte';
+  import Badge from '../../../lib/components/Badge.svelte';
+  import { focusOnMount } from '../../../lib/focusOnMount';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import StatusGlyph, { type GlyphStatus } from '../../../lib/components/StatusGlyph.svelte';
   import { jenkinsApi } from '../../../lib/api/jenkins';
@@ -118,12 +120,11 @@
 <Modal title="Find builds" width={640} {onclose}>
   <div class="fb" data-testid="jk-find-builds">
     <div class="top">
-      <!-- svelte-ignore a11y_autofocus -->
       <input
         class="input grow"
         type="search"
         dir="auto"
-        autofocus
+        use:focusOnMount
         aria-label="Find builds"
         aria-controls="fb-hits"
         aria-activedescendant={rows[active] ? `fb-hit-${active}` : undefined}
@@ -158,7 +159,7 @@
                 <span class="l2">
                   {#if versionText(h)}<span class="mono ver">{versionText(h)}</span>{/if}
                   <span class="dim">{st.label}{h.branch ? ` · ${h.branch}` : ''}</span>
-                  {#each h.matched as m (m)}<span class="chip">{MATCHED[m] ?? m}</span>{/each}
+                  {#each h.matched as m (m)}<Badge variant="outline" label={MATCHED[m] ?? m} />{/each}
                 </span>
               </span>
               <span class="when dim">{[h.started_by, rel(h.timestamp, { compact: true })].filter(Boolean).join(' · ')}</span>
@@ -218,7 +219,7 @@
     min-block-size: 44px;
     padding: 6px 8px;
     border: 0;
-    border-radius: 6px;
+    border-radius: var(--radius-m);
     background: transparent;
     color: var(--text);
     text-align: start;
@@ -245,15 +246,8 @@
   }
   .ver {
     padding: 0 4px;
-    border-radius: 3px;
+    border-radius: var(--radius-s);
     background: var(--warning-soft);
-  }
-  .chip {
-    padding: 0 6px;
-    border: 1px solid var(--separator);
-    border-radius: 10px;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
   }
   .dim,
   .when {

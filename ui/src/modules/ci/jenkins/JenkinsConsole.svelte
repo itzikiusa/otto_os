@@ -17,12 +17,11 @@
   import EnvBadge from '../../../lib/components/EnvBadge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
-  import ListPane from '../../../lib/components/side/ListPane.svelte';
   import type { MenuItem } from '../../../lib/contextmenu.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { recallSelection, rememberSelection } from '../../../lib/lastSelection';
-  import { confirmProd, isProdEnv } from '../../../lib/confirmProd';
+  import { isProdEnv } from '../../../lib/confirmProd';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
   import { copyWithToast } from '../../../lib/clipboard';
@@ -31,30 +30,21 @@
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { jenkinsApi } from '../../../lib/api/jenkins';
-  import type { JenkinsController, JenkinsJobExt, JenkinsJobViewExt, JenkinsPin } from '../../../lib/api/types';
+  import type { JenkinsController, JenkinsJobViewExt } from '../../../lib/api/types';
   import { jenkinsExtApi } from './jenkinsExtApi';
   import { JenkinsStatusStore } from './jenkinsStatusStore.svelte';
-  import { pageMemory, pinMemory } from './jenkinsPageMemory';
-  import type { GroupEntry } from './jobGroups';
-  import { runAbort, runRebuild, runRepoScan, whereText } from './jenkinsActions';
+  import { pageMemory, warmFor } from './jenkinsPageMemory';
+  import { JenkinsPane } from './jenkinsPane.svelte';
+  import { runAbort, runRebuild, runRepoScan, runStartBuild, whereText } from './jenkinsActions';
   import { startBuildCorrelate, startQueueFollow, TimerBag, type ScopedQueue } from './jenkinsFollowers';
   import BuildPage from './BuildPage.svelte';
-  import JenkinsJobTree from './JenkinsJobTree.svelte';
+  import JobsPane from './JobsPane.svelte';
   import ParamsModal from './ParamsModal.svelte';
   import QueuePopover from './QueuePopover.svelte';
   import { findJob, isContainer, jobLabel, landingJob, parentOf } from './jenkinsModel';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { jenkinsOpen, type JenkinsOpenRequest } from '../../../lib/jenkins/jenkinsOpen.svelte';
-  import {
-    getJenkinsLanding,
-    getJenkinsViewState,
-    setJenkinsLanding,
-    setJenkinsViewState,
-    touchRecent,
-    type JenkinsBuildTab,
-    type JobGroup,
-    type RecentJob,
-  } from './jenkinsViewState';
+  import { getJenkinsViewState, setJenkinsViewState, type JenkinsBuildTab } from './jenkinsViewState';
 
   // Replay (design §4 layer 3) and Diagnose (layer 4) load as their own chunks.
   const Replay = lazyComponent(() => import('../../../lib/jenkins/ReplayModal.svelte'));
@@ -87,14 +77,7 @@
   /** Work that must not hold up the first paint of a return: after the frame. */
   const afterPaint = (fn: () => void) => requestAnimationFrame(() => timers.schedule(fn, 0));
 
-  let filter = $state('');
-  let collapsed = $state<JobGroup[]>([]);
-  const collapsedSet = $derived(new Set(collapsed));
-  let listScroll = $state(0);
-  let recents = $state.raw<RecentJob[]>([]);
-  let pins = $state.raw<JenkinsPin[]>(pinMemory.pins ?? []);
-  let pinsReady: Promise<void> = Promise.resolve();
-  let landing = $state(getJenkinsLanding());
+  const pane = new JenkinsPane(() => ctrl);
   /** One line above the build: the saved build is gone, the newest is shown. */
   let note = $state('');
   /** Find builds is open, with this first query. */
@@ -126,6 +109,10 @@
   const isCtrl = (id: string) => () => mounted && ctrl.id === id;
   const isBuild = (id: string, full: string, n: number) => () =>
     mounted && ctrl.id === id && selected === full && buildStore.number === n;
+  /** `fn` on the open build, if any (the build page's retries and tab reads). */
+  const onOpen = (fn: (full: string, n: number, isCurrent: () => boolean) => void) => () => {
+    if (selected && buildStore.number !== null) fn(selected, buildStore.number, isBuild(ctrl.id, selected, buildStore.number));
+  };
 
   function stopQueueFollow(clearState = true): void {
     queuePoller?.stop();
@@ -154,87 +141,6 @@
     void loadTree();
   }
 
-  // ---- pins, groups, kept pane state ----
-
-  /** Every connection's pins (the Pinned group shows them all, others labelled);
-   *  `refresh` on the strip's existing 15 s tick refreshes pinned jobs' facts. */
-  function loadPins(refresh = false): Promise<void> {
-    pinsReady = jenkinsApi
-      .pins(undefined, refresh)
-      .then((p) => {
-        if (mounted) pins = pinMemory.pins = p;
-      })
-      .catch(() => {
-        /* keep the last list; the group is a convenience */
-      });
-    return pinsReady;
-  }
-
-  const pinnedHere = $derived(new Set(pins.filter((p) => p.controller_id === ctrl.id).map((p) => p.job)));
-
-  async function togglePin(full: string, on: boolean): Promise<void> {
-    const before = pins;
-    pins = pinMemory.pins = on
-      ? [...pins, { controller_id: ctrl.id, controller_name: ctrl.name, job: full, created_at: new Date().toISOString(), last_build: undefined }]
-      : pins.filter((p) => !(p.controller_id === ctrl.id && p.job === full));
-    try {
-      if (on) await jenkinsApi.pin(ctrl.id, full);
-      else await jenkinsApi.unpin(ctrl.id, full);
-    } catch (e) {
-      if (mounted) pins = pinMemory.pins = before;
-      toastError(on ? `Couldn’t pin ${jobLabel(full)}` : `Couldn’t unpin ${jobLabel(full)}`, e);
-    }
-  }
-
-  const groupData = $derived.by(() => {
-    const here = (p: JenkinsPin) => p.controller_id === ctrl.id;
-    return {
-      // SLOT (builder jinput): builds paused on an input step, from its cheap
-      // per-controller "waiting" read — GroupEntry { job, number, note:
-      // 'Waiting for input', at }. Empty until it is wired.
-      waiting: [] as GroupEntry[],
-      pinned: pins.map<GroupEntry>((p) => ({
-        job: p.job,
-        build: p.last_build ?? (here(p) ? findJob(treeStore.tree, p.job)?.last_build : undefined) ?? null,
-        at: p.last_build?.timestamp,
-        where: here(p) ? undefined : p.controller_name,
-        controller: here(p) ? undefined : p.controller_id,
-      })),
-      recent: recents.map<GroupEntry>((r) => ({
-        job: r.job,
-        build: findJob(treeStore.tree, r.job)?.last_build ?? (r.number !== null ? { number: r.number, result: r.result, building: r.building, timestamp: r.at, duration_ms: 0 } : null),
-        at: r.at,
-      })),
-    };
-  });
-
-  /** Leaf jobs the tree holds (the All jobs count). */
-  const allCount = $derived.by(() => {
-    let n = 0;
-    const walk = (list: readonly JenkinsJobExt[]): void => {
-      for (const j of list) {
-        if (!isContainer(j)) n++;
-        if (j.children) walk(j.children);
-      }
-    };
-    walk(treeStore.tree);
-    return n;
-  });
-
-  function openEntry(en: GroupEntry): void {
-    if (en.controller) {
-      jenkinsOpen.open({ controller: en.controller, job: en.job, number: en.number ?? undefined });
-      return;
-    }
-    phoneOpen = true;
-    if (en.job !== selected || (en.number != null && en.number !== buildStore.number)) void selectJob(en.job, en.number ?? undefined);
-  }
-
-  function toggleGroup(g: JobGroup): void {
-    collapsed = collapsedSet.has(g) ? collapsed.filter((x) => x !== g) : [...collapsed, g];
-    setJenkinsViewState(ctrl.id, { collapsed });
-  }
-
   // Phone: which level is shown is kept too (the back control keeps the list's
   // scroll: both levels stay mounted).
   $effect(() => {
@@ -245,7 +151,7 @@
   // ⌘K: Find builds while the page is open.
   $effect(() =>
     registry.register('ci-console', [
-      { id: 'ci.find-builds', title: 'Find builds…', group: 'CI/CD', keywords: 'jenkins search build version branch commit parameter person', run: () => (findQuery = filter.trim()) },
+      { id: 'ci.find-builds', title: 'Find builds…', group: 'CI/CD', keywords: 'jenkins search build version branch commit parameter person', run: () => (findQuery = pane.filter.trim()) },
     ]),
   );
 
@@ -261,10 +167,7 @@
       timers.clear();
       statusStore.reset();
       const saved = getJenkinsViewState(id);
-      filter = saved?.filter ?? '';
-      collapsed = saved?.collapsed ?? [];
-      listScroll = saved?.listScroll ?? 0;
-      recents = saved?.recents ?? [];
+      pane.restore(saved);
       buildTab = saved?.tab ?? 'log';
       note = '';
       paramsOpen = false;
@@ -275,14 +178,7 @@
       handedOff = jenkinsOpen.pending?.controller === id;
       jobError = '';
       canBuildRetrying = false;
-      const warm =
-        !handedOff &&
-        !!saved?.job &&
-        treeStore.tree.length > 0 &&
-        mem.jobView?.job === saved.job &&
-        !!buildStore.view &&
-        buildStore.number === saved.number;
-      if (warm) {
+      if (!handedOff && saved?.job && warmFor(mem, saved)) {
         selected = saved.job;
         jobView = mem.jobView!.view;
         phoneOpen = saved.phoneBuild;
@@ -290,7 +186,7 @@
           if (!isCtrl(id)()) return;
           void loadTree(false);
           void loadJobBuilds();
-          void loadPins();
+          void pane.loadPins();
           void statusStore.load(id, false, isCtrl(id));
         });
         return;
@@ -300,7 +196,7 @@
       selected = null;
       jobView = null;
       phoneOpen = !!saved?.job && !!saved.phoneBuild;
-      void loadPins();
+      void pane.loadPins();
       if (!handedOff && saved?.job) {
         void selectJob(saved.job, saved.number ?? undefined, { restoring: true, restoreStageId: saved.stageId });
       }
@@ -326,12 +222,10 @@
       });
       return;
     }
-    await pinsReady;
+    await pane.pinsReady;
     if (!mounted || ctrl.id !== id || selected || handedOff) return;
-    const waiting = groupData.waiting.map((e) => e.job);
-    const pinned = pins.filter((p) => p.controller_id === id).map((p) => p.job);
-    const full = landingJob(loaded, waiting, pinned, recallSelection(`jenkins.job.${id}`), landing);
-    if (full) void selectJob(full, groupData.waiting.find((e) => e.job === full)?.number ?? findJob(loaded, full)?.last_build?.number);
+    const full = landingJob(loaded, pane.waiting.map((e) => e.job), [...pane.pinnedHere], recallSelection(`jenkins.job.${id}`), pane.landing);
+    if (full) void selectJob(full, pane.waiting.find((e) => e.job === full)?.number ?? findJob(loaded, full)?.last_build?.number);
   }
 
   /** After a reload the kept open folders are open but not read: read them,
@@ -371,7 +265,7 @@
     if (pick !== undefined) {
       await Promise.all([loadJob(pick, opts?.restoring, true), openBuild(pick, true, opts?.restoring)]);
       // A kept build Jenkins no longer has: the job's newest, with a note.
-      const newest = jobView?.builds[0]?.number;
+      const newest = mem.jobView?.job === full ? mem.jobView.view.builds[0]?.number : undefined;
       if (opts?.restoring && buildStore.missing && newest !== undefined && newest !== pick && isCtrl(id)() && selected === full) {
         note = `Build #${pick} is no longer on Jenkins — showing #${newest}, the newest.`;
         await openBuild(newest);
@@ -426,7 +320,7 @@
     const full = selected;
     await buildStore.loadBuild(id, full, n, buildTab, land, isBuild(id, full, n), onBuildFinished);
     const d = buildStore.view?.detail;
-    if (d && isBuild(id, full, n)()) recents = touchRecent(id, { job: full, number: d.number, result: d.result ?? null, building: d.building });
+    if (d && isBuild(id, full, n)()) pane.touch({ job: full, number: d.number, result: d.result ?? null, building: d.building });
   }
 
   async function loadJobBuilds(): Promise<void> {
@@ -462,7 +356,7 @@
   // Strip refreshes every 15 s while visible: count projection when popover is closed, full details when open.
   $effect(() => {
     const id = ctrlKey;
-    const p = pollWhileVisible((signal) => Promise.all([statusStore.load(id, !!popAnchor, isCtrl(id), signal), pins.length ? loadPins(true) : null]).then(() => true), {
+    const p = pollWhileVisible((signal) => Promise.all([statusStore.load(id, !!popAnchor, isCtrl(id), signal), pane.pins.length ? pane.loadPins(true) : null]).then(() => true), {
       ms: 15_000,
       immediate: false,
     });
@@ -483,23 +377,11 @@
     const targetCtrl = ctrl;
     const full = selected;
     if (!full || !jobView || paramsBusy) return;
-    const secret = new Set(jobView.parameters.filter((p) => p.kind === 'password').map((p) => p.name));
-    const what = Object.entries(values)
-      .map(([k, v]) => `${k} = ${secret.has(k) ? '••• (set)' : v}`)
-      .join('\n');
     paramsBusy = true;
     paramsError = '';
     try {
-      const ok = await confirmProd({
-        env: targetCtrl.environment,
-        where: `${jobLabel(full)} on ${targetCtrl.name}`,
-        verb: 'Build',
-        what: what || 'No parameters (the job’s defaults).',
-        typed: isProdEnv(targetCtrl.environment) ? jobLabel(full) : undefined,
-      });
-      if (!ok || !mounted || ctrl.id !== targetCtrl.id) return;
-      const r = await jenkinsApi.startBuild(targetCtrl.id, full, values, full);
-      if (!mounted) return;
+      const r = await runStartBuild(targetCtrl, full, jobView.parameters, values, () => mounted && ctrl.id === targetCtrl.id);
+      if (!r || !mounted) return;
       if (ctrl.id === targetCtrl.id) paramsOpen = false;
       toasts.success('Build queued', `${full} on ${targetCtrl.name}`);
       if (ctrl.id !== targetCtrl.id) return;
@@ -544,15 +426,7 @@
     });
   }
 
-  function correlateNewBuild(opts: {
-    controllerId: string;
-    controllerName: string;
-    controllerUrl: string;
-    job: string;
-    sourceNumber: number;
-    minNumber: number;
-    kind: 'rebuild' | 'replay';
-  }): void {
+  function correlateNewBuild(opts: { controllerId: string; controllerName: string; controllerUrl: string; job: string; sourceNumber: number; minNumber: number; kind: 'rebuild' | 'replay' }): void {
     stopCorrelate();
     correlatePoller = startBuildCorrelate({
       ...opts,
@@ -604,15 +478,7 @@
         void statusStore.load(targetCtrl.id, !!popAnchor, isCtrl(targetCtrl.id));
         if (queueId !== undefined) follow(full, queueId, targetCtrl.id);
         else {
-          correlateNewBuild({
-            controllerId: targetCtrl.id,
-            controllerName: targetCtrl.name,
-            controllerUrl: targetCtrl.url,
-            job: full,
-            sourceNumber: n,
-            minNumber: before + 1,
-            kind: 'rebuild',
-          });
+          correlateNewBuild({ controllerId: targetCtrl.id, controllerName: targetCtrl.name, controllerUrl: targetCtrl.url, job: full, sourceNumber: n, minNumber: before + 1, kind: 'rebuild' });
         }
       },
     });
@@ -658,22 +524,17 @@
     handedOff = true;
     phoneOpen = true;
     await selectJob(req.job, req.number);
-    if (!mounted || ctrl.id !== req.controller) return;
-    if (req.number === undefined && req.queue_id !== undefined) {
-      follow(req.job, req.queue_id, req.controller);
-    } else if (req.number === undefined && req.replay_base !== undefined) {
-      correlateNewBuild({
-        controllerId: req.controller,
-        controllerName: ctrl.name,
-        controllerUrl: ctrl.url,
-        job: req.job,
-        sourceNumber: req.replay_base,
-        minNumber: req.next_build_number ?? req.replay_base + 1,
-        kind: 'replay',
-      });
-    } else if (req.number === undefined) {
-      replayedUnseen(req.job, ctrl.name, ctrl.url);
-    }
+    if (mounted && ctrl.id === req.controller && req.number === undefined) followNew(req.job, ctrl, req);
+  }
+
+  /** A build started elsewhere (Replay) without its number yet: follow its
+   *  queue item, else find it by its cause, else say it ran. */
+  function followNew(full: string, c: JenkinsController, r: { queue_id?: number; next_build_number?: number; replay_base?: number }): void {
+    if (r.queue_id !== undefined) follow(full, r.queue_id, c.id);
+    else if (r.replay_base !== undefined) {
+      const minNumber = r.next_build_number ?? r.replay_base + 1;
+      correlateNewBuild({ controllerId: c.id, controllerName: c.name, controllerUrl: c.url, job: full, sourceNumber: r.replay_base, minNumber, kind: 'replay' });
+    } else replayedUnseen(full, c.name, c.url);
   }
 
   function replayStarted(
@@ -687,21 +548,7 @@
       void loadJobBuilds().then(() => {
         if (mounted && ctrl.id === targetCtrl.id && selected === full) void openBuild(r.number!, false);
       });
-    } else if (r.queue_id !== undefined) {
-      follow(full, r.queue_id, targetCtrl.id);
-    } else if (r.replay_base !== undefined) {
-      correlateNewBuild({
-        controllerId: targetCtrl.id,
-        controllerName: targetCtrl.name,
-        controllerUrl: targetCtrl.url,
-        job: full,
-        sourceNumber: r.replay_base,
-        minNumber: r.next_build_number ?? r.replay_base + 1,
-        kind: 'replay',
-      });
-    } else {
-      replayedUnseen(full, targetCtrl.name, targetCtrl.url);
-    }
+    } else followNew(full, targetCtrl, r);
   }
 
   function replayedUnseen(full: string, ctrlName = ctrl.name, ctrlUrl = ctrl.url): void {
@@ -746,50 +593,6 @@
     return items;
   }
 
-  function rowMenu(j: JenkinsJobExt): MenuItem[] {
-    const items: MenuItem[] = [];
-    if (!isContainer(j)) {
-      const on = pinnedHere.has(j.full_name);
-      items.push({ label: on ? 'Unpin' : 'Pin', icon: 'pin', action: () => void togglePin(j.full_name, !on) });
-    }
-    if (j.kind === 'multibranch' && canEdit) items.push({ label: 'Scan repository now…', icon: 'refresh', action: () => void scan(j.full_name) });
-    items.push({ label: 'Open in Jenkins', icon: 'external', action: () => void openExternal(jobUrl(j.full_name)) });
-    items.push({ label: 'Copy link', icon: 'link', action: () => void copyWithToast(jobUrl(j.full_name), 'Link') });
-    return items;
-  }
-
-  function entryMenu(en: GroupEntry): MenuItem[] {
-    if (en.controller) return [{ label: `Open on ${en.where}`, icon: 'external', action: () => openEntry(en) }];
-    const on = pinnedHere.has(en.job);
-    return [
-      { label: on ? 'Unpin' : 'Pin', icon: 'pin', action: () => void togglePin(en.job, !on) },
-      { label: 'Open in Jenkins', icon: 'external', action: () => void openExternal(jobUrl(en.job)) },
-    ];
-  }
-
-  function paneMenu(): MenuItem[] {
-    return [
-      { label: 'Find builds…', icon: 'search', action: () => (findQuery = filter.trim()) },
-      { label: 'Refresh', icon: 'refresh', action: () => void loadTree() },
-      { separator: true },
-      {
-        label: 'Open on the latest failed or running build',
-        checked: landing === 'hot',
-        action: () => {
-          landing = landing === 'hot' ? 'place' : 'hot';
-          setJenkinsLanding(landing);
-        },
-      },
-    ];
-  }
-
-  function filterKeys(e: KeyboardEvent): void {
-    // Tab with text in the filter: find builds by that text (DESIGN §3).
-    if (e.key === 'Tab' && !e.shiftKey && filter.trim()) {
-      e.preventDefault();
-      findQuery = filter.trim();
-    }
-  }
 </script>
 
 <div class="jk" class:prod data-testid="jenkins-console">
@@ -811,73 +614,27 @@
     {:else}
       <ListDetail module="ci" legacy={{ w: 'otto.pane.jenkins.list.w' }} name="Jobs" open={phoneOpen} onback={() => (phoneOpen = false)} empty={treeStore.tree.length === 0} title={selected ? jobLabel(selected) : undefined}>
         {#snippet list()}
-          <ListPane menu={paneMenu} testid="jk-jobs">
-            {#snippet searchRow()}<input
-                class="input"
-                dir="auto"
-                aria-label="Filter jobs (Tab: find builds)"
-                placeholder="Filter jobs, Tab finds builds…"
-                bind:value={filter}
-                oninput={(e) => setJenkinsViewState(ctrl.id, { filter: e.currentTarget.value })}
-                onkeydown={filterKeys}
-                data-testid="jk-filter"
-              />{/snippet}
-            <JenkinsJobTree
-              tree={treeStore.tree}
-              open={treeStore.open}
-              {filter}
-              {selected}
-              treeError={treeStore.error}
-              folderLoading={treeStore.folderLoading}
-              folderErrors={treeStore.folderErrors}
-              rootNextOffset={treeStore.rootNextOffset}
-              rootLoadingMore={treeStore.rootLoadingMore}
-              rootMoreError={treeStore.rootMoreError}
-              onexpand={(j) => {
-                void treeStore.expand(ctrl.id, j, isCtrl(ctrl.id));
-                setJenkinsViewState(ctrl.id, { open: [...treeStore.open] });
-              }}
-              onselect={(j) => {
-                phoneOpen = true;
-                if (j.full_name !== selected) void selectJob(j.full_name);
-              }}
-              onretryfolder={(j) => void treeStore.loadFolder(ctrl.id, j, isCtrl(ctrl.id))}
-              onloadmorefolder={(j) => void treeStore.loadMoreFolder(ctrl.id, j, isCtrl(ctrl.id))}
-              onloadmoreroot={() => void treeStore.loadMoreRoot(ctrl.id, isCtrl(ctrl.id))}
-              onretrytree={() => void loadTree(false)}
-              onclearfilter={() => (filter = '')}
-              rowmenu={rowMenu}
-              groups={groupData}
-              collapsed={collapsedSet}
-              ontogglegroup={toggleGroup}
-              pinned={pinnedHere}
-              onpin={(full, on) => void togglePin(full, on)}
-              onopenentry={openEntry}
-              entrymenu={entryMenu}
-              {allCount}
-              scroll={listScroll}
-              onscroll={(top) => setJenkinsViewState(ctrl.id, { listScroll: top })}
-            />
-            {#snippet footer()}
-              <button
-                type="button"
-                class="strip"
-                aria-haspopup="dialog"
-                onclick={(e) => {
-                  popAnchor = e.currentTarget;
-                  void statusStore.load(ctrl.id, true, isCtrl(ctrl.id));
-                }}
-                disabled={!statusStore.status && !statusStore.error}
-                data-testid="jk-strip"
-              >
-                {#if statusStore.status}
-                  Queue {statusStore.queueCount} · Agents {statusStore.agentsOnline}/{statusStore.agentsTotal} online{#if statusStore.error} · stale{/if}
-                {:else}
-                  Queue and agents unavailable
-                {/if}
-              </button>
-            {/snippet}
-          </ListPane>
+          <JobsPane
+            controller={ctrl.id}
+            {pane}
+            tree={treeStore}
+            status={statusStore}
+            {selected}
+            isCurrent={isCtrl(ctrl.id)}
+            onopen={(full, n) => {
+              phoneOpen = true;
+              if (full !== selected || (n !== undefined && n !== buildStore.number)) void selectJob(full, n);
+            }}
+            onretrytree={() => void loadTree(false)}
+            onrefresh={() => void loadTree()}
+            onfind={(q) => (findQuery = q)}
+            onstrip={(anchor) => {
+              popAnchor = anchor;
+              void statusStore.load(ctrl.id, true, isCtrl(ctrl.id));
+            }}
+            onscan={canEdit ? (mb) => void scan(mb) : undefined}
+            jobUrl={(full) => jobUrl(full)}
+          />
         {/snippet}
 
         {#if treeStore.tree.length === 0}
@@ -953,9 +710,7 @@
               ontab={(t) => {
                 buildTab = t;
                 setJenkinsViewState(ctrl.id, { tab: t });
-                if (selected && buildStore.number !== null) {
-                  buildStore.ensureTabData(t, ctrl.id, selected, isBuild(ctrl.id, selected, buildStore.number));
-                }
+                onOpen((f, _n, cur) => buildStore.ensureTabData(t, ctrl.id, f, cur))();
               }}
               onstage={(s) => {
                 buildStore.stage = s;
@@ -965,32 +720,18 @@
               refresh={buildStore.refresh}
               buildUrl="{jobUrl(selected)}{buildStore.view.detail.number}/"
               ondiagnose={() => (diagnoseFor = { job: selected!, number: buildStore.view!.detail.number })}
-              onretrystages={() => {
-                if (selected && buildStore.number !== null) {
-                  void buildStore.retryStages(ctrl.id, selected, buildStore.number, isBuild(ctrl.id, selected, buildStore.number));
-                }
-              }}
+              onretrystages={onOpen((f, n, cur) => void buildStore.retryStages(ctrl.id, f, n, cur))}
               stagesRetrying={buildStore.stagesRetrying}
-              onretrytests={() => {
-                if (selected && buildStore.number !== null) {
-                  void buildStore.loadTestsPage(ctrl.id, selected, buildStore.number, 0, false, isBuild(ctrl.id, selected, buildStore.number));
-                }
-              }}
+              onretrytests={onOpen((f, n, cur) => void buildStore.loadTestsPage(ctrl.id, f, n, 0, false, cur))}
               testsLoading={buildStore.testsLoading}
-              onmoretests={() => {
+              onmoretests={onOpen((f, n, cur) => {
                 const next = buildStore.view?.tests?.next_suite_offset;
-                if (next !== undefined && selected && buildStore.number !== null) {
-                  void buildStore.loadTestsPage(ctrl.id, selected, buildStore.number, next, true, isBuild(ctrl.id, selected, buildStore.number));
-                }
-              }}
+                if (next !== undefined) void buildStore.loadTestsPage(ctrl.id, f, n, next, true, cur);
+              })}
               testsLoadingMore={buildStore.testsLoadingMore}
               extrasLoading={buildStore.extrasLoading}
               extrasError={buildStore.extrasError}
-              onretryextras={() => {
-                if (selected && buildStore.number !== null) {
-                  void buildStore.loadExtras(ctrl.id, selected, buildStore.number, isBuild(ctrl.id, selected, buildStore.number));
-                }
-              }}
+              onretryextras={onOpen((f, n, cur) => void buildStore.loadExtras(ctrl.id, f, n, cur))}
             />
           {/if}
         {/if}
@@ -1012,11 +753,7 @@
     query={findQuery}
     onopen={(hit) => {
       findQuery = null;
-      if (hit.controller_id !== ctrl.id) jenkinsOpen.open({ controller: hit.controller_id, job: hit.job, number: hit.number });
-      else {
-        phoneOpen = true;
-        void selectJob(hit.job, hit.number);
-      }
+      jenkinsOpen.open({ controller: hit.controller_id, job: hit.job, number: hit.number });
     }}
     onclose={() => (findQuery = null)}
   />
@@ -1044,8 +781,6 @@
 <style>
   .jk { display: flex; flex-direction: column; height: 100%; min-height: 0; }
   .jk.prod :global(.jk-topbar) { box-shadow: inset 0 2px 0 color-mix(in srgb, var(--danger) 60%, transparent); }
-  .strip { width: 100%; border: 0; background: transparent; color: var(--text-dim); font-size: var(--fs-xs); text-align: start; padding: 4px 16px; cursor: pointer; }
-  .strip:hover:not(:disabled) { color: var(--text); }
   .inline-banner { padding: 4px 16px; border-bottom: 1px solid var(--separator); }
   .queued { display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 16px; font-size: var(--fs-s); color: var(--text-dim); border-bottom: 1px solid var(--separator); }
 </style>

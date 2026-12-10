@@ -359,7 +359,7 @@
               {#snippet actions()}
                 {#if onpin && !isContainer(j)}
                   {@const on = pinned.has(j.full_name)}
-                  <button type="button" class="icon-btn" class:on aria-pressed={on} aria-label="{on ? 'Unpin' : 'Pin'} {jobLabel(j.full_name)}" title={on ? 'Unpin' : 'Pin'} onclick={(e) => { e.stopPropagation(); onpin(j.full_name, !on); }} data-testid="jk-pin-{j.full_name}"><Icon name="pin" size={12} /></button>
+                  <button type="button" class="icon-btn" class:pin-on={on} aria-pressed={on} aria-label="{on ? 'Unpin' : 'Pin'} {jobLabel(j.full_name)}" title={on ? 'Unpin' : 'Pin'} onclick={(e) => { e.stopPropagation(); onpin(j.full_name, !on); }} data-testid="jk-pin-{j.full_name}"><Icon name="pin" size={12} /></button>
                 {/if}
               {/snippet}
             </SideRow>
@@ -465,7 +465,7 @@
     font-size: var(--fs-xs);
     font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.06em;
     text-align: start;
     cursor: pointer;
   }
@@ -473,7 +473,7 @@
     cursor: default;
   }
   .group:focus-visible {
-    outline: 2px solid var(--accent-solid);
+    outline: 2px solid var(--accent-text);
     outline-offset: -2px;
   }
   .group-label {
@@ -484,7 +484,7 @@
     font-variant-numeric: tabular-nums;
     font-weight: 400;
   }
-  .icon-btn.on {
+  .pin-on {
     color: var(--accent-text);
   }
 </style>
