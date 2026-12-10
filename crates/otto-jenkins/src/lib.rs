@@ -18,6 +18,7 @@ pub mod controllers;
 pub mod diagnose;
 pub mod dsl;
 pub mod http;
+pub mod joblog;
 pub mod jobs;
 pub mod lsp;
 pub mod nodes;
@@ -44,6 +45,10 @@ pub use http::route_capability;
 pub trait JenkinsCtx: Send + Sync + 'static {
     fn pool(&self) -> DbPool;
     fn secrets(&self) -> &Arc<dyn SecretStore>;
+    /// Where the Jenkins log cache lives (`<data_dir>/jenkins-logs`).
+    fn log_cache_root(&self) -> Option<std::path::PathBuf> {
+        joblog::cache::default_root()
+    }
 }
 
 /// All `/jenkins/*` routes (handler-relative templates; nested under `/api/v1`).

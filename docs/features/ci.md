@@ -141,6 +141,50 @@ at most). Code: `ui/src/modules/ci/jenkins/BuildLog.svelte` and
   least 44 px; a block row puts its outcome on a second line; lines wrap and
   timestamps are off by default.
 
+## Log engine (structured log)
+
+The daemon reads a build's console into a cache file and parses it into an
+outline (code: `crates/otto-jenkins/src/joblog/`; routes: `docs/contracts/api.md`
+"Jenkins log engine"). The page loads it in three lazy levels — stages, a
+stage's blocks, a block's lines — so no log is ever held whole in the window.
+
+- **Download.** `logText/progressiveText` from where the last read stopped,
+  at most 16 MiB / about 2 s per request; a 100 MB log fills over several
+  calls and the outline reports `fetched` of `total` bytes. Hidden console
+  notes are removed and CRLF becomes LF, so the file reads like
+  `consoleText`. A running build parses only the new bytes each time.
+- **Outline.** Stages (nested and parallel branches) → blocks, one per step
+  (`sh`, `httpRequest`, `sleep`, `input`, `checkout`, …) or a run of
+  `echo`-like steps; wrapper steps (`withCredentials`, `dir`, …) are
+  structure. A sequence of blocks repeated three times or more (a poll loop)
+  folds into one `loop` block with its checks. Each block has a kind, title,
+  summary fields (command, HTTP status, Docker steps, test counts, approver,
+  commit), status and error/warning counts.
+- **Formatted body.** Opening a block runs the detectors over its lines only:
+  HTTP calls, JSON, YAML and other files, tables, Docker build/push, test
+  results, frontend builds, stack traces, key=value rows (changed keys marked),
+  application logs, git, input, Kubernetes/Helm, and other CI tools' fold
+  groups. A block over 2 MiB / 20,000 lines stays plain unless forced.
+- **Safety.** No line is dropped or reordered: the blocks cover every line
+  exactly once, in order. An unbalanced marker closes at its parent's end,
+  stage nesting stops at 32 levels, each detector is bounded in size and time
+  and leaves plain text when unsure.
+- **Cache.** `<data_dir>/jenkins-logs/<controller>/`, one `.log` (and, once
+  the build finished, an `.outline.json`) per build. A finished build is
+  answered from disk while the log file is the size it was parsed at. Capped
+  at 1 GiB: the oldest finished builds go first. Settings → Storage reads
+  `GET /jenkins/log-cache` and clears with `DELETE /jenkins/log-cache`
+  (CI Admin).
+- **Agents.** `…/log/agent-outline` is the compact, redacted form (stage
+  paths, failing blocks with a short excerpt, optionally one block's text)
+  behind `otto.jenkins_build_outline`.
+- **Speed.** 25 real consoles (8 MB) parse in about 55 ms; 100 MB in about
+  0.5 s (optimised build).
+
+**Troubleshooting.** A log that looks stale after a Jenkins-side rewrite:
+clear the cache in Settings → Storage. A block that shows plain text: it was
+over the formatting cap (use **Format anyway**) or no detector was sure.
+
 ## Who can use a controller
 
 A controller and its API token belong to this Otto, not to the person who
@@ -158,7 +202,7 @@ controller's URL to another scheme, host or port asks for the token again.
 **Agents.** `otto.jenkins_build_log` being off only keeps that tool out of
 the agents' tool list; it is not a security boundary. An agent session's API
 token acts as its owner, so an owner with CI View lets it call the read
-routes (`…/log`, `…/stage-log`, `…/artifact`, `…/diagnose`) directly, and
+routes (`…/log`, `…/log/*`, `…/stage-log`, `…/artifact`, `…/diagnose`) directly, and
 `…/log` is the console as Jenkins wrote it. Build, Abort, Rebuild and Replay
 refuse an agent credential whatever it holds.
 
