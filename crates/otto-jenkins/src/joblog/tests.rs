@@ -732,6 +732,16 @@ fn detector_tests() {
     all_plain("--- PASS: TestOnlyOne (0.01s)");
 }
 
+/// A Java exception whose message runs over more than one line keeps its header.
+#[test]
+fn a_java_stack_keeps_a_multi_line_message() {
+    let p = only("com.example.shop.CartException: bad body\nSee https://example.com/troubleshooting#malformed\n\tat com.example.shop.Cart.parse(Cart.java:45)\n\tat java.base/java.lang.reflect.Method.invoke(Method.java:580)", Kind::Stack);
+    assert_eq!(p.lines[1] - p.lines[0], 4);
+    let d = p.data.unwrap();
+    assert_eq!(d["message"], "com.example.shop.CartException: bad body");
+    assert_eq!(d["frames"], 2);
+}
+
 #[test]
 fn detector_stack_traces() {
     let java = only("java.lang.IllegalStateException: no cart\n\tat java.util.Objects.requireNonNull(Objects.java:1)\n\tat com.acme.shop.Cart.pay(Cart.java:42)\nCaused by: java.io.IOException: gone\n\t... 3 more", Kind::Stack);

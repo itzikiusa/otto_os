@@ -615,6 +615,25 @@ impl Detect<'_> {
 
     // --- Stack traces -----------------------------------------------------
 
+    /// Line `i` heads a Java / Node stack: the lines of its message before the
+    /// first frame (0, or up to 3 for an exception whose message runs on).
+    fn java_lead(&self, i: usize) -> Option<usize> {
+        let t = self.l[i].as_str();
+        if is_frame(t) {
+            return None;
+        }
+        let head = t.split_once(':').map_or(t, |(h, _)| h);
+        let exception = t.starts_with("Exception in thread ")
+            || (!head.contains(' ') && (head.ends_with("Exception") || head.ends_with("Error")));
+        let max = if exception { 3 } else { 0 };
+        (0..=max).find(|&k| {
+            self.l.get(i + 1 + k).is_some_and(|s| is_frame(s))
+                && self.l[i + 1..i + 1 + k]
+                    .iter()
+                    .all(|s| !s.is_empty() && !is_frame(s))
+        })
+    }
+
     fn stack(&self, i: usize) -> Option<(usize, Part)> {
         let t = self.l[i].as_str();
         let (lang, len) = if t.starts_with("Traceback (most recent call last)") {
@@ -632,22 +651,23 @@ impl Detect<'_> {
                     || s.starts_with("exit status ")
             });
             ("go", len)
-        } else if !is_frame(t) && self.l.get(i + 1).is_some_and(|s| is_frame(s)) {
-            let len = 1 + self.run(i + 1, |s| {
-                is_frame(s)
-                    || s.starts_with("Caused by:")
-                    || s.starts_with("Caused:")
-                    || s.starts_with("Also:")
-                    || s.trim_start().starts_with("Suppressed:")
-                    || s.trim_start().starts_with("... ")
-            });
+        } else {
+            let lead = self.java_lead(i)?;
+            let len = 1
+                + lead
+                + self.run(i + 1 + lead, |s| {
+                    is_frame(s)
+                        || s.starts_with("Caused by:")
+                        || s.starts_with("Caused:")
+                        || s.starts_with("Also:")
+                        || s.trim_start().starts_with("Suppressed:")
+                        || s.trim_start().starts_with("... ")
+                });
             let node = self
                 .l
-                .get(i + 1)
+                .get(i + 1 + lead)
                 .is_some_and(|s| s.contains(".js:") || s.contains(".ts:") || s.contains("node:"));
             (if node { "node" } else { "java" }, len)
-        } else {
-            return None;
         };
         if len < 2 {
             return None;
