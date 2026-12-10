@@ -1,5 +1,8 @@
-//! Settings → Storage: what Otto keeps on disk, per category, and the
-//! clean-ups that are safe to offer.
+//! otto-storage — Settings → Storage: what Otto keeps on disk, per category,
+//! and the clean-ups that are safe to offer (docs/features/storage.md).
+//!
+//! The host hands it a [`StorageCtx`]; the `/admin/storage*` handlers (auth
+//! checks) stay in otto-server's `storage.rs`.
 //!
 //! Sizes are measured only when the Storage page asks (`GET /admin/storage`):
 //! the walk and SQLite's `dbstat` read run off the async runtime and the
@@ -19,14 +22,31 @@
 
 mod ch;
 mod files;
-pub mod routes;
+mod ops;
 
 use chrono::Utc;
+use otto_core::auth::BoxFuture;
 use otto_core::{Error, Result};
+use otto_state::audit::NewAuditEntry;
+use otto_state::DbPool;
+use otto_usage::ClickHouse;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
 
-use crate::state::ServerCtx;
+pub use ops::{clean_confirmed, report, run_retention, set_retention};
+
+/// What the host (otto-server) hands Storage.
+pub trait StorageCtx: Send + Sync {
+    fn pool(&self) -> &DbPool;
+    /// Otto's data dir.
+    fn data_dir(&self) -> &Path;
+    /// The usage store, when it is running.
+    fn clickhouse(&self) -> Option<Arc<ClickHouse>>;
+    /// Best-effort audit append.
+    fn audit(&self, entry: NewAuditEntry) -> BoxFuture<'_, ()>;
+}
 
 /// Where a category's bytes are.
 pub enum Source {
@@ -337,7 +357,7 @@ pub struct CategoryUsage {
     pub group: &'static str,
     pub hint: &'static str,
     pub bytes: u64,
-    /// The largest pieces (tables, folders), largest first; at most [`MAX_PARTS`].
+    /// The largest pieces (tables, folders), largest first; at most `MAX_PARTS`.
     pub parts: Vec<Part>,
     pub cleanable: bool,
     /// Automatic retention in days (0 = off).
@@ -377,11 +397,11 @@ pub struct Gone {
 }
 
 /// Measure everything (on demand only — see the module docs).
-pub async fn measure(ctx: &ServerCtx) -> Result<StorageReport> {
-    let tables = otto_state::storage::table_bytes(&ctx.pool).await?;
-    let stats = otto_state::maintenance::stats(&ctx.pool).await?;
+pub async fn measure(ctx: &dyn StorageCtx) -> Result<StorageReport> {
+    let tables = otto_state::storage::table_bytes(ctx.pool()).await?;
+    let stats = otto_state::maintenance::stats(ctx.pool()).await?;
     let (ch_tables, usage_store_note) = ch::table_bytes(ctx).await;
-    let dir = ctx.data_dir.clone();
+    let dir = ctx.data_dir().to_path_buf();
     let fs = tokio::task::spawn_blocking(move || files::measure(&dir, &claimed_paths()))
         .await
         .map_err(|e| Error::Internal(format!("storage measure task: {e}")))?;
@@ -518,8 +538,8 @@ fn assemble(
 /// Setting key: `{ "<category id>": <days> }`; a missing or zero entry is off.
 pub const RETENTION_SETTING: &str = "storage_retention";
 
-pub async fn retention(ctx: &ServerCtx) -> HashMap<String, u32> {
-    otto_state::SettingsRepo::new(ctx.pool.clone())
+pub async fn retention(ctx: &dyn StorageCtx) -> HashMap<String, u32> {
+    otto_state::SettingsRepo::new(ctx.pool().clone())
         .get(RETENTION_SETTING)
         .await
         .ok()
@@ -534,7 +554,7 @@ pub const MAX_DAYS: u32 = 3650;
 
 /// Find (and with `apply`, delete) what of `cat` is older than `days`.
 pub async fn clean(
-    ctx: &ServerCtx,
+    ctx: &dyn StorageCtx,
     cat: &'static Category,
     days: u32,
     apply: bool,
@@ -546,7 +566,7 @@ pub async fn clean(
     }
     let cutoff = Utc::now() - chrono::Duration::days(i64::from(days));
     let cut = otto_state::convert::fmt(cutoff);
-    let pool = &ctx.pool;
+    let pool = ctx.pool();
     let rows = |v: Vec<otto_state::storage::RowsGone>| -> Vec<Gone> {
         v.into_iter()
             .map(|g| Gone {
@@ -567,7 +587,7 @@ pub async fn clean(
         ),
         Clean::Flows => {
             let ids = otto_state::storage::finished_flow_runs(pool, &cut).await?;
-            let dir = ctx.data_dir.clone();
+            let dir = ctx.data_dir().to_path_buf();
             // A run whose worktree is still on disk waits for the flows' own
             // clean-up (it removes worktrees through git).
             let (ids, folders) = blocking(move || files::flow_folders(&dir, ids)).await?;
@@ -582,7 +602,7 @@ pub async fn clean(
                 .await?,
             );
             if apply {
-                let dir = ctx.data_dir.clone();
+                let dir = ctx.data_dir().to_path_buf();
                 let gone = folders.clone();
                 blocking(move || files::remove(&dir, &gone)).await?;
             }
@@ -598,7 +618,7 @@ pub async fn clean(
                 _ => None,
             };
             let logs = cat.id == "ci-logs";
-            let dir = ctx.data_dir.clone();
+            let dir = ctx.data_dir().to_path_buf();
             let paths = paths_of(cat);
             let since = std::time::SystemTime::from(cutoff);
             blocking(move || {
@@ -662,17 +682,17 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 /// Give the space of deleted rows back with the existing compaction: free
 /// pages now on a compacted (incremental) file, otherwise the offline
 /// compaction at the next daemon start (no write stall now).
-async fn give_back(ctx: &ServerCtx) -> &'static str {
-    let incremental = otto_state::maintenance::stats(&ctx.pool)
+async fn give_back(ctx: &dyn StorageCtx) -> &'static str {
+    let incremental = otto_state::maintenance::stats(ctx.pool())
         .await
         .is_ok_and(|s| s.auto_vacuum == 2);
     if incremental {
-        if let Err(e) = otto_state::maintenance::hourly(&ctx.pool).await {
+        if let Err(e) = otto_state::maintenance::hourly(ctx.pool()).await {
             tracing::warn!("storage: giving free pages back failed: {e}");
         }
         return "reclaimed";
     }
-    let db = ctx.data_dir.join("otto.db");
+    let db = ctx.data_dir().join("otto.db");
     match blocking(move || otto_state::maintenance::request_compaction(&db)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) | Err(e) => tracing::warn!("storage: scheduling the compaction failed: {e}"),
@@ -681,5 +701,4 @@ async fn give_back(ctx: &ServerCtx) -> &'static str {
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
 mod tests;

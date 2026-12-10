@@ -266,14 +266,11 @@ fn workspace_and_settings_routes() -> Router<ServerCtx> {
         .route("/admin/db/stats", get(settings::db_stats))
         .route("/admin/db/compact", post(settings::db_compact))
         // Settings → Storage: sizes per category and "older than N days" clean-ups (root).
-        .route("/admin/storage", get(crate::storage::routes::report))
-        .route(
-            "/admin/storage/{id}/clean",
-            post(crate::storage::routes::clean),
-        )
+        .route("/admin/storage", get(crate::storage::report))
+        .route("/admin/storage/{id}/clean", post(crate::storage::clean))
         .route(
             "/admin/storage/{id}/retention",
-            put(crate::storage::routes::set_retention),
+            put(crate::storage::set_retention),
         )
         // Secret store status + confirmed "Secure secrets…" migration (root).
         .route("/admin/secrets/status", get(settings::secrets_status))

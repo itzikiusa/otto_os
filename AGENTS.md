@@ -58,6 +58,7 @@ Otto.app (Tauri / otto-desktop)
 | `otto-git-cmd` | Leaf crate: the hardened `git` command builder (`hardened_command`, `HARDENED_GIT_CONFIG`) shared by `otto-git` and `otto-sessions` |
 | `otto-issues` | Jira / Confluence integration |
 | `otto-channels` | Slack / Telegram bridges |
+| `otto-storage` | Settings → Storage — the category registry, on-demand measuring (otto.db `dbstat`, ClickHouse `system.parts`, the data dir), previewed "older than N days" clean-ups, opt-in hourly retention and their audit (behind `StorageCtx`; the `/admin/storage*` handlers in `otto-server`'s `storage.rs`, host glue in `modules/ctx_impls.rs`) |
 | `otto-phone` | Phone access — `tailscale serve` on/off (never Funnel) behind the `TailscaleCli` trait, QR pairing, per-phone device tokens (`otto_rbac::devices`) and the `/phone/*` routes + device-token feature-guard hooks (behind `PhoneCtx`) |
 | `otto-improve` | Self-improvement engine |
 | `otto-insights` | Insights — opt-in catch-up scheduler + reports/config/run API that runs the `insights` skill in a headless agent session (behind `InsightsCtx`) |

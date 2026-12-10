@@ -10,16 +10,15 @@
 use otto_core::{Error, Result};
 use serde_json::Value;
 
-use super::Gone;
-use crate::state::ServerCtx;
+use super::{Gone, StorageCtx};
 
 const SIZES_SQL: &str = "SELECT concat(database, '.', table) AS t, sum(bytes_on_disk) AS b \
      FROM system.parts WHERE active AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') \
      GROUP BY t ORDER BY b DESC";
 
 /// `(database.table, bytes)` of every table, and why it is empty when it is.
-pub async fn table_bytes(ctx: &ServerCtx) -> (Vec<(String, u64)>, Option<String>) {
-    let Some(ch) = ctx.usage.clickhouse() else {
+pub async fn table_bytes(ctx: &dyn StorageCtx) -> (Vec<(String, u64)>, Option<String>) {
+    let Some(ch) = ctx.clickhouse() else {
         return (Vec::new(), Some("The usage store is not running.".into()));
     };
     // A background read that may wake a parked server once, without keeping
@@ -96,13 +95,12 @@ pub fn drop_sql(p: &OldPartition) -> String {
 }
 
 pub async fn partitions(
-    ctx: &ServerCtx,
+    ctx: &dyn StorageCtx,
     prefixes: Vec<&'static str>,
     days: u32,
     apply: bool,
 ) -> Result<Vec<Gone>> {
     let ch = ctx
-        .usage
         .clickhouse()
         .ok_or_else(|| Error::Conflict("the usage store is not running".into()))?;
     let rows = ch

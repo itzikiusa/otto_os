@@ -1,0 +1,179 @@
+//! The entry points of the `/admin/storage*` handlers and the hourly pass:
+//! the cached measurement, one clean-up at a time, and the audited clean-ups
+//! and retention settings.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use otto_core::{Error, Id, Result};
+use otto_state::audit::NewAuditEntry;
+
+use super::{
+    category, clean, measure, retention, Category, Clean, CleanReport, StorageCtx, StorageReport,
+    MAX_DAYS, MIN_DAYS, RETENTION_SETTING,
+};
+
+/// The last measurement, per data dir. Measuring walks the whole data dir, so
+/// it runs only when the page asks and is reused until a refresh or a clean.
+static CACHE: tokio::sync::Mutex<Option<(PathBuf, StorageReport)>> =
+    tokio::sync::Mutex::const_new(None);
+/// One clean-up at a time (manual or automatic).
+static CLEANING: AtomicBool = AtomicBool::new(false);
+
+struct Cleaning;
+impl Cleaning {
+    fn take() -> Option<Self> {
+        CLEANING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+            .then_some(Cleaning)
+    }
+}
+impl Drop for Cleaning {
+    fn drop(&mut self) {
+        CLEANING.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn forget_measurement() {
+    *CACHE.lock().await = None;
+}
+
+/// `GET /admin/storage[?refresh=true]`: the cached (or a new) measurement,
+/// with each category's retention.
+pub async fn report(ctx: &dyn StorageCtx, refresh: bool) -> Result<StorageReport> {
+    let mut cache = CACHE.lock().await;
+    let mut report = match cache.as_ref() {
+        Some((dir, r)) if !refresh && dir == ctx.data_dir() => r.clone(),
+        _ => {
+            let r = measure(ctx).await?;
+            *cache = Some((ctx.data_dir().to_path_buf(), r.clone()));
+            r
+        }
+    };
+    drop(cache);
+    let days = retention(ctx).await;
+    for c in &mut report.categories {
+        c.retention_days = days.get(c.id).copied().unwrap_or(0);
+    }
+    Ok(report)
+}
+
+/// The person's confirmed clean-up: one at a time, audited, and the next
+/// report measures again.
+pub async fn clean_confirmed(
+    ctx: &dyn StorageCtx,
+    cat: &'static Category,
+    days: u32,
+    user_id: Id,
+) -> Result<CleanReport> {
+    let _busy =
+        Cleaning::take().ok_or_else(|| Error::Conflict("a clean-up is already running".into()))?;
+    let report = clean(ctx, cat, days, true).await?;
+    forget_measurement().await;
+    ctx.audit(NewAuditEntry {
+        user_id: Some(user_id),
+        action: "storage.clean".into(),
+        target: Some(cat.id.into()),
+        detail: Some(serde_json::json!({
+            "older_than_days": report.older_than_days,
+            "items": report.items.len(),
+            "total_bytes": report.total_bytes,
+        })),
+        ip: None,
+    })
+    .await;
+    Ok(report)
+}
+
+/// Switch a category's automatic hourly clean-up on (older than `days`) or
+/// off (0, the default).
+pub async fn set_retention(
+    ctx: &dyn StorageCtx,
+    cat: &'static Category,
+    days: u32,
+    user_id: Id,
+) -> Result<()> {
+    if cat.clean == Clean::No {
+        return Err(Error::Invalid(format!("{} is shown size-only", cat.label)));
+    }
+    if days != 0 && !(MIN_DAYS..=MAX_DAYS).contains(&days) {
+        return Err(Error::Invalid(format!(
+            "days must be 0 (off) or {MIN_DAYS}..={MAX_DAYS}"
+        )));
+    }
+    let mut all = retention(ctx).await;
+    if days == 0 {
+        all.remove(cat.id);
+    } else {
+        all.insert(cat.id.to_string(), days);
+    }
+    otto_state::SettingsRepo::new(ctx.pool().clone())
+        .put(RETENTION_SETTING, &serde_json::json!(all))
+        .await?;
+    ctx.audit(NewAuditEntry {
+        user_id: Some(user_id),
+        action: "storage.retention".into(),
+        target: Some(cat.id.into()),
+        detail: Some(serde_json::json!({ "days": days })),
+        ip: None,
+    })
+    .await;
+    Ok(())
+}
+
+/// The automatic retentions the person switched on, run from the hourly
+/// data-retention pass. Skips the pass while a manual clean-up runs.
+pub async fn run_retention(ctx: &dyn StorageCtx) {
+    let days = retention(ctx).await;
+    if days.values().all(|d| *d == 0) {
+        return;
+    }
+    let Some(_busy) = Cleaning::take() else {
+        return;
+    };
+    let mut removed = false;
+    for (id, d) in days {
+        let Some(cat) = category(&id).filter(|c| c.clean != Clean::No && d > 0) else {
+            continue;
+        };
+        // The hourly pass never wakes a stopped usage store; a background
+        // lease keeps a running one up until the pass is done.
+        let _lease = if cat.clean == Clean::ChPartitions {
+            match ctx.clickhouse().and_then(|c| c.try_keep_awake_background()) {
+                Some(lease) => Some(lease),
+                None => continue,
+            }
+        } else {
+            None
+        };
+        match clean(ctx, cat, d, true).await {
+            Ok(r) if !r.items.is_empty() => {
+                removed = true;
+                tracing::info!(
+                    "storage retention: {id} older than {d} days — {} item(s), {} bytes",
+                    r.items.len(),
+                    r.total_bytes
+                );
+                ctx.audit(NewAuditEntry {
+                    user_id: None,
+                    action: "storage.clean".into(),
+                    target: Some(cat.id.into()),
+                    detail: Some(serde_json::json!({
+                        "automatic": true,
+                        "older_than_days": d,
+                        "items": r.items.len(),
+                        "total_bytes": r.total_bytes,
+                    })),
+                    ip: None,
+                })
+                .await;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("storage retention: {id} failed: {e}"),
+        }
+    }
+    if removed {
+        forget_measurement().await;
+    }
+}

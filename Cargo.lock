@@ -5092,6 +5092,7 @@ dependencies = [
  "otto-skills",
  "otto-ssh",
  "otto-state",
+ "otto-storage",
  "otto-telemetry-collector",
  "otto-transcript",
  "otto-usage",
@@ -5222,6 +5223,23 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "otto-storage"
+version = "0.7.0"
+dependencies = [
+ "chrono",
+ "otto-core",
+ "otto-jenkins",
+ "otto-state",
+ "otto-usage",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -71,6 +71,21 @@ impl otto_phone::PhoneCtx for ServerCtx {
     }
 }
 
+impl otto_storage::StorageCtx for ServerCtx {
+    fn pool(&self) -> &otto_state::DbPool {
+        &self.pool
+    }
+    fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+    fn clickhouse(&self) -> Option<Arc<otto_usage::ClickHouse>> {
+        self.usage.clickhouse()
+    }
+    fn audit(&self, entry: otto_state::NewAuditEntry) -> BoxFuture<'_, ()> {
+        Box::pin(ServerCtx::audit(self, entry))
+    }
+}
+
 impl otto_simulators::SimulatorsCtx for ServerCtx {
     fn simulators(&self) -> &Arc<otto_simulators::SimulatorsService> {
         &self.simulators
