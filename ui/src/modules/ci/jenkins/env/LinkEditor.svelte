@@ -103,7 +103,7 @@
 </script>
 
 <Modal title="Linked repositories · {job}" width={820} {onclose} {dirty} bottom={viewport.isPhone}>
-  <form id="jk-env-link" class="form" onsubmit={save}>
+  <form id="jk-env-link" class="form" class:phone={viewport.isPhone} onsubmit={save}>
     <p class="hint">Optional. Environments are presets saved once on the connection; this job gives its deploy name. Every field can still be changed here.</p>
     <div class="grid">
       <div class="field">
@@ -184,6 +184,11 @@
 {/if}
 
 <style>
+  /* Phone: fields and buttons take a finger (44 px). */
+  .form.phone :global(:is(.input, .btn)),
+  .form.phone .linkish {
+    min-block-size: 44px;
+  }
   .form {
     display: flex;
     flex-direction: column;

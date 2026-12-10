@@ -84,7 +84,7 @@
   });
 </script>
 
-<div class="envtab" bind:this={scroller} data-testid="jk-env-tab">
+<div class="envtab" class:phone={viewport.isPhone} bind:this={scroller} data-testid="jk-env-tab">
   <div class="bar">
     {#if link}
       <span class="facts">
@@ -337,8 +337,18 @@
     justify-content: center;
   }
   .table.phone .pick {
-    inline-size: var(--hit-min);
-    block-size: var(--hit-min);
+    inline-size: 44px;
+    block-size: 44px;
+  }
+  /* Phone: every control of the tab and its cards takes a finger (44 px). */
+  .envtab.phone :global(:is(.btn, .input, .segmented button)),
+  .table.phone .linkish {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+  .table.phone .linkish {
+    display: inline-flex;
+    align-items: center;
   }
   .table.phone .dot {
     inline-size: 24px;

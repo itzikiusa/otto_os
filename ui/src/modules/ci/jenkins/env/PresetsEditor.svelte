@@ -71,7 +71,7 @@
 </script>
 
 <Modal title="Environment presets" width={820} {onclose} {dirty} bottom={viewport.isPhone}>
-  <form id="jk-env-presets" class="form" onsubmit={save}>
+  <form id="jk-env-presets" class="form" class:phone={viewport.isPhone} onsubmit={save}>
     <p class="hint">Saved once on this connection and reused by every job you link; a job only gives its deploy name and project.</p>
     <div class="grid">
       <div class="field">
@@ -109,6 +109,11 @@
 </Modal>
 
 <style>
+  /* Phone: fields and buttons take a finger (44 px). */
+  .form.phone :global(:is(.input, .btn)),
+  .form.phone .linkish {
+    min-block-size: 44px;
+  }
   .form {
     display: flex;
     flex-direction: column;
