@@ -40,13 +40,14 @@ export async function tryOnController(path: string): Promise<void> {
   const repo = ideGit.findKnownRepoForPath(path);
   const branch = repo ? await gitApi.status(repo.id).then((s) => s.branch, () => null) : null;
   const tab = ide.tabs.find((t) => t.path === path);
-  const unsaved = !!tab && tab.content !== tab.savedContent;
+  const script = ide.getBuffer(path); // the live buffer: tab.content lags the editor
+  const unsaved = !!tab && script !== tab.savedContent;
   const { default: ReplayModal } = await import('../../../lib/jenkins/ReplayModal.svelte');
   const app = mount(ReplayModal, {
     target: document.body,
     props: {
       controller: chosen,
-      script: ide.getBuffer(path),
+      script,
       remote: repo?.remote_url ?? null,
       branch,
       source: `${ide.relativePath(path)}${unsaved ? ' (with unsaved edits)' : ''}`,
