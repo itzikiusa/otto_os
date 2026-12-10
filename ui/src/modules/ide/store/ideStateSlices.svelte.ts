@@ -133,6 +133,8 @@ export class IdeDebugState {
   sessions = $state.raw<IdeDebugSessionSnapshot[]>([]);
   /** Sessions that stopped while another one was paused: marked in the switcher, not shown. */
   attention = $state.raw<string[]>([]);
+  /** Sessions whose Stop is in flight: Stop (or Restart) again kills them. */
+  stopping = $state.raw<string[]>([]);
   expandedVariables = $state.raw<Record<number, IdeVariable[]>>({});
   watches = $state<IdeWatch[]>([]);
   replEntries = $state<IdeReplEntry[]>([]);
@@ -149,6 +151,7 @@ export class IdeDebugState {
     this.activeDebug = null;
     this.sessions = [];
     this.attention = [];
+    this.stopping = [];
     this.expandedVariables = {};
     this.replEntries = [];
     this.debugLoading = false;

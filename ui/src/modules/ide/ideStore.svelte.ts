@@ -720,9 +720,9 @@ class IdeStore {
     else if (this.activeDebug) await this.debugHub.restart(this.activeDebug.id);
     else await this.startDebug(this.debugState.lastDebugLaunch ?? {});
   };
-  /** A Stop in flight: Stop again kills the debuggee (no graceful `terminate`). */
-  debugStopping = $state(false);
-  stopDebug = async (): Promise<void> => { if (this.debugStopping) return this.debugCommand('kill'); this.debugStopping = true; try { await this.debugCommand('stop'); } finally { this.debugStopping = false; } };
+  /** A Stop in flight on the shown session: Stop again kills the debuggee (`IdeDebugHub.stop`). */
+  get debugStopping(): boolean { return !!this.activeDebug && this.debugState.stopping.includes(this.activeDebug.id); }
+  stopDebug = async (): Promise<void> => { if (this.activeDebug) await this.debugHub.stop(this.activeDebug.id); };
   runToCursor = (path?: string, line?: number) => this.debugCommand('run_to_cursor', { path: path ?? this._activePath ?? undefined, line: line ?? this.cursorInfo.line });
   selectFrame = (frameId: number, threadId?: number) => this.debugCommand('select_frame', { frame_id: frameId, thread_id: threadId });
   expandVariables(variablesRef: number): Promise<IdeVariable[]> { return loadLspMod().then((m) => m.runExpandVariables(this, variablesRef)); }

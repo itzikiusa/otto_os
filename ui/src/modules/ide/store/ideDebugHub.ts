@@ -139,18 +139,29 @@ export class IdeDebugHub {
     }));
   }
 
-  /** A live session restarts server-side with its own (unredacted) launch spec; an ended one is launched again. */
+  /** A live session restarts server-side with its own (unredacted) launch spec; an ended one is launched
+   *  again — and so is one whose Stop is in flight, after it is killed. */
   async restart(id: string): Promise<void> {
     const s = this.find(id);
     if (!s) return;
-    if (isEndedDebug(s)) { await this.host.startDebug(this.memos.get(id) ?? launchMemoOf(s)); return; }
+    if (this.host.debugState.stopping.includes(id)) await this.stop(id);
+    if (isEndedDebug(s) || this.host.debugState.stopping.includes(id)) { await this.host.startDebug(this.memos.get(id) ?? launchMemoOf(s)); return; }
     if (idePreferences.current.autoSave) await this.host.flushAutoSave();
     await (await loadDebugEnvMod()).sendDebugAction(this.host, 'restart', {}, (x) => this.apply(x), s);
   }
 
+  /** Stop; pressed again while that Stop is in flight, `kill` (no graceful `terminate`). */
   async stop(id: string): Promise<void> {
     const s = this.find(id);
-    if (s && !isEndedDebug(s)) await (await loadDebugEnvMod()).sendDebugAction(this.host, 'stop', {}, (x) => this.apply(x), s);
+    if (!s || isEndedDebug(s)) return;
+    const ds = this.host.debugState;
+    const kill = ds.stopping.includes(id);
+    if (!kill) ds.stopping = [...ds.stopping, id];
+    try {
+      await (await loadDebugEnvMod()).sendDebugAction(this.host, kill ? 'kill' : 'stop', {}, (x) => this.apply(x), s);
+    } finally {
+      if (!kill) ds.stopping = ds.stopping.filter((x) => x !== id);
+    }
   }
 
   async stopAll(): Promise<void> {

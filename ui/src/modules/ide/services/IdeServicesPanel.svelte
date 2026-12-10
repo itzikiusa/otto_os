@@ -88,7 +88,7 @@
   const debugIt = (row: ServiceRow): void => void debugService(row.cfg.id);
 
   async function stopIt(row: ServiceRow): Promise<void> {
-    if (row.debug) return stopDebugSession(row.debug.id, row.debug.stopping);
+    if (row.debug) return stopDebugSession(row.debug.id);
     if (row.run?.status !== 'running') return;
     const r = await ide.stopRun(row.run.id, Boolean(row.run.stopping));
     if (r) ideServicesLive.patch(r);

@@ -1,6 +1,6 @@
-// The Services list's ONE window onto debug sessions. Today the IDE has at most one
-// (`ide.activeDebug`); with several debug sessions in one window this file maps that
-// list ({ id, config id, state }) and `select` / `stop` pick the session by id.
+// The Services list's ONE window onto debug sessions: the window's session list
+// (`ide.debugHub`) as { id, config id, state, stopping }; `select` / `stop` /
+// `restart` act on one session by id (Stop or Restart twice kills: IdeDebugHub).
 
 import { ide } from '../ideStore.svelte';
 
@@ -14,36 +14,31 @@ export interface ServiceDebugSession {
 }
 
 /** A detected (`auto:`) configuration is debugged as an ad-hoc launch, so its session
- *  carries no config id: remember which row started it. */
-let launched: { configId: string; before: string | null; session?: string } | null = null;
+ *  carries no config id: the first new session after a row's Debug press is that row's. */
+const byRow = new Map<string, string>();
+let pending: { configId: string; before: Set<string> } | null = null;
 
 export function serviceDebugSessions(): ServiceDebugSession[] {
-  const d = ide.activeDebug;
-  if (!d || d.state === 'terminated' || d.state === 'error') return [];
-  // The first session that appears after that Debug press is the row's.
-  if (launched && !launched.session && d.id !== launched.before) launched.session = d.id;
-  const fromRow = launched?.session === d.id ? launched.configId : null;
-  return [{ id: d.id, configId: d.config_id ?? fromRow, state: d.state, stopping: ide.debugStopping }];
+  const stopping = ide.debugState.stopping;
+  const out: ServiceDebugSession[] = [];
+  for (const s of ide.debugHub.items) {
+    if (s.state === 'exited') continue;
+    if (pending && !pending.before.has(s.id)) { byRow.set(s.id, pending.configId); pending = null; }
+    out.push({ id: s.id, configId: s.config_id ?? byRow.get(s.id) ?? null, state: s.state, stopping: stopping.includes(s.id) });
+  }
+  return out;
 }
 
 export function debugService(configId: string): Promise<void> {
-  launched = { configId, before: ide.activeDebug?.id ?? null };
+  pending = { configId, before: new Set(ide.debugSessions.map((s) => s.id)) };
   return ide.startDebug({ configId });
 }
 
-export function selectDebugSession(_id: string): void {
+export function selectDebugSession(id: string): void {
+  ide.debugHub.select(id);
   ide.openBottomTab('debug');
 }
 
-/** Stop (`force`: kill — no graceful `terminate`). */
-export function stopDebugSession(_id: string, force: boolean): Promise<void> {
-  return force ? ide.debugCommand('kill') : ide.stopDebug();
-}
+export const stopDebugSession = (id: string): Promise<void> => ide.debugHub.stop(id);
 
-/** Restart: the daemon restarts the session in place; pressed while it stops, kill it
- *  and debug the configuration again. */
-export async function restartDebugSession(s: ServiceDebugSession): Promise<void> {
-  if (!s.stopping) return ide.restartDebug();
-  await ide.debugCommand('kill');
-  if (s.configId) await debugService(s.configId);
-}
+export const restartDebugSession = (s: ServiceDebugSession): Promise<void> => ide.debugHub.restart(s.id);

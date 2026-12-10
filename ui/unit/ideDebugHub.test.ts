@@ -16,7 +16,7 @@ const snap = (id: string, state: string, extra: Partial<Snap> = {}): Snap => ({
 });
 
 function setup(storage = new Map<string, string>()) {
-  const calls = { put: [] as string[], actions: [] as string[], streams: [] as string[], aborted: [] as string[] };
+  const calls = { put: [] as string[], actions: [] as string[], streams: [] as string[], aborted: [] as string[], hold: null as Promise<void> | null };
   const m = {
     normalizeIncomingDebugSnapshot: (_h: unknown, raw: Snap) => ({ snap: raw }),
     syncSnapshotBreakpointsToStore: () => {},
@@ -31,7 +31,8 @@ function setup(storage = new Map<string, string>()) {
     },
     sendDebugAction: async (_h: unknown, action: string, _x: unknown, onSnap: (s: Snap) => void, s: Snap) => {
       calls.actions.push(`${action}:${s.id}`);
-      if (action === 'stop') onSnap({ ...s, state: 'terminated' });
+      if (action === 'stop' && calls.hold) await calls.hold;
+      if (action === 'stop' || action === 'kill') onSnap({ ...s, state: 'terminated' });
     },
   };
   const { IdeDebugHub } = loadSource(new URL('../src/modules/ide/store/ideDebugHub.ts', import.meta.url), {
@@ -43,7 +44,7 @@ function setup(storage = new Map<string, string>()) {
   }, {}, { relative: true });
   const host = {
     target: { kind: 'local', root: '/ws' },
-    debugState: { sessions: [] as Snap[], attention: [] as string[] },
+    debugState: { sessions: [] as Snap[], attention: [] as string[], stopping: [] as string[] },
     get debugSessions() { return this.debugState.sessions; },
     activeDebug: null as Snap | null,
     replEntries: [] as Array<{ id: string }>,
@@ -115,6 +116,25 @@ describe('IdeDebugHub: several sessions in one window', () => {
     hub.close('orders');
     assert.deepEqual(plain(host.debugSessions.map((s) => s.id)), ['gw', 'web']);
     assert.equal(host.activeDebug?.id, 'web');
+  });
+
+  it('Stop pressed again while its Stop is in flight kills; Restart while stopping kills and launches again', async () => {
+    const { hub, host, calls } = setup();
+    hub.apply(snap('gw', 'running', { config_id: 'cfg_gw' }), { launched: true });
+    hub.apply(snap('orders', 'running'), { launched: true });
+    let release = (): void => {};
+    calls.hold = new Promise<void>((r) => (release = r));
+    const first = hub.stop('gw');
+    assert.deepEqual(plain(host.debugState.stopping), ['gw'], 'only the pressed session is stopping');
+    await hub.stop('gw');
+    assert.deepEqual(plain(calls.actions).sort(), ['kill:gw', 'stop:gw']);
+    const second = hub.stop('orders');
+    await hub.restart('orders');
+    assert.deepEqual(plain(calls.actions).sort(), ['kill:gw', 'kill:orders', 'stop:gw', 'stop:orders']);
+    assert.equal(host.started.length, 1, 'Restart while stopping launches once, after the kill');
+    release();
+    await Promise.all([first, second]);
+    assert.deepEqual(plain(host.debugState.stopping), []);
   });
 
   it('Restart: a live session restarts on the daemon, an ended one launches again what it ran', async () => {
