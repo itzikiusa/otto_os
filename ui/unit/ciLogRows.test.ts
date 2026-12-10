@@ -204,6 +204,26 @@ test('anchorFor measures from the first row on the line (where a restore lands)'
   assert.equal(y, 5);
 });
 
+test('a running build: a stage that grew only through its running child stage is not re-read', () => {
+  const d = fixture();
+  const prev = structuredClone(d.outline);
+  prev.stages[0] = { ...prev.stages[0], lines: [0, 90] };
+  prev.stages[2] = { ...prev.stages[2], lines: [30, 90], status: 'running' };
+  prev.stages[3] = { ...prev.stages[3], lines: [60, 90] };
+  const next = structuredClone(prev);
+  next.lines = 95;
+  for (const i of [0, 2, 3]) next.stages[i] = { ...next.stages[i], lines: [next.stages[i].lines[0], 95] };
+  d.pages.set(3, { list: [block(6, 3, 'shell', [60, 90], 'running')], total: 1 });
+  // Root and Test end with Unit: only Unit's own block grew.
+  assert.deepEqual(tailPatches(prev, next, d.pages), { stages: [3], lines: true });
+  // Test's own tail (after Unit ended) grows: Test is read again.
+  const own = structuredClone(next);
+  own.stages[3] = { ...prev.stages[3], lines: [60, 80], status: 'success' };
+  const was = structuredClone(prev);
+  was.stages[3] = own.stages[3];
+  assert.deepEqual(tailPatches(was, own, d.pages).stages, [2]);
+});
+
 test('stepHit wraps both ways', () => {
   assert.equal(stepHit(0, -1, 5), 4);
   assert.equal(stepHit(4, 1, 5), 0);

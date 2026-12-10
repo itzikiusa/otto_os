@@ -317,7 +317,10 @@ export function tailPatches(prev: JenkinsLogOutline, next: JenkinsLogOutline, pa
     const page = pages.get(s.id);
     if (!page || page.next !== undefined) continue;
     const p = before.get(s.id);
-    if (p && p.blocks === s.blocks && p.lines[1] === s.lines[1] && p.status === s.status) continue;
+    if (p && p.blocks === s.blocks && p.status === s.status) {
+      // Grown only through a child stage at its end (a running branch): its own blocks did not change.
+      if (p.lines[1] === s.lines[1] || next.stages.some((c) => c.parent === s.id && c.lines[1] === s.lines[1])) continue;
+    }
     stages.push(s.id);
   }
   return { stages, lines: next.lines !== prev.lines };

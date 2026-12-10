@@ -10,6 +10,7 @@
   import type { JenkinsStage } from '../../../lib/api/types';
   import { durationText, stageAccessibleLabel, stageStatus, stageTooltip } from './jenkinsModel';
   import { now } from '../../../lib/stores/now.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
 
   interface Props {
     stages: JenkinsStage[];
@@ -85,7 +86,7 @@
   </div>
 {/snippet}
 
-<div class="graph" class:fade-start={fadeStart} class:fade-end={fadeEnd} role="group" aria-label="Stages" data-testid="jk-stages" bind:this={graph} onscroll={edges}>
+<div class="graph" class:phone={viewport.isPhone} class:fade-start={fadeStart} class:fade-end={fadeEnd} role="group" aria-label="Stages" data-testid="jk-stages" bind:this={graph} onscroll={edges}>
   {#each stages as s, i (s.id)}
     {#if i > 0}<span class="link" aria-hidden="true"></span>{/if}
     <div class="col">
@@ -103,6 +104,19 @@
     overflow-x: auto;
     padding: 8px 16px 10px;
     scrollbar-width: thin;
+  }
+  /* On a desktop the stages wrap onto more rows: nothing hides sideways. A
+     phone keeps one row that scrolls (design §3), with the edge fades. */
+  .graph:not(.phone) {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  /* Wrapped, a connector would dangle at a row's end. */
+  .graph:not(.phone) .link {
+    display: none;
+  }
+  .graph.phone .stage {
+    min-height: 44px;
   }
   /* Edge fades (the shared Tabs strip's): a stage hides past this edge. */
   .graph.fade-end {
