@@ -663,19 +663,165 @@ async fn source_commits_outside_the_filter_are_explained() {
     let f = fixture();
     let mut link = fixture_link(&f);
     link.releases_filter = "feature".into();
+    // On no branch or tag at all (its branch was deleted, say).
+    deploy_version(&f, "eu/staging/shop/gateway", "1.0.1-13-0badc0de", false);
     let cmp = compare(&Reader::new(&f.data), &link, "Staging", "Production")
         .await
         .unwrap();
     let src = cmp.source.unwrap();
     assert!(src.ahead.is_empty());
-    assert!(src.note.unwrap().contains("releases filter"));
+    let note = src.note.unwrap();
+    assert!(note.contains("0badc0de"), "{note}");
+    assert!(note.contains("no longer exists"), "{note}");
+}
+
+/// The shape of a releases filter that matches only marker tags on other
+/// commits, while the versions name the tips of `release/6.0.9` and
+/// `feature/release_6.0.9_login`. Returns (release tip, feature tip).
+fn outside_the_filter(f: &Fixture) -> (String, String) {
+    let work = f._tmp.path().join("src-work");
+    g(&work, &["checkout", "-q", "-b", "release/6.0.9", &f.c[0]]);
+    let rel = commit(&work, "r.txt", "r", "release fix");
+    g(
+        &work,
+        &[
+            "checkout",
+            "-q",
+            "-b",
+            "feature/release_6.0.9_login",
+            &f.c[0],
+        ],
+    );
+    let feat = commit(&work, "l.txt", "l", "login");
+    g(&work, &["tag", "6.0.8-DEPLOYED", &f.c[0]]);
+    g(&work, &["tag", "hotfix-6.0.8", &f.c[1]]);
+    let bare = f.source.trim_start_matches("ssh://localhost");
+    let refs = [
+        "release/6.0.9",
+        "feature/release_6.0.9_login",
+        "6.0.8-DEPLOYED",
+        "hotfix-6.0.8",
+    ];
+    g(&work, &[&["push", "-q", bare][..], &refs[..]].concat());
+    deploy_version(
+        f,
+        "eu/staging/shop/gateway",
+        &format!("6.0.9-370-{}", &rel[..8]),
+        false,
+    );
+    deploy_version(
+        f,
+        "eu/production/shop/gateway",
+        &format!("6.0.9-369-{}", &feat[..8]),
+        false,
+    );
+    (rel, feat)
+}
+
+fn deploy_filter_link(f: &Fixture) -> ResolvedLink {
+    let mut link = fixture_link(f);
+    link.releases_filter = "deployed, hotfix".into();
+    link
+}
+
+#[tokio::test]
+async fn source_commits_on_branches_outside_the_filter_are_found() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let (rel, feat) = outside_the_filter(&f);
+    let link = deploy_filter_link(&f);
+    let reader = Reader::new(&f.data);
+    let rows = read_environments(&reader, &link).await.unwrap();
+    let versions: Vec<&str> = rows.iter().filter_map(|r| r.version.as_deref()).collect();
+    let (mut seen, mut steps) = (0, Vec::new());
+    let s = sources(&reader, &f.source, "deployed, hotfix", None, &versions)
+        .await
+        .unwrap();
+    // The card lists the filter's refs only…
+    let mut names: Vec<&str> = s.refs.iter().map(|r| r.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["6.0.8-DEPLOYED", "hotfix-6.0.8"]);
+    // …and names both rows' source commits.
+    let got: BTreeMap<&str, &str> = s
+        .commits
+        .iter()
+        .map(|(k, c)| (k.as_str(), c.sha.as_str()))
+        .collect();
+    let want = BTreeMap::from([(&rel[..8], rel.as_str()), (&feat[..8], feat.as_str())]);
+    assert_eq!(got, want);
+    steps.push(("first card read", net(&f.source, &mut seen)));
+    sources(&reader, &f.source, "deployed, hotfix", None, &versions)
+        .await
+        .unwrap();
+    steps.push(("card again", net(&f.source, &mut seen)));
+    let rows = with_sources(&reader, &link, rows).await;
+    let by: Vec<_> = rows[..2]
+        .iter()
+        .map(|r| {
+            r.source
+                .as_ref()
+                .map(|s| (s.sha.as_str(), s.author.as_str()))
+        })
+        .collect();
+    assert_eq!(
+        by,
+        [Some((rel.as_str(), "Test")), Some((feat.as_str(), "Test"))]
+    );
+    steps.push(("table after the card", net(&f.source, &mut seen)));
+    let src = compare(&reader, &link, "Staging", "Production")
+        .await
+        .unwrap()
+        .source
+        .unwrap();
+    assert_eq!(src.note, None);
+    let subjects =
+        |cs: &[git::CommitInfo]| cs.iter().map(|c| c.subject.clone()).collect::<Vec<_>>();
+    assert_eq!(subjects(&src.ahead), ["release fix"]);
+    assert_eq!(subjects(&src.behind), ["login"]);
+    steps.push(("compare after the card", net(&f.source, &mut seen)));
+    assert_eq!(
+        steps,
+        [
+            ("first card read", 2),
+            ("card again", 1),
+            ("table after the card", 0),
+            ("compare after the card", 0)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_release_branch_that_moved_on_is_found_by_its_release() {
+    let f = fixture();
+    let (rel, _) = outside_the_filter(&f);
+    // One more commit on the release branch: no tip is the deployed commit.
+    let work = f._tmp.path().join("src-work");
+    g(&work, &["checkout", "-q", "release/6.0.9"]);
+    commit(&work, "r.txt", "r2", "later fix");
+    let bare = f.source.trim_start_matches("ssh://localhost");
+    g(&work, &["push", "-q", bare, "release/6.0.9"]);
+    let link = deploy_filter_link(&f);
+    let reader = Reader::new(&f.data);
+    read_environments(&reader, &link).await.unwrap();
+    // Straight to a compare, no card read first.
+    let src = compare(&reader, &link, "Staging", "Production")
+        .await
+        .unwrap()
+        .source
+        .unwrap();
+    assert_eq!(src.note, None);
+    assert_eq!(
+        src.ahead.iter().map(|c| c.sha.as_str()).collect::<Vec<_>>(),
+        [rel.as_str()]
+    );
+    assert_eq!(src.behind.len(), 1);
 }
 
 #[tokio::test]
 async fn sources_list_matching_branches_and_tags() {
     let f = fixture();
     let reader = Reader::new(&f.data);
-    let s = sources(&reader, &f.source, "release, V1", None)
+    let s = sources(&reader, &f.source, "release, V1", None, &[])
         .await
         .unwrap();
     // (Their order is by date: source_refs_are_newest_first_by_tag_or_commit_date.)
@@ -695,7 +841,7 @@ async fn sources_list_matching_branches_and_tags() {
     );
     assert!(s.refs.iter().all(|r| r.date.is_some()), "{:?}", s.refs);
     assert!(!s.truncated);
-    let all = sources(&reader, &f.source, "", None).await.unwrap();
+    let all = sources(&reader, &f.source, "", None, &[]).await.unwrap();
     assert_eq!(all.refs.len(), 4, "{:?}", all.refs);
 }
 
@@ -954,7 +1100,7 @@ fn deploy_version(f: &Fixture, branch: &str, version: &str, new: bool) {
     if new {
         g(&work, &["checkout", "-q", "--orphan", branch]);
     } else {
-        g(&work, &["checkout", "-q", branch]);
+        g(&work, &["checkout", "-q", "-f", branch]);
     }
     let yml = format!("app:\n  service:\n    version: {version}\n");
     commit(
@@ -1051,18 +1197,18 @@ async fn the_source_card_costs_two_network_gits_then_one() {
     over_ssh(&mut f);
     let reader = Reader::new(&f.data);
     let (mut seen, mut steps) = (0, Vec::new());
-    let s = sources(&reader, &f.source, "release, v1", None)
+    let s = sources(&reader, &f.source, "release, v1", None, &[])
         .await
         .unwrap();
     assert_eq!(s.refs.len(), 2);
     steps.push(("first read", net(&f.source, &mut seen)));
-    sources(&reader, &f.source, "release, v1", None)
+    sources(&reader, &f.source, "release, v1", None, &[])
         .await
         .unwrap();
     steps.push(("no new ref", net(&f.source, &mut seen)));
     let bare = f.source.trim_start_matches("ssh://localhost");
     g(Path::new(bare), &["tag", "v1.0.2", &f.c[1]]);
-    let s = sources(&reader, &f.source, "release, v1", None)
+    let s = sources(&reader, &f.source, "release, v1", None, &[])
         .await
         .unwrap();
     assert_eq!(s.refs.len(), 3);
@@ -1153,7 +1299,7 @@ async fn source_refs_are_newest_first_by_tag_or_commit_date() {
     serve_filters(&bare);
     let url = format!("file://{}", bare.display());
     let reader = Reader::new(&tmp.path().join("data"));
-    let s = sources(&reader, &url, "deployed, release", None)
+    let s = sources(&reader, &url, "deployed, release", None, &[])
         .await
         .unwrap();
     let got: Vec<(&str, String)> = s
@@ -1190,7 +1336,7 @@ async fn source_refs_are_newest_first_by_tag_or_commit_date() {
         root: blocked,
         net_timeout: Duration::from_secs(30),
     };
-    let s = sources(&reader, &url, "deployed, release", None)
+    let s = sources(&reader, &url, "deployed, release", None, &[])
         .await
         .unwrap();
     let got: Vec<(&str, bool)> = s

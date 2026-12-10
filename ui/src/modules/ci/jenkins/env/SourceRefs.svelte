@@ -26,8 +26,9 @@
     rows: readonly JenkinsEnvRow[];
   }
   let { controller, job, repo, saved, rows }: Props = $props();
-  // The rows' source commits: the read names them (the table's By column).
-  const commitsOf = (rs: readonly JenkinsEnvRow[]) => rs.flatMap((r) => r.source_commit ?? []);
+  // The rows' versions: the read fetches and names their source commits (the
+  // table's By column), found by tip or release even outside the filter.
+  const commitsOf = (rs: readonly JenkinsEnvRow[]) => rs.flatMap((r) => (r.source_commit && r.version ? [r.version] : []));
 
   // svelte-ignore state_referenced_locally
   const kept = getEnvViewState(controller, job);

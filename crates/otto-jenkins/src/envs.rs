@@ -841,18 +841,26 @@ async fn source_compare(
         // Both commits already in the cache (the source card or an earlier
         // compare fetched their whole history): no network.
         let dir = reader.repo_dir(repo);
-        let local = (git::full_sha(&dir, f).await, git::full_sha(&dir, t).await);
-        let (fs, ts) = if let (Some(fs), Some(ts)) = local {
+        let local = [git::full_sha(&dir, f).await, git::full_sha(&dir, t).await];
+        let (fs, ts) = if let [Some(fs), Some(ts)] = local {
             (fs, ts)
         } else {
             // The release branches and tags hold the deployed commits: fetch
             // their history only — commits, plus trees when a path narrows
-            // it; never file contents.
+            // it; never file contents. The refs holding a commit the cache
+            // lacks ride in the same fetch.
             let refs = reader.refs(repo).await?;
             let (picked, limited) = compare_refs(&refs, filter);
             *limited_out = limited;
+            let lacking: Vec<_> = [(f, from), (t, to)]
+                .into_iter()
+                .zip(local)
+                .filter(|(_, held)| held.is_none())
+                .map(|((c, row), _)| (c.clone(), row.version.as_deref().and_then(release_of)))
+                .collect();
             let wanted = picked
                 .into_iter()
+                .chain(refs_holding(&refs, &lacking))
                 .map(|r| (full_ref(r), r.commit.clone()))
                 .collect();
             let dir = reader
@@ -876,7 +884,7 @@ async fn source_compare(
         }
         Ok(None) => {
             out.note = Some(format!(
-                "{f} or {t} is not on a branch or tag the releases filter matches."
+                "{f} or {t} is not in the source repository's history Otto read (the branches and tags the releases filter matches, the one at that commit, and the branches named for its release). It may be on a branch that no longer exists."
             ))
         }
         Err(e) => out.note = Some(e.to_string()),
@@ -892,6 +900,43 @@ fn history_filter(path: Option<&str>) -> &'static str {
     } else {
         "tree:0"
     }
+}
+
+/// Branches a source commit is searched on by its release, at most.
+pub const MAX_RELEASE_REFS: usize = 10;
+
+/// The release of a version shaped `<release>-<build>-<commit>`: its first
+/// dash part.
+fn release_of(version: &str) -> Option<&str> {
+    version
+        .split_once('-')
+        .map(|(r, _)| r)
+        .filter(|r| !r.is_empty())
+}
+
+/// The refs whose history brings each `(commit, release)` the cache lacks,
+/// whatever the releases filter: the branches and tags whose tip is that
+/// commit, else (the tip moved on) the first [`MAX_RELEASE_REFS`] branches
+/// whose name contains its release.
+fn refs_holding<'a>(
+    refs: &'a [RemoteRef],
+    lacking: &[(String, Option<&str>)],
+) -> Vec<&'a RemoteRef> {
+    let mut out = Vec::new();
+    for (commit, release) in lacking {
+        let tips = refs
+            .iter()
+            .filter(|r| r.commit.starts_with(commit.as_str()));
+        let before = out.len();
+        out.extend(tips);
+        if let Some(rel) = release.filter(|_| out.len() == before) {
+            let named = refs
+                .iter()
+                .filter(|r| r.kind == RefKind::Branch && r.name.contains(rel));
+            out.extend(named.take(MAX_RELEASE_REFS));
+        }
+    }
+    out
 }
 
 fn full_ref(r: &RemoteRef) -> String {
@@ -910,7 +955,7 @@ pub struct EnvSources {
     /// More matched than [`MAX_SOURCE_REFS`].
     pub truncated: bool,
     /// The asked `commits` the cache holds after this read (whose change a
-    /// row deploys, when the table's read came before this fetch).
+    /// row deploys, when the table's read came before this fetch), by commit.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub commits: BTreeMap<String, CommitInfo>,
 }
@@ -920,26 +965,43 @@ pub struct EnvSources {
 /// newest first. Their dates are local reads once the cache holds them:
 /// one fetch of what it lacks, the same history a compare fetches
 /// (`path`: the link's source folder), so the next compare needs none.
-/// When that fetch fails the list comes back undated, by name.
+/// When that fetch fails the list comes back undated, by name. `versions`
+/// (the rows' versions, or bare source commits): the history of the refs
+/// holding their source commits ([`refs_holding`]) rides in that fetch, and
+/// those commits come back in `commits`.
 pub async fn sources(
     reader: &Reader,
     repo: &str,
     filter: &str,
     path: Option<&str>,
+    versions: &[&str],
 ) -> Result<EnvSources> {
-    let mut refs: Vec<RemoteRef> = reader
-        .refs(repo)
-        .await?
-        .into_iter()
+    let all = reader.refs(repo).await?;
+    let mut refs: Vec<RemoteRef> = all
+        .iter()
         .filter(|r| git::name_matches(&r.name, filter))
+        .cloned()
         .collect();
     refs.sort_by(|a, b| b.name.cmp(&a.name));
     let truncated = refs.len() > MAX_SOURCE_REFS;
     refs.truncate(MAX_SOURCE_REFS);
+    let dir = reader.repo_dir(repo);
+    let asked: Vec<(String, Option<&str>)> = versions
+        .iter()
+        .filter_map(|v| Some((source_commit_of(&format!("-{v}"))?, release_of(v))))
+        .collect();
+    let mut lacking = Vec::new();
+    for a in &asked {
+        if git::full_sha(&dir, &a.0).await.is_none() {
+            lacking.push(a.clone());
+        }
+    }
     let wanted = refs
         .iter()
+        .chain(refs_holding(&all, &lacking))
         .map(|r| (full_ref(r), r.commit.clone()))
         .collect();
+    let mut commits = BTreeMap::new();
     if let Ok(dir) = reader
         .fetch(repo, &wanted, None, Some(history_filter(path)))
         .await
@@ -950,13 +1012,18 @@ pub async fn sources(
         }
         // Newest first; undated last, by name.
         refs.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.name.cmp(&a.name)));
+        for (c, _) in asked {
+            if let Some(info) = cached_commit(&dir, &c).await {
+                commits.insert(c, info);
+            }
+        }
     }
     Ok(EnvSources {
         repo: repo.into(),
         filter: filter.into(),
         refs,
         truncated,
-        commits: BTreeMap::new(),
+        commits,
     })
 }
 
@@ -1011,7 +1078,8 @@ struct CompareQ {
 struct SourcesQ {
     job: String,
     filter: Option<String>,
-    /// Comma-separated source commits to name from the cache after the read.
+    /// Comma-separated versions (or bare source commits) whose source commits
+    /// the read fetches and names from the cache ([`sources`]).
     commits: Option<String>,
 }
 
@@ -1186,19 +1254,13 @@ async fn get_sources(
     let filter = q.filter.unwrap_or(link.releases_filter);
     let reader = Reader::new(ctx.data_dir());
     let path = link.source_path.as_deref();
-    let mut out = sources(&reader, &repo, filter.trim(), path).await?;
-    let dir = reader.repo_dir(&repo);
-    for sha in q
+    let versions: Vec<&str> = q
         .commits
         .iter()
         .flat_map(|c| c.split(','))
         .take(MAX_SOURCE_REFS)
-    {
-        if let Some(c) = source_commit_of(&format!("-{sha}")) {
-            if let Some(info) = cached_commit(&dir, &c).await {
-                out.commits.insert(c, info);
-            }
-        }
-    }
-    Ok(Json(out))
+        .collect();
+    Ok(Json(
+        sources(&reader, &repo, filter.trim(), path, &versions).await?,
+    ))
 }
