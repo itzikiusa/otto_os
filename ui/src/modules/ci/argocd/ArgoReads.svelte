@@ -118,7 +118,7 @@
       {#if kind === 'logs' && logs}
         <div class="body" use:keepScroll={{ top: scroll, ready: true, onscroll, inner: '.vlist' }}>
           <VirtualList items={logs.lines} estimateHeight={18} class="argo-log" findText={(l) => l.text}>
-            {#snippet row(l)}<div class="logline mono" dir="ltr">{#if l.time}<span class="dim">{l.time} </span>{/if}{l.text}</div>{/snippet}
+            {#snippet row(l)}<div class="logline mono" dir="ltr">{#if l.time}<span class="dim">{l.time}{' '}</span>{/if}{l.text}</div>{/snippet}
           </VirtualList>
         </div>
       {:else}
