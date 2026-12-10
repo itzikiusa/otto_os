@@ -505,6 +505,9 @@ impl otto_jenkins::JenkinsCtx for ServerCtx {
     fn secrets(&self) -> &Arc<dyn otto_core::secrets::SecretStore> {
         &self.secrets
     }
+    fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
 }
 
 /// `otto_k8s::MonitorSink` over the embedded ClickHouse usage engine.

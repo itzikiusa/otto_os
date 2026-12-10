@@ -190,6 +190,7 @@ pub const DEFAULT_ENABLED: &[&str] = &[
     "jenkins_get_build",
     "jenkins_lint",
     "jenkins_steps",
+    "ci_environments",
     // (Vault v2 structural reads removed — Vault feature disabled.)
 ];
 pub const DANGEROUS: &[&str] = &[

@@ -1,0 +1,347 @@
+<script lang="ts">
+  // The build page's Environments tab (DESIGN §9, mockup 8): per environment
+  // the version git says it should run (the head of its branch + path in the
+  // deploy repository), the build inside that version, when it changed, the
+  // branch and path (a link on GitHub / GitLab / Bitbucket), the head commit,
+  // and a Live column only when an Argo CD provider is passed in. Pick two
+  // rows to compare them; the source repository's releases sit below. Read
+  // only when the tab opens (a read under a minute old is reused) or on
+  // Refresh. Kept per connection + job (envState): the two rows compared,
+  // the releases filter and kind, the scroll. Phone: stacked rows.
+  import { onMount, tick } from 'svelte';
+  import Badge from '../../../../lib/components/Badge.svelte';
+  import Icon from '../../../../lib/components/Icon.svelte';
+  import LoadState from '../../../../lib/components/LoadState.svelte';
+  import RelTime from '../../../../lib/components/RelTime.svelte';
+  import { openExternal } from '../../../../lib/external';
+  import { viewport } from '../../../../lib/stores/viewport.svelte';
+  import { lazyComponent } from '../../../../lib/lazy-component.svelte';
+  import EnvCompareCard from './EnvCompareCard.svelte';
+  import SourceRefs from './SourceRefs.svelte';
+  import { envStore } from './envStore.svelte';
+  import { getEnvViewState, setEnvViewState, togglePick } from './envState';
+  import { locationText, shortSha, type EnvLiveProvider } from './envModel';
+
+  interface Props {
+    /** The connection (Jenkins controller) id. */
+    controller: string;
+    job: string;
+    /** The build on screen (unused here; the tab registry passes it). */
+    number?: number;
+    /** Open another build of the job (the Build column). */
+    onpick?: (n: number) => void;
+    /** Argo CD: what the cluster runs for a row; absent = no Live column. */
+    live?: EnvLiveProvider;
+  }
+  let { controller, job, onpick, live }: Props = $props();
+
+  const LinkEditor = lazyComponent(() => import('./LinkEditor.svelte'));
+
+  // svelte-ignore state_referenced_locally
+  let picked = $state<string[]>(getEnvViewState(controller, job).compare);
+  let editing = $state(false);
+  let scroller = $state<HTMLDivElement>();
+
+  const env = $derived(envStore.env(controller, job));
+  const data = $derived(env.data);
+  const link = $derived(data?.link);
+  const cfg = $derived(envStore.configs[controller]);
+  const presetName = $derived(cfg?.presets?.name || 'presets');
+  const ownEnvs = $derived(!!cfg?.links[job]?.environments);
+  const pair = $derived(picked.length === 2 && data ? picked : null);
+
+  function pick(name: string): void {
+    picked = togglePick(picked, name);
+    setEnvViewState(controller, job, { compare: picked });
+  }
+  function refresh(): void {
+    envStore.loadEnvs(controller, job, true);
+    if (pair) envStore.loadCompare(controller, job, pair[0], pair[1], true);
+  }
+
+  onMount(() => {
+    void envStore.loadConfig(controller);
+    envStore.loadEnvs(controller, job);
+    const node = scroller;
+    if (!node) return;
+    const restore = getEnvViewState(controller, job).scroll;
+    void tick().then(() => (node.scrollTop = restore));
+    const save = () => setEnvViewState(controller, job, { scroll: node.scrollTop });
+    node.addEventListener('scroll', save, { passive: true });
+    return () => node.removeEventListener('scroll', save);
+  });
+</script>
+
+<div class="envtab" bind:this={scroller} data-testid="jk-env-tab">
+  <div class="bar">
+    {#if link}
+      <span class="facts">
+        <span class="lbl">Deploy repository</span> <code title={link.deploy_repo}>{link.deploy_repo}</code>
+        <span class="lbl">environments</span> <code>{ownEnvs ? 'this job' : presetName} · {link.environments.length}</code>
+        <span class="lbl">version from</span> <code>{link.version_key ? `${link.version_file} · ${link.version_key}` : 'commit subject'}</code>
+      </span>
+    {/if}
+    <span class="spacer"></span>
+    {#if data}<span class="dim">read <RelTime iso={data.read_at} /></span>{/if}
+    <button type="button" class="btn" disabled={env.loading} onclick={refresh} data-testid="jk-env-refresh">
+      <Icon name="refresh" size={13} /> {env.loading ? 'Reading…' : 'Refresh'}
+    </button>
+    <button type="button" class="btn" onclick={() => (editing = true)} data-testid="jk-env-edit">Edit link…</button>
+  </div>
+
+  <LoadState what="environments" loading={env.loading} error={env.error} empty={!data} onretry={() => envStore.loadEnvs(controller, job, true)}>
+    {#if data}
+      {#if viewport.isPhone}
+        <div class="phone-head">
+          <span>{data.rows.length} environments</span>
+          <span class="dim">{picked.length === 2 ? '' : 'Pick two to compare'}</span>
+        </div>
+      {/if}
+      <div class="table" class:phone={viewport.isPhone} class:with-live={!!live} role="table" aria-label="Environments">
+        {#if !viewport.isPhone}
+          <div class="erow head" role="row">
+            <span role="columnheader"><span class="sr-only">Compare</span></span>
+            <span role="columnheader">Environment</span>
+            <span role="columnheader">Version in git</span>
+            <span role="columnheader">Build</span>
+            <span role="columnheader">Changed</span>
+            <span role="columnheader">Branch · path</span>
+            <span role="columnheader">Commit</span>
+            {#if live}<span role="columnheader">Live (Argo CD)</span>{/if}
+          </div>
+        {/if}
+        {#each data.rows as r (r.name)}
+          {@const on = picked.includes(r.name)}
+          {@const state = live?.(r)}
+          <div class="erow" class:on role="row" data-env={r.name}>
+            <span role="cell">
+              <button type="button" class="pick" aria-pressed={on} aria-label="Compare {r.name}" title="Compare {r.name}" onclick={() => pick(r.name)}>
+                <span class="dot">{#if on}<Icon name="check" size={12} />{/if}</span>
+              </button>
+            </span>
+            <span role="cell" class="name">{r.name}</span>
+            <span role="cell" class="mono ver">
+              {#if r.version}{r.version}{:else if r.error}<span class="err" title={r.error}>{r.error}</span>{:else}—{/if}
+            </span>
+            <span role="cell" class="mono">
+              {#if r.build != null && onpick}
+                <button type="button" class="linkish" title="Open build #{r.build}" onclick={() => onpick?.(r.build!)}>#{r.build}</button>
+              {:else if r.build != null}#{r.build}{/if}
+            </span>
+            <span role="cell" class="dim">{#if r.commit}<RelTime iso={r.commit.date} />{/if}</span>
+            <span role="cell" class="mono loc">
+              {#if r.web_url}
+                <button type="button" class="linkish" title="Open {locationText(r)} on the git host" onclick={() => void openExternal(r.web_url)}>{locationText(r)}</button>
+              {:else}<span title={locationText(r)}>{locationText(r)}</span>{/if}
+            </span>
+            <span role="cell" class="mono dim" title={r.commit?.subject}>{shortSha(r.commit?.sha)}</span>
+            {#if live}
+              <span role="cell">{#if state}<Badge tone={state.tone} label={state.label} />{/if}</span>
+            {/if}
+          </div>
+        {/each}
+      </div>
+
+      <div class="cards">
+        {#if pair}
+          <EnvCompareCard {controller} {job} from={pair[0]} to={pair[1]} onswap={() => { picked = [pair[1], pair[0]]; setEnvViewState(controller, job, { compare: picked }); }} />
+        {/if}
+        {#if link?.source_repo}
+          <SourceRefs {controller} {job} repo={link.source_repo} saved={link.releases_filter} rows={data.rows} />
+        {/if}
+      </div>
+    {/if}
+  </LoadState>
+</div>
+
+{#if editing}
+  {#if LinkEditor.component}
+    <LinkEditor.component {controller} {job} onclose={() => (editing = false)} />
+  {/if}
+{/if}
+
+<style>
+  .envtab {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 10px 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--fs-s);
+  }
+  .facts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .facts code {
+    max-inline-size: 28ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .lbl,
+  .dim {
+    color: var(--text-dim);
+  }
+  .spacer {
+    flex: 1;
+  }
+  .table {
+    display: flex;
+    flex-direction: column;
+    font-size: var(--fs-s);
+  }
+  .erow {
+    display: grid;
+    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 2fr) 72px;
+    align-items: center;
+    gap: 8px;
+    min-block-size: 36px;
+    padding-inline: 6px;
+    border-block-end: 1px solid var(--border);
+  }
+  .with-live .erow {
+    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 2fr) 72px minmax(110px, 1fr);
+  }
+  .erow.head {
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    min-block-size: 28px;
+  }
+  .erow.on {
+    background: var(--accent-soft);
+  }
+  .erow > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .name {
+    font-weight: 600;
+  }
+  .err {
+    color: var(--danger);
+    font-family: inherit;
+  }
+  .pick {
+    inline-size: 28px;
+    block-size: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+  }
+  .dot {
+    inline-size: 18px;
+    block-size: 18px;
+    border-radius: 50%;
+    border: 1px solid var(--border-strong);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .pick[aria-pressed='true'] .dot {
+    background: var(--accent-solid);
+    border-color: var(--accent-solid);
+    color: var(--accent-contrast);
+  }
+  .linkish {
+    background: none;
+    border: 0;
+    padding: 0;
+    font: inherit;
+    color: var(--accent-text);
+    cursor: pointer;
+    max-inline-size: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .linkish:hover {
+    text-decoration: underline;
+  }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+  .phone-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: var(--fs-xs);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  /* Phone: stacked rows — pick, name, version, build · when; the location below. */
+  .table.phone .erow {
+    grid-template-columns: 44px 1fr auto;
+    grid-template-areas:
+      'pick name live'
+      'pick ver live'
+      'pick meta live'
+      'pick loc loc';
+    min-block-size: 64px;
+    padding-block: 8px;
+    row-gap: 2px;
+  }
+  .table.phone .erow > span:nth-child(1) {
+    grid-area: pick;
+    display: flex;
+    justify-content: center;
+  }
+  .table.phone .pick {
+    inline-size: var(--hit-min);
+    block-size: var(--hit-min);
+  }
+  .table.phone .dot {
+    inline-size: 24px;
+    block-size: 24px;
+  }
+  .table.phone .name {
+    grid-area: name;
+  }
+  .table.phone .ver {
+    grid-area: ver;
+  }
+  .table.phone .erow > span:nth-child(4),
+  .table.phone .erow > span:nth-child(5) {
+    grid-area: meta;
+    display: inline;
+  }
+  .table.phone .erow > span:nth-child(5) {
+    justify-self: end;
+  }
+  .table.phone .loc {
+    grid-area: loc;
+    font-size: var(--fs-xs);
+  }
+  .table.phone .erow > span:nth-child(7) {
+    display: none;
+  }
+  .table.phone .erow > span:nth-child(8) {
+    grid-area: live;
+  }
+  .sr-only {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+</style>

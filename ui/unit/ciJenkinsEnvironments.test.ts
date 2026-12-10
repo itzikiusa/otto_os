@@ -1,0 +1,112 @@
+// The Environments tab (modules/ci/jenkins/env, DESIGN §6 "Other tabs", §9):
+// its kept state — the two rows compared, the releases filter and kind, the
+// scroll — survives leaving and returning (memory), a reload / restart
+// (disk), stays per window and per connection + job, and old entries drop by
+// age; plus the pure helpers the tab renders with.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { loadSource } from './sourceHarness.ts';
+import { diffLineKind, filterWords, locationText, runningIn, shortSha } from '../src/modules/ci/jenkins/env/envModel.ts';
+import type { JenkinsEnvRow } from '../src/lib/api/types/jenkins-env.ts';
+
+const STATE = new URL('../src/modules/ci/jenkins/env/envState.ts', import.meta.url);
+const plain = <T>(x: T): T => JSON.parse(JSON.stringify(x));
+
+function disk() {
+  const m = new Map<string, string>();
+  return { m, getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v) };
+}
+
+/** One app start: the module fresh, on the given disk and window. */
+function boot(ls: ReturnType<typeof disk>, win = 'main') {
+  return loadSource(STATE, {
+    '../../../../lib/storage': { lsGet: (k: string) => ls.getItem(k), lsSet: (k: string, v: string) => ls.setItem(k, v) },
+    '../../../../lib/win': { winKey: (k: string) => (win === 'main' ? k : `otto_win_${win}::${k}`) },
+  });
+}
+
+const place = { compare: ['Staging', 'Production'], filter: 'release, hf', kind: 'branch', scroll: 420 };
+
+test('leaving the tab and returning keeps the compared rows, filter, kind and scroll (memory)', () => {
+  const v = boot(disk());
+  v.setEnvViewState('c1', 'shop/gateway', place);
+  // The tab unmounts (another tab, page, session) and mounts again.
+  const back = plain(v.getEnvViewState('c1', 'shop/gateway'));
+  assert.deepEqual({ ...back, at: 0 }, { ...place, at: 0 });
+  assert.ok(back.at > 0);
+});
+
+test('a reload or restart reads the same place back from disk', () => {
+  const ls = disk();
+  const v = boot(ls);
+  v.setEnvViewState('c1', 'shop/gateway', place);
+  v.flushEnvViewState();
+  const after = boot(ls);
+  const back = plain(after.getEnvViewState('c1', 'shop/gateway'));
+  assert.deepEqual(back.compare, place.compare);
+  assert.equal(back.filter, 'release, hf');
+  assert.equal(back.kind, 'branch');
+  assert.equal(back.scroll, 420);
+  // The module's "forget memory" is a reload too.
+  after.forgetEnvViewStateMemoryForTests();
+  assert.deepEqual(plain(after.getEnvViewState('c1', 'shop/gateway')).compare, place.compare);
+});
+
+test('state is per connection + job and per window; a new job starts fresh', () => {
+  const ls = disk();
+  const main = boot(ls);
+  main.setEnvViewState('c1', 'shop/gateway', place);
+  main.flushEnvViewState();
+  assert.deepEqual(plain(main.getEnvViewState('c1', 'shop/wallet')), { compare: [], filter: null, kind: 'all', scroll: 0, at: 0 });
+  assert.deepEqual(plain(main.getEnvViewState('c2', 'shop/gateway')).compare, []);
+  const other = boot(ls, 'w2');
+  assert.deepEqual(plain(other.getEnvViewState('c1', 'shop/gateway')).compare, []);
+});
+
+test('entries untouched for 30 days are dropped at load; unreadable disk starts fresh', () => {
+  const ls = disk();
+  const old = Date.now() - 31 * 24 * 3600 * 1000;
+  ls.setItem('otto.ci.jenkins.env.v1', JSON.stringify({ 'c1\nold': { ...place, at: old }, 'c1\nnew': { ...place, at: Date.now() } }));
+  const v = boot(ls);
+  assert.deepEqual(plain(v.getEnvViewState('c1', 'old')).compare, []);
+  assert.deepEqual(plain(v.getEnvViewState('c1', 'new')).compare, place.compare);
+  const bad = disk();
+  bad.setItem('otto.ci.jenkins.env.v1', '{not json');
+  assert.deepEqual(plain(boot(bad).getEnvViewState('c1', 'x')).compare, []);
+});
+
+test('picking rows to compare toggles and keeps the last two', () => {
+  const v = boot(disk());
+  let p: string[] = [];
+  p = plain(v.togglePick(p, 'Dev'));
+  p = plain(v.togglePick(p, 'Prod'));
+  assert.deepEqual(p, ['Dev', 'Prod']);
+  p = plain(v.togglePick(p, 'Staging'));
+  assert.deepEqual(p, ['Prod', 'Staging'], 'a third pick drops the oldest');
+  p = plain(v.togglePick(p, 'Prod'));
+  assert.deepEqual(p, ['Staging']);
+});
+
+const row = (name: string, source_commit?: string): JenkinsEnvRow => ({
+  name,
+  branch: `eu/${name}/svc`,
+  path: '',
+  version_path: 'values.yml',
+  source_commit,
+});
+
+test('a release row runs in the environments built from its commit', () => {
+  const rows = [row('Dev', 'abc1234'), row('Staging', 'abc1234'), row('Prod', 'def5678'), row('Broken')];
+  const ref = { name: 'release/1.2', kind: 'branch' as const, commit: 'ABC1234ffff' + '0'.repeat(29) };
+  assert.deepEqual(runningIn(ref, rows), ['Dev', 'Staging']);
+  assert.deepEqual(runningIn({ ...ref, commit: '9'.repeat(40) }, rows), []);
+});
+
+test('the small formatters', () => {
+  assert.equal(shortSha('0123456789abcdef'), '0123456');
+  assert.equal(shortSha(undefined), '');
+  assert.deepEqual(filterWords(' Release, HF ,, '), ['release', 'hf']);
+  assert.equal(locationText({ branch: 'main', path: 'apps/gw' }), 'main · apps/gw');
+  assert.equal(locationText({ branch: 'eu/prod/gw', path: '' }), 'eu/prod/gw');
+  assert.deepEqual(['+a', '-b', ' c', '@@ -1 +1 @@', '+++ b/x', '--- a/x', 'diff --git'].map(diffLineKind), ['add', 'del', 'ctx', 'meta', 'meta', 'meta', 'meta']);
+});

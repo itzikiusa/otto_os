@@ -13,6 +13,7 @@ path = "tests/it.rs"
 otto-core = { workspace = true }
 otto-state = { workspace = true }
 otto-netguard = { workspace = true }
+otto-git-cmd = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
 serde = { workspace = true }
@@ -23,6 +24,9 @@ reqwest = { workspace = true }
 tracing = { workspace = true }
 futures-util = { workspace = true }
 regex = "1.13"
+serde_yaml = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

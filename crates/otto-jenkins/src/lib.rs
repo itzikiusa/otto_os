@@ -17,6 +17,7 @@ pub mod console;
 pub mod controllers;
 pub mod diagnose;
 pub mod dsl;
+pub mod envs;
 pub mod facts;
 pub mod history;
 pub mod http;
@@ -47,6 +48,8 @@ pub use http::route_capability;
 pub trait JenkinsCtx: Send + Sync + 'static {
     fn pool(&self) -> DbPool;
     fn secrets(&self) -> &Arc<dyn SecretStore>;
+    /// The daemon's data dir (the Environments tab's git cache lives under it).
+    fn data_dir(&self) -> &std::path::Path;
 }
 
 /// All `/jenkins/*` routes (handler-relative templates; nested under `/api/v1`).

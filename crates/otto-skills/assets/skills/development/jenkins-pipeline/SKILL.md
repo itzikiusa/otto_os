@@ -20,6 +20,7 @@ person.
 | `otto_jenkins_get_build` | One build (`number` from `last_build`): `result`, causes, parameters (password values are never shown), revision, changes, artifacts, `stages` and the failed tests. |
 | `otto_jenkins_build_log` | A bounded piece of the console, secrets redacted: the last `tail` lines (200 by default, at most 2000); `node` = one stage's log; `offset` = read forward from a previous `next_offset`. It is not listed until the person enables it under MCP → Otto server; if it is missing, ask them. |
 | `otto_jenkins_lint` | Validate a Declarative Jenkinsfile on the controller: `path` (relative to your folder) or `text`. |
+| `otto_ci_environments` | What each environment runs, for a job linked to its deploy repository: per environment the version in git, the build inside it, branch and path, the head commit and the Argo CD application. A job that is not linked answers 404; the link is set up by a person on the CI/CD page. |
 | `otto_jenkins_steps` | Which steps and globals this controller really has (the catalogue Otto's editor completes from, metasteps such as `archiveArtifacts` and `cleanWs` included), with their parameters (`q`: `withCredentials`, `docker`, `junit`…). |
 
 ## Read a failing build: failing stage first
