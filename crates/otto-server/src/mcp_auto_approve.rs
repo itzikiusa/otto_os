@@ -28,8 +28,8 @@ use otto_core::auth::AuthContext;
 use otto_core::domain::User;
 use otto_core::Error;
 use otto_mcp::auto_approve::{
-    self as aa, default_name, validate_target, AutoApproveCall, SCOPE_GLOBAL, SCOPE_SESSION,
-    SCOPE_WORKSPACE, TARGET_CATEGORY, TARGET_TOOL,
+    self as aa, default_name, validate_args_match, validate_target, AutoApproveCall, SCOPE_GLOBAL,
+    SCOPE_SESSION, SCOPE_WORKSPACE, TARGET_CATEGORY, TARGET_TOOL,
 };
 use otto_state::{
     AutoApproveRulePatch, McpAutoApproveRepo, McpAutoApproveRule, NewAutoApproveRule,
@@ -310,37 +310,6 @@ pub struct CreateAutoApproveReq {
     /// these values (per-tool rules only).
     #[serde(default)]
     pub args_match: Option<BTreeMap<String, String>>,
-}
-
-/// A narrowing names arguments the tool takes, each with a value; a
-/// category rule takes none. Pure (catalog lookup only).
-fn validate_args_match(
-    kind: &str,
-    target: &str,
-    want: Option<BTreeMap<String, String>>,
-) -> Result<Option<BTreeMap<String, String>>, Error> {
-    let Some(want) = want.filter(|m| !m.is_empty()) else {
-        return Ok(None);
-    };
-    if kind != TARGET_TOOL {
-        return Err(Error::Invalid(
-            "args_match narrows a per-tool rule only".into(),
-        ));
-    }
-    let specs = otto_mcp::outward::otto_tool_specs();
-    let props = specs
-        .iter()
-        .find(|s| s["name"] == format!("otto.{target}"))
-        .and_then(|s| s.pointer("/inputSchema/properties"))
-        .and_then(Value::as_object);
-    for (k, v) in &want {
-        if v.trim().is_empty() || !props.is_some_and(|p| p.contains_key(k)) {
-            return Err(Error::Invalid(format!(
-                "args_match: '{k}' is not an argument of otto.{target}, or it has no value"
-            )));
-        }
-    }
-    Ok(Some(want))
 }
 
 /// Whether a rule can reach a production-tagged connection, for the tools
