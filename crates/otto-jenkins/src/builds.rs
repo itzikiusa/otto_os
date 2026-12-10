@@ -5,14 +5,14 @@
 //! (`{build}/wfapi/describe`, flat), else none — settled live on the harness.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::client::{job_path, JResult, JenkinsClient, JenkinsError};
+use crate::client::{forget_changing, job_path, JResult, JenkinsClient, JenkinsError, FOREVER};
 
 /// One row of a job's build list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,14 +55,98 @@ fn build_path(job: &str, number: u64) -> String {
     format!("{}{number}/", job_path(job))
 }
 
+/// How long a read of a running build is shared: every page polling it
+/// costs Jenkins one request a second at most.
+pub const LIVE_TTL: Duration = Duration::from_secs(1);
+/// The same while it waits for input (a stage is `paused`): an answer given
+/// in Jenkins itself shows within this.
+pub const PAUSED_TTL: Duration = Duration::from_secs(15);
+/// Builds remembered as finished at most (then the set starts over).
+const FINISHED_MAX: usize = 50_000;
+
+/// Builds seen finished, and paused builds with when, by
+/// [`JenkinsClient::key`] of their path (so per controller and credential).
+static FINISHED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+static PAUSED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
+
+/// A read of `number` saw it `building` or not. A finished build never
+/// changes: what is read of it from now on is kept ([`FOREVER`]), and what
+/// was kept while it ran is dropped.
+fn note_state(c: &JenkinsClient, job: &str, number: u64, building: bool) {
+    if building {
+        return;
+    }
+    let k = c.key(&build_path(job, number));
+    let new = {
+        let mut f = FINISHED.lock().unwrap_or_else(|p| p.into_inner());
+        if f.len() >= FINISHED_MAX {
+            f.clear();
+        }
+        f.insert(k.clone())
+    };
+    if new {
+        PAUSED.lock().unwrap_or_else(|p| p.into_inner()).remove(&k);
+        forget_changing(&k);
+    }
+}
+
+/// Forget what is kept of a running build (an abort or an input answered
+/// from Otto): its next read asks Jenkins.
+pub fn forget(c: &JenkinsClient, job: &str, number: u64) {
+    let k = c.key(&build_path(job, number));
+    PAUSED.lock().unwrap_or_else(|p| p.into_inner()).remove(&k);
+    forget_changing(&k);
+}
+
+/// The build waits for input (a stage read in the last [`PAUSED_TTL`] said so).
+pub fn is_paused(c: &JenkinsClient, job: &str, number: u64) -> bool {
+    let k = c.key(&build_path(job, number));
+    let mut p = PAUSED.lock().unwrap_or_else(|p| p.into_inner());
+    p.retain(|_, at| at.elapsed() < PAUSED_TTL);
+    p.contains_key(&k)
+}
+
+/// How long a read of the build may be shared: [`FOREVER`] once it is seen
+/// finished, [`PAUSED_TTL`] while it waits for input, else [`LIVE_TTL`].
+pub fn ttl(c: &JenkinsClient, job: &str, number: u64) -> Duration {
+    let k = c.key(&build_path(job, number));
+    if FINISHED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&k)
+    {
+        FOREVER
+    } else if is_paused(c, job, number) {
+        PAUSED_TTL
+    } else {
+        LIVE_TTL
+    }
+}
+
+/// GET a build's `rest` (after `<job>/<number>/`) as JSON, shared for [`ttl`].
+async fn build_json<T: serde::de::DeserializeOwned>(
+    c: &JenkinsClient,
+    job: &str,
+    number: u64,
+    rest: &str,
+) -> JResult<T> {
+    c.get_json_shared(
+        &format!("{}{rest}", build_path(job, number)),
+        ttl(c, job, number),
+    )
+    .await
+}
+
 /// One build's state (number, result, building, start, duration).
 pub async fn summary(c: &JenkinsClient, job: &str, number: u64) -> JResult<BuildSummary> {
-    let raw: RawBuild = c
-        .get_json(&format!(
-            "{}api/json?tree=number,result,building,timestamp,duration",
-            build_path(job, number)
-        ))
-        .await?;
+    let raw: RawBuild = build_json(
+        c,
+        job,
+        number,
+        "api/json?tree=number,result,building,timestamp,duration",
+    )
+    .await?;
+    note_state(c, job, number, raw.building);
     Ok(raw.into())
 }
 
@@ -74,12 +158,18 @@ pub async fn list_builds(c: &JenkinsClient, job: &str, limit: usize) -> JResult<
         builds: Vec<RawBuild>,
     }
     let raw: Raw = c
-        .get_json(&format!(
-            "{}api/json?tree=builds[number,result,building,timestamp,duration]{{0,{}}}",
-            job_path(job),
-            limit.clamp(1, 100)
-        ))
+        .get_json_shared(
+            &format!(
+                "{}api/json?tree=builds[number,result,building,timestamp,duration]{{0,{}}}",
+                job_path(job),
+                limit.clamp(1, 100)
+            ),
+            Duration::ZERO,
+        )
         .await?;
+    for b in &raw.builds {
+        note_state(c, job, b.number, b.building);
+    }
     Ok(raw.builds.into_iter().map(Into::into).collect())
 }
 
@@ -161,15 +251,18 @@ pub struct BuildDetail {
 
 /// Status, causes, parameters, revision, changes and artefacts of one build.
 pub async fn build_detail(c: &JenkinsClient, job: &str, number: u64) -> JResult<BuildDetail> {
-    let v: Value = c
-        .get_json(&format!(
-            "{}api/json?tree=number,result,building,timestamp,duration,estimatedDuration,displayName,\
-             artifacts[fileName,relativePath],actions[_class,causes[shortDescription],parameters[_class,name,value],\
-             lastBuiltRevision[SHA1,branch[name]]],changeSets[items[commitId,msg,author[fullName]]]",
-            build_path(job, number)
-        ))
-        .await?;
-    Ok(parse_detail(&v))
+    let v: Value = build_json(
+        c,
+        job,
+        number,
+        "api/json?tree=number,result,building,timestamp,duration,estimatedDuration,displayName,\
+         artifacts[fileName,relativePath],actions[_class,causes[shortDescription],parameters[_class,name,value],\
+         lastBuiltRevision[SHA1,branch[name]]],changeSets[items[commitId,msg,author[fullName]]]",
+    )
+    .await?;
+    let detail = parse_detail(&v);
+    note_state(c, job, number, detail.summary.building);
+    Ok(detail)
 }
 
 /// Header fields of one build without secondary `artifacts` or `changeSets`.
@@ -178,28 +271,32 @@ pub async fn build_header_detail(
     job: &str,
     number: u64,
 ) -> JResult<BuildDetail> {
-    let v: Value = c
-        .get_json(&format!(
-            "{}api/json?tree=number,result,building,timestamp,duration,estimatedDuration,displayName,\
-             actions[_class,causes[shortDescription],parameters[_class,name,value],\
-             lastBuiltRevision[SHA1,branch[name]]]",
-            build_path(job, number)
-        ))
-        .await?;
+    let v: Value = build_json(
+        c,
+        job,
+        number,
+        "api/json?tree=number,result,building,timestamp,duration,estimatedDuration,displayName,\
+         actions[_class,causes[shortDescription],parameters[_class,name,value],\
+         lastBuiltRevision[SHA1,branch[name]]]",
+    )
+    .await?;
     let mut detail = parse_detail(&v);
+    note_state(c, job, number, detail.summary.building);
     detail.extras_loaded = false;
     Ok(detail)
 }
 
 /// Lightweight status fields for running-build polling (no actions, changes, or artifacts).
 pub async fn build_live_detail(c: &JenkinsClient, job: &str, number: u64) -> JResult<BuildDetail> {
-    let v: Value = c
-        .get_json(&format!(
-            "{}api/json?tree=number,result,building,timestamp,duration,estimatedDuration,displayName",
-            build_path(job, number)
-        ))
-        .await?;
+    let v: Value = build_json(
+        c,
+        job,
+        number,
+        "api/json?tree=number,result,building,timestamp,duration,estimatedDuration,displayName",
+    )
+    .await?;
     let mut detail = parse_detail(&v);
+    note_state(c, job, number, detail.summary.building);
     detail.extras_loaded = false;
     Ok(detail)
 }
@@ -210,12 +307,13 @@ pub async fn build_extras(
     job: &str,
     number: u64,
 ) -> JResult<(Vec<BuildChange>, Vec<Artifact>)> {
-    let v: Value = c
-        .get_json(&format!(
-            "{}api/json?tree=artifacts[fileName,relativePath],changeSets[items[commitId,msg,author[fullName]]]",
-            build_path(job, number)
-        ))
-        .await?;
+    let v: Value = build_json(
+        c,
+        job,
+        number,
+        "api/json?tree=artifacts[fileName,relativePath],changeSets[items[commitId,msg,author[fullName]]]",
+    )
+    .await?;
     let d = parse_detail(&v);
     Ok((d.changes, d.artifacts))
 }
@@ -483,28 +581,23 @@ fn wfapi_status(raw: &str) -> String {
 }
 
 /// Cached per-controller stage plugin capability (`GraphView` vs `StageView`),
-/// avoiding a wasted 404 RTT on every 3 s refresh for StageView-only controllers.
-const STAGE_SOURCE_TTL: Duration = Duration::from_secs(10 * 60);
-static STAGE_SOURCE: LazyLock<Mutex<HashMap<String, (StageSource, Instant)>>> =
-    LazyLock::new(Mutex::default);
+/// avoiding a wasted 404 RTT on every 3 s refresh for StageView-only
+/// controllers. Kept until an unexpected 404 or an edit of the controller
+/// (a plugin is rarely removed; an expiry only re-paid the probe after idling).
+static STAGE_SOURCE: LazyLock<Mutex<HashMap<String, StageSource>>> = LazyLock::new(Mutex::default);
 
 fn cached_stage_source(base_url: &str) -> Option<StageSource> {
-    let mut map = STAGE_SOURCE.lock().unwrap_or_else(|p| p.into_inner());
-    match map.get(base_url) {
-        Some((src, at)) if at.elapsed() < STAGE_SOURCE_TTL => Some(*src),
-        Some(_) => {
-            map.remove(base_url);
-            None
-        }
-        None => None,
-    }
+    STAGE_SOURCE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(base_url)
+        .copied()
 }
 
 pub(crate) fn remember_stage_source(base_url: &str, src: StageSource) {
     if matches!(src, StageSource::GraphView | StageSource::StageView) {
         let mut map = STAGE_SOURCE.lock().unwrap_or_else(|p| p.into_inner());
-        map.retain(|_, (_, at)| at.elapsed() < STAGE_SOURCE_TTL);
-        map.insert(base_url.to_string(), (src, Instant::now()));
+        map.insert(base_url.to_string(), src);
     }
 }
 
@@ -559,10 +652,21 @@ fn parse_wfapi_stages(v: &Value) -> Stages {
 /// Caches `GraphView` vs `StageView` per controller for 10 min so StageView
 /// controllers don't eat a `stages/tree` 404 RTT on every refresh.
 pub async fn stages(c: &JenkinsClient, job: &str, number: u64) -> JResult<Stages> {
-    let b = build_path(job, number);
+    let s = stages_read(c, job, number).await?;
+    let k = c.key(&build_path(job, number));
+    let mut paused = PAUSED.lock().unwrap_or_else(|p| p.into_inner());
+    if s.stages.iter().any(|s| s.status == "paused") {
+        paused.insert(k, Instant::now());
+    } else {
+        paused.remove(&k);
+    }
+    Ok(s)
+}
+
+async fn stages_read(c: &JenkinsClient, job: &str, number: u64) -> JResult<Stages> {
     let base = c.base().as_str();
     if cached_stage_source(base) == Some(StageSource::StageView) {
-        match c.get_json::<Value>(&format!("{b}wfapi/describe")).await {
+        match build_json::<Value>(c, job, number, "wfapi/describe").await {
             Ok(v) => return Ok(parse_wfapi_stages(&v)),
             Err(JenkinsError::NotFound(_)) => {
                 // Unexpected 404: invalidate cache and probe normally (could be
@@ -572,7 +676,7 @@ pub async fn stages(c: &JenkinsClient, job: &str, number: u64) -> JResult<Stages
             Err(e) => return Err(e),
         }
     }
-    match c.get_json::<Value>(&format!("{b}stages/tree")).await {
+    match build_json::<Value>(c, job, number, "stages/tree").await {
         Ok(v) => {
             remember_stage_source(base, StageSource::GraphView);
             return Ok(parse_graph_stages(&v));
@@ -584,7 +688,7 @@ pub async fn stages(c: &JenkinsClient, job: &str, number: u64) -> JResult<Stages
         }
         Err(e) => return Err(e),
     }
-    match c.get_json::<Value>(&format!("{b}wfapi/describe")).await {
+    match build_json::<Value>(c, job, number, "wfapi/describe").await {
         Ok(v) => {
             remember_stage_source(base, StageSource::StageView);
             Ok(parse_wfapi_stages(&v))
@@ -1021,7 +1125,7 @@ pub async fn test_counts(
 ) -> JResult<Option<TestSummary>> {
     let base = build_path(job, number);
     let counts_path = format!("{base}testReport/api/json?tree=failCount,passCount,skipCount");
-    let counts: RawTestCounts = match c.get_json(&counts_path).await {
+    let counts: RawTestCounts = match c.get_json_shared(&counts_path, ttl(c, job, number)).await {
         Ok(v) => v,
         Err(JenkinsError::NotFound(_)) => return Ok(None),
         Err(e) => return Err(e),
@@ -1052,7 +1156,7 @@ pub async fn test_failures_page(
 ) -> JResult<Option<TestSummary>> {
     let base = build_path(job, number);
     let counts_path = format!("{base}testReport/api/json?tree=failCount,passCount,skipCount");
-    let counts: RawTestCounts = match c.get_json(&counts_path).await {
+    let counts: RawTestCounts = match c.get_json_shared(&counts_path, ttl(c, job, number)).await {
         Ok(v) => v,
         Err(JenkinsError::NotFound(_)) => return Ok(None),
         Err(e) => return Err(e),
@@ -1100,20 +1204,23 @@ pub async fn test_failures_page(
         let remain_budget = stop_at
             .checked_duration_since(Instant::now())
             .unwrap_or(Duration::from_millis(1));
-        let reply = match tokio::time::timeout(remain_budget, c.get(&path)).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(JenkinsError::NotFound(_))) => {
-                more_suites = false;
-                break;
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                hit_deadline = true;
-                more_suites = true;
-                break;
-            }
-        };
-        let (mut page_failures, suites_seen) = parse_failed_cases_page(&reply.body, remaining)?;
+        let reply =
+            match tokio::time::timeout(remain_budget, c.get_shared(&path, ttl(c, job, number)))
+                .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(JenkinsError::NotFound(_))) => {
+                    more_suites = false;
+                    break;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    hit_deadline = true;
+                    more_suites = true;
+                    break;
+                }
+            };
+        let (mut page_failures, suites_seen) = parse_failed_cases_page(&reply, remaining)?;
         failures.append(&mut page_failures);
         next_offset = start + suites_seen;
         // Stop once we have reached the end of the suites list (or when a

@@ -13,8 +13,12 @@
 //!
 //! Errors are [`JenkinsError`]s whose text says what to do next.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use otto_netguard::Guard;
 use reqwest::header::HeaderMap;
 use reqwest::{Method, StatusCode, Url};
@@ -156,6 +160,9 @@ pub struct JenkinsClient {
     base: Url,
     username: String,
     token: String,
+    /// Whose answers these are (base, user, a hash of the token): the key
+    /// prefix of [`Self::shared`], so no answer crosses a credential.
+    scope: Arc<str>,
 }
 
 /// Normalise a controller URL: http(s), a host, no credentials / query /
@@ -252,6 +259,10 @@ fn http_client(guard: Guard) -> JResult<reqwest::Client> {
     .user_agent("Otto-Jenkins/1.0")
     .timeout(TIMEOUT)
     .connect_timeout(Duration::from_secs(10))
+    // Keep set-up connections across an idle few minutes (reqwest's default
+    // drops them after 90 s); keep-alive probes notice a dead one.
+    .pool_idle_timeout(Duration::from_secs(5 * 60))
+    .tcp_keepalive(Duration::from_secs(30))
     .build()
     .map_err(|e| JenkinsError::Unreachable(format!("Couldn't build the HTTP client ({e}).")))
 }
@@ -272,9 +283,91 @@ impl JenkinsClient {
                 Some(h) => h,
                 None => http_client(guard_for(target))?,
             },
+            scope: format!("{base}\n{}\n{:x}", target.username, {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                target.token.hash(&mut h);
+                h.finish()
+            })
+            .into(),
             base,
             username: target.username.clone(),
             token: target.token.clone(),
+        })
+    }
+
+    /// [`Self::scope`]-prefixed key of `path` (a build's markers use it too).
+    pub fn key(&self, path: &str) -> String {
+        format!("{}\n{path}", self.scope)
+    }
+
+    /// `key`'s answer, shared: identical reads in flight wait for one
+    /// `fetch`, and a successful answer is reused for `ttl` (from when it
+    /// was asked; [`Duration::ZERO`] = in-flight only, [`FOREVER`] = until
+    /// evicted). A failure is never kept. Bounded by [`MEMO_MAX_BYTES`].
+    pub async fn shared<F, Fut>(&self, key: &str, ttl: Duration, fetch: F) -> JResult<Arc<Vec<u8>>>
+    where
+        F: FnOnce(JenkinsClient) -> Fut,
+        Fut: Future<Output = JResult<Vec<u8>>> + Send + 'static,
+    {
+        let key = self.key(key);
+        let flight = {
+            let mut m = memo();
+            match m.slots.get(&key) {
+                Some(s) if s.flight.peek().is_none() || s.at.elapsed() < s.ttl => s.flight.clone(),
+                _ => {
+                    let fut = fetch(self.clone());
+                    let flight = async move { fut.await.map(Arc::new) }.boxed().shared();
+                    let at = Instant::now();
+                    m.slots.insert(
+                        key.clone(),
+                        Slot {
+                            flight: flight.clone(),
+                            at,
+                            ttl,
+                            bytes: 0,
+                        },
+                    );
+                    // Driven to its end even when every caller hung up (a
+                    // page navigated away): the answer is kept or, failed, dropped.
+                    let (k, f) = (key.clone(), flight.clone());
+                    tokio::spawn(async move {
+                        let res = f.await;
+                        let mut m = memo();
+                        if m.slots.get(&k).is_some_and(|s| s.at == at) {
+                            match res {
+                                Ok(body) => m.settle(&k, body.len()),
+                                Err(_) => {
+                                    m.slots.remove(&k);
+                                }
+                            }
+                        }
+                    });
+                    flight
+                }
+            }
+        };
+        flight.await
+    }
+
+    /// GET `path` through [`Self::shared`].
+    pub async fn get_shared(&self, path: &str, ttl: Duration) -> JResult<Arc<Vec<u8>>> {
+        let p = path.to_string();
+        self.shared(path, ttl, |c| async move { Ok(c.get(&p).await?.body) })
+            .await
+    }
+
+    /// [`Self::get_json`] through [`Self::shared`].
+    pub async fn get_json_shared<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        ttl: Duration,
+    ) -> JResult<T> {
+        let body = self.get_shared(path, ttl).await?;
+        serde_json::from_slice(&body).map_err(|e| {
+            JenkinsError::Upstream(format!(
+                "Jenkins answered {path} with unexpected JSON ({e})."
+            ))
         })
     }
 
@@ -621,6 +714,66 @@ impl JenkinsClient {
             }
         }
     }
+}
+
+/// [`JenkinsClient::shared`]'s TTL for an answer that cannot change (a
+/// finished build's).
+pub const FOREVER: Duration = Duration::MAX;
+/// Bytes of answers [`JenkinsClient::shared`] keeps at most; past it the oldest go.
+pub const MEMO_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Answers it keeps at most.
+const MEMO_MAX_SLOTS: usize = 4096;
+
+type Flight = Shared<BoxFuture<'static, JResult<Arc<Vec<u8>>>>>;
+
+struct Slot {
+    flight: Flight,
+    at: Instant,
+    ttl: Duration,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Memo {
+    slots: HashMap<String, Slot>,
+}
+
+static MEMO: LazyLock<Mutex<Memo>> = LazyLock::new(Mutex::default);
+
+fn memo() -> std::sync::MutexGuard<'static, Memo> {
+    MEMO.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Memo {
+    /// `key` answered `bytes`: drop what expired, then the oldest past the caps.
+    fn settle(&mut self, key: &str, bytes: usize) {
+        if let Some(s) = self.slots.get_mut(key) {
+            s.bytes = bytes;
+        }
+        let done = |s: &Slot| s.flight.peek().is_some();
+        self.slots.retain(|_, s| !done(s) || s.at.elapsed() < s.ttl);
+        let mut total: usize = self.slots.values().map(|s| s.bytes).sum();
+        while total > MEMO_MAX_BYTES || self.slots.len() > MEMO_MAX_SLOTS {
+            let Some(old) = self
+                .slots
+                .iter()
+                .filter(|(_, s)| done(s))
+                .min_by_key(|(_, s)| s.at)
+                .map(|(k, _)| k.clone())
+            else {
+                return;
+            };
+            total -= self.slots.remove(&old).map_or(0, |s| s.bytes);
+        }
+    }
+}
+
+/// Forget the answers kept under `prefix` (a [`JenkinsClient::key`]) that
+/// were not [`FOREVER`] ones: a build that just finished is read again.
+pub fn forget_changing(prefix: &str) {
+    memo()
+        .slots
+        .retain(|k, s| s.ttl == FOREVER || !k.starts_with(prefix));
 }
 
 /// `team/svc/main` → `job/team/job/svc/job/main/` (each name

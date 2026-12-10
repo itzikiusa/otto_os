@@ -117,6 +117,14 @@ pub(crate) fn http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
 /// session's), served on loopback; returns its base URL and a controller
 /// pointing at `jenkins`.
 pub(crate) async fn otto(jenkins: u16) -> (String, String, Ctx) {
+    otto_with(jenkins, Arc::new(MemSecrets::default())).await
+}
+
+/// [`otto`] over the given secret store (a slow one models the Keychain).
+pub(crate) async fn otto_with(
+    jenkins: u16,
+    secrets: Arc<dyn SecretStore>,
+) -> (String, String, Ctx) {
     let pool = otto_state::db::test_pool().await;
     let user = User {
         id: "u1".into(),
@@ -133,7 +141,7 @@ pub(crate) async fn otto(jenkins: u16) -> (String, String, Ctx) {
         .unwrap();
     let ctx = Ctx {
         pool,
-        secrets: Arc::new(MemSecrets::default()),
+        secrets,
         logs: Arc::new(tempfile::tempdir().unwrap()),
         downloads: Arc::new(tempfile::tempdir().unwrap()),
     };
@@ -429,8 +437,9 @@ async fn the_job_tree_reads_two_levels_by_default() {
             .error_for_status()
             .unwrap();
     }
+    // The same tree read twice within 5 s is asked once.
     let seen = jenkins.seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen.len(), 1, "{seen:?}");
     for line in seen {
         assert_eq!(
             line.matches("jobs%5B").count() + line.matches("jobs[").count(),

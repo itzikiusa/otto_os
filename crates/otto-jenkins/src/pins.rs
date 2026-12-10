@@ -4,10 +4,12 @@
 //! the person's own and nothing is sent to Jenkins — except
 //! `GET /jenkins/pins?refresh=true`, the page's 15 s status tick, which
 //! refreshes the pinned jobs' newest builds (`facts::refresh`; a job
-//! refreshed in the last 15 s is not asked again).
+//! refreshed in the last 15 s is not asked again) in the background: the
+//! tick answers what is cached at once, and what the refresh found (or why
+//! it failed) the next tick.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -32,7 +34,7 @@ pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
 }
 
 /// `JenkinsPin`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Pin {
     pub controller_id: Id,
     pub controller_name: String,
@@ -119,6 +121,36 @@ async fn refresh_all(ctx: &dyn JenkinsCtx, pins: &[Pin]) -> HashMap<(Id, String)
         .await
 }
 
+/// Pinned jobs being refreshed now, and why the last refresh of a job failed.
+static REFRESHING: LazyLock<Mutex<HashSet<(Id, String)>>> = LazyLock::new(Mutex::default);
+static ERRORS: LazyLock<Mutex<HashMap<(Id, String), String>>> = LazyLock::new(Mutex::default);
+
+/// Refresh `pins` in the background, each job once at a time.
+fn refresh_behind(ctx: Arc<dyn JenkinsCtx>, pins: Vec<Pin>) {
+    let pins: Vec<Pin> = {
+        let mut busy = REFRESHING.lock().unwrap_or_else(|p| p.into_inner());
+        pins.into_iter()
+            .filter(|p| busy.insert((p.controller_id.clone(), p.job.clone())))
+            .collect()
+    };
+    if pins.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let errors = refresh_all(ctx.as_ref(), &pins).await;
+        let mut kept = ERRORS.lock().unwrap_or_else(|p| p.into_inner());
+        let mut busy = REFRESHING.lock().unwrap_or_else(|p| p.into_inner());
+        for p in pins {
+            let k = (p.controller_id, p.job);
+            match errors.get(&k) {
+                Some(e) => kept.insert(k.clone(), e.clone()),
+                None => kept.remove(&k),
+            };
+            busy.remove(&k);
+        }
+    });
+}
+
 #[derive(Deserialize)]
 struct ListQ {
     controller: Option<String>,
@@ -142,13 +174,14 @@ async fn list(
     let scope = scope(&pool, q.controller.as_deref()).await?;
     let mut pins = pins_of(&pool, &user.id, scope.as_ref()).await?;
     if q.refresh == Some(true) && !pins.is_empty() {
-        let errors = refresh_all(ctx.as_ref(), &pins).await;
-        pins = pins_of(&pool, &user.id, scope.as_ref()).await?;
+        let errors = ERRORS.lock().unwrap_or_else(|p| p.into_inner());
         for p in &mut pins {
             p.refresh_error = errors
                 .get(&(p.controller_id.clone(), p.job.clone()))
                 .cloned();
         }
+        drop(errors);
+        refresh_behind(ctx.clone(), pins.clone());
     }
     Ok(Json(pins))
 }

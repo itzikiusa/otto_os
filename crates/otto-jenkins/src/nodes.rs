@@ -1,9 +1,15 @@
 //! The queue and the agents (the "Queue 3 · Agents 4/5 online" strip).
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::{JResult, JenkinsClient};
+
+/// How long a queue / agents answer is shared (the strip ticks every 15 s
+/// per window; the popover and the strip often ask together).
+const STATUS_TTL: Duration = Duration::from_secs(5);
 
 /// One waiting item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,14 +46,19 @@ fn item(v: &Value) -> QueueItem {
 
 /// Minimal count of waiting queue items (for the strip while the popover is closed).
 pub async fn queue_count(c: &JenkinsClient) -> JResult<usize> {
-    let v: Value = c.get_json("queue/api/json?tree=items[id]").await?;
+    let v: Value = c
+        .get_json_shared("queue/api/json?tree=items[id]", STATUS_TTL)
+        .await?;
     Ok(v.get("items").and_then(Value::as_array).map_or(0, Vec::len))
 }
 
 /// Everything waiting in the build queue.
 pub async fn queue(c: &JenkinsClient) -> JResult<Vec<QueueItem>> {
     let v: Value = c
-        .get_json("queue/api/json?tree=items[id,why,blocked,stuck,inQueueSince,task[name]]")
+        .get_json_shared(
+            "queue/api/json?tree=items[id,why,blocked,stuck,inQueueSince,task[name]]",
+            STATUS_TTL,
+        )
         .await?;
     Ok(v.get("items")
         .and_then(Value::as_array)
@@ -121,10 +132,13 @@ pub type CountsAndWaiting = (AgentsCounts, Vec<crate::inputs::WaitingBuild>);
 /// Count-only projection of agents (`offline` flags + executor totals, no labels/reasons).
 pub async fn agents_counts(c: &JenkinsClient) -> JResult<CountsAndWaiting> {
     let v: Value = c
-        .get_json(&format!(
-            "computer/api/json?tree=busyExecutors,totalExecutors,computer[offline,{}]",
-            crate::inputs::WAITING_TREE
-        ))
+        .get_json_shared(
+            &format!(
+                "computer/api/json?tree=busyExecutors,totalExecutors,computer[offline,{}]",
+                crate::inputs::WAITING_TREE
+            ),
+            STATUS_TTL,
+        )
         .await?;
     let computers = v
         .get("computer")
@@ -156,11 +170,14 @@ pub async fn agents_counts(c: &JenkinsClient) -> JResult<CountsAndWaiting> {
 /// All nodes with their state and labels.
 pub async fn agents(c: &JenkinsClient) -> JResult<Agents> {
     let v: Value = c
-        .get_json(&format!(
-            "computer/api/json?tree=busyExecutors,totalExecutors,computer[displayName,offline,\
-             temporarilyOffline,offlineCauseReason,numExecutors,idle,assignedLabels[name],{}]",
-            crate::inputs::WAITING_TREE
-        ))
+        .get_json_shared(
+            &format!(
+                "computer/api/json?tree=busyExecutors,totalExecutors,computer[displayName,offline,\
+                 temporarilyOffline,offlineCauseReason,numExecutors,idle,assignedLabels[name],{}]",
+                crate::inputs::WAITING_TREE
+            ),
+            STATUS_TTL,
+        )
         .await?;
     let agents = v
         .get("computer")

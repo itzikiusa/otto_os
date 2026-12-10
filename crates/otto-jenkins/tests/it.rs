@@ -9,6 +9,8 @@ mod envs;
 mod facts;
 #[path = "inputs.rs"]
 mod inputs;
+#[path = "perf.rs"]
+mod perf;
 #[path = "routes.rs"]
 mod routes;
 #[path = "sandbox.rs"]
