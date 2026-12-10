@@ -1,0 +1,416 @@
+<script lang="ts">
+  // Settings ▸ Storage (root): what Otto keeps on this Mac, per category, and
+  // the clean-ups that are safe to offer. Sizes are measured by the daemon only
+  // when this page asks (GET /admin/storage, cached there and here); "older than
+  // N days" shows a preview from the same selection the delete runs, asks once
+  // through confirmer.ask(), then deletes (POST /admin/storage/{id}/clean).
+  // Automatic clean-up per category is off unless switched on here.
+  import { onMount } from 'svelte';
+  import PageHeader from '../../lib/components/PageHeader.svelte';
+  import PageBody from '../../lib/components/PageBody.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
+  import { api } from '../../lib/api/client';
+  import type { StorageCategory, StorageCleanReport, StorageReport } from '../../lib/api/types';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import { toasts } from '../../lib/toast.svelte';
+  import { formatBytes } from '../../lib/metric-format';
+  import { loadErrorText } from '../../lib/loadError';
+  import { toastError } from '../../lib/toastError';
+  import { plural } from '../../lib/plural';
+  import { sectionLabel } from './sections';
+  import SectionIntro from './SectionIntro.svelte';
+  import SettingsGroup from './SettingsGroup.svelte';
+  import {
+    CLEAN_DAYS, GROUPS, RETENTION_DAYS, daysFor, groupCategories, loadStorageView, saveStorageView, storageCache,
+  } from './storageView';
+
+  let report = $state<StorageReport | null>(storageCache.report);
+  let loading = $state(false);
+  let loadError = $state('');
+  const view = $state(loadStorageView());
+  /** The preview of the open category (cleared when it or its window changes). */
+  let preview = $state<StorageCleanReport | null>(null);
+  let busy = $state(false);
+  let root = $state<HTMLElement | null>(null);
+
+  $effect(() => saveStorageView({ open: view.open, days: { ...view.days }, scroll: view.scroll }));
+
+  async function load(refresh = false): Promise<void> {
+    loading = true;
+    loadError = '';
+    try {
+      report = await api.get<StorageReport>(refresh ? '/admin/storage?refresh=true' : '/admin/storage');
+      storageCache.report = report;
+    } catch (e) {
+      loadError = loadErrorText(e);
+    } finally {
+      loading = false;
+    }
+  }
+
+  onMount(() => {
+    if (!report) void load();
+    // The page body scrolls; keep its position across visits.
+    const body = root?.closest<HTMLElement>('.page-body');
+    if (!body) return;
+    requestAnimationFrame(() => (body.scrollTop = view.scroll));
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const onScroll = () => {
+      clearTimeout(t);
+      t = setTimeout(() => (view.scroll = Math.round(body.scrollTop)), 150);
+    };
+    body.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      clearTimeout(t);
+      body.removeEventListener('scroll', onScroll);
+    };
+  });
+
+  const total = $derived(report?.data_dir_bytes ?? 0);
+  const share = (bytes: number): string => `${total > 0 ? Math.max(0.5, (bytes / total) * 100) : 0}%`;
+  const measuredAt = $derived(
+    report ? new Date(report.computed_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '',
+  );
+
+  function groupSummary(group: string): string {
+    if (!report) return '';
+    if (group === 'database') {
+      const free = report.db_free_bytes > 0 ? ` · ${formatBytes(report.db_free_bytes)} reclaimable` : '';
+      return `${formatBytes(report.db_file_bytes)}${free}`;
+    }
+    const sum = groupCategories(report, group).reduce((n, c) => n + c.bytes, 0);
+    return formatBytes(group === 'usage' ? Math.max(sum, report.usage_store_bytes) : sum);
+  }
+
+  function toggle(id: string): void {
+    view.open = view.open === id ? null : id;
+    preview = null;
+  }
+
+  function setDays(c: StorageCategory, ev: Event): void {
+    view.days[c.id] = Number((ev.currentTarget as HTMLSelectElement).value);
+    preview = null;
+  }
+
+  async function runPreview(c: StorageCategory): Promise<void> {
+    busy = true;
+    try {
+      preview = await api.post<StorageCleanReport>(`/admin/storage/${c.id}/clean`, {
+        older_than_days: daysFor(view, c.id),
+        dry_run: true,
+      });
+    } catch (e) {
+      toastError('Couldn’t preview the clean-up', e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  const itemsText = (r: StorageCleanReport): string => plural(r.items.length, 'item');
+
+  async function apply(c: StorageCategory): Promise<void> {
+    if (!preview) return;
+    const days = preview.older_than_days;
+    const ok = await confirmer.ask(
+      `Delete ${itemsText(preview)} from ${c.label} older than ${days} days (about ${formatBytes(preview.total_bytes)})? ` +
+        'Only what the preview lists goes; anything newer stays. Deleted data can’t be recovered.',
+      { title: `Clean up ${c.label}`, confirmLabel: 'Delete', danger: true },
+    );
+    if (!ok) return;
+    busy = true;
+    try {
+      const r = await api.post<StorageCleanReport>(`/admin/storage/${c.id}/clean`, { older_than_days: days, confirm: true });
+      preview = null;
+      const after =
+        r.compaction === 'next_restart'
+          ? ' The database file shrinks at the next restart.'
+          : r.compaction === 'reclaimed'
+            ? ' The database space was given back.'
+            : '';
+      toasts.success(`Cleaned up ${c.label}`, `Removed ${itemsText(r)}, about ${formatBytes(r.total_bytes)}.${after}`);
+      await load(true);
+    } catch (e) {
+      toastError(`Couldn’t clean up ${c.label}`, e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function setRetention(c: StorageCategory, ev: Event): Promise<void> {
+    const select = ev.currentTarget as HTMLSelectElement;
+    const days = Number(select.value);
+    if (days > 0) {
+      const ok = await confirmer.ask(
+        `Every hour, Otto will delete ${c.label.toLowerCase()} older than ${days} days, the same way “Clean up” does. ` +
+          'Deleted data can’t be recovered. You can switch it off here at any time.',
+        { title: `Automatic clean-up of ${c.label}`, confirmLabel: `Keep ${days} days`, danger: true },
+      );
+      if (!ok) {
+        select.value = String(c.retention_days);
+        return;
+      }
+    }
+    busy = true;
+    try {
+      await api.put(`/admin/storage/${c.id}/retention`, { days });
+      c.retention_days = days;
+      toasts.success(days > 0 ? `${c.label}: kept for ${days} days` : `${c.label}: automatic clean-up off`);
+    } catch (e) {
+      select.value = String(c.retention_days);
+      toastError('Couldn’t change the automatic clean-up', e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  const PREVIEW_ROWS = 30;
+  const kindLabel = { rows: 'rows', partition: 'rows', folder: 'files', file: 'file' } as const;
+</script>
+
+<div class="settings-section" bind:this={root}>
+  <PageHeader title={sectionLabel('storage')} subtitle="What Otto keeps on this Mac">
+    {#snippet actions()}
+      <button class="btn" onclick={() => load(true)} disabled={loading || busy} data-keep title="Measure again">
+        <Icon name="refresh" size={13} />
+        {loading && report ? 'Measuring…' : 'Refresh'}
+      </button>
+    {/snippet}
+  </PageHeader>
+  <PageBody width="readable">
+    <SectionIntro>
+      Sizes are measured when you open this page. Nothing is deleted unless you clean up a category here or switch on
+      its automatic clean-up. Repositories, workspaces, vault notes, connections, secrets and live sessions are never
+      touched.
+    </SectionIntro>
+    {#if !report}
+      <LoadState what="storage sizes" {loading} error={loadError} empty={true} onretry={() => load()} variant="page" />
+    {:else}
+      <p class="summary" data-testid="storage-summary">
+        {formatBytes(report.data_dir_bytes)} in Otto’s data folder · measured {measuredAt}
+      </p>
+      {#if loadError}
+        <LoadState what="storage sizes" error={loadError} onretry={() => load(true)} variant="compact" />
+      {/if}
+      {#each GROUPS as g (g.id)}
+        <SettingsGroup title={`${g.label} · ${groupSummary(g.id)}`} testid={`storage-group-${g.id}`}>
+          {#if g.id === 'usage' && report.usage_store_note}
+            <p class="note">{report.usage_store_note}</p>
+          {/if}
+          {#each groupCategories(report, g.id) as c (c.id)}
+            {@const open = view.open === c.id}
+            <div class="cat" class:open data-testid={`storage-cat-${c.id}`}>
+              <button class="cat-row" aria-expanded={open} onclick={() => toggle(c.id)}>
+                <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
+                <span class="cat-label">{c.label}</span>
+                {#if c.retention_days > 0}<span class="auto" title="Automatic clean-up">{c.retention_days} d</span>{/if}
+                <span class="bar" aria-hidden="true"><span style:inline-size={share(c.bytes)}></span></span>
+                <span class="size">{formatBytes(c.bytes)}</span>
+              </button>
+              {#if open}
+                <div class="detail">
+                  <p class="hint">{c.hint}</p>
+                  {#if c.parts.length}
+                    <ul class="parts" aria-label={`What ${c.label} holds`}>
+                      {#each c.parts as p (p.label)}
+                        <li><span class="mono">{p.label}</span><span class="size">{formatBytes(p.bytes)}</span></li>
+                      {/each}
+                    </ul>
+                  {/if}
+                  {#if c.cleanable}
+                    <div class="controls">
+                      <label for={`older-${c.id}`}>Clean up older than</label>
+                      <select id={`older-${c.id}`} class="input" value={String(daysFor(view, c.id))} disabled={busy} onchange={(e) => setDays(c, e)}>
+                        {#each CLEAN_DAYS as d (d)}<option value={String(d)}>{d} days</option>{/each}
+                      </select>
+                      <button class="btn" disabled={busy} onclick={() => runPreview(c)}>Preview</button>
+                    </div>
+                    {#if preview && preview.category === c.id}
+                      <div class="preview" data-testid="storage-preview">
+                        {#if preview.items.length === 0}
+                          <p class="dim">Nothing in {c.label} is older than {preview.older_than_days} days.</p>
+                        {:else}
+                          <p>
+                            {itemsText(preview)}, about <strong>{formatBytes(preview.total_bytes)}</strong>, would be deleted:
+                          </p>
+                          <ul class="parts">
+                            {#each preview.items.slice(0, PREVIEW_ROWS) as it, i (i)}
+                              <li>
+                                <span class="mono">{it.what}</span>
+                                <span class="size">{it.count.toLocaleString()} {kindLabel[it.kind]} · {formatBytes(it.bytes)}</span>
+                              </li>
+                            {/each}
+                          </ul>
+                          {#if preview.items.length > PREVIEW_ROWS}
+                            <p class="dim">…and {plural(preview.items.length - PREVIEW_ROWS, 'more item')}.</p>
+                          {/if}
+                          <div class="controls">
+                            <button class="btn danger" disabled={busy} onclick={() => apply(c)}>Delete…</button>
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
+                    <div class="controls">
+                      <label for={`auto-${c.id}`}>Automatic clean-up</label>
+                      <select id={`auto-${c.id}`} class="input" value={String(c.retention_days)} disabled={busy} onchange={(e) => setRetention(c, e)}>
+                        {#each RETENTION_DAYS as d (d)}<option value={String(d)}>{d === 0 ? 'Off' : `Keep ${d} days`}</option>{/each}
+                      </select>
+                    </div>
+                  {:else}
+                    <p class="dim">Shown for its size only.</p>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </SettingsGroup>
+      {/each}
+    {/if}
+  </PageBody>
+</div>
+
+<style>
+  .settings-section {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+  .summary {
+    margin: 0 0 var(--sp-6);
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .note,
+  .hint,
+  .dim {
+    margin: 0;
+    font-size: var(--fs-s);
+    line-height: 1.5;
+    color: var(--text-dim);
+  }
+  .cat-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    inline-size: 100%;
+    min-block-size: 32px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+  }
+  .cat-row:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 2px;
+    border-radius: var(--radius-s);
+  }
+  .cat-label {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+  .auto {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    padding: 0 4px;
+  }
+  .bar {
+    flex: 0 1 120px;
+    block-size: 4px;
+    border-radius: 2px;
+    background: var(--surface-3);
+    overflow: hidden;
+  }
+  .bar > span {
+    display: block;
+    block-size: 100%;
+    background: var(--border-strong);
+  }
+  .size {
+    flex: none;
+    min-inline-size: 5.5em;
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+    font-size: var(--fs-s);
+  }
+  .detail {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-block: 10px 2px;
+    padding-inline-start: 20px;
+  }
+  .parts {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: var(--fs-s);
+  }
+  .parts li {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    min-inline-size: 0;
+  }
+  .mono {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    overflow-wrap: anywhere;
+    min-inline-size: 0;
+  }
+  .parts .size {
+    color: var(--text-dim);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--fs-s);
+  }
+  .controls select {
+    min-inline-size: 9rem;
+    max-inline-size: 100%;
+  }
+  .preview {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-m);
+    background: var(--surface-2);
+    font-size: var(--fs-s);
+  }
+  .preview p {
+    margin: 0;
+  }
+  @media (pointer: coarse) {
+    .cat-row {
+      min-block-size: var(--hit-min);
+    }
+    .controls select {
+      min-block-size: var(--hit-min);
+    }
+  }
+  @media (max-width: 640px) {
+    .bar {
+      display: none;
+    }
+    .detail {
+      padding-inline-start: 0;
+    }
+  }
+</style>

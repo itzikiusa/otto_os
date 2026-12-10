@@ -141,6 +141,7 @@
     'trust-safety': lazyComponent(() => import('./TrustSafety.svelte')),
     logs: lazyComponent(() => import('./Logs.svelte')),
     backup: lazyComponent(() => import('./BackupRestore.svelte')),
+    storage: lazyComponent(() => import('./StorageSettings.svelte')),
     users: lazyComponent(() => import('./Users.svelte')),
     'access-groups': lazyComponent(() => import('./AccessGroups.svelte')),
     sessions: lazyComponent(() => import('./AdminSessions.svelte')),
