@@ -508,6 +508,23 @@ pub fn answer_of(
 /// when the build asked nothing; else Stage View's stages, each stage's
 /// nodes and each input step's log.
 pub async fn answered(c: &JenkinsClient, job: &str, number: u64) -> JResult<Vec<AnsweredInput>> {
+    // Shared like the build's other reads: for good once it is seen finished.
+    let ttl = crate::builds::ttl(c, job, number);
+    let j = job.to_string();
+    let body = c
+        .shared(
+            &format!("{}{number}/#answered", job_path(job)),
+            ttl,
+            |c| async move {
+                let a = answered_read(&c, &j, number).await?;
+                serde_json::to_vec(&a).map_err(|e| JenkinsError::Upstream(e.to_string()))
+            },
+        )
+        .await?;
+    serde_json::from_slice(&body).map_err(|e| JenkinsError::Upstream(e.to_string()))
+}
+
+async fn answered_read(c: &JenkinsClient, job: &str, number: u64) -> JResult<Vec<AnsweredInput>> {
     use futures_util::future::join_all;
     let b = format!("{}{number}/", job_path(job));
     let run: Value = c
@@ -852,6 +869,11 @@ async fn answer_route(
 ) -> ApiResult<StatusCode> {
     let (ctl, c) = open(ctx.as_ref(), &id).await?;
     let (step, values) = answer(&c, &ctl, &req, proceed).await?;
+    // The answer shows on the very next read, not after the paused TTL.
+    crate::builds::forget(&c, &req.job, req.number);
+    if let Some(root) = ctx.log_cache_root() {
+        crate::joblog::cache::wake(&root, &id, &req.job, req.number).await;
+    }
     let action = if proceed {
         "input_proceed"
     } else {

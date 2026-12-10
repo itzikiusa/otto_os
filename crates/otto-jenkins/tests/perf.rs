@@ -508,6 +508,16 @@ async fn a_finished_run_shows_within_a_second() {
     assert_eq!(v["stages"]["stages"][1]["status"], "success", "{v}");
 }
 
+/// The answered inputs of a finished build are read from Jenkins once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_builds_answered_inputs_are_read_once() {
+    let rig = rig().await;
+    rig.time("job?job=team/app").await; // lists #FINISHED as finished
+    let route = format!("input/answered?job=team/app&number={FINISHED}");
+    assert!(rig.time(&route).await.1 >= 1);
+    assert_eq!(rig.time(&route).await.1, 0);
+}
+
 /// The pins tick answers what is cached without waiting for Jenkins; the
 /// refresh it starts shows on the next tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

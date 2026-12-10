@@ -205,6 +205,18 @@ pub async fn entry(
         .clone())
 }
 
+/// Read the build's console from Jenkins on its next read (an input was
+/// answered: the quiet / paused wait no longer applies).
+pub async fn wake(root: &Path, controller: &str, job: &str, number: u64) {
+    let Some(stem) = stem(root, controller, job, number) else {
+        return;
+    };
+    let kept = live().get(&stem).map(|(e, _)| e.clone());
+    if let Some(e) = kept {
+        e.lock().await.synced = None;
+    }
+}
+
 /// Forget the least recently used builds that nobody is reading until one
 /// more of `incoming` console bytes fits: at most [`LIVE_MAX`] builds and
 /// [`LIVE_MAX_BYTES`] (a build being read counts and stays).
