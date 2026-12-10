@@ -3,7 +3,9 @@
   // the version git says it should run (the head of its branch + path in the
   // deploy repository), the build inside that version, when it changed, the
   // branch and path (a link on GitHub / GitLab / Bitbucket), the head commit,
-  // and a Live column when Argo CD knows a row's application (argoLinks.ts,
+  // By (whose change: the source commit's author, else the deploy commit's;
+  // "approved by" from the build's answered steps, read once per build after
+  // the rows paint, envModel.approvalFor), and a Live column when Argo CD knows a row's application (argoLinks.ts,
   // loaded only when a row names one; a `live` prop overrides). Pick two
   // rows to compare them; the source repository's releases sit below. Read
   // only when the tab opens (a read under a minute old is reused; an older
@@ -21,7 +23,7 @@
   import SourceRefs from './SourceRefs.svelte';
   import { envStore } from './envStore.svelte';
   import { getEnvViewState, setEnvViewState, togglePick } from './envState';
-  import { locationText, shortSha, type EnvLiveProvider } from './envModel';
+  import { approvalFor, changeBy, locationText, shortSha, type EnvLiveProvider } from './envModel';
 
   interface Props {
     /** The connection (Jenkins controller) id. */
@@ -52,6 +54,8 @@
   const presetName = $derived(cfg?.presets?.name || 'presets');
   const ownEnvs = $derived(!!cfg?.links[job]?.environments);
   const pair = $derived(picked.length === 2 && data ? picked : null);
+  // Source commits the releases card's read named (the cache lacked them when the rows were read).
+  const srcCommits = $derived(envStore.source(controller, job).data?.commits ?? {});
 
   let argoLive = $state<EnvLiveProvider | undefined>();
   const liveOf = $derived(live ?? argoLive);
@@ -80,6 +84,12 @@
     const now = { number, deploysEnded };
     if (now.number === seen.number && now.deploysEnded > seen.deploysEnded) untrack(refresh);
     seen = now;
+  });
+
+  // Who approved each row's build: after the rows paint, one read per build.
+  $effect(() => {
+    const builds = (data?.rows ?? []).flatMap((r) => (r.build != null ? [r.build] : []));
+    if (builds.length) untrack(() => envStore.loadApprovals(controller, job, builds));
   });
 
   onMount(() => {
@@ -130,6 +140,7 @@
             <span role="columnheader">Changed</span>
             <span role="columnheader">Branch · path</span>
             <span role="columnheader">Commit</span>
+            <span role="columnheader">By</span>
             {#if liveOf}<span role="columnheader">Live (Argo CD)</span>{/if}
           </div>
         {/if}
@@ -137,6 +148,8 @@
           {@const on = picked.includes(r.name)}
           {@const state = liveOf?.(r)}
           {@const own = r.changed ?? r.commit}
+          {@const who = changeBy({ ...r, source: r.source ?? srcCommits[r.source_commit ?? ''] })}
+          {@const ok = r.build != null ? approvalFor(r.name, own?.date, envStore.approvalsOf(controller, job, r.build)) : null}
           <div class="erow" class:on role="row" data-env={r.name}>
             <span role="cell">
               <button type="button" class="pick" aria-pressed={on} aria-label="Compare {r.name}" title="Compare {r.name}" onclick={() => pick(r.name)}>
@@ -159,6 +172,10 @@
               {:else}<span title={locationText(r)}>{locationText(r)}</span>{/if}
             </span>
             <span role="cell" class="mono dim" title={own?.subject}>{shortSha(own?.sha)}</span>
+            <span role="cell" class="by" data-testid="jk-env-by">
+              {#if who}<span title={who.title}>{who.name}</span>{/if}
+              {#if ok}<span class="dim" title={ok.title} data-testid="jk-env-approved">approved by {ok.by}</span>{/if}
+            </span>
             {#if liveOf}
               <span role="cell">
                 {#if state && r.argocd_app && !live}
@@ -233,7 +250,7 @@
   }
   .erow {
     display: grid;
-    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 2fr) 72px;
+    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 2fr) 72px minmax(110px, 1.2fr);
     align-items: center;
     gap: 8px;
     min-block-size: 36px;
@@ -241,7 +258,7 @@
     border-block-end: 1px solid var(--border);
   }
   .with-live .erow {
-    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 2fr) 72px minmax(150px, 1.2fr);
+    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 2fr) 72px minmax(110px, 1.2fr) minmax(150px, 1.2fr);
   }
   /* A row without a version (so without a build) says why across both columns. */
   .table:not(.phone) .errcell {
@@ -269,6 +286,17 @@
   }
   .name {
     font-weight: 600;
+  }
+  .erow > .by {
+    display: flex;
+    flex-direction: column;
+  }
+  .by > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .by > .dim {
+    font-size: var(--fs-xs);
   }
   .err {
     color: var(--danger);
@@ -338,7 +366,8 @@
       'pick name live'
       'pick ver live'
       'pick meta live'
-      'pick loc loc';
+      'pick loc loc'
+      'pick by by';
     min-block-size: 64px;
     padding-block: 8px;
     row-gap: 2px;
@@ -387,7 +416,14 @@
   .table.phone .erow > span:nth-child(7) {
     display: none;
   }
-  .table.phone .erow > span:nth-child(8) {
+  .table.phone .by {
+    grid-area: by;
+    flex-direction: row;
+    flex-wrap: wrap;
+    column-gap: 6px;
+    font-size: var(--fs-xs);
+  }
+  .table.phone .erow > span:nth-child(9) {
     grid-area: live;
   }
   .sr-only {

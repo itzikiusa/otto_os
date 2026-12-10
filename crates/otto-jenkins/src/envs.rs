@@ -420,13 +420,19 @@ pub fn version_of(file: Option<&str>, key: &str, subject: &str) -> Option<String
 }
 
 /// The build number inside a version shaped `<release>-<build>-<commit>`:
-/// the last all-digit dash part after the first.
+/// the last all-digit dash part after the first, and before the source
+/// commit when there is one (`6.00.06-368-35067432`: the commit may be all
+/// digits too). A two-part version's last part may be its build.
 pub fn build_of(version: &str) -> Option<u64> {
-    version
-        .split('-')
+    let parts: Vec<&str> = version.split('-').collect();
+    let end = match parts.len() >= 3 && source_commit_of(version).is_some() {
+        true => parts.len() - 1,
+        false => parts.len(),
+    };
+    parts[..end]
+        .iter()
         .skip(1)
-        .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        .last()?
+        .rfind(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))?
         .parse()
         .ok()
 }
@@ -517,6 +523,10 @@ pub struct EnvRow {
     pub build: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_commit: Option<String>,
+    /// That source commit (its author: whose change this is), from the
+    /// source repository's cache; absent while the cache lacks it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<CommitInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -648,6 +658,7 @@ async fn rows_at(
                 version: None,
                 build: None,
                 source_commit: None,
+                source: None,
                 error: None,
             };
             match r {
@@ -668,6 +679,30 @@ async fn rows_at(
             row
         })
         .collect()
+}
+
+/// Each row's source commit as the source repository's cache holds it
+/// (the source card's fetch brings that history): local reads only, never a
+/// fetch, so the table costs no network git more.
+async fn with_sources(reader: &Reader, link: &ResolvedLink, mut rows: Vec<EnvRow>) -> Vec<EnvRow> {
+    let Some(repo) = &link.source_repo else {
+        return rows;
+    };
+    let dir = reader.repo_dir(repo);
+    let found = join_all(
+        rows.iter()
+            .map(|r| async { cached_commit(&dir, r.source_commit.as_deref()?).await }),
+    )
+    .await;
+    for (r, s) in rows.iter_mut().zip(found) {
+        r.source = s;
+    }
+    rows
+}
+
+/// The commit an abbreviated `sha` names in the cache at `dir`, if it has it.
+async fn cached_commit(dir: &FsPath, sha: &str) -> Option<CommitInfo> {
+    git::commit(dir, &git::full_sha(dir, sha).await?).await.ok()
 }
 
 /// Why a branch head gave no version, for the row's inline error.
@@ -874,6 +909,10 @@ pub struct EnvSources {
     pub refs: Vec<RemoteRef>,
     /// More matched than [`MAX_SOURCE_REFS`].
     pub truncated: bool,
+    /// The asked `commits` the cache holds after this read (whose change a
+    /// row deploys, when the table's read came before this fetch).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub commits: BTreeMap<String, CommitInfo>,
 }
 
 /// The source repository's branches and tags whose name matches `filter`
@@ -917,6 +956,7 @@ pub async fn sources(
         filter: filter.into(),
         refs,
         truncated,
+        commits: BTreeMap::new(),
     })
 }
 
@@ -971,6 +1011,8 @@ struct CompareQ {
 struct SourcesQ {
     job: String,
     filter: Option<String>,
+    /// Comma-separated source commits to name from the cache after the read.
+    commits: Option<String>,
 }
 
 /// GET …/env-config — ci:View
@@ -1109,7 +1151,8 @@ async fn get_environments(
     Query(q): Query<JobQ>,
 ) -> ApiResult<Json<Environments>> {
     let link = linked(&ctx.pool(), &id, &q.job).await?;
-    let rows = read_environments(&Reader::new(ctx.data_dir()), &link).await?;
+    let reader = Reader::new(ctx.data_dir());
+    let rows = with_sources(&reader, &link, read_environments(&reader, &link).await?).await;
     Ok(Json(Environments {
         job: q.job,
         link,
@@ -1143,5 +1186,19 @@ async fn get_sources(
     let filter = q.filter.unwrap_or(link.releases_filter);
     let reader = Reader::new(ctx.data_dir());
     let path = link.source_path.as_deref();
-    Ok(Json(sources(&reader, &repo, filter.trim(), path).await?))
+    let mut out = sources(&reader, &repo, filter.trim(), path).await?;
+    let dir = reader.repo_dir(&repo);
+    for sha in q
+        .commits
+        .iter()
+        .flat_map(|c| c.split(','))
+        .take(MAX_SOURCE_REFS)
+    {
+        if let Some(c) = source_commit_of(&format!("-{sha}")) {
+            if let Some(info) = cached_commit(&dir, &c).await {
+                out.commits.insert(c, info);
+            }
+        }
+    }
+    Ok(Json(out))
 }

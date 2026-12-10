@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
-import { diffLineKind, filterWords, locationText, runningIn, shortSha } from '../src/modules/ci/jenkins/env/envModel.ts';
+import { approvalFor, changeBy, diffLineKind, filterWords, locationText, runningIn, shortSha } from '../src/modules/ci/jenkins/env/envModel.ts';
 import type { JenkinsEnvRow } from '../src/lib/api/types/jenkins-env.ts';
 
 const STATE = new URL('../src/modules/ci/jenkins/env/envState.ts', import.meta.url);
@@ -146,4 +146,40 @@ test('the small formatters', () => {
   assert.equal(locationText({ branch: 'main', path: 'apps/gw' }), 'main · apps/gw');
   assert.equal(locationText({ branch: 'eu/prod/gw', path: '' }), 'eu/prod/gw');
   assert.deepEqual(['+a', '-b', ' c', '@@ -1 +1 @@', '+++ b/x', '--- a/x', 'diff --git'].map(diffLineKind), ['add', 'del', 'ctx', 'meta', 'meta', 'meta', 'meta']);
+});
+
+test('whose change: the source commit author, else the deploy commit, and the tooltip says which', () => {
+  const c = (sha: string, author: string) => ({ sha, subject: 'faster checkout', author, date: '2026-05-01T10:00:00Z' });
+  const row = { name: 'Production', branch: 'b', path: '', version_path: 'v', commit: c('d1d1d1d1d1', 'Deploy Bot') } as JenkinsEnvRow;
+  const dep = changeBy(row)!;
+  assert.equal(dep.name, 'Deploy Bot');
+  assert.match(dep.title, /^Deploy commit d1d1d1d · faster checkout\nDeploy Bot · /);
+  const src = changeBy({ ...row, source: c('abcabcabca', 'Ada Lovelace') })!;
+  assert.equal(src.name, 'Ada Lovelace');
+  assert.match(src.title, /^Source commit abcabca /);
+  assert.equal(changeBy({ ...row, commit: undefined }), null);
+});
+
+test('who approved: the step naming the environment, else the last before the change, else all', () => {
+  const at = (iso: string) => Date.parse(iso);
+  const steps = [
+    { stage: 'Approve staging', outcome: 'approved' as const, by: 'Ada Admin', at_ms: at('2026-05-01T09:00:00Z') },
+    { stage: 'Gate', message: 'Deploy 1.4.1 to production EU?', outcome: 'approved' as const, by: 'Grace Hopper', at_ms: at('2026-05-01T11:00:00Z') },
+    { stage: 'Gate', outcome: 'rejected' as const, by: 'Linus Nobody', at_ms: at('2026-05-01T11:30:00Z') },
+    { stage: 'Deploy prod-us', outcome: 'approved' as const, by: 'Alan Turing', at_ms: at('2026-05-01T12:00:00Z') },
+  ];
+  // Named: every word of the environment's name in the stage or message.
+  assert.equal(approvalFor('Production EU', '2026-05-01T13:00:00Z', steps)?.by, 'Grace Hopper');
+  assert.equal(approvalFor('prod-us', '2026-05-01T13:00:00Z', steps)?.by, 'Alan Turing');
+  assert.match(approvalFor('prod-us', undefined, steps)!.title, /in “Deploy prod-us”/);
+  // Not named: the last approval at or before the row's change.
+  const before = approvalFor('Production APAC', '2026-05-01T11:45:00Z', steps)!;
+  assert.equal(before.by, 'Grace Hopper');
+  assert.match(before.title, /^Approved the build \(the last approval before this change\)/);
+  // Deployed before any approval (staging of the same build): nothing.
+  assert.equal(approvalFor('QA', '2026-05-01T08:00:00Z', steps), null);
+  // No change time: every approver of the build; rejections never count.
+  assert.equal(approvalFor('QA', undefined, steps)?.by, 'Ada Admin, Grace Hopper, Alan Turing');
+  assert.equal(approvalFor('QA', undefined, [steps[2]]), null);
+  assert.equal(approvalFor('Production', undefined, []), null);
 });

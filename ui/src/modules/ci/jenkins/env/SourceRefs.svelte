@@ -26,6 +26,8 @@
     rows: readonly JenkinsEnvRow[];
   }
   let { controller, job, repo, saved, rows }: Props = $props();
+  // The rows' source commits: the read names them (the table's By column).
+  const commitsOf = (rs: readonly JenkinsEnvRow[]) => rs.flatMap((r) => r.source_commit ?? []);
 
   // svelte-ignore state_referenced_locally
   const kept = getEnvViewState(controller, job);
@@ -41,7 +43,7 @@
     const f = filter.trim();
     untrack(() => {
       clearTimeout(timer);
-      const go = () => envStore.loadSources(controller, job, f);
+      const go = () => envStore.loadSources(controller, job, f, false, commitsOf(rows));
       if (first) go();
       else timer = setTimeout(go, 400);
       first = false;
@@ -85,7 +87,7 @@
       {/each}
     </div>
   </header>
-  <LoadState what="the source repository" loading={src.loading} error={src.error} empty={!refs.length} onretry={() => envStore.loadSources(controller, job, filter.trim(), true)}>
+  <LoadState what="the source repository" loading={src.loading} error={src.error} empty={!refs.length} onretry={() => envStore.loadSources(controller, job, filter.trim(), true, commitsOf(rows))}>
     {#snippet emptyView()}<p class="dim note">Nothing matches “{filter}”.</p>{/snippet}
     <div class="list" style:block-size="{Math.min(refs.length, 10) * 36}px">
       <VirtualList items={refs} estimateHeight={36} key={(r) => `${r.kind}:${r.name}`}>

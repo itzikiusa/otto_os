@@ -55,6 +55,20 @@ not held by your agent fails instead of waiting.
   branch head; with folders on one branch, the last commit that touched the
   environment's folder (the Live column still compares Argo CD with the head).
   A missing branch, file or key shows why instead of a version.
+- **By**: whose change the row deploys, the author of the version's source
+  commit, read from the source repository's cache (which the releases card
+  below fetches, and whose read names the rows' commits right after its fetch;
+  no extra network git for the table). While the cache lacks
+  that commit, or with no source repository, it names the deploy commit's
+  author; the tooltip says which (commit, subject, author, date). Beneath it,
+  for a row with a build, **approved by** the person who answered that
+  build's input step (`GET …/input/answered`, read once per build after the
+  rows paint): the last approval whose stage or message names every word of
+  the environment's name; else the last one at or before the row's change
+  (tooltip: "Approved the build"); else, with no change time, every approver
+  of the build. A row deployed before any approval (staging) shows none.
+  Jenkins does not export an answered step's submitted values, so a `farm`
+  pick cannot name the environment. Phone: the line under the location.
 - A **Live** column appears only when an Argo CD provider is passed to the tab;
   without one it is absent.
 - **Compare**: pick two rows. The card shows what moving the first one's version
