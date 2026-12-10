@@ -73,8 +73,9 @@ For Kubernetes monitoring this is the retention of all samples across clusters.
 
 `GET /admin/storage`, `POST /admin/storage/{id}/clean` and
 `PUT /admin/storage/{id}/retention` — see "Storage" in
-[the API contract](../contracts/api.md). Clean-ups are audited as
-`storage.clean`, retention changes as `storage.retention`.
+[the API contract](../contracts/api.md). Clean-ups, manual and
+automatic (`detail.automatic`, no user), are audited as `storage.clean`,
+retention changes as `storage.retention`.
 
 ## For developers: adding a category
 

@@ -382,6 +382,12 @@ async fn automatic_retention_is_off_until_switched_on_and_then_cleans_only_that_
         "caches: switched on"
     );
     assert!(d.join("logs/old.log").exists(), "logs: 0 = off");
+    let audited: Vec<String> =
+        sqlx::query_scalar("SELECT target FROM audit_log WHERE action = 'storage.clean'")
+            .fetch_all(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(audited, ["caches"], "an automatic clean-up is audited");
 }
 
 #[tokio::test]

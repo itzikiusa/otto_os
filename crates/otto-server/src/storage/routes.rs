@@ -215,6 +215,19 @@ pub async fn run_retention(ctx: &ServerCtx) {
                     r.items.len(),
                     r.total_bytes
                 );
+                ctx.audit(NewAuditEntry {
+                    user_id: None,
+                    action: "storage.clean".into(),
+                    target: Some(cat.id.into()),
+                    detail: Some(serde_json::json!({
+                        "automatic": true,
+                        "older_than_days": d,
+                        "items": r.items.len(),
+                        "total_bytes": r.total_bytes,
+                    })),
+                    ip: None,
+                })
+                .await;
             }
             Ok(_) => {}
             Err(e) => tracing::warn!("storage retention: {id} failed: {e}"),
