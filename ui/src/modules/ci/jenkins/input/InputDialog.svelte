@@ -135,7 +135,7 @@
 </script>
 
 <Modal
-  title={step?.production ? 'Approve to production' : 'Answer the input step'}
+  title={!canAnswer ? 'Input step' : step?.production ? 'Approve to production' : 'Answer the input step'}
   width={560}
   bottom
   dismissable={!busy}
@@ -148,8 +148,8 @@
     {#if step && data}
       <div class="body" data-testid="jk-input">
         <p class="lead">
-          <strong>{label} #{number}</strong> is paused on an input step. Your answer is sent to Jenkins as
-          <strong>{who}</strong> and everyone who can see this build sees it.
+          <strong>{label} #{number}</strong> is paused on an input step.{#if canAnswer} Your answer is sent to Jenkins as
+          <strong>{who}</strong> and everyone who can see this build sees it.{/if}
         </p>
         {#if data.inputs.length > 1}
           <label class="field">
