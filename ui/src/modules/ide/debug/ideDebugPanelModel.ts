@@ -1,5 +1,5 @@
 // Pure pieces of the debugger panel: the failure card's next step (I2-10), the
-// re-attach rule (I2-14), the thread picker's text (I2-05) and the toolbar
+// thread picker's text (I2-05) and the toolbar
 // tooltips built from the shared shortcut table so they follow the keymap
 // preset (I2-06).
 //
@@ -98,22 +98,6 @@ export function inferErrorKind(
   }
   if (/\b(build|compil\w*)\b[^.;]*\bfailed\b|\bfailed to (build|compile)\b/i.test(message)) {
     return { kind: 'build_failed', ecosystem: eco };
-  }
-  return null;
-}
-
-/** Re-attach on mount only to a live session launched from THIS project's
- *  root. A daemon that does not send `target_root` yet: any live session (the
- *  old behaviour), since there is nothing to compare. */
-export function pickReattachSession<S extends { state: string; target_root?: string | null }>(
-  sessions: readonly S[],
-  root: string,
-): S | null {
-  const norm = (p: string): string => p.replace(/\/+$/, '');
-  for (const s of sessions) {
-    if (s.state === 'terminated' || s.state === 'error') continue;
-    if (typeof s.target_root === 'string' && s.target_root && norm(s.target_root) !== norm(root)) continue;
-    return s;
   }
   return null;
 }

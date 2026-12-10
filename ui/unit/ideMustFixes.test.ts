@@ -141,6 +141,7 @@ function makeDebugHost(root = '/repo-a') {
     effectiveBreakpoints: [],
     breakOnExceptions: false,
     activeDebug: null,
+    debugSessions: [],
     expandedVariables: {},
     watches: [],
     replEntries: [],
@@ -332,27 +333,23 @@ test('Fix 3a: launchDebugSession and attachDebugSessionStream guard against targ
   const postDef = deferred<{ session: { id: string; state: string; output: string[] } }>();
   const mod = loadDebugAndEnv({ post: () => postDef.promise });
   const host = makeDebugHost('/repo-a');
-  const prevCtl = new AbortController();
   let snapshots = 0;
 
   const pDbg = mod.ctl.launchDebugSession(
     host,
     { language: 'go', launch: { program: '/repo-a/main.go' } },
-    prevCtl,
     () => { snapshots += 1; },
   );
   host.target = { kind: 'local', workspace_id: null, root: '/repo-b', connection_id: null, connection_name: null };
   postDef.resolve({ session: { id: 'dbg-a', state: 'running', output: [] } });
-  const ctl = await pDbg;
+  await pDbg;
 
-  assert.equal(prevCtl.signal.aborted, true);
-  assert.equal(ctl, null);
   assert.equal(snapshots, 0);
   assert.equal(host.lastDebugLaunch, null);
   assert.equal(mod.sseCalls, 0);
 
   // Also test attachDebugSessionStream aborting when target switches mid-stream.
-  const streamCtl = mod.sync.attachDebugSessionStream(host, 'dbg-b', null, () => { snapshots += 1; }) as AbortController;
+  const streamCtl = mod.sync.attachDebugSessionStream(host, 'dbg-b', () => { snapshots += 1; }, () => {}) as AbortController;
   host.target = { kind: 'local', workspace_id: null, root: '/repo-c', connection_id: null, connection_name: null };
   mod.lastSseCb!(JSON.stringify({ session: { id: 'dbg-b', state: 'paused', output: [] } }));
   assert.equal(snapshots, 0);

@@ -281,7 +281,7 @@ describe('Part 1: Cursor jump root-cause fixes', () => {
       targetOs: '',
       targetArch: '',
       collabState: { reset: () => {}, collabIsGuest: false },
-      debugState: { reset: () => {}, activeDebug: null },
+      debugState: { reset: () => {}, activeDebug: null, sessions: [] },
       envState: { reset: () => {}, activeRun: null, runsHistory: [] },
       resolvePath: (p: string) => p,
       toggleDir: async () => {},
@@ -320,6 +320,7 @@ describe('Part 1: Cursor jump root-cause fixes', () => {
           restoreWorkspaceTabsOrInitial: async () => {}, revealPathInTree: async () => {}, saveActiveProjectIdLocal: () => {},
           saveBuildToolPrefsLocal: () => {}, saveLastIdeRoot: () => {}, loadLastSshTarget: () => null, shouldSkipLocalTargetSwitch: () => false,
         },
+        './store/ideDebugHub': { IdeDebugHub: class { dropAll() {} } },
         './store/ideBufferPerf': {
           applyFallbackPrefixSuffix: (s: string) => s, computeFallbackSelection: () => null,
           IdeBufferPerfController: class { flushAll() {} evictPaths() {} isTabDirty() { return false; } cancelHiddenLoads() {} liveBuffers = new Map(); },

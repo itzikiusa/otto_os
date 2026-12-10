@@ -45,8 +45,14 @@ function shows(root: string): boolean {
   return ide.target.kind === 'local' && ide.projectRoots.some((r) => root === norm(r.path) || root.startsWith(`${norm(r.path)}/`));
 }
 
+/** The session the agent drives, wherever the person looks; else the selected one. */
+function focus(): IdeDebugSessionSnapshot | null {
+  const a = uiControl.agentDebug;
+  return (a && ide.debugSessions.find((s) => s.id === a.debugId)) || ide.activeDebug;
+}
+
 function requireSession(): IdeDebugSessionSnapshot {
-  const s = ide.activeDebug;
+  const s = focus();
   if (!s) throw new UiCommandError('not_found', 'No debug session is open in this IDE');
   return s;
 }
@@ -65,10 +71,9 @@ async function openProject(agent: IdeAgent, rawRoot: string, signal?: AbortSigna
   if (!shows(root)) {
     if (ide.target.root) {
       // This IDE shows another project: the person was using it — ask first.
-      const s = ide.activeDebug;
-      const stops = live(s) && isDebugLaunchedHere(s.id);
+      const stops = ide.debugSessions.filter((s) => live(s) && isDebugLaunchedHere(s.id)).map((s) => s.title);
       const pick = await dismissOnAbort(signal ?? new AbortController().signal, confirmer.choose(
-        `${agentName(agent)} wants to open ${ideBasename(root)} in this IDE window, which shows ${ideBasename(ide.target.root)}, to debug it.${stops ? ` The debug session running here (${s.title}) stops.` : ''}`,
+        `${agentName(agent)} wants to open ${ideBasename(root)} in this IDE window, which shows ${ideBasename(ide.target.root)}, to debug it.${stops.length ? ` These debug sessions stop: ${stops.join(', ')}.` : ''}`,
         { title: 'Open another project here?', options: [{ label: `Open ${ideBasename(root)}`, value: 'open', kind: 'primary' }] },
       ));
       if (pick.value !== 'open') throw new UiCommandError('cancelled_by_user', `The person kept this IDE on ${ideBasename(ide.target.root)}`);
@@ -185,17 +190,15 @@ async function command(action: IdeDebugCommand, extra: { thread_id?: number; fra
     line: extra.line,
   });
   ide.applyDebugSnapshot(resp.session);
-  return plain(ide.activeDebug);
+  return plain(focus());
 }
 
 /** A line in the Debug console's REPL lane, after the output printed so far. */
 function consoleEntry(expression: string, result: string, varType: string | null, ref: number): void {
-  const s = ide.activeDebug;
-  const afterSeq = s?.output?.length ? (s.output[s.output.length - 1].seq ?? 0) : 0;
-  ide.replEntries = [
-    ...ide.replEntries,
-    { id: `agent-${Date.now()}-${ide.replEntries.length}`, expression, result, var_type: varType, variables_reference: ref, afterSeq },
-  ].slice(-100);
+  const s = focus();
+  if (!s) return;
+  const afterSeq = s.output?.length ? (s.output[s.output.length - 1].seq ?? 0) : 0;
+  ide.debugHub.addRepl(s.id, { id: `agent-${Date.now()}-${bpSeq++}`, expression, result, var_type: varType, variables_reference: ref, afterSeq });
 }
 
 async function settleBreakpoints(): Promise<void> {
@@ -205,7 +208,7 @@ async function settleBreakpoints(): Promise<void> {
 const port: IdePort = {
   get root() { return ide.target.root; },
   get projectRoots() { return ide.projectRoots.map((r) => r.path); },
-  get debug() { return plain(ide.activeDebug); },
+  get debug() { return plain(focus()); },
   agentDebugId(agent) {
     const a = uiControl.agentDebug;
     return a && !a.released && a.agent.session_id === agent.session_id ? a.debugId : null;
@@ -273,7 +276,7 @@ export function bindIdeAgentPort(): () => void {
   const unbind = registerIdePort(port);
   const stop = $effect.root(() => {
     $effect(() => {
-      const snap = ide.activeDebug;
+      const snap = focus();
       untrack(() => {
         followAgentSession(snap);
         const p = plain(snap);

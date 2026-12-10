@@ -32,6 +32,7 @@ import { setParkedRunReopener } from './store/ideParkedRuns';
 import { debugEnvLoaded, lspRequested, loadCollabMod, loadDebugEnvMod, loadLspMod, loadProjMod, loadRepoActionsMod } from './store/ideLazyModules';
 import { resolveRepoGoBuildTags, resolveRepoRootForPath, type RepoTestExecutionMode } from './store/ideRepoTestAndBuildTags';
 import type * as DebugEnvMod from './store/ideDebugAndEnvController';
+import { IdeDebugHub } from './store/ideDebugHub';
 import type {
   IdeBottomTab, IdeBreakpoint, IdeCodeAction, IdeCollabRole, IdeCollabRoom, IdeDebugSessionSnapshot,
   IdeDiagnostic, IdeEditorHandle, IdeEditorSelectionRange, IdeEnvVar, IdeFsEntry, IdeGutterItem,
@@ -149,6 +150,10 @@ class IdeStore {
   get breakpointsMuted() { return this.debugState.breakpointsMuted; } set breakpointsMuted(v) { this.debugState.breakpointsMuted = v; }
   get breakOnExceptions() { return this.debugState.breakOnExceptions; } set breakOnExceptions(v) { this.debugState.breakOnExceptions = v; }
   get activeDebug() { return this.debugState.activeDebug; } set activeDebug(v) { this.debugState.activeDebug = v; }
+  /** Every debug session of this window, in start order; `activeDebug` is the selected one. */
+  get debugSessions() { return this.debugState.sessions; }
+  /** Several debug sessions: the switcher's rows, select / stop / restart / close one (also for the Services list). */
+  readonly debugHub = new IdeDebugHub(this);
   get expandedVariables() { return this.debugState.expandedVariables; } set expandedVariables(v) { this.debugState.expandedVariables = v; }
   get watches() { return this.debugState.watches; } set watches(v) { this.debugState.watches = v; }
   get replEntries() { return this.debugState.replEntries; } set replEntries(v) { this.debugState.replEntries = v; }
@@ -206,12 +211,12 @@ class IdeStore {
   private runPoller: Poller | null = null;
   private runSseCtl: AbortController | null = null;
   private jobsPoller: Poller | null = null;
-  private debugSseCtl: AbortController | null = null;
   private collabSseCtl: AbortController | null = null;
   private cursorSendTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     onIdeTargetReset(() => { void lspRequested()?.then((m) => m.cancelLspAndSearch()); });
+    onIdeTargetReset(() => this.debugHub.dropAll());
     setParkedRunReopener((t) => {
       void (t.project_id && this.namedProjects.some((p) => p.id === t.project_id) ? this.activateProject(t.project_id) : t.kind === 'ssh' && t.connection_id ? this.setSshTarget(t.connection_id, t.root, t.connection_name ?? null) : this.setLocalTarget(t.root, t.workspace_id ?? null));
     });
@@ -700,46 +705,17 @@ class IdeStore {
     mutatePathBreakpoints(this, rawPath, (_path, list) => list.filter((b) => b.line !== line));
   }
   toggleMuteBreakpoints(): void { this.breakpointsMuted = !this.breakpointsMuted; void this.syncBreakpointsToSession(); }
-  async syncBreakpointsToSession(): Promise<void> {
-    if (!this.activeDebug || this.activeDebug.state === 'terminated') return;
-    try {
-      const resp = await api.put<{ session: IdeDebugSessionSnapshot }>(`/ide/debug/sessions/${encodeURIComponent(this.activeDebug.id)}/breakpoints`, { breakpoints: this.effectiveBreakpoints, break_on_exceptions: this.breakOnExceptions });
-      this.applyDebugSnapshot(resp.session);
-    } catch { /* exited */ }
-  }
+  async syncBreakpointsToSession(): Promise<void> { await this.debugHub.syncBreakpoints(); }
   async startDebug(opts: { configId?: string; language?: string; skipProdConfirm?: boolean; launch?: IdeDebugLaunchMemo['launch'] } = {}): Promise<void> {
     const k = `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}`;
     const gate = await (await loadRepoActionsMod()).confirmIdeTargetProdLaunch(this.target, this.projectEnv, opts.skipProdConfirm);
-    if (!gate.allowed || `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}` !== k || !(await (await loadDebugEnvMod()).guardDebugRelaunch(this, (s) => this.applyDebugSnapshot(s)))) return; // one live session, never an orphan
+    if (!gate.allowed || `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}` !== k) return;
     if (idePreferences.current.autoSave) await this.flushAutoSave();
-    const ctl = await (await loadDebugEnvMod()).launchDebugSession(this, { ...opts, confirmProdTargets: gate.confirmProdTargets }, this.debugSseCtl, (s) => this.applyDebugSnapshot(s), () => this.startDebug(opts));
-    if (`${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}` === k) this.debugSseCtl = ctl; else ctl?.abort();
+    // Another session keeps running; only a second run of the same launch asks first.
+    await (await loadDebugEnvMod()).launchDebugSession(this, { ...opts, confirmProdTargets: gate.confirmProdTargets }, (s, launched) => this.applyDebugSnapshot(s, { launched }), () => this.startDebug(opts));
   }
-  applyDebugSnapshot(raw: IdeDebugSessionSnapshot): void {
-    const apply = (m: typeof DebugEnvMod): void => {
-      const cur = this.activeDebug;
-      if (cur && cur.id === raw.id && typeof raw.revision === 'number' && typeof cur.revision === 'number' && raw.revision < cur.revision) return;
-      const prevReveal = m.debugRevealTarget(cur)?.key ?? '';
-      const { snap } = m.normalizeIncomingDebugSnapshot(this, raw);
-      m.resetForNewDebugSession(this, cur, snap); this.activeDebug = snap;
-      const sl = snap.launch;
-      if (!this.debugState.lastDebugLaunch && (sl?.program || sl?.attach_port)) {
-        this.debugState.lastDebugLaunch = { configId: snap.config_id ?? undefined, language: snap.language, launch: { program: sl.program, args: sl.args, build_flags: sl.build_flags, cwd: sl.cwd ?? undefined, test_name: sl.test_name ?? undefined, attach_port: sl.attach_port ?? undefined, env: sl.env, env_file: sl.env_file, inherit_shell_env: sl.inherit_shell_env, sdk_path: sl.sdk_path } };
-      }
-      m.syncSnapshotBreakpointsToStore(this, snap); m.syncStopVariables(this, cur, snap);
-      const reveal = m.debugRevealTarget(snap); // the selected frame, else the stop
-      if (reveal && reveal.key !== prevReveal) void this.openFile(reveal.path, { line: reveal.line, preview: false });
-      if (reveal) void this.refreshWatches();
-      if (snap.state === 'terminated' || snap.state === 'error') {
-        this.debugSseCtl?.abort(); this.debugSseCtl = null; this.debugStreamActive = false;
-      } else if (!this.debugSseCtl && !this.collabIsGuest) {
-        this.debugSseCtl = m.attachDebugSessionStream(this, snap.id, null, (s) => this.applyDebugSnapshot(s));
-      }
-    };
-    const loaded = debugEnvLoaded();
-    if (loaded) apply(loaded);
-    else void loadDebugEnvMod().then(apply);
-  }
+  /** Every snapshot of every debug session comes here (`IdeDebugHub.apply`). */
+  applyDebugSnapshot(raw: IdeDebugSessionSnapshot, opts: { launched?: boolean; background?: boolean } = {}): void { this.debugHub.apply(raw, opts); }
 
   async debugCommand(action: 'continue' | 'pause' | 'step_over' | 'step_into' | 'step_out' | 'run_to_cursor' | 'select_frame' | 'restart' | 'stop' | 'skip_step', extra: { thread_id?: number; frame_id?: number; path?: string; line?: number } = {}): Promise<void> {
     await (await loadDebugEnvMod()).sendDebugAction(this, action, extra, (s) => this.applyDebugSnapshot(s));
@@ -750,15 +726,9 @@ class IdeStore {
   resumeDebug = () => this.debugCommand('continue');
   pauseDebug = () => this.debugCommand('pause');
   restartDebug = async (): Promise<void> => {
-    // A live session restarts server-side with its own (unredacted) launch spec; the memo only
-    // relaunches a finished session.
-    const live = this.activeDebug && this.activeDebug.state !== 'terminated' && this.activeDebug.state !== 'error';
-    if (this.collabIsGuest || live) {
-      if (live && idePreferences.current.autoSave) await this.flushAutoSave();
-      await this.debugCommand('restart');
-      return;
-    }
-    await this.startDebug(this.debugState.lastDebugLaunch ?? {});
+    if (this.collabIsGuest) await this.debugCommand('restart');
+    else if (this.activeDebug) await this.debugHub.restart(this.activeDebug.id);
+    else await this.startDebug(this.debugState.lastDebugLaunch ?? {});
   };
   stopDebug = () => this.debugCommand('stop');
   runToCursor = (path?: string, line?: number) => this.debugCommand('run_to_cursor', { path: path ?? this._activePath ?? undefined, line: line ?? this.cursorInfo.line });
@@ -813,7 +783,7 @@ class IdeStore {
     this.cursorSendTimer = null;
     this.runPoller?.stop(); this.runPoller = null; this.runSseCtl?.abort(); this.runSseCtl = null;
     this.jobsPoller?.stop(); this.jobsPoller = null;
-    this.debugSseCtl?.abort(); this.debugSseCtl = null; this.debugStreamActive = false; this.collabSseCtl?.abort(); this.collabSseCtl = null;
+    this.debugHub.dropAll(); this.collabSseCtl?.abort(); this.collabSseCtl = null;
   }
 }
 

@@ -42,6 +42,7 @@ function host(extra: Record<string, unknown> = {}): any {
     activeSpringProfiles: [],
     activeMavenProfiles: [],
     effectiveBreakpoints: [],
+    debugSessions: [],
     openBottomTab() {},
     targetQuery: () => 'root=%2Fws%2Fapp',
     ...extra,
@@ -77,7 +78,7 @@ describe('IDE toolbar target after a gutter launch', () => {
     const mod = load({ post: async (_url: string, b: unknown) => { body = b; throw new Error('stop'); } });
     const auto = { id: 'auto:go_run:cmd', name: 'Go Run cmd', runner: 'go_run', args: ['run', './cmd/x'], auto_detected: true, env_overrides: {} };
     const h = host({ runConfigs: [auto], selectedConfigId: 'gutter', envState: { gutterTarget: goTest } });
-    await mod.launchDebugSession(h, {}, null, () => {});
+    await mod.launchDebugSession(h, {}, () => {});
     assert.equal(body.launch.program, '/ws/app/pkg');
     assert.equal(body.launch.test_name, '^TestX$');
     await mod.launchIdeRun(h, {}, null, null);
@@ -93,9 +94,9 @@ describe('IDE toolbar target after a gutter launch', () => {
       { id: 'py', name: 'script', runner: 'python', args: ['--verbose'], target_path: '/ws/app/s.py', env_overrides: {} },
     ];
     const h = host({ runConfigs: cfgs });
-    await mod.launchDebugSession(h, { configId: 'auto:go_run:cmd' }, null, () => {});
+    await mod.launchDebugSession(h, { configId: 'auto:go_run:cmd' }, () => {});
     assert.deepEqual([...body.launch.args], []);
-    await mod.launchDebugSession(h, { configId: 'py' }, null, () => {});
+    await mod.launchDebugSession(h, { configId: 'py' }, () => {});
     assert.deepEqual([...body.launch.args], ['--verbose']);
   });
 });
