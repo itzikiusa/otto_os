@@ -134,21 +134,8 @@ pub async fn scratch_api_home(
     }) else {
         return next.run(req).await; // the auth chokepoint answers 401
     };
-    let user = auth.effective_user;
-    let mut home = None;
-    for ws in ctx.workspaces.list_all().await.unwrap_or_default() {
-        if ws.id != otto_core::domain::SCRATCH_WORKSPACE_ID
-            && ctx
-                .roles
-                .check(&user, &ws.id, WorkspaceRole::Editor)
-                .await
-                .is_ok()
-        {
-            home = Some(ws.id);
-            break;
-        }
-    }
-    let Some(home) = home else {
+    let reach = reach(&ctx, &auth.effective_user, WorkspaceRole::Editor).await;
+    let Some(home) = reach.unwrap_or_default().into_iter().next() else {
         return ApiError(Error::Conflict(
             "add a workspace to use the API client: Scratch is shared by everyone, so it holds no              API items"
                 .into(),
