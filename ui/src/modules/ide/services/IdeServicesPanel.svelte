@@ -48,8 +48,14 @@
     untrack(() => ideServicesLive.connect(ide.targetQuery()));
     return () => ideServicesLive.disconnect();
   });
+  // The detected configurations come with the full environment load: once per project
+  // (a failed one shows Retry instead of trying again by itself).
+  let envAskedFor = '';
   $effect(() => {
-    if (ide.target.root && !ide.envState.envFullLoaded && !ide.envLoading) untrack(() => void ide.loadEnvironments());
+    const k = projectKey;
+    if (!ide.target.root || k === envAskedFor || ide.envState.envFullLoaded || ide.envLoading) return;
+    envAskedFor = k;
+    untrack(() => void ide.loadEnvironments());
   });
 
   function groupOf(cfg: IdeRunConfig): string {
