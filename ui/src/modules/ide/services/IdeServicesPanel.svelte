@@ -13,7 +13,7 @@
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { ide, ideBasename, ideTargetKey, type IdeRunConfig } from '../ideStore.svelte';
-  import { resolveRepoRootForPath } from '../store/ideRepoTestAndBuildTags';
+  import { findContainingRoot } from '../shell/ideProjectHelpers';
   import { debugService, restartDebugSession, selectDebugSession, serviceDebugSessions, stopDebugSession } from './ideServiceDebug';
   import { ideServicesLive } from './ideServicesLive.svelte';
   import { loadServicesView, saveServicesView, serviceItems, serviceRows, stateLabel, type ServiceRow } from './ideServicesModel';
@@ -59,7 +59,9 @@
   });
 
   function groupOf(cfg: IdeRunConfig): string {
-    return resolveRepoRootForPath(ide.target.root, ide.projectRoots, cfg.cwd || cfg.target_path).path;
+    // `/tmp` ≡ `/private/tmp`: the daemon answers canonical paths, a picked folder may not be.
+    const p = cfg.cwd || cfg.target_path;
+    return (p && findContainingRoot(p, ide.projectRoots)?.path) || ide.target.root;
   }
   function groupLabel(path: string): string {
     return ide.projectRoots.find((r) => r.path === path)?.name || ideBasename(path) || path;
@@ -70,7 +72,10 @@
   const liveCount = $derived(rows.filter((r) => r.live).length);
 
   $effect(() => {
-    if (scrollRestored || !listEl || items.length === 0) return;
+    // After the detected configurations and the first live frame: rows they add above
+    // would shift the list.
+    if (scrollRestored || !listEl || items.length === 0 || ideServicesLive.loading) return;
+    if (ide.envLoading || !(ide.envState.envFullLoaded || ide.envError)) return;
     scrollRestored = true;
     listEl.scrollTop = view.scrollTop;
   });
