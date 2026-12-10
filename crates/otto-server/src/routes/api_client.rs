@@ -86,11 +86,85 @@ pub(crate) async fn reach(
 ) -> otto_core::Result<Vec<Id>> {
     let mut out = Vec::new();
     for ws in ctx.workspaces.list_all().await? {
-        if ctx.roles.check(user, &ws.id, min).await.is_ok() {
+        // Never Scratch: every user is an implicit Editor there (see
+        // `scratch_guard`), so a row in it would be everyone's.
+        if ws.id != otto_core::domain::SCRATCH_WORKSPACE_ID
+            && ctx.roles.check(user, &ws.id, min).await.is_ok()
+        {
             out.push(ws.id);
         }
     }
     Ok(out)
+}
+
+/// `/api/v1/workspaces/scratch/api-client/…` is served as the caller's API
+/// home, so the app-wide API client also works with no workspace open (or
+/// none left) without ever filing a row in Scratch, which every user can
+/// write (`routes::scratch_guard` 404s every other family there). The home
+/// is the first workspace — unarchived before removed, oldest first — where
+/// the caller is Editor: a removed one still lists everywhere and comes back
+/// on restore. With none at all, 409. Rewrites the path BEFORE routing (axum
+/// binds `{wid}` while routing), so it authenticates the bearer itself; the
+/// regular auth chokepoint still runs on the rewritten request.
+pub async fn scratch_api_home(
+    State(ctx): State<ServerCtx>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(rest) = req
+        .uri()
+        .path()
+        .strip_prefix("/api/v1/workspaces/scratch/api-client/")
+        .map(str::to_owned)
+    else {
+        return next.run(req).await;
+    };
+    let token = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        });
+    let Some(Ok(auth)) = (match token {
+        Some(t) => Some(ctx.authenticator.authenticate(t).await),
+        None => None,
+    }) else {
+        return next.run(req).await; // the auth chokepoint answers 401
+    };
+    let user = auth.effective_user;
+    let mut home = None;
+    for ws in ctx.workspaces.list_all().await.unwrap_or_default() {
+        if ws.id != otto_core::domain::SCRATCH_WORKSPACE_ID
+            && ctx
+                .roles
+                .check(&user, &ws.id, WorkspaceRole::Editor)
+                .await
+                .is_ok()
+        {
+            home = Some(ws.id);
+            break;
+        }
+    }
+    let Some(home) = home else {
+        return ApiError(Error::Conflict(
+            "add a workspace to use the API client: Scratch is shared by everyone, so it holds no              API items"
+                .into(),
+        ))
+        .into_response();
+    };
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    match format!("/api/v1/workspaces/{home}/api-client/{rest}{query}").parse() {
+        Ok(uri) => *req.uri_mut() = uri,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    }
+    next.run(req).await
 }
 
 /// [`repo`] within `user`'s [`reach`] for `min`.

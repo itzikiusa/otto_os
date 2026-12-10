@@ -102,6 +102,40 @@ test('the home survives a restart and falls back when its workspace is gone', ()
   assert.equal(v.wsId(), 'A', 'gone: the active workspace');
 });
 
+test('removing the home workspace carries its open tabs to the next home', async () => {
+  const tab = (tabId: string, requestId: string) => ({ tabId, requestId, url: '', name: requestId });
+  const storage = memoryStorage({
+    otto_api_home_v1: 'B',
+    'otto_api_tabs_v1:B': JSON.stringify({ tabs: [tab('t1', 'r-b')], active: 0 }),
+    'otto_api_tabs_v1:C': JSON.stringify({ tabs: [tab('t9', 'r-c')], active: 0 }),
+  });
+  const { v, ws } = setup(storage);
+  ws.workspaces = ws.workspaces.filter((w) => w.id !== 'B'); // B was removed
+  await v.loadAll(); await settle();
+  assert.equal(v.wsId(), 'A');
+  assert.deepEqual(JSON.parse(storage.getItem('otto_api_tabs_v1:A')!).tabs.map((t: any) => t.tabId), ['t1'], 'only the old home joins');
+  assert.equal(storage.getItem('otto_api_home_v1'), 'A');
+});
+
+test('with Scratch active the API client still loads: first workspace, else the Scratch path', async () => {
+  const first = setup();
+  first.ws.currentId = null as any; // "No workspace" (Scratch) active
+  assert.equal(first.v.wsId(), 'A');
+  await first.v.loadAll(); await settle();
+  assert.equal(first.v.collections.length, 2);
+
+  const none = setup();
+  none.ws.currentId = null as any; none.ws.workspaces = [];
+  assert.equal(none.v.wsId(), 'scratch');
+  await none.v.loadAll(); await settle();
+  assert.ok(none.gets.every((g) => g.startsWith('/workspaces/scratch/api-client/')), none.gets.join());
+  assert.deepEqual(none.v.collections.map((c: any) => c.id), ['c1', 'c2'], 'the daemon serves the whole reach there');
+
+  const homed = setup(memoryStorage({ otto_api_home_v1: 'B' }));
+  homed.ws.currentId = null as any;
+  assert.equal(homed.v.wsId(), 'B', 'a kept home stays while Scratch is active');
+});
+
 test('a change in another workspace refreshes the shared lists', async () => {
   const { v, gets } = setup();
   await v.loadAll(); await settle();

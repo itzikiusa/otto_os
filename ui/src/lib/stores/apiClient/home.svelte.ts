@@ -1,7 +1,7 @@
 // The API client's home workspace. The daemon lists the person's rows of ALL
 // their workspaces whichever workspace a path names, so the store sticks to
 // one: the workspace active when this device first opened the API client
-// (kept across restarts; the active one again once it is gone). Switching the
+// (kept across restarts; another once it is gone). Switching the
 // active workspace therefore reloads and resets nothing. The home files new
 // top-level rows and holds the page's settings and the device-local view
 // state (open tabs, folded folders).
@@ -10,6 +10,8 @@ import type { Id } from '../../api/types';
 import { foldsKey, tabsKey, type PersistedTabs } from './model';
 
 const HOME_KEY = 'otto_api_home_v1';
+/** `SCRATCH_WORKSPACE_ID` (lib/stores/sessionScope.ts). */
+const SCRATCH = 'scratch';
 
 export class ApiHome {
   private saved: Id | null = $state(readHome());
@@ -17,7 +19,10 @@ export class ApiHome {
   id(): Id | null {
     const saved = this.saved;
     if (saved && (!ws.listSettled || ws.workspaces.some((w) => w.id === saved))) return saved;
-    return ws.currentId;
+    // No home yet / it was removed: the active workspace, else (Scratch is
+    // active) the first one, else Scratch itself — whose API-client path the
+    // daemon serves as the person's API home (`scratch_api_home`).
+    return ws.currentId ?? ws.workspaces[0]?.id ?? (ws.listSettled ? SCRATCH : null);
   }
   private get workspace() { const id = this.id(); return ws.workspaces.find((w) => w.id === id); }
   get settings() { return this.workspace?.settings?.api_client; }
@@ -25,10 +30,11 @@ export class ApiHome {
   get canEdit(): boolean { return this.workspace?.my_role !== 'viewer'; }
 
   /** Keep `wid` as the home. The first time (the upgrade to the app-wide
-   *  API client) every workspace's open tabs and folds join it. */
+   *  API client) every workspace's open tabs and folds join it; after the
+   *  home's workspace was removed, the old home's do. */
   adopt(wid: Id): void {
     if (this.saved === wid) return;
-    if (this.saved === null) mergeWorkspaceSlots(wid);
+    mergeWorkspaceSlots(wid, this.saved);
     this.saved = wid;
     try { localStorage.setItem(HOME_KEY, wid); } catch { /* private mode */ }
   }
@@ -65,15 +71,16 @@ export function originLabels<T extends { id: Id; name: string; workspace_id: Id 
 /** First open after the API client became app-wide: what this device kept
  *  per workspace — open tabs, folded folders — joins the home's slots (the
  *  home's own first; blank tabs and repeats dropped), so nothing a person
- *  had open or folded is lost. The other slots stay for an older build. */
-export function mergeWorkspaceSlots(home: Id): void {
+ *  had open or folded is lost. The other slots stay for an older build.
+ *  `only`: join just that workspace's slots (a removed home's). */
+export function mergeWorkspaceSlots(home: Id, only: Id | null = null): void {
   const merge = <T>(key: (wid: Id) => string, join: (into: T, from: T) => T, empty: T): void => {
     try {
       const prefix = key('');
       let into: T = JSON.parse(localStorage.getItem(key(home)) ?? 'null') ?? empty;
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (k?.startsWith(prefix) && k !== key(home)) into = join(into, JSON.parse(localStorage.getItem(k) ?? 'null') ?? empty);
+        if (k?.startsWith(prefix) && k !== key(home) && (only === null || k === key(only))) into = join(into, JSON.parse(localStorage.getItem(k) ?? 'null') ?? empty);
       }
       localStorage.setItem(key(home), JSON.stringify(into));
     } catch { /* unavailable / corrupt: the home's own slot stays */ }

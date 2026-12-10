@@ -187,6 +187,7 @@ pub fn build_router_with_assets(
         .merge(rooms::public_routes().with_state(ctx.clone()))
         .merge(protected);
     let events_tx = ctx.events.clone();
+    let ctx_for_scratch_api = ctx.clone();
     let host_guard_state = host_guard::HostGuardState::new(ctx.pool.clone());
     let telemetry_ctx = ctx.telemetry.clone();
 
@@ -203,23 +204,33 @@ pub fn build_router_with_assets(
 
     // Access-affecting writes broadcast `resource_access_changed` (the UI's
     // access cache refreshes on change instead of polling; live_events.rs).
-    app.layer(axum::middleware::from_fn_with_state(
-        events_tx,
-        live_events::notify_access_changes,
+    let app = app
+        .layer(axum::middleware::from_fn_with_state(
+            events_tx,
+            live_events::notify_access_changes,
+        ))
+        .layer(axum::middleware::from_fn(compression::gzip_responses))
+        .layer(axum::middleware::from_fn_with_state(
+            telemetry_ctx,
+            telemetry::middleware,
+        ))
+        .layer(TraceLayer::new_for_http())
+        // DNS-rebinding guard: refuse a `Host` we don't serve (host_guard.rs).
+        // Inside CORS so a refused request still gets no CORS grant.
+        .layer(axum::middleware::from_fn_with_state(
+            host_guard_state,
+            host_guard::host_guard_with_settings,
+        ))
+        .layer(cors_layer());
+    // Before routing (a `Router::layer` runs after it): the app-wide API client
+    // answers under the Scratch path as the caller's API home.
+    Router::new().fallback_service(tower::Layer::layer(
+        &axum::middleware::from_fn_with_state(
+            ctx_for_scratch_api,
+            routes::api_client::scratch_api_home,
+        ),
+        app,
     ))
-    .layer(axum::middleware::from_fn(compression::gzip_responses))
-    .layer(axum::middleware::from_fn_with_state(
-        telemetry_ctx,
-        telemetry::middleware,
-    ))
-    .layer(TraceLayer::new_for_http())
-    // DNS-rebinding guard: refuse a `Host` we don't serve (host_guard.rs).
-    // Inside CORS so a refused request still gets no CORS grant.
-    .layer(axum::middleware::from_fn_with_state(
-        host_guard_state,
-        host_guard::host_guard_with_settings,
-    ))
-    .layer(cors_layer())
 }
 
 /// CORS policy for the daemon.

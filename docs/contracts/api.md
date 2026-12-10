@@ -3306,6 +3306,12 @@ switches (private addresses, history retention, runs kept), history pruning and
 the storage gauge, the in-memory cookie jar and response cache, and the
 `api_client_changed` / `api_history_appended` events (sent to the row's
 workspace). Clear history clears across the caller's editor reach.
+Scratch never holds API rows (every user is an implicit Editor there): no
+reach includes it, and `/workspaces/scratch/api-client/…` — the one family
+under Scratch besides the session routes — is served as the caller's **API
+home**, the first workspace (unarchived before removed, oldest first) where
+they hold `ws editor`; the path is rewritten before routing, so every route
+above answers there exactly as under that workspace. No such workspace: 409.
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|

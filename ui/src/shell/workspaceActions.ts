@@ -101,7 +101,7 @@ export async function removeWorkspace(w: WorkspaceWithRole): Promise<void> {
   if (live.length > 0) {
     const running = live.filter((s) => s.status !== 'exited').length;
     const picked = await confirmer.choose(
-      `“${w.name}” still has ${plural(live.length, 'session')}${running ? ` (${running} running)` : ''}. Once it is removed they no longer show anywhere in Otto. Stop and archive them (their history is kept), or leave them running — restore the workspace from “Removed workspaces…” to see them again. The folder and its files on disk are not touched.`,
+      `“${w.name}” still has ${plural(live.length, 'session')}${running ? ` (${running} running)` : ''}. Once it is removed they no longer show anywhere in Otto. Stop and archive them (their history is kept), or leave them running — restore the workspace from “Removed workspaces…” to see them again. The folder and its files on disk are not touched, and its API client items stay in the API client.`,
       {
         title: 'Remove workspace',
         options: [
@@ -114,7 +114,7 @@ export async function removeWorkspace(w: WorkspaceWithRole): Promise<void> {
     stop = picked.value === 'stop';
   } else {
     const ok = await confirmer.ask(
-      `Remove “${w.name}” from Otto? It leaves the sidebar; the folder and its files on disk are not touched. Restore it from “Removed workspaces…”.`,
+      `Remove “${w.name}” from Otto? It leaves the sidebar; the folder and its files on disk are not touched, and its API client items stay in the API client. Restore it from “Removed workspaces…”.`,
       { title: 'Remove workspace', confirmLabel: 'Remove', danger: true },
     );
     if (!ok) return;
