@@ -284,7 +284,8 @@
     const root = ide.target.root;
     untrack(() => ideGoOpt.useProject(root));
   });
-  const gutterFindings = $derived(ideGoOpt.annotations.length ? [...projectSecurity.problems, ...ideGoOpt.annotations] : projectSecurity.problems);
+  // The compiler prints canonical paths (`/private/tmp/…`); tabs use the project folder's spelling.
+  const gutterFindings = $derived(ideGoOpt.annotations.length ? [...projectSecurity.problems, ...ideGoOpt.annotations.map((a) => ({ ...a, path: ide.resolvePath(a.path) }))] : projectSecurity.problems);
   const primarySecurityFindings = $derived(filterByPath(gutterFindings, stagedPrimaryTab?.path, EMPTY_SECURITY_FINDINGS));
   const splitSecurityFindings = $derived(filterByPath(gutterFindings, stagedSplitTab?.path, EMPTY_SECURITY_FINDINGS));
 
