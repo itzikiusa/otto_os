@@ -4693,6 +4693,7 @@ name = "otto-jenkins"
 version = "0.7.0"
 dependencies = [
  "axum",
+ "bytes",
  "chrono",
  "futures-util",
  "hex",

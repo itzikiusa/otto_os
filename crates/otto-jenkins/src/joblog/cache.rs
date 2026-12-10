@@ -1,0 +1,497 @@
+//! The console cache on disk: one text file per build under
+//! `<data_dir>/jenkins-logs/<controller>/` (as `consoleText` shows it: hidden
+//! console notes stripped, LF line ends), streamed from Jenkins'
+//! `logText/progressiveText?start=` in bounded steps and parsed as it arrives;
+//! a finished build's outline is written beside it once and read back
+//! instead of asking Jenkins again. The cache is capped ([`CAP_BYTES`]; the
+//! oldest finished builds go first) and can be listed and cleared
+//! (Settings → Storage).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::Serialize;
+use tokio::io::AsyncWriteExt;
+
+use super::parse::Parser;
+use super::Outline;
+use crate::client::{JResult, JenkinsClient, JenkinsError};
+
+/// Most bytes the cache keeps on disk.
+pub const CAP_BYTES: u64 = 1024 * 1024 * 1024;
+/// Raw bytes one call reads from Jenkins at most (then it answers; the next call goes on).
+pub const SYNC_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Time one call spends reading from Jenkins at most.
+pub const SYNC_MAX_TIME: Duration = Duration::from_secs(2);
+/// Builds kept parsed in memory.
+const LIVE_MAX: usize = 8;
+
+const NOTE_OPEN: &[u8] = b"\x1b[8mha:";
+const NOTE_CLOSE: &[u8] = b"\x1b[0m";
+
+/// The cache's folder under the data dir: `<data_dir>/jenkins-logs`.
+pub const DIR: &str = "jenkins-logs";
+
+/// One build's cache: its parser (until the console is complete), where
+/// Jenkins' raw offset stands, and the files.
+#[derive(Debug)]
+pub struct Entry {
+    parser: Option<Parser>,
+    outline: Arc<Outline>,
+    /// Raw console bytes read from Jenkins (the next `start`).
+    pub fetched: u64,
+    /// Jenkins' raw console size when last asked.
+    pub total: Option<u64>,
+    /// Jenkins is still writing.
+    pub more: bool,
+    /// The whole console is cached and the build finished.
+    pub complete: bool,
+    /// Raw bytes held back: an unterminated console note or a trailing CR.
+    carry: Vec<u8>,
+    pub log: PathBuf,
+    outline_path: PathBuf,
+}
+
+impl Entry {
+    /// The outline so far (shared, cheap).
+    pub fn outline(&self) -> Arc<Outline> {
+        match &self.parser {
+            Some(p) => p.outline(),
+            None => self.outline.clone(),
+        }
+    }
+}
+
+type Shared = Arc<tokio::sync::Mutex<Entry>>;
+
+/// Builds kept in memory, with when they were last used.
+static LIVE: LazyLock<Mutex<HashMap<PathBuf, (Shared, Instant)>>> = LazyLock::new(Mutex::default);
+
+fn live() -> std::sync::MutexGuard<'static, HashMap<PathBuf, (Shared, Instant)>> {
+    LIVE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A controller id as a folder name (Otto's ids are letters, digits and `-`).
+fn safe_id(id: &str) -> Option<&str> {
+    (!id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
+    .then_some(id)
+}
+
+/// FNV-1a: a stable file name for a job's full name.
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// `<root>/<controller>/<job hash>-<number>` (no extension).
+pub fn stem(root: &Path, controller: &str, job: &str, number: u64) -> Option<PathBuf> {
+    Some(
+        root.join(safe_id(controller)?)
+            .join(format!("{:016x}-{number}", fnv(job))),
+    )
+}
+
+fn with_ext(stem: &Path, ext: &str) -> PathBuf {
+    let mut s = stem.as_os_str().to_owned();
+    s.push(ext);
+    PathBuf::from(s)
+}
+
+/// The cache entry of one build: from memory, else from disk (a finished
+/// build's file and outline), else a new empty one.
+pub async fn entry(
+    root: &Path,
+    controller: &str,
+    job: &str,
+    number: u64,
+) -> otto_core::Result<Shared> {
+    let stem = stem(root, controller, job, number)
+        .ok_or_else(|| otto_core::Error::Invalid("Invalid controller id.".into()))?;
+    if let Some((e, used)) = live().get_mut(&stem) {
+        *used = Instant::now();
+        return Ok(e.clone());
+    }
+    let log = with_ext(&stem, ".log");
+    let outline_path = with_ext(&stem, ".outline.json");
+    let disk = {
+        let (log, outline_path) = (log.clone(), outline_path.clone());
+        tokio::task::spawn_blocking(move || load_finished(&log, &outline_path))
+            .await
+            .ok()
+            .flatten()
+    };
+    let e = match disk {
+        Some(o) => Entry {
+            parser: None,
+            fetched: o.1,
+            total: Some(o.1),
+            more: false,
+            complete: true,
+            outline: Arc::new(o.0),
+            carry: Vec::new(),
+            log,
+            outline_path,
+        },
+        None => {
+            // A partial file from an earlier run: its raw offset is gone, so start over.
+            if let Some(dir) = log.parent() {
+                tokio::fs::create_dir_all(dir).await.map_err(io_err)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                        .await;
+                }
+            }
+            tokio::fs::write(&log, b"").await.map_err(io_err)?;
+            Entry {
+                parser: Some(Parser::new()),
+                outline: Arc::default(),
+                fetched: 0,
+                total: None,
+                more: true,
+                complete: false,
+                carry: Vec::new(),
+                log,
+                outline_path,
+            }
+        }
+    };
+    let shared = Arc::new(tokio::sync::Mutex::new(e));
+    let mut map = live();
+    if map.len() >= LIVE_MAX {
+        // Forget the least recently used build that nobody is reading.
+        if let Some(old) = map
+            .iter()
+            .filter(|(_, (e, _))| Arc::strong_count(e) == 1)
+            .min_by_key(|(_, (_, used))| *used)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&old);
+        }
+    }
+    Ok(map
+        .entry(stem)
+        .or_insert((shared, Instant::now()))
+        .0
+        .clone())
+}
+
+fn io_err(e: std::io::Error) -> otto_core::Error {
+    otto_core::Error::Internal(format!("Jenkins log cache: {e}"))
+}
+
+#[derive(serde::Deserialize, Serialize)]
+struct Saved {
+    fetched: u64,
+    outline: Outline,
+}
+
+/// A finished build's outline, if its log file is the size it was parsed at.
+#[allow(clippy::disallowed_methods)]
+fn load_finished(log: &Path, outline_path: &Path) -> Option<(Outline, u64)> {
+    let bytes = std::fs::read(outline_path).ok()?;
+    let saved: Saved = serde_json::from_slice(&bytes).ok()?;
+    let len = std::fs::metadata(log).ok()?.len();
+    (saved.outline.finished && saved.outline.bytes == len).then_some((saved.outline, saved.fetched))
+}
+
+/// Continue reading the console from Jenkins: at most [`SYNC_MAX_BYTES`] /
+/// [`SYNC_MAX_TIME`], appending the cleaned text to the file and feeding the
+/// parser. Once Jenkins has sent everything and stopped writing, the outline
+/// is final and saved.
+pub async fn sync(
+    e: &mut Entry,
+    c: &JenkinsClient,
+    job: &str,
+    number: u64,
+    root: &Path,
+) -> JResult<()> {
+    if e.complete {
+        return Ok(());
+    }
+    let path = format!(
+        "{}{number}/logText/progressiveText?start={}",
+        crate::client::job_path(job),
+        e.fetched
+    );
+    let mut resp = c.get_stream(&path).await?;
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let total: Option<u64> = header("x-text-size").and_then(|v| v.parse().ok());
+    let more = header("x-more-data").as_deref() == Some("true");
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(&e.log)
+        .await
+        .map_err(|err| JenkinsError::Upstream(format!("Jenkins log cache: {err}")))?;
+    let started = Instant::now();
+    let start = e.fetched;
+    let mut ended = false;
+    loop {
+        let chunk = match resp.chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                ended = true;
+                break;
+            }
+            Err(err) => {
+                return Err(JenkinsError::Unreachable(format!(
+                    "Reading the console from Jenkins failed ({err})."
+                )))
+            }
+        };
+        e.carry.extend_from_slice(&chunk);
+        let (used, clean) = clean_prefix(&e.carry, false);
+        append(e, &mut file, used, &clean).await?;
+        if e.fetched - start >= SYNC_MAX_BYTES || started.elapsed() >= SYNC_MAX_TIME {
+            break;
+        }
+    }
+    if let Some(t) = total {
+        e.total = Some(t.max(e.fetched));
+    }
+    if ended {
+        e.more = more;
+        if !more {
+            // The console is complete: whatever was held back is text.
+            let (used, clean) = clean_prefix(&e.carry, true);
+            append(e, &mut file, used, &clean).await?;
+            file.flush().await.ok();
+            finish(e, root).await;
+        }
+    }
+    Ok(())
+}
+
+async fn append(
+    e: &mut Entry,
+    file: &mut tokio::fs::File,
+    used: usize,
+    clean: &[u8],
+) -> JResult<()> {
+    if used == 0 {
+        return Ok(());
+    }
+    file.write_all(clean)
+        .await
+        .map_err(|err| JenkinsError::Upstream(format!("Jenkins log cache: {err}")))?;
+    if let Some(p) = e.parser.as_mut() {
+        p.feed(clean);
+    }
+    e.fetched += used as u64;
+    e.carry.drain(..used);
+    Ok(())
+}
+
+/// Settle the outline, save it beside the log, and trim the cache.
+async fn finish(e: &mut Entry, root: &Path) {
+    let Some(mut p) = e.parser.take() else { return };
+    p.finish();
+    e.outline = p.outline();
+    e.complete = true;
+    let saved = Saved {
+        fetched: e.fetched,
+        outline: (*e.outline).clone(),
+    };
+    let (path, root, keep) = (e.outline_path.clone(), root.to_path_buf(), e.log.clone());
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(bytes) = serde_json::to_vec(&saved) {
+            let tmp = with_ext(&path, ".tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+        evict(&root, CAP_BYTES, &keep);
+    })
+    .await;
+}
+
+/// How much of `raw` can be cleaned now, and the cleaned text: hidden
+/// console notes (`ESC[8mha:…ESC[0m`) removed and CRLF made LF. Unless
+/// `last`, an unterminated note, a partial note opener or a trailing CR at the
+/// end are held back for the next bytes.
+pub fn clean_prefix(raw: &[u8], last: bool) -> (usize, Vec<u8>) {
+    let mut safe = raw.len();
+    if !last {
+        if let Some(p) = rfind(raw, NOTE_OPEN) {
+            if find(&raw[p..], NOTE_CLOSE).is_none() {
+                safe = p;
+            }
+        }
+        // A note opener cut by the chunk boundary.
+        for k in 1..NOTE_OPEN.len() {
+            if safe >= k && raw[..safe].ends_with(&NOTE_OPEN[..k]) {
+                safe -= k;
+                break;
+            }
+        }
+        if safe > 0 && raw[safe - 1] == b'\r' {
+            safe -= 1;
+        }
+    }
+    let mut out = Vec::with_capacity(safe);
+    let mut i = 0;
+    let src = &raw[..safe];
+    while let Some(p) = find(&src[i..], NOTE_OPEN) {
+        out.extend_from_slice(&src[i..i + p]);
+        match find(&src[i + p..], NOTE_CLOSE) {
+            Some(q) => i += p + q + NOTE_CLOSE.len(),
+            None => {
+                i = src.len();
+                break;
+            }
+        }
+    }
+    out.extend_from_slice(&src[i..]);
+    // CRLF → LF.
+    if out.contains(&b'\r') {
+        let mut w = 0;
+        for r in 0..out.len() {
+            if out[r] == b'\r' && out.get(r + 1) == Some(&b'\n') {
+                continue;
+            }
+            out[w] = out[r];
+            w += 1;
+        }
+        out.truncate(w);
+    }
+    (safe, out)
+}
+
+fn find(h: &[u8], n: &[u8]) -> Option<usize> {
+    let first = n[0];
+    let mut from = 0;
+    while let Some(p) = h[from..].iter().position(|&b| b == first) {
+        let at = from + p;
+        if h[at..].starts_with(n) {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
+fn rfind(h: &[u8], n: &[u8]) -> Option<usize> {
+    (0..=h.len().checked_sub(n.len())?)
+        .rev()
+        .find(|&i| h[i] == n[0] && h[i..].starts_with(n))
+}
+
+/// The cache's size on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    pub bytes: u64,
+    pub builds: u64,
+    pub cap_bytes: u64,
+}
+
+/// What [`clear`] removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Cleared {
+    pub removed_bytes: u64,
+    pub removed_builds: u64,
+}
+
+/// Every cached file: (log stem, bytes of its files, finished, modified).
+#[allow(clippy::disallowed_methods)]
+fn files(root: &Path) -> Vec<(PathBuf, u64, bool, SystemTime)> {
+    let mut by_stem: HashMap<PathBuf, (u64, bool, SystemTime)> = HashMap::new();
+    let Ok(ctls) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    for ctl in ctls.flatten() {
+        let Ok(files) = std::fs::read_dir(ctl.path()) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let p = f.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(base) = name.split('.').next() else {
+                continue;
+            };
+            let Ok(meta) = f.metadata() else { continue };
+            let slot =
+                by_stem
+                    .entry(ctl.path().join(base))
+                    .or_insert((0, false, SystemTime::UNIX_EPOCH));
+            slot.0 += meta.len();
+            if name.ends_with(".outline.json") {
+                slot.1 = true;
+            }
+            if name.ends_with(".log") {
+                slot.2 = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            }
+        }
+    }
+    by_stem
+        .into_iter()
+        .map(|(k, (b, f, m))| (k, b, f, m))
+        .collect()
+}
+
+/// The cache's size (Settings → Storage).
+pub fn usage(root: &Path) -> Usage {
+    let all = files(root);
+    Usage {
+        bytes: all.iter().map(|f| f.1).sum(),
+        builds: all.len() as u64,
+        cap_bytes: CAP_BYTES,
+    }
+}
+
+/// Remove every cached log and outline; builds are read from Jenkins again when opened.
+#[allow(clippy::disallowed_methods)]
+pub fn clear(root: &Path) -> Cleared {
+    let u = usage(root);
+    live().clear();
+    let _ = std::fs::remove_dir_all(root);
+    Cleared {
+        removed_bytes: u.bytes,
+        removed_builds: u.builds,
+    }
+}
+
+/// Remove the oldest finished builds until the cache fits `cap`; a running
+/// build (no outline yet) and `keep` stay.
+#[allow(clippy::disallowed_methods)]
+pub fn evict(root: &Path, cap: u64, keep: &Path) {
+    let mut all = files(root);
+    let mut total: u64 = all.iter().map(|f| f.1).sum();
+    if total <= cap {
+        return;
+    }
+    all.sort_by_key(|f| f.3);
+    let keep = keep.with_extension("");
+    for (stem, bytes, finished, _) in all {
+        if total <= cap {
+            break;
+        }
+        if !finished || stem == keep {
+            continue;
+        }
+        let name = stem
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        live().retain(|k, _| k != &stem);
+        for ext in [".log", ".outline.json"] {
+            let _ = std::fs::remove_file(stem.with_file_name(format!("{name}{ext}")));
+        }
+        total = total.saturating_sub(bytes);
+    }
+}

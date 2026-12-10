@@ -27,6 +27,7 @@ regex = "1.13"
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+bytes = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

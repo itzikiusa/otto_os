@@ -69,6 +69,13 @@ pub fn route_capability(p: &str, get: bool) -> Option<Capability> {
             Capability::Edit
         });
     }
+    if p == "/jenkins/log-cache" {
+        return Some(if get {
+            Capability::View
+        } else {
+            Capability::Admin
+        });
+    }
     if matches!(
         p,
         "/jenkins/image-digest" | "/jenkins/pins" | "/jenkins/search"
@@ -108,6 +115,7 @@ pub fn api_router(ctx: Arc<dyn JenkinsCtx>) -> Router {
         .merge(crate::history::router())
         .merge(crate::pins::router())
         .merge(crate::envs::router())
+        .merge(crate::joblog::routes::router())
         .with_state(ctx)
 }
 

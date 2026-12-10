@@ -21,6 +21,7 @@ pub mod envs;
 pub mod facts;
 pub mod history;
 pub mod http;
+pub mod joblog;
 pub mod jobs;
 pub mod lsp;
 pub mod nodes;
@@ -50,6 +51,10 @@ pub trait JenkinsCtx: Send + Sync + 'static {
     fn secrets(&self) -> &Arc<dyn SecretStore>;
     /// The daemon's data dir (the Environments tab's git cache lives under it).
     fn data_dir(&self) -> &std::path::Path;
+    /// Where the Jenkins log cache lives (`<data_dir>/jenkins-logs`).
+    fn log_cache_root(&self) -> Option<std::path::PathBuf> {
+        Some(self.data_dir().join(joblog::cache::DIR))
+    }
 }
 
 /// All `/jenkins/*` routes (handler-relative templates; nested under `/api/v1`).
