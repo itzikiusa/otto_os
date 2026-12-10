@@ -107,7 +107,8 @@
   {#if sel && Console?.component}
     <Console.component connections={mine(sel.provider)} selected={sel.connection.id} onselect={select} onmanage={manage}>
       {#snippet switcher()}
-        {#if entries.length > 1}
+        <!-- An admin always gets the menu: its "Add connection…" is the one way to add the other provider's kind. -->
+        {#if entries.length > 1 || canAdmin}
           <button
             type="button"
             class="btn small ghost ci-pick"
