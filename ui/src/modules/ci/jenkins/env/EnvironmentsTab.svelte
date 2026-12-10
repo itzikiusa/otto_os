@@ -115,7 +115,7 @@
       </span>
     {/if}
     <span class="spacer"></span>
-    {#if data}<span class="dim" data-testid="jk-env-read-at">read <RelTime iso={data.read_at} />{#if env.loading} · refreshing…{/if}</span>{/if}
+    {#if data}<span class="dim" data-testid="jk-env-read-at">read <RelTime iso={data.read_at} />{#if env.loading}{' · refreshing…'}{/if}</span>{/if}
     <button type="button" class="btn" disabled={env.loading} onclick={refresh} data-testid="jk-env-refresh">
       <Icon name="refresh" size={13} /> {env.loading ? 'Reading…' : 'Refresh'}
     </button>
@@ -248,9 +248,20 @@
     flex-direction: column;
     font-size: var(--fs-s);
   }
+  /* Narrower than its columns (a build pane beside the jobs list): the table
+     scrolls sideways in its own box, never the tab. Widths: the tracks' minimums + gaps + padding. */
+  .table:not(.phone) {
+    overflow-x: auto;
+  }
+  .table:not(.phone) .erow {
+    min-inline-size: 856px;
+  }
+  .table.with-live:not(.phone) .erow {
+    min-inline-size: 1014px;
+  }
   .erow {
     display: grid;
-    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 2fr) 72px minmax(110px, 1.2fr);
+    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 1.6fr) 72px minmax(150px, 1.6fr);
     align-items: center;
     gap: 8px;
     min-block-size: 36px;
@@ -258,7 +269,7 @@
     border-block-end: 1px solid var(--border);
   }
   .with-live .erow {
-    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 2fr) 72px minmax(110px, 1.2fr) minmax(150px, 1.2fr);
+    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 1.6fr) 72px minmax(150px, 1.6fr) minmax(150px, 1.2fr);
   }
   /* A row without a version (so without a build) says why across both columns. */
   .table:not(.phone) .errcell {
