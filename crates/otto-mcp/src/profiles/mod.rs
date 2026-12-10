@@ -205,7 +205,7 @@ pub const GROUPS: &[ToolGroup] = &[
         label: "Jenkins",
         description: "Jenkins: controllers, jobs, builds, bounded logs, the linter and the step catalogue.",
         prefixes: &["jenkins_"],
-        exact: &[],
+        exact: &["ci_environments"],
     },
     ToolGroup {
         id: "browser",

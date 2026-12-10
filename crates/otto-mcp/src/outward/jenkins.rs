@@ -3,6 +3,8 @@
 //! through each route's own RBAC. Nothing here starts, aborts or replays a
 //! build — those tools do not exist yet.
 //! - `DEFAULT_ENABLED`: list_controllers, list_jobs, get_build, lint, steps.
+//! - `ci_environments` (default-enabled): version per environment of a job
+//!   linked to its deploy repository (design §9; `envs.rs` in otto-jenkins).
 //! - Opt-in: `build_log` — console content, like `k8s_logs` / `sim_logs`
 //!   (bounded and redacted by the route, `/jenkins/controllers/{id}/log-slice`).
 //!
@@ -50,6 +52,10 @@ pub fn specs() -> Vec<Value> {
             "description":"The controller's pipeline steps and globals with signatures; q searches. Read-only.",
             "inputSchema":{"type":"object","required":["controller_id"],"properties":{
                 "controller_id":ctl,"q":{"type":"string"},"limit":int}}}),
+        json!({"name":"otto.ci_environments","mutating":false,"category":CAT,
+            "description":"Version per environment of a job linked to its deploy repo (from git): version, build, branch, path, head commit, Argo CD app. Read-only.",
+            "inputSchema":{"type":"object","required":["controller_id","job"],"properties":{
+                "controller_id":ctl,"job":job}}}),
     ]
 }
 
@@ -93,6 +99,11 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
             )
         )),
         "jenkins_get_build" => SelfCall::get(format!("{}/build?{}", base()?, build_q(&[])?)),
+        "ci_environments" => SelfCall::get(format!(
+            "{}/environments?job={}",
+            base()?,
+            seg(&arg_str(args, "job")?)
+        )),
         "jenkins_build_log" => SelfCall::get(format!(
             "{}/log-slice?{}",
             base()?,
@@ -212,6 +223,30 @@ mod tests {
             lint.body.unwrap(),
             json!({"path":"Jenkinsfile","workspace_id":"w1"})
         );
+    }
+
+    #[test]
+    fn ci_environments_is_a_default_read_routed_to_the_environments_route() {
+        let spec = otto_tool_specs()
+            .into_iter()
+            .find(|s| s["name"] == "otto.ci_environments")
+            .unwrap();
+        assert_eq!(spec["mutating"], json!(false));
+        assert!(DEFAULT_ENABLED.contains(&"ci_environments"));
+        assert!(!DANGEROUS.contains(&"ci_environments"));
+        assert!(!OPT_IN_READS.contains(&"ci_environments"));
+        assert!(pin_global("ci_environments"));
+        let call = exec_route(
+            "ci_environments",
+            &json!({"controller_id":"c1","job":"shop/gateway"}),
+        )
+        .unwrap();
+        assert_eq!(call.method, Method::Get);
+        assert_eq!(
+            call.path,
+            "/api/v1/jenkins/controllers/c1/environments?job=shop%2Fgateway"
+        );
+        assert!(exec_route("ci_environments", &json!({"controller_id":"c1"})).is_err());
     }
 
     /// The bundled `jenkins-pipeline` skill names exactly these tools, in
