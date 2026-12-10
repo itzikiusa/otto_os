@@ -5,6 +5,22 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.15
+
+- **CI/CD ▸ Jenkins is much faster.**
+  - A job, a build or a History list you have already opened shows at once and, while it is fresh, sends nothing. A finished build is never read from Jenkins twice.
+  - The first click after an idle spell no longer pays again: the page's opening requests share one Keychain read, and connections to Jenkins are kept for five minutes.
+  - A build waiting for input is no longer polled like a running one, and a hidden window polls nothing. A running build still updates every second.
+  - Picking a job asks for its build at the same time, the History tab no longer re-reads its list on every build pick, and pinned jobs never wait for Jenkins.
+- **Environments tab.**
+  - A first read takes two git connections whatever the number of environments (it was one per version file on top of two), a re-read takes one, and Compare reads from the cache.
+  - The tab opens on the last read and refreshes behind it.
+  - Source repository: each branch and tag shows its time, and the list is newest first.
+- **Approvals.**
+  - Input steps with Extended Choice fields (checkboxes, multi-select, radio buttons, single select) are answered in Otto, with the step's own button caption. A shape Otto does not recognise still sends you to Jenkins.
+  - The dialog names you by your Jenkins display name, and a build shows who approved or rejected each step.
+- **Security Review.** A target's repository may be in any workspace you can open, or in a repository registered in one.
+
 ### What's new in 0.7.14
 
 - **CI/CD — the Jenkins console, redesigned** (the page is now called CI/CD).
