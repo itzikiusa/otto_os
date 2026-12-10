@@ -29,6 +29,8 @@ export class JenkinsHistoryStore {
   tabLoading = $state(false);
   tabMore = $state(false);
   tabError = $state('');
+  /** When the History tab's list was last read (ms). */
+  tabAt = 0;
   private seq = 0;
   private tabSeq = 0;
 
@@ -70,6 +72,7 @@ export class JenkinsHistoryStore {
       if (my !== this.tabSeq || !isCurrent()) return;
       this.tab = more && this.tab ? { ...r, rows: [...this.tab.rows, ...r.rows] } : r;
       this.tabKey = key;
+      this.tabAt = Date.now();
       this.tabError = '';
     } catch (e) {
       if (my === this.tabSeq && isCurrent()) this.tabError = loadErrorText(e);

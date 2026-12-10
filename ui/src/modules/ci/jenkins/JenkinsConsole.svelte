@@ -1,14 +1,8 @@
 <script lang="ts">
-  // The Jenkins console (design jenkins-devops.md §3 "Jenkins page", layer 4),
-  // the CI page's Jenkins provider (../providers.ts; the page shell CiPage
-  // owns which controller is selected and its switcher): virtualized job tree,
-  // queue/agents strip & popover, and build page. The CI/CD redesign (DESIGN
-  // §3, §6): the jobs pane's Waiting / Pinned / Recent groups, kept state per
-  // connection and window (jenkinsViewState.ts — reload and restart too), the
-  // stores kept in page memory per connection (jenkinsPageMemory.ts) so a
-  // return paints at once and refreshes after paint, the landing rule, and
-  // Find builds (⌘K, or the filter's text + Tab).
+  // The Jenkins console (design jenkins-devops.md §3, layer 4; CiPage owns the controller and its switcher): virtualized job tree, queue/agents strip & popover,
+  // build page; Waiting / Pinned / Recent groups; kept state per connection and window (jenkinsViewState.ts) and page memory (jenkinsPageMemory.ts); landing rule; Find builds.
   import { untrack, type Snippet } from 'svelte';
+  import { on } from 'svelte/events';
   import { registry } from '../../../lib/commands.svelte';
   import PageHeader from '../../../lib/components/PageHeader.svelte';
   import PageBody from '../../../lib/components/PageBody.svelte';
@@ -33,7 +27,7 @@
   import type { JenkinsController, JenkinsJobViewExt } from '../../../lib/api/types';
   import { jenkinsExtApi } from './jenkinsExtApi';
   import { JenkinsStatusStore } from './jenkinsStatusStore.svelte';
-  import { pageMemory, warmFor } from './jenkinsPageMemory';
+  import { FRESH_MS, pageMemory, warmFor } from './jenkinsPageMemory';
   import { JenkinsPane } from './jenkinsPane.svelte';
   import { runAbort, runRebuild, runRepoScan, runStartBuild, whereText } from './jenkinsActions';
   import { startBuildCorrelate, startQueueFollow, TimerBag, type ScopedQueue } from './jenkinsFollowers';
@@ -186,10 +180,12 @@
         phoneOpen = saved.phoneBuild;
         afterPaint(() => {
           if (!isCtrl(id)()) return;
+          void statusStore.load(id, false, isCtrl(id));
+          if (Date.now() - mem.readAt < FRESH_MS) return;
+          mem.readAt = Date.now();
           void loadTree(false);
           void loadJobBuilds();
           void pane.loadPins();
-          void statusStore.load(id, false, isCtrl(id));
         });
         return;
       }
@@ -272,6 +268,7 @@
     canBuildRetrying = false;
     buildStore.resetAll(buildStore.pendingStageId);
     void historyStore.open(id, full, () => isCtrl(id)() && selected === full);
+    pick ??= findJob(treeStore.tree, full)?.last_build?.number;
     if (pick !== undefined) {
       await Promise.all([loadJob(pick, opts?.restoring, true), openBuild(pick, true, opts?.restoring)]);
       // A kept build Jenkins no longer has: the job's newest, with a note.
@@ -294,6 +291,7 @@
       if (!mounted || ctrl.id !== id || selected !== full) return;
       jobView = v;
       mem.jobView = { job: full, view: v };
+      mem.readAt = Date.now();
       jobError = '';
       // Preserve an explicitly requested historical build instead of replacing it with the newest.
       const n = pick ?? buildStore.number ?? v.builds[0]?.number ?? null;
@@ -349,13 +347,15 @@
     }
   }
 
-  // While the open build runs: poll lightweight status + stages (3 s visible, 5 s hidden).
+  let visible = $state(!hidden());
+  $effect(() => on(document, 'visibilitychange', () => (visible = !hidden())));
+  // The open build runs and the window shows (hidden: nothing): status + stages every 3 s while they change, then less often (≤ 30 s; ≤ 60 s waiting for input).
   $effect(() => {
-    if (!buildStore.view?.detail.building || !selected || buildStore.number === null) return;
+    if (!visible || !buildStore.view?.detail.building || !selected || buildStore.number === null) return;
     const id = ctrl.id;
     const full = selected;
     const n = buildStore.number;
-    const ms = Math.min(30_000, (hidden() ? 5000 : 3000) * 2 ** buildStore.missed);
+    const ms = Math.min(inputs.pending.length ? 60_000 : 30_000, 3000 * 2 ** (buildStore.missed + Math.max(0, buildStore.quiet - 2)));
     const t = setTimeout(
       () => void buildStore.loadLive(id, full, n, buildTab, isBuild(id, full, n), onBuildFinished),
       ms,
@@ -363,10 +363,11 @@
     return () => clearTimeout(t);
   });
 
-  // Strip refreshes every 15 s while visible: count projection when popover is closed, full details when open.
+  // Strip every 15 s while visible (counts; details with the popover open); pinned facts every 4th tick.
   $effect(() => {
     const id = ctrlKey;
-    const p = pollWhileVisible((signal) => Promise.all([statusStore.load(id, !!popAnchor, isCtrl(id), signal), pane.pins.length ? pane.loadPins(true) : null]).then(() => true), {
+    let tick = 0;
+    const p = pollWhileVisible((signal) => Promise.all([statusStore.load(id, !!popAnchor, isCtrl(id), signal), pane.pins.length && ++tick % 4 === 0 ? pane.loadPins(true) : null]).then(() => true), {
       ms: 15_000,
       immediate: false,
     });

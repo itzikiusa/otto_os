@@ -297,7 +297,7 @@
   <div class="panel" role="tabpanel" id="jk-build-panel-{tab}" aria-labelledby="jk-build-tab-{tab}">
     {#if tab === 'log'}
       {#key `${controller}|${job}|${d.number}`}
-        <BuildLog source={{ key: logViewKey(controller, job, d.number), api: logApi(controller, job, d.number), stem: buildStem(job, d.number), open: { label: 'Open in Jenkins', url: `${buildUrl}console` } }} {stage} inputCard={inputs ? inputCard : undefined} {phoneAction} />
+        <BuildLog source={{ key: logViewKey(controller, job, d.number), api: logApi(controller, job, d.number), stem: buildStem(job, d.number), open: { label: 'Open in Jenkins', url: `${buildUrl}console` } }} {stage} inputCard={inputs ? inputCard : undefined} {phoneAction} paused={!!inputs?.pending.length} />
       {/key}
     {:else if tab === 'tests'}
       <div class="scroll" use:keepScroll={'tests'} data-testid="jk-tests">

@@ -14,7 +14,12 @@ export interface PageMemory {
   history: JenkinsHistoryStore;
   /** The open job's build list (`GET …/job`). */
   jobView: { job: string; view: JenkinsJobViewExt } | null;
+  /** When the tree, build list and pins were last read (ms): a return under FRESH_MS reads none again. */
+  readAt: number;
 }
+
+/** A read younger than this is not repeated when the person comes back. */
+export const FRESH_MS = 60_000;
 
 const pages = new Map<string, PageMemory>();
 /** The person's pins on every connection (one list: the Pinned group shows all). */
@@ -23,7 +28,7 @@ export const pinMemory: { pins: JenkinsPin[] | null } = { pins: null };
 export function pageMemory(controllerId: string): PageMemory {
   let m = pages.get(controllerId);
   if (!m) {
-    m = { tree: new JenkinsTreeStore(), build: new JenkinsBuildStore(), history: new JenkinsHistoryStore(), jobView: null };
+    m = { tree: new JenkinsTreeStore(), build: new JenkinsBuildStore(), history: new JenkinsHistoryStore(), jobView: null, readAt: 0 };
     pages.set(controllerId, m);
   }
   return m;

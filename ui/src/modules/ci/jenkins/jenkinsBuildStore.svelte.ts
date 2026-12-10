@@ -32,6 +32,8 @@ export class JenkinsBuildStore {
   extrasLoading = $state(false);
   extrasError = $state('');
   missed = $state(0);
+  /** Live reads in a row that found nothing new (the console polls less often). */
+  quiet = $state(0);
   missedError = $state('');
   pendingStageId: string | null | undefined = undefined;
 
@@ -47,6 +49,7 @@ export class JenkinsBuildStore {
     this.extrasLoading = false;
     this.extrasError = '';
     this.missed = 0;
+    this.quiet = 0;
     this.missedError = '';
     this.pendingStageId = tabStageId;
   }
@@ -62,6 +65,7 @@ export class JenkinsBuildStore {
     this.testsLoadingMore = false;
     this.stagesRetrying = false;
     this.missed = 0;
+    this.quiet = 0;
     this.stage = null;
     if (!restoring) {
       this.pendingStageId = undefined;
@@ -157,6 +161,8 @@ export class JenkinsBuildStore {
       const live = await jenkinsExtApi.buildLive(ctrlId, job, n);
       if (!isCurrent() || !this.view) return;
       const finished = !!this.view.detail.building && !live.detail.building;
+      const same = live.detail.result === this.view.detail.result && JSON.stringify(live.stages) === JSON.stringify(this.view.stages);
+      this.quiet = same ? this.quiet + 1 : 0;
       const merged: JenkinsBuildViewExt = {
         ...this.view,
         detail: {

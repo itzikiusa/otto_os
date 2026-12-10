@@ -88,6 +88,10 @@ export class LogModel {
   private searchAc: AbortController | null = null;
   private filterAc: AbortController | null = null;
   private poller: Poller | null = null;
+  /** Outline reads in a row that found nothing new. */
+  private quiet = 0;
+  /** The build waits for an input step: its log is read at most once a minute. */
+  private slow = false;
 
   constructor(source: Pick<LogSource, 'key' | 'api' | 'remote'>) {
     this.key = source.key;
@@ -95,10 +99,25 @@ export class LogModel {
     this.remote = source.remote;
   }
 
-  /** Read the outline; again every second (paused while hidden) until it is final. */
+  /** Read the outline; again every second while it grows (paused while hidden) until it is final. */
   start(): void {
     if (this.poller || this.ac.signal.aborted) return;
-    this.poller = pollWhileVisible((signal) => this.tick(signal), { ms: 1000, jitter: 0, signal: this.ac.signal });
+    const delay = (): number => this.delay();
+    this.poller = pollWhileVisible((signal) => this.tick(signal), { get ms() { return delay(); }, jitter: 0, signal: this.ac.signal });
+  }
+
+  /** 1 s while the log grows; a quiet log is read less and less often (8 s at most, 60 s while the build waits for input). */
+  delay(): number {
+    return Math.min(this.slow ? 60_000 : 8_000, 1000 * 2 ** Math.max(0, this.quiet - 2));
+  }
+
+  /** The build waits (or no longer waits) for an input step; an answer reads the log at once. */
+  setSlow(on: boolean): void {
+    if (this.slow === on) return;
+    this.slow = on;
+    if (on) return;
+    this.quiet = 0;
+    this.poller?.now({ background: true });
   }
 
   /** The job's checkout remotes (the provider's, else its git blocks), matched to a registered repo open as an IDE project. */
@@ -175,6 +194,7 @@ export class LogModel {
       const prev = this.outline;
       const next = await this.api.outline(signal);
       if (signal.aborted) return true;
+      this.quiet = prev && prev.lines === next.lines && prev.fetched === next.fetched ? this.quiet + 1 : 0;
       this.outline = next;
       this.error = '';
       // Its checkout may be read only later on a running build: asked again once it ends.

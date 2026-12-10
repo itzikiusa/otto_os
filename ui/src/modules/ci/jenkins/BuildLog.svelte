@@ -34,8 +34,10 @@
     inputCard?: Snippet<[Record<string, unknown>]>;
     /** Phone: the build's primary action (Review approval… / Rebuild… / Build…), first in the bottom bar. */
     phoneAction?: Snippet;
+    /** The build waits for an input step: its log is read rarely. */
+    paused?: boolean;
   }
-  let { source, stage, inputCard, phoneAction }: Props = $props();
+  let { source, stage, inputCard, phoneAction, paused = false }: Props = $props();
 
   const KINDS: [string, string][] = [
     ['shell', 'Shell'], ['http', 'HTTP call'], ['loop', 'Loop'], ['json', 'JSON'], ['docker_build', 'Docker build'], ['docker_push', 'Docker push'],
@@ -73,6 +75,7 @@
     untrack(() => m.start());
     return () => m.dispose();
   });
+  $effect(() => model.setSlow(paused));
 
   function patch(p: Partial<LogViewState>): void {
     Object.assign(view, p);
