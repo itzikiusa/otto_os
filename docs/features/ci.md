@@ -72,6 +72,44 @@ had open, else the newest build).
 Live check: `ui/e2e/desktop-jenkins-console.spec.ts` against the sandbox
 (`dev/jenkins-sandbox`), which it skips without.
 
+## Input steps (approvals)
+
+A Pipeline paused on `input` shows as **Waiting for input** in the jobs pane
+(read in the status request Otto already makes; no extra polling). The
+approval dialog (`ui/src/modules/ci/jenkins/input/InputDialog.svelte`)
+shows what is being approved — the step's message, the build, the controller
+and its environment, the stage and who may answer — then the step's own
+fields: string, text, password, choice, boolean and multi-select. A step with
+a field Otto cannot fill (a file, a credentials picker, a plugin kind) offers
+**Answer in Jenkins** instead.
+
+- Proceed and Abort both ask once more and name the Jenkins user the answer
+  is sent as (the controller's user).
+- A **production step** asks for the job's name first. A step is a production
+  one when the controller is tagged `prod`, or when its message, id or stage
+  name contains a word of the controller's **Production input steps** pattern
+  (Settings → controllers; default `prod`, comma-separated, case-insensitive;
+  empty = only the `prod` tag).
+- A half-filled form is kept while you look away (also over a reload); Cancel
+  or a sent answer clears it. Passwords are never kept.
+- On a phone the dialog is a bottom sheet with finger-sized controls.
+- An agent session's own credential is refused (403); an agent answers only
+  through `otto.jenkins_build_action`, which asks you first.
+
+## Agent tools
+
+Agents read a job's parameters, recent builds and pending inputs
+(`otto_jenkins_get_job`), a build's compact log outline
+(`otto_jenkins_build_outline`, opt-in), and wait up to 12 s for a build
+(`otto_jenkins_wait_build`). Two actions — `otto_jenkins_build` (with
+`dry_run` to check without sending) and `otto_jenkins_build_action` (abort,
+rebuild, proceed or abort an input step) — are off until enabled under MCP →
+Otto server, and every call waits for your approval. The card names the
+controller, PRODUCTION when it is, the values and the Jenkins user. An
+auto-approve rule for one of them needs the irreversible toggle and can be
+narrowed to a controller and job; a rule that can reach production says
+**includes production**.
+
 ## Who can use a controller
 
 A controller and its API token belong to this Otto, not to the person who

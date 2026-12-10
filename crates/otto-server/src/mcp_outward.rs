@@ -591,12 +591,16 @@ pub(crate) async fn governed_invoke(
                 .await
         }
         None => {
-            // A Jenkins action cleared the gate (a person's approval or an
-            // operator's rule): it runs as the person — the console routes
-            // refuse an agent credential, so this is an agent's only way in.
-            let as_person =
-                dangerous && otto_mcp::outward::jenkins::ACT_AS_PERSON.contains(&short.as_str());
-            let as_ = if as_person {
+            // A tool whose route refuses an agent credential
+            // (`GOVERNED_AS_PERSON`) runs as the person once a person or
+            // their auto-approve rule approved THIS call; ungoverned, it
+            // keeps the agent binding and the route refuses it.
+            let as_person = GOVERNED_AS_PERSON.contains(&short.as_str())
+                && matches!(
+                    decision,
+                    governance::Decision::Approved | governance::Decision::AutoApproved
+                );
+            let as_ = if as_person && !person_only_by_agent {
                 SelfCallAs::Caller(None)
             } else if !person_only_by_agent {
                 SelfCallAs::Caller(self_call_binding(auth))

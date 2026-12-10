@@ -142,6 +142,8 @@ pub const REF_ARGS: &[(&str, &str, &str)] = &[
         "controller_id",
         "jenkins_controller",
     ),
+    ("argocd_get_app", "connection_id", "argocd_connection"),
+    ("argocd_action", "connection_id", "argocd_connection"),
 ];
 
 /// Governed list tools served by the cross-workspace `agent_refs` directory:
@@ -337,6 +339,8 @@ pub fn pin_global(tool: &str) -> bool {
         || tool.starts_with("sim_")
         // Jenkins controllers are global rows; lint's `path` is a workspace file.
         || (tool.starts_with("jenkins_") && tool != "jenkins_lint")
+        // Argo CD connections are global rows.
+        || tool.starts_with("argocd_")
         || DIRECTORY_TOOLS.iter().any(|(t, _)| *t == tool)
         || matches!(
             tool,

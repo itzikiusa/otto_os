@@ -11,7 +11,7 @@
 //!   `jenkins_build` (`dry_run` = a no-write plan, no approval) and
 //!   `jenkins_build_action` (abort | rebuild | input_proceed | input_abort).
 //!   The console's own write routes refuse an agent credential; the governed
-//!   path replays an approved action as the person ([`ACT_AS_PERSON`]), with
+//!   path replays an approved action as the person (`GOVERNED_AS_PERSON`), with
 //!   `confirm_name` = the job the call named.
 //!
 //! Controllers are global rows (`pin_global`), except `jenkins_lint`, whose
@@ -24,10 +24,6 @@ use serde_json::{json, Value};
 use super::exec::{arg_i64, arg_str, opt_query, seg, SelfCall};
 
 const CAT: &str = "Jenkins";
-
-/// Actions the governed path replays as the person once the gate passed (the
-/// routes refuse an agent session's credential).
-pub const ACT_AS_PERSON: &[&str] = &["jenkins_build", "jenkins_build_action"];
 
 /// `abort | rebuild | input_proceed | input_abort` → the console route.
 const ACTIONS: &[(&str, &str)] = &[
@@ -277,7 +273,7 @@ mod tests {
     use super::*;
     use crate::outward::{
         otto_tool_specs, pin_global, route_for as exec_route, Method, DANGEROUS, DEFAULT_ENABLED,
-        IRREVERSIBLE, OPT_IN_READS, REF_ARGS,
+        GOVERNED_AS_PERSON, IRREVERSIBLE, OPT_IN_READS, REF_ARGS,
     };
 
     const TOOLS: [&str; 11] = [
@@ -303,7 +299,7 @@ mod tests {
                 .find(|s| s["name"] == format!("otto.{name}"))
                 .unwrap_or_else(|| panic!("missing spec otto.{name}"));
             assert_eq!(spec["category"], json!(CAT));
-            let action = ACT_AS_PERSON.contains(&name);
+            let action = GOVERNED_AS_PERSON.contains(&name);
             assert_eq!(spec["mutating"], json!(action), "{name}");
             // Every action asks (or meets an operator's per-tool rule); reads never.
             assert_eq!(DANGEROUS.contains(&name), action, "{name}");
