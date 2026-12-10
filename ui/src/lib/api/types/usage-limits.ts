@@ -36,7 +36,7 @@ export interface AccountLimits {
   /** `default` (the CLI's own home) | `config_dir` (~/.claude-*) | `account` (an Otto profile). */
   source: 'default' | 'config_dir' | 'account' | string;
   status: LimitStatus;
-  /** Why there are no numbers (status `unknown`). */
+  /** Why there are no numbers (status `unknown`), or why they are old (`stale` Codex rows). */
   reason: string | null;
   plan: string | null;
   /** When the CLI saw these numbers. */

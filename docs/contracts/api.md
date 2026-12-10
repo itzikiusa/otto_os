@@ -232,8 +232,14 @@ failure on a read returns an error (500) — never a 200 with zero totals.
   limit_reached?, check?: ClaudeCheck}`; `WindowLimit{id, name, window_minutes?, used_percent?,
   left_percent?, resets_at?, reset_since_snapshot, active, severity?}` (`active: false` = listed
   but not enforced now, e.g. Claude `limits[].is_active`; shown dimmed); `ClaudeCheck{enabled, checking,
-  checked_at?, error?}` (Claude rows only, else null). Codex: the `rate_limits` of the newest
-  `token_count` rollout line, read on demand (cached 15 s per root); a refused turn's windowless
+  checked_at?, error?}` (Claude rows only, else null). Codex: the live `codex app-server`
+  `account/rateLimits/read` answer per `CODEX_HOME` (cached 5 min; `?refresh=1` waits for a
+  fresh one; a subscription profile's home is asked with its sessions' Keychain-login overrides
+  `-c forced_login_method="chatgpt" -c cli_auth_credentials_store="keyring"` and no exported API
+  key), else (failed, or older than the newest turn) the `rate_limits` of the newest
+  `token_count` rollout line, read on demand (cached 15 s per root); a `stale` Codex row's
+  `reason` says why the numbers are old (the live check's failure, or none yet) and that they
+  are from the login's last turn Otto saw; a refused turn's windowless
   placeholder is skipped, and a newer `usage_limit_exceeded` error sets `limit_reached:
   "usage_limit_exceeded"` (plus a `usage_limit` window, 0 % left, resetting at the error's "try again
   at …" time, when no window of the last snapshot is used up; `unknown` when that time doesn't parse
@@ -3784,7 +3790,7 @@ Asked by the update dialog before "Restart to update" (and usable by any restart
 | GET /usage/report | Usage:View (non-root: own sessions) | `sessions_limit` (1–1000, default 100), `include=daily_models` | UsageReport (daily/monthly/model/session tables; `daily_models` only when included) |
 | POST /usage/ccusage-check | root | `{days?}` | CcusageCheck (opt-in `npx ccusage` cross-check) |
 | GET /usage/metrics | root | — | system CPU/RAM metrics |
-| GET /usage/limits | Usage:View (non-root: own subscription profiles only) | — | LimitsResp — remaining allowance per active provider login filtered by `ActiveLimitProviders` (Codex from local rollouts; Claude from session events or the opt-in check; Antigravity, Grok and Muse (`muse usage --json`) asked of their CLIs when installed & enabled, cached 5 min); see the Usage bullets above |
+| GET /usage/limits | Usage:View (non-root: own subscription profiles only) | — | LimitsResp — remaining allowance per active provider login filtered by `ActiveLimitProviders` (Codex from its live `codex app-server` answer, else local rollouts; Claude from session events or the opt-in check; Antigravity, Grok and Muse (`muse usage --json`) asked of their CLIs when installed & enabled, cached 5 min); see the Usage bullets above |
 | PUT /usage/limits/claude-check | Usage:View + person + the caller sees that active login | `{key, enabled}` | LimitsResp (opt-in switch, off by default; **404** when Claude or the target login is disabled/unseen) |
 | POST /usage/limits/claude-check/run | Usage:View + person + the caller sees that active login | `{key}` | LimitsResp (runs the enabled Claude-family CLI `get_usage`; **404** when disabled/unseen, **400** while the switch is off; 10 s timeout, 5 min cache, single flight) |
 | PUT /usage/config | root | UsageConfig | config |
