@@ -16,29 +16,26 @@
   import { toastError } from '../../../lib/toastError';
   import { toasts } from '../../../lib/toast.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
-  import type { JenkinsLogStage, JenkinsStage } from '../../../lib/api/types';
+  import type { JenkinsLogStage } from '../../../lib/api/types';
   import { formatBytes, streamArtifactDownload } from './artifactDownload';
   import LogList, { type ScrollTarget } from './log/LogList.svelte';
   import LogRow, { type RowCtx } from './log/LogRow.svelte';
   import { LogModel, filterKey } from './log/logModel.svelte';
-  import { downloadName, type LogFilterQuery } from './log/logApi';
+  import { downloadName, type LogFilterQuery, type LogSource } from './log/logApi';
   import { anchorFor, buildFilterRows, buildRows, focusFold, foldAll, revealFolds, seekRow, siblingIds, stageChain, stepHit, type Row } from './log/logRows';
-  import { getLogPrefs, getLogView, hasLogView, logViewKey, NO_FILTERS, patchLogView, setLogPrefs, type LogPrefs, type LogViewState } from './log/logViewState.svelte';
+  import { getLogPrefs, getLogView, hasLogView, NO_FILTERS, patchLogView, setLogPrefs, type LogPrefs, type LogViewState } from './log/logViewState.svelte';
 
   interface Props {
-    controller: string;
-    job: string;
-    number: number;
-    /** A stage picked in the stage graph: the log opens and shows it. */
-    stage: JenkinsStage | null;
-    /** The build's console in Jenkins ("Open in Jenkins"). */
-    consoleUrl: string;
+    /** Which log (a Jenkins build's, a GitHub Actions job's): its routes, kept-state key and links. */
+    source: LogSource;
+    /** A stage picked in the stage graph (a step of a GitHub job): the log opens and shows it. */
+    stage: { id: string | number; name: string } | null;
     /** builder jinput's approval card, shown in an input step's block. */
     inputCard?: Snippet<[Record<string, unknown>]>;
     /** Phone: the build's primary action (Review approval… / Rebuild… / Build…), first in the bottom bar. */
     phoneAction?: Snippet;
   }
-  let { controller, job, number, stage, consoleUrl, inputCard, phoneAction }: Props = $props();
+  let { source, stage, inputCard, phoneAction }: Props = $props();
 
   const KINDS: [string, string][] = [
     ['shell', 'Shell'], ['http', 'HTTP call'], ['loop', 'Loop'], ['json', 'JSON'], ['docker_build', 'Docker build'], ['docker_push', 'Docker push'],
@@ -48,17 +45,20 @@
   const TIME_LABEL = { clock: 'Clock time', elapsed: 'Time since start', off: 'No timestamps' } as const;
 
   // ── state ────────────────────────────────────────────────────────────
-  const key = $derived(logViewKey(controller, job, number));
+  const key = $derived(source.key);
+  // What the log's sections are called: "stage" (Jenkins) or "step" (a GitHub job).
+  const part = $derived(source.part ?? 'stage');
+  const Part = $derived(part[0].toUpperCase() + part.slice(1));
   let view = $state<LogViewState>(untrack(() => getLogView(key)));
   let saved = untrack(() => hasLogView(key));
   let prefs = $state<LogPrefs>(getLogPrefs());
-  let model = $state.raw<LogModel>(untrack(() => new LogModel(controller, job, number)));
+  let model = $state.raw<LogModel>(untrack(() => new LogModel(source)));
   $effect.pre(() => {
     const k = key;
     untrack(() => {
-      if (model.controller !== controller || model.job !== job || model.number !== number) {
+      if (model.key !== k) {
         model.dispose();
-        model = new LogModel(controller, job, number);
+        model = new LogModel(source);
         view = getLogView(k);
         saved = hasLogView(k);
         findText = view.find.text;
@@ -326,7 +326,7 @@
       { label: `Errors · ${outline?.errors ?? 0}`, checked: filters.errors, action: () => setFilter({ errors: !filters.errors }) },
       { label: `Warnings · ${outline?.warnings ?? 0}`, checked: filters.warnings, action: () => setFilter({ warnings: !filters.warnings }) },
       { separator: true },
-      { label: filters.stage !== null ? `Stage: ${stageName(filters.stage)}` : 'By stage', children: stageItems(), disabled: !outline?.stages.some((s) => s.kind !== 'root') },
+      { label: filters.stage !== null ? `${Part}: ${stageName(filters.stage)}` : `By ${part}`, children: stageItems(), disabled: !outline?.stages.some((s) => s.kind !== 'root') },
       { label: filters.kind !== null ? `Block kind: ${kindLabel(filters.kind)}` : 'By block kind', children: KINDS.map(([k, l]) => ({ label: l, checked: filters.kind === k, action: () => setFilter({ kind: filters.kind === k ? null : k }) })) },
       { label: filters.contains ? `Containing “${filters.contains}”` : 'Only lines containing…', action: () => void containsPrompt() },
       ...(filterQuery ? [{ separator: true }, { label: 'Clear filters', icon: 'x', action: () => patch({ filters: { ...NO_FILTERS } }) }] : []),
@@ -348,7 +348,7 @@
     dl = { ac, loaded: 0 };
     const filtered = !!(q.errors || q.warnings || q.kind || q.contains);
     try {
-      await streamArtifactDownload(model.api.downloadPath(q), downloadName(job, number, stageLabel, filtered), ac.signal, (p) => {
+      await streamArtifactDownload(model.api.downloadPath(q), downloadName(source.stem, stageLabel, filtered), ac.signal, (p) => {
         if (dl?.ac === ac) dl = { ac, loaded: p.loaded };
       });
     } catch (e) {
@@ -361,7 +361,7 @@
     const s = topStage;
     ctxMenu.show(e, [
       { label: 'Whole log', icon: 'download', action: () => void download({}) },
-      { label: s ? `This stage: ${s.name}` : 'This stage', disabled: !s, title: s ? undefined : 'Scroll into a stage first', action: () => s && void download({ stage: s.id }, s.name) },
+      { label: s ? `This ${part}: ${s.name}` : `This ${part}`, disabled: !s, title: s ? undefined : `Scroll into a ${part} first`, action: () => s && void download({ stage: s.id }, s.name) },
       { label: 'Filtered result', disabled: !filterQuery, title: filterQuery ? undefined : 'No filter is on', action: () => filterQuery && void download(filterQuery, filters.stage !== null ? stageName(filters.stage) : undefined) },
     ]);
   }
@@ -369,7 +369,7 @@
   function moreMenu(e: MouseEvent): void {
     ctxMenu.show(e, [
       { label: 'Wrap lines', checked: wrap, action: () => setPrefs({ wrap: !wrap }) },
-      { label: 'Show pipeline steps', checked: prefs.steps, action: () => setPrefs({ steps: !prefs.steps }) },
+      ...(part === 'stage' ? [{ label: 'Show pipeline steps', checked: prefs.steps, action: () => setPrefs({ steps: !prefs.steps }) }] : []),
       { label: `Timestamps: ${TIME_LABEL[time]}`, children: (['clock', 'elapsed', 'off'] as const).map((t) => ({ label: TIME_LABEL[t], checked: time === t, action: () => patch({ time: t }) })) },
       ...(phone
         ? [
@@ -385,7 +385,7 @@
       { label: 'Jump to first error', icon: 'warning', disabled: !outline?.first_error, action: () => { const f = outline?.first_error; if (f) reveal(f.line, f.stage, f.block, true); } },
       { label: 'Jump to end', icon: 'arrowDown', disabled: count === 0, action: jumpEnd },
       { separator: true },
-      { label: 'Open in Jenkins', icon: 'external', action: () => void openExternal(consoleUrl) },
+      { label: source.open.label, icon: 'external', action: () => void openExternal(source.open.url) },
     ]);
   }
   function cycleTime(): void {
@@ -395,7 +395,7 @@
   const filterLabel = $derived.by(() => {
     const f = filters;
     const parts = [f.errors && f.warnings ? 'Errors and warnings' : f.errors ? 'Errors only' : f.warnings ? 'Warnings only' : ''];
-    if (f.stage !== null) parts.push(`Stage ${stageName(f.stage)}`);
+    if (f.stage !== null) parts.push(`${Part} ${stageName(f.stage)}`);
     if (f.kind !== null) parts.push(kindLabel(f.kind));
     if (f.contains) parts.push(`Containing “${f.contains}”`);
     return parts.filter(Boolean).join(' · ');
@@ -432,7 +432,7 @@
   {#if dl}
     <button type="button" class="btn small" onclick={() => dl?.ac.abort()} title="Cancel the download">{dl.loaded ? formatBytes(dl.loaded) : 'Downloading…'} · Cancel</button>
   {:else}
-    <button type="button" class="icon-btn" onclick={downloadMenu} aria-haspopup="menu" aria-label="Download" title="Download the whole log, this stage or the filtered result"><Icon name="download" size={phone ? 16 : 13} /></button>
+    <button type="button" class="icon-btn" onclick={downloadMenu} aria-haspopup="menu" aria-label="Download" title="Download the whole log, this {part} or the filtered result"><Icon name="download" size={phone ? 16 : 13} /></button>
   {/if}
 {/snippet}
 
@@ -445,7 +445,7 @@
       </div>
       {@render findField()}
       {@render levelChips()}
-      <button type="button" class="icon-btn" class:on={filters.stage !== null || filters.kind !== null || !!filters.contains} onclick={filterMenu} aria-haspopup="menu" aria-label="Filter" title="Filter: errors, warnings, a stage, a block kind, lines containing…"><Icon name="filter" size={13} /></button>
+      <button type="button" class="icon-btn" class:on={filters.stage !== null || filters.kind !== null || !!filters.contains} onclick={filterMenu} aria-haspopup="menu" aria-label="Filter" title="Filter: errors, warnings, a {part}, a block kind, lines containing…"><Icon name="filter" size={13} /></button>
       <span class="grow"></span>
       {#if outline}
         <span class="meta" data-testid="jk-log-count">

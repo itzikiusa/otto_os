@@ -20,7 +20,6 @@ export interface LogFilterQuery {
   case?: boolean;
 }
 
-const base = (id: string) => `/jenkins/controllers/${encodeURIComponent(id)}/log`;
 export const qs = (o: Record<string, string | number | boolean | undefined | null>): string =>
   new URLSearchParams(
     Object.entries(o)
@@ -28,10 +27,11 @@ export const qs = (o: Record<string, string | number | boolean | undefined | nul
       .map(([k, v]) => [k, String(v)]),
   ).toString();
 
-/** One build's log routes. */
-export function logApi(controller: string, job: string, number: number) {
+/** One log's routes: `base` is the provider's log path, `id` the query that
+ *  names the log (Jenkins: job + build number; GitHub Actions: repo + job id). */
+export function logApiAt(base: string, id: Record<string, string | number>) {
   const url = (route: string, o: Record<string, string | number | boolean | undefined | null> = {}) =>
-    `${base(controller)}/${route}?${qs({ job, number, ...o })}`;
+    `${base}/${route}?${qs({ ...id, ...o })}`;
   return {
     // Each outline call may continue the download for up to ≈ 2 s: the long lane.
     outline: (signal?: AbortSignal) => api.long.get<JenkinsLogOutline>(url('outline'), signal),
@@ -50,11 +50,32 @@ export function logApi(controller: string, job: string, number: number) {
   };
 }
 
-export type LogApi = ReturnType<typeof logApi>;
+export type LogApi = ReturnType<typeof logApiAt>;
+
+/** One Jenkins build's log routes. */
+export const logApi = (controller: string, job: string, number: number): LogApi =>
+  logApiAt(`/jenkins/controllers/${encodeURIComponent(controller)}/log`, { job, number });
+
+const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '_');
+/** A Jenkins build's download stem: the job's last name and the build number. */
+export const buildStem = (job: string, number: number): string => `${safe(job.split('/').pop() || 'build')}-${number}`;
 
 /** The download's file name, as the daemon names it. */
-export function downloadName(job: string, number: number, stage?: string, filtered = false): string {
-  const last = job.split('/').pop() || 'build';
-  const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '_');
-  return `${safe(last)}-${number}${stage ? `-${safe(stage)}` : ''}${filtered ? '-filtered' : ''}.log`;
+export function downloadName(stem: string, stage?: string, filtered = false): string {
+  return `${safe(stem)}${stage ? `-${safe(stage)}` : ''}${filtered ? '-filtered' : ''}.log`;
+}
+
+/** What the log view shows: one log of one provider. */
+export interface LogSource {
+  /** Its kept view state's key (logViewState). */
+  key: string;
+  api: LogApi;
+  /** The download's file name stem. */
+  stem: string;
+  /** "Open in Jenkins" / "Open in GitHub". */
+  open: { label: string; url: string };
+  /** The repository's remote when the provider knows it (else read from the log's git blocks). */
+  remote?: string;
+  /** What the log's sections are called ("stage", or "step" for a GitHub job). */
+  part?: string;
 }

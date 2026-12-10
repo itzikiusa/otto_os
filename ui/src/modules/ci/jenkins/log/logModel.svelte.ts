@@ -10,7 +10,7 @@ import { pollWhileVisible, type Poller } from '../../../../lib/poll';
 import { loadErrorText } from '../../../../lib/loadError';
 import { isAbortError } from '../../../../lib/api/client';
 import type { JenkinsLogBlock, JenkinsLogLine, JenkinsLogOutline, JenkinsLogSearch, JenkinsLogFilter } from '../../../../lib/api/types';
-import { logApi, type LogApi, type LogFilterQuery } from './logApi';
+import type { LogApi, LogFilterQuery, LogSource } from './logApi';
 import { tailPatches, type BodyRow, type StagePage } from './logRows';
 import { scanTerminalLinks } from '../../../../lib/components/terminalLinks';
 import { getCachedPathLink, resolvePathLinksBatch } from '../../../../lib/pathLinks/open';
@@ -79,7 +79,9 @@ export class LogModel {
   private linkRev = $state(0);
   private repoAsked = false;
   private pendingLinks = new Set<string>();
+  readonly key: string;
   readonly api: LogApi;
+  private readonly remote?: string;
   private windows = new Map<number, JenkinsLogLine[]>();
   private busy = new Set<string>();
   private ac = new AbortController();
@@ -87,12 +89,10 @@ export class LogModel {
   private filterAc: AbortController | null = null;
   private poller: Poller | null = null;
 
-  constructor(
-    readonly controller: string,
-    readonly job: string,
-    readonly number: number,
-  ) {
-    this.api = logApi(controller, job, number);
+  constructor(source: Pick<LogSource, 'key' | 'api' | 'remote'>) {
+    this.key = source.key;
+    this.api = source.api;
+    this.remote = source.remote;
   }
 
   /** Read the outline; again every second (paused while hidden) until it is final. */
@@ -101,12 +101,12 @@ export class LogModel {
     this.poller = pollWhileVisible((signal) => this.tick(signal), { ms: 1000, jitter: 0, signal: this.ac.signal });
   }
 
-  /** The job's checkout remotes (its git blocks), matched to a registered repo open as an IDE project. */
+  /** The job's checkout remotes (the provider's, else its git blocks), matched to a registered repo open as an IDE project. */
   private async findRepo(): Promise<void> {
     this.repoAsked = true;
     try {
-      const f = await this.api.filter({ kind: 'git' }, 0, 500, this.ac.signal);
-      const remotes = new Set(f.blocks.map((b) => b.fields?.remote).filter((r): r is string => typeof r === 'string' && r !== '').map(normalizeRemote));
+      const found = this.remote ? [this.remote] : (await this.api.filter({ kind: 'git' }, 0, 500, this.ac.signal)).blocks.map((b) => b.fields?.remote);
+      const remotes = new Set(found.filter((r): r is string => typeof r === 'string' && r !== '').map(normalizeRemote));
       if (!remotes.size) return;
       await git.loadAllRepos();
       const open = ((await fetchNamedIdeProjectsFromServer().catch(() => null)) ?? loadNamedIdeProjectsLocal()).flatMap((p) => [p.primaryRoot, ...p.folders]).map(normalizeProjectPath);

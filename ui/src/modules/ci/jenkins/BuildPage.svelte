@@ -26,6 +26,8 @@
   import { formatBytes, streamArtifactDownload } from './artifactDownload';
   import StageGraph from './StageGraph.svelte';
   import BuildLog from './BuildLog.svelte';
+  import { buildStem, logApi } from './log/logApi';
+  import { logViewKey } from './log/logViewState.svelte';
   import InputBanner from './input/InputBanner.svelte';
   import InputCard from './input/InputCard.svelte';
   import { answeredText, type BuildInputs } from './input/buildInputs.svelte';
@@ -293,7 +295,7 @@
   <div class="panel" role="tabpanel" id="jk-build-panel-{tab}" aria-labelledby="jk-build-tab-{tab}">
     {#if tab === 'log'}
       {#key `${controller}|${job}|${d.number}`}
-        <BuildLog {controller} {job} number={d.number} {stage} consoleUrl="{buildUrl}console" inputCard={inputs ? inputCard : undefined} {phoneAction} />
+        <BuildLog source={{ key: logViewKey(controller, job, d.number), api: logApi(controller, job, d.number), stem: buildStem(job, d.number), open: { label: 'Open in Jenkins', url: `${buildUrl}console` } }} {stage} inputCard={inputs ? inputCard : undefined} {phoneAction} />
       {/key}
     {:else if tab === 'tests'}
       <div class="scroll" use:keepScroll={'tests'} data-testid="jk-tests">
