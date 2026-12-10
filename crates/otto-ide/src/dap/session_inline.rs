@@ -559,6 +559,17 @@ pub(super) fn build_session_title(req: &IdeStartDebugReq, adapter: &str) -> Stri
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(&req.language);
+    // An npm script (the toolbar names it) says which script, not `package.json`.
+    if prog_label.eq_ignore_ascii_case("package.json") {
+        if let Some(script) = req
+            .launch
+            .env
+            .get("OTTO_NPM_SCRIPT")
+            .filter(|s| !s.is_empty())
+        {
+            return format!("Debug npm run {script} ({adapter})");
+        }
+    }
     format!("Debug {prog_label} ({adapter})")
 }
 
@@ -667,6 +678,32 @@ fn force_disconnect(entry: &SessionEntry) {
     let conn = entry.conn.write().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(conn) = conn {
         conn.shutdown_immediately();
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn an_npm_script_session_is_titled_by_its_script() {
+        let mut req = IdeStartDebugReq {
+            language: "javascript".into(),
+            ..Default::default()
+        };
+        req.launch.program = "/ws/web/package.json".into();
+        req.launch
+            .env
+            .insert("OTTO_NPM_SCRIPT".into(), "start".into());
+        assert_eq!(
+            build_session_title(&req, "node-inspector"),
+            "Debug npm run start (node-inspector)"
+        );
+        req.launch.program = "/ws/web/server.ts".into();
+        assert_eq!(
+            build_session_title(&req, "node-inspector"),
+            "Debug server.ts (node-inspector)"
+        );
     }
 }
 

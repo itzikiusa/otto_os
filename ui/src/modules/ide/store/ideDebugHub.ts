@@ -118,6 +118,16 @@ export class IdeDebugHub {
     else void loadDebugEnvMod().then((m) => this.show(m, s));
   }
 
+  /** A panel that shows sessions (Debugger, Services) opened without one, as after a reload:
+   *  ask the daemon for its sessions and follow this project's live ones. */
+  async followLive(signal: AbortSignal): Promise<void> {
+    if (this.host.activeDebug) return;
+    // Only live sessions launched from THIS project (a finished one, or another
+    // project's, would open its files here and seed Rerun wrongly).
+    const list = await api.bg.get<{ sessions: Snap[] }>('/ide/debug/sessions', signal).catch(() => null);
+    if (list && !this.host.activeDebug) await this.reattach(list.sessions ?? []);
+  }
+
   /** The panel opened without a session: follow this project's live sessions, showing the one shown last. */
   async reattach(all: Snap[]): Promise<void> {
     const live = reattachableSessions(all, this.host.target.root);
