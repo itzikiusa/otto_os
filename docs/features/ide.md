@@ -501,14 +501,18 @@ evaluated in the shown session), REPL lines and console. With two or more, a row
 of chips under the debugger toolbar lists them: name (the run configuration's, else
 the program or test) · language · state (`starting`, `running`, `paused`,
 `exited`). Click a chip to show that session — the toolbar, the phone's touch
-debug bar, ⌃/F-key shortcuts and the editor's paused line all follow the shown
-session; right-click it for Restart, Stop or Close (an exited one). ⋯ has **Stop
+debug bar (which names it), ⌃/F-key shortcuts and the editor's paused line all
+follow the shown session; right-click it for Restart, Stop or Close (an exited one). ⋯ has **Stop
 all debug sessions** and, on an exited session, **Close this session**. When a
 session stops at a breakpoint and no other session is paused, it is shown; when
 another one is already paused it is only marked (an orange outline) so the view
-is not taken away. Breakpoints are shared: every live session gets them, and the
-daemon sends each adapter only those in its own language's files (a `.ts` one
-never reaches Delve), so a breakpoint is shown verified once any session bound it.
+is not taken away. Breakpoints are shared, and each goes to the session it belongs to: a breakpoint
+in a file of a session's project folder (the window folder holding its working
+directory; nested folders: the deepest) goes only to that session, so two Go
+services from two projects each get their own; one in a file of no session's
+folder goes to every session of its language (a `.ts` one never reaches Delve).
+A session that starts or ends moves the breakpoints at once. A breakpoint is shown
+verified once any session bound it.
 The shown session is kept per project across page, window and project switches, a
 reload and a restart (re-attached when the debugger opens); each session's
 selected thread and frame are the daemon's. One person can have 8 live sessions:
