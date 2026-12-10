@@ -29,7 +29,7 @@ pub const SYNC_MAX_TIME: Duration = Duration::from_secs(2);
 const LIVE_MAX: usize = 8;
 /// Console bytes the builds kept in memory may add up to (a parsed 100 MB
 /// log holds about 250 MB of outline): past it the idle ones go first.
-const LIVE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const LIVE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 const NOTE_OPEN: &[u8] = b"\x1b[8mha:";
 const NOTE_CLOSE: &[u8] = b"\x1b[0m";
@@ -556,12 +556,12 @@ mod tests {
         const MB: u64 = 1024 * 1024;
         let t = Instant::now();
         let mut map: HashMap<PathBuf, (Shared, Instant)> = HashMap::new();
-        let read = kept(100 * MB); // someone is reading it: stays
+        let read = kept(30 * MB); // someone is reading it: stays
         let _reader = read.clone();
         map.insert("read".into(), (read, t));
-        map.insert("old".into(), (kept(100 * MB), t + Duration::from_secs(1)));
+        map.insert("old".into(), (kept(30 * MB), t + Duration::from_secs(1)));
         map.insert("small".into(), (kept(MB), t + Duration::from_secs(2)));
-        // Another 100 MB log: the idle large one goes, oldest first; the rest fit.
+        // Another large log: the idle large one goes, oldest first; the rest fit.
         make_room(&mut map, 20 * MB);
         let mut left: Vec<_> = map.keys().cloned().collect();
         left.sort();
