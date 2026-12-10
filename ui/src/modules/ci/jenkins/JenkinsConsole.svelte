@@ -143,7 +143,9 @@
 
   function onBuildFinished(): void {
     void loadJobBuilds();
-    void loadTree();
+    // The root read stops two levels down: a deeper job's folder is read again, so its row leaves "Running".
+    const up = (selected ?? '').split('/').length > 2 ? parentOf(selected!) : '';
+    void loadTree().then(() => { const p = up ? findJob(treeStore.tree, up) : null; if (p?.children) void treeStore.loadFolder(ctrl.id, p, isCtrl(ctrl.id)); });
   }
 
   // ⌘K: Find builds while the page is open.
