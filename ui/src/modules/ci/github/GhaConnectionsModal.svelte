@@ -58,11 +58,13 @@
   let findError = $state('');
   let findTimer: ReturnType<typeof setTimeout> | undefined;
   let findRev = 0;
+  // otto-git lists an account's repositories under its namespace only.
+  const noNamespace = $derived(!accounts?.find((a) => a.id === accountId)?.namespace);
   function find(): void {
     clearTimeout(findTimer);
     const rev = ++findRev;
     findTimer = setTimeout(async () => {
-      if (!accountId) return;
+      if (!accountId || noNamespace) return;
       finding = true;
       findError = '';
       try {
@@ -180,7 +182,9 @@
         {/if}
         <input id="gc-find" class="input mono" dir="ltr" type="search" bind:value={query} oninput={find} placeholder="Search your repositories, or type owner/name" autocapitalize="off" spellcheck={false} data-testid="gha-repo-find" />
         {#if canType}<button type="button" class="btn small add" onclick={() => { repos = [...repos, typed]; query = ''; find(); }}>Add {typed}</button>{/if}
-        {#if findError}
+        {#if noNamespace}
+          <p class="hint">Type each repository as owner/name. To pick from this account’s repositories, set its namespace in Settings ▸ Git accounts.</p>
+        {:else if findError}
           <LoadState variant="compact" what="the repositories" error={findError} onretry={find} empty />
         {:else}
           <ul class="found" aria-label="Repositories of the account" aria-busy={finding}>
