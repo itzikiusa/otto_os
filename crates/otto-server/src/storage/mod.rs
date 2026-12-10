@@ -153,6 +153,15 @@ pub const CATEGORIES: &[Category] = &[
         clean: Clean::No,
     },
     Category {
+        id: "ci-builds",
+        label: "CI/CD build history",
+        group: "database",
+        hint: "Build facts cached from Jenkins for History and Find builds. Jenkins keeps the builds; Otto \
+               reads them again when needed.",
+        sources: &[Source::Tables(&["jenkins_build_facts", "jenkins_job_facts"])],
+        clean: Clean::No,
+    },
+    Category {
         id: "db-other",
         label: "Other tables",
         group: "database",
@@ -269,6 +278,15 @@ pub const CATEGORIES: &[Category] = &[
         hint: "The staged update and the copy kept for rollback, managed by the updater.",
         sources: &[Source::Paths(&["updates", "updater.json"])],
         clean: Clean::No,
+    },
+    Category {
+        id: "ci-env-git",
+        label: "CI/CD deploy repositories",
+        group: "files",
+        hint: "Narrow git copies of the deploy repositories the Environments tab reads. A repository not read \
+               within the window is removed and fetched again when the tab next needs it.",
+        sources: &[Source::Paths(&[otto_jenkins::envs::git::CACHE_DIR])],
+        clean: Clean::OldEntries,
     },
     Category {
         id: "files-other",
