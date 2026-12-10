@@ -4,7 +4,7 @@
 //! the Coverage names each declined lane, and no password or token reaches
 //! the SQLite file, the data dir, the event stream or the transcripts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -548,6 +548,121 @@ async fn the_wizard_s_production_target_is_saved_and_a_refusal_says_what_to_pick
     );
 
     let (status, missing) = post_as(&app, &user, &uri, body("gone", &root.join("nope"))).await;
+    assert_eq!(status, 400, "{missing}");
+    assert!(
+        missing.to_string().contains("There is no folder at"),
+        "{missing}"
+    );
+}
+
+/// A target's repository may be in any workspace the person may open, or
+/// inside a repository registered in one; a workspace they are not a member
+/// of, or a folder of no workspace, is refused with what is allowed, and a
+/// missing folder says so.
+#[tokio::test]
+async fn a_target_s_repository_may_be_in_any_of_the_person_s_workspaces() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = otto_server::test_support::mem_pool().await;
+    let users = otto_state::UsersRepo::new(pool.clone());
+    let owner = users
+        .create("owner", "unused", "Owner", true)
+        .await
+        .unwrap();
+    let person = users
+        .create("person", "unused", "Person", false)
+        .await
+        .unwrap();
+    let dir = |rel: &str| {
+        let path = temp.path().join(rel);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let workspaces = otto_state::WorkspacesRepo::new(pool.clone());
+    let mut made = Vec::new();
+    for (name, root, creator) in [
+        ("Shop", "shop-ws", &person.id),
+        ("Billing", "billing-ws", &owner.id),
+        ("Payroll", "payroll-ws", &owner.id),
+    ] {
+        dir(&format!("{root}/api"));
+        let root = temp.path().join(root);
+        made.push(
+            workspaces
+                .create(name, root.to_str().unwrap(), creator)
+                .await
+                .unwrap(),
+        );
+    }
+    let [shop, billing, payroll] = <[_; 3]>::try_from(made).unwrap();
+    workspaces
+        .set_member(
+            &billing.id,
+            &person.id,
+            otto_core::domain::WorkspaceRole::Viewer,
+        )
+        .await
+        .unwrap();
+    let git = otto_state::GitStore::new(pool.clone());
+    for (ws, path) in [
+        (&billing, dir("vendor/ledger")),
+        (&payroll, dir("vendor/salaries")),
+    ] {
+        git.create_repo(otto_state::NewRepo {
+            workspace_id: ws.id.clone(),
+            name: "vendored".into(),
+            path: path.to_string_lossy().into_owned(),
+            remote_url: None,
+            provider: None,
+            git_account_id: None,
+        })
+        .await
+        .unwrap();
+    }
+    let ctx = otto_server::ServerCtx::for_tests(&pool, temp.path().join("data")).await;
+    let app = otto_ide::api_router(Arc::new(ctx));
+    let uri = format!("/workspaces/{}/security-targets", shop.id);
+    let save = |name: &str, repo: PathBuf| {
+        let body = json!({"name": name, "base_url": "https://staging.example.com",
+            "repo_path": repo, "environment": "staging"});
+        let (app, person, uri) = (app.clone(), person.clone(), uri.clone());
+        async move { post_as(&app, &person, &uri, body).await }
+    };
+
+    for (name, allowed, repo) in [
+        ("shop", "this workspace", "shop-ws/api"),
+        (
+            "billing",
+            "another workspace of the person",
+            "billing-ws/api",
+        ),
+        ("ledger", "a repository registered in one", "vendor/ledger"),
+    ] {
+        let repo = temp.path().join(repo);
+        let (status, saved) = save(name, repo.clone()).await;
+        assert_eq!(status, 200, "{allowed}: {saved}");
+        assert_eq!(saved["repo_path"], json!(repo), "{allowed}");
+    }
+    for (refused, repo) in [
+        (
+            "a workspace the person is not in",
+            temp.path().join("payroll-ws/api"),
+        ),
+        (
+            "a repository of that workspace",
+            temp.path().join("vendor/salaries"),
+        ),
+        ("no workspace at all", dir("elsewhere")),
+    ] {
+        let (status, body) = save("refused", repo).await;
+        assert_eq!(status, 400, "{refused}: {body}");
+        let text = body.to_string();
+        assert!(text.contains("one of your workspaces"), "{refused}: {text}");
+        assert!(
+            text.contains(&shop.root_path),
+            "{refused} names this workspace's folder: {text}"
+        );
+    }
+    let (status, missing) = save("gone", temp.path().join("billing-ws/gone")).await;
     assert_eq!(status, 400, "{missing}");
     assert!(
         missing.to_string().contains("There is no folder at"),

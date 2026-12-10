@@ -61,31 +61,49 @@ async fn profile_of(ctx: &dyn IdeCtx, user: &User, id: &str) -> Result<SecurityP
     Ok(profile)
 }
 
-/// A target's repository is a folder of its workspace; the refusal names
-/// the workspace folder, so the person knows what to pick.
-async fn repo_in_workspace(ctx: &dyn IdeCtx, workspace: &str, spec: &TargetSpec) -> Result<()> {
-    if spec.repo_path.trim().is_empty() {
+/// A target's repository is a folder inside one of the person's workspaces
+/// (this one or any other they may open), or inside a repository registered
+/// in one of them; the refusal says so and names this workspace's folder.
+async fn repo_in_workspaces(
+    ctx: &dyn IdeCtx,
+    user: &User,
+    workspace: &str,
+    spec: &TargetSpec,
+) -> Result<()> {
+    let path = spec.repo_path.trim();
+    if path.is_empty() {
         return Ok(());
     }
-    let ws = otto_state::WorkspacesRepo::new(ctx.pool())
-        .get(&workspace.to_string())
-        .await?;
-    let outside = || {
-        Error::Invalid(format!(
-            "The repository must be a folder inside this workspace's folder, {}.",
-            ws.root_path
-        ))
-    };
-    let root = tokio::fs::canonicalize(&ws.root_path)
+    let repo = tokio::fs::canonicalize(path)
         .await
-        .map_err(|_| outside())?;
-    let repo = tokio::fs::canonicalize(&spec.repo_path)
-        .await
-        .map_err(|_| Error::Invalid(format!("There is no folder at {}.", spec.repo_path)))?;
-    if !repo.starts_with(&root) {
-        return Err(outside());
+        .map_err(|_| Error::Invalid(format!("There is no folder at {path}.")))?;
+    let workspaces = otto_state::WorkspacesRepo::new(ctx.pool());
+    let own = workspaces.get(&workspace.to_string()).await?;
+    let mut mine = vec![own.clone()];
+    for ws in workspaces.list_user_all().await? {
+        let viewer = ctx.roles().check(user, &ws.id, WorkspaceRole::Viewer);
+        if ws.id != own.id && viewer.await.is_ok() {
+            mine.push(ws);
+        }
     }
-    Ok(())
+    let registered = otto_state::GitStore::new(ctx.pool())
+        .list_all_repos()
+        .await?;
+    let registered = (registered.into_iter())
+        .filter(|r| mine.iter().any(|ws| ws.id == r.workspace_id))
+        .map(|r| r.path);
+    for root in mine.iter().map(|ws| ws.root_path.clone()).chain(registered) {
+        if tokio::fs::canonicalize(&root)
+            .await
+            .is_ok_and(|root| repo.starts_with(root))
+        {
+            return Ok(());
+        }
+    }
+    Err(Error::Invalid(format!(
+        "The repository must be a folder inside one of your workspaces (this one is {}) or inside a repository registered in one; {path} is in none.",
+        own.root_path
+    )))
 }
 
 async fn audit(ctx: &dyn IdeCtx, user: &User, action: &str, target: &str, detail: Value) {
@@ -129,8 +147,10 @@ pub async fn run_targets(
     Ok(out)
 }
 
-/// The authorization context every agent prompt of the run states.
-pub fn authorization(loaded: &[(SecurityTarget, Vec<SecurityProfile>)]) -> String {
+/// The authorization context every agent prompt of the run states, and the
+/// targets' repositories (the source checks may read them wherever they are).
+pub fn admission(loaded: &[(SecurityTarget, Vec<SecurityProfile>)]) -> (String, Vec<String>) {
+    let mut repos = Vec::new();
     let mut text = String::from(
         "AUTHORIZED SECURITY REVIEW. The owner of these systems confirmed testing them, in this run only:",
     );
@@ -149,14 +169,17 @@ pub fn authorization(loaded: &[(SecurityTarget, Vec<SecurityProfile>)]) -> Strin
             t.spec.path_excludes.join(", "),
             if names.is_empty() { "none".into() } else { names.join(", ") },
         ));
+        repos.extend(Some(t.spec.repo_path.clone()).filter(|r| !r.is_empty()));
     }
-    text
+    (text, repos)
 }
 
-/// The targets as the agents see them: names, never a credential.
+/// The targets as the agents see them (names and each one's repository,
+/// which may sit in another of the person's workspaces), never a credential.
 pub fn agent_view(loaded: &[(SecurityTarget, Vec<SecurityProfile>)]) -> Value {
     let view = |(t, accounts): &(SecurityTarget, Vec<SecurityProfile>)| {
-        json!({"name": t.spec.name, "base_url": t.spec.base_url, "environment": t.spec.environment,
+        json!({"name": t.spec.name, "base_url": t.spec.base_url, "repo_path": t.spec.repo_path,
+            "environment": t.spec.environment,
             "allowed_methods": t.spec.allowed_methods, "path_excludes": t.spec.path_excludes,
             "expected": t.spec.expected, "request_budget": t.spec.request_budget,
             "accounts": accounts.iter().map(|p| json!({"name": p.spec.name, "role": p.spec.role}))
@@ -393,7 +416,7 @@ pub(super) async fn create(
     Json(spec): Json<TargetSpec>,
 ) -> ApiResult<Json<TargetView>> {
     editor(ctx.as_ref(), &user, &wid).await?;
-    repo_in_workspace(ctx.as_ref(), &wid, &spec).await?;
+    repo_in_workspaces(ctx.as_ref(), &user, &wid, &spec).await?;
     let target = targets::create(&ctx.pool(), &wid, &user.id, spec).await?;
     let detail = json!({"name": target.spec.name, "base_url": target.spec.base_url});
     audit(ctx.as_ref(), &user, "target.create", &target.id, detail).await;
@@ -407,7 +430,7 @@ pub(super) async fn update(
     Json(spec): Json<TargetSpec>,
 ) -> ApiResult<Json<TargetView>> {
     let old = target_of(ctx.as_ref(), &user, &id).await?;
-    repo_in_workspace(ctx.as_ref(), &old.workspace_id, &spec).await?;
+    repo_in_workspaces(ctx.as_ref(), &user, &old.workspace_id, &spec).await?;
     let target = targets::update(&ctx.pool(), &id, spec).await?;
     let detail = json!({"name": target.spec.name, "base_url": target.spec.base_url,
         "confirmed": target.confirmation.is_some()});

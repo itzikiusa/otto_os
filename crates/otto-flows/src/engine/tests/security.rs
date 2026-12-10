@@ -15,16 +15,20 @@ use crate::security::{JobFinding, ScanReport, SecurityHost, SecurityRunConfig, V
 
 struct FakeHost;
 
+/// The targets' repository: a folder of another of the person's workspaces.
+const OTHER_WORKSPACE_REPO: &str = "/acme/billing-ws/api";
+
 #[async_trait]
 impl SecurityHost for FakeHost {
-    async fn admit(&self, _: &Id, cfg: &SecurityRunConfig) -> Result<String> {
+    async fn admit(&self, _: &Id, cfg: &SecurityRunConfig) -> Result<(String, Vec<String>)> {
         if cfg.targets.iter().any(|t| t.target_id == "unconfirmed") {
             return Err(Error::Forbidden("Target cbo-gw is not confirmed.".into()));
         }
-        Ok(
+        Ok((
             "AUTHORIZED REVIEW: player-gw = https://gw.test (staging), confirmed 2026-12-09."
                 .into(),
-        )
+            vec![OTHER_WORKSPACE_REPO.into()],
+        ))
     }
 
     async fn scan(
@@ -228,7 +232,7 @@ async fn only_a_person_starts_a_review_of_live_targets_and_only_confirmed_ones()
 }
 
 #[tokio::test]
-async fn a_set_up_reads_only_repositories_of_its_workspace() {
+async fn a_set_up_reads_repositories_of_its_workspace_or_of_its_targets() {
     let (svc, fs) = hosted(MockFlowExecutor::with_held_first_turn()).await;
     sqlx::query(
         "CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT, root_path TEXT,
@@ -266,6 +270,35 @@ async fn a_set_up_reads_only_repositories_of_its_workspace() {
         started.run.config.security.unwrap().repos,
         [canonical.to_string_lossy()]
     );
+    // A target's repository may be in another of the person's workspaces;
+    // any other folder outside this one is still refused.
+    let targeted = |repo: Value| {
+        json!({"security": {"checks": ["secrets"], "targets": [{"target_id": "t1"}],
+            "repos": [repo], "fix": false}})
+    };
+    let started = svc
+        .start_by(
+            "w".into(),
+            "u".into(),
+            review(fs.path(), targeted(json!(OTHER_WORKSPACE_REPO))),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        started.run.config.security.unwrap().repos,
+        [OTHER_WORKSPACE_REPO]
+    );
+    let refused = svc
+        .start_by(
+            "w".into(),
+            "u".into(),
+            review(fs.path(), targeted(json!(outside.path()))),
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::Forbidden(_)), "{refused}");
 }
 
 #[tokio::test]

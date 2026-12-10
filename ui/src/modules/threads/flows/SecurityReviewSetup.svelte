@@ -24,7 +24,7 @@
   import FlowBadge from './FlowBadge.svelte';
   import {
     CHECKS, LANES, defaultRunConfig, hostOf, isConfirmed, keepSetup, keptSetup, methodsLabel, outwardLines, profileDraft,
-    profileProblem, profileState, profileUpsert, runConfig, startBlock, targetDraft, targetProblem, targetState, targetUpsert,
+    profileProblem, profileState, profileUpsert, repoFolders, runConfig, startBlock, targetDraft, targetProblem, targetState, targetUpsert,
     typedHostOk, type ProfileDraft, type TargetDraft,
   } from './securityReview';
 
@@ -53,8 +53,9 @@
   let targetForm = $state<TargetDraft | null>(kept?.targetForm ?? null);
   let profileForm = $state<{ targetId: string; draft: ProfileDraft } | null>(kept?.profileForm ?? null);
   $effect(() => keepSetup(workspaceId, $state.snapshot({ step, cfg, reposFromTargets, targetForm, profileForm })));
-  /** Repositories must be folders of the workspace the review runs in. */
+  /** A repository may be in any of the person's workspaces; Browse… opens in this one's folder. */
   const root = $derived((ws.workspaces.find((w) => w.id === workspaceId) ?? (ws.scratch?.id === workspaceId ? ws.scratch : null))?.root_path ?? '');
+  const folders = $derived(repoFolders(root, ws.workspaces));
   let confirming = $state<{ target: SecurityTarget; res: SecurityResolveResult; allowPrivate: boolean; typed: string } | null>(null);
   let tests = $state.raw<Record<string, LoginTestResult>>({});
 
@@ -295,8 +296,9 @@
               {#if d.environment === 'production'}<input class="input" dir="ltr" value="1" disabled />{:else}<input class="input" type="number" min="1" max="20" bind:value={d.rate_rps} />{/if}
             </label>
           </div>
-          <div class="srs-field"><span>Repository{#if root}<span class="srs-dim">{' · '}a folder inside <span class="mono">{root}</span></span>{/if}</span>
-            <PathField bind:value={d.repo_path} start={root}><input class="input" dir="ltr" bind:value={d.repo_path} aria-label="Repository folder" placeholder={root ? `${root}/…` : ''} /></PathField>
+          <div class="srs-field"><span>Repository<span class="srs-dim">{' · '}a folder in any of your workspaces</span></span>
+            <PathField bind:value={d.repo_path} start={root}><input class="input" dir="ltr" list="srs-repo-folders" bind:value={d.repo_path} aria-label="Repository folder" placeholder={root ? `${root}/…` : ''} /></PathField>
+            <datalist id="srs-repo-folders">{#each folders as f (f)}<option value={f}></option>{/each}</datalist>
           </div>
           {#if d.environment === 'production'}
             <p class="srs-dim" data-testid="srs-production-rule">Production: GET, HEAD and OPTIONS only, at 1 req/s, no Nuclei or ZAP. You confirm it by typing its host name.</p>
