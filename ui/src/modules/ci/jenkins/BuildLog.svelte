@@ -421,7 +421,7 @@
 
 {#snippet downloadButton()}
   {#if dl}
-    <button type="button" class="btn small" onclick={() => dl?.ac.abort()} title="Cancel the download">{formatBytes(dl.loaded)} · Cancel</button>
+    <button type="button" class="btn small" onclick={() => dl?.ac.abort()} title="Cancel the download">{dl.loaded ? formatBytes(dl.loaded) : 'Downloading…'} · Cancel</button>
   {:else}
     <button type="button" class="icon-btn" onclick={downloadMenu} aria-haspopup="menu" aria-label="Download" title="Download the whole log, this stage or the filtered result"><Icon name="download" size={phone ? 16 : 13} /></button>
   {/if}

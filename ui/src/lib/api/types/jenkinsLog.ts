@@ -214,3 +214,9 @@ export interface JenkinsLogCacheCleared {
   removed_bytes: number;
   removed_builds: number;
 }
+
+/** `POST …/log/download/save` and `POST …/artifact/save`: where Save to Downloads wrote the file. */
+export interface JenkinsSaved {
+  path: string;
+  bytes: number;
+}
