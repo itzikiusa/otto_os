@@ -67,7 +67,9 @@
   });
   $effect(() => {
     const m = model;
-    m.start();
+    // Untracked: the first tick reads the model's outline synchronously, and a
+    // tracked read would dispose the model (and stop its poller) when it lands.
+    untrack(() => m.start());
     return () => m.dispose();
   });
 
