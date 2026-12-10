@@ -24,6 +24,8 @@ reqwest = { workspace = true }
 tracing = { workspace = true }
 futures-util = { workspace = true }
 regex = "1.13"
+# Extended Choice options: parse Jenkins' input page (same version as otto-browser).
+scraper = "0.29.0"
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }

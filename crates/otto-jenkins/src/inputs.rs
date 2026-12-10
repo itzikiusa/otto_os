@@ -9,6 +9,12 @@
 //! `json={"parameter":[{name,value}…]}` (pipeline-stage-view's
 //! `InputStepTest`), abort an empty form.
 //!
+//! Extended Choice fields (checkboxes, multi-select, radio buttons, single
+//! select) export no options over REST: those come from Jenkins' own input
+//! page (`{build}/input/`), read bounded and parsed, never run. A field drawn
+//! in any shape Otto does not recognise leaves the step to Jenkins, so Otto
+//! never shows a form that could send another answer than Jenkins' own.
+//!
 //! Writes are `ci:Edit`, confirm like Build / Abort (the body's
 //! `confirm_name` is the job's full name; typed by the person when the step
 //! is a production one) and refuse an agent session's credential outright
@@ -29,6 +35,7 @@ use otto_core::auth::AuthUser;
 use otto_core::domain::Environment;
 use otto_core::redact::redact_data_text;
 use otto_core::{Error, Id};
+use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -39,21 +46,34 @@ use crate::http::{audit, ApiResult};
 use crate::JenkinsCtx;
 
 /// Kinds the approval dialog (and `otto.jenkins_build_action`) can fill.
-pub const FILLABLE: [&str; 6] = [
+pub const FILLABLE: [&str; 7] = [
     "string",
     "text",
     "boolean",
     "choice",
     "password",
     "multi_select",
+    "radio",
 ];
+
+/// Extended Choice types (Stage View's `type`) Otto fills from the input
+/// page, and the kind each becomes.
+const EXTENDED: [(&str, &str); 4] = [
+    ("PT_CHECKBOX", "multi_select"),
+    ("PT_MULTI_SELECT", "multi_select"),
+    ("PT_RADIO", "radio"),
+    ("PT_SINGLE_SELECT", "choice"),
+];
+
+/// The input page is read up to this size; past it the step goes to Jenkins.
+const PAGE_CAP: usize = 4 * 1024 * 1024;
 
 /// One field of an input step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InputParam {
     pub name: String,
     /// `string`, `text`, `boolean`, `choice`, `password`, `multi_select`,
-    /// or Jenkins' own type name for a kind Otto cannot fill.
+    /// `radio`, or Jenkins' own type name for a kind Otto cannot fill.
     pub kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
@@ -101,9 +121,36 @@ pub struct PendingInputs {
     pub number: u64,
     /// The Jenkins user every answer is sent as (the controller's).
     pub as_user: String,
+    /// That user's display name, when Jenkins has one other than the id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_user_name: Option<String>,
     pub environment: Environment,
     pub prod_pattern: String,
     pub inputs: Vec<InputStep>,
+}
+
+/// An input step a build has already answered, read back from Jenkins: the
+/// run's `InputAction` (did it ask at all), Stage View's flow nodes (stage,
+/// when) and each step's own log ("Approved by <user>", linked to the user's
+/// id) or its error ("Rejected by …", the id from the run's `Rejection`).
+/// Jenkins keeps the submitted values only on the flow node
+/// (`InputSubmittedAction`), which no API exports — so they are not here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnsweredInput {
+    /// The stage the step ran in.
+    pub stage: String,
+    /// The step's message: Jenkins logs it only for a step without fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// `approved` or `rejected`.
+    pub outcome: String,
+    /// Who answered, as Jenkins shows the user (display name).
+    pub by: String,
+    /// The Jenkins user id, when Jenkins names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_id: Option<String>,
+    /// When (ms since the epoch): the end of the step's wait.
+    pub at_ms: u64,
 }
 
 /// A build paused on an input (the jobs pane's "Waiting for input").
@@ -121,6 +168,10 @@ pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
             post(proceed_route),
         )
         .route("/jenkins/controllers/{id}/input/abort", post(abort_route))
+        .route(
+            "/jenkins/controllers/{id}/input/answered",
+            get(answered_route),
+        )
 }
 
 /// Does `text` contain a word of `pattern` (comma-separated, trimmed,
@@ -133,19 +184,111 @@ pub fn matches_pattern(pattern: &str, text: &str) -> bool {
         .any(|w| !w.is_empty() && text.contains(&w))
 }
 
-fn param_kind(type_name: &str, has_choices: bool) -> String {
+fn param_kind(type_name: &str) -> String {
     match type_name {
-        "StringParameterDefinition" => "string".into(),
-        "TextParameterDefinition" => "text".into(),
-        "BooleanParameterDefinition" => "boolean".into(),
-        "ChoiceParameterDefinition" => "choice".into(),
-        "PasswordParameterDefinition" => "password".into(),
-        // Extended Choice's multi kinds, when Jenkins exposes the choices.
-        t if has_choices && (t.contains("MULTI") || t.contains("CHECKBOX")) => {
-            "multi_select".into()
-        }
-        other => other.into(),
+        "StringParameterDefinition" => "string",
+        "TextParameterDefinition" => "text",
+        "BooleanParameterDefinition" => "boolean",
+        "ChoiceParameterDefinition" => "choice",
+        "PasswordParameterDefinition" => "password",
+        other => other,
     }
+    .into()
+}
+
+fn is_extended(p: &Value) -> bool {
+    EXTENDED.iter().any(|(t, _)| p["type"] == *t)
+}
+
+/// An Extended Choice field of step `id` as Jenkins' own input page draws it:
+/// its options in page order and its default (what is ticked / selected) —
+/// the controls Jenkins' form sends from. `None` for any shape not
+/// recognised: another control in the field, an option whose label is not
+/// its value, no or a repeated option, two defaults for a one-of field.
+fn extended_field(
+    doc: &Html,
+    id: &str,
+    name: &str,
+    type_name: &str,
+) -> Option<(Vec<String>, Option<Value>)> {
+    let sel = |s: &str| Selector::parse(s).expect("static selector");
+    let form = doc
+        .select(&sel("form"))
+        .find(|f| f.attr("name") == Some(id))?;
+    let fields: Vec<Vec<ElementRef>> = form
+        .select(&sel(r#"div[name="parameter"]"#))
+        .filter_map(|div| {
+            let controls: Vec<ElementRef> = div
+                .select(&sel("input, select, textarea, button"))
+                .collect();
+            let (head, rest) = controls.split_first()?;
+            (head.attr("type") == Some("hidden")
+                && head.attr("name") == Some("name")
+                && head.attr("value") == Some(name))
+            .then(|| rest.to_vec())
+        })
+        .collect();
+    let [controls] = fields.as_slice() else {
+        return None;
+    };
+    let text = |e: ElementRef| e.text().collect::<String>().trim().to_string();
+    // Jenkins' form keeps the part of a control's name after the last dot.
+    let named_value =
+        |e: &ElementRef| e.attr("name").and_then(|n| n.rsplit('.').next()) == Some("value");
+    let options: Vec<(String, bool)> = match (type_name, controls.as_slice()) {
+        ("PT_CHECKBOX" | "PT_RADIO", boxes) => {
+            let (kind, sent) = if type_name == "PT_RADIO" {
+                ("radio", "value")
+            } else {
+                ("checkbox", "json")
+            };
+            boxes
+                .iter()
+                .map(|b| {
+                    let v = b.attr(sent)?;
+                    let label = b
+                        .next_siblings()
+                        .find_map(ElementRef::wrap)
+                        .filter(|l| l.value().name() == "label");
+                    (b.value().name() == "input"
+                        && b.attr("type") == Some(kind)
+                        && named_value(b)
+                        && label.map(text).as_deref() == Some(v))
+                    .then(|| (v.to_string(), b.attr("checked").is_some()))
+                })
+                .collect::<Option<_>>()?
+        }
+        ("PT_MULTI_SELECT" | "PT_SINGLE_SELECT", [s])
+            if s.value().name() == "select"
+                && named_value(s)
+                && s.attr("multiple").is_some() == (type_name == "PT_MULTI_SELECT") =>
+        {
+            s.select(&sel("option"))
+                .map(|o| {
+                    let v = o.attr("value")?;
+                    (text(o) == v).then(|| (v.to_string(), o.attr("selected").is_some()))
+                })
+                .collect::<Option<_>>()?
+        }
+        _ => return None,
+    };
+    let choices: Vec<String> = options.iter().map(|(v, _)| v.clone()).collect();
+    let unique: std::collections::BTreeSet<&String> = choices.iter().collect();
+    if choices.is_empty() || unique.len() != choices.len() {
+        return None;
+    }
+    let picked: Vec<&String> = options
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(v, _)| v)
+        .collect();
+    let default = match (type_name, picked.as_slice()) {
+        ("PT_CHECKBOX" | "PT_MULTI_SELECT", _) => Some(json!(picked)),
+        (_, []) => None,
+        (_, [one]) => Some(json!(one)),
+        _ => return None,
+    };
+    Some((choices, default))
 }
 
 fn str_of(v: &Value, k: &str) -> String {
@@ -162,33 +305,46 @@ fn paused_stage(stages: &[Stage]) -> Option<String> {
     })
 }
 
-/// Parse `pendingInputActions` (+ the submitter rules by input id).
+/// Parse `pendingInputActions` (+ the submitter rules by input id, and the
+/// input page for Extended Choice fields).
 fn parse_pending(
     c: &JenkinsClient,
     ctl: &JenkinsController,
     raw: &Value,
     submitters: &BTreeMap<String, String>,
     stage: Option<String>,
+    page: Option<&str>,
 ) -> Vec<InputStep> {
+    let doc = page.map(Html::parse_document);
     raw.as_array()
         .into_iter()
         .flatten()
         .map(|a| {
+            let id = str_of(a, "id");
             let parameters: Vec<InputParam> = a
                 .get("inputs")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .map(|p| {
-                    let choices: Vec<String> = p
+                    let type_name = str_of(p, "type");
+                    let mut kind = param_kind(&type_name);
+                    let mut choices: Vec<String> = p
                         .pointer("/definition/choices")
                         .and_then(Value::as_array)
                         .into_iter()
                         .flatten()
                         .filter_map(|c| c.as_str().map(str::to_string))
                         .collect();
-                    let kind = param_kind(&str_of(p, "type"), !choices.is_empty());
-                    let default = p.pointer("/definition/defaultVal").cloned();
+                    let mut default = p.pointer("/definition/defaultVal").cloned();
+                    let extended = EXTENDED.iter().find(|(t, _)| *t == type_name);
+                    if let (Some((_, k)), Some(doc)) = (extended, &doc) {
+                        if let Some((c, d)) =
+                            extended_field(doc, &id, &str_of(p, "name"), &type_name)
+                        {
+                            (kind, choices, default) = (k.to_string(), c, d);
+                        }
+                    }
                     let secret = kind == "password";
                     InputParam {
                         name: str_of(p, "name"),
@@ -200,7 +356,6 @@ fn parse_pending(
                     }
                 })
                 .collect();
-            let id = str_of(a, "id");
             let message = str_of(a, "message");
             let production = ctl.environment == Environment::Prod
                 || [Some(&message), Some(&id), stage.as_ref()]
@@ -268,7 +423,158 @@ pub async fn pending(
     );
     let submitters = subs.as_ref().map(parse_submitters).unwrap_or_default();
     let stage = stages.ok().and_then(|s| paused_stage(&s.stages));
-    Ok(parse_pending(c, ctl, &raw?, &submitters, stage))
+    let raw = raw?;
+    // Extended Choice options: Jenkins' own input page (bounded; a cut page
+    // leaves those fields, and so their steps, to Jenkins).
+    let extended = raw
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.get("inputs").and_then(Value::as_array))
+        .flatten()
+        .any(is_extended);
+    let page = if extended {
+        match c.get_prefix(&format!("{b}input/"), PAGE_CAP).await {
+            Ok((r, false)) => Some(String::from_utf8_lossy(&r.body).into_owned()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(parse_pending(
+        c,
+        ctl,
+        &raw,
+        &submitters,
+        stage,
+        page.as_deref(),
+    ))
+}
+
+/// The answer one input-step flow node holds (`node`: its Stage View
+/// description; `log`: its `wfapi/log` text, HTML); `None` for a step not
+/// answered by a person (still waiting, timed out, the build aborted).
+/// `rejecters`: display name → id, from the run's `Rejection` causes.
+pub fn answer_of(
+    stage: &str,
+    node: &Value,
+    log: &str,
+    rejecters: &BTreeMap<String, String>,
+) -> Option<AnsweredInput> {
+    let doc = Html::parse_fragment(log);
+    let text: String = doc.root_element().text().collect();
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let approved = lines.iter().find_map(|l| l.strip_prefix("Approved by "));
+    let (outcome, by, by_id) = match approved {
+        Some(by) => {
+            let sel = Selector::parse("a[href]").expect("static selector");
+            let id = doc
+                .select(&sel)
+                .filter(|a| a.text().collect::<String>().trim() == by)
+                .find_map(|a| {
+                    a.attr("href")?
+                        .rsplit_once("/user/")
+                        .map(|(_, id)| percent_decode(id.trim_end_matches('/')))
+                });
+            ("approved", by.to_string(), id)
+        }
+        None => {
+            let by = node
+                .pointer("/error/message")?
+                .as_str()?
+                .strip_prefix("Rejected by ")?;
+            ("rejected", by.to_string(), rejecters.get(by).cloned())
+        }
+    };
+    // A step without fields logs its message, then "<ok> or Abort".
+    let message = lines
+        .iter()
+        .position(|l| l.ends_with(" or Abort"))
+        .map(|end| lines[..end].join("\n"))
+        .filter(|m| !m.is_empty());
+    let ms = |k: &str| node.get(k).and_then(Value::as_u64).unwrap_or(0);
+    Some(AnsweredInput {
+        stage: stage.to_string(),
+        message,
+        outcome: outcome.into(),
+        by,
+        by_id,
+        at_ms: ms("startTimeMillis") + ms("durationMillis"),
+    })
+}
+
+/// The input steps build `number` of `job` has answered, in order. A
+/// finished build's answer never changes (a caller may keep it). One read
+/// when the build asked nothing; else Stage View's stages, each stage's
+/// nodes and each input step's log.
+pub async fn answered(c: &JenkinsClient, job: &str, number: u64) -> JResult<Vec<AnsweredInput>> {
+    use futures_util::future::join_all;
+    let b = format!("{}{number}/", job_path(job));
+    let run: Value = c
+        .get_json(&format!(
+            "{b}api/json?tree=actions[_class,causes[shortDescription,user[id]]]"
+        ))
+        .await?;
+    let actions = run["actions"].as_array().cloned().unwrap_or_default();
+    if !actions.iter().any(|a| {
+        a["_class"]
+            .as_str()
+            .is_some_and(|k| k.ends_with(".InputAction"))
+    }) {
+        return Ok(Vec::new());
+    }
+    let rejecters: BTreeMap<String, String> = actions
+        .iter()
+        .filter_map(|a| a["causes"].as_array())
+        .flatten()
+        .filter_map(|c| {
+            let by = c["shortDescription"]
+                .as_str()?
+                .strip_prefix("Rejected by ")?;
+            Some((by.to_string(), c.pointer("/user/id")?.as_str()?.to_string()))
+        })
+        .collect();
+    let described: Value = c.get_json(&format!("{b}wfapi/describe")).await?;
+    let stages: Vec<(String, String)> = described["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| (str_of(s, "id"), str_of(s, "name")))
+        .collect();
+    let get = |path: String| async move { c.get_json::<Value>(&path).await };
+    let reads = join_all(
+        stages
+            .iter()
+            .map(|(id, _)| get(format!("{b}execution/node/{id}/wfapi/describe"))),
+    )
+    .await;
+    let nodes: Vec<(&str, Value)> = stages
+        .iter()
+        .zip(reads)
+        .filter_map(|((_, name), r)| Some((name.as_str(), r.ok()?)))
+        .flat_map(|(name, d)| {
+            d["stageFlowNodes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|n| n["name"] == "Wait for interactive input")
+                .map(move |n| (name, n))
+        })
+        .collect();
+    let logs = join_all(
+        nodes
+            .iter()
+            .map(|(_, n)| get(format!("{b}execution/node/{}/wfapi/log", str_of(n, "id")))),
+    )
+    .await;
+    Ok(nodes
+        .iter()
+        .zip(logs)
+        .filter_map(|((stage, n), log)| {
+            answer_of(stage, n, log.ok()?["text"].as_str()?, &rejecters)
+        })
+        .collect())
 }
 
 /// `url` (as Jenkins returned it: absolute path or URL) as a path relative
@@ -357,6 +663,18 @@ pub fn input_values(
                     }
                     json!(s)
                 }
+                "radio" => {
+                    // None picked (a radio with no default) sends "", as Jenkins' form does.
+                    let s = v.map(as_text).unwrap_or_default();
+                    if !s.is_empty() && !p.choices.contains(&s) {
+                        return Err(Error::Invalid(format!(
+                            "{} must be one of: {} (not \"{s}\")",
+                            p.name,
+                            p.choices.join(", ")
+                        )));
+                    }
+                    json!(s)
+                }
                 "multi_select" => {
                     let picked: Vec<String> = match v {
                         Some(Value::Array(a)) => a.iter().map(as_text).collect(),
@@ -372,7 +690,13 @@ pub fn input_values(
                             p.choices.join(", ")
                         )));
                     }
-                    json!(picked)
+                    // In the page's order, as Jenkins' form sends them (Extended
+                    // Choice joins them with the field's delimiter in that order).
+                    json!(p
+                        .choices
+                        .iter()
+                        .filter(|c| picked.contains(c))
+                        .collect::<Vec<_>>())
                 }
                 _ => json!(v.map(as_text).unwrap_or_default()),
             };
@@ -470,15 +794,31 @@ async fn pending_route(
     Query(q): Query<PendingQ>,
 ) -> ApiResult<Json<PendingInputs>> {
     let (ctl, c) = open(ctx.as_ref(), &id).await?;
-    let inputs = pending(&c, &ctl, &q.job, q.number).await?;
+    let (inputs, me) = tokio::join!(
+        pending(&c, &ctl, &q.job, q.number),
+        c.get_json::<Value>("me/api/json?tree=fullName"),
+    );
     Ok(Json(PendingInputs {
+        inputs: inputs?,
+        as_user_name: me
+            .ok()
+            .map(|v| str_of(&v, "fullName"))
+            .filter(|n| !n.is_empty() && *n != ctl.username),
         job: q.job,
         number: q.number,
         as_user: ctl.username.clone(),
         environment: ctl.environment,
         prod_pattern: ctl.prod_pattern.clone(),
-        inputs,
     }))
+}
+
+async fn answered_route(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<PendingQ>,
+) -> ApiResult<Json<Vec<AnsweredInput>>> {
+    let (_, c) = open(ctx.as_ref(), &id).await?;
+    Ok(Json(answered(&c, &q.job, q.number).await?))
 }
 
 /// The answers as the audit row keeps them: a password "set", the rest

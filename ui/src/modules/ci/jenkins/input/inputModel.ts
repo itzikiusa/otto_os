@@ -10,7 +10,7 @@ export type InputValue = string | boolean | string[];
 export type InputValues = Record<string, InputValue>;
 
 /** Kinds the dialog fills; anything else sends the person to Jenkins. */
-export const FILLABLE = new Set(['string', 'text', 'boolean', 'choice', 'password', 'multi_select']);
+export const FILLABLE = new Set(['string', 'text', 'boolean', 'choice', 'password', 'multi_select', 'radio']);
 
 const truthy = (v: unknown) => v === true || v === 'true';
 
@@ -26,6 +26,9 @@ function first(p: JenkinsInputParam): InputValue {
       return d === undefined || d === null ? (p.choices?.[0] ?? '') : String(d);
     case 'password':
       return '';
+    case 'radio':
+      // No default: nothing picked, as in Jenkins' form.
+      return typeof d === 'string' ? d : '';
     default:
       return d === undefined || d === null ? '' : String(d);
   }

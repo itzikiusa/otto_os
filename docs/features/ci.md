@@ -277,12 +277,17 @@ A Pipeline paused on `input` shows as **Waiting for input** in the jobs pane
 approval dialog (`ui/src/modules/ci/jenkins/input/InputDialog.svelte`)
 shows what is being approved — the step's message, the build, the controller
 and its environment, the stage and who may answer — then the step's own
-fields: string, text, password, choice, boolean and multi-select. A step with
-a field Otto cannot fill (a file, a credentials picker, a plugin kind) offers
-**Answer in Jenkins** instead.
+fields: string, text, password, choice, boolean and multi-select, and the
+Extended Choice kinds (checkboxes, multi-select, radio buttons, single select),
+whose options Otto reads from Jenkins' own input page. A step with a field Otto
+cannot fill (a file, a credentials picker, another plugin kind, or an Extended
+Choice field drawn in a shape Otto does not recognise) offers **Answer in
+Jenkins** instead.
 
 - Proceed and Abort both ask once more and name the Jenkins user the answer
-  is sent as (the controller's user).
+  is sent as (the controller's user; its display name when Jenkins has one).
+- After the build moved on, the build page lists who answered each step and
+  when ("Approved by Ada Admin · 5m ago · Deploy to production").
 - A **production step** asks for the job's name first. A step is a production
   one when the controller is tagged `prod`, or when its message, id or stage
   name contains a word of the controller's **Production input steps** pattern

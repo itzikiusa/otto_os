@@ -91,7 +91,7 @@
     if (step && filledFor === key) saveDraft(key, step.parameters, snapshot);
   });
 
-  const who = $derived(data?.as_user ? data.as_user : 'the controller’s Jenkins user');
+  const who = $derived(data?.as_user_name || data?.as_user || 'the controller’s Jenkins user');
 
   async function answer(proceed: boolean): Promise<void> {
     if (!step || busy) return;
@@ -182,8 +182,8 @@
         {:else}
           {#each step.parameters as p (p.name)}
             {@const id = `${uid}-${p.name}`}
-            {@const grouped = p.kind === 'boolean' || p.kind === 'multi_select'}
-            <div class="field" role={grouped ? 'group' : undefined} aria-labelledby={grouped ? `${id}-l` : undefined}>
+            {@const grouped = p.kind === 'boolean' || p.kind === 'multi_select' || p.kind === 'radio'}
+            <div class="field" role={p.kind === 'radio' ? 'radiogroup' : grouped ? 'group' : undefined} aria-labelledby={grouped ? `${id}-l` : undefined}>
               <label id={`${id}-l`} for={id} class="name">{p.name}{p.description ? ` — ${p.description}` : ''}</label>
               {#if !canAnswer}
                 <span class="ro mono">{p.kind === 'password' ? '•••' : Array.isArray(p.default) ? p.default.join(', ') : String(p.default ?? '')}{p.choices?.length ? ` (${p.choices.join(' / ')})` : ''}</span>
@@ -196,6 +196,13 @@
                 {#each p.choices ?? [] as c (c)}
                   <label class="jk-irow">
                     <input type="checkbox" disabled={busy} checked={(values[p.name] as string[] | undefined)?.includes(c)} onchange={(e) => toggle(p.name, c, e.currentTarget.checked)} />
+                    <span>{c}</span>
+                  </label>
+                {/each}
+              {:else if p.kind === 'radio'}
+                {#each p.choices ?? [] as c (c)}
+                  <label class="jk-irow">
+                    <input type="radio" name={id} value={c} disabled={busy} bind:group={values[p.name]} />
                     <span>{c}</span>
                   </label>
                 {/each}
