@@ -12,7 +12,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 
 use super::session::{DapStartContext, MAX_DEBUG_OUTPUT, MAX_DEBUG_OUTPUT_BYTES};
-use super::session_inspect::BpStopKey;
+use super::session_inspect::{
+    language_family, session_root, sync_breakpoints_everywhere, BpStopKey,
+};
 use super::session_transport::evict_terminated_sessions;
 use super::start_error::classify_start_error;
 use super::wire::{DapEvent, DapMessage, DapReadItem, DapReader, DapResponse, DapWriter};
@@ -431,6 +433,12 @@ pub(super) struct SessionEntry {
     self_weak: Weak<Self>,
     pub(super) created_seq: u64,
     pub(super) owner_user_id: String,
+    /// Its project folder (`session_root`) and language family: shared
+    /// breakpoints are routed by both, against the other live sessions'.
+    pub(super) bp_root: String,
+    pub(super) bp_family: Option<&'static str>,
+    /// The manager's sessions (set on registration).
+    pub(super) peers: std::sync::OnceLock<Weak<DashMap<String, Arc<SessionEntry>>>>,
     pub(super) orig_req: RwLock<IdeStartDebugReq>,
     pub(super) orig_ctx: RwLock<DapStartContext>,
     pub(super) snapshot: RwLock<IdeDebugSessionSnapshot>,
@@ -502,6 +510,7 @@ impl SessionEntry {
             total_bytes,
             last_flushed_seq: last_seq,
         };
+        let (bp_root, bp_family) = (session_root(&req), language_family(&language));
         let initial_snap = IdeDebugSessionSnapshot {
             id,
             revision: 1,
@@ -546,6 +555,9 @@ impl SessionEntry {
             self_weak: weak.clone(),
             created_seq,
             owner_user_id,
+            bp_root,
+            bp_family,
+            peers: std::sync::OnceLock::new(),
             orig_req: RwLock::new(req),
             orig_ctx: RwLock::new(ctx),
             snapshot: RwLock::new(initial_snap),
@@ -718,6 +730,41 @@ impl SessionEntry {
         }
     }
 
+    /// This person's live sessions, this one included (only itself before
+    /// registration).
+    fn live_peers(&self) -> Vec<Arc<SessionEntry>> {
+        let Some(map) = self.peers.get().and_then(Weak::upgrade) else {
+            return self.self_weak.upgrade().into_iter().collect();
+        };
+        let all: Vec<Arc<SessionEntry>> = map.iter().map(|e| Arc::clone(e.value())).collect();
+        all.into_iter()
+            .filter(|e| e.owner_user_id == self.owner_user_id && !e.is_terminal())
+            .collect()
+    }
+
+    /// Family and project folder of each live session of this person.
+    pub(super) fn peer_roots(&self) -> Vec<(Option<&'static str>, String)> {
+        self.live_peers()
+            .iter()
+            .map(|e| (e.bp_family, e.bp_root.clone()))
+            .collect()
+    }
+
+    /// A session that starts or ends changes which files the others take:
+    /// send theirs again (unchanged files are not resent).
+    pub(super) fn resync_peers(&self) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        for peer in self.live_peers() {
+            if !std::ptr::eq(Arc::as_ptr(&peer), self) {
+                rt.spawn(async move {
+                    let _ = sync_breakpoints_everywhere(&peer).await;
+                });
+            }
+        }
+    }
+
     pub(super) fn is_terminal(&self) -> bool {
         let state = self
             .snapshot
@@ -766,6 +813,7 @@ impl SessionEntry {
             snap.scopes.clear();
             snap.inline_values.clear();
         });
+        self.resync_peers();
     }
 
     pub(super) fn fail_and_evict(
@@ -825,6 +873,7 @@ impl SessionEntry {
             snap.error_kind = kind;
             snap.error_ecosystem = ecosystem;
         });
+        self.resync_peers();
         evict_terminated_sessions(sessions);
     }
 
