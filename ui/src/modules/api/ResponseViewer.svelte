@@ -369,10 +369,10 @@
     const r = resp;
     let url = '';
     try {
-      if (r.body_id && ws.currentId) {
+      if (r.body_id && apiClient.wsId()) {
         // Truncated / non-UTF-8 body: the full bytes wait in the daemon's
         // short-lived response cache (never inlined as base64 any more).
-        url = await authedBlobUrl(`/workspaces/${ws.currentId}/api-client/responses/${encodeURIComponent(r.body_id)}/raw`);
+        url = await authedBlobUrl(`/workspaces/${apiClient.wsId()}/api-client/responses/${encodeURIComponent(r.body_id)}/raw`);
       } else {
         const blob = r.body_base64
           ? base64ToBlob(r.body_base64, r.content_type ?? '')
@@ -399,7 +399,7 @@
   const MAX_FULL_COPY_BYTES = 10 * 1024 * 1024;
   let copyingBody = $state(false);
   const canFetchFullBody = $derived(
-    !!resp && !!resp.truncated && !!resp.body_id && !!ws.currentId && resp.size_bytes <= MAX_FULL_COPY_BYTES,
+    !!resp && !!resp.truncated && !!resp.body_id && !!apiClient.wsId() && resp.size_bytes <= MAX_FULL_COPY_BYTES,
   );
   async function copyBody(full = false): Promise<void> {
     if (!resp || copyingBody) return;
@@ -408,8 +408,8 @@
     copyingBody = true;
     try {
       if (wantFull && r.truncated) {
-        if (r.body_id && ws.currentId && r.size_bytes <= MAX_FULL_COPY_BYTES) {
-          const text = await authedText(`/workspaces/${ws.currentId}/api-client/responses/${encodeURIComponent(r.body_id)}/raw`);
+        if (r.body_id && apiClient.wsId() && r.size_bytes <= MAX_FULL_COPY_BYTES) {
+          const text = await authedText(`/workspaces/${apiClient.wsId()}/api-client/responses/${encodeURIComponent(r.body_id)}/raw`);
           await copyTextOrThrow(text);
           toasts.success('Full response body copied');
           return;
@@ -507,14 +507,14 @@
   );
   async function allowPrivate(): Promise<void> {
     if (!(await confirmer.ask(
-      'API requests in this workspace will be able to reach localhost and private-network addresses (10.x, 192.168.x, …). Use this for local development servers. Cloud-metadata addresses (169.254.x) and Otto’s own port (7700) stay blocked. Everyone in the workspace is affected; you can block them again from a request’s Settings tab.',
+      'API requests will be able to reach localhost and private-network addresses (10.x, 192.168.x, …). Use this for local development servers. Cloud-metadata addresses (169.254.x) and Otto’s own port (7700) stay blocked. Everyone who shares this setting is affected; you can block them again from a request’s Settings tab.',
       { title: 'Allow private addresses?', confirmLabel: 'Allow private addresses', danger: false },
     ))) return;
     try {
       await apiClient.setAllowLocal(true);
       toasts.success('Private addresses allowed', 'Send the request again.');
     } catch (e) {
-      toasts.error('Couldn’t allow private addresses', e instanceof Error ? loadErrorText(e) : 'Only a workspace admin can change it.');
+      toasts.error('Couldn’t allow private addresses', e instanceof Error ? loadErrorText(e) : 'Only an admin can change it.');
     }
   }
 </script>
@@ -691,7 +691,7 @@
           </tbody>
         </table>
       {:else if tab === 'cookies'}
-        <p class="tab-lead">Cookies this response set. Otto keeps them in the workspace’s cookie jar and sends them on later requests to the same site.</p>
+        <p class="tab-lead">Cookies this response set. Otto keeps them in the API client’s cookie jar and sends them on later requests to the same site.</p>
         <table class="htable">
           <thead><tr><th>Name</th><th>Value</th><th>Attributes</th></tr></thead>
           <tbody>

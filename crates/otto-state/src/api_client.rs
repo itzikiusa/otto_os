@@ -6,6 +6,11 @@
 //! auth / variables / request / response) are stored as TEXT in `*_json`
 //! columns. Timestamps are RFC3339 TEXT. At most one environment per workspace
 //! is active; [`ApiClientRepo::set_active`] enforces this.
+//!
+//! The API client is app-wide: a repo [`ApiClientRepo::within`] a reach lists
+//! and looks up across every workspace in it (`workspace_id` stays the row's
+//! origin, so an older build still shows each workspace its own rows). An
+//! unscoped repo reads only the workspace a method is given.
 
 use crate::DbPool;
 use chrono::Utc;
@@ -34,6 +39,8 @@ pub fn list_requests_calls_on_this_thread() -> usize {
 #[derive(Clone)]
 pub struct ApiClientRepo {
     pool: DbPool,
+    /// The workspaces the caller reaches; `None` = only the `ws` argument.
+    reach: Option<std::sync::Arc<[Id]>>,
 }
 
 // --- inputs -----------------------------------------------------------------
@@ -185,7 +192,41 @@ fn row_to_automation(r: &sqlx::sqlite::SqliteRow) -> Result<ApiAutomation> {
 impl ApiClientRepo {
     pub fn new(pool: impl Into<DbPool>) -> Self {
         let pool: DbPool = pool.into();
-        Self { pool }
+        Self { pool, reach: None }
+    }
+
+    /// This repo with every `ws`-taking list and lookup spanning `reach`
+    /// (the workspaces the caller holds a role in) instead of one workspace.
+    pub fn within(mut self, reach: Vec<Id>) -> Self {
+        self.reach = Some(reach.into());
+        self
+    }
+
+    /// The workspaces a `ws`-taking method reads: the reach, else `ws`.
+    fn scope<'a>(&'a self, ws: &'a Id) -> &'a [Id] {
+        self.reach.as_deref().unwrap_or(std::slice::from_ref(ws))
+    }
+
+    /// Whether a row of `entity_ws` is one this repo reaches from `ws`.
+    pub fn reaches(&self, entity_ws: &Id, ws: &Id) -> bool {
+        self.scope(ws).contains(entity_ws)
+    }
+
+    /// A query of `sql` + `workspace_id IN (…)` over [`Self::scope`].
+    fn scoped_query(&self, sql: &'static str, ws: &Id) -> QueryBuilder<Sqlite> {
+        let mut qb = QueryBuilder::new(sql);
+        self.push_ws_in(&mut qb, ws);
+        qb
+    }
+
+    /// Push `workspace_id IN (…)` over [`Self::scope`], bound.
+    fn push_ws_in(&self, qb: &mut QueryBuilder<Sqlite>, ws: &Id) {
+        qb.push("workspace_id IN (");
+        let mut list = qb.separated(", ");
+        for w in self.scope(ws) {
+            list.push_bind(w);
+        }
+        qb.push(")");
     }
 
     pub fn pool(&self) -> &DbPool {
@@ -195,21 +236,21 @@ impl ApiClientRepo {
     // --- collections --------------------------------------------------------
 
     pub async fn list_collections(&self, ws: &Id) -> Result<Vec<ApiCollection>> {
-        let rows = sqlx::query(
-            "SELECT * FROM api_collections WHERE workspace_id = ? ORDER BY position, name",
-        )
-        .bind(ws)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("api collections"))?;
+        let mut qb = self.scoped_query("SELECT * FROM api_collections WHERE ", ws);
+        let rows = qb
+            .push(" ORDER BY position, name")
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("api collections"))?;
         rows.iter().map(row_to_collection).collect()
     }
 
     /// `list_collections(ws).len()` without loading or decoding a row — the
     /// next `position` on create (import creates thousands in a row).
     pub async fn count_collections(&self, ws: &Id) -> Result<i64> {
-        sqlx::query_scalar("SELECT COUNT(*) FROM api_collections WHERE workspace_id = ?")
-            .bind(ws)
+        self.scoped_query("SELECT COUNT(*) FROM api_collections WHERE ", ws)
+            .build_query_scalar()
             .fetch_one(&self.pool)
             .await
             .map_err(dberr("count api collections"))
@@ -315,6 +356,35 @@ impl ApiClientRepo {
         row_to_collection(&r)
     }
 
+    /// Move collection `id`, its sub-collections and their requests into
+    /// `ws` — it was filed under a parent of another workspace. A row and
+    /// its collection always share a workspace (data-integrity-2-05): an
+    /// older build shows each workspace only its own tree, and a workspace's
+    /// delete cascades through it.
+    pub async fn rehome_collection(&self, id: &Id, ws: &Id) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(dberr("move api collection"))?;
+        for sql in [
+            "WITH RECURSIVE t(id) AS (SELECT ? UNION SELECT c.id FROM api_collections c \
+               JOIN t ON c.parent_id = t.id) \
+             UPDATE api_requests SET workspace_id = ? WHERE collection_id IN (SELECT id FROM t)",
+            "WITH RECURSIVE t(id) AS (SELECT ? UNION SELECT c.id FROM api_collections c \
+               JOIN t ON c.parent_id = t.id) \
+             UPDATE api_collections SET workspace_id = ? WHERE id IN (SELECT id FROM t)",
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .bind(ws)
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("move api collection"))?;
+        }
+        tx.commit().await.map_err(dberr("move api collection"))
+    }
+
     pub async fn delete_collection(&self, id: &Id) -> Result<()> {
         sqlx::query("DELETE FROM api_collections WHERE id = ?")
             .bind(id)
@@ -329,22 +399,14 @@ impl ApiClientRepo {
     /// `list_requests(ws, collection_id).len()` without loading every row's
     /// headers/body — the next `position` on create.
     pub async fn count_requests(&self, ws: &Id, collection_id: Option<&Id>) -> Result<i64> {
-        match collection_id {
-            Some(cid) => sqlx::query_scalar(
-                "SELECT COUNT(*) FROM api_requests WHERE workspace_id = ? AND collection_id = ?",
-            )
-            .bind(ws)
-            .bind(cid)
-            .fetch_one(&self.pool)
-            .await,
-            None => {
-                sqlx::query_scalar("SELECT COUNT(*) FROM api_requests WHERE workspace_id = ?")
-                    .bind(ws)
-                    .fetch_one(&self.pool)
-                    .await
-            }
+        let mut qb = self.scoped_query("SELECT COUNT(*) FROM api_requests WHERE ", ws);
+        if let Some(cid) = collection_id {
+            qb.push(" AND collection_id = ").push_bind(cid);
         }
-        .map_err(dberr("count api requests"))
+        qb.build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(dberr("count api requests"))
     }
 
     pub async fn list_requests(
@@ -353,25 +415,16 @@ impl ApiClientRepo {
         collection_id: Option<&Id>,
     ) -> Result<Vec<ApiRequest>> {
         LIST_REQUESTS_CALLS.with(|c| c.set(c.get() + 1));
-        let rows = match collection_id {
-            Some(cid) => sqlx::query(
-                "SELECT * FROM api_requests
-                  WHERE workspace_id = ? AND collection_id = ?
-                  ORDER BY position, name",
-            )
-            .bind(ws)
-            .bind(cid)
+        let mut qb = self.scoped_query("SELECT * FROM api_requests WHERE ", ws);
+        if let Some(cid) = collection_id {
+            qb.push(" AND collection_id = ").push_bind(cid);
+        }
+        let rows = qb
+            .push(" ORDER BY position, name")
+            .build()
             .fetch_all(&self.pool)
             .await
-            .map_err(dberr("api requests"))?,
-            None => sqlx::query(
-                "SELECT * FROM api_requests WHERE workspace_id = ? ORDER BY position, name",
-            )
-            .bind(ws)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("api requests"))?,
-        };
+            .map_err(dberr("api requests"))?;
         rows.iter().map(row_to_request).collect()
     }
 
@@ -384,7 +437,7 @@ impl ApiClientRepo {
         ws: &Id,
         collection_id: Option<&Id>,
     ) -> Result<Vec<otto_core::api::ApiOverviewRequest>> {
-        let rows = sqlx::query(
+        let mut qb = self.scoped_query(
             "SELECT id, name, method, url, collection_id, \
                     COALESCE(CASE WHEN json_valid(auth_json) \
                                   THEN json_extract(auth_json, '$.type') END, 'none') AS auth_type, \
@@ -392,16 +445,18 @@ impl ApiClientRepo {
                     (CASE WHEN json_valid(extras_json) \
                           THEN json_type(extras_json, '$.agent') END) IS 'object' AS agent_authored, \
                     updated_at, position \
-               FROM api_requests \
-              WHERE workspace_id = ? AND (? IS NULL OR collection_id = ?) \
-              ORDER BY position, name",
-        )
-        .bind(ws)
-        .bind(collection_id)
-        .bind(collection_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("api request summaries"))?;
+               FROM api_requests WHERE ",
+            ws,
+        );
+        if let Some(cid) = collection_id {
+            qb.push(" AND collection_id = ").push_bind(cid);
+        }
+        let rows = qb
+            .push(" ORDER BY position, name")
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("api request summaries"))?;
         rows.iter()
             .map(|r| {
                 Ok(otto_core::api::ApiOverviewRequest {
@@ -484,17 +539,19 @@ impl ApiClientRepo {
     }
 
     /// Full overwrite of the mutable fields of a request (the route handler
-    /// builds the new state from the existing row + the patch body).
+    /// builds the new state from the existing row + the patch body), its
+    /// workspace included (a request moved into another workspace's collection).
     pub async fn update_request(&self, id: &Id, q: NewApiRequest) -> Result<ApiRequest> {
         let now = fmt(Utc::now());
         let r = sqlx::query(
             "UPDATE api_requests SET
-                collection_id = ?, name = ?, method = ?, url = ?, headers_json = ?,
+                workspace_id = ?, collection_id = ?, name = ?, method = ?, url = ?, headers_json = ?,
                 query_json = ?, body_mode = ?, body = ?, auth_json = ?, ssh_connection_id = ?,
                 extras_json = ?, updated_at = ?
              WHERE id = ?
              RETURNING *",
         )
+        .bind(&q.workspace_id)
         .bind(&q.collection_id)
         .bind(&q.name)
         .bind(&q.method)
@@ -526,13 +583,25 @@ impl ApiClientRepo {
     // --- environments -------------------------------------------------------
 
     pub async fn list_environments(&self, ws: &Id) -> Result<Vec<ApiEnvironment>> {
-        let rows =
-            sqlx::query("SELECT * FROM api_environments WHERE workspace_id = ? ORDER BY name")
-                .bind(ws)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("api environments"))?;
-        rows.iter().map(row_to_environment).collect()
+        let mut qb = self.scoped_query("SELECT * FROM api_environments WHERE ", ws);
+        let rows = qb
+            .push(" ORDER BY name, id")
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("api environments"))?;
+        let mut envs = rows
+            .iter()
+            .map(row_to_environment)
+            .collect::<Result<Vec<_>>>()?;
+        // Each workspace kept its own active environment; across a reach the
+        // first by name is THE active one (as [`Self::active_environment`]).
+        let mut seen = false;
+        for env in &mut envs {
+            env.is_active = env.is_active && !seen;
+            seen |= env.is_active;
+        }
+        Ok(envs)
     }
 
     pub async fn get_environment(&self, id: &Id) -> Result<ApiEnvironment> {
@@ -544,15 +613,15 @@ impl ApiClientRepo {
         row_to_environment(&r)
     }
 
-    /// The workspace's active environment, if any.
+    /// The active environment, if any (the first by name across a reach).
     pub async fn active_environment(&self, ws: &Id) -> Result<Option<ApiEnvironment>> {
-        let row = sqlx::query(
-            "SELECT * FROM api_environments WHERE workspace_id = ? AND is_active = 1 LIMIT 1",
-        )
-        .bind(ws)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(dberr("active api environment"))?;
+        let mut qb = self.scoped_query("SELECT * FROM api_environments WHERE ", ws);
+        let row = qb
+            .push(" AND is_active = 1 ORDER BY name, id LIMIT 1")
+            .build()
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(dberr("active api environment"))?;
         match row {
             Some(r) => Ok(Some(row_to_environment(&r)?)),
             None => Ok(None),
@@ -622,22 +691,23 @@ impl ApiClientRepo {
         Ok(())
     }
 
-    /// Mark `id` the workspace's single active environment, deactivating any
-    /// others. `id` must belong to `ws`.
+    /// Mark `id` the single active environment of `ws` (of the whole reach
+    /// when scoped), deactivating any others. `id` must be in that scope.
     pub async fn set_active(&self, ws: &Id, id: &Id) -> Result<ApiEnvironment> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(dberr("activate api environment"))?;
-        sqlx::query("UPDATE api_environments SET is_active = 0 WHERE workspace_id = ?")
-            .bind(ws)
+        self.scoped_query("UPDATE api_environments SET is_active = 0 WHERE ", ws)
+            .build()
             .execute(&mut *tx)
             .await
             .map_err(dberr("deactivate api environments"))?;
-        sqlx::query("UPDATE api_environments SET is_active = 1 WHERE id = ? AND workspace_id = ?")
-            .bind(id)
-            .bind(ws)
+        let mut qb = QueryBuilder::new("UPDATE api_environments SET is_active = 1 WHERE id = ");
+        qb.push_bind(id).push(" AND ");
+        self.push_ws_in(&mut qb, ws);
+        qb.build()
             .execute(&mut *tx)
             .await
             .map_err(dberr("activate api environment"))?;
@@ -650,13 +720,13 @@ impl ApiClientRepo {
     // --- automations --------------------------------------------------------
 
     pub async fn list_automations(&self, ws: &Id) -> Result<Vec<ApiAutomation>> {
-        let rows = sqlx::query(
-            "SELECT * FROM api_automations WHERE workspace_id = ? ORDER BY created_at, name",
-        )
-        .bind(ws)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("api automations"))?;
+        let mut qb = self.scoped_query("SELECT * FROM api_automations WHERE ", ws);
+        let rows = qb
+            .push(" ORDER BY created_at, name")
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("api automations"))?;
         rows.iter().map(row_to_automation).collect()
     }
 
@@ -755,8 +825,8 @@ impl ApiClientRepo {
         ws: &Id,
         f: &ApiHistoryQuery,
     ) -> Result<Vec<ApiHistoryEntry>> {
-        let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM api_history WHERE workspace_id = ");
-        qb.push_bind(ws);
+        let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM api_history WHERE ");
+        self.push_ws_in(&mut qb, ws);
         if let Some(q) = &f.q {
             // Escape the LIKE metacharacters so `a_b` matches `a_b`, not `a-b`.
             let pattern = format!(
@@ -803,16 +873,15 @@ impl ApiClientRepo {
     /// unsubstituted; the caller applies its variables.
     pub async fn known_host_urls(&self, ws: &Id) -> Result<(Vec<String>, Vec<String>)> {
         let history_fut = async {
-            sqlx::query_scalar(
-                "SELECT DISTINCT url FROM ( \
-                   SELECT url FROM api_history \
-                    WHERE workspace_id = ? AND source_kind = 'human' \
-                    ORDER BY executed_at DESC, id DESC LIMIT 500)",
-            )
-            .bind(ws)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("api history urls"))
+            let mut qb = self.scoped_query(
+                "SELECT DISTINCT url FROM (SELECT url FROM api_history WHERE ",
+                ws,
+            );
+            qb.push(" AND source_kind = 'human' ORDER BY executed_at DESC, id DESC LIMIT 500)")
+                .build_query_scalar()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("api history urls"))
         };
         tokio::try_join!(self.request_host_urls(ws), history_fut)
     }
@@ -823,8 +892,8 @@ impl ApiClientRepo {
         ws: &Id,
         f: &ApiHistoryQuery,
     ) -> Result<Vec<ApiHistorySummary>> {
-        let mut qb = QueryBuilder::<Sqlite>::new("SELECT id,workspace_id,method,url,status,duration_ms,executed_at,request_id,CAST(source_kind AS TEXT) AS source_kind,source_session_id,source_via FROM api_history WHERE workspace_id = ");
-        qb.push_bind(ws);
+        let mut qb = QueryBuilder::<Sqlite>::new("SELECT id,workspace_id,method,url,status,duration_ms,executed_at,request_id,CAST(source_kind AS TEXT) AS source_kind,source_session_id,source_via FROM api_history WHERE ");
+        self.push_ws_in(&mut qb, ws);
         if let Some(q) = &f.q {
             // Escape the LIKE metacharacters so `a_b` matches `a_b`, not `a-b`.
             let pattern = format!(
@@ -927,12 +996,12 @@ impl ApiClientRepo {
     /// secret ↔ host binding (perf F3: it loaded every saved request in full,
     /// bodies, scripts and docs included, to read one column).
     pub async fn request_host_urls(&self, ws: &Id) -> Result<Vec<String>> {
-        sqlx::query_scalar(
-            "SELECT url FROM api_requests WHERE workspace_id = ? \
-               AND (CASE WHEN json_valid(extras_json) \
-                         THEN json_type(extras_json, '$.agent') END) IS NOT 'object'",
+        let mut qb = self.scoped_query("SELECT url FROM api_requests WHERE ", ws);
+        qb.push(
+            " AND (CASE WHEN json_valid(extras_json) \
+                   THEN json_type(extras_json, '$.agent') END) IS NOT 'object'",
         )
-        .bind(ws)
+        .build_query_scalar()
         .fetch_all(&self.pool)
         .await
         .map_err(dberr("api request urls"))
@@ -1069,8 +1138,8 @@ impl ApiClientRepo {
     }
 
     pub async fn clear_history(&self, ws: &Id) -> Result<()> {
-        sqlx::query("DELETE FROM api_history WHERE workspace_id = ?")
-            .bind(ws)
+        self.scoped_query("DELETE FROM api_history WHERE ", ws)
+            .build()
             .execute(&self.pool)
             .await
             .map_err(dberr("clear api history"))?;

@@ -5,7 +5,7 @@ Otto ships a "Postman"-style HTTP workbench inside the desktop app: organize
 variables**, fire them off through the daemon, and read a rich **response**
 viewer (status, timing, size, headers, body, trace). It also runs **automations**
 (saved requests chained with assertions + variable extraction), captures
-**history** and a per-workspace **cookie jar**, and speaks **GraphQL, Server-Sent
+**history** and a **cookie jar**, and speaks **GraphQL, Server-Sent
 Events, WebSocket, and unary/server-streaming gRPC** in addition to plain HTTP.
 
 > This document describes the **in-app REST workbench** — the thing you use to
@@ -29,7 +29,7 @@ under [Capabilities & limitations](#10-capabilities--limitations) and
 | **What it is** | A collaborative REST/GraphQL/gRPC/streaming client embedded in Otto. |
 | **Where requests run** | Inside `ottod` (the daemon), via a shared `reqwest` client — *not* the webview. |
 | **Persistence** | Workspace-scoped SQLite (collections, requests, environments, history, automations). |
-| **Scoping & auth** | All data is per-workspace. Reads need workspace **Viewer**; mutations + execution need **Editor**. |
+| **Scoping & auth** | App-wide: lists cover every workspace you can reach. Reads need workspace **Viewer**; mutations + execution need **Editor** (a change: Editor in the row's own workspace). |
 | **Guarded by default** | SSRF guard blocks loopback, private, link-local (incl. `169.254.169.254`), CGNAT, etc. Two sanctioned ways through: an SSH-tunnelled request (the bastion resolves + dials, so the local check is skipped — except that cloud-metadata literals and names such as `metadata.google.internal` are still refused, before the send and per redirect hop) and the per-workspace **"Private addresses: allowed"** toggle in the request toolbar (admin-only, and a person's credential only — an agent gets 403 turning it on; `settings.api_client.allow_local`) for localhost/private dev servers. With the toggle on, cloud-metadata / link-local addresses (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `100.100.100.200`, `192.0.0.192`, in any IPv6-embedded form) and Otto's own daemon port (7700, `$OTTO_PORT`; any hostname on that port, and any non-public address on it) **stay blocked** — at the pre-flight check, at connect time and on every redirect hop, for REST, gRPC, WebSocket and the OAuth token exchange alike. All other daemon egress keeps the full guard. |
 | **Secrets** | Keychain-backed: secret auth members + secret environment variables live in the macOS **Keychain**; the DB stores opaque `$secret` markers (lazy-migrated on save, or in one pass via **Secure secrets**). History snapshots redact them to `***`. |
 
@@ -37,15 +37,37 @@ under [Capabilities & limitations](#10-capabilities--limitations) and
 
 ## 2. Overview & where it lives
 
-The API client is a workspace feature. Pick a workspace first; an empty/no
-workspace selection shows nothing to load.
+The API client is **app-wide**: it shows your collections, requests,
+environments, history and automations from every workspace you can reach
+(Viewer to read, Editor to send and change; root reaches all), whichever
+workspace is active. Switching the active workspace reloads and resets nothing.
+
+- **Home workspace.** The UI names one workspace in every call: the one active
+  when this device first opened the API client (`otto_api_home_v1`; the active
+  one again if it is removed). New top-level collections and requests are filed
+  there; a request or folder created inside a collection is filed in that
+  collection's workspace. The home's `settings.api_client` switches (private
+  addresses, history retention, runs kept) are the ones the page shows and
+  sends with, and the cookie jar is the home's.
+- **Origin.** Every row keeps the workspace it came from (`workspace_id`): an
+  older build still shows each workspace its own items, and changing or
+  deleting a row needs Editor there. Moving a collection into a folder of
+  another workspace moves its subtree with it.
+- **Name collisions.** Two rows with the same name from different workspaces
+  both stay; the collections tree and the environment picker show the origin
+  workspace as a small label next to such names only.
+- **One active environment** app-wide: activating one deactivates the rest.
+- **Upgrading.** The first open merges what this device kept per workspace —
+  open tabs (`otto_api_tabs_v1:<workspace>`) and folded folders
+  (`otto_api_col_collapsed:<workspace>`) — into the home's slots; the old slots
+  are left for a rollback.
 
 | Surface | File | What you get |
 |---|---|---|
 | **Full page** | `ui/src/modules/api/ApiPage.svelte` | Page header with the **environment switcher**, **Import…**, **Sync with Git…** and **New request**; a left pane that *lists* (Collections · Automations · History); a main area that *edits* — request tabs with the request editor over the response, or the **Environments** editor, or an **automation** editor. |
 | **Right-side panel** | `ui/src/modules/api/ApiPanel.svelte` | A compact version: a "Load…" dropdown (saved requests + recent history), the same editor (compact), a foldable environment section, and the response viewer. Reuses the same store, so the page and panel edit the *same* draft. |
 
-A workspace with nothing in it (no saved requests, collections, history or
+An API client with nothing in it (no saved requests, collections, history or
 edited tab) opens on a **"Create your first request"** state with *New
 request*, *Import from curl, Postman or OpenAPI…* and *Try an example request*.
 On a phone the list and the editor are two screens (a back button in the
@@ -77,11 +99,10 @@ Main area (full page):
   first out) — they are not persisted with the tabs.
   Open tabs **persist across app restarts**: the full drafts (method, URL,
   headers, query, body, auth, scripts, settings) + the active index are saved
-  per-workspace in the browser's localStorage (`otto_api_tabs_v1:<workspace>`,
+  in the browser's localStorage under the home workspace (`otto_api_tabs_v1:<home>`,
   debounced, flushed on page hide) and restored by `loadAll()` — so reopening
   Otto brings back the calls you had open, not only History. Device-local:
-  tabs don't roam to other machines; two windows on the same workspace are
-  last-write-wins.
+  tabs don't roam to other machines; two windows are last-write-wins.
 - **Builder pane** — `RequestBuilder.svelte`.
 - **Response pane** — `ResponseViewer.svelte`.
 
@@ -95,9 +116,9 @@ Left pane (a three-way segmented control that never wraps):
 Environments are edited in `EnvironmentsView.svelte` (main area);
 `EnvSelector.svelte` is the compact panel's picker.
 
-Everything for the current workspace is loaded together (collections, requests,
-environments, history) plus automations when the page mounts or the workspace
-changes (`apiClient.loadAll()` + `loadAutomations()`). Re-entering the page
+Everything is loaded together (collections, requests, environments, history —
+from every reachable workspace) plus automations when the page mounts
+(`apiClient.loadAll()` + `loadAutomations()`); a workspace switch does not reload. Re-entering the page
 within 60 s of a successful load reuses it (no refetch) — your own edits update
 the store directly and history arrives live; a failed load always refetches on
 Retry. The tree, search, pickers and ⌘K load the scalar `GET …/requests/summaries`
@@ -371,8 +392,8 @@ Saved gRPC requests retain `.proto` text and the selected method in `extras.grpc
 ## 5. Environments & variables
 
 `EnvironmentsView.svelte` (main area; `EnvSelector.svelte` in the compact
-panel). Environments are named bags of string key/value variables, scoped to
-the workspace. Exactly one can be **active** at a time.
+panel). Environments are named bags of string key/value variables, listed from
+every reachable workspace. Exactly one can be **active** at a time, app-wide.
 
 - **Switch** — the header's **Environment ▾** menu (always visible) or **Make
   active** in the editor (`POST …/environments/{id}/activate`).
@@ -404,7 +425,7 @@ query values, header values, body, and auth fields. Resolution order:
 3. **Active (or explicitly selected) environment** variables.
 4. Unknown placeholders are **left intact** (e.g. `{{missing}}` stays literally).
 
-Runtime variables are an in-memory map per workspace in the UI store; scripts read/write
+Runtime variables are an in-memory map in the UI store; scripts read/write
 them via `pm.*`, and automation **extracts** write into the run's chained map.
 
 ---

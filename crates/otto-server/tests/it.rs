@@ -24,6 +24,8 @@ mod admin_sessions;
 mod agent_run_recovery;
 #[path = "argocd_governed.rs"]
 mod argocd_governed;
+#[path = "api_client_global.rs"]
+mod api_client_global;
 #[path = "auth_security.rs"]
 mod auth_security;
 #[path = "canvas_refs_api.rs"]

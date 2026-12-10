@@ -9,7 +9,8 @@ pub async fn list_environments(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<ApiEnvironment>>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
-    Ok(Json(repo(&ctx).list_environments(&wid).await?))
+    let repo = scoped(&ctx, &user, WorkspaceRole::Viewer).await?;
+    Ok(Json(repo.list_environments(&wid).await?))
 }
 
 /// `POST /workspaces/{wid}/api-client/environments`
@@ -56,7 +57,7 @@ pub async fn update_environment(
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
     let repo = repo(&ctx);
     let existing = repo.get_environment(&id).await?;
-    ensure_in_workspace(&existing.workspace_id, &wid)?;
+    require_ws_role(&ctx, &user, &existing.workspace_id, WorkspaceRole::Editor).await?;
     // Omitted `secret_keys` keeps the stored set (a PATCH that leaves it out
     // must not silently delete every Keychain secret).
     let secret_keys: Vec<String> = req
@@ -77,7 +78,7 @@ pub async fn update_environment(
     let env = repo
         .update_environment(&id, Some(req.name.trim()), Some(&vars), Some(&secret_keys))
         .await?;
-    notify_changed(&ctx, &wid, "environment", Some(&id), false);
+    notify_changed(&ctx, &env.workspace_id, "environment", Some(&id), false);
     Ok(Json(env))
 }
 
@@ -124,11 +125,12 @@ pub async fn delete_environment(
 ) -> ApiResult<StatusCode> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
     let repo = repo(&ctx);
-    ensure_in_workspace(&repo.get_environment(&id).await?.workspace_id, &wid)?;
+    let ws = repo.get_environment(&id).await?.workspace_id;
+    require_ws_role(&ctx, &user, &ws, WorkspaceRole::Editor).await?;
     repo.delete_environment(&id).await?;
     // Best-effort: drop the environment's Keychain blob with it.
     let _ = otto_core::secrets::delete_async(&ctx.secrets, &api_secrets::env_ref(&id)).await;
-    notify_changed(&ctx, &wid, "environment", Some(&id), true);
+    notify_changed(&ctx, &ws, "environment", Some(&id), true);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -139,10 +141,12 @@ pub async fn activate_environment(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<ApiEnvironment>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
-    let repo = repo(&ctx);
-    ensure_in_workspace(&repo.get_environment(&id).await?.workspace_id, &wid)?;
+    // One active environment across everything the caller edits.
+    let repo = scoped(&ctx, &user, WorkspaceRole::Editor).await?;
+    let ws = repo.get_environment(&id).await?.workspace_id;
+    require_ws_role(&ctx, &user, &ws, WorkspaceRole::Editor).await?;
     let env = repo.set_active(&wid, &id).await?;
-    notify_changed(&ctx, &wid, "environment", Some(&id), false);
+    notify_changed(&ctx, &ws, "environment", Some(&id), false);
     Ok(Json(env))
 }
 

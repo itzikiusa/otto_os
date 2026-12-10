@@ -87,8 +87,7 @@ pub async fn run_step(
     // Honour the saved request's SSH tunnel choice, if any. Keep the leased
     // tunnel alive across `build_and_send_with`.
     let proxy =
-        match resolve_socks_proxy_leased(ctx, wid, request.ssh_connection_id.as_ref(), actor).await
-        {
+        match resolve_socks_proxy_leased(ctx, request.ssh_connection_id.as_ref(), actor).await {
             Ok(p) => p,
             Err(msg) => {
                 return not_sent(request_id, request.name, msg);
@@ -453,8 +452,8 @@ pub async fn load_step_request(
         .get_request(&request_id.to_string())
         .await
         .map_err(|_| format!("request '{request_id}' not found"))?;
-    if &request.workspace_id != wid {
-        return Err(format!("request '{request_id}' not in this workspace"));
+    if !repo.reaches(&request.workspace_id, wid) {
+        return Err(format!("request '{request_id}' not in your API client"));
     }
     Ok(request)
 }

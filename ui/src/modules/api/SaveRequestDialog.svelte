@@ -6,7 +6,6 @@
   import { onDestroy } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
   import { collectionPaths } from '../../lib/api/apiVars';
   import type { Id } from '../../lib/api/types';
 
@@ -44,9 +43,9 @@
     if (!valid || busy) return;
     busy = true;
     error = '';
-    const workspaceId = ws.currentId;
+    const workspaceId = apiClient.wsId();
     const tabId = apiClient.draft?.tabId;
-    const current = () => alive && ws.currentId === workspaceId && apiClient.draft?.tabId === tabId;
+    const current = () => alive && apiClient.wsId() === workspaceId && apiClient.draft?.tabId === tabId;
     try {
       let collectionId: Id | null = target === '' ? null : target;
       if (target === NEW) {
@@ -82,7 +81,7 @@
       {#if target === NEW}
         <input dir="auto" class="input new-col" bind:value={newCollection} placeholder="Payments API" aria-label="New collection name" />
       {/if}
-      <span class="hint">Collections group requests by API or feature. Everyone in this workspace can see saved requests; stored credentials go to the macOS Keychain.</span>
+      <span class="hint">Collections group requests by API or feature. Members of the workspace it’s filed in can see a saved request; stored credentials go to the macOS Keychain.</span>
     </div>
     {#if error}<p class="err" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
     <button type="submit" hidden aria-hidden="true" tabindex="-1"></button>

@@ -26,7 +26,7 @@ pub async fn resolve_environment(
         Some(eid) if eid == NO_ENVIRONMENT_ID => None,
         Some(eid) => {
             let env = repo.get_environment(eid).await?;
-            ensure_in_workspace(&env.workspace_id, wid)?;
+            ensure_in_workspace(repo, &env.workspace_id, wid)?;
             Some(env)
         }
         None => repo.active_environment(wid).await?,
@@ -82,8 +82,8 @@ pub async fn resolve_exec_auth(
             .get_request(&rid.to_string())
             .await
             .map_err(|_| "auth references a secret for an unknown request".to_string())?;
-        if &request.workspace_id != wid {
-            return Err("auth references a secret outside this workspace".to_string());
+        if !repo.reaches(&request.workspace_id, wid) {
+            return Err("auth references a secret outside your API client".to_string());
         }
         allowed.push(rid.to_string());
     }

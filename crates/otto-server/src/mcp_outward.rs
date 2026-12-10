@@ -817,7 +817,13 @@ impl governance::Stages for OttoStages<'_> {
                         let rid = self.arguments.get("request_id").and_then(Value::as_str);
                         let detail = match (self.short, self.ws, rid) {
                             ("api_execute", Some(ws), Some(rid)) => {
-                                let repo = otto_state::ApiClientRepo::new(ctx.pool.clone());
+                                // Any workspace's request the caller reaches.
+                                let repo =
+                                    otto_apiclient::engine::ApiClientCtx::repo_for(ctx, user_id)
+                                        .await
+                                        .unwrap_or_else(|_| {
+                                            otto_state::ApiClientRepo::new(ctx.pool.clone())
+                                        });
                                 let env =
                                     self.arguments.get("environment_id").and_then(Value::as_str);
                                 let (ws, rid, env) =

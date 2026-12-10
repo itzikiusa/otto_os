@@ -33,7 +33,8 @@ pub async fn list_history_summaries(
 ) -> ApiResult<Json<Vec<ApiHistorySummary>>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
     Ok(Json(
-        repo(&ctx)
+        scoped(&ctx, &user, WorkspaceRole::Viewer)
+            .await?
             .list_history_summaries(&wid, &history_query(filter))
             .await?,
     ))
@@ -48,7 +49,8 @@ pub async fn list_history(
 ) -> ApiResult<Json<Vec<ApiHistoryEntry>>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
     Ok(Json(
-        repo(&ctx)
+        scoped(&ctx, &user, WorkspaceRole::Viewer)
+            .await?
             .list_history_filtered(&wid, &history_query(filter))
             .await?,
     ))
@@ -62,7 +64,7 @@ pub async fn get_history(
 ) -> ApiResult<Json<ApiHistoryEntry>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
     let entry = repo(&ctx).get_history(&id).await?;
-    ensure_in_workspace(&entry.workspace_id, &wid)?;
+    require_ws_role(&ctx, &user, &entry.workspace_id, WorkspaceRole::Viewer).await?;
     Ok(Json(entry))
 }
 
@@ -73,8 +75,11 @@ pub async fn clear_history(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<StatusCode> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
-    repo(&ctx).clear_history(&wid).await?;
-    invalidate_storage_gauge(&wid);
+    let reach = reach(&ctx, &user, WorkspaceRole::Editor).await?;
+    repo(&ctx).within(reach.clone()).clear_history(&wid).await?;
+    for ws in &reach {
+        invalidate_storage_gauge(ws);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

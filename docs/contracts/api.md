@@ -3288,19 +3288,38 @@ computes it) — they always get `summary.md`.
 A full in-app HTTP/gRPC client. All routes are workspace-scoped (`/workspaces/{wid}/...`);
 reads = `ws viewer`, mutations/execution = `ws editor`.
 
+**App-wide.** The API client is one per person, not one per workspace: every
+list and lookup (collections, requests, summaries, overview, environments,
+history, automations, automation runs, the ⌘K `api_request` search, secret
+markers and auth references while sending) covers the rows of EVERY workspace
+in which the caller holds the route's role (`ws viewer` to read, `ws editor`
+to send or change) — whichever `{wid}` the path names. Root reaches every
+workspace. Rows keep `workspace_id` as their **origin** (no migration; an older
+build still shows each workspace its own rows). Changing or deleting a row
+needs `ws editor` in the row's own workspace (403 otherwise); a row out of reach
+is 404/403 as before. A new request/folder is filed in its collection's
+workspace (403 without `ws editor` there); a top-level one in `{wid}`. Moving a
+collection under a folder of another workspace re-homes its whole subtree
+(folders + requests). One environment is active app-wide (activating one
+deactivates the others in reach). Still per `{wid}`: the `settings.api_client`
+switches (private addresses, history retention, runs kept), history pruning and
+the storage gauge, the in-memory cookie jar and response cache, and the
+`api_client_changed` / `api_history_appended` events (sent to the row's
+workspace). Clear history clears across the caller's editor reach.
+
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
 | GET /workspaces/{wid}/api-client/overview?q=&collection_id=&kind=all\|requests\|environments\|automations | ws viewer | — | `ApiOverview` — compact collections, saved requests, masked environments, and automation step counts |
 | GET /workspaces/{wid}/api-client/collections | ws viewer | — | `Collection[]` |
-| POST /workspaces/{wid}/api-client/collections | ws editor | `UpsertApiCollectionReq` | `ApiCollection`. 400 when `parent_id` is not a collection of this workspace |
-| PATCH /workspaces/{wid}/api-client/collections/{id} | ws editor | `UpsertApiCollectionReq` | `ApiCollection`. When `parent_id` changes: 400 if it is not a collection of this workspace, is the collection itself, or is one of its descendants (a cycle); an unchanged `parent_id` is not re-checked |
+| POST /workspaces/{wid}/api-client/collections | ws editor | `UpsertApiCollectionReq` | `ApiCollection`. 400 when `parent_id` does not exist; 403 without `ws editor` in the parent's workspace (the new folder is filed there) |
+| PATCH /workspaces/{wid}/api-client/collections/{id} | ws editor | `UpsertApiCollectionReq` | `ApiCollection`. When `parent_id` changes: 400 if it does not exist (403 without `ws editor` in its workspace), is the collection itself, or is one of its descendants (a cycle); an unchanged `parent_id` is not re-checked |
 | DELETE /workspaces/{wid}/api-client/collections/{id} | ws editor | — | 204 |
 | GET /workspaces/{wid}/api-client/collections/{id}/openapi | ws viewer | — | export the collection as OpenAPI |
 | GET /workspaces/{wid}/api-client/requests | ws viewer | — | `Request[]` |
 | GET /workspaces/{wid}/api-client/requests/summaries?collection_id= | ws viewer | — | `ApiOverviewRequest[]` (`{id, name, method, url, collection_id, auth_type, has_ssh, agent_authored, updated_at, position}`), same order as `/requests`; `position` is the row's sort position in its collection, so the UI tree builds from this projection alone and fetches `GET …/requests/{id}` only when a request is opened — a scalar projection: never the body, headers, query, auth values, scripts, docs or multipart files. `/overview` reads it too |
-| POST /workspaces/{wid}/api-client/requests | ws editor | `UpsertApiRequestReq` | `ApiRequest`. 400 when `collection_id` is not a collection of this workspace |
+| POST /workspaces/{wid}/api-client/requests | ws editor | `UpsertApiRequestReq` | `ApiRequest`. 400 when `collection_id` does not exist; 403 without `ws editor` in that collection's workspace (the request is filed there) |
 | GET /workspaces/{wid}/api-client/requests/{id}?shape=full\|agent | ws viewer | — | Request. `full` is the unchanged default; `agent` masks auth/header/query secrets and caps the body at 64 KiB |
-| PATCH /workspaces/{wid}/api-client/requests/{id} | ws editor | `UpsertApiRequestReq` | `ApiRequest`. A changed `collection_id` that is not a collection of this workspace is 400. Create/Update carry the persisted extras: `pre_request_script?`, `post_response_script?`, `settings?` (`{timeout_ms?, follow_redirects?, tls_verify?}`), `docs?`, `graphql_variables?` |
+| PATCH /workspaces/{wid}/api-client/requests/{id} | ws editor | `UpsertApiRequestReq` | `ApiRequest`. A changed `collection_id` that does not exist is 400 (403 without `ws editor` in its workspace; the request moves to that workspace). Create/Update carry the persisted extras: `pre_request_script?`, `post_response_script?`, `settings?` (`{timeout_ms?, follow_redirects?, tls_verify?}`), `docs?`, `graphql_variables?` |
 | POST /workspaces/{wid}/api-client/requests/{id}/execute | ws editor | `RunSavedRequestReq` | `RunSavedRequestResp`. GraphQL variables must be blank/absent or a JSON object; malformed/non-object JSON returns 400 before scripts or sending. 400: `vars override '<k>' must not contain '{{' (no nested substitution)`. 409: `needs_confirm=method: <METHOD> '<name>' → <url> is not a safe method; re-send with confirm:true` or `needs_confirm=new_host: host '<host>' is not used by any human-authored request or run in this workspace; re-send with confirm_new_host:true`, or the **Secret host binding** 409 (`needs_confirm=new_host: a stored secret would be sent to host '<host>' …`) when — after `vars` overrides and the pre-request script — a stored secret would leave its bound host (agents can never confirm that one). Network/send failure is 502 and still writes history |
 | DELETE /workspaces/{wid}/api-client/requests/{id} | ws editor | — | 204 |
 | GET /workspaces/{wid}/api-client/environments | ws viewer | — | `Environment[]` |
@@ -3309,7 +3328,7 @@ reads = `ws viewer`, mutations/execution = `ws editor`.
 | DELETE /workspaces/{wid}/api-client/environments/{id} | ws editor, person only (403 for an agent credential) | — | 204 |
 | POST /workspaces/{wid}/api-client/environments/{id}/activate | ws editor | — | set the active environment (an agent may) |
 | GET /workspaces/{wid}/api-client/history?limit=&q=&status=&request_id=&source=agent\|human | ws viewer | — | filtered request history; `source=human` includes legacy rows with no source field |
-| GET /workspaces/{wid}/api-client/history/{id} | ws viewer | — | one history entry; cross-workspace ids return 404 |
+| GET /workspaces/{wid}/api-client/history/{id} | ws viewer | — | one history entry; 404 when it does not exist, 403 when its workspace is out of reach |
 | DELETE /workspaces/{wid}/api-client/history | ws editor | — | clear history |
 | POST /workspaces/{wid}/api-client/execute | ws editor | `ExecuteApiReq` | execute an HTTP request. 409 `needs_confirm=new_host: a stored secret would be sent to host '<host>', which it is not bound to; …` when a `$secret` marker or Keychain env variable would leave its bound host (see **Secret host binding**) — a person re-sends with `confirm_new_host:true`; agent callers can never confirm. For an agent caller the returned response is also secret-scrubbed (like history) and carries no raw bytes (`body_base64` empty, no `body_id`). `debug_session_id` (an agent's IDE debug request the person confirmed, `otto.ui_ide_debug_request`): the id of a LIVE IDE debug session the caller may drive (else 400 `no live debug session`); the URL must be http(s) to loopback (`localhost`, 127.0.0.0/8, `[::1]`) with no `ssh_connection_id` (else 400); redirects are never followed; a person's credential then reaches it for this call without `settings.api_client.allow_local` (an agent credential never does); the send counts as an agent's (no new-host confirm, scrubbed response, history source `{kind: agent, via: ide_debug, debug_session_id}`) |
 | GET /workspaces/{wid}/api-client/responses/{id}/raw | ws editor | — | the full bytes (`{id}` = `ApiResponse.body_id`) of a recent `execute` response whose `body_id` was set (truncated or non-UTF-8 body), `Content-Type` = the upstream one, `Content-Disposition: attachment`. Held in a daemon-memory cache for 10 min, ≤ 128 MiB total (oldest evicted first), served only to the user + workspace that executed it; 404 once gone |
