@@ -1,0 +1,158 @@
+import { test, expect } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
+import { apiCtx, tempDir } from './seed';
+
+// Security Review › Set up review, driven through the form the way a person
+// does it, on a REAL isolated daemon: a Production target (https, the rate
+// field disabled, the repository picked with Browse…, no excludes) is added;
+// a repository outside the workspace is refused INLINE; an account is added;
+// the half-filled wizard survives closing; the strip counts the target and
+// its Launch opens Confirm. The production host is never resolved or
+// contacted. A second, local target on an in-test 127.0.0.1 server is then
+// confirmed and the review starts on the fake Claude.
+
+test('Security Review set-up: Production target from the form, inline errors, account, kept state, Confirm and start', async ({ page }) => {
+  test.setTimeout(180_000);
+  const mock = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+    res.end('{"ok":true}');
+  });
+  await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `http://127.0.0.1:${(mock.address() as AddressInfo).port}`;
+  const { ctx, base } = await apiCtx();
+  let runId = '';
+  try {
+    const root = tempDir('otto-e2e-secsetup-');
+    mkdirSync(join(root, 'shop'));
+    writeFileSync(join(root, 'shop', 'server.js'), "router.get('/api/orders', list);\n");
+    const git = (...args: string[]) => execFileSync('git', ['-C', root, '-c', 'user.name=e2e', '-c', 'user.email=e2e@example.test', ...args]);
+    git('init', '-q');
+    git('add', '-A');
+    git('commit', '-qm', 'shop');
+    const outside = tempDir('otto-e2e-outside-');
+    const r = await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Security set-up', root_path: root } });
+    expect(r.ok(), await r.text()).toBe(true);
+    const workspaceId = (await r.json()).id as string;
+
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    const starts: string[] = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && /\/thread-flows\/start$/.test(req.url())) starts.push(req.url());
+    });
+    await page.addInitScript((id) => {
+      localStorage.setItem('otto_workspace', id);
+      localStorage.setItem('otto_firstrun_dismissed', '1');
+    }, workspaceId);
+    await page.goto('/#/threads/new');
+    await expect(page.getByTestId('new-thread-stage')).toBeVisible({ timeout: 45_000 });
+    await page.getByTestId('new-thread-input').fill('/security Review the shop service\nOTTO_FAKE: reply {"declined":{"reason":"not in this test"}}');
+    const summary = page.getByTestId('flow-security-summary');
+    await expect(summary).toHaveText('Static source review: no live targets');
+    await page.getByTestId('flow-security-open').click();
+    const wizard = page.getByTestId('security-review-setup');
+    await expect(wizard).toBeVisible({ timeout: 20_000 });
+    await page.getByTestId('srs-next').click();
+
+    // 2. Targets: the report's inputs.
+    await wizard.getByRole('button', { name: 'Add target' }).click();
+    const form = wizard.getByTestId('srs-target-form');
+    await form.getByLabel('Name').fill('shop');
+    await form.getByLabel('Base URL').fill('https://staging.example.com');
+    await form.getByLabel('Environment').selectOption('production');
+    await expect(form.getByLabel('Requests per second')).toBeDisabled();
+    await expect(form.getByLabel('Requests per second')).toHaveValue('1');
+    await expect(form.getByTestId('srs-production-rule')).toContainText('1 req/s');
+    // Browse… opens in the workspace folder; pick the service's folder.
+    await form.getByRole('button', { name: 'Browse…' }).click();
+    const picker = page.getByRole('dialog', { name: 'Choose folder' });
+    await picker.getByRole('button', { name: 'shop' }).first().click();
+    await expect(picker.locator('nav[aria-label="Folder path"]')).toHaveAttribute('data-path', /shop$/);
+    await picker.getByRole('button', { name: 'Use this folder' }).click();
+    await expect(picker).toHaveCount(0);
+    await expect(form.getByLabel('Repository folder')).toHaveValue(/shop$/);
+    await form.getByLabel('Never request (one glob per line)').fill('');
+    await form.getByTestId('srs-target-save').click();
+    const shopRow = wizard.locator('[data-testid^="srs-target-"]').filter({ hasText: 'shop' }).first();
+    await expect(shopRow).toContainText('Not confirmed');
+    await expect(shopRow.getByLabel('Include shop')).toBeChecked();
+
+    // A refused save says why, in the form, and the form stays.
+    await wizard.getByTestId('srs-add-target').click();
+    await form.getByLabel('Name').fill('elsewhere');
+    await form.getByLabel('Base URL').fill('https://staging.example.com/api');
+    await form.getByLabel('Repository folder').fill(outside);
+    await form.getByTestId('srs-target-save').click();
+    await expect(form.getByTestId('srs-error')).toContainText('must be a folder inside this workspace');
+    await form.getByRole('button', { name: 'Cancel' }).click();
+    await expect(wizard.getByTestId('srs-error')).toHaveCount(0);
+
+    // 3. Accounts: a static token for the production target.
+    await page.getByTestId('srs-next').click();
+    await wizard.getByRole('button', { name: 'Add account' }).click();
+    const account = wizard.getByTestId('srs-profile-form');
+    await account.getByRole('textbox', { name: 'Name', exact: true }).fill('alice');
+    await account.getByLabel('Kind').selectOption('static');
+    await account.getByTestId('srs-secret-value').fill('e2e-static-token-7c1d');
+    await account.getByTestId('srs-profile-save').click();
+    await expect(wizard.locator('[data-testid^="srs-profile-state-"]')).toHaveText('Not tested');
+    // Half-fill a second account, then close: it all comes back.
+    await wizard.getByRole('button', { name: 'Add account' }).click();
+    await account.getByRole('textbox', { name: 'Name', exact: true }).fill('bob');
+    await page.getByRole('dialog', { name: 'Set up security review' }).getByRole('button', { name: 'Close' }).click();
+    await expect(wizard).toHaveCount(0);
+    await expect(summary).toHaveText('1 target · 5 checks · report only');
+    await page.getByTestId('flow-security-open').click();
+    await expect(wizard.getByTestId('srs-profile-form').getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('bob');
+    await wizard.getByTestId('srs-profile-form').getByRole('button', { name: 'Cancel' }).click();
+
+    // 4. Confirm: what goes where, and why it cannot start yet.
+    await page.getByTestId('srs-next').click();
+    await expect(wizard.getByTestId('srs-summary')).toContainText('shop: https://staging.example.com · GET/HEAD/OPTIONS · 1 req/s, ≤ 2000 requests · as alice');
+    await expect(wizard.getByTestId('srs-block')).toHaveText('shop is not confirmed: review and confirm its addresses.');
+    await expect(page.getByTestId('srs-start')).toBeDisabled();
+    await page.getByRole('dialog', { name: 'Set up security review' }).getByRole('button', { name: 'Close' }).click();
+    // The strip's Launch opens Confirm instead of starting an unconfirmed review.
+    await page.getByTestId('flow-launch').click();
+    await expect(wizard.getByTestId('srs-block')).toBeVisible();
+    expect(starts, 'nothing started').toEqual([]);
+
+    // A local target on the in-test server: confirmed, picked alone, started.
+    await page.getByTestId('srs-step-1').click();
+    await shopRow.getByLabel('Include shop').uncheck();
+    await wizard.getByTestId('srs-add-target').click();
+    await form.getByLabel('Name').fill('shop-local');
+    await form.getByLabel('Base URL').fill(mockUrl);
+    await form.getByLabel('Environment').selectOption('local');
+    await form.getByLabel('Repository folder').fill(join(root, 'shop'));
+    await form.getByTestId('srs-target-save').click();
+    const localRow = wizard.locator('[data-testid^="srs-target-"]').filter({ hasText: 'shop-local' }).first();
+    await localRow.getByRole('button', { name: 'Review and confirm' }).click();
+    const panel = wizard.getByTestId('srs-confirm-panel');
+    await expect(panel).toContainText('127.0.0.1');
+    await panel.getByLabel(/private/).check();
+    await panel.getByTestId('srs-confirm').click();
+    await expect(localRow).toContainText('Confirmed');
+    await page.getByTestId('srs-step-3').click();
+    await expect(wizard.getByTestId('srs-block')).toHaveCount(0);
+    const started = page.waitForResponse((resp) => /\/thread-flows\/start$/.test(resp.url()) && resp.request().method() === 'POST');
+    await page.getByTestId('srs-start').click();
+    const start = await started;
+    expect(start.status(), await start.text()).toBe(201);
+    const run = (await start.json()).run;
+    runId = run.id;
+    expect(run.workspace_id).toBe(workspaceId);
+    expect(run.config.security.targets).toHaveLength(1);
+    expect(run.config.security.authorization).toContain('shop-local');
+    expect(run.config.security.authorization).not.toContain('staging.example.com');
+    expect(errors, 'no page errors').toEqual([]);
+  } finally {
+    if (runId) await ctx.post(`${base}/api/v1/thread-flows/${runId}/control`, { data: { action: 'cancel' } }).catch(() => undefined);
+    mock.close();
+    await ctx.dispose();
+  }
+});

@@ -25,6 +25,7 @@
     shortcutLabel, splitList, stripShortcut, type FlowBarHandle, type QuickConfig,
   } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
+  import { SECURITY_PRESET_ID, keptSetup, launchSetup } from './securityReview';
 
   interface Props {
     draft: string;
@@ -53,6 +54,8 @@
   let busy = $state(false);
   let mounted = true;
   let modal = $state<{ id: string | null } | null>(null);
+  /** Security Review: its set-up dialog is open on this step (null = closed). */
+  let setupAt = $state<number | null>(null);
   let quick = $state<QuickConfig>({ skills: '', links: '', max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false, pause_after_planning: false });
   /** The preset config `quick` was filled from (a save of the preset resyncs it). */
   let quickBase: FlowPresetConfig | null = null;
@@ -132,9 +135,16 @@
   function check(message: string): boolean {
     const p = selected;
     if (!p || busy) return false;
-    if (stripShortcut(message, p.shortcut)) return true;
-    toasts.info('Describe the work first', `Type what ${p.name} should do, then launch.`);
-    return false;
+    if (!stripShortcut(message, p.shortcut)) {
+      toasts.info('Describe the work first', `Type what ${p.name} should do, then launch.`);
+      return false;
+    }
+    // A set-up with live targets starts only from its Confirm step (what is sent where).
+    if (p.id === SECURITY_PRESET_ID && !quick.security && keptSetup(workspaceId)?.cfg.targets.length) {
+      setupAt = 3;
+      return false;
+    }
+    return true;
   }
 
   /** A preset's key combo (anywhere on the stage) picks it, or lets it go. */
@@ -153,7 +163,8 @@
     const external_links = splitList(quick.links);
     // Skills ride in the override: it REPLACES the preset's list, so one
     // removed here stays removed (the request's `skills` only add).
-    const config_override = quickOverride(p.config, quick);
+    const security = p.id === SECURITY_PRESET_ID ? (quick.security ?? launchSetup(keptSetup(targetWorkspaceId))) : null;
+    const config_override = quickOverride(p.config, { ...quick, security });
     return async (dir: string): Promise<boolean> => {
       // The stage as it is NOW — after the launch's own worktree, which moved
       // it onto the new folder — is the one navigation must still find; only a
@@ -215,6 +226,8 @@
   {#if selected}
     <FlowQuickConfig
       preset={selected}
+      {workspaceId}
+      bind:setupAt
       bind:quick
       busy={busy || launching}
       {viaShortcut}

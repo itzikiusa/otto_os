@@ -61,7 +61,8 @@ async fn profile_of(ctx: &dyn IdeCtx, user: &User, id: &str) -> Result<SecurityP
     Ok(profile)
 }
 
-/// A target's repository is a folder of its workspace.
+/// A target's repository is a folder of its workspace; the refusal names
+/// the workspace folder, so the person knows what to pick.
 async fn repo_in_workspace(ctx: &dyn IdeCtx, workspace: &str, spec: &TargetSpec) -> Result<()> {
     if spec.repo_path.trim().is_empty() {
         return Ok(());
@@ -69,13 +70,18 @@ async fn repo_in_workspace(ctx: &dyn IdeCtx, workspace: &str, spec: &TargetSpec)
     let ws = otto_state::WorkspacesRepo::new(ctx.pool())
         .get(&workspace.to_string())
         .await?;
-    let outside = || Error::Invalid("The repository must be a folder of this workspace.".into());
+    let outside = || {
+        Error::Invalid(format!(
+            "The repository must be a folder inside this workspace's folder, {}.",
+            ws.root_path
+        ))
+    };
     let root = tokio::fs::canonicalize(&ws.root_path)
         .await
         .map_err(|_| outside())?;
     let repo = tokio::fs::canonicalize(&spec.repo_path)
         .await
-        .map_err(|_| outside())?;
+        .map_err(|_| Error::Invalid(format!("There is no folder at {}.", spec.repo_path)))?;
     if !repo.starts_with(&root) {
         return Err(outside());
     }

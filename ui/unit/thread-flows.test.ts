@@ -682,6 +682,7 @@ function bar(state: Record<string, unknown> = {}) {
     selected: p, selectedId: p.id, busy: false, viaShortcut: false, quick: model.quickFrom(p.config), quickBase: p.config,
     draftKey: 'threads-stage:ws1:/repo', workspaceId: 'ws1', mounted: true,
     stripShortcut: model.stripShortcut, splitList: model.splitList, quickOverride: model.quickOverride, quickFrom: model.quickFrom,
+    SECURITY_PRESET_ID: 'security-audit', setupAt: null, keptSetup: () => null, launchSetup: () => null,
     toasts: { info() {}, success() {} }, toastError() {},
     threadFlows: { start: async () => snapshot('run1', 'sess1') },
     runtimeThreads: { loadOne: async () => ({}) },
@@ -1067,4 +1068,26 @@ test('apiEvidence turns the daemon\'s API client run into step rows and an autom
   const status = { kind: 'status', op: 'eq', value: 200 };
   assert.equal(model.presetCheckProblem({ ...api, requests: [{ ...health, assertions: [status] }] }), null);
   assert.match(model.presetCheckProblem({ ...api, requests: [{ ...health, url: 'http://127.0.0.1:3000/health', assertions: [status] }] }), /base_url/);
+});
+
+test('Security Review: Launch with kept live targets opens Confirm and starts nothing; a kept static set-up rides the start', async () => {
+  const p = preset('security-audit', '/security');
+  const cfg = { checks: ['sast'], lanes: [], targets: [{ target_id: 't1', primary: null, secondary: null }], repos: [], fix: true };
+  const kept = { step: 1, cfg, reposFromTargets: false, targetForm: null, profileForm: null };
+  const reqs: Record<string, unknown>[] = [];
+  const start = async (_w: string, req: Record<string, unknown>) => { reqs.push(plainOf(req)); return snapshot('run1', 'sess1'); };
+  const live = bar({ selected: p, selectedId: p.id, quick: model.quickFrom(p.config), quickBase: p.config, keptSetup: () => kept, threadFlows: { start } }).c;
+  assert.equal(live.check('/security review the shop'), false, 'live targets are confirmed in the wizard first');
+  assert.equal(live.setupAt, 3, 'the wizard opens on Confirm');
+  assert.equal(live.prepare('/security review the shop', 'ws1'), null);
+  live.quick = { ...live.quick, security: cfg };
+  assert.equal(live.check('/security review the shop'), true, 'Start review hands over the confirmed set-up');
+
+  const statik = { ...cfg, targets: [] };
+  const { c } = bar({
+    selected: p, selectedId: p.id, quick: model.quickFrom(p.config), quickBase: p.config, threadFlows: { start },
+    keptSetup: () => ({ ...kept, cfg: statik }), launchSetup: (k: { cfg: unknown } | null) => k?.cfg ?? null,
+  });
+  assert.equal(await c.prepare('/security review the shop', 'ws1')('/repo'), true);
+  assert.deepEqual((reqs[0].config_override as Record<string, unknown>).security, statik);
 });
