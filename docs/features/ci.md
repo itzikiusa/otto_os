@@ -332,7 +332,9 @@ side, routes and agent tools: [argocd.md](./argocd.md), contract
   Sync…, Refresh and **Actions…**, a sheet listing every action with what it
   does (unavailable ones say why).
 - **Elsewhere on the page** (`argocd/argoLinks.ts`): `openInArgoCd(name)` opens
-  an application by name from a Jenkins build, and `argoLiveFor(names)` reads
-  what each named application runs (sync, health, revision, images, version)
-  for the Environments tab's Live column — one list read per connection, kept
-  30 s.
+  an application by name from a Jenkins build; `argoEnvLive(rows)` gives the
+  Environments tab its Live column (Synced, "Git is ahead · not synced" when
+  Argo CD is out of sync or synced to another commit than the branch head,
+  "Runs <version>" when the cluster runs another version, or the health);
+  `argoLiveFor(names)` is the raw read (sync, health, revision, images,
+  version). One application list per connection, kept 30 s.

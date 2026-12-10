@@ -6,7 +6,8 @@
 // connection, not one per row. Reads only; nothing here starts on its own.
 import { argocdApi } from '../../../lib/api/argocd';
 import type { ArgoCdApp, ArgoCdConnection } from '../../../lib/api/types';
-import { appVersion } from './argoModel';
+import { badgeTone, type BadgeTone } from '../../../lib/status';
+import { appVersion, healthTone } from './argoModel';
 import { argoOpen } from './argoOpen.svelte';
 
 export interface ArgoLive {
@@ -47,6 +48,38 @@ export async function argoLiveFor(names: readonly string[], connectionId?: strin
     }
   }
   return out;
+}
+
+/** An Environments row as this file reads it (jenv's `JenkinsEnvRow`). */
+export interface EnvRowLike {
+  argocd_app?: string;
+  /** The version git says the environment should run. */
+  version?: string;
+  /** The head commit of the environment's branch in the deploy repository. */
+  commit?: { sha?: string };
+}
+
+/** The Live cell of one environment: git against the cluster (DESIGN §9).
+ *  Out of sync, or synced to another commit than the branch head, is "Git is
+ *  ahead · not synced"; else Synced with the health when it is not Healthy. */
+export function liveState(row: EnvRowLike, live: ArgoLive | undefined): { label: string; tone: BadgeTone } | null {
+  if (!row.argocd_app || !live) return null;
+  const { app } = live;
+  const head = row.commit?.sha?.toLowerCase();
+  const rev = app.revision?.toLowerCase();
+  const behind = !!head && !!rev && /^[0-9a-f]{7,40}$/.test(rev) && !head.startsWith(rev) && !rev.startsWith(head);
+  if (app.sync === 'OutOfSync' || behind) return { label: 'Git is ahead · not synced', tone: 'warn' };
+  if (row.version && live.version && row.version !== live.version) return { label: `Runs ${live.version}`, tone: 'warn' };
+  if (app.health !== 'Healthy') return { label: `${app.sync} · ${app.health}`, tone: badgeTone(healthTone(app.health)) };
+  return { label: app.sync, tone: app.sync === 'Synced' ? 'ok' : 'neutral' };
+}
+
+/** The Environments tab's `live` prop: read once for the rows' applications,
+ *  then answer per row without a request. Pass the result as `live={…}`. */
+export async function argoEnvLive(rows: readonly EnvRowLike[], connectionId?: string): Promise<(row: EnvRowLike) => { label: string; tone: BadgeTone } | null> {
+  const names = rows.flatMap((r) => (r.argocd_app ? [r.argocd_app] : []));
+  const lives = names.length ? await argoLiveFor(names, connectionId) : new Map<string, ArgoLive>();
+  return (row) => liveState(row, row.argocd_app ? lives.get(row.argocd_app) : undefined);
 }
 
 /** One application by name, or null. */
