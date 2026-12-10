@@ -17,28 +17,27 @@ import {
   type IdeWatch,
 } from './ideTypes';
 
+/** Follow session `sessionId`'s event stream (one per live session); `onLive` says when it is open. */
 export function attachDebugSessionStream(
-  host: DebugAndEnvHost,
+  host: Pick<DebugAndEnvHost, 'target' | 'debugSessions'>,
   sessionId: string,
-  prevCtl: AbortController | null,
   onSnapshot: (snap: IdeDebugSessionSnapshot) => void,
+  onLive: (open: boolean) => void,
 ): AbortController {
-  prevCtl?.abort();
   const ctl = new AbortController();
   const key = host.target ? ideTargetKey(host.target) : null;
   const stale = (): boolean => key !== null && Boolean(host.target) && ideTargetKey(host.target) !== key;
-  host.debugStreamActive = false;
   void streamIdeSse(`/ide/debug/sessions/${encodeURIComponent(sessionId)}/events?deltas=true`, {}, ctl.signal, (raw) => {
     if (stale()) { ctl.abort(); return; }
     try {
       const parsed = JSON.parse(raw) as IdeDebugSessionSnapshot & { session?: IdeDebugSessionSnapshot };
-      const snap = mergeDebugStreamFrame(host.activeDebug, parsed.session ?? parsed);
+      const snap = mergeDebugStreamFrame(host.debugSessions.find((s) => s.id === sessionId), parsed.session ?? parsed);
       if (snap) onSnapshot(snap);
     } catch { /* heartbeat */ }
   }, () => {
     if (stale()) { ctl.abort(); return; }
-    host.debugStreamActive = true;
-  }).catch(() => {}).finally(() => { if (!stale()) host.debugStreamActive = false; });
+    onLive(true);
+  }).catch(() => {}).finally(() => { if (!stale()) onLive(false); });
   return ctl;
 }
 
@@ -166,7 +165,7 @@ export function syncStopVariables(
 
 export function syncSnapshotBreakpointsToStore(
   host: { breakpointsByPath: Record<string, IdeBreakpoint[]>; resolvePath?(p: string): string },
-  snap: IdeDebugSessionSnapshot,
+  snap: Pick<IdeDebugSessionSnapshot, 'state' | 'breakpoints'>,
 ): void {
   if (snap.state === 'terminated' || snap.state === 'error') {
     let changed = false;

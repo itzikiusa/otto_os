@@ -30,11 +30,46 @@ fn synced_bp_cache() -> &'static Mutex<HashMap<(String, usize), SyncedWireBreakp
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The family of source files a debug adapter for `language` sets breakpoints in
+/// (one LLDB family for Rust, C/C++ and Zig); `None` when unknown.
+fn language_family(language: &str) -> Option<&'static str> {
+    Some(match language {
+        "go" => "go",
+        "python" | "py" => "py",
+        "rust" | "cpp" | "c" | "zig" => "native",
+        "java" | "kotlin" | "scala" => "jvm",
+        "javascript" | "typescript" | "node" | "browser" => "js",
+        "csharp" | "unity" => "dotnet",
+        "shell" | "bash" => "shell",
+        _ => return None,
+    })
+}
+
+/// `path` is a source file of a known family other than `family`.
+fn is_foreign_file(family: Option<&str>, path: &str) -> bool {
+    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+    let file_family = match ext.to_ascii_lowercase().as_str() {
+        "go" => "go",
+        "py" | "pyi" => "py",
+        "rs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" | "m" | "mm" | "zig" => {
+            "native"
+        }
+        "java" | "kt" | "kts" | "scala" | "groovy" => "jvm",
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "vue" | "svelte" => "js",
+        "cs" => "dotnet",
+        "sh" | "bash" | "zsh" => "shell",
+        _ => return false,
+    };
+    family.is_some_and(|f| f != file_family)
+}
+
 pub(super) async fn sync_all_breakpoints(
     entry: &SessionEntry,
     conn: &ActiveConnection,
 ) -> Result<()> {
-    let mut bps = entry.read_snapshot().breakpoints;
+    let snap = entry.read_snapshot();
+    let family = language_family(&snap.language);
+    let mut bps = snap.breakpoints;
     let target = entry
         .orig_req
         .read()
@@ -52,7 +87,9 @@ pub(super) async fn sync_all_breakpoints(
 
     for (idx, bp) in bps.iter_mut().enumerate() {
         bp.path = display_target_path(&target, &bp.path);
-        if !bp.enabled {
+        // Breakpoints are shared by every session: one in another language's
+        // file is that session's, never sent to this adapter.
+        if !bp.enabled || is_foreign_file(family, &bp.path) {
             bp.verified = None;
             bp.message = None;
             continue;

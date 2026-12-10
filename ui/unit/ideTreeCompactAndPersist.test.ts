@@ -102,7 +102,7 @@ function makeHost(root: string, additionalRoots: string[] = [], activeProjectId:
     projectEnv: null,
     treeRevealRequest: null,
     collabState: { reset: () => {}, collabIsGuest: false },
-    debugState: { reset: () => {}, activeDebug: null },
+    debugState: { reset: () => {}, activeDebug: null, sessions: [] },
     envState: { reset: () => {}, activeRun: null, runsHistory: [] },
     resolvePath: (p: string) => p,
     targetQuery: () => '',

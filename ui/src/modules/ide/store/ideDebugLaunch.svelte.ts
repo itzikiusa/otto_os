@@ -1,17 +1,19 @@
-// Debug launch life for the IDE: one live session the person can see, never an
-// invisible second one; a start failure that can be shown inline with a next
-// step; and a session left behind on project switch stopped on the daemon.
+// Debug launch life for the IDE: several sessions side by side (each one in the
+// switcher), never a second run of the same launch without asking; a start
+// failure that can be shown inline with a next step; and the sessions left
+// behind on project switch stopped on the daemon.
 //
 // - `ideDebugLaunch.startError`: a failure raised BEFORE a session exists (the
 //   start request itself was refused). Failures of a session that did start
 //   arrive on the snapshot (`error`, `error_kind`, `error_ecosystem`). The
 //   debugger panel renders one inline card from either source.
-// - `guardDebugRelaunch`: every debug launch asks first while a session is live.
+// - `guardDebugRelaunch`: a launch asks first while the same launch is live.
 
 import { api, ApiError } from '../../../lib/api/client';
 import { confirmer, type ChoiceOption } from '../../../lib/confirm.svelte';
 import { loadErrorText } from '../../../lib/loadError';
 import { toasts } from '../../../lib/toast.svelte';
+import { debugSessionLabel } from '../debug/ideDebugSessions';
 import type { IdeDebugSessionSnapshot } from './ideTypes';
 
 export type IdeDebugErrorKind = 'adapter_missing' | 'toolchain_missing' | 'build_failed';
@@ -90,19 +92,14 @@ export async function stopDebugSessionAndWait(
   return { ended: !isLiveDebug(snap), snap };
 }
 
-function sessionLabel(snap: IdeDebugSessionSnapshot): string {
-  // "Debug review.py (python-bdb-dap)" → "review.py"
-  const t = (snap.title || '').replace(/\s*\([^)]*\)\s*$/, '').replace(/^Debug\s+/, '').trim();
-  return t || 'The current debug session';
-}
-
 const STOP_AND_RELAUNCH = 'stop-relaunch';
 
 /**
- * The one gate every debug launch goes through (toolbar, ⌃D, gutter Debug,
- * "Save & debug", repo suites, restart of a finished session). With a live
- * session it asks "Stop and debug again" / Cancel; on stop it waits for the
- * daemon to end the old session before saying yes. Resolves whether to launch.
+ * The gate a debug launch goes through (toolbar, ⌃D, gutter Debug, "Save &
+ * debug", repo suites, restart of a finished session) when `host.activeDebug`
+ * — the live session of the same launch — would run twice. It asks "Stop and
+ * debug again" / Cancel; on stop it waits for the daemon to end that session
+ * before saying yes. Resolves whether to launch.
  */
 export async function guardDebugRelaunch(
   host: { activeDebug: IdeDebugSessionSnapshot | null; collabIsGuest?: boolean },
@@ -116,7 +113,7 @@ export async function guardDebugRelaunch(
   if (host.collabIsGuest || !isLiveDebug(live)) return true;
   const choose = deps.choose ?? ((m, o) => confirmer.choose(m, o));
   const where = live.state === 'paused' ? 'is paused' : 'is still running';
-  const pick = await choose(`${sessionLabel(live)} ${where}. Stop it and start a new debug session?`, {
+  const pick = await choose(`${debugSessionLabel(live)} ${where}. Stop it and start a new debug session?`, {
     title: 'Debug session running',
     options: [{ label: 'Stop and debug again', value: STOP_AND_RELAUNCH, kind: 'primary' }],
   });

@@ -33,7 +33,10 @@
   import IdeDebuggerInspector from './debug/IdeDebuggerInspector.svelte';
   import { openBreakpointsList } from './debug/ideBreakpointsNav.svelte';
   import { lastOutputSeq, OutputSeqTracker, stitchOutput } from './debug/ideConsoleModel';
-  import { chordAria, debugErrorCard, pickReattachSession, withKeyHint } from './debug/ideDebugPanelModel';
+  import { chordAria, debugErrorCard, withKeyHint } from './debug/ideDebugPanelModel';
+  import IdeDebugSessionSwitcher from './debug/IdeDebugSessionSwitcher.svelte';
+  import { isEndedDebug } from './debug/ideDebugSessions';
+  import { lsGet, lsSet } from '../../lib/storage';
   import { ideDockPrefs } from './debug/ideDockPrefs.svelte';
   import { ideCollabNotices } from './store/ideCollabNotices.svelte';
   import { ideDbWatch } from './dbwatch/ideDbWatchState.svelte';
@@ -41,7 +44,9 @@
   import { lowLevel } from './debug/ideLowLevel.svelte';
   import { hotSwapRun } from './debug/ideHotSwapState.svelte';
 
-  let activeSubTab = $state<'debugger' | 'console'>('debugger');
+  const SUBTAB_KEY = 'otto.ide.debugSubTab';
+  let activeSubTab = $state<'debugger' | 'console'>(lsGet(SUBTAB_KEY) === 'console' ? 'console' : 'debugger');
+  $effect(() => lsSet(SUBTAB_KEY, activeSubTab));
   let replInput = $state('');
   let replHistory = $state<string[]>([]);
   let historyIdx = $state(-1);
@@ -119,6 +124,7 @@
   const isPaused = $derived(dbg?.state === 'paused' && !swapping);
   const isRunning = $derived(dbg?.state === 'running' || dbg?.state === 'starting');
   const isLive = $derived(Boolean(dbg && dbg.state !== 'terminated' && dbg.state !== 'error'));
+  const liveCount = $derived(ide.debugSessions.filter((s) => !isEndedDebug(s)).length);
   // Debug All: the step line, loaded only for a run of several steps.
   const hasSteps = $derived((dbg?.steps?.length ?? 0) > 1);
   const canSkipStep = $derived(Boolean(isLive && dbg?.steps?.some((s) => s.state === 'pending')));
@@ -167,11 +173,9 @@
     void api.bg
       .get<{ sessions: IdeDebugSessionSnapshot[] }>('/ide/debug/sessions', ctl.signal)
       .then((list) => {
-        if (ide.activeDebug) return;
-        // Only a live session launched from THIS project (a finished one, or
+        // Only live sessions launched from THIS project (a finished one, or
         // another project's, would open its files here and seed Rerun wrongly).
-        const live = pickReattachSession(list.sessions ?? [], ide.target.root);
-        if (live) ide.applyDebugSnapshot(live);
+        if (!ide.activeDebug) void ide.debugHub.reattach(list.sessions ?? []);
       })
       .catch(() => {});
     return () => ctl.abort();
@@ -280,6 +284,8 @@
             { label: 'Variables column', checked: ideDockPrefs.dbgShowVariables, action: () => ideDockPrefs.toggleVariables() },
             { label: 'Console column', checked: ideDockPrefs.dbgShowConsole, action: () => ideDockPrefs.toggleConsolePane() },
           ]),
+      ...(liveCount > 1 ? [{ label: `Stop all debug sessions (${liveCount})`, icon: 'stop' as const, action: () => void ide.debugHub.stopAll() }] : []),
+      ...(dbg && isEndedDebug(dbg) && ide.debugSessions.length > 1 ? [{ label: 'Close this session', icon: 'x' as const, action: () => ide.debugHub.close(dbg.id) }] : []),
       { separator: true },
       { label: 'Mute breakpoints', checked: areIdeBreakpointsMuted(), action: () => toggleIdeBreakpointsMuted() },
       { label: 'Break on exceptions', checked: ide.breakOnExceptions, action: () => setExceptions(!ide.breakOnExceptions) },
@@ -440,6 +446,7 @@
     </button>
   </header>
 
+  {#if ide.debugSessions.length > 1}<IdeDebugSessionSwitcher />{/if}
   {#if dbg && stepsView}
     {#await stepsView then m}
       <m.default {dbg} onshowconsole={showConsole} />

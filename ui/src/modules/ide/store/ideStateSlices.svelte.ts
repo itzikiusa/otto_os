@@ -129,6 +129,10 @@ export class IdeDebugState {
   breakpointsMuted = $state(false);
   breakOnExceptions = $state(false);
   activeDebug = $state.raw<IdeDebugSessionSnapshot | null>(null);
+  /** Every debug session of the window, in start order (`activeDebug` is the selected one). */
+  sessions = $state.raw<IdeDebugSessionSnapshot[]>([]);
+  /** Sessions that stopped while another one was paused: marked in the switcher, not shown. */
+  attention = $state.raw<string[]>([]);
   expandedVariables = $state.raw<Record<number, IdeVariable[]>>({});
   watches = $state<IdeWatch[]>([]);
   replEntries = $state<IdeReplEntry[]>([]);
@@ -143,6 +147,8 @@ export class IdeDebugState {
   reset(breakpoints: Record<string, IdeBreakpoint[]> = {}): void {
     this.breakpointsByPath = breakpoints;
     this.activeDebug = null;
+    this.sessions = [];
+    this.attention = [];
     this.expandedVariables = {};
     this.replEntries = [];
     this.debugLoading = false;
@@ -305,7 +311,7 @@ export function resetTargetLifecycleState(
   overrideAdditionalRoots?: string[],
 ): void {
   // A session still live in the project being left is stopped on the daemon (best-effort).
-  if (ideTargetKey(next) !== ideTargetKey(host.target)) leaveDebugSessionOnSwitch(host.debugState.activeDebug, host.collabState.collabIsGuest);
+  if (ideTargetKey(next) !== ideTargetKey(host.target)) for (const s of host.debugState.sessions) leaveDebugSessionOnSwitch(s, host.collabState.collabIsGuest);
   // Remember the tree, park a live run, let the agent save its thread (I3-03 / I3-08).
   leaveIdeTarget(host);
   host.collabState.reset();

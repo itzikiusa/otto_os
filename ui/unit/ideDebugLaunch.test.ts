@@ -118,7 +118,7 @@ function debugHost(over: Record<string, unknown> = {}) {
     activePath: pyTab.path, activeTab: pyTab,
     projectEnv: { env_vars: [] }, runConfigs: [saved], detectedConfigs: [], selectedConfigId: 'current-file',
     activeMavenProfiles: [], activeSpringProfiles: [], buildSkipTests: false, buildOffline: false,
-    effectiveBreakpoints: [], keepTestcontainersAlive: false, lastDebugLaunch: null, expandedVariables: {},
+    effectiveBreakpoints: [], keepTestcontainersAlive: false, lastDebugLaunch: null, expandedVariables: {}, debugSessions: [],
     openBottomTab() {}, resolvePath: (p: string) => p, targetQuery: () => 'kind=local&root=%2Fws%2Fapp',
     ...over,
   };
@@ -129,8 +129,7 @@ describe('I2-01 the controller launches what the selector shows', () => {
     const posted: Array<{ url: string; body: any }> = [];
     const api = { post: async (url: string, body: any) => { posted.push({ url, body }); return { session: { id: 'dbg_1', state: 'starting', output: [], breakpoints: [], stack_frames: [] } }; } };
     const m = modules(api);
-    const ctl = await m.ctl.launchDebugSession(debugHost(), {}, null, () => {});
-    ctl?.abort();
+    await m.ctl.launchDebugSession(debugHost(), {}, () => {});
     assert.equal(posted[0].body.launch.program, '/ws/app/review.py');
     assert.equal(posted[0].body.language, 'python');
     assert.equal(posted[0].body.config_id, undefined);
@@ -167,19 +166,18 @@ describe('I2-01 the controller launches what the selector shows', () => {
       },
     };
     const m = modules(api);
-    await m.ctl.launchDebugSession(debugHost(), { language: 'markdown', launch: { program: '/ws/app/README.md' } }, null, () => {});
+    await m.ctl.launchDebugSession(debugHost(), { language: 'markdown', launch: { program: '/ws/app/README.md' } }, () => {});
     assert.deepEqual(plain(m.launch.ideDebugLaunch.startError), {
       message: 'unsupported debug language \'markdown\'', kind: null, ecosystem: null,
     });
     fail = false;
-    const ctl = await m.ctl.launchDebugSession(debugHost(), {}, null, () => {});
-    ctl?.abort();
+    await m.ctl.launchDebugSession(debugHost(), {}, () => {});
     assert.equal(m.launch.ideDebugLaunch.startError, null);
   });
 
   it('a README debug with nothing to fall back to explains itself inline', async () => {
     const m = modules({ post: async () => { throw new Error('must not launch'); } });
-    await m.ctl.launchDebugSession(debugHost({ activeTab: readme, activePath: readme.path }), {}, null, () => {});
+    await m.ctl.launchDebugSession(debugHost({ activeTab: readme, activePath: readme.path }), {}, () => {});
     assert.match(m.launch.ideDebugLaunch.startError?.message ?? '', /README\.md can’t be run or debugged/);
   });
 });
@@ -195,7 +193,7 @@ describe('Karma / Playwright configs: Angular Karma and Playwright debug, plain 
     it(`toolbar Debug on "${cfg.name}" asks the daemon for a debug session`, async () => {
       const posted: string[] = [];
       const m = modules({ post: async (url: string) => { posted.push(url); throw new Error('stop here'); } });
-      await m.ctl.launchDebugSession(debugHost({ runConfigs: [cfg], selectedConfigId: cfg.id }), {}, null, () => {});
+      await m.ctl.launchDebugSession(debugHost({ runConfigs: [cfg], selectedConfigId: cfg.id }), {}, () => {});
       assert.ok(posted.some((u) => u.includes('/ide/debug/sessions')), `posted: ${posted.join(', ')}`);
       assert.doesNotMatch(m.launch.ideDebugLaunch.startError?.message ?? '', /not supported|Run-only/);
     });
@@ -203,12 +201,12 @@ describe('Karma / Playwright configs: Angular Karma and Playwright debug, plain 
 
   it('toolbar Debug on a plain Karma config is refused before any adapter', async () => {
     const m = modules({ post: async () => { throw new Error('must not launch'); } });
-    await m.ctl.launchDebugSession(debugHost({ runConfigs: [plain], selectedConfigId: plain.id }), {}, null, () => {});
+    await m.ctl.launchDebugSession(debugHost({ runConfigs: [plain], selectedConfigId: plain.id }), {}, () => {});
     assert.match(m.launch.ideDebugLaunch.startError?.message ?? '', /^Debug supports Karma in Angular CLI projects/);
   });
 });
 
-describe('I2-03 one live debug session, never an orphan', () => {
+describe('I2-03 a second run of the same launch asks first, never an orphan', () => {
   const live = { id: 'dbg_old', title: 'Debug review.py (python-bdb-dap)', state: 'paused' };
 
   it('launches without asking when nothing is live', async () => {

@@ -11,7 +11,7 @@ import { toastError } from '../../../lib/toastError';
 import { getIdeMobileRunTarget } from '../devices/ideDeviceRunTarget';
 import { ideCollabNotices } from './ideCollabNotices.svelte';
 import { hotSwapRun } from '../debug/ideHotSwapState.svelte';
-import { debugActionVerb, debugStartErrorFrom, ideDebugLaunch, markDebugLaunchedHere } from './ideDebugLaunch.svelte';
+import { debugActionVerb, debugStartErrorFrom, guardDebugRelaunch, ideDebugLaunch, markDebugLaunchedHere } from './ideDebugLaunch.svelte';
 import {
   CURRENT_FILE_CONFIG_ID, loadLaunchMemory, planLaunch, resolveLaunchSelection, saveLaunchMemory, type LaunchPlan,
 } from './ideLaunchTarget';
@@ -40,7 +40,7 @@ export {
   syncSnapshotBreakpointsToStore,
   syncStopVariables,
 };
-export { guardDebugRelaunch } from './ideDebugLaunch.svelte';
+import { liveDebugTwin } from '../debug/ideDebugSessions';
 import { toolOutdatedNotice, updateDelveAndRetry } from './ideToolchainJobs';
 export { createProjectPythonVenv, installToolchainJob, toolOutdatedNotice } from './ideToolchainJobs';
 import {
@@ -87,6 +87,7 @@ export interface DebugAndEnvHost {
   readonly effectiveBreakpoints: IdeBreakpoint[];
   breakOnExceptions: boolean;
   activeDebug: IdeDebugSessionSnapshot | null;
+  readonly debugSessions: IdeDebugSessionSnapshot[]; // every session of the window; `activeDebug` is the shown one
   expandedVariables: Record<number, IdeVariable[]>;
   watches: IdeWatch[];
   replEntries: IdeReplEntry[];
@@ -630,11 +631,10 @@ export async function launchDebugSession(
     confirmProdTargets?: boolean;
     launch?: { program: string; args?: string[]; build_flags?: string[]; cwd?: string; test_name?: string; test_line?: number; test_path?: string[]; attach_port?: number; attach_pid?: number; core_file?: string; env?: Record<string, string>; env_file?: string | null; inherit_shell_env?: boolean; sdk_path?: string | null };
   },
-  prevCtl: AbortController | null,
-  onSnapshot: (snap: IdeDebugSessionSnapshot) => void,
+  onSnapshot: (snap: IdeDebugSessionSnapshot, launched?: boolean) => void,
   retry?: () => Promise<void>,
-): Promise<AbortController | null> {
-  if (!host.target.root) return prevCtl;
+): Promise<void> {
+  if (!host.target.root) return;
   const key = ideTargetKey(host.target);
   const stale = (): boolean => ideTargetKey(host.target) !== key;
   const gutterItem = opts.launch || opts.configId ? null : selectedGutterTarget(host);
@@ -644,7 +644,7 @@ export async function launchDebugSession(
   if (plan?.kind === 'none') {
     host.openBottomTab('debug');
     ideDebugLaunch.startError = { message: plan.reason, kind: null, ecosystem: null };
-    return prevCtl;
+    return;
   }
   const rawCfgId = opts.configId ?? (plan?.kind === 'config' ? plan.configId : undefined);
   const cfg = rawCfgId ? host.runConfigs.find((c) => c.id === rawCfgId) : undefined;
@@ -656,7 +656,7 @@ export async function launchDebugSession(
   if (refusal) {
     host.openBottomTab('debug');
     ideDebugLaunch.startError = { message: refusal, kind: null, ecosystem: null };
-    return prevCtl;
+    return;
   }
   const fallbackLang = host.activeTab?.language || 'go';
   const language = opts.language || languageFromRunner(cfg?.runner, fallbackLang);
@@ -703,6 +703,9 @@ export async function launchDebugSession(
       sdk_path: baseLaunch.sdk_path ?? modSdk ?? null,
       env: { ...springEnv, ...tcEnv, ...(baseLaunch.env ?? {}) },
     };
+    const twin = liveDebugTwin(host.debugSessions, persistedConfigId, effectiveLaunch); // others keep running; this one twice asks
+    if (twin && !(await guardDebugRelaunch({ activeDebug: twin, collabIsGuest: host.collabIsGuest }, onSnapshot))) return;
+    if (stale()) return;
     const resp = await api.post<{ session: IdeDebugSessionSnapshot }>('/ide/debug/sessions', {
       target: host.targetPayload,
       project_folders: host.projectRoots.map((r) => r.path),
@@ -718,14 +721,12 @@ export async function launchDebugSession(
       ...(opts.confirmProdTargets ? { confirm_prod_targets: true } : {}),
     });
     markDebugLaunchedHere(resp.session.id);
-    if (stale()) { prevCtl?.abort(); return null; }
+    if (stale()) return;
     host.lastDebugLaunch = { configId: persistedConfigId, language, launch: effectiveLaunch };
     rememberLaunchedConfig(host, rawCfgId);
-    host.expandedVariables = {};
-    onSnapshot(resp.session);
-    return attachDebugSessionStream(host, resp.session.id, prevCtl, (snap) => { if (!stale()) onSnapshot(snap); });
+    onSnapshot(resp.session, true);
   } catch (e) {
-    if (stale()) { prevCtl?.abort(); return null; }
+    if (stale()) return;
     // No session exists: the debugger panel shows this inline (with the
     // snapshot's own `error` once a session does exist), not as a toast.
     ideDebugLaunch.startError = debugStartErrorFrom(e);
@@ -734,7 +735,7 @@ export async function launchDebugSession(
       const run = () => updateDelveAndRetry(host, retry);
       toasts.push('warn', outdated.title, outdated.body, 20_000, { action: { label: outdated.action, run } });
     }
-    return prevCtl;
+    return;
   } finally {
     if (!stale()) host.debugLoading = false;
   }
@@ -745,26 +746,27 @@ export async function sendDebugAction(
   action: string,
   extra: { thread_id?: number; frame_id?: number; path?: string; line?: number },
   onSnapshot: (snap: IdeDebugSessionSnapshot) => void,
+  session: IdeDebugSessionSnapshot | null = host.activeDebug, // the shown one unless the switcher names another
 ): Promise<void> {
   // While Apply code changes rebuilds, the bridge would run a step only after the build.
-  if (!host.activeDebug || (hotSwapRun.busy && action !== 'stop' && action !== 'restart')) return;
+  if (!session || (hotSwapRun.busy && action !== 'stop' && action !== 'restart')) return;
   try {
     if (host.collabIsGuest && host.collabRoom && host.collabPeerId && host.collabPeerSecret) {
       const resp = await collabGuestPost<{ session: IdeDebugSessionSnapshot }>(
         `/ide/collab/guest/${encodeURIComponent(host.collabRoom.id)}/debug-action`,
         host.collabGuestToken,
-        { peer_id: host.collabPeerId, peer_secret: host.collabPeerSecret, debug_id: host.activeDebug.id, action, ...extra },
+        { peer_id: host.collabPeerId, peer_secret: host.collabPeerSecret, debug_id: session.id, action, ...extra },
       );
       if (resp.session) onSnapshot(resp.session);
       return;
     }
     const resp = await api.post<{ session: IdeDebugSessionSnapshot }>(
-      `/ide/debug/sessions/${encodeURIComponent(host.activeDebug.id)}/command`,
+      `/ide/debug/sessions/${encodeURIComponent(session.id)}/command`,
       {
-        action, thread_id: extra.thread_id ?? host.activeDebug.active_thread_id ?? undefined,
+        action, thread_id: extra.thread_id ?? session.active_thread_id ?? undefined,
         // Switching thread: the current frame id belongs to the old thread (the daemon would 404);
         // without one it picks the new thread's top frame.
-        frame_id: extra.frame_id ?? (action === 'select_frame' && extra.thread_id != null ? undefined : host.activeDebug.active_frame_id ?? undefined),
+        frame_id: extra.frame_id ?? (action === 'select_frame' && extra.thread_id != null ? undefined : session.active_frame_id ?? undefined),
         path: extra.path, line: extra.line,
       },
     );
