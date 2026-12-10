@@ -10,8 +10,12 @@ use super::git::{self, Reader, RefKind};
 use super::*;
 
 fn g(dir: &Path, args: &[&str]) -> String {
+    // Pinned dates: the fixture's commits (and so the versions naming them)
+    // are the same on every run.
     let out = otto_git_cmd::test_git()
         .current_dir(dir)
+        .env("GIT_AUTHOR_DATE", "2026-01-02T03:04:05Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-02T03:04:05Z")
         .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
         .args(args)
         .output()
@@ -285,6 +289,13 @@ fn build_and_source_commit_come_from_the_version() {
     assert_eq!(build_of("1.2.3"), None);
     assert_eq!(build_of("217"), None);
     assert_eq!(build_of("1.2.3-rc1"), None);
+    // A source commit that happens to be all digits is not the build.
+    assert_eq!(build_of("6.00.06-368-35067432"), Some(368));
+    assert_eq!(build_of("1.0.1-12-2572773"), Some(12));
+    assert_eq!(build_of("2.0-5-1234567890abcdef"), Some(5));
+    // Two parts: the last all-digit part, as before.
+    assert_eq!(build_of("1.2-3340000"), Some(3_340_000));
+    assert_eq!(build_of("1.2-334"), Some(334));
     assert_eq!(
         source_commit_of("4.12.3-217-5e0c9ab").as_deref(),
         Some("5e0c9ab")
@@ -962,8 +973,9 @@ async fn a_read_costs_two_network_gits_whatever_the_environments() {
     over_ssh(&mut f);
     let mut s = set();
     s.deploy_repo = f.deploy.clone();
+    // uat's source commit is all digits: still build 22.
     for (i, env) in ["dev", "qa", "uat"].into_iter().enumerate() {
-        let v = format!("1.0.{i}-2{i}-abcdef{i}");
+        let v = format!("1.0.{i}-2{i}-{}", ["abcdef0", "abcdef1", "2572773"][i]);
         deploy_version(&f, &format!("eu/{env}/shop/gateway"), &v, true);
         s.presets
             .push(preset(env, &format!("eu/{env}/{{project}}/{{name}}"), None));
@@ -975,6 +987,8 @@ async fn a_read_costs_two_network_gits_whatever_the_environments() {
     let versions: std::collections::BTreeSet<_> = rows.iter().map(|r| r.version.clone()).collect();
     assert_eq!(versions.len(), 5, "{rows:?}");
     assert!(rows.iter().all(|r| r.version.is_some()), "{rows:?}");
+    let builds: Vec<_> = rows[2..].iter().map(|r| r.build).collect();
+    assert_eq!(builds, [Some(20), Some(21), Some(22)], "{rows:?}");
     steps.push(("first read", net(&f.deploy, &mut seen)));
     read_environments(&reader, &link).await.unwrap();
     steps.push(("nothing moved", net(&f.deploy, &mut seen)));

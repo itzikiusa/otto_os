@@ -420,13 +420,19 @@ pub fn version_of(file: Option<&str>, key: &str, subject: &str) -> Option<String
 }
 
 /// The build number inside a version shaped `<release>-<build>-<commit>`:
-/// the last all-digit dash part after the first.
+/// the last all-digit dash part after the first, and before the source
+/// commit when there is one (`6.00.06-368-35067432`: the commit may be all
+/// digits too). A two-part version's last part may be its build.
 pub fn build_of(version: &str) -> Option<u64> {
-    version
-        .split('-')
+    let parts: Vec<&str> = version.split('-').collect();
+    let end = match parts.len() >= 3 && source_commit_of(version).is_some() {
+        true => parts.len() - 1,
+        false => parts.len(),
+    };
+    parts[..end]
+        .iter()
         .skip(1)
-        .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        .last()?
+        .rfind(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))?
         .parse()
         .ok()
 }
