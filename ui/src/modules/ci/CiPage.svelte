@@ -89,7 +89,9 @@
   });
   const manage = () => (dialog = { provider: sel?.provider ?? ciProviders[0], adding: false });
 
-  function pick(e: MouseEvent): void {
+  // Every connection of every provider (+ Add connection… for an admin): the
+  // header's switcher, and on a phone each console's ⋯ "Connection" submenu.
+  function switchItems(): MenuItem[] {
     const items: MenuItem[] = entries.map(({ provider, connection: c }) => ({
       label: c.environment === 'prod' ? `${c.name} · prod` : c.name,
       checked: c.id === sel?.connection.id,
@@ -97,17 +99,19 @@
       action: () => select(c.id),
     }));
     if (canAdmin) items.push({ separator: true }, { label: 'Add connection…', icon: 'plus', action: () => void add() });
-    ctxMenu.show(e, items);
+    return items;
   }
+  const pick = (e: MouseEvent): void => ctxMenu.show(e, switchItems());
 
   const more = () => [{ label: 'Connections…', icon: 'pipeline' as const, action: manage }];
 </script>
 
 <div class="ci-page" data-testid="jenkins-page">
   {#if sel && Console?.component}
-    <Console.component connections={mine(sel.provider)} selected={sel.connection.id} onselect={select} onmanage={manage}>
+    <Console.component connections={mine(sel.provider)} selected={sel.connection.id} onselect={select} onmanage={manage} {switchItems}>
       {#snippet switcher()}
-        {#if entries.length > 1}
+        <!-- An admin always gets the menu: its "Add connection…" is the one way to add the other provider's kind. -->
+        {#if entries.length > 1 || canAdmin}
           <button
             type="button"
             class="btn small ghost ci-pick"

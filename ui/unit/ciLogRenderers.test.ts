@@ -169,8 +169,8 @@ test('fields and application log lines', () => {
 });
 
 test('git, input slot, kubernetes rows, groups', () => {
-  const g = git(part('git', [0, 14], { branch: 'release/1.2', commit: '732a624ffff', subject: 'Bump' }), 0, B);
-  assert.ok(g[0].r === 'title' && g[0].text === 'release/1.2 @ 732a624f  Bump');
+  const g = git(part('git', [0, 14], { branch: 'release/1.2', commit: '5e0c9abffff', subject: 'Bump' }), 0, B);
+  assert.ok(g[0].r === 'title' && g[0].text === 'release/1.2 @ 5e0c9abf  Bump');
   assert.ok(g[1].r === 'fold' && g[1].label === 'Git commands · 14 lines');
   const inp = input(part('input', [0, 2], { message: 'Approve to production', outcome: 'waiting' }), 0, B);
   assert.ok(inp[0].r === 'slot' && inp[0].data.message === 'Approve to production');

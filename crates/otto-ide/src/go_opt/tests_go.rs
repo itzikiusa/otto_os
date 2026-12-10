@@ -87,9 +87,20 @@ async fn escape_analysis_on_a_real_module() {
     let Some((_t, root, env, go)) = module() else {
         return;
     };
+    // The inlined log.Printf brings a note at GOROOT's log.go, which is not listed.
+    std::fs::write(
+        root.join("say.go"),
+        "package shop\n\nimport \"log\"\n\nfunc Say(s string) { log.Printf(\"%s\", s) }\n",
+    )
+    .unwrap();
     let plans = plan_modules(std::slice::from_ref(&root), &[]).unwrap();
     let resp = run_escape(&go, &plans, &env).await.unwrap();
     assert!(resp.error.is_none(), "{:?}", resp.error);
+    assert!(resp
+        .items
+        .iter()
+        .all(|i| i.path.starts_with(&*root.to_string_lossy())));
+    assert!(resp.items.iter().any(|i| i.path.ends_with("say.go")));
     let file = root.join("order.go").to_string_lossy().into_owned();
     let moved = resp
         .items

@@ -147,11 +147,11 @@ pub async fn run_escape(
             .iter()
             .filter(|i| i.kind != GoEscapeKind::Other)
             .count();
-        items.extend(
-            parsed
-                .into_iter()
-                .filter(|it| plan.keeps(Path::new(&it.path))),
-        );
+        // Code inlined from GOROOT or the module cache is noted at its own file: not this module's.
+        items.extend(parsed.into_iter().filter(|it| {
+            let p = Path::new(&it.path);
+            p.starts_with(&plan.dir) && plan.keeps(p)
+        }));
         if !out.success() {
             let msg = tail(&format!("{}\n{}", out.stdout, out.stderr), 4000);
             if notes == 0 && plans.len() == 1 {

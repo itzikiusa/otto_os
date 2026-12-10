@@ -13,7 +13,7 @@
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { ide, ideBasename, ideTargetKey, type IdeRunConfig } from '../ideStore.svelte';
-  import { resolveRepoRootForPath } from '../store/ideRepoTestAndBuildTags';
+  import { findContainingRoot } from '../shell/ideProjectHelpers';
   import { debugService, restartDebugSession, selectDebugSession, serviceDebugSessions, stopDebugSession } from './ideServiceDebug';
   import { ideServicesLive } from './ideServicesLive.svelte';
   import { loadServicesView, saveServicesView, serviceItems, serviceRows, stateLabel, type ServiceRow } from './ideServicesModel';
@@ -45,8 +45,10 @@
     const on = (dockVisible?.() ?? true) && Boolean(ide.target.root) && !ide.collabIsGuest;
     void ide.target.kind; void ide.target.connection_id;
     if (!on) return;
-    untrack(() => ideServicesLive.connect(ide.targetQuery()));
-    return () => ideServicesLive.disconnect();
+    // After a reload the debug sessions are followed from here too, so their rows say Debugging.
+    const ctl = new AbortController();
+    untrack(() => { ideServicesLive.connect(ide.targetQuery()); void ide.debugHub.followLive(ctl.signal); });
+    return () => { ctl.abort(); ideServicesLive.disconnect(); };
   });
   // The detected configurations come with the full environment load: once per project
   // (a failed one shows Retry instead of trying again by itself).
@@ -59,7 +61,9 @@
   });
 
   function groupOf(cfg: IdeRunConfig): string {
-    return resolveRepoRootForPath(ide.target.root, ide.projectRoots, cfg.cwd || cfg.target_path).path;
+    // `/tmp` ≡ `/private/tmp`: the daemon answers canonical paths, a picked folder may not be.
+    const p = cfg.cwd || cfg.target_path;
+    return (p && findContainingRoot(p, ide.projectRoots)?.path) || ide.target.root;
   }
   function groupLabel(path: string): string {
     return ide.projectRoots.find((r) => r.path === path)?.name || ideBasename(path) || path;
@@ -70,7 +74,10 @@
   const liveCount = $derived(rows.filter((r) => r.live).length);
 
   $effect(() => {
-    if (scrollRestored || !listEl || items.length === 0) return;
+    // After the detected configurations and the first live frame: rows they add above
+    // would shift the list.
+    if (scrollRestored || !listEl || items.length === 0 || ideServicesLive.loading) return;
+    if (ide.envLoading || !(ide.envState.envFullLoaded || ide.envError)) return;
     scrollRestored = true;
     listEl.scrollTop = view.scrollTop;
   });
@@ -164,7 +171,7 @@
             <div class="svc-row" class:is-selected={view.selected === row.cfg.id} role="listitem" oncontextmenu={(e) => { e.preventDefault(); rowMenu(e, row); }}>
               <button type="button" class="svc-main" title={row.run || row.debug ? `${row.cfg.name}: show ${row.debug ? 'the debug session' : 'its output'}` : row.cfg.name} onclick={() => openRow(row)}>
                 <span class="svc-dot" data-state={row.state} aria-hidden="true"></span>
-                <span class="svc-name ellipsis" dir="auto">{row.cfg.name}</span>
+                <span class="svc-name ellipsis" dir="auto">{it.name}</span>
                 {#if !phone}<span class="svc-kind dim ellipsis" dir="ltr">{row.cfg.runner.replaceAll('_', ' ')}</span>{/if}
                 <span class="svc-state" data-state={row.state}>{stateLabel(row)}</span>
               </button>
@@ -235,4 +242,8 @@
     .svc-act { min-inline-size: 44px; block-size: 44px; }
     .svc-row { contain-intrinsic-size: auto 44px; }
   }
+  /* A phone gets touch-size rows even when it reports a fine pointer. */
+  .phone :is(.svc-main, .svc-group) { min-block-size: 44px; }
+  .phone .svc-act { min-inline-size: 44px; block-size: 44px; }
+  .phone .svc-row { contain-intrinsic-size: auto 44px; }
 </style>

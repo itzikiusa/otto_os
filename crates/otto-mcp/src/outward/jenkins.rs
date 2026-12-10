@@ -396,6 +396,8 @@ mod tests {
         assert!(!DANGEROUS.contains(&"ci_environments"));
         assert!(!OPT_IN_READS.contains(&"ci_environments"));
         assert!(pin_global("ci_environments"));
+        // A controller by name or id, like the jenkins_* tools.
+        assert!(REF_ARGS.contains(&("ci_environments", "controller_id", "jenkins_controller")));
         let call = exec_route(
             "ci_environments",
             &json!({"controller_id":"c1","job":"shop/gateway"}),

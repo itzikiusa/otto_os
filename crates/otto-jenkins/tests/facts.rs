@@ -264,6 +264,61 @@ async fn a_finished_build_is_fetched_once_and_a_quiet_refresh_costs_one_request(
 }
 
 #[tokio::test]
+async fn a_job_keeps_its_newest_builds_once_new_ones_arrive() {
+    let keep = otto_jenkins::facts::KEEP as u64;
+    let newest = keep + 200;
+    let jobs = jobs_with(&[("api", newest, &[]), ("web", 3, &[])]);
+    let j = jenkins(jobs.clone()).await;
+    let (base, id, ctx) = otto(j.port).await;
+    let h = format!("{base}/jenkins/controllers/{id}/history?job=api");
+    let cached = |job: &'static str| {
+        let pool = ctx.pool.clone();
+        async move {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT COUNT(*), MIN(number) FROM jenkins_build_facts WHERE job = ?",
+            )
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    get(format!("{base}/jenkins/controllers/{id}/history?job=web")).await;
+    // Paging back caches past the cap: paging alone never drops a build.
+    let mut offset = 0;
+    while offset < keep + 100 {
+        get(format!("{h}&offset={offset}&limit=100")).await;
+        offset += 100;
+    }
+    assert_eq!(
+        cached("api").await,
+        ((keep + 100) as i64, (newest - keep - 99) as i64)
+    );
+
+    // A refresh with nothing new keeps them; a new build drops all past the newest KEEP.
+    get(format!("{h}&refresh=true")).await;
+    assert_eq!(cached("api").await.0, (keep + 100) as i64);
+    jobs.lock().unwrap().get_mut("api").unwrap().newest = newest + 1;
+    let v = get(format!("{h}&refresh=true")).await;
+    assert_eq!(
+        cached("api").await,
+        (keep as i64, (newest + 2 - keep) as i64)
+    );
+    assert_eq!(v["total"], keep);
+    assert_eq!(
+        v["more_in_jenkins"], true,
+        "the cache no longer reaches the oldest"
+    );
+    assert_eq!(cached("web").await, (3, 1), "other jobs untouched");
+
+    // Paging past the cap reads the dropped builds from Jenkins again.
+    take(&j);
+    let v = get(format!("{h}&offset={keep}&limit=30")).await;
+    assert_eq!(take(&j).len(), 1);
+    assert_eq!(v["rows"][0]["number"], newest + 1 - keep);
+}
+
+#[tokio::test]
 async fn stage_ticks_are_fetched_lazily_and_kept_for_finished_builds() {
     let jobs = jobs_with(&[("api", 12, &[12])]);
     let j = jenkins(jobs).await;

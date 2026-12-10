@@ -17,7 +17,7 @@
   import { formatBytes } from '../../lib/metric-format';
   import { loadErrorText } from '../../lib/loadError';
   import { toastError } from '../../lib/toastError';
-  import { plural } from '../../lib/plural';
+  import { plural, pluralNoun } from '../../lib/plural';
   import { sectionLabel } from './sections';
   import SectionIntro from './SectionIntro.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
@@ -50,11 +50,13 @@
   }
 
   onMount(() => {
-    if (!report) void load();
-    // The page body scrolls; keep its position across visits.
-    const body = root?.closest<HTMLElement>('.page-body');
+    // The page body scrolls; keep its position across visits (restored once
+    // the rows are there to scroll).
+    const body = root?.querySelector<HTMLElement>('.page-body');
+    const restore = () => requestAnimationFrame(() => body && (body.scrollTop = view.scroll));
+    if (report) restore();
+    else void load().then(restore);
     if (!body) return;
-    requestAnimationFrame(() => (body.scrollTop = view.scroll));
     let t: ReturnType<typeof setTimeout> | undefined;
     const onScroll = () => {
       clearTimeout(t);
@@ -164,7 +166,7 @@
   }
 
   const PREVIEW_ROWS = 30;
-  const kindLabel = { rows: 'rows', partition: 'rows', folder: 'files', file: 'file' } as const;
+  const kindLabel = { rows: 'row', partition: 'row', folder: 'file', file: 'file' } as const;
 </script>
 
 <div class="settings-section" bind:this={root}>
@@ -236,7 +238,7 @@
                             {#each preview.items.slice(0, PREVIEW_ROWS) as it, i (i)}
                               <li>
                                 <span class="mono">{it.what}</span>
-                                <span class="size">{it.count.toLocaleString()} {kindLabel[it.kind]} · {formatBytes(it.bytes)}</span>
+                                <span class="size">{it.count.toLocaleString()} {pluralNoun(it.count, kindLabel[it.kind])} · {formatBytes(it.bytes)}</span>
                               </li>
                             {/each}
                           </ul>
@@ -396,12 +398,12 @@
   .preview p {
     margin: 0;
   }
+  /* Phone: a 44 px finger target for every row and control. */
   @media (pointer: coarse) {
-    .cat-row {
-      min-block-size: var(--hit-min);
-    }
-    .controls select {
-      min-block-size: var(--hit-min);
+    .cat-row,
+    .controls select,
+    .controls :global(.btn) {
+      min-block-size: 44px;
     }
   }
   @media (max-width: 640px) {

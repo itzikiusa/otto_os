@@ -936,12 +936,8 @@ impl Detect<'_> {
                 }
             } else if let Some(m) = s.strip_prefix("Commit message: ") {
                 data["subject"] = m.trim_matches('"').into();
-            } else if let Some(u) = s
-                .strip_prefix("> git config remote.origin.url ")
-                .or_else(|| s.strip_prefix("Fetching upstream changes from "))
-                .or_else(|| s.strip_prefix("Cloning repository "))
-            {
-                data["remote"] = u.split_whitespace().next().unwrap_or("").into();
+            } else if let Some(u) = super::parse::git_remote(s) {
+                data["remote"] = u.into();
             }
         }
         Some((len, part(Kind::Git, Some("git".into()), Some(data))))

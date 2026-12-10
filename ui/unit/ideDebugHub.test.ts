@@ -16,7 +16,7 @@ const snap = (id: string, state: string, extra: Partial<Snap> = {}): Snap => ({
 });
 
 function setup(storage = new Map<string, string>()) {
-  const calls = { put: [] as string[], actions: [] as string[], streams: [] as string[], aborted: [] as string[], hold: null as Promise<void> | null };
+  const calls = { put: [] as string[], actions: [] as string[], streams: [] as string[], aborted: [] as string[], hold: null as Promise<void> | null, daemon: [] as Snap[] };
   const m = {
     normalizeIncomingDebugSnapshot: (_h: unknown, raw: Snap) => ({ snap: raw }),
     syncSnapshotBreakpointsToStore: () => {},
@@ -36,7 +36,10 @@ function setup(storage = new Map<string, string>()) {
     },
   };
   const { IdeDebugHub } = loadSource(new URL('../src/modules/ide/store/ideDebugHub.ts', import.meta.url), {
-    '../../../lib/api/client': { api: { put: async (url: string) => { calls.put.push(url); throw new Error('offline'); } } },
+    '../../../lib/api/client': { api: {
+      put: async (url: string) => { calls.put.push(url); throw new Error('offline'); },
+      bg: { get: async () => ({ sessions: calls.daemon }) },
+    } },
     '../../../lib/idePreferences.svelte': { idePreferences: { current: { autoSave: false } } },
     '../../../lib/storage': { lsGet: (k: string) => storage.get(k) ?? null, lsSet: (k: string, v: string) => storage.set(k, v) },
     './ideLazyModules': { debugEnvLoaded: () => m, loadDebugEnvMod: async () => m },
@@ -185,5 +188,20 @@ describe('IdeDebugHub: several sessions in one window', () => {
     assert.deepEqual(plain(calls.streams.sort()), ['gw', 'web']);
     hub.dropAll();
     assert.deepEqual(plain(calls.aborted.sort()), ['gw', 'web'], 'leaving the project ends every stream');
+  });
+
+  it('after a reload any panel that shows sessions (Services too) re-attaches the live ones', async () => {
+    const { hub, calls } = setup(new Map());
+    calls.daemon = [snap('web', 'running', { target_root: '/ws' }), snap('gw', 'running', { target_root: '/ws' })];
+    await hub.followLive(new AbortController().signal);
+    assert.deepEqual(plain(hub.items.map((i: { id: string }) => i.id)), ['gw', 'web']);
+  });
+
+  it('after a reload the chips keep start order when the newer session is the one shown', async () => {
+    const { hub, host } = setup(new Map([['otto.ide.debugSelected:local:/ws', 'web']]));
+    // Newest first, as the daemon lists them: gw started first.
+    await hub.reattach([snap('web', 'running', { target_root: '/ws' }), snap('gw', 'running', { target_root: '/ws' })]);
+    assert.equal(host.activeDebug?.id, 'web');
+    assert.deepEqual(plain(hub.items.map((i: { id: string }) => i.id)), ['gw', 'web']);
   });
 });

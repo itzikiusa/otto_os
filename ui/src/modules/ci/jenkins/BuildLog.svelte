@@ -67,7 +67,9 @@
   });
   $effect(() => {
     const m = model;
-    m.start();
+    // Untracked: the first tick reads the model's outline synchronously, and a
+    // tracked read would dispose the model (and stop its poller) when it lands.
+    untrack(() => m.start());
     return () => m.dispose();
   });
 
@@ -215,7 +217,8 @@
     const { index, there } = seekRow(rows, p.line);
     if (index < 0) return;
     target = { index, offset: rows[index].line === p.line ? p.offset : 0, center: p.center, v: ++tv };
-    if (there) pending = null;
+    // A body still loading above would push the line down when it lands: seek again then.
+    if (there && !rows.slice(0, index).some((r) => r.t === 'wait')) pending = null;
   }
   $effect(() => {
     void rows;
@@ -238,7 +241,7 @@
         pending = { line: anchor.line, offset: anchor.offset, center: false };
         for (const s of o.stages) if (view.folds[`s${s.id}`] && s.lines[0] <= anchor.line && anchor.line < s.lines[1]) void model.needPage(s.id, 0);
         seek();
-      } else if (o.first_error && !o.more && view.mode === 'structured') {
+      } else if (o.first_error && !o.more && o.result !== 'SUCCESS' && view.mode === 'structured') {
         reveal(o.first_error.line, o.first_error.stage, o.first_error.block, true);
       } else if (stage) {
         revealStage(stage.name);

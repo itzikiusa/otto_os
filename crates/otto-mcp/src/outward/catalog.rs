@@ -392,8 +392,9 @@ pub const NATIVE_SESSION_WRITERS: &[&str] = &[
 /// (the CI actions: a person confirms them). The governed path runs such a
 /// call as the person once a person approved it or the person's
 /// auto-approve rule covered it — the approval is the confirmation — and
-/// otherwise keeps the agent binding, which the route refuses. Each entry
-/// must also be in [`DANGEROUS`].
+/// otherwise keeps the agent binding, which the route refuses. A token's
+/// write grant never skips their card. Each entry must also be in
+/// [`DANGEROUS`].
 pub const GOVERNED_AS_PERSON: &[&str] = &["argocd_action", "jenkins_build", "jenkins_build_action"];
 
 /// Governed tools whose self-call target is a PERSON-ONLY (Admin-class)

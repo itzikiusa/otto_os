@@ -10,7 +10,9 @@
 //!   the approved call then runs AS THE PERSON (the route refuses the
 //!   agent's own credential, which stays refused when called directly);
 //! - an auto-approve rule narrowed with `args_match` runs only the calls it
-//!   names, and the rule view says whether it reaches production.
+//!   names, and the rule view says whether it reaches production;
+//! - a token with a write grant gets the same card: only a person or a rule
+//!   that covers the call runs it (other writes keep the grant).
 
 use std::sync::{Arc, Mutex};
 
@@ -56,6 +58,7 @@ struct Daemon {
     base: String,
     human: String,
     agent: String,
+    sid: String,
     http: reqwest::Client,
     _tmp: tempfile::TempDir,
 }
@@ -83,10 +86,14 @@ impl Daemon {
     }
 
     async fn agent_invoke(&self, tool: &str, args: Value) -> Value {
+        self.invoke_as(&self.agent, tool, args).await
+    }
+
+    async fn invoke_as(&self, token: &str, tool: &str, args: Value) -> Value {
         let (st, env) = self
             .send(
                 "POST",
-                &self.agent.clone(),
+                token,
                 "/mcp/otto-tools/invoke",
                 Some(json!({"tool": format!("otto.{tool}"), "arguments": args, "wait_seconds": 0})),
             )
@@ -156,13 +163,14 @@ async fn boot() -> Daemon {
         base,
         human,
         agent,
+        sid: session.id.clone(),
         http: reqwest::Client::new(),
         _tmp: tmp,
     };
     // The operator exposes the action (writes are off by default).
     let (st, body) = d
         .send("PATCH", &d.human.clone(), "/mcp/otto-server",
-            Some(json!({"enabled": true, "tools": ["argocd_list_apps", "argocd_get_app", "argocd_action"]})))
+            Some(json!({"enabled": true, "tools": ["argocd_list_apps", "argocd_get_app", "argocd_action", "send_message"]})))
         .await;
     assert_eq!(st, 200, "{body}");
     d
@@ -339,4 +347,85 @@ async fn a_narrowed_rule_auto_approves_only_what_it_names() {
         .filter(|(_, p, _)| p == "/api/v1/applications/shop")
         .count();
     assert_eq!(refreshes, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_with_a_write_grant_still_asks_unless_a_rule_covers_the_call() {
+    let d = boot().await;
+    let (port, seen) = argo().await;
+    let prod = d.connection("cd-prod", port, "prod").await;
+    let dev = d.connection("cd-dev", port, "dev").await;
+    let human = d.human.clone();
+    // Minted without a scope: every enabled tool, writes allowed.
+    let (st, minted) = d
+        .send(
+            "POST",
+            &human,
+            "/mcp/tokens",
+            Some(json!({"label": "automation"})),
+        )
+        .await;
+    assert_eq!(st, 200, "{minted}");
+    let token = minted["token"].as_str().unwrap().to_string();
+    let action =
+        |conn: &str, action: &str| json!({"connection_id": conn, "app": "shop", "action": action});
+
+    // A production sync: a card, nothing sent.
+    let env = d
+        .invoke_as(&token, "argocd_action", action(&prod, "sync"))
+        .await;
+    assert_eq!(env["decision"], "pending_approval", "{env}");
+    assert!(writes(&seen).is_empty());
+
+    // A rule narrowed to dev runs that call, audited as auto-approved…
+    let (st, rule) = d
+        .send(
+            "POST",
+            &human,
+            "/mcp/auto-approve",
+            Some(json!({
+            "scope": "global", "target_kind": "tool", "target": "argocd_action",
+            "allow_irreversible": true, "args_match": {"connection_id": dev, "app": "shop"}})),
+        )
+        .await;
+    assert_eq!(st, 201, "{rule}");
+    let env = d
+        .invoke_as(&token, "argocd_action", action(&dev, "sync"))
+        .await;
+    assert_eq!(env["executed"], true, "{env}");
+    assert_eq!(env["auto_approved_by"]["id"], rule["id"], "{env}");
+    assert_eq!(writes(&seen).len(), 1);
+    // …and not the one it does not name.
+    let env = d
+        .invoke_as(&token, "argocd_action", action(&prod, "rollback"))
+        .await;
+    assert_eq!(env["decision"], "pending_approval", "{env}");
+    assert_eq!(writes(&seen).len(), 1);
+
+    let (_, rows) = d
+        .send("GET", &human, "/mcp/audit?tool=otto.argocd_action", None)
+        .await;
+    let mut decisions: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["decision"].as_str())
+        .collect();
+    decisions.sort();
+    assert_eq!(
+        decisions,
+        ["auto_approved", "pending_approval", "pending_approval"],
+        "{rows}"
+    );
+
+    // Another write keeps the token's grant: it runs, no card.
+    let env = d
+        .invoke_as(
+            &token,
+            "send_message",
+            json!({"session_id": d.sid, "text": "hi"}),
+        )
+        .await;
+    assert_ne!(env["decision"], "pending_approval", "{env}");
+    assert_eq!(env["executed"], true, "{env}");
 }

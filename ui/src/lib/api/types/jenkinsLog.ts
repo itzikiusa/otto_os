@@ -76,7 +76,7 @@ export interface JenkinsLogOutline {
  * period, seconds?, last? } · docker_build { steps, cached, image? } · docker_push
  * { layers, pushed, existed, digest? } · tests { passed, failed, skipped } ·
  * input { message, outcome: 'waiting' | 'approved' | 'aborted', by? } · git
- * { commit?, branch?, subject? } · setup { template?, libraries? } · step { steps }.
+ * { commit?, branch?, subject?, remote? (without user:token) } · setup { template?, libraries? } · step { steps }.
  */
 export interface JenkinsLogBlock {
   id: number;

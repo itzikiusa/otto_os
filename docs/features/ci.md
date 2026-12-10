@@ -145,8 +145,9 @@ search". Code: `crates/otto-jenkins/src/facts.rs` (the cache), `history.rs`
 - **A controller by name.** Every `/jenkins/controllers/{id}/…` route (and
   so every agent tool that calls one) takes the controller's name as well as
   its id; a name two controllers share is refused with their ids.
-- Removing a controller removes its pins and cached facts. The cache has no
-  size cap yet.
+- Removing a controller removes its pins and cached facts. Per job the cache
+  keeps the newest 300 builds (ten History pages): a refresh that writes new
+  builds drops the older ones, and paging back reads them from Jenkins again.
 
 ## The build log
 
@@ -301,7 +302,8 @@ Agents read a job's parameters, recent builds and pending inputs
 (`otto_jenkins_wait_build`). Two actions — `otto_jenkins_build` (with
 `dry_run` to check without sending) and `otto_jenkins_build_action` (abort,
 rebuild, proceed or abort an input step) — are off until enabled under MCP →
-Otto server, and every call waits for your approval. The card names the
+Otto server, and every call waits for your approval — also from an MCP
+token with a write grant, which skips the card for other writes. The card names the
 controller, PRODUCTION when it is, the values and the Jenkins user. An
 auto-approve rule for one of them needs the irreversible toggle and can be
 narrowed to a controller and job; a rule that can reach production says

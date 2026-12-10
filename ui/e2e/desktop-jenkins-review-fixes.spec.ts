@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
-import { openPage } from './helpers';
+import { expectInBuildLog, openPage } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Jenkins review fixes — REAL end-to-end against the Jenkins sandbox
@@ -111,7 +111,7 @@ test.afterAll(async () => {
   if (api && ctl) await api.ctx.delete(c()).catch(() => {});
 });
 
-test('a console over 32 MiB opens at its tail', async ({ page }) => {
+test('a console over 32 MiB opens, whole, through the log engine', async ({ page }) => {
   const head = await jenkins(`job/${PROBE}/1/logText/progressiveText?start=0`, { method: 'HEAD' });
   const size = Number(head.headers.get('x-text-size'));
   expect(size).toBeGreaterThan(CAP);
@@ -134,8 +134,10 @@ test('a console over 32 MiB opens at its tail', async ({ page }) => {
   await openPage(page, 'ci');
   await page.getByTestId(`jk-job-${PROBE}`).click();
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '1', { timeout: 30_000 });
-  await expect(page.getByTestId('jk-log-kept')).toHaveText(/Earlier lines are not kept here\./, { timeout: 30_000 });
-  await expect(page.getByTestId('jk-log')).toContainText('Finished: SUCCESS');
+  // The page reads it through the log engine: the whole console, never whole in the page.
+  await expect(page.getByTestId('jk-log')).toContainText(/[\d,]+ lines/, { timeout: 60_000 });
+  await expectInBuildLog(page, 'big log line 420000 ', 60_000);
+  await expectInBuildLog(page, 'Finished: SUCCESS', 60_000);
   await shot(page, 'desktop-light-big-log-tail');
 });
 

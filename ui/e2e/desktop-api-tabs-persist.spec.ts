@@ -7,8 +7,7 @@ import { openApiEditor } from './helpers';
 //   • Edited tabs (method/url/headers) + the active index survive a reload,
 //     so reopening the app restores the calls you had open — not only History.
 //   • A closed tab stays closed after reload.
-//   • Tab sets are keyed per workspace: switching workspaces swaps tab sets
-//     without leaking drafts between them.
+//   • The API client is app-wide: switching workspaces keeps the open tabs.
 //   • A corrupt persisted payload is discarded gracefully (fresh blank tab,
 //     page still functional and re-persisting).
 //
@@ -34,7 +33,8 @@ test.beforeEach(async ({ page }, testInfo) => {
 });
 
 const urlInput = (page: Page) => page.getByLabel('Request URL');
-const methodSelect = (page: Page) => page.getByLabel('HTTP method');
+// exact: the tree's "Filter by HTTP method" chips also match a loose label.
+const methodSelect = (page: Page) => page.getByLabel('HTTP method', { exact: true });
 const tabs = (page: Page) => page.locator('.req-tab');
 
 /** Give the store's debounced localStorage write time to land. */
@@ -55,7 +55,7 @@ test('open tabs + active index survive a reload', async ({ page }) => {
   // Tab 1: POST https://example.com/one with a custom header.
   await methodSelect(page).selectOption('POST');
   await urlInput(page).fill('https://example.com/one');
-  await page.getByRole('tab', { name: 'Headers', exact: true }).click();
+  await page.getByRole('tab', { name: /^Headers/ }).click();
   await page.getByRole('button', { name: 'Add header' }).click();
   await page.locator('.kv-row .kv-key').last().fill('X-Persist');
   await page.locator('.kv-row .kv-val').last().fill('yes');
@@ -78,7 +78,7 @@ test('open tabs + active index survive a reload', async ({ page }) => {
   await tabs(page).first().click();
   await expect(methodSelect(page)).toHaveValue('POST');
   await expect(urlInput(page)).toHaveValue('https://example.com/one');
-  await page.getByRole('tab', { name: 'Headers', exact: true }).click();
+  await page.getByRole('tab', { name: /^Headers/ }).click();
   await expect(page.locator('.kv-row .kv-key').last()).toHaveValue('X-Persist');
   await expect(page.locator('.kv-row .kv-val').last()).toHaveValue('yes');
 });
@@ -109,26 +109,21 @@ test('a closed tab stays closed after reload', async ({ page }) => {
   await expect(tabs(page).nth(1)).toContainText('keep-2');
 });
 
-test('tab sets are per-workspace', async ({ page }) => {
+test('a workspace switch keeps the open tabs (app-wide)', async ({ page }) => {
   await openApiEditor(page);
-  await urlInput(page).fill('https://a.example.com/only-in-A');
+  await urlInput(page).fill('https://a.example.com/kept');
   await settleWrite(page);
 
-  // Workspace B starts blank; give it its own tab.
+  // B shows the same tab, and an edit there is the same tab's.
   await switchWorkspace(page, wsB);
   await expect(tabs(page)).toHaveCount(1);
-  await expect(urlInput(page)).toHaveValue('');
-  await urlInput(page).fill('https://b.example.com/only-in-B');
+  await expect(urlInput(page)).toHaveValue('https://a.example.com/kept');
+  await urlInput(page).fill('https://b.example.com/edited-in-B');
   await settleWrite(page);
 
-  // Back to A: A's draft is intact, B's did not leak in.
   await switchWorkspace(page, wsA);
   await expect(tabs(page)).toHaveCount(1);
-  await expect(urlInput(page)).toHaveValue('https://a.example.com/only-in-A');
-
-  // And B still holds its own.
-  await switchWorkspace(page, wsB);
-  await expect(urlInput(page)).toHaveValue('https://b.example.com/only-in-B');
+  await expect(urlInput(page)).toHaveValue('https://b.example.com/edited-in-B');
 });
 
 test('corrupt persisted payload is discarded gracefully', async ({ page }) => {

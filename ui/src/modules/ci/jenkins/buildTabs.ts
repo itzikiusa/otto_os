@@ -13,6 +13,8 @@ export interface BuildTabProps {
   number: number;
   /** Open another build of the job. */
   onpick: (n: number) => void;
+  /** This build's ended deploy stages (named "deploy…"), from the stages the page already follows. */
+  deploysEnded?: number;
 }
 
 export interface BuildTabDef {

@@ -27,6 +27,9 @@ pub const SYNC_MAX_BYTES: u64 = 16 * 1024 * 1024;
 pub const SYNC_MAX_TIME: Duration = Duration::from_secs(2);
 /// Builds kept parsed in memory.
 const LIVE_MAX: usize = 8;
+/// Console bytes the builds kept in memory may add up to (a parsed 100 MB
+/// log holds about 250 MB of outline): past it the idle ones go first.
+const LIVE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 const NOTE_OPEN: &[u8] = b"\x1b[8mha:";
 const NOTE_CLOSE: &[u8] = b"\x1b[0m";
@@ -40,7 +43,8 @@ pub const DIR: &str = "jenkins-logs";
 pub struct Entry {
     parser: Option<Parser>,
     outline: Arc<Outline>,
-    /// Raw console bytes read from Jenkins (the next `start`).
+    /// Jenkins' raw console offset the file holds (the next `start`). Its
+    /// `progressiveText` body is longer: CRLF for the file's LF.
     pub fetched: u64,
     /// Jenkins' raw console size when last asked.
     pub total: Option<u64>,
@@ -164,24 +168,39 @@ pub async fn entry(
             }
         }
     };
+    let incoming = e.fetched;
     let shared = Arc::new(tokio::sync::Mutex::new(e));
     let mut map = live();
-    if map.len() >= LIVE_MAX {
-        // Forget the least recently used build that nobody is reading.
-        if let Some(old) = map
-            .iter()
-            .filter(|(_, (e, _))| Arc::strong_count(e) == 1)
-            .min_by_key(|(_, (_, used))| *used)
-            .map(|(k, _)| k.clone())
-        {
-            map.remove(&old);
-        }
-    }
+    make_room(&mut map, incoming);
     Ok(map
         .entry(stem)
         .or_insert((shared, Instant::now()))
         .0
         .clone())
+}
+
+/// Forget the least recently used builds that nobody is reading until one
+/// more of `incoming` console bytes fits: at most [`LIVE_MAX`] builds and
+/// [`LIVE_MAX_BYTES`] (a build being read counts and stays).
+fn make_room(map: &mut HashMap<PathBuf, (Shared, Instant)>, incoming: u64) {
+    loop {
+        let held: u64 = map
+            .values()
+            .map(|(e, _)| e.try_lock().map_or(0, |g| g.fetched))
+            .sum();
+        if map.len() < LIVE_MAX && held + incoming <= LIVE_MAX_BYTES {
+            return;
+        }
+        let Some(old) = map
+            .iter()
+            .filter(|(_, (e, _))| Arc::strong_count(e) == 1)
+            .min_by_key(|(_, (_, used))| *used)
+            .map(|(k, _)| k.clone())
+        else {
+            return;
+        };
+        map.remove(&old);
+    }
 }
 
 fn io_err(e: std::io::Error) -> otto_core::Error {
@@ -217,6 +236,9 @@ pub async fn sync(
     if e.complete {
         return Ok(());
     }
+    // `fetched` is Jenkins' raw offset of what the file holds; what was held
+    // back last time lies past it and comes again.
+    e.carry.clear();
     let path = format!(
         "{}{number}/logText/progressiveText?start={}",
         crate::client::job_path(job),
@@ -269,10 +291,25 @@ pub async fn sync(
             let (used, clean) = clean_prefix(&e.carry, true);
             append(e, &mut file, used, &clean).await?;
             file.flush().await.ok();
+        }
+        // Read to its end: Jenkins' own offset is exact (the count above
+        // assumes every CRLF was Jenkins' LF, which a Windows agent's own
+        // CRLF is not), less what was held back.
+        if let Some(t) = total {
+            e.fetched = t.saturating_sub(e.carry.len() as u64 - crlfs(&e.carry));
+        }
+        if !more {
             finish(e, root).await;
         }
     }
     Ok(())
+}
+
+/// `progressiveText` sends the log's LF as CRLF while its offsets
+/// (`start`, `X-Text-Size`) count the file's bytes: the CRLF pairs in
+/// `raw`, to take off the bytes read.
+fn crlfs(raw: &[u8]) -> u64 {
+    raw.windows(2).filter(|w| w == b"\r\n").count() as u64
 }
 
 async fn append(
@@ -290,7 +327,7 @@ async fn append(
     if let Some(p) = e.parser.as_mut() {
         p.feed(clean);
     }
-    e.fetched += used as u64;
+    e.fetched += used as u64 - crlfs(&e.carry[..used]);
     e.carry.drain(..used);
     Ok(())
 }
@@ -465,6 +502,14 @@ pub fn clear(root: &Path) -> Cleared {
     }
 }
 
+/// Forget the builds kept in memory whose log file is gone (Settings →
+/// Storage removed it), so their next read starts over from Jenkins instead
+/// of failing on the missing file.
+#[allow(clippy::disallowed_methods)]
+pub fn forget_removed() {
+    live().retain(|stem, _| with_ext(stem, ".log").exists());
+}
+
 /// Remove the oldest finished builds until the cache fits `cap`; a running
 /// build (no outline yet) and `keep` stay.
 #[allow(clippy::disallowed_methods)]
@@ -493,5 +538,57 @@ pub fn evict(root: &Path, cap: u64, keep: &Path) {
             let _ = std::fs::remove_file(stem.with_file_name(format!("{name}{ext}")));
         }
         total = total.saturating_sub(bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kept(fetched: u64) -> Shared {
+        Arc::new(tokio::sync::Mutex::new(Entry {
+            parser: None,
+            outline: Arc::default(),
+            fetched,
+            total: Some(fetched),
+            more: false,
+            complete: true,
+            carry: Vec::new(),
+            log: PathBuf::new(),
+            outline_path: PathBuf::new(),
+        }))
+    }
+
+    #[test]
+    fn large_logs_kept_in_memory_do_not_add_up() {
+        const MB: u64 = 1024 * 1024;
+        let t = Instant::now();
+        let mut map: HashMap<PathBuf, (Shared, Instant)> = HashMap::new();
+        let read = kept(30 * MB); // someone is reading it: stays
+        let _reader = read.clone();
+        map.insert("read".into(), (read, t));
+        map.insert("old".into(), (kept(30 * MB), t + Duration::from_secs(1)));
+        map.insert("small".into(), (kept(MB), t + Duration::from_secs(2)));
+        // Another large log: the idle large one goes, oldest first; the rest fit.
+        make_room(&mut map, 20 * MB);
+        let mut left: Vec<_> = map.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, [PathBuf::from("read"), PathBuf::from("small")]);
+        // Nothing idle is left to forget past the cap: the reader stays.
+        make_room(&mut map, 100 * MB);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(Path::new("read")));
+        // The count cap still holds for small logs.
+        let mut map: HashMap<PathBuf, (Shared, Instant)> = (0..LIVE_MAX)
+            .map(|i| {
+                (
+                    PathBuf::from(i.to_string()),
+                    (kept(MB), t + Duration::from_secs(i as u64)),
+                )
+            })
+            .collect();
+        make_room(&mut map, MB);
+        assert_eq!(map.len(), LIVE_MAX - 1);
+        assert!(!map.contains_key(Path::new("0")));
     }
 }

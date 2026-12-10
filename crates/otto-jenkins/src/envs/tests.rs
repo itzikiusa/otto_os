@@ -280,20 +280,20 @@ fn versions_come_from_the_file_then_the_subject() {
 
 #[test]
 fn build_and_source_commit_come_from_the_version() {
-    assert_eq!(build_of("6.00.10-334-732a624"), Some(334));
+    assert_eq!(build_of("4.12.3-217-5e0c9ab"), Some(217));
     assert_eq!(build_of("26.12.08-7-0a1b2c3d"), Some(7));
     assert_eq!(build_of("1.2.3"), None);
-    assert_eq!(build_of("334"), None);
+    assert_eq!(build_of("217"), None);
     assert_eq!(build_of("1.2.3-rc1"), None);
     assert_eq!(
-        source_commit_of("6.00.10-334-732a624").as_deref(),
-        Some("732a624")
+        source_commit_of("4.12.3-217-5e0c9ab").as_deref(),
+        Some("5e0c9ab")
     );
     assert_eq!(
         source_commit_of("1.0-1-ABCDEF0123").as_deref(),
         Some("abcdef0123")
     );
-    assert_eq!(source_commit_of("1.2.3-334"), None);
+    assert_eq!(source_commit_of("1.2.3-217"), None);
     assert_eq!(source_commit_of("1.2.3-xyz1234"), None);
     assert_eq!(source_commit_of("nodash"), None);
 }
@@ -481,6 +481,75 @@ async fn a_version_file_without_the_key_falls_back_to_the_subject() {
         .await
         .unwrap();
     assert_eq!(rows[1].build, Some(11));
+    assert_eq!(rows[1].error, None);
+}
+
+#[tokio::test]
+async fn a_head_without_a_version_says_why() {
+    let f = fixture();
+    let mut link = fixture_link(&f);
+    // The file is there without the key, and the subject names no version.
+    link.environments[1].branch = "main".into();
+    link.environments[1].version_path = "envs/staging/gateway/values.yml".into();
+    link.version_key = "app.nope".into();
+    let rows = read_environments(&Reader::new(&f.data), &link)
+        .await
+        .unwrap();
+    assert_eq!(rows[1].version, None);
+    let why = rows[1].error.as_deref().unwrap();
+    assert!(
+        why.contains("has no app.nope") && why.contains("subject names none"),
+        "{why}"
+    );
+    // No such file on the branch.
+    link.environments[1].version_path = "nowhere/values.yml".into();
+    let rows = read_environments(&Reader::new(&f.data), &link)
+        .await
+        .unwrap();
+    assert!(
+        rows[1]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("is not on this branch"),
+        "{:?}",
+        rows[1].error
+    );
+    // A row with a version has no error.
+    assert_eq!(rows[0].error, None);
+}
+
+#[tokio::test]
+async fn a_folder_per_environment_changes_when_its_folder_does() {
+    let f = fixture();
+    let work = f._tmp.path().join("deploy-work");
+    let yml = "app:\n  service:\n    version: 1.0.2-13-abcdef0\n";
+    let later = commit(
+        &work,
+        "envs/staging/gateway/values.yml",
+        yml,
+        "staging only",
+    );
+    let bare = f.deploy.trim_start_matches("file://");
+    g(&work, &["push", "-q", bare, "main"]);
+    let mut link = fixture_link(&f);
+    for (e, env) in link.environments.iter_mut().zip(["staging", "production"]) {
+        e.branch = "main".into();
+        e.path = format!("envs/{env}/gateway");
+        e.version_path = format!("envs/{env}/gateway/values.yml");
+    }
+    let rows = read_environments(&Reader::new(&f.data), &link)
+        .await
+        .unwrap();
+    // Both read the one branch's head; each changed when its own folder did.
+    for row in &rows[..2] {
+        assert_eq!(row.commit.as_ref().unwrap().sha, later);
+    }
+    assert_eq!(rows[0].changed.as_ref().unwrap().sha, later);
+    assert_eq!(rows[0].version.as_deref(), Some("1.0.2-13-abcdef0"));
+    assert_eq!(rows[1].changed.as_ref().unwrap().subject, "envs");
+    // A branch per environment (root path) has no separate change.
+    assert_eq!(rows[2].changed, None);
 }
 
 #[tokio::test]
@@ -531,6 +600,46 @@ async fn compare_diffs_the_version_file_and_lists_source_commits() {
         compare(&reader, &link, "Staging", "Nope").await,
         Err(Error::NotFound(_))
     ));
+}
+
+#[test]
+fn an_empty_filter_bounds_the_branches_a_compare_fetches() {
+    let r = |name: String, kind| RemoteRef {
+        name,
+        kind,
+        commit: "c".repeat(40),
+    };
+    let mut refs: Vec<RemoteRef> = (0..45)
+        .map(|i| r(format!("release/1.{i:02}"), RefKind::Branch))
+        .collect();
+    refs.push(r("v1.0.0".into(), RefKind::Tag));
+    let (picked, limited) = compare_refs(&refs, "");
+    assert_eq!(picked.len(), MAX_COMPARE_BRANCHES);
+    assert_eq!(picked[0].name, "release/1.44");
+    assert!(picked.iter().all(|p| p.kind == RefKind::Branch));
+    assert!(limited.unwrap().contains("last 30 of 45 branches"));
+    // Few branches: all of them, no line. A filter: what it matches, tags too.
+    let (picked, limited) = compare_refs(&refs[40..], "");
+    assert_eq!((picked.len(), limited), (5, None));
+    let (picked, limited) = compare_refs(&refs, "1.0, v1");
+    let names: Vec<&str> = picked.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "release/1.00",
+            "release/1.01",
+            "release/1.02",
+            "release/1.03",
+            "release/1.04",
+            "release/1.05",
+            "release/1.06",
+            "release/1.07",
+            "release/1.08",
+            "release/1.09",
+            "v1.0.0"
+        ]
+    );
+    assert_eq!(limited, None);
 }
 
 #[tokio::test]

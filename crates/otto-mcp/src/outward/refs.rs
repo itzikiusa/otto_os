@@ -136,12 +136,14 @@ pub const REF_ARGS: &[(&str, &str, &str)] = &[
         "jenkins_controller",
     ),
     ("jenkins_wait_build", "controller_id", "jenkins_controller"),
+    ("ci_environments", "controller_id", "jenkins_controller"),
     ("jenkins_build", "controller_id", "jenkins_controller"),
     (
         "jenkins_build_action",
         "controller_id",
         "jenkins_controller",
     ),
+    ("argocd_list_apps", "connection_id", "argocd_connection"),
     ("argocd_get_app", "connection_id", "argocd_connection"),
     ("argocd_action", "connection_id", "argocd_connection"),
 ];

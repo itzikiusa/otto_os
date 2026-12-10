@@ -10,6 +10,7 @@
 //! running. A job refreshed in the last [`FRESH_FOR`] is not asked again.
 //! Refreshes run when a job is opened, for pinned jobs on the page's status
 //! tick (`pins.rs`) and in the "search all jobs" fill (`search.rs`).
+//! A refresh that wrote new builds keeps the job's newest [`KEEP`] builds.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -38,6 +39,9 @@ const MAX_PATTERN: usize = 1024;
 pub const FRESH_FOR: Duration = Duration::from_secs(15);
 /// Builds read per page (and the size of the summary window).
 pub const PAGE: usize = 30;
+/// Builds kept per job (pinned or not): ten History pages. Older ones are
+/// dropped when a refresh writes new builds; paging back reads them again.
+pub const KEEP: usize = 10 * PAGE;
 /// Newer builds read in one refresh at most; a bigger gap starts the job's
 /// cache over.
 const MAX_GAP: u64 = 100;
@@ -477,6 +481,9 @@ pub async fn refresh(
             )
             .await?;
         }
+        if !page.is_empty() {
+            prune(pool, controller_id, job).await?;
+        }
     }
     let running: Vec<u64> = cached
         .iter()
@@ -540,6 +547,27 @@ async fn delete_build(pool: &DbPool, controller_id: &str, job: &str, number: u64
     .execute(pool)
     .await
     .map_err(dberr("delete jenkins build facts"))?;
+    Ok(())
+}
+
+/// Drop the job's builds past its newest [`KEEP`]; the cache then no longer
+/// reaches Jenkins' oldest build.
+async fn prune(pool: &DbPool, controller_id: &str, job: &str) -> Result<()> {
+    let gone = sqlx::query(
+        "DELETE FROM jenkins_build_facts WHERE controller_id = ?1 AND job = ?2 AND number < \
+         (SELECT number FROM jenkins_build_facts WHERE controller_id = ?1 AND job = ?2 \
+         ORDER BY number DESC LIMIT 1 OFFSET ?3)",
+    )
+    .bind(controller_id)
+    .bind(job)
+    .bind(KEEP as i64 - 1)
+    .execute(pool)
+    .await
+    .map_err(dberr("prune jenkins build facts"))?
+    .rows_affected();
+    if gone > 0 {
+        set_job_state(pool, controller_id, job, false, Some(false)).await?;
+    }
     Ok(())
 }
 
@@ -658,8 +686,8 @@ mod tests {
             ("#7 - v2.4 hotfix", Some("2.4")),
             ("svc-gateway 10.0.1.2", Some("10.0.1.2")),
             (
-                "#334 - release/6.00.10 [732a624] by A. Person",
-                Some("6.00.10"),
+                "#217 - release/4.12.3 [5e0c9ab] by A. Person",
+                Some("4.12.3"),
             ),
             ("release-2026.12.10", Some("2026.12.10")),
             ("#12", None),

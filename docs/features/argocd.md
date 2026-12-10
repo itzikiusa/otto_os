@@ -71,7 +71,10 @@ An agent session's own credential is refused on every action route.
 files an approval card that names the connection (with a **PRODUCTION**
 marker on a prod connection), the application, the action and every option
 (prune is spelled out). Once approved — or covered by an auto-approve rule —
-the call runs as the person.
+the call runs as the person. This holds for an MCP token with a write grant
+too (one minted without a scope has it): the grant that lets such a token
+skip the card for other writes does not cover `argocd_action`; it asks
+unless a rule covers the call.
 
 **Auto-approve.** MCP → Auto-approve → a per-tool rule for
 `argocd_action` with *allow irreversible*. Narrow it with `args_match`

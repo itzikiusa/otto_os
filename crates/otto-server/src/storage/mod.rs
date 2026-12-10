@@ -283,8 +283,8 @@ pub const CATEGORIES: &[Category] = &[
         id: "ci-env-git",
         label: "CI/CD deploy repositories",
         group: "files",
-        hint: "Narrow git copies of the deploy repositories the Environments tab reads. A repository not read \
-               within the window is removed and fetched again when the tab next needs it.",
+        hint: "Narrow git copies of the deploy repositories the Environments tab reads. A repository not \
+               fetched into within the window is removed and fetched again when the tab next needs it.",
         sources: &[Source::Paths(&[otto_jenkins::envs::git::CACHE_DIR])],
         clean: Clean::OldEntries,
     },
@@ -293,8 +293,8 @@ pub const CATEGORIES: &[Category] = &[
         label: "CI/CD build logs",
         group: "files",
         hint: "Jenkins consoles the build page has read, with their parsed outlines (capped at 1 GB, oldest \
-               builds first). A log not read within the window is removed and read from Jenkins again when \
-               it is next opened.",
+               builds first). A log not fetched within the window is removed and read from Jenkins again \
+               when it is next opened.",
         sources: &[Source::Paths(&[otto_jenkins::joblog::cache::DIR])],
         clean: Clean::OldEntries,
     },
@@ -591,6 +591,13 @@ pub async fn clean(
         }
         Clean::ChPartitions => ch::partitions(ctx, ch_prefixes(cat), days, apply).await?,
         Clean::OldEntries => {
+            // The CI caches' owners: no deploy repository is fetched while
+            // the clean-up runs, and no build stays in memory over removed files.
+            let _fetches = match cat.id {
+                "ci-env-git" => Some(otto_jenkins::envs::git::LOCK.lock().await),
+                _ => None,
+            };
+            let logs = cat.id == "ci-logs";
             let dir = ctx.data_dir.clone();
             let paths = paths_of(cat);
             let since = std::time::SystemTime::from(cutoff);
@@ -598,6 +605,9 @@ pub async fn clean(
                 let found = files::old_entries(&dir, &paths, since);
                 if apply {
                     files::remove(&dir, &found);
+                    if logs {
+                        otto_jenkins::joblog::cache::forget_removed();
+                    }
                 }
                 found
             })

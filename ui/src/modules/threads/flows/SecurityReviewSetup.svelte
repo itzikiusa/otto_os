@@ -295,7 +295,7 @@
               {#if d.environment === 'production'}<input class="input" dir="ltr" value="1" disabled />{:else}<input class="input" type="number" min="1" max="20" bind:value={d.rate_rps} />{/if}
             </label>
           </div>
-          <div class="srs-field"><span>Repository{#if root}<span class="srs-dim"> · a folder inside <span class="mono">{root}</span></span>{/if}</span>
+          <div class="srs-field"><span>Repository{#if root}<span class="srs-dim">{' · '}a folder inside <span class="mono">{root}</span></span>{/if}</span>
             <PathField bind:value={d.repo_path} start={root}><input class="input" dir="ltr" bind:value={d.repo_path} aria-label="Repository folder" placeholder={root ? `${root}/…` : ''} /></PathField>
           </div>
           {#if d.environment === 'production'}
@@ -579,6 +579,14 @@
     .srs select,
     .srs textarea {
       font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */
+    }
+  }
+  /* Phone: 44 px finger targets (the owner sets reviews up from his phone). */
+  @media (pointer: coarse) {
+    .srs input:not([type='checkbox']):not([type='radio']),
+    .srs select,
+    .srs :global(.btn) {
+      min-block-size: 44px;
     }
   }
 </style>

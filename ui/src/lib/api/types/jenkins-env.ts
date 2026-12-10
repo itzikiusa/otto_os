@@ -71,7 +71,10 @@ export interface JenkinsEnvCommit {
 }
 
 export interface JenkinsEnvRow extends JenkinsEnvResolved {
+  /** The branch head (what Argo CD syncs). */
   commit?: JenkinsEnvCommit;
+  /** With a path: the newest commit that touched it (a folder per environment). */
+  changed?: JenkinsEnvCommit;
   version?: string;
   build?: number;
   source_commit?: string;
@@ -96,6 +99,8 @@ export interface JenkinsEnvCompare {
     ahead: JenkinsEnvCommit[];
     behind: JenkinsEnvCommit[];
     note?: string;
+    /** With an empty releases filter and many branches: which were searched. */
+    limited?: string;
   };
 }
 

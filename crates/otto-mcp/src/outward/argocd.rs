@@ -205,7 +205,7 @@ mod tests {
     use super::*;
     use crate::outward::{
         otto_tool_specs, pin_global, route_for as exec_route, Method, DANGEROUS, DEFAULT_ENABLED,
-        GOVERNED_AS_PERSON, IRREVERSIBLE, NATIVE_SESSION_WRITERS, OPT_IN_READS,
+        GOVERNED_AS_PERSON, IRREVERSIBLE, NATIVE_SESSION_WRITERS, OPT_IN_READS, REF_ARGS,
     };
 
     #[test]
@@ -232,6 +232,11 @@ mod tests {
             // Served only through the governed bridge (`otto_argocd_*`).
             assert!(!NATIVE_SESSION_WRITERS.contains(&name), "{name}");
             assert!(pin_global(name), "{name}: connections are global rows");
+            // A connection by name or id.
+            assert!(
+                REF_ARGS.contains(&(name, "connection_id", "argocd_connection")),
+                "{name}"
+            );
         }
     }
 

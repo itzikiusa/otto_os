@@ -168,16 +168,8 @@
   }
 
   onMount(() => {
-    if (ide.activeDebug) return;
     const ctl = new AbortController();
-    void api.bg
-      .get<{ sessions: IdeDebugSessionSnapshot[] }>('/ide/debug/sessions', ctl.signal)
-      .then((list) => {
-        // Only live sessions launched from THIS project (a finished one, or
-        // another project's, would open its files here and seed Rerun wrongly).
-        if (!ide.activeDebug) void ide.debugHub.reattach(list.sessions ?? []);
-      })
-      .catch(() => {});
+    void ide.debugHub.followLive(ctl.signal);
     return () => ctl.abort();
   });
 

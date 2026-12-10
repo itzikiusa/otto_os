@@ -16,6 +16,20 @@ interface RunHost {
   runsHistory: IdeRunState[];
 }
 
+export interface StopChoice { kind: 'run' | 'debug'; id: string; label: string; force: boolean }
+
+/** The toolbar's Stop with more than one run or debug session live: the ones to pick from
+ *  (it never picks one silently). `null`: one at most, Stop acts on the shown one. */
+export function stopChoices(runs: readonly IdeRunState[], debugs: readonly { id: string; name: string; state: string }[]): StopChoice[] | null {
+  const live = runs.filter((r) => r.status === 'running');
+  const sessions = debugs.filter((s) => s.state !== 'exited');
+  if (live.length + sessions.length <= 1) return null;
+  return [
+    ...live.map((r) => ({ kind: 'run' as const, id: r.id, label: `${r.stopping ? 'Kill' : 'Stop'} ${r.title}`, force: Boolean(r.stopping) })),
+    ...sessions.map((s) => ({ kind: 'debug' as const, id: s.id, label: `Stop debugging ${s.name}`, force: false })),
+  ];
+}
+
 /** POST stop (`force`: kill now). `null` when the daemon no longer has the run. */
 export async function requestRunStop(runId: string, force: boolean): Promise<IdeRunState | null> {
   try {
@@ -35,6 +49,9 @@ export async function stopIdeRun(host: RunHost, runId: string | undefined, force
   const run = await requestRunStop(runId, force).catch(() => undefined);
   const cur = host.activeRun;
   if (run === undefined || cur?.id !== runId) return run ?? null;
+  // A kill ends the program within milliseconds: its stream's end frame can land before
+  // this answer (still `running`), which must not bring the run back to life.
+  if (run?.status === 'running' && cur.status !== 'running') return run;
   const next: IdeRunState = run ?? { ...cur, status: cur.status === 'running' ? 'stopped' : cur.status, stopping: false };
   host.activeRun = next;
   if (next.status !== 'running') {

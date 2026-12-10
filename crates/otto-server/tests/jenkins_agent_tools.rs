@@ -272,4 +272,57 @@ async fn agent_builds_are_gated_run_as_the_person_and_narrowed_rules_apply() {
     // Every call left an audit row.
     let (_, rows) = call("GET", &person, "/mcp/audit?tool=otto.jenkins_build", None).await;
     assert!(rows.as_array().unwrap().len() >= 6, "{rows}");
+
+    // A token with a write grant gets the same cards; the narrowed rule still
+    // runs what it names, and a dry run stays a read.
+    let (st, _) = call(
+        "DELETE",
+        &person,
+        &format!("/mcp/auto-approve/{}", wide["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert!(st < 300, "{st}");
+    let (st, minted) = call(
+        "POST",
+        &person,
+        "/mcp/tokens",
+        Some(json!({"label": "automation", "scope": {"allow_writes": true}})),
+    )
+    .await;
+    assert_eq!(st, 200, "{minted}");
+    let token = minted["token"].as_str().unwrap().to_string();
+    let as_token = |tool: &str, args: Value| {
+        call(
+            "POST",
+            &token,
+            "/mcp/otto-tools/invoke",
+            Some(json!({"tool": format!("otto.{tool}"), "arguments": args, "wait_seconds": 0})),
+        )
+    };
+    let (_, env) = as_token(
+        "jenkins_build",
+        json!({"controller_id": "ci", "job": "team/lib"}),
+    )
+    .await;
+    assert_eq!(env["decision"], "pending_approval", "{env}");
+    let (_, env) = as_token("jenkins_build_action",
+        json!({"controller_id": "ci", "job": "team/app", "number": 7, "action": "input_proceed", "input_id": "Deploy"}))
+    .await;
+    assert_eq!(env["decision"], "pending_approval", "{env}");
+    let (_, env) = as_token(
+        "jenkins_build",
+        json!({"controller_id": "ci", "job": "team/lib", "dry_run": true}),
+    )
+    .await;
+    assert_eq!(env["executed"], true, "{env}");
+    assert_eq!(posts().len(), 2);
+    let (_, env) = as_token(
+        "jenkins_build",
+        json!({"controller_id": "ci", "job": "team/app"}),
+    )
+    .await;
+    assert_eq!(env["executed"], true, "{env}");
+    assert_eq!(env["auto_approved_by"]["id"], narrow["id"], "{env}");
+    assert_eq!(posts().len(), 3);
 }

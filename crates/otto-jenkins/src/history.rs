@@ -679,7 +679,7 @@ mod tests {
             image_tag("1.02.03-12-abc1234"),
             Some(("1.02.03".into(), 12))
         );
-        assert_eq!(image_tag("v6.0.1-334-732a624"), Some(("6.0.1".into(), 334)));
+        assert_eq!(image_tag("v4.1.2-217-5e0c9ab"), Some(("4.1.2".into(), 217)));
         assert_eq!(image_tag("1.02.03"), None);
         assert_eq!(image_tag("feature-12-abc1234"), None);
         assert_eq!(image_tag("1.2-x-abc1234"), None);

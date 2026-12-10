@@ -67,6 +67,22 @@ test('production asks for the name for everything that changes the cluster, neve
   for (const id of ['refresh', 'hard_refresh']) assert.equal(mod.confirmFor(conn('prod'), 'shop-prod', { id, verb: 'X', what: 'y' }).typed, undefined, id);
 });
 
+test('a production refresh does not claim to change live data; everything else does', () => {
+  const { mod } = load();
+  const { prodMessage } = loadSource(new URL('../src/lib/confirmProd.ts', import.meta.url), {
+    './confirm.svelte': { confirmer: {} },
+    './status': { envTone: (e: string) => ({ key: e }) },
+    './toast.svelte': { toasts: {} },
+  });
+  const say = (id: string, env: 'dev' | 'prod' = 'prod') => prodMessage(mod.confirmFor(conn(env), 'shop-prod', { id, verb: 'X', what: 'y' }));
+  for (const id of ['refresh', 'hard_refresh']) {
+    assert.match(say(id), /^PRODUCTION — this only re-reads; nothing live changes\./, id);
+    assert.doesNotMatch(say(id), /changes live data/, id);
+  }
+  for (const id of ['sync', 'rollback', 'stop', 'restart', 'abort']) assert.match(say(id), /^PRODUCTION — this changes live data\./, id);
+  assert.doesNotMatch(say('refresh', 'dev'), /PRODUCTION/);
+});
+
 test('every confirmation says what, on which application and who sees it', () => {
   const { mod } = load();
   const c = mod.confirmFor(conn('prod'), 'shop-prod', { id: 'restart', verb: 'Restart', what: 'Restart the pods.', target: { kind: 'Rollout', name: 'web' } });

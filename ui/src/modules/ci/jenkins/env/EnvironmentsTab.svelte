@@ -9,7 +9,7 @@
   // only when the tab opens (a read under a minute old is reused) or on
   // Refresh. Kept per connection + job (envState): the two rows compared,
   // the releases filter and kind, the scroll. Phone: stacked rows.
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import Badge from '../../../../lib/components/Badge.svelte';
   import Icon from '../../../../lib/components/Icon.svelte';
   import LoadState from '../../../../lib/components/LoadState.svelte';
@@ -27,14 +27,16 @@
     /** The connection (Jenkins controller) id. */
     controller: string;
     job: string;
-    /** The build on screen (unused here; the tab registry passes it). */
+    /** The build on screen. */
     number?: number;
+    /** Its ended deploy stages: one more ending re-reads the table (no polling of its own). */
+    deploysEnded?: number;
     /** Open another build of the job (the Build column). */
     onpick?: (n: number) => void;
     /** Argo CD: what the cluster runs for a row; absent = no Live column. */
     live?: EnvLiveProvider;
   }
-  let { controller, job, onpick, live }: Props = $props();
+  let { controller, job, number, onpick, live, deploysEnded = 0 }: Props = $props();
 
   const LinkEditor = lazyComponent(() => import('./LinkEditor.svelte'));
 
@@ -71,6 +73,15 @@
     if (pair) envStore.loadCompare(controller, job, pair[0], pair[1], true);
   }
 
+  // A deploy stage of the build on screen ended: git has moved, so read it again.
+  // svelte-ignore state_referenced_locally
+  let seen = { number, deploysEnded };
+  $effect(() => {
+    const now = { number, deploysEnded };
+    if (now.number === seen.number && now.deploysEnded > seen.deploysEnded) untrack(refresh);
+    seen = now;
+  });
+
   onMount(() => {
     void envStore.loadConfig(controller);
     envStore.loadEnvs(controller, job);
@@ -84,7 +95,7 @@
   });
 </script>
 
-<div class="envtab" bind:this={scroller} data-testid="jk-env-tab">
+<div class="envtab" class:phone={viewport.isPhone} bind:this={scroller} data-testid="jk-env-tab">
   <div class="bar">
     {#if link}
       <span class="facts">
@@ -125,6 +136,7 @@
         {#each data.rows as r (r.name)}
           {@const on = picked.includes(r.name)}
           {@const state = liveOf?.(r)}
+          {@const own = r.changed ?? r.commit}
           <div class="erow" class:on role="row" data-env={r.name}>
             <span role="cell">
               <button type="button" class="pick" aria-pressed={on} aria-label="Compare {r.name}" title="Compare {r.name}" onclick={() => pick(r.name)}>
@@ -132,7 +144,7 @@
               </button>
             </span>
             <span role="cell" class="name">{r.name}</span>
-            <span role="cell" class="mono ver">
+            <span role="cell" class="mono ver" class:errcell={!r.version && !!r.error}>
               {#if r.version}{r.version}{:else if r.error}<span class="err" title={r.error}>{r.error}</span>{:else}—{/if}
             </span>
             <span role="cell" class="mono">
@@ -140,13 +152,13 @@
                 <button type="button" class="linkish" title="Open build #{r.build}" onclick={() => onpick?.(r.build!)}>#{r.build}</button>
               {:else if r.build != null}#{r.build}{/if}
             </span>
-            <span role="cell" class="dim">{#if r.commit}<RelTime iso={r.commit.date} />{/if}</span>
+            <span role="cell" class="dim">{#if own}<RelTime iso={own.date} />{/if}</span>
             <span role="cell" class="mono loc">
               {#if r.web_url}
                 <button type="button" class="linkish" title="Open {locationText(r)} on the git host" onclick={() => void openExternal(r.web_url)}>{locationText(r)}</button>
               {:else}<span title={locationText(r)}>{locationText(r)}</span>{/if}
             </span>
-            <span role="cell" class="mono dim" title={r.commit?.subject}>{shortSha(r.commit?.sha)}</span>
+            <span role="cell" class="mono dim" title={own?.subject}>{shortSha(own?.sha)}</span>
             {#if liveOf}
               <span role="cell">
                 {#if state && r.argocd_app && !live}
@@ -164,7 +176,7 @@
           <EnvCompareCard {controller} {job} from={pair[0]} to={pair[1]} onswap={() => { picked = [pair[1], pair[0]]; setEnvViewState(controller, job, { compare: picked }); }} />
         {/if}
         {#if link?.source_repo}
-          <SourceRefs {controller} {job} repo={link.source_repo} saved={link.releases_filter} rows={data.rows} />
+          <div class="wide"><SourceRefs {controller} {job} repo={link.source_repo} saved={link.releases_filter} rows={data.rows} /></div>
         {/if}
       </div>
     {/if}
@@ -229,7 +241,17 @@
     border-block-end: 1px solid var(--border);
   }
   .with-live .erow {
-    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 2fr) 72px minmax(110px, 1fr);
+    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 2fr) 72px minmax(150px, 1.2fr);
+  }
+  /* A row without a version (so without a build) says why across both columns. */
+  .table:not(.phone) .errcell {
+    grid-column: 3 / 5;
+  }
+  .table:not(.phone) .errcell + span {
+    display: none;
+  }
+  .erow > .errcell {
+    white-space: normal;
   }
   .erow.head {
     color: var(--text-dim);
@@ -298,6 +320,10 @@
     gap: 12px;
     align-items: start;
   }
+  .wide {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
   .phone-head {
     display: flex;
     justify-content: space-between;
@@ -323,8 +349,18 @@
     justify-content: center;
   }
   .table.phone .pick {
-    inline-size: var(--hit-min);
-    block-size: var(--hit-min);
+    inline-size: 44px;
+    block-size: 44px;
+  }
+  /* Phone: every control of the tab and its cards takes a finger (44 px). */
+  .envtab.phone :global(:is(.btn, .input, .segmented button)),
+  .table.phone .linkish {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+  .table.phone .linkish {
+    display: inline-flex;
+    align-items: center;
   }
   .table.phone .dot {
     inline-size: 24px;

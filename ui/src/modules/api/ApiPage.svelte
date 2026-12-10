@@ -329,8 +329,11 @@
   }
   function envMenu(e: MouseEvent): void {
     const canEdit = apiClient.home.canEdit;
+    // Two "dev"s from different workspaces: the hint names each one's origin.
+    const origins = apiClient.home.origins(apiClient.environments);
     const items: MenuItem[] = apiClient.environments.map((env) => ({
       label: env.name,
+      hint: origins.get(env.id),
       icon: env.is_active ? 'check' : 'dot',
       disabled: !canEdit,
       action: () => void apiClient.activateEnvironment(env.id),

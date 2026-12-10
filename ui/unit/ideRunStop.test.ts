@@ -37,6 +37,17 @@ function load(opts: { post?: (path: string) => Promise<unknown>; stream?: (path:
 
 const live = (id: string, stopping = false) => ({ id, title: id, runner: 'go_run', status: 'running', stopping, output: ['a'], tests: [] });
 
+test('the toolbar Stop picks from the live runs and debug sessions when more than one is live', () => {
+  const { mod } = load();
+  const ended = { ...live('old'), status: 'stopped' };
+  assert.equal(mod.stopChoices([live('api'), ended], [{ id: 'd0', name: 'web', state: 'exited' }]), null, 'one live: Stop acts on it');
+  eq(mod.stopChoices([live('api'), live('worker', true)], [{ id: 'd1', name: 'gateway', state: 'paused' }]), [
+    { kind: 'run', id: 'api', label: 'Stop api', force: false },
+    { kind: 'run', id: 'worker', label: 'Kill worker', force: true },
+    { kind: 'debug', id: 'd1', label: 'Stop debugging gateway', force: false },
+  ]);
+});
+
 test('Stop asks; Stop again (force) kills now; a run the daemon no longer has is null', async () => {
   const { mod, posts } = load({ post: (p) => (p.includes('gone') ? Promise.reject(new ApiError(404)) : Promise.resolve({ run: live('r1', true) })) });
   assert.equal((await mod.requestRunStop('r1', false)).stopping, true);
@@ -69,6 +80,17 @@ test('the Run panel run: a live Stop answer keeps following it, an ended one arc
   const other = await mod.stopIdeRun(host, 'r2', false, () => void dropped++);
   assert.equal(other.id, 'r2');
   assert.equal(host.activeRun.id, 'r1');
+});
+
+test('a kill answer that lands after the run’s end frame does not bring it back', async () => {
+  const { mod } = load({ post: () => Promise.resolve({ run: live('r1', true) }) });
+  const ended = { ...live('r1'), status: 'stopped', stopping: false };
+  const host = { target: { kind: 'local', root: '/w' }, activeRun: ended, runsHistory: [] as unknown[] };
+  let dropped = 0;
+  await mod.stopIdeRun(host, 'r1', true, () => void dropped++);
+  assert.equal(host.activeRun.status, 'stopped');
+  assert.equal(host.activeRun.stopping, false);
+  assert.equal(dropped, 0);
 });
 
 test('Restart stops, waits for the end, then starts once; a second Restart kills now', async () => {

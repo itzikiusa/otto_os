@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
-import { expectFullyInViewport, openPage } from './helpers';
+import { expectFullyInViewport, expectInBuildLog, openPage } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Jenkins console — REAL end-to-end against the Jenkins sandbox
@@ -118,10 +118,10 @@ test('opens on the newest failed build, at its failing stage, with tests', async
   await expect(build).toHaveAttribute('data-number', String(failed), { timeout: 20_000 });
   await expect(build).toHaveAttribute('data-result', 'failed');
   await expect(page.getByTestId('jk-job-team/app')).toHaveClass(/selected/);
-  // The log is the failing parallel branch's.
+  // The failing parallel branch is picked, and the log opens on its first error.
   await expect(page.locator('[data-testid="jk-stage"][data-stage="Unit"]')).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByTestId('jk-log-stage')).toHaveText('This stage: Test › Unit');
-  await expect(page.getByTestId('jk-log')).toContainText('npm test failed');
+  await expect(page.locator('[data-testid="jk-log-stage-row"][aria-expanded="true"]').first()).toBeVisible({ timeout: 20_000 });
+  await expectInBuildLog(page, 'npm test failed');
   await shot(page, 'desktop-light-failed-build');
   await page.getByRole('tab', { name: /Tests/ }).click();
   await expect(page.getByTestId('jk-tests')).toContainText('1 failed');
@@ -178,11 +178,11 @@ test('a parameterized build streams its stages and log, then its artefact', asyn
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-result', 'running', { timeout: 60_000 });
   await expect(page.locator('[data-testid="jk-stage"][data-status="running"]').first()).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByTestId('jk-log')).toContainText(`${MARK} from demo-lib`, { timeout: 30_000 });
+  await expectInBuildLog(page, `${MARK} from demo-lib`);
   await shot(page, 'desktop-dark-running-build');
   await expect(build).toHaveAttribute('data-result', 'succeeded', { timeout: 90_000 });
   succeeded = Number(await build.getAttribute('data-number'));
-  await expect(page.getByTestId('jk-log')).toContainText('Finished: SUCCESS');
+  await expectInBuildLog(page, 'Finished: SUCCESS');
   await expect(page.locator('[data-testid="jk-stage"][data-stage="Archive"]')).toHaveAttribute('data-status', 'succeeded');
   await shot(page, 'desktop-dark-finished-build');
   await page.getByRole('tab', { name: /Artefacts/ }).click();
@@ -207,7 +207,7 @@ test('aborts a running build after the confirmation', async ({ page }) => {
   await confirmDialog(page, 'Build?', 'Build');
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-result', 'running', { timeout: 60_000 });
-  await expect(page.getByTestId('jk-log')).toContainText('sleep', { timeout: 30_000 });
+  await expectInBuildLog(page, 'sleep');
   const n = await build.getAttribute('data-number');
   await page.getByRole('button', { name: 'More actions' }).click();
   await page.getByRole('menuitem', { name: `Abort #${n}…` }).click();
