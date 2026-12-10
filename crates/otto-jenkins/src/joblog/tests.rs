@@ -101,6 +101,7 @@ const SETUP_AND_BUILD: &[&str] = &[
     "[Pipeline] stage",
     "[Pipeline] { (Checkout)",
     "[Pipeline] checkout",
+    " > git config remote.origin.url https://ci:t0ken@example.com/acme/svc-gateway.git # timeout=10",
     " > git fetch --no-tags --force --progress -- git@example.com:acme/svc-gateway.git",
     "Checking out Revision 89abcdef0123456789abcdef0123456789abcdef (refs/remotes/origin/release/1.2)",
     "Commit message: \"Add the shop endpoint\"",
@@ -258,6 +259,11 @@ fn a_running_build_has_its_stages_blocks_loop_and_waiting_input() {
     assert_eq!(checkout.kind, Kind::Git);
     assert_eq!(checkout.fields["branch"], "release/1.2");
     assert_eq!(checkout.fields["subject"], "Add the shop endpoint");
+    // Its remote, without the token (the page matches it to an open project).
+    assert_eq!(
+        checkout.fields["remote"],
+        "https://example.com/acme/svc-gateway.git"
+    );
 
     let build = o.stage_blocks(stage(&o, "Build").id);
     assert_eq!(build[0].kind, Kind::DockerBuild);
@@ -622,7 +628,7 @@ fn detector_json() {
 
 #[test]
 fn detector_docker_build() {
-    let p = only(&SETUP_AND_BUILD[20..27].join("\n"), Kind::DockerBuild);
+    let p = only(&SETUP_AND_BUILD[21..28].join("\n"), Kind::DockerBuild);
     let d = p.data.unwrap();
     let steps = d["steps"].as_array().unwrap();
     assert_eq!(steps.len(), 4);
@@ -637,7 +643,7 @@ fn detector_docker_build() {
 
 #[test]
 fn detector_docker_push() {
-    let p = only(&SETUP_AND_BUILD[29..35].join("\n"), Kind::DockerPush);
+    let p = only(&SETUP_AND_BUILD[30..36].join("\n"), Kind::DockerPush);
     let d = p.data.unwrap();
     assert_eq!(
         (

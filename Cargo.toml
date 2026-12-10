@@ -264,6 +264,10 @@ opt-level = 1
 opt-level = 1
 [profile.release.package.regex-automata]
 opt-level = 1
+# The Jenkins log parser runs over whole consoles (100 MB: 3.6 s at -O0,
+# 0.53 s at -O2; -Os 2.0 s).
+[profile.release.package.otto-jenkins]
+opt-level = 2
 
 # Dedicated release-distribution profile for shipped binaries (.github/workflows/release.yml).
 # Keeps local `deploy.sh` (`--release`) fast while shrinking shipped binary/DMG
@@ -311,6 +315,8 @@ opt-level = 2
 [profile.dist.package.libz-sys]
 opt-level = 2
 [profile.dist.package.flate2]
+opt-level = 2
+[profile.dist.package.otto-jenkins]
 opt-level = 2
 
 # Vendored vt100 fork (upstream 0.18.1): reflow-on-resize, full-width

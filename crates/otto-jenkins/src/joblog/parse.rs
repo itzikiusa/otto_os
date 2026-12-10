@@ -886,7 +886,21 @@ fn git_signal(b: &mut Block, t: &str) {
         b.summary = Some(sha.chars().take(8).collect());
     } else if let Some(m) = t.strip_prefix("Commit message: ") {
         set_in(b, "subject", clip(m.trim_matches('"')).into());
+    } else if let Some(u) = git_remote(t) {
+        set_in(b, "remote", clip(&u).into());
     }
+}
+
+/// The remote a checkout line names, without user:token.
+pub fn git_remote(t: &str) -> Option<String> {
+    let t = t.trim_start();
+    let u = t
+        .strip_prefix("> git config remote.origin.url ")
+        .or_else(|| t.strip_prefix("Fetching upstream changes from "))
+        .or_else(|| t.strip_prefix("Cloning repository "))?;
+    Some(crate::diagnose::without_userinfo(
+        u.split_whitespace().next()?,
+    ))
 }
 
 /// `script returned exit code N` anywhere in the line.

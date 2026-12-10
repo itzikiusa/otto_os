@@ -135,7 +135,7 @@ fn value_text(v: &Value) -> String {
 
 /// `https://user:token@host/x` → `https://host/x` (Jenkins keeps a remote as
 /// configured; an scp-style `git@host:x` names no secret and stays).
-fn without_userinfo(url: &str) -> String {
+pub(crate) fn without_userinfo(url: &str) -> String {
     let Some(i) = url.find("://") else {
         return url.to_string();
     };

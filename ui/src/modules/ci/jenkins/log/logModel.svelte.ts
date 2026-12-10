@@ -12,6 +12,11 @@ import { isAbortError } from '../../../../lib/api/client';
 import type { JenkinsLogBlock, JenkinsLogLine, JenkinsLogOutline, JenkinsLogSearch, JenkinsLogFilter } from '../../../../lib/api/types';
 import { logApi, type LogApi, type LogFilterQuery } from './logApi';
 import { tailPatches, type BodyRow, type StagePage } from './logRows';
+import { scanTerminalLinks } from '../../../../lib/components/terminalLinks';
+import { getCachedPathLink, resolvePathLinksBatch } from '../../../../lib/pathLinks/open';
+import { fetchNamedIdeProjectsFromServer, loadNamedIdeProjectsLocal, normalizeProjectPath } from '../../../../lib/ideProjectsModel';
+import { normalizeRemote } from '../../../../lib/jenkins/replayModel';
+import { git } from '../../../../lib/stores/git.svelte';
 import { renderBody } from './renderers';
 import { ensureHljsLanguage } from '../../../../lib/hl';
 
@@ -68,6 +73,12 @@ export class LogModel {
   linesVersion = $state(0);
   search = $state.raw<SearchState | null>(null);
   filter = $state.raw<FilterState | null>(null);
+  /** The job's repository when it is open as an IDE project: file:line references in the log open there. */
+  repoRoot = $state<string | null>(null);
+  /** Bumped when a batch of file references is resolved. */
+  private linkRev = $state(0);
+  private repoAsked = false;
+  private pendingLinks = new Set<string>();
   readonly api: LogApi;
   private windows = new Map<number, JenkinsLogLine[]>();
   private busy = new Set<string>();
@@ -88,6 +99,61 @@ export class LogModel {
   start(): void {
     if (this.poller || this.ac.signal.aborted) return;
     this.poller = pollWhileVisible((signal) => this.tick(signal), { ms: 1000, jitter: 0, signal: this.ac.signal });
+  }
+
+  /** The job's checkout remotes (its git blocks), matched to a registered repo open as an IDE project. */
+  private async findRepo(): Promise<void> {
+    this.repoAsked = true;
+    try {
+      const f = await this.api.filter({ kind: 'git' }, 0, 500, this.ac.signal);
+      const remotes = new Set(f.blocks.map((b) => b.fields?.remote).filter((r): r is string => typeof r === 'string' && r !== '').map(normalizeRemote));
+      if (!remotes.size) return;
+      await git.loadAllRepos();
+      const open = ((await fetchNamedIdeProjectsFromServer().catch(() => null)) ?? loadNamedIdeProjectsLocal()).flatMap((p) => [p.primaryRoot, ...p.folders]).map(normalizeProjectPath);
+      const repo = git.allRepos.find((r) => {
+        const path = normalizeProjectPath(r.path);
+        return r.remote_url && remotes.has(normalizeRemote(r.remote_url)) && open.some((p) => path === p || path.startsWith(`${p}/`));
+      });
+      if (repo && !this.ac.signal.aborted) this.repoRoot = repo.path.replace(/\/+$/, '');
+    } catch {
+      // No repo: the references stay text.
+    }
+  }
+
+  /**
+   * The file:line references in `text` that name a file of the job's repo, with
+   * the IDE route each opens. One not resolved yet is asked for (in one batch
+   * with the other rows'); until then, or when it is not there, it stays text.
+   * A path in the agent's workspace (`…/workspace/<job>/src/a.go`) is read
+   * from the repo's root.
+   */
+  fileLinks(text: string): { start: number; end: number; route: string }[] {
+    const root = this.repoRoot;
+    if (!root) return [];
+    void this.linkRev;
+    const out: { start: number; end: number; route: string }[] = [];
+    for (const l of scanTerminalLinks(text)) {
+      if (l.kind !== 'file' || !l.path) continue;
+      const rel = l.path.replace(/^\/.*?\/workspace\/[^/]+\//, '');
+      const hit = getCachedPathLink(rel, { cwd: root });
+      if (!hit) this.askLink(rel, root);
+      else if (hit.exists && !hit.is_dir && hit.path?.startsWith(`${root}/`)) {
+        const q = new URLSearchParams({ root, file: hit.path, ...(l.line ? { line: String(l.line) } : {}) });
+        out.push({ start: l.start, end: l.end, route: `ide?${q}` });
+      }
+    }
+    return out;
+  }
+
+  private askLink(path: string, root: string): void {
+    if (this.pendingLinks.has(path)) return;
+    this.pendingLinks.add(path);
+    if (this.pendingLinks.size > 1) return;
+    setTimeout(() => {
+      const batch = [...this.pendingLinks];
+      this.pendingLinks.clear();
+      void resolvePathLinksBatch(batch, { cwd: root }).then(() => this.linkRev++, () => {});
+    }, 50);
   }
 
   /** Retry after a failure now. */
@@ -111,6 +177,8 @@ export class LogModel {
       if (signal.aborted) return true;
       this.outline = next;
       this.error = '';
+      // Its checkout may be read only later on a running build: asked again once it ends.
+      if (!this.repoRoot && (!this.repoAsked || (next.complete && !prev?.complete))) void this.findRepo();
       if (prev) this.patchTail(prev, next);
       if (next.complete) {
         this.poller?.stop();

@@ -26,6 +26,8 @@
   import type { BadgeTone } from '../../../../lib/status';
   import { highlightLine } from '../../../../lib/hl';
   import { openExternal } from '../../../../lib/external';
+  import { router } from '../../../../lib/router.svelte';
+  import { pluralNoun } from '../../../../lib/plural';
   import type { JenkinsLogBlock, JenkinsLogStage } from '../../../../lib/api/types';
   import { durationText } from '../jenkinsModel';
   import { lineSpans, markSpans, type Span } from './ansi';
@@ -69,6 +71,21 @@
     return ctx.q ? markSpans(s, ctx.q, ctx.matchCase) : s;
   }
 
+  /** A span's text cut at the file:line references that open in the IDE. */
+  function pieces(t: string): { text: string; route?: string }[] {
+    const links = model.fileLinks(t);
+    if (!links.length) return [{ text: t }];
+    const out: { text: string; route?: string }[] = [];
+    let at = 0;
+    for (const l of links) {
+      if (l.start > at) out.push({ text: t.slice(at, l.start) });
+      out.push({ text: t.slice(l.start, l.end), route: l.route });
+      at = l.end;
+    }
+    if (at < t.length) out.push({ text: t.slice(at) });
+    return out;
+  }
+
   /** Ask for what this row stands for, once it is on screen. */
   function need(node: HTMLElement) {
     const r = row;
@@ -90,7 +107,7 @@
 
 {#snippet text(t: string)}
   {#each spans(t) as s, i (i)}
-    {#if s.href}<a class="lk {s.cls ?? ''}" class:mark={s.mark} href={s.href} onclick={(e) => { e.preventDefault(); void openExternal(s.href!); }}>{s.text}</a>{:else}<span class={s.cls} class:mark={s.mark}>{s.text}</span>{/if}
+    {#if s.href}<a class="lk {s.cls ?? ''}" class:mark={s.mark} href={s.href} onclick={(e) => { e.preventDefault(); void openExternal(s.href!); }}>{s.text}</a>{:else}{#each pieces(s.text) as p, j (j)}{#if p.route}<a class="lk {s.cls ?? ''}" class:mark={s.mark} href="#/{p.route}" title="Open in the IDE" data-testid="jk-log-file-link" onclick={(e) => { e.preventDefault(); router.go(p.route!); }}>{p.text}</a>{:else}<span class={s.cls} class:mark={s.mark}>{p.text}</span>{/if}{/each}{/if}
   {/each}
 {/snippet}
 
@@ -122,7 +139,7 @@
         {#if b.errors}<span class="count danger">{b.errors} err</span>{/if}
         {#if b.warnings}<span class="count warning">{b.warnings} warn</span>{/if}
         {#if b.summary}<span class="summary mono tone-{blockTone(b)}">{b.summary}</span>{/if}
-        <span class="dur">{(b.lines[1] - b.lines[0]).toLocaleString()} lines{b.duration_ms ? ` · ${durationText(b.duration_ms)}` : ''}</span>
+        <span class="dur">{(b.lines[1] - b.lines[0]).toLocaleString()} {pluralNoun(b.lines[1] - b.lines[0], 'line')}{b.duration_ms ? ` · ${durationText(b.duration_ms)}` : ''}</span>
       </span>
     </button>
     {#if b.oversize && !model.forced.has(b.id)}

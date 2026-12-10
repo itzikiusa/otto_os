@@ -74,13 +74,22 @@ fn root(ctx: &dyn JenkinsCtx) -> otto_core::Result<PathBuf> {
         .ok_or_else(|| Error::Internal("Otto has no data directory.".into()))
 }
 
-/// The build's cache after one bounded download step (none once complete).
-pub async fn snap(ctx: &dyn JenkinsCtx, id: &Id, job: &str, number: u64) -> ApiResult<Snap> {
+/// The build's cache; with `step` (or nothing cached yet) after one bounded
+/// download step (none once complete). The page's views of a running build
+/// (blocks, block, lines, search, filter) read what is cached: the outline it
+/// polls takes the step, so a poll is one Jenkins request, not one per view.
+pub async fn snap(
+    ctx: &dyn JenkinsCtx,
+    id: &Id,
+    job: &str,
+    number: u64,
+    step: bool,
+) -> ApiResult<Snap> {
     let ctl = controllers::get(&ctx.pool(), id).await?;
     let root = root(ctx)?;
     let entry = cache::entry(&root, id, job, number).await?;
     let mut e = entry.lock().await;
-    if !e.complete {
+    if !e.complete && (step || e.fetched == 0) {
         let c = controllers::client_for(ctx, &ctl).await?;
         cache::sync(&mut e, &c, job, number, &root).await?;
     }
@@ -107,6 +116,15 @@ async fn blocking<T: Send + 'static>(
 pub struct BuildQ {
     pub job: String,
     pub number: u64,
+}
+
+/// A page with `next_offset` only when there is a next page (the contract's
+/// `next_offset?`: the UI reads a `null` as "more to load" and asks again).
+fn paged(mut v: Value, next: Option<usize>) -> Json<Value> {
+    if let Some(n) = next {
+        v["next_offset"] = n.into();
+    }
+    Json(v)
 }
 
 fn oversize(b: &Block) -> bool {
@@ -144,7 +162,7 @@ async fn outline(
     Path(id): Path<Id>,
     Query(q): Query<BuildQ>,
 ) -> ApiResult<Response> {
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
+    let s = snap(ctx.as_ref(), &id, &q.job, q.number, true).await?;
     let o = &s.o;
     Ok(Json(OutlineView {
         job: &q.job,
@@ -181,7 +199,7 @@ async fn blocks(
     Path(id): Path<Id>,
     Query(q): Query<BlocksQ>,
 ) -> ApiResult<Json<Value>> {
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
+    let s = snap(ctx.as_ref(), &id, &q.job, q.number, false).await?;
     let o = &s.o;
     if o.stages.get(q.stage as usize).is_none() {
         return Err(Error::NotFound(format!("No stage {} in this log.", q.stage)).into());
@@ -203,8 +221,9 @@ async fn blocks(
         .map(|b| header_of(b))
         .collect();
     let next = (offset + page.len() < all.len()).then_some(offset + page.len());
-    Ok(Json(
-        json!({ "stage": q.stage, "blocks": page, "total": all.len(), "offset": offset, "next_offset": next }),
+    Ok(paged(
+        json!({ "stage": q.stage, "blocks": page, "total": all.len(), "offset": offset }),
+        next,
     ))
 }
 
@@ -223,7 +242,7 @@ async fn block(
     Path(id): Path<Id>,
     Query(q): Query<BlockQ>,
 ) -> ApiResult<Json<Value>> {
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
+    let s = snap(ctx.as_ref(), &id, &q.job, q.number, false).await?;
     let o = s.o.clone();
     let b = o
         .blocks
@@ -345,7 +364,7 @@ async fn lines(
     Path(id): Path<Id>,
     Query(q): Query<LinesQ>,
 ) -> ApiResult<Json<LinesView>> {
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
+    let s = snap(ctx.as_ref(), &id, &q.job, q.number, false).await?;
     let o = s.o.clone();
     let range = if let Some(b) = q.block {
         o.blocks
@@ -404,15 +423,16 @@ async fn search(
     if q.q.is_empty() {
         return Err(Error::Invalid("Type something to search for.".into()).into());
     }
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
+    let s = snap(ctx.as_ref(), &id, &q.job, q.number, false).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     let (o, log, needle, case, offset) =
         (s.o.clone(), s.log.clone(), q.q.clone(), q.case, q.offset);
     let (count, hits) =
         blocking(move || read::search(&log, &o, &needle, case, offset, limit)).await?;
     let next = (offset + hits.len() < count).then_some(offset + hits.len());
-    Ok(Json(
-        json!({ "q": q.q, "count": count, "hits": hits, "offset": q.offset, "next_offset": next, "complete": s.complete }),
+    Ok(paged(
+        json!({ "q": q.q, "count": count, "hits": hits, "offset": q.offset, "complete": s.complete }),
+        next,
     ))
 }
 
@@ -461,7 +481,7 @@ async fn filter(
     Query(q): Query<FilterQ>,
 ) -> ApiResult<Json<Value>> {
     let flt = q.filter()?;
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
+    let s = snap(ctx.as_ref(), &id, &q.job, q.number, false).await?;
     if let Some(st) = flt
         .stage
         .filter(|&st| s.o.stages.get(st as usize).is_none())
@@ -479,8 +499,9 @@ async fn filter(
         .map(header_of)
         .collect();
     let next = (offset + hits.len() < total).then_some(offset + hits.len());
-    Ok(Json(
-        json!({ "total": total, "hits": hits, "blocks": headers, "offset": offset, "next_offset": next, "complete": s.complete }),
+    Ok(paged(
+        json!({ "total": total, "hits": hits, "blocks": headers, "offset": offset, "complete": s.complete }),
+        next,
     ))
 }
 
@@ -610,7 +631,7 @@ async fn download_body(ctx: &dyn JenkinsCtx, id: &Id, q: &FilterQ) -> ApiResult<
             ));
         }
     }
-    let s = snap(ctx, id, &q.job, q.number).await?;
+    let s = snap(ctx, id, &q.job, q.number, true).await?;
     let stage_name = flt.stage.map(|st| {
         s.o.stages
             .get(st as usize)
@@ -662,7 +683,7 @@ async fn agent_outline(
     Path(id): Path<Id>,
     Query(q): Query<AgentQ>,
 ) -> ApiResult<Json<Value>> {
-    let s = snap(ctx.as_ref(), &id, &q.job, q.number).await?;
+    let s = snap(ctx.as_ref(), &id, &q.job, q.number, true).await?;
     let (o, log, want) = (s.o.clone(), s.log.clone(), q.block);
     if let Some(b) = want.filter(|&b| o.blocks.get(b as usize).is_none()) {
         return Err(Error::NotFound(format!("No block {b} in this log.")).into());

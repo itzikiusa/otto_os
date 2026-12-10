@@ -82,6 +82,20 @@ export async function openNewSessionSheet(page: Page): Promise<Locator> {
   return dialog;
 }
 
+/** Look for `text` with the build log's own find field (the daemon searches
+ *  the whole log; the first hit opens its stage and block and scrolls to it)
+ *  and expect it on screen. Typed again until it shows: a running build's
+ *  line may not be written yet. */
+export async function expectInBuildLog(page: Page, text: string, timeout = 30_000): Promise<void> {
+  const log = page.getByTestId('jk-log');
+  const find = log.getByPlaceholder('Find in log');
+  await expect(async () => {
+    await find.fill('');
+    await find.fill(text);
+    await expect(log.getByTestId('jk-loglist')).toContainText(text, { timeout: 3_000 });
+  }).toPass({ timeout });
+}
+
 /** Every control takes a finger on a phone: 44 × 44 px (the owner's rule; a
  *  hit area may exceed the glyph, so this measures the control's own box). */
 export async function expectFingerSized(...targets: Locator[]): Promise<void> {

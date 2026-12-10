@@ -547,6 +547,8 @@ async fn a_finished_log_is_fetched_once_and_served_from_the_cache() {
     assert_eq!(o["first_error"]["stage"], 2);
 
     let blocks = get_json(q("blocks", "&stage=2")).await;
+    // The last page has no `next_offset` (a `null` read as "more" loops the page).
+    assert!(blocks.get("next_offset").is_none(), "{blocks}");
     let sh = blocks["blocks"]
         .as_array()
         .unwrap()
@@ -578,12 +580,14 @@ async fn a_finished_log_is_fetched_once_and_served_from_the_cache() {
 
     let s = get_json(q("search", "&q=error:")).await;
     assert_eq!(s["count"], 2);
+    assert!(s.get("next_offset").is_none(), "{s}");
     let s = get_json(q("search", "&q=error:&case=true")).await;
     assert_eq!(s["count"], 0, "match case");
     use otto_jenkins::joblog::parse::{level, Level};
     let errors = FAILED.iter().filter(|l| level(l) == Level::Error).count();
     let f = get_json(q("filter", "&errors=true")).await;
     assert_eq!(f["total"], errors, "{f}");
+    assert!(f.get("next_offset").is_none(), "{f}");
     assert!(errors >= 3);
     let range = &o["stages"][1]["lines"];
     let (from, to) = (
@@ -705,6 +709,170 @@ async fn a_running_log_continues_from_the_raw_offset() {
     assert_eq!(o["stages"][2]["status"], "failed");
     let _ = get_json(url).await;
     assert_eq!(jenkins.seen.lock().unwrap().len(), 2);
+}
+
+/// Jenkins' `progressiveText` as a real controller answers it: the log
+/// file's bytes from `start` with each LF sent as CRLF (Stapler's
+/// `LineEndNormalizingWriter`; a CRLF already there stays), while
+/// `X-Text-Size` counts the file; a `start` past the end starts over at 0.
+fn jenkins_progressive(raw: &[u8], line: &str, more: bool) -> Vec<u8> {
+    let start = line
+        .split("start=")
+        .nth(1)
+        .and_then(|s| s.split(' ').next())
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let start = if start > raw.len() { 0 } else { start };
+    let mut body = Vec::with_capacity((raw.len() - start) * 11 / 10);
+    let mut cr = false;
+    for &b in &raw[start..] {
+        if b == b'\n' && !cr {
+            body.push(b'\r');
+        }
+        body.push(b);
+        cr = b == b'\r';
+    }
+    let more = if more { "X-More-Data: true\r\n" } else { "" };
+    http(
+        "200 OK",
+        &format!(
+            "X-Text-Size: {}\r\n{more}Content-Type: text/plain\r\n",
+            raw.len()
+        ),
+        &body,
+    )
+}
+
+/// A running build read in several steps from a controller that sends CRLF
+/// for the file's LF: each step continues where the last ended — no line twice,
+/// none lost — including a step that ends inside a line and one that ends
+/// on a progress bar's lone CR.
+#[tokio::test]
+async fn a_running_log_read_in_steps_keeps_every_line_once() {
+    let raw = console(FAILED).replace("\r\n", "\n").replacen(
+        "[Pipeline] { (Test)",
+        "progress 50%\rprogress 100%\n[Pipeline] { (Test)",
+        1,
+    );
+    let mid_line = raw.find("[Pipeline] { (Build)").unwrap() + 5;
+    let at_cr = raw.find("50%\r").unwrap() + 4;
+    let cuts = [mid_line, at_cr, raw.len() - 3, raw.len()];
+    let step = Arc::new(AtomicUsize::new(0));
+    let (s, text) = (step.clone(), raw.clone().into_bytes());
+    let jenkins = fake(move |line| {
+        let n = cuts[s.load(Ordering::SeqCst)];
+        jenkins_progressive(&text[..n], line, n < text.len())
+    })
+    .await;
+    let (base, id, _) = otto(jenkins.port).await;
+    let q = |route: &str, extra: &str| {
+        format!("{base}/jenkins/controllers/{id}/log/{route}?job=team/app&number=7{extra}")
+    };
+    for (i, cut) in cuts.iter().enumerate() {
+        step.store(i, Ordering::SeqCst);
+        let o = get_json(q("outline", "")).await;
+        // A lone CR at the end waits for what follows it.
+        let held = u64::from(raw.as_bytes()[cut - 1] == b'\r');
+        assert_eq!(o["fetched"], *cut as u64 - held, "step {i}: {o}");
+    }
+    let o = get_json(q("outline", "")).await;
+    assert_eq!(o["complete"], true, "{o}");
+    let names: Vec<&str> = o["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["", "Build", "Test"], "no stage read twice");
+    let got = get_json(q("lines", "&from=0&count=2000")).await;
+    let got: Vec<String> = got["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            format!(
+                "{}{}",
+                l.get("ts").map_or("", |_| "*"),
+                l["text"].as_str().unwrap()
+            )
+        })
+        .collect();
+    let want: Vec<String> = raw
+        .replace("\u{1b}[8mha:////4AmC+LCAA=\u{1b}[0m", "")
+        .lines()
+        .map(|l| match l.split_once("] ") {
+            Some((_, rest)) if l.starts_with("[2026-") => format!("*{rest}"),
+            _ => l.to_string(),
+        })
+        .collect();
+    assert_eq!(got.len(), want.len(), "{got:#?}");
+    for (g, w) in got.iter().zip(&want) {
+        assert!(g.ends_with(w.trim_start_matches('*')), "{g:?} vs {w:?}");
+    }
+}
+
+/// Following a running build costs one Jenkins request per outline poll: the
+/// page's other views of it (blocks, block, lines, search, filter) read the
+/// cache instead of each asking Jenkins again.
+#[tokio::test]
+async fn the_views_of_a_running_build_read_the_cache() {
+    let raw = console(FAILED).replace("\r\n", "\n");
+    let text = raw.clone().into_bytes();
+    let jenkins = fake(move |line| jenkins_progressive(&text, line, true)).await;
+    let (base, id, _) = otto(jenkins.port).await;
+    let q = |route: &str, extra: &str| {
+        format!("{base}/jenkins/controllers/{id}/log/{route}?job=team/app&number=7{extra}")
+    };
+    let o = get_json(q("outline", "")).await;
+    assert_eq!(o["complete"], false);
+    let seen = || jenkins.seen.lock().unwrap().len();
+    assert_eq!(seen(), 1);
+    for (route, extra) in [
+        ("blocks", "&stage=0"),
+        ("block", "&block=0"),
+        ("lines", "&from=0&count=50"),
+        ("search", "&q=error"),
+        ("filter", "&errors=true"),
+    ] {
+        get_json(q(route, extra)).await;
+        assert_eq!(seen(), 1, "{route} asked Jenkins");
+    }
+    get_json(q("outline", "")).await;
+    assert_eq!(seen(), 2, "the next poll continues the download");
+}
+
+/// A finished log larger than one sync's byte budget, from a controller that
+/// sends CRLF: the later steps start at the file offset where the earlier
+/// ones stopped, so every line arrives once and in order.
+#[tokio::test]
+async fn a_finished_log_over_the_sync_budget_loses_no_line() {
+    let n = 1_100_000;
+    let raw: String = (0..n)
+        .map(|i| format!("line {i:07} of the build\n"))
+        .collect();
+    assert!(raw.len() as u64 > otto_jenkins::joblog::cache::SYNC_MAX_BYTES);
+    let text = raw.clone().into_bytes();
+    let jenkins = fake(move |line| jenkins_progressive(&text, line, false)).await;
+    let (base, id, _) = otto(jenkins.port).await;
+    let q = |route: &str, extra: &str| {
+        format!("{base}/jenkins/controllers/{id}/log/{route}?job=team/app&number=7{extra}")
+    };
+    let mut o = get_json(q("outline", "")).await;
+    let mut calls = 1;
+    while o["complete"] != true {
+        o = get_json(q("outline", "")).await;
+        calls += 1;
+        assert!(calls < 50, "{o}");
+    }
+    assert!(calls > 1, "the log took more than one sync");
+    assert_eq!(o["lines"], n, "{o}");
+    assert_eq!(o["fetched"], raw.len());
+    for from in [0, 600_000, 699_990, n - 10] {
+        let got = get_json(q("lines", &format!("&from={from}&count=10"))).await;
+        for (k, l) in got["lines"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(l["text"], format!("line {:07} of the build", from + k));
+        }
+    }
 }
 
 /// A bad request names what is wrong.
