@@ -15,6 +15,8 @@ export interface JenkinsController {
   color?: string;
   /** Loopback / LAN address allowed (metadata and Otto's port never). */
   allow_private: boolean;
+  /** Regex the build version is read with; absent = JENKINS_DEFAULT_VERSION_PATTERN. */
+  version_pattern?: string;
   created_by?: string;
   created_at: string;
   updated_at: string;
@@ -30,6 +32,8 @@ export interface CreateJenkinsControllerReq {
   environment?: Environment;
   color?: string;
   allow_private?: boolean;
+  /** `""` = back to the default. */
+  version_pattern?: string;
 }
 
 /** `PATCH /jenkins/controllers/{id}`: `token` absent/empty keeps the stored
@@ -402,4 +406,106 @@ export interface JenkinsBuildExtrasResp {
 /** POST /jenkins/controllers/{id}/rebuild → 200; `queue_id` when Jenkins named the queue item. */
 export interface JenkinsRebuildResp {
   queue_id?: number;
+}
+
+/* ---- Pins, build facts, history and search (docs/contracts/api.md "Jenkins: pins, build facts, history and search") ---- */
+
+/** The version pattern a controller uses when `JenkinsController.version_pattern` is absent. */
+export const JENKINS_DEFAULT_VERSION_PATTERN = String.raw`(?:^|[^0-9A-Za-z.])v?(?<version>\d+(?:\.\d+){1,3})(?:[^0-9.]|$)`;
+
+/** One stage of a build's stage list, flat (the status vocabulary of `JenkinsStage.status`). */
+export interface JenkinsStageTick {
+  name: string;
+  status: string;
+  duration_ms: number;
+}
+
+/** One cached build (`facts.rs`). A finished build is fetched once and never again. */
+export interface JenkinsBuildFacts {
+  controller_id: string;
+  job: string;
+  number: number;
+  /** SUCCESS, FAILURE, UNSTABLE, ABORTED, NOT_BUILT; absent while it runs. */
+  result?: string;
+  building: boolean;
+  /** Start, epoch ms. */
+  timestamp: number;
+  duration_ms: number;
+  display_name: string;
+  description?: string;
+  /** Read with the controller's version pattern. */
+  version?: string;
+  branch?: string;
+  commit?: string;
+  /** Values redacted; a password parameter has no `value`. */
+  parameters: { name: string; value?: unknown; secret: boolean }[];
+  /** The user who started it, else the first cause ("Started by timer"). */
+  started_by?: string;
+  /** Present once asked for (`stages=true`). */
+  stages?: JenkinsStageTick[];
+}
+
+/** `GET /jenkins/pins` row; `POST /jenkins/pins` answer. */
+export interface JenkinsPin {
+  controller_id: string;
+  controller_name: string;
+  job: string;
+  created_at: string;
+  /** The newest cached build. */
+  last_build?: JenkinsBuildFacts;
+  /** `refresh=true` and Jenkins failed to answer: the cached facts stand. */
+  refresh_error?: string;
+}
+
+export type JenkinsResultFilter = 'success' | 'failure' | 'unstable' | 'aborted' | 'not_built' | 'running';
+
+/** The History tab's summary strip, over the job's newest 30 cached builds. */
+export interface JenkinsHistorySummary {
+  builds: number;
+  finished: number;
+  succeeded: number;
+  /** 0–1 over the finished builds. */
+  success_rate?: number;
+  median_duration_ms?: number;
+  failing_stage?: { name: string; failures: number; of_failures: number };
+  /** Oldest first (the newest on the right). */
+  durations: { number: number; result?: string; duration_ms: number }[];
+}
+
+/** `GET /jenkins/controllers/{id}/history`. */
+export interface JenkinsHistory {
+  rows: JenkinsBuildFacts[];
+  total: number;
+  next_offset?: number;
+  /** Jenkins may have older builds than the cache holds. */
+  more_in_jenkins: boolean;
+  refreshed_at?: string;
+  refresh_error?: string;
+  summary: JenkinsHistorySummary;
+}
+
+export type JenkinsSearchField = 'version' | 'branch' | 'commit' | 'parameter' | 'person' | 'name';
+
+export interface JenkinsBuildHit extends JenkinsBuildFacts {
+  controller_name: string;
+  matched: JenkinsSearchField[];
+}
+
+/** `GET /jenkins/search` — from the cache only. */
+export interface JenkinsBuildSearch {
+  rows: JenkinsBuildHit[];
+  total: number;
+  next_offset?: number;
+  jobs_searched: number;
+}
+
+/** `…/facts/fill` — the "search all jobs" fill. */
+export interface JenkinsFillState {
+  state: 'idle' | 'running' | 'done' | 'cancelled' | 'failed';
+  jobs_total: number;
+  jobs_done: number;
+  builds_added: number;
+  started_at?: string;
+  finished_at?: string;
+  error?: string;
 }
