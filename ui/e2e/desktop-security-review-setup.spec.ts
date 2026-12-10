@@ -1,9 +1,9 @@
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { apiCtx, tempDir } from './seed';
 
 // Security Review › Set up review, driven through the form the way a person
@@ -12,11 +12,13 @@ import { apiCtx, tempDir } from './seed';
 // a repository outside the workspace is refused INLINE; an account is added;
 // the half-filled wizard survives closing; the strip counts the target and
 // its Launch opens Confirm. The production host is never resolved or
-// contacted. A second, local target on an in-test 127.0.0.1 server is then
-// confirmed and the review starts on the fake Claude.
+// contacted. A second, local target on an in-test 127.0.0.1 server, whose
+// repository lives in ANOTHER workspace, is then confirmed; the review starts
+// on the fake Claude with that repository as its source and runs to the end:
+// Otto maps its routes, and the pentest lanes get its path.
 
 test('Security Review set-up: Production target from the form, inline errors, account, kept state, Confirm and start', async ({ page }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(300_000);
   const mock = createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
     res.end('{"ok":true}');
@@ -25,6 +27,7 @@ test('Security Review set-up: Production target from the form, inline errors, ac
   const mockUrl = `http://127.0.0.1:${(mock.address() as AddressInfo).port}`;
   const { ctx, base } = await apiCtx();
   let runId = '';
+  let watch: ReturnType<typeof setInterval> | undefined;
   try {
     const root = tempDir('otto-e2e-secsetup-');
     mkdirSync(join(root, 'shop'));
@@ -34,6 +37,12 @@ test('Security Review set-up: Production target from the form, inline errors, ac
     git('add', '-A');
     git('commit', '-qm', 'shop');
     const outside = tempDir('otto-e2e-outside-');
+    // A second workspace: the local target's repository lives in it.
+    const billing = tempDir('otto-e2e-secsetup-billing-');
+    mkdirSync(join(billing, 'api'));
+    writeFileSync(join(billing, 'api', 'server.js'), "const router = express.Router();\nrouter.get('/api/invoices', list);\n");
+    const other = await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Billing', root_path: billing } });
+    expect(other.ok(), await other.text()).toBe(true);
     const r = await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Security set-up', root_path: root } });
     expect(r.ok(), await r.text()).toBe(true);
     const workspaceId = (await r.json()).id as string;
@@ -87,7 +96,11 @@ test('Security Review set-up: Production target from the form, inline errors, ac
     await form.getByLabel('Base URL').fill('https://staging.example.com/api');
     await form.getByLabel('Repository folder').fill(outside);
     await form.getByTestId('srs-target-save').click();
-    await expect(form.getByTestId('srs-error')).toContainText('must be a folder inside this workspace');
+    await expect(form.getByTestId('srs-error')).toContainText('must be a folder inside one of your workspaces');
+    // The field offers every workspace's folder, this one first.
+    const offered = await wizard.locator('#srs-repo-folders option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value));
+    expect(offered[0], offered.join(', ')).toMatch(new RegExp(`${basename(root)}$`));
+    expect(offered.some((f) => f.endsWith(basename(billing))), offered.join(', ')).toBe(true);
     await form.getByRole('button', { name: 'Cancel' }).click();
     await expect(wizard.getByTestId('srs-error')).toHaveCount(0);
 
@@ -128,7 +141,7 @@ test('Security Review set-up: Production target from the form, inline errors, ac
     await form.getByLabel('Name').fill('shop-local');
     await form.getByLabel('Base URL').fill(mockUrl);
     await form.getByLabel('Environment').selectOption('local');
-    await form.getByLabel('Repository folder').fill(join(root, 'shop'));
+    await form.getByLabel('Repository folder').fill(join(billing, 'api'));
     await form.getByTestId('srs-target-save').click();
     const localRow = wizard.locator('[data-testid^="srs-target-"]').filter({ hasText: 'shop-local' }).first();
     await localRow.getByRole('button', { name: 'Review and confirm' }).click();
@@ -137,6 +150,10 @@ test('Security Review set-up: Production target from the form, inline errors, ac
     await panel.getByLabel(/private/).check();
     await panel.getByTestId('srs-confirm').click();
     await expect(localRow).toContainText('Confirmed');
+    // Scope: the targets' repositories, live checks only (no scanners to download).
+    await page.getByTestId('srs-step-0').click();
+    for (const key of ['sast', 'deps', 'secrets', 'iac']) await wizard.getByTestId(`srs-check-${key}`).uncheck();
+    await wizard.getByLabel('The targets’ repositories').check();
     await page.getByTestId('srs-step-3').click();
     await expect(wizard.getByTestId('srs-block')).toHaveCount(0);
     const started = page.waitForResponse((resp) => /\/thread-flows\/start$/.test(resp.url()) && resp.request().method() === 'POST');
@@ -149,8 +166,29 @@ test('Security Review set-up: Production target from the form, inline errors, ac
     expect(run.config.security.targets).toHaveLength(1);
     expect(run.config.security.authorization).toContain('shop-local');
     expect(run.config.security.authorization).not.toContain('staging.example.com');
+    expect(run.config.security.repos, 'admitted with the other workspace\'s repository').toEqual([join(billing, 'api')]);
+    // The agents' targets file sits in the run's folder only while it runs.
+    let agentTargets: { repo_path?: string }[] = [];
+    const targetsFile = join(run.cwd, '.otto', 'context', runId, 'security-targets.json');
+    watch = setInterval(() => {
+      try {
+        agentTargets = JSON.parse(readFileSync(targetsFile, 'utf8'));
+      } catch {
+        // not written yet, or mid-write
+      }
+    }, 25);
+
+    // The run goes to the end on the fake Claude, which declines every turn.
+    const monitor = page.getByTestId('thread-flow-monitor');
+    if (!(await monitor.isVisible())) await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+    await expect(monitor.getByTestId('flow-monitor-status')).toHaveText('Completed', { timeout: 150_000 });
+    const report = await (await ctx.get(`${base}/api/v1/thread-flows/runs/${runId}/security/report?format=json`)).json();
+    expect(report.coverage.checks.join('\n'), 'Otto read the routes from the other workspace').toMatch(/^D2 shop-local: [1-9]\d* routes$/m);
+    expect(report.coverage.lanes.length, 'the pentest lanes ran').toBeGreaterThan(0);
+    expect(agentTargets[0]?.repo_path, 'the agents are told where the repository is').toBe(join(billing, 'api'));
     expect(errors, 'no page errors').toEqual([]);
   } finally {
+    clearInterval(watch);
     if (runId) await ctx.post(`${base}/api/v1/thread-flows/${runId}/control`, { data: { action: 'cancel' } }).catch(() => undefined);
     mock.close();
     await ctx.dispose();

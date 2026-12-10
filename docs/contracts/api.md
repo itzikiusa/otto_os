@@ -8025,7 +8025,7 @@ on the target's workspace. No response ever carries a secret.
 | Method | Path relative to `/api/v1` | Request and response |
 |---|---|---|
 | GET | `/workspaces/{wid}/security-targets` | `SecurityTarget[]`, each with its `profiles` (masked). |
-| POST | `/workspaces/{wid}/security-targets` | `TargetSpec` `{name, base_url, repo_path, environment: local\|staging\|production, allow_private, allowed_methods, unsafe_methods_ok, path_excludes, expected: [{method, status, note}], rate_rps, max_concurrency, request_budget}` (every field optional; unknown fields 400; `repo_path` must be a folder of the workspace). Returns the target, unconfirmed. Audit `security.target.create`. |
+| POST | `/workspaces/{wid}/security-targets` | `TargetSpec` `{name, base_url, repo_path, environment: local\|staging\|production, allow_private, allowed_methods, unsafe_methods_ok, path_excludes, expected: [{method, status, note}], rate_rps, max_concurrency, request_budget}` (every field optional; unknown fields 400; `repo_path` must exist (400 "There is no folder at …") and be inside the folder of any workspace the caller can open (Viewer or more; the scratch workspace only when it is `{wid}`) or inside a repository registered in one; anything else 400 naming `{wid}`'s folder). The same rule applies to `PUT`. Returns the target, unconfirmed. Audit `security.target.create`. |
 | PUT | `/security-targets/{id}` | `TargetSpec`. An edit of the URL, methods or private access clears the confirmation. Audit `security.target.update`. |
 | DELETE | `/security-targets/{id}` | `204`; its accounts and their Keychain secrets go with it. Audit `security.target.delete`. |
 | POST | `/security-targets/{id}/resolve` | `{addresses, private, refusal}`: what confirming would bind. |

@@ -3,7 +3,8 @@
 // (or expired) target or an account whose login failed; secrets are
 // write-only (a draft built from a GET has empty secret fields, and saving it
 // unchanged sends no secret); production targets are forced safe; the start
-// payload rides config_override.security; the IDE page finds the runs.
+// payload rides config_override.security; the IDE page finds the runs; a
+// target's repository may be in any of the person's workspaces.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
@@ -16,7 +17,7 @@ const storage = { lsGet: (k: string) => disk.get(k) ?? null, lsSet: (k: string, 
 const load = () => loadSource(new URL('../src/modules/threads/flows/securityReview.ts', import.meta.url), { '../../../lib/plural': plural, '../../../lib/storage': storage }, { structuredClone });
 const sr = load();
 const {
-  defaultRunConfig, outwardLines, profileDraft, profileProblem, profileUpsert, runConfig, startBlock,
+  defaultRunConfig, outwardLines, profileDraft, profileProblem, profileUpsert, repoFolders, runConfig, startBlock,
   targetUpsert, targetDraft, targetProblem, typedHostOk, parseExpected, setupSummary, keepSetup, keptSetup, launchSetup,
 } = sr;
 const plain = <V>(v: V): V => JSON.parse(JSON.stringify(v)); // vm-realm objects → this realm
@@ -111,6 +112,12 @@ test('targets: production is forced safe at 1 req/s and confirmed by typing the 
   assert.equal(typedHostOk({ base_url: 'https://ops.example.test', environment: 'production' }, ''), false);
   assert.equal(typedHostOk({ base_url: 'https://ops.example.test', environment: 'staging' }, ''), true);
   eq(parseExpected('GET 200'), [{ method: 'GET', status: 200 }]);
+});
+
+test('targets: the repository field suggests every workspace folder, this one first, none archived', () => {
+  const w = (root_path: string, archived = false) => ({ root_path, archived });
+  eq(repoFolders('/src/shop', [w('/src/billing'), w('/src/shop'), w('/src/old', true)]), ['/src/shop', '/src/billing']);
+  eq(repoFolders('', [w('/src/billing')]), ['/src/billing'], 'no current folder: the others still');
 });
 
 test('targets: credentials, query strings and plain http on a remote host are refused', () => {

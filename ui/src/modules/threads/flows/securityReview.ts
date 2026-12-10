@@ -193,6 +193,11 @@ export function targetProblem(d: TargetDraft): string | null {
   return null;
 }
 
+/** The repository field's suggestions: this workspace's folder first, then the person's other workspaces' (a target may run in any of them). */
+export function repoFolders(current: string, workspaces: { root_path: string; archived: boolean }[]): string[] {
+  return [...new Set([current, ...workspaces.filter((w) => !w.archived).map((w) => w.root_path)])].filter(Boolean);
+}
+
 /** Production: safe methods and 1 req/s, whatever the draft says. */
 export function targetUpsert(d: TargetDraft): UpsertSecurityTarget {
   const prod = d.environment === 'production';

@@ -416,9 +416,9 @@ impl otto_flows::SecurityHost for SecurityReviewHost {
         &self,
         ws: &otto_core::Id,
         cfg: &SecurityRunConfig,
-    ) -> otto_core::Result<String> {
+    ) -> otto_core::Result<(String, Vec<String>)> {
         let loaded = self.load(ws, cfg).await?;
-        Ok(otto_ide::http::security_targets::authorization(&loaded))
+        Ok(otto_ide::http::security_targets::admission(&loaded))
     }
 
     async fn targets(
