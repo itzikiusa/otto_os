@@ -30,8 +30,6 @@
     number: number;
     /** A stage picked in the stage graph: the log opens and shows it. */
     stage: JenkinsStage | null;
-    /** Kept for the build page's API; the log polls its own outline while the build runs. */
-    refresh?: number;
     /** The build's console in Jenkins ("Open in Jenkins"). */
     consoleUrl: string;
     /** builder jinput's approval card, shown in an input step's block. */

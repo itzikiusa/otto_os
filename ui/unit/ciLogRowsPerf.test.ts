@@ -8,7 +8,7 @@ import { buildRows, foldAll, type StagePage } from '../src/modules/ci/jenkins/lo
 // everything open are rebuilt on each fold; budget with CI headroom.
 
 function bigLog(stages: number, blocksPerStage: number, linesPerBlock: number) {
-  const st: JenkinsLogStage[] = [{ id: 0, depth: 0, name: '', kind: 'root', status: 'success', lines: [0, stages * blocksPerStage * linesPerBlock], blocks: 0, errors: 0, warnings: 0 }];
+  const st: JenkinsLogStage[] = [{ id: 0, depth: 0, name: '', kind: 'root', status: 'success', lines: [0, stages * blocksPerStage * linesPerBlock], bytes: [0, 0], blocks: 0, errors: 0, warnings: 0 }];
   const pages = new Map<number, StagePage>([[0, { list: [], total: 0 }]]);
   let line = 0;
   let id = 0;
@@ -16,10 +16,10 @@ function bigLog(stages: number, blocksPerStage: number, linesPerBlock: number) {
     const from = line;
     const list: JenkinsLogBlock[] = [];
     for (let b = 0; b < blocksPerStage; b++) {
-      list.push({ id: id++, stage: s, kind: 'plain', title: 'x', status: 'ok', lines: [line, line + linesPerBlock], errors: 0, warnings: 0 });
+      list.push({ id: id++, stage: s, kind: 'plain', title: 'x', status: 'ok', lines: [line, line + linesPerBlock], bytes: [0, 0], errors: 0, warnings: 0 });
       line += linesPerBlock;
     }
-    st.push({ id: s, parent: 0, depth: 1, name: `S${s}`, kind: 'stage', status: 'success', lines: [from, line], blocks: blocksPerStage, errors: 0, warnings: 0 });
+    st.push({ id: s, parent: 0, depth: 1, name: `S${s}`, kind: 'stage', status: 'success', lines: [from, line], bytes: [0, 0], blocks: blocksPerStage, errors: 0, warnings: 0 });
     pages.set(s, { list, total: list.length });
   }
   const outline: JenkinsLogOutline = { job: 'j', number: 1, fetched: 0, lines: line, more: false, complete: true, errors: 0, warnings: 0, stages: st };

@@ -48,7 +48,7 @@
   };
 
   function stageGlyph(s: JenkinsLogStage): GlyphStatus {
-    return s.status === 'failed' ? 'failed' : s.status === 'running' ? 'running' : s.status === 'waiting' ? 'approval' : s.status === 'skipped' ? 'idle' : 'success';
+    return s.status === 'failed' ? 'failed' : s.status === 'running' ? 'running' : s.status === 'waiting' ? 'approval' : s.status === 'unstable' ? 'needs' : s.status === 'skipped' || s.status === 'aborted' ? 'idle' : 'success';
   }
   const badgeTone = (t: string | undefined): BadgeTone => (t === 'danger' ? 'bad' : t === 'warning' ? 'warn' : t === 'success' ? 'ok' : t === 'info' ? 'info' : 'neutral');
   const blockTone = (b: JenkinsLogBlock) => (b.status === 'failed' ? 'danger' : b.status === 'warning' ? 'warning' : b.status === 'running' ? 'info' : b.status === 'waiting' ? 'warning' : '');
@@ -105,7 +105,8 @@
     {#if s.start_ms && ctx.time !== 'off'}<span class="meta mono">{clock(s.start_ms)}</span>{/if}
     {#if s.status === 'failed' && s.start_ms && s.end_ms}<span class="dur danger">failed after {durationText(s.end_ms - s.start_ms)}</span>
     {:else if s.start_ms && s.end_ms}<span class="dur">{durationText(s.end_ms - s.start_ms)}</span>
-    {:else if s.status === 'skipped'}<span class="dur">not run</span>{/if}
+    {:else if s.status === 'skipped'}<span class="dur">not run</span>
+    {:else if s.status === 'aborted'}<span class="dur">aborted</span>{/if}
   </button>
 {:else if row.t === 'block'}
   {@const b = row.block}

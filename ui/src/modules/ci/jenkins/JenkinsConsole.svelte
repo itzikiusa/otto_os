@@ -42,6 +42,7 @@
   import JobsPane from './JobsPane.svelte';
   import ParamsModal from './ParamsModal.svelte';
   import QueuePopover from './QueuePopover.svelte';
+  import { BuildInputs } from './input/buildInputs.svelte';
   import { findJob, isContainer, jobLabel, landingJob, parentOf } from './jenkinsModel';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { jenkinsOpen, type JenkinsOpenRequest } from '../../../lib/jenkins/jenkinsOpen.svelte';
@@ -79,7 +80,8 @@
   /** Work that must not hold up the first paint of a return: after the frame. */
   const afterPaint = (fn: () => void) => requestAnimationFrame(() => timers.schedule(fn, 0));
 
-  const pane = new JenkinsPane(() => ctrl);
+  const pane = new JenkinsPane(() => ctrl, () => statusStore.status);
+  const inputs = new BuildInputs(() => ({ ctrl, job: selected, view: buildStore.view, waiting: pane.waiting }), () => void statusStore.load(ctrl.id, !!popAnchor, isCtrl(ctrl.id)));
   /** One line above the build: the saved build is gone, the newest is shown. */
   let note = $state('');
   /** Find builds is open, with this first query. */
@@ -135,9 +137,7 @@
     timers.clear();
   });
 
-  function jobUrl(full: string, baseUrl = ctrl.url): string {
-    return baseUrl + full.split('/').map((s) => `job/${encodeURIComponent(s)}/`).join('');
-  }
+  const jobUrl = (full: string, baseUrl = ctrl.url): string => baseUrl + full.split('/').map((s) => `job/${encodeURIComponent(s)}/`).join('');
 
   function onBuildFinished(): void {
     void loadJobBuilds();
@@ -179,6 +179,7 @@
       diagnoseFor = null;
       replayOpen = false;
       linkOpen = false;
+      inputs.open = null;
       handedOff = jenkinsOpen.pending?.controller === id;
       jobError = '';
       canBuildRetrying = false;
@@ -204,8 +205,8 @@
       if (!handedOff && saved?.job) {
         void selectJob(saved.job, saved.number ?? undefined, { restoring: true, restoreStageId: saved.stageId });
       }
-      void loadTree(true);
       void statusStore.load(id, false, isCtrl(id));
+      void loadTree(true);
     });
   });
 
@@ -226,7 +227,7 @@
       });
       return;
     }
-    await pane.pinsReady;
+    await Promise.all([pane.pinsReady, statusStore.firstRead]); // Waiting wins a cold landing
     if (!mounted || ctrl.id !== id || selected || handedOff) return;
     const full = landingJob(loaded, pane.waiting.map((e) => e.job), [...pane.pinnedHere], recallSelection(`jenkins.job.${id}`), pane.landing);
     if (full) void selectJob(full, pane.waiting.find((e) => e.job === full)?.number ?? findJob(loaded, full)?.last_build?.number);
@@ -603,17 +604,18 @@
 
 </script>
 
+{#snippet primaryAction()}
+  {#if inputs.pending.length && canEdit}<button type="button" class="btn primary" onclick={() => inputs.review()} data-testid="jk-review-input">Review approval…</button>
+  {:else if mayBuild && job && !isContainer(job)}<button type="button" class="btn primary" onclick={startBuild} data-testid="jk-build-btn">{jobView?.parameters.length ? 'Build…' : 'Build'}</button>{/if}
+{/snippet}
+
 <div class="jk" class:prod data-testid="jenkins-console">
   <PageHeader title="CI/CD" icon="pipeline" class="jk-topbar" {more}>
     {#snippet badge()}
       {#if !viewport.navDrawer}{@render switcher?.()}{/if}
       <EnvBadge env={ctrl.environment} />
     {/snippet}
-    {#snippet actions()}
-      {#if mayBuild && job && !isContainer(job)}
-        <button type="button" class="btn primary" onclick={startBuild} data-testid="jk-build-btn">{jobView?.parameters.length ? 'Build…' : 'Build'}</button>
-      {/if}
-    {/snippet}
+    {#snippet actions()}{@render primaryAction()}{/snippet}
   </PageHeader>
 
   <PageBody fill padded={false}>
@@ -705,8 +707,7 @@
           {:else if !buildStore.view}
             <LoadState variant="page" empty what="build #{buildStore.number}" loading />
           {:else}
-            <!-- SLOT (builder jinput): pass `banner` (a snippet rendering its approval banner for this build) to BuildPage. -->
-            <BuildPage
+            <BuildPage {inputs} phoneAction={primaryAction}
               controller={ctrl.id}
               job={selected}
               builds={jobView?.builds ?? []}
@@ -725,7 +726,6 @@
                 setJenkinsViewState(ctrl.id, { job: selected, number: buildStore.number, stageId: s?.id ?? null });
               }}
               onpick={(n) => void openBuild(n)}
-              refresh={buildStore.refresh}
               buildUrl="{jobUrl(selected)}{buildStore.view.detail.number}/"
               ondiagnose={() => (diagnoseFor = { job: selected!, number: buildStore.view!.detail.number })}
               onretrystages={onOpen((f, n, cur) => void buildStore.retryStages(ctrl.id, f, n, cur))}

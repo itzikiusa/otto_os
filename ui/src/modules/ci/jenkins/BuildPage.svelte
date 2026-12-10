@@ -1,8 +1,8 @@
 <script lang="ts">
   // The build page (CI/CD DESIGN §3): the facts row (status, the build picker,
   // version, duration, who, branch and commit; the parameters behind one chip
-  // — on a phone the row folds to status, number and version), the state
-  // banner slot, the stage graph (parallel branches stacked, scrolling
+  // — on a phone the row folds to status, number and version), the input
+  // step banner (and its dialog), the stage graph (parallel branches stacked, scrolling
   // sideways), then Log · Tests · Artefacts · Changes and the registered tabs
   // (buildTabs.ts: Environments, History). A failed build opens on its failing
   // stage's log (the console picks the stage).
@@ -26,6 +26,9 @@
   import { formatBytes, streamArtifactDownload } from './artifactDownload';
   import StageGraph from './StageGraph.svelte';
   import BuildLog from './BuildLog.svelte';
+  import InputBanner from './input/InputBanner.svelte';
+  import InputCard from './input/InputCard.svelte';
+  import { answeredText, type BuildInputs } from './input/buildInputs.svelte';
   import { buildStatus, durationText } from './jenkinsModel';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { getJenkinsViewState, setJenkinsViewState, type JenkinsBuildTab } from './jenkinsViewState';
@@ -38,14 +41,15 @@
     recent?: JenkinsBuildFacts[];
     /** This build's cached facts (version, who started it). */
     facts?: JenkinsBuildFacts;
-    /** The state banner (an input step waiting, …): above the stage bar. */
-    banner?: Snippet;
+    /** The build's input steps: the approval banner, the log's card and the dialog. */
+    inputs?: BuildInputs;
+    /** Phone: the build's primary action, first in the log's bottom bar. */
+    phoneAction?: Snippet;
     view: JenkinsBuildViewExt;
     /** The stage whose log is shown; null = the whole log. */
     stage: JenkinsStage | null;
     onstage: (s: JenkinsStage | null) => void;
     onpick: (number: number) => void;
-    refresh: number;
     /** The build's page in Jenkins. */
     buildUrl: string;
     /** Controlled build detail tab (persisted across module switches by JenkinsConsole). */
@@ -72,12 +76,12 @@
     builds,
     recent = [],
     facts,
-    banner,
+    inputs,
+    phoneAction,
     view,
     stage,
     onstage,
     onpick,
-    refresh,
     buildUrl,
     tab: controlledTab,
     ontab,
@@ -104,6 +108,7 @@
   const st = $derived(buildStatus(d));
   const elapsed = $derived(d.building ? Math.max(0, now() - d.timestamp) : d.duration_ms);
   const tests = $derived(view.tests);
+  const InputDialog = lazyComponent(() => import('./input/InputDialog.svelte'));
   const extras = buildTabs.map((t) => ({ ...t, lazy: lazyComponent(t.load) }));
   const shownExtras = $derived(extras.filter((t) => !t.show || t.show(controller, job)));
   const extra = $derived(shownExtras.find((t) => t.id === tab));
@@ -213,6 +218,14 @@
   }
 </script>
 
+{#snippet inputCard(d: Record<string, unknown>)}
+  {@const step = inputs?.pending.find((s) => s.message === d.message) ?? inputs?.pending[0]}
+  <InputCard message={String(d.message ?? 'Input requested')} waiting={!answeredText(d)} production={step?.production} answered={answeredText(d)} onreview={step ? () => inputs?.review(step.id) : undefined} />
+{/snippet}
+{#if inputs?.open && InputDialog.component}
+  <InputDialog.component controller={inputs.ctrl()} {job} number={d.number} inputId={inputs.open} onclose={() => inputs && (inputs.open = null)} onanswered={() => inputs?.answered()} />
+{/if}
+
 <div class="build" data-testid="jk-build" data-number={d.number} data-result={st.key}>
   <div class="head">
     <StatusBadge status={st} testid="jk-build-status" />
@@ -243,7 +256,7 @@
     {/if}
   </div>
 
-  {#if banner}{@render banner()}{/if}
+  {#if inputs?.pending.length}<InputBanner inputs={inputs.pending} onreview={(id) => inputs?.review(id)} />{/if}
 
   {#if view.stages_error}
     <div class="part-error" data-testid="jk-stages-error">
@@ -263,7 +276,7 @@
   <div class="panel" role="tabpanel" id="jk-build-panel-{tab}" aria-labelledby="jk-build-tab-{tab}">
     {#if tab === 'log'}
       {#key `${controller}|${job}|${d.number}`}
-        <BuildLog {controller} {job} number={d.number} {stage} {refresh} consoleUrl="{buildUrl}console" />
+        <BuildLog {controller} {job} number={d.number} {stage} consoleUrl="{buildUrl}console" inputCard={inputs ? inputCard : undefined} {phoneAction} />
       {/key}
     {:else if tab === 'tests'}
       <div class="scroll" use:keepScroll={'tests'} data-testid="jk-tests">

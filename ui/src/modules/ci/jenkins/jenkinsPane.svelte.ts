@@ -3,7 +3,7 @@
 // landing setting — restored per connection from jenkinsViewState and saved
 // on change — and the Waiting / Pinned / Recent groups built from them.
 import { jenkinsApi } from '../../../lib/api/jenkins';
-import type { JenkinsJobExt, JenkinsPin } from '../../../lib/api/types';
+import type { JenkinsJobExt, JenkinsPin, JenkinsStatus } from '../../../lib/api/types';
 import { toastError } from '../../../lib/toastError';
 import { findJob, isContainer, jobLabel } from './jenkinsModel';
 import { pinMemory } from './jenkinsPageMemory';
@@ -26,17 +26,21 @@ export class JenkinsPane {
   recents = $state.raw<RecentJob[]>([]);
   pins = $state.raw<JenkinsPin[]>(pinMemory.pins ?? []);
   landing = $state<JenkinsLanding>(getJenkinsLanding());
-  /** SLOT (builder jinput): builds paused on an input step, from its cheap
-   *  per-controller "waiting" read — GroupEntry { job, number, note:
-   *  'Waiting for input', at }. Empty until it is wired. */
-  waiting = $state.raw<GroupEntry[]>([]);
+  /** Builds paused on an input step: `status.waiting_input`, read in the
+   *  status request the console already makes. */
+  readonly waiting = $derived.by<GroupEntry[]>(() =>
+    (this.status()?.waiting_input ?? []).map((w) => ({ job: w.job, number: w.number, note: 'Waiting for input' })),
+  );
   /** Settles when the pins read started by `loadPins` has answered. */
   pinsReady: Promise<void> = Promise.resolve();
 
   readonly collapsedSet = $derived(new Set(this.collapsed));
   readonly pinnedHere = $derived(new Set(this.pins.filter((p) => p.controller_id === this.ctrl().id).map((p) => p.job)));
 
-  constructor(private readonly ctrl: () => { id: string; name: string }) {}
+  constructor(
+    private readonly ctrl: () => { id: string; name: string },
+    private readonly status: () => JenkinsStatus | null = () => null,
+  ) {}
 
   /** A connection's kept pane (mount or switch). */
   restore(saved: JenkinsControllerViewState | null): void {

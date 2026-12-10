@@ -31,7 +31,6 @@ export class JenkinsBuildStore {
   testsLoadingMore = $state(false);
   extrasLoading = $state(false);
   extrasError = $state('');
-  refresh = $state(0);
   missed = $state(0);
   missedError = $state('');
   pendingStageId: string | null | undefined = undefined;
@@ -131,7 +130,6 @@ export class JenkinsBuildStore {
       this.missed = 0;
       setJenkinsViewState(ctrlId, { job, number: v.detail.number });
       this.applyStagesUpdate(v, land, finished);
-      this.refresh++;
       this.ensureTabData(tab, ctrlId, job, isCurrent);
       if (finished) onFinished();
     } catch (e) {
@@ -176,7 +174,6 @@ export class JenkinsBuildStore {
       this.view = merged;
       this.missed = 0;
       this.applyStagesUpdate(merged, false, finished);
-      this.refresh++;
       if (finished) {
         void this.loadBuild(ctrlId, job, n, tab, false, isCurrent, () => {});
         onFinished();

@@ -15,6 +15,9 @@ export class JenkinsStatusStore {
   loading = $state(false);
   loadingMore = $state(false);
   error = $state('');
+  /** Settles when the first read after `reset` has answered (the landing rule waits for it). */
+  firstRead: Promise<void> = Promise.resolve();
+  private settleFirst: (() => void) | null = null;
 
   get queueCount(): number {
     return this.status ? (this.status.queue_count ?? this.status.queue.length) : 0;
@@ -35,6 +38,7 @@ export class JenkinsStatusStore {
     this.loading = false;
     this.loadingMore = false;
     this.error = '';
+    this.firstRead = new Promise((r) => (this.settleFirst = r));
   }
 
   async load(ctrlId: string, detailed: boolean, isCurrent: () => boolean, signal?: AbortSignal): Promise<void> {
@@ -56,6 +60,7 @@ export class JenkinsStatusStore {
         this.status = {
           ...this.status,
           queue_count: s.queue_count ?? s.queue.length,
+          waiting_input: s.waiting_input,
           agents_online: s.agents_online ?? s.agents.agents.filter((a) => !a.offline).length,
           agents_total: s.agents_total ?? s.agents.agents.length,
           agents: {
@@ -74,6 +79,8 @@ export class JenkinsStatusStore {
       }
     } finally {
       if (isCurrent() && detailed) this.loading = false;
+      this.settleFirst?.();
+      this.settleFirst = null;
     }
   }
 
