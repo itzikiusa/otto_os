@@ -144,13 +144,6 @@
     void loadTree();
   }
 
-  // Phone: which level is shown is kept too (the back control keeps the list's
-  // scroll: both levels stay mounted).
-  $effect(() => {
-    const open = phoneOpen;
-    untrack(() => setJenkinsViewState(ctrl.id, { phoneBuild: open }));
-  });
-
   // ⌘K: Find builds while the page is open.
   $effect(() =>
     registry.register('ci-console', [
@@ -208,6 +201,14 @@
       void statusStore.load(id, false, isCtrl(id));
       void loadTree(true);
     });
+  });
+
+  // Phone: which level is shown is kept too (the back control keeps the list's
+  // scroll: both levels stay mounted). Declared after the restore above, so
+  // the mount's first run saves the restored level, not the initial "list".
+  $effect(() => {
+    const open = phoneOpen;
+    untrack(() => setJenkinsViewState(ctrl.id, { phoneBuild: open }));
   });
 
   async function loadTree(land = false): Promise<void> {
@@ -615,14 +616,14 @@
       {#if !viewport.navDrawer}{@render switcher?.()}{/if}
       <EnvBadge env={ctrl.environment} />
     {/snippet}
-    {#snippet actions()}{@render primaryAction()}{/snippet}
+    {#snippet actions()}{#if !(viewport.isPhone && inputs.pending.length)}{@render primaryAction()}{/if}{/snippet}
   </PageHeader>
 
   <PageBody fill padded={false}>
     {#if treeStore.loading || (treeStore.error && treeStore.tree.length === 0)}
       <LoadState variant="page" empty what="the jobs on {ctrl.name}" loading={treeStore.loading} error={treeStore.error} onretry={() => void loadTree(true)} />
     {:else}
-      <ListDetail module="ci" legacy={{ w: 'otto.pane.jenkins.list.w' }} name="Jobs" open={phoneOpen} onback={() => (phoneOpen = false)} empty={treeStore.tree.length === 0} title={selected ? jobLabel(selected) : undefined}>
+      <ListDetail module="ci" legacy={{ w: 'otto.pane.jenkins.list.w' }} name="Jobs" open={phoneOpen} onback={() => (phoneOpen = false)} empty={treeStore.tree.length === 0} title={selected ? jobLabel(selected).split('/').pop() : undefined}>
         {#snippet list()}
           <JobsPane
             controller={ctrl.id}
@@ -794,4 +795,5 @@
   .jk.prod :global(.jk-topbar) { box-shadow: inset 0 2px 0 color-mix(in srgb, var(--danger) 60%, transparent); }
   .inline-banner { padding: 4px 16px; border-bottom: 1px solid var(--separator); }
   .queued { display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 16px; font-size: var(--fs-s); color: var(--text-dim); border-bottom: 1px solid var(--separator); }
+  .jk :global(.bottom .action .btn) { min-block-size: 44px; }
 </style>
