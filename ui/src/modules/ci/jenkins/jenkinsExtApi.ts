@@ -8,9 +8,7 @@ import type {
   JenkinsJobExt,
   JenkinsJobPage,
   JenkinsJobViewExt,
-  JenkinsLogExt,
   JenkinsQueueState,
-  JenkinsStageLogExt,
   JenkinsStatusExt,
   JenkinsTestSummaryExt,
   JenkinsBuildView,
@@ -126,22 +124,6 @@ export const jenkinsExtApi = {
       artifacts: res.artifacts ?? res.detail?.artifacts ?? [],
     };
   },
-
-  log: (id: string, job: string, number: number, start: number, signal?: AbortSignal) =>
-    api.get<JenkinsLogExt>(`${ctl(id)}/log?${q({ job, number, start })}`, signal),
-
-  stageLog: (
-    id: string,
-    job: string,
-    number: number,
-    node: string,
-    start?: number,
-    signal?: AbortSignal,
-  ) =>
-    api.get<JenkinsStageLogExt>(
-      `${ctl(id)}/stage-log?${q({ job, number, node, start: start && start > 0 ? start : undefined })}`,
-      signal,
-    ),
 
   rebuild: (id: string, job: string, number: number, confirm_name: string) =>
     api.post<JenkinsRebuildResp | null>(`${ctl(id)}/rebuild`, { job, number, confirm_name }),

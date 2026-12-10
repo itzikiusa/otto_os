@@ -1,0 +1,1008 @@
+//! Versions per environment (design §9): pipelines deploy by committing a
+//! version into a deploy repository, one branch per environment and
+//! service, so the head of each branch is what that environment should run.
+//!
+//! A controller has one saved **preset set** (`jenkins_env_presets`,
+//! migration 0267): the deploy repository, where the version is read (file +
+//! dotted key) and named environments, each a branch template and an
+//! optional Argo CD application template with the fillers `{name}` and
+//! `{project}`. A job's **link** (`jenkins_job_links`) gives its deploy
+//! name (`{name}`), project (`{project}`), an optional source repository
+//! and releases filter, and may override every field of the set, its
+//! environment list included. One deployment per job in this version; the
+//! JSON body leaves room for more.
+//!
+//! The reads (`git`) run only when the page asks (the tab opened, Refresh),
+//! never on a timer. Writes need CI Edit and refuse an agent's credential.
+
+pub mod git;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::{Extension, Json, Router};
+use chrono::{DateTime, Utc};
+use otto_core::auth::AuthUser;
+use otto_core::{Error, Id, Result};
+use otto_state::convert::{dberr, fmt};
+use otto_state::DbPool;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::Row;
+
+use crate::http::ApiResult;
+use crate::{controllers, JenkinsCtx};
+use git::{CommitInfo, Reader, RefKind, RemoteRef};
+
+pub const DEFAULT_VERSION_FILE: &str = "values.yml";
+/// Rows the source-repository card lists at most.
+pub const MAX_SOURCE_REFS: usize = 500;
+
+/// One named environment: a branch template, a path template (the folder
+/// or file inside the repository; empty = its root) and, optionally, the
+/// Argo CD application template (`{name}` / `{project}` fillers). The
+/// branch may be a constant when environments are folders on one branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvPreset {
+    pub name: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argocd_app: Option<String>,
+}
+
+/// A controller's saved environments with their deploy repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetSet {
+    /// A label, e.g. "Platform".
+    #[serde(default)]
+    pub name: String,
+    pub deploy_repo: String,
+    #[serde(default = "default_version_file")]
+    pub version_file: String,
+    /// Dotted key in the version file; empty = the commit subject.
+    #[serde(default)]
+    pub version_key: String,
+    #[serde(default)]
+    pub presets: Vec<EnvPreset>,
+}
+
+fn default_version_file() -> String {
+    DEFAULT_VERSION_FILE.into()
+}
+
+/// A job's link. Every `Option` overrides the preset set when given;
+/// `environments` replaces the preset list as a whole (skip one, type a
+/// branch by hand, change an application).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobLink {
+    pub deploy_name: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo: Option<String>,
+    /// The service's folder in a monorepo source repository (fillers too):
+    /// the commits between two versions are those touching it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    /// "Name contains" words for the source repository's releases.
+    #[serde(default)]
+    pub releases_filter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environments: Option<Vec<EnvPreset>>,
+}
+
+/// An environment with its templates filled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedEnv {
+    pub name: String,
+    pub branch: String,
+    /// Folder or file in the repository, `""` = its root.
+    pub path: String,
+    /// Where the version is read: [`file_in`] of `path`.
+    pub version_path: String,
+    /// The branch and path on the git host, for a known host shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub argocd_app: Option<String>,
+}
+
+/// A job's link merged with its controller's preset set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedLink {
+    pub deploy_repo: String,
+    pub version_file: String,
+    pub version_key: String,
+    pub environments: Vec<ResolvedEnv>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    pub releases_filter: String,
+}
+
+fn invalid(m: impl Into<String>) -> Error {
+    Error::Invalid(m.into())
+}
+
+/// The `{...}` fillers a template may use.
+fn check_fillers(t: &str) -> Result<()> {
+    let mut rest = t;
+    while let Some(i) = rest.find('{') {
+        let tail = &rest[i + 1..];
+        let Some(j) = tail.find('}') else { break };
+        let key = &tail[..j];
+        if key != "name" && key != "project" {
+            return Err(invalid(format!(
+                "\"{t}\" uses {{{key}}}: a template can use only {{name}} and {{project}}."
+            )));
+        }
+        rest = &tail[j + 1..];
+    }
+    Ok(())
+}
+
+/// Fill `{name}` and `{project}` in `template`.
+pub fn fill(template: &str, name: &str, project: &str) -> Result<String> {
+    check_fillers(template)?;
+    if template.contains("{project}") && project.is_empty() {
+        return Err(invalid(format!(
+            "\"{template}\" uses {{project}}: fill in the project."
+        )));
+    }
+    Ok(template
+        .replace("{name}", name)
+        .replace("{project}", project))
+}
+
+/// A branch name git accepts and that cannot be read as an option.
+fn check_branch(b: &str) -> Result<()> {
+    let bad = b.is_empty()
+        || b.starts_with(['-', '/', '.'])
+        || b.ends_with(['/', '.'])
+        || b.ends_with(".lock")
+        || b.contains("..")
+        || b.contains("@{")
+        || b.contains("//")
+        || b.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        });
+    if bad {
+        return Err(invalid(format!("\"{b}\" is not a valid branch name.")));
+    }
+    Ok(())
+}
+
+/// A path inside a repository: relative, no `..`; trailing `/` dropped.
+fn check_path(p: &str) -> Result<String> {
+    let p = p.trim().trim_end_matches('/');
+    if p.starts_with(['/', '-'])
+        || p.split('/').any(|s| s == "..")
+        || p.contains('\\')
+        || p.chars().any(char::is_control)
+    {
+        return Err(invalid(format!(
+            "\"{p}\" is not a path inside the repository."
+        )));
+    }
+    Ok(p.into())
+}
+
+/// Where the version file of an environment at `path` is: `path` itself
+/// when its last part has a dot (it names a file), else
+/// `<path>/<version_file>`, or `version_file` at the root.
+pub fn file_in(path: &str, version_file: &str) -> String {
+    if path.is_empty() {
+        version_file.into()
+    } else if path.rsplit('/').next().is_some_and(|s| s.contains('.')) {
+        path.into()
+    } else {
+        format!("{path}/{version_file}")
+    }
+}
+
+/// A browser link to `path` on `branch` of `repo` when the address has a
+/// known host shape — GitHub, GitLab, Bitbucket Cloud or Bitbucket Server
+/// (scp-like `git@host:a/b`, `ssh://` and `http(s)://` addresses) —
+/// else `None` (the page shows plain text).
+pub fn web_url(repo: &str, branch: &str, path: &str) -> Option<String> {
+    let (host, rp) = match ["https://", "http://", "ssh://"]
+        .iter()
+        .find_map(|s| repo.strip_prefix(s))
+    {
+        Some(rest) => {
+            let (auth, p) = rest.split_once('/')?;
+            (auth.rsplit('@').next()?.split(':').next()?, p)
+        }
+        None if !repo.contains("://") => {
+            let (left, p) = repo.split_once(':')?;
+            (left.rsplit('@').next()?, p)
+        }
+        None => return None,
+    };
+    let rp = rp.trim_matches('/').trim_end_matches(".git");
+    let h = host.to_lowercase();
+    let file = path.rsplit('/').next().is_some_and(|s| s.contains('.'));
+    let join = |s: String| s.trim_end_matches('/').to_string();
+    if h.is_empty() || rp.is_empty() {
+        None
+    } else if h.contains("github") {
+        let kind = if file { "blob" } else { "tree" };
+        Some(join(format!("https://{host}/{rp}/{kind}/{branch}/{path}")))
+    } else if h.contains("gitlab") {
+        let kind = if file { "blob" } else { "tree" };
+        Some(join(format!(
+            "https://{host}/{rp}/-/{kind}/{branch}/{path}"
+        )))
+    } else if h == "bitbucket.org" {
+        Some(join(format!("https://{host}/{rp}/src/{branch}/{path}")))
+    } else if h.contains("bitbucket") {
+        // Server / Data Center: `scm/<project>/<repo>` over http, `<project>/<repo>` over ssh.
+        let (proj, name) = rp.strip_prefix("scm/").unwrap_or(rp).split_once('/')?;
+        Some(format!(
+            "https://{host}/projects/{}/repos/{name}/browse/{path}?at=refs%2Fheads%2F{}",
+            proj.to_uppercase(),
+            branch.replace('/', "%2F")
+        ))
+    } else {
+        None
+    }
+}
+
+/// A repository address git may be pointed at: no option, no remote-helper
+/// (`x::`) syntax, and no password in it (git uses the SSH key or the
+/// credential helper; the address is stored in plain text).
+pub fn check_repo_url(url: &str) -> Result<()> {
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.contains("::")
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid(format!("\"{url}\" is not a repository address.")));
+    }
+    if let Some((_, rest)) = url.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        if authority
+            .split_once('@')
+            .is_some_and(|(user, _)| user.contains(':'))
+        {
+            return Err(invalid(
+                "Leave the password out of the address: git uses your SSH key or credential helper.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn trimmed(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn check_envs(envs: &[EnvPreset]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for e in envs {
+        let name = e.name.trim();
+        if name.is_empty() {
+            return Err(invalid("Every environment needs a name."));
+        }
+        if !seen.insert(name.to_lowercase()) {
+            return Err(invalid(format!("Two environments are named \"{name}\".")));
+        }
+        check_fillers(&e.branch)?;
+        check_fillers(&e.path)?;
+        check_fillers(e.argocd_app.as_deref().unwrap_or_default())?;
+        check_branch(&fill(e.branch.trim(), "x", "x")?)?;
+        check_path(&fill(&e.path, "x", "x")?)?;
+    }
+    Ok(())
+}
+
+/// What a saved preset set must meet.
+pub fn check_presets(set: &PresetSet) -> Result<()> {
+    check_repo_url(set.deploy_repo.trim())?;
+    if set.version_file.trim().is_empty() {
+        return Err(invalid("The version file is required."));
+    }
+    check_envs(&set.presets)
+}
+
+/// Merge `link` over `set` and fill the templates.
+pub fn resolve(set: Option<&PresetSet>, link: &JobLink) -> Result<ResolvedLink> {
+    let name = link.deploy_name.trim();
+    if name.is_empty() {
+        return Err(invalid("The deploy name is required."));
+    }
+    let project = link.project.trim();
+    let pick = |own: &Option<String>, preset: Option<&String>| {
+        trimmed(own.as_deref())
+            .or(trimmed(preset.map(String::as_str)))
+            .map(String::from)
+    };
+    let deploy_repo = pick(&link.deploy_repo, set.map(|s| &s.deploy_repo)).ok_or_else(|| {
+        invalid("No deploy repository: save the presets or type one for this job.")
+    })?;
+    check_repo_url(&deploy_repo)?;
+    let envs = link
+        .environments
+        .as_deref()
+        .or(set.map(|s| s.presets.as_slice()))
+        .unwrap_or_default();
+    check_envs(envs)?;
+    let version_file =
+        pick(&link.version_file, set.map(|s| &s.version_file)).unwrap_or_else(default_version_file);
+    let environments = envs
+        .iter()
+        .map(|e| {
+            let branch = fill(e.branch.trim(), name, project)?;
+            check_branch(&branch)?;
+            let path = check_path(&fill(&e.path, name, project)?)?;
+            let argocd_app = trimmed(e.argocd_app.as_deref())
+                .map(|t| fill(t, name, project))
+                .transpose()?;
+            Ok(ResolvedEnv {
+                name: e.name.trim().into(),
+                web_url: web_url(&deploy_repo, &branch, &path),
+                version_path: file_in(&path, &version_file),
+                branch,
+                path,
+                argocd_app,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let source_repo = trimmed(link.source_repo.as_deref()).map(String::from);
+    if let Some(s) = &source_repo {
+        check_repo_url(s)?;
+    }
+    let source_path = trimmed(link.source_path.as_deref())
+        .map(|p| check_path(&fill(p, name, project)?))
+        .transpose()?
+        .filter(|p| !p.is_empty());
+    Ok(ResolvedLink {
+        deploy_repo,
+        version_file,
+        version_key: pick(&link.version_key, set.map(|s| &s.version_key)).unwrap_or_default(),
+        environments,
+        source_repo,
+        source_path,
+        releases_filter: link.releases_filter.trim().into(),
+    })
+}
+
+/// The scalar at dotted `key` in a YAML document.
+pub fn yaml_value(text: &str, key: &str) -> Option<String> {
+    let root: serde_yaml::Value = serde_yaml::from_str(text).ok()?;
+    let mut v = &root;
+    for part in key.split('.') {
+        v = v.get(part)?;
+    }
+    match v {
+        serde_yaml::Value::String(s) => Some(s.clone()),
+        serde_yaml::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// The word after `ver:` / `version:` in a deploy commit's subject
+/// (`svc ver: 1.2.3-45-abc1234 commit: abc1234`).
+pub fn version_from_subject(subject: &str) -> Option<String> {
+    let lower = subject.to_lowercase();
+    ["version:", "ver:"].iter().find_map(|tag| {
+        let at = lower.find(tag)? + tag.len();
+        subject[at..].split_whitespace().next().map(String::from)
+    })
+}
+
+/// The version an environment runs: the file's key, else the subject's.
+pub fn version_of(file: Option<&str>, key: &str, subject: &str) -> Option<String> {
+    file.filter(|_| !key.is_empty())
+        .and_then(|t| yaml_value(t, key))
+        .or_else(|| version_from_subject(subject))
+}
+
+/// The build number inside a version shaped `<release>-<build>-<commit>`:
+/// the last all-digit dash part after the first.
+pub fn build_of(version: &str) -> Option<u64> {
+    version
+        .split('-')
+        .skip(1)
+        .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        .last()?
+        .parse()
+        .ok()
+}
+
+/// The source commit at the end of such a version (7–40 hex characters).
+pub fn source_commit_of(version: &str) -> Option<String> {
+    let (_, tail) = version.rsplit_once('-')?;
+    ((7..=40).contains(&tail.len()) && tail.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| tail.to_lowercase())
+}
+
+// ---------------------------------------------------------------- storage
+
+async fn load_presets(pool: &DbPool, id: &Id) -> Result<Option<PresetSet>> {
+    let row = sqlx::query("SELECT body FROM jenkins_env_presets WHERE controller_id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(dberr("load environment presets"))?;
+    row.map(|r| body(&r)).transpose()
+}
+
+fn body<T: serde::de::DeserializeOwned>(r: &sqlx::sqlite::SqliteRow) -> Result<T> {
+    serde_json::from_str(&r.get::<String, _>("body"))
+        .map_err(|e| Error::Internal(format!("stored link: {e}")))
+}
+
+fn to_json<T: Serialize>(v: &T) -> Result<String> {
+    serde_json::to_string(v).map_err(|e| Error::Internal(e.to_string()))
+}
+
+async fn load_links(pool: &DbPool, id: &Id) -> Result<BTreeMap<String, JobLink>> {
+    let rows = sqlx::query("SELECT job, body FROM jenkins_job_links WHERE controller_id = ?")
+        .bind(id)
+        .fetch_all(pool)
+        .await
+        .map_err(dberr("load job links"))?;
+    rows.iter()
+        .map(|r| Ok((r.get::<String, _>("job"), body(r)?)))
+        .collect()
+}
+
+async fn load_link(pool: &DbPool, id: &Id, job: &str) -> Result<JobLink> {
+    let row = sqlx::query("SELECT body FROM jenkins_job_links WHERE controller_id = ? AND job = ?")
+        .bind(id)
+        .bind(job)
+        .fetch_optional(pool)
+        .await
+        .map_err(dberr("load job link"))?
+        .ok_or_else(|| Error::NotFound(format!("a deploy repository link for {job}")))?;
+    body(&row)
+}
+
+/// The job's link resolved against its controller's presets.
+pub async fn linked(pool: &DbPool, id: &Id, job: &str) -> Result<ResolvedLink> {
+    controllers::get(pool, id).await?;
+    let set = load_presets(pool, id).await?;
+    resolve(set.as_ref(), &load_link(pool, id, job).await?)
+}
+
+fn person_only() -> Result<()> {
+    if otto_core::auth::request_is_agent() {
+        return Err(Error::Forbidden(
+            "an agent session's credential cannot change linked repositories".into(),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- reads
+
+/// One row of the Environments tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EnvRow {
+    #[serde(flatten)]
+    pub env: ResolvedEnv,
+    /// The branch head; absent when the branch is missing or unreadable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<CommitInfo>,
+    /// With a `path`: the newest commit on the branch that touched it (a
+    /// folder per environment on one branch changes when its folder does);
+    /// absent for the root, or when that is past the history read ([`PATH_DEPTH`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<CommitInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `GET …/environments?job=`.
+#[derive(Debug, Serialize)]
+pub struct Environments {
+    pub job: String,
+    pub link: ResolvedLink,
+    pub rows: Vec<EnvRow>,
+    pub read_at: DateTime<Utc>,
+}
+
+/// History fetched for a link whose environments have a path: enough to
+/// find when each folder last changed (the heads alone otherwise).
+pub const PATH_DEPTH: u32 = 100;
+
+/// Read every environment's branch head: `ls-remote`, a fetch of the heads
+/// the cache lacks (depth 1, or [`PATH_DEPTH`] when a path needs its last
+/// change), then the commit and the version file.
+pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<Vec<EnvRow>> {
+    let branches: Vec<String> = link.environments.iter().map(|e| e.branch.clone()).collect();
+    let heads = reader.heads(&link.deploy_repo, &branches).await?;
+    let refs = heads
+        .iter()
+        .map(|(b, sha)| (format!("refs/heads/{b}"), sha.clone()))
+        .collect();
+    let paths = link.environments.iter().any(|e| !e.path.is_empty());
+    let depth = if paths { PATH_DEPTH } else { 1 };
+    let dir = reader
+        .fetch(&link.deploy_repo, &refs, Some(depth), None)
+        .await?;
+    let mut rows = Vec::with_capacity(link.environments.len());
+    for e in &link.environments {
+        let mut row = EnvRow {
+            env: e.clone(),
+            commit: None,
+            changed: None,
+            version: None,
+            build: None,
+            source_commit: None,
+            error: None,
+        };
+        match heads.get(&e.branch) {
+            None => row.error = Some("No such branch in the deploy repository.".into()),
+            Some(sha) => match git::commit(&dir, sha).await {
+                Err(err) => row.error = Some(err.to_string()),
+                Ok(c) => {
+                    if !e.path.is_empty() {
+                        row.changed = git::last_change(&dir, sha, &e.path).await;
+                    }
+                    let file = git::file_at(&dir, sha, &e.version_path).await;
+                    let subject = &row.changed.as_ref().unwrap_or(&c).subject;
+                    row.version = version_of(file.as_deref(), &link.version_key, subject);
+                    if row.version.is_none() {
+                        row.error = Some(missing_version(file.is_some(), link, &e.version_path));
+                    }
+                    row.build = row.version.as_deref().and_then(build_of);
+                    row.source_commit = row.version.as_deref().and_then(source_commit_of);
+                    row.commit = Some(c);
+                }
+            },
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// Why a branch head gave no version, for the row's inline error.
+fn missing_version(has_file: bool, link: &ResolvedLink, path: &str) -> String {
+    let subject = "the head commit's subject names none";
+    match (link.version_key.as_str(), has_file) {
+        ("", _) => format!("No version: {subject}."),
+        (key, true) => format!("No version: {path} has no {key}, and {subject}."),
+        (_, false) => format!("No version: {path} is not on this branch, and {subject}."),
+    }
+}
+
+/// `GET …/environments/compare?job=&from=&to=`: what moving `from`'s
+/// version into `to` would change.
+#[derive(Debug, Serialize)]
+pub struct EnvCompare {
+    pub from: EnvRow,
+    pub to: EnvRow,
+    /// Unified diff of the version file, `to`'s branch and path → `from`'s.
+    pub diff: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceCompare>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SourceCompare {
+    pub repo: String,
+    /// In `from`'s version and not in `to`'s, newest first.
+    pub ahead: Vec<CommitInfo>,
+    /// In `to`'s version and not in `from`'s.
+    pub behind: Vec<CommitInfo>,
+    /// Why the commits could not be listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// With an empty releases filter: which branches were searched, when
+    /// not all of them ([`MAX_COMPARE_BRANCHES`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limited: Option<String>,
+}
+
+/// Branches a compare fetches the history of when the releases filter is
+/// empty: the last ones by name (release names sort by version).
+pub const MAX_COMPARE_BRANCHES: usize = 30;
+
+/// The refs whose history a compare fetches: those the releases filter
+/// matches, or with an empty filter the last [`MAX_COMPARE_BRANCHES`]
+/// branches by name, and then a line saying so.
+pub fn compare_refs<'a>(
+    refs: &'a [RemoteRef],
+    filter: &str,
+) -> (Vec<&'a RemoteRef>, Option<String>) {
+    if !filter.is_empty() {
+        return (
+            refs.iter()
+                .filter(|r| git::name_matches(&r.name, filter))
+                .collect(),
+            None,
+        );
+    }
+    let mut branches: Vec<&RemoteRef> = refs.iter().filter(|r| r.kind == RefKind::Branch).collect();
+    branches.sort_by(|a, b| b.name.cmp(&a.name));
+    let all = branches.len();
+    branches.truncate(MAX_COMPARE_BRANCHES);
+    let limited = (all > MAX_COMPARE_BRANCHES).then(|| {
+        format!("The releases filter is empty: searched the last {MAX_COMPARE_BRANCHES} of {all} branches by name. Set a filter to choose which.")
+    });
+    (branches, limited)
+}
+
+pub async fn compare(
+    reader: &Reader,
+    link: &ResolvedLink,
+    from: &str,
+    to: &str,
+) -> Result<EnvCompare> {
+    let rows = read_environments(reader, link).await?;
+    let pick = |n: &str| {
+        rows.iter()
+            .find(|r| r.env.name.eq_ignore_ascii_case(n))
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("environment {n}")))
+    };
+    let (from, to) = (pick(from)?, pick(to)?);
+    let (Some(fc), Some(tc)) = (&from.commit, &to.commit) else {
+        return Err(invalid("Both environments need a branch head to compare."));
+    };
+    let dir = reader.repo_dir(&link.deploy_repo);
+    let diff = git::diff_blobs(
+        &dir,
+        &format!("{}:{}", tc.sha, to.env.version_path),
+        &format!("{}:{}", fc.sha, from.env.version_path),
+    )
+    .await?;
+    let source = match &link.source_repo {
+        None => None,
+        Some(repo) => Some(source_compare(reader, repo, link, &from, &to).await),
+    };
+    Ok(EnvCompare {
+        from,
+        to,
+        diff,
+        source,
+    })
+}
+
+async fn source_compare(
+    reader: &Reader,
+    repo: &str,
+    link: &ResolvedLink,
+    from: &EnvRow,
+    to: &EnvRow,
+) -> SourceCompare {
+    let filter = link.releases_filter.as_str();
+    let path = link.source_path.as_deref();
+    let mut out = SourceCompare {
+        repo: repo.into(),
+        ahead: Vec::new(),
+        behind: Vec::new(),
+        note: None,
+        limited: None,
+    };
+    let (Some(f), Some(t)) = (&from.source_commit, &to.source_commit) else {
+        out.note = Some("The versions do not end in a source commit.".into());
+        return out;
+    };
+    let limited_out = &mut out.limited;
+    let listed = async {
+        // The release branches and tags hold the deployed commits: fetch
+        // their history only — commits, plus trees when a path narrows it;
+        // never file contents.
+        let refs = reader.refs(repo).await?;
+        let (picked, limited) = compare_refs(&refs, filter);
+        *limited_out = limited;
+        let wanted = picked
+            .into_iter()
+            .map(|r| (full_ref(r), r.commit.clone()))
+            .collect();
+        let filter = if path.is_some() {
+            "blob:none"
+        } else {
+            "tree:0"
+        };
+        let dir = reader.fetch(repo, &wanted, None, Some(filter)).await?;
+        let (Some(fs), Some(ts)) = (git::full_sha(&dir, f).await, git::full_sha(&dir, t).await)
+        else {
+            return Ok::<_, Error>(None);
+        };
+        Ok(Some((
+            git::commits_between(&dir, &ts, &fs, path).await?,
+            git::commits_between(&dir, &fs, &ts, path).await?,
+        )))
+    };
+    match listed.await {
+        Ok(Some((ahead, behind))) => {
+            out.ahead = ahead;
+            out.behind = behind;
+        }
+        Ok(None) => {
+            out.note = Some(format!(
+                "{f} or {t} is not on a branch or tag the releases filter matches."
+            ))
+        }
+        Err(e) => out.note = Some(e.to_string()),
+    }
+    out
+}
+
+fn full_ref(r: &RemoteRef) -> String {
+    match r.kind {
+        RefKind::Branch => format!("refs/heads/{}", r.name),
+        RefKind::Tag => format!("refs/tags/{}", r.name),
+    }
+}
+
+/// `GET …/environments/sources?job=&filter=`.
+#[derive(Debug, Serialize)]
+pub struct EnvSources {
+    pub repo: String,
+    pub filter: String,
+    pub refs: Vec<RemoteRef>,
+    /// More matched than [`MAX_SOURCE_REFS`].
+    pub truncated: bool,
+}
+
+/// The source repository's branches and tags whose name matches `filter`
+/// (`git ls-remote`, no fetch), names descending.
+pub async fn sources(reader: &Reader, repo: &str, filter: &str) -> Result<EnvSources> {
+    let mut refs: Vec<RemoteRef> = reader
+        .refs(repo)
+        .await?
+        .into_iter()
+        .filter(|r| git::name_matches(&r.name, filter))
+        .collect();
+    refs.sort_by(|a, b| b.name.cmp(&a.name));
+    let truncated = refs.len() > MAX_SOURCE_REFS;
+    refs.truncate(MAX_SOURCE_REFS);
+    Ok(EnvSources {
+        repo: repo.into(),
+        filter: filter.into(),
+        refs,
+        truncated,
+    })
+}
+
+// ---------------------------------------------------------------- routes
+
+pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
+    Router::new()
+        .route("/jenkins/controllers/{id}/env-config", get(get_config))
+        .route(
+            "/jenkins/controllers/{id}/env-presets",
+            axum::routing::put(put_presets).delete(delete_presets),
+        )
+        .route(
+            "/jenkins/controllers/{id}/env-link",
+            axum::routing::put(put_link).delete(delete_link),
+        )
+        .route(
+            "/jenkins/controllers/{id}/environments",
+            get(get_environments),
+        )
+        .route(
+            "/jenkins/controllers/{id}/environments/compare",
+            get(get_compare),
+        )
+        .route(
+            "/jenkins/controllers/{id}/environments/sources",
+            get(get_sources),
+        )
+}
+
+/// `GET …/env-config`.
+#[derive(Debug, Serialize)]
+pub struct EnvConfig {
+    pub presets: Option<PresetSet>,
+    /// Linked jobs by full name. A job absent here has no Environments tab.
+    pub links: BTreeMap<String, JobLink>,
+}
+
+#[derive(Deserialize)]
+struct JobQ {
+    job: String,
+}
+
+#[derive(Deserialize)]
+struct CompareQ {
+    job: String,
+    from: String,
+    to: String,
+}
+
+#[derive(Deserialize)]
+struct SourcesQ {
+    job: String,
+    filter: Option<String>,
+}
+
+/// GET …/env-config — ci:View
+async fn get_config(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<EnvConfig>> {
+    let pool = ctx.pool();
+    controllers::get(&pool, &id).await?;
+    Ok(Json(EnvConfig {
+        presets: load_presets(&pool, &id).await?,
+        links: load_links(&pool, &id).await?,
+    }))
+}
+
+/// PUT …/env-presets — ci:Edit, a person only.
+async fn put_presets(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(mut set): Json<PresetSet>,
+) -> ApiResult<Json<PresetSet>> {
+    person_only()?;
+    controllers::get(&ctx.pool(), &id).await?;
+    set.deploy_repo = set.deploy_repo.trim().into();
+    set.version_file = set.version_file.trim().into();
+    set.version_key = set.version_key.trim().into();
+    check_presets(&set)?;
+    sqlx::query(
+        "INSERT INTO jenkins_env_presets (controller_id, body, updated_by, updated_at) VALUES (?,?,?,?) \
+         ON CONFLICT(controller_id) DO UPDATE SET body = excluded.body, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+    )
+    .bind(&id)
+    .bind(to_json(&set)?)
+    .bind(&user.id)
+    .bind(fmt(Utc::now()))
+    .execute(&ctx.pool())
+    .await
+    .map_err(dberr("save environment presets"))?;
+    crate::http::audit(
+        ctx.as_ref(),
+        &user,
+        "env_presets_update",
+        &id,
+        json!({ "deploy_repo": set.deploy_repo, "presets": set.presets.len() }),
+    )
+    .await;
+    Ok(Json(set))
+}
+
+/// DELETE …/env-presets — ci:Edit, a person only → 204.
+async fn delete_presets(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+) -> ApiResult<StatusCode> {
+    person_only()?;
+    sqlx::query("DELETE FROM jenkins_env_presets WHERE controller_id = ?")
+        .bind(&id)
+        .execute(&ctx.pool())
+        .await
+        .map_err(dberr("delete environment presets"))?;
+    crate::http::audit(ctx.as_ref(), &user, "env_presets_delete", &id, json!({})).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// PUT …/env-link?job= — ci:Edit, a person only. The link must resolve
+/// against the saved presets.
+async fn put_link(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Query(q): Query<JobQ>,
+    Json(link): Json<JobLink>,
+) -> ApiResult<Json<ResolvedLink>> {
+    person_only()?;
+    let job = q.job.trim();
+    if job.is_empty() {
+        return Err(invalid("job is required").into());
+    }
+    let pool = ctx.pool();
+    controllers::get(&pool, &id).await?;
+    let resolved = resolve(load_presets(&pool, &id).await?.as_ref(), &link)?;
+    sqlx::query(
+        "INSERT INTO jenkins_job_links (controller_id, job, body, updated_by, updated_at) VALUES (?,?,?,?,?) \
+         ON CONFLICT(controller_id, job) DO UPDATE SET body = excluded.body, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+    )
+    .bind(&id)
+    .bind(job)
+    .bind(to_json(&link)?)
+    .bind(&user.id)
+    .bind(fmt(Utc::now()))
+    .execute(&pool)
+    .await
+    .map_err(dberr("save job link"))?;
+    crate::http::audit(
+        ctx.as_ref(),
+        &user,
+        "env_link_update",
+        &id,
+        json!({ "job": job, "deploy_repo": resolved.deploy_repo }),
+    )
+    .await;
+    Ok(Json(resolved))
+}
+
+/// DELETE …/env-link?job= — ci:Edit, a person only → 204.
+async fn delete_link(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Query(q): Query<JobQ>,
+) -> ApiResult<StatusCode> {
+    person_only()?;
+    sqlx::query("DELETE FROM jenkins_job_links WHERE controller_id = ? AND job = ?")
+        .bind(&id)
+        .bind(q.job.trim())
+        .execute(&ctx.pool())
+        .await
+        .map_err(dberr("delete job link"))?;
+    crate::http::audit(
+        ctx.as_ref(),
+        &user,
+        "env_link_delete",
+        &id,
+        json!({ "job": q.job }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// GET …/environments?job= — ci:View (behind `otto.ci_environments`).
+async fn get_environments(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<JobQ>,
+) -> ApiResult<Json<Environments>> {
+    let link = linked(&ctx.pool(), &id, &q.job).await?;
+    let rows = read_environments(&Reader::new(ctx.data_dir()), &link).await?;
+    Ok(Json(Environments {
+        job: q.job,
+        link,
+        rows,
+        read_at: Utc::now(),
+    }))
+}
+
+/// GET …/environments/compare?job=&from=&to= — ci:View
+async fn get_compare(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<CompareQ>,
+) -> ApiResult<Json<EnvCompare>> {
+    let link = linked(&ctx.pool(), &id, &q.job).await?;
+    let reader = Reader::new(ctx.data_dir());
+    Ok(Json(compare(&reader, &link, &q.from, &q.to).await?))
+}
+
+/// GET …/environments/sources?job=&filter= — ci:View. `filter` absent =
+/// the link's releases filter.
+async fn get_sources(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<SourcesQ>,
+) -> ApiResult<Json<EnvSources>> {
+    let link = linked(&ctx.pool(), &id, &q.job).await?;
+    let repo = link
+        .source_repo
+        .ok_or_else(|| invalid("No source repository is linked to this job."))?;
+    let filter = q.filter.unwrap_or(link.releases_filter);
+    let reader = Reader::new(ctx.data_dir());
+    Ok(Json(sources(&reader, &repo, filter.trim()).await?))
+}

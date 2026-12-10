@@ -12,10 +12,25 @@
   import { ATTACH_ONLY_TITLE, UNITY_ATTACH_RUNNER, unityTargetLabel } from '../debug/ideUnityAttach';
   import { unityAttach } from '../debug/ideUnityState.svelte';
   import { ideLayout } from './ideLayout.svelte';
+  import { api } from '../../../lib/api/client';
+  import { ctxMenu } from '../../../lib/contextmenu.svelte';
+  import { stopChoices } from '../store/ideRunStop';
+  import type { IdeRunState } from '../store/ideTypes';
   import { bridgeEnvCache } from './networkBridgeGuard.svelte';
   import { formatBridgeToolbarLabel } from './networkBridgeModel';
 
   const IdeRunConfigPopoverLazy = lazyComponent(() => import('./IdeRunConfigPopover.svelte'));
+
+  // With several runs or debug sessions live, Stop lists them instead of picking the shown one.
+  async function stopClick(e: MouseEvent): Promise<void> {
+    const runs = await api.get<{ runs: IdeRunState[] }>(`/ide/runs?${ide.targetQuery()}`).then((r) => r.runs ?? [], () => []);
+    const choices = stopChoices(runs, ide.debugHub.items);
+    if (!choices) return void ide.stopActiveExecution();
+    ctxMenu.show(e, choices.map((c) => ({
+      label: c.label, icon: c.kind === 'debug' ? 'bug' : c.force ? 'zap' : 'stop',
+      action: () => void (c.kind === 'debug' ? ide.debugHub.stop(c.id) : ide.stopRun(c.id, c.force)),
+    })));
+  }
 
   let { compact = false }: { compact?: boolean } = $props();
 
@@ -23,6 +38,9 @@
   let triggerEl = $state<HTMLButtonElement | undefined>(undefined);
 
   const isRunning = $derived(ide.activeRun?.status === 'running');
+  /** Stop was pressed and the run or debug session is still ending: Stop again kills it. */
+  const isKilling = $derived((isRunning && Boolean(ide.activeRun?.stopping)) || ide.debugStopping);
+  const stopTitle = $derived(isKilling ? 'Still stopping: kill it now' : 'Stop active session (⌘F2; press again to kill)');
   const isDebugging = $derived(
     Boolean(ide.activeDebug && ide.activeDebug.state !== 'terminated' && ide.activeDebug.state !== 'error'),
   );
@@ -137,12 +155,12 @@
       class="icon-btn run-stop-btn"
       class:is-live={isRunning || isDebugging}
       disabled={!isRunning && !isDebugging}
-      aria-label="Stop active session (⌘F2)"
-      title="Stop active session (⌘F2)"
-      onclick={() => void ide.stopActiveExecution()}
+      aria-label={isKilling ? 'Kill active session now' : 'Stop active session (⌘F2)'}
+      title={stopTitle}
+      onclick={(e) => void stopClick(e)}
       data-testid="ide-stop-btn"
     >
-      <Icon name="stop" size={14} />
+      <Icon name={isKilling ? 'zap' : 'stop'} size={14} />
     </button>
 
     {#if !narrowWorkbench}
@@ -191,12 +209,12 @@
       type="button"
       class="icon-btn run-compact is-stop"
       data-keep
-      aria-label="Stop"
-      onclick={() => void ide.stopActiveExecution()}
-      title="Stop active session"
+      aria-label={isKilling ? 'Kill now' : 'Stop'}
+      onclick={(e) => void stopClick(e)}
+      title={stopTitle}
       data-testid="ide-stop-btn"
     >
-      <Icon name="stop" size={16} />
+      <Icon name={isKilling ? 'zap' : 'stop'} size={16} />
     </button>
   {:else}
     <button

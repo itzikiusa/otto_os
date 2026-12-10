@@ -3,11 +3,12 @@
   // ResponseViewer; a slim collection/history dropdown replaces the big tree.
   import { untrack } from 'svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
+  /** The API client's home workspace: stable across workspace switches. */
+  const homeWs = $derived(apiClient.wsId());
   import RequestBuilder from './RequestBuilder.svelte';
   import ResponseViewer from './ResponseViewer.svelte';
   import EnvSelector from './EnvSelector.svelte';
   import MethodTag from './MethodTag.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -29,7 +30,7 @@
   // Load on first mount / workspace change — keyed on the workspace only
   // (loadAll's synchronous prologue reads the tabs, which must not re-trigger).
   $effect(() => {
-    if (ws.currentId) untrack(() => void apiClient.loadAll());
+    if (homeWs) untrack(() => void apiClient.loadAll());
   });
 
   // A flat, filterable picker (one shared menu, built on open) — a native

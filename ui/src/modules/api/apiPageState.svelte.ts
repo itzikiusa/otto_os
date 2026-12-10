@@ -18,7 +18,8 @@ class ApiPageState {
   private workspaceId: string | null = null;
 
   /** Track workspace changes across mounts. Returns true only when switching
-   *  to a different workspace (which resets workspace-scoped view state). */
+   *  to a different API-client home workspace (rare: the home was removed),
+   *  which resets the view. Switching the active workspace never does. */
   syncWorkspace(wsId: string): boolean {
     if (this.workspaceId === wsId) return false;
     const switched = this.workspaceId !== null;

@@ -1,0 +1,22 @@
+[package]
+name = "otto-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Settings → Storage: sizes per category, previewed clean-ups and opt-in retention"
+
+[dependencies]
+otto-core = { workspace = true }
+otto-state = { workspace = true }
+otto-usage = { workspace = true }
+otto-jenkins = { workspace = true }
+otto-gha = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+sqlx = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,124 @@
+//! The usage store (ClickHouse) side of Settings → Storage: bytes per table
+//! from `system.parts`, and whole partitions older than a window.
+//!
+//! A partition is dropped only when the NEWEST row in it is older than the
+//! window (its parts' `max_date` / `max_time`, which ClickHouse keeps from the
+//! partition key's date column). A table whose partition key has no date
+//! reads as 1970 and is never selected. Dropping a partition removes its
+//! files at once — no mutation rewrites the rest of the table.
+
+use otto_core::{Error, Result};
+use serde_json::Value;
+
+use super::{Gone, StorageCtx};
+
+const SIZES_SQL: &str = "SELECT concat(database, '.', table) AS t, sum(bytes_on_disk) AS b \
+     FROM system.parts WHERE active AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') \
+     GROUP BY t ORDER BY b DESC";
+
+/// `(database.table, bytes)` of every table, and why it is empty when it is.
+pub async fn table_bytes(ctx: &dyn StorageCtx) -> (Vec<(String, u64)>, Option<String>) {
+    let Some(ch) = ctx.clickhouse() else {
+        return (Vec::new(), Some("The usage store is not running.".into()));
+    };
+    // A background read that may wake a parked server once, without keeping
+    // it awake (the person asked for these numbers).
+    match ch.query_rows_background(SIZES_SQL, true).await {
+        Ok(rows) => (
+            rows.unwrap_or_default()
+                .iter()
+                .filter_map(|r| Some((r.get("t")?.as_str()?.to_string(), r.get("b")?.as_u64()?)))
+                .collect(),
+            None,
+        ),
+        Err(e) => (
+            Vec::new(),
+            Some(format!("Could not read the usage store: {e}")),
+        ),
+    }
+}
+
+/// Partitions whose newest row is more than `days` old.
+fn old_partitions_sql(days: u32) -> String {
+    format!(
+        "SELECT database, table, partition_id, any(partition) AS partition, sum(rows) AS rows, \
+         sum(bytes_on_disk) AS bytes \
+         FROM system.parts WHERE active \
+         GROUP BY database, table, partition_id \
+         HAVING max(greatest(max_date, toDate(max_time))) > toDate('1970-01-01') \
+            AND max(greatest(max_date, toDate(max_time))) < today() - {days} \
+         ORDER BY database, table, partition_id"
+    )
+}
+
+/// One partition the clean-up selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OldPartition {
+    pub table: String,
+    pub id: String,
+    pub label: String,
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+/// The rows of [`old_partitions_sql`] that belong to the category's tables.
+pub fn select(rows: &[Value], prefixes: &[&str]) -> Vec<OldPartition> {
+    rows.iter()
+        .filter_map(|r| {
+            let s = |k: &str| r.get(k).and_then(Value::as_str);
+            let table = format!("{}.{}", s("database")?, s("table")?);
+            prefixes
+                .iter()
+                .any(|p| table.starts_with(p))
+                .then(|| OldPartition {
+                    id: s("partition_id").unwrap_or_default().to_string(),
+                    label: s("partition").unwrap_or_default().to_string(),
+                    rows: r.get("rows").and_then(Value::as_u64).unwrap_or(0),
+                    bytes: r.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                    table,
+                })
+        })
+        .filter(|p| !p.id.is_empty())
+        .collect()
+}
+
+/// `ALTER TABLE `db`.`table` DROP PARTITION ID '…'`, every name quoted.
+pub fn drop_sql(p: &OldPartition) -> String {
+    let ident = |s: &str| format!("`{}`", s.replace('`', "``"));
+    let (db, table) = p.table.split_once('.').unwrap_or(("default", &p.table));
+    format!(
+        "ALTER TABLE {}.{} DROP PARTITION ID '{}'",
+        ident(db),
+        ident(table),
+        p.id.replace('\\', "\\\\").replace('\'', "\\'")
+    )
+}
+
+pub async fn partitions(
+    ctx: &dyn StorageCtx,
+    prefixes: Vec<&'static str>,
+    days: u32,
+    apply: bool,
+) -> Result<Vec<Gone>> {
+    let ch = ctx
+        .clickhouse()
+        .ok_or_else(|| Error::Conflict("the usage store is not running".into()))?;
+    let rows = ch
+        .query_rows_background(&old_partitions_sql(days), true)
+        .await?
+        .unwrap_or_default();
+    let parts = select(&rows, &prefixes);
+    let mut out = Vec::with_capacity(parts.len());
+    for p in parts {
+        if apply {
+            ch.exec(&drop_sql(&p)).await?;
+        }
+        out.push(Gone {
+            kind: "partition",
+            what: format!("{} · {}", p.table, p.label),
+            count: p.rows,
+            bytes: p.bytes,
+        });
+    }
+    Ok(out)
+}

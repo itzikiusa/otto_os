@@ -22,6 +22,10 @@ mod activity_isolation;
 mod admin_sessions;
 #[path = "agent_run_recovery.rs"]
 mod agent_run_recovery;
+#[path = "api_client_global.rs"]
+mod api_client_global;
+#[path = "argocd_governed.rs"]
+mod argocd_governed;
 #[path = "auth_security.rs"]
 mod auth_security;
 #[path = "canvas_refs_api.rs"]
@@ -34,6 +38,8 @@ mod email_sender_storage;
 mod flows_api_check;
 #[path = "foundation_integrity.rs"]
 mod foundation_integrity;
+#[path = "gha_governed.rs"]
+mod gha_governed;
 #[path = "git_spawn_guard.rs"]
 mod git_spawn_guard;
 #[path = "grants_api.rs"]
@@ -46,6 +52,8 @@ mod ide_ssh_and_rbac;
 mod impersonation;
 #[path = "jenkins_agent.rs"]
 mod jenkins_agent;
+#[path = "jenkins_agent_tools.rs"]
+mod jenkins_agent_tools;
 #[path = "k8s_backfill_budget.rs"]
 mod k8s_backfill_budget;
 #[path = "k8s_monitor_clickhouse.rs"]

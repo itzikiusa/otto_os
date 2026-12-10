@@ -89,6 +89,13 @@ pub trait ApiClientCtx: Send + Sync + 'static {
     fn clone_arc(&self) -> Arc<dyn ApiClientCtx>;
     /// The API-client tables.
     fn repo(&self) -> ApiClientRepo;
+    /// [`Self::repo`] within every workspace `actor` holds Editor in: the
+    /// API client is app-wide, so a send may use any saved request,
+    /// environment or secret the person reaches. Hosts without workspace
+    /// roles: the unscoped repo (only the path's workspace).
+    async fn repo_for(&self, _actor: &Id) -> otto_core::Result<ApiClientRepo> {
+        Ok(self.repo())
+    }
     /// The Keychain-backed secret store (request / environment blobs).
     fn secrets(&self) -> &Arc<dyn SecretStore>;
     /// The workspace's `settings` object, `None` when it can't be read.
@@ -119,6 +126,10 @@ impl ApiClientCtx for Arc<dyn ApiClientCtx> {
 
     fn repo(&self) -> ApiClientRepo {
         (**self).repo()
+    }
+
+    async fn repo_for(&self, actor: &Id) -> otto_core::Result<ApiClientRepo> {
+        (**self).repo_for(actor).await
     }
 
     fn secrets(&self) -> &Arc<dyn SecretStore> {
@@ -210,9 +221,9 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
-/// 404 when an entity belongs to a different workspace than the path's `wid`.
-pub fn ensure_in_workspace(entity_ws: &Id, wid: &Id) -> EngineResult<()> {
-    if entity_ws == wid {
+/// 404 when an entity lives in a workspace `repo` does not reach from `wid`.
+pub fn ensure_in_workspace(repo: &ApiClientRepo, entity_ws: &Id, wid: &Id) -> EngineResult<()> {
+    if repo.reaches(entity_ws, wid) {
         Ok(())
     } else {
         Err(EngineError::NotFound("not in this workspace".into()))

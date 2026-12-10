@@ -87,7 +87,7 @@ pub async fn start_run(
     flow_run: Option<Id>,
 ) -> EngineResult<(ApiAutomationRun, RunTask)> {
     let wid = automation.workspace_id.clone();
-    let api = ctx.repo();
+    let api = ctx.repo_for(actor).await?;
     let steps = automation.steps.as_array().cloned().unwrap_or_default();
     validate_run(&options, steps.len()).map_err(EngineError::Invalid)?;
     let (initial_vars, environment, env_secrets) =
@@ -116,7 +116,7 @@ pub async fn start_run(
             Some(cached) => cached.clone(),
             None => {
                 let loaded = api.get_request(&rid.to_string()).await?;
-                if loaded.workspace_id != wid {
+                if !api.reaches(&loaded.workspace_id, &wid) {
                     return Err(EngineError::NotFound("request".into()));
                 }
                 secret_values.extend(
@@ -650,7 +650,9 @@ mod tests {
         .await;
         assert!(dropped.is_err(), "the caller gave up first");
         let runs = ApiRunsRepo(ctx.repo().pool().clone());
-        let id = runs.list("w", None, None).await.unwrap()[0].id.clone();
+        let id = runs.list(&["w".into()], None, None).await.unwrap()[0]
+            .id
+            .clone();
         let stored = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let stored = runs.get("w", &id).await.unwrap();

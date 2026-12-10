@@ -151,7 +151,9 @@ review** in the composer. The set-up has three steps:
    default; the run is read-only and has no fix steps) or **Fix confirmed
    findings**.
 2. **Targets.** Pick saved targets or add one: name, base URL, repository (a
-   folder of the workspace), environment (Local, Staging or Production),
+   folder inside the workspace's folder; **Browse…** opens there, and a
+   refusal names that folder), environment (Local, Staging or Production;
+   the form says what Production gets: GET, HEAD and OPTIONS at 1 req/s),
    allowed methods, requests per second, paths never to request (prefilled
    with `*/logout*`, `*/delete*`, `*/password*` and `*/reset*`) and
    behaviour that is expected by design (for example `HEAD 405` from a
@@ -169,6 +171,16 @@ the methods, rate and budget, the account names and the engines. **Start
 review** stays blocked, with the reason, while a picked target is unconfirmed
 or a picked account cannot log in. Every request carries an
 `X-Otto-Security-Review` header.
+
+A failed action (save, delete, resolve, confirm, test login) shows its reason
+inline next to the form or row it came from. The set-up is kept per
+workspace as you leave it (step, picks, half-filled forms) across closing,
+other pages and a reload; passwords and tokens you typed but did not save
+are kept in memory only and must be typed again after a reload. The strip
+shows the kept set-up ("1 target · 5 checks · report only"). **Launch** with
+picked targets opens **What will be sent where** instead of starting: a
+review of live targets starts only from **Start review**. A kept set-up
+without targets launches as kept (its checks, report only or fix).
 
 ### Targets, confirmation and production
 

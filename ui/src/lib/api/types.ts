@@ -6,6 +6,8 @@
 // `lib/api/types` as before; every name resolves through these re-exports.
 
 export * from './types/activity';
+export * from './types/argocd';
+export * from './types/gha';
 export * from './types/agent-runtime';
 export * from './types/api-client';
 export * from './types/auth';
@@ -31,10 +33,13 @@ export * from './types/ide-db-watch';
 export * from './types/ide-intelligence';
 export * from './types/ide-security';
 export * from './types/ide-unity';
+export * from './types/ide-go-opt';
 export * from './types/insights-share';
 export * from './types/integrations';
 export * from './types/issue-update';
 export * from './types/jenkins';
+export * from './types/jenkins-env';
+export * from './types/jenkinsLog';
 export * from './types/k8s';
 export * from './types/k8s-monitor';
 export * from './types/machine';
@@ -51,6 +56,7 @@ export * from './types/sessions';
 export * from './types/simulators';
 export * from './types/skills-context';
 export * from './types/skills-eval';
+export * from './types/storage';
 export * from './types/telemetry';
 export * from './types/thread-flows';
 export * from './types/transcript';

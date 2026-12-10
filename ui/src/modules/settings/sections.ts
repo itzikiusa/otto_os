@@ -103,6 +103,8 @@ export const SETTINGS_SECTIONS = [
   // Every /plugin-admin* handler is require_root (plugins.rs) — S17-303.
   { id: 'plugins', label: 'Plugins', group: 'system', keywords: 'custom plugin sidecar install git', gate: 'root', scope: 'everyone', settings: ['Install plugin', 'Enable plugin'] },
   { id: 'trust-safety', label: 'Trust & safety', group: 'system', keywords: 'security posture audit log trust secrets encrypt encryption keychain plaintext', gate: 'root', scope: 'everyone', settings: ['Secret storage', 'Secure secrets', 'Encrypt secrets', 'Security posture', 'Audit log', 'Active API tokens'] },
+  // Root only server-side (/admin/storage*: require_root).
+  { id: 'storage', label: 'Storage', group: 'system', keywords: 'disk space size clean cleanup clean-up delete old prune retention reviews flows clickhouse usage kubernetes monitoring samples telemetry backups snapshots caches logs toolchains', gate: 'root', scope: 'everyone', settings: ['Clean up older than', 'Automatic clean-up', 'State database', 'Usage data', 'Files'] },
   { id: 'logs', label: 'Logs', group: 'system', keywords: 'daemon log files debug errors', gate: 'root', scope: 'everyone', settings: ['Log file', 'Lines', 'Filter', 'Wrap long lines', 'Live'] },
   // Every Backup action is root-only server-side: /settings/export|import,
   // /state/backup|restore|archive* (routes/backup.rs), /state/git/*

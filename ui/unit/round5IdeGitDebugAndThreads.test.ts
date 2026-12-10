@@ -474,6 +474,7 @@ describe('Round 5 — Bugs U3, U5 & U6: Zero-shift IDE gutter, Open in Git Modul
       effectiveBreakpoints: [{ path: '/ws/promotions/main.go', line: 12, enabled: true }],
       keepTestcontainersAlive: false,
       lastDebugLaunch: null,
+      debugSessions: [],
       recordRunLaunch(runId: string, memo: any) {
         lastRunMemo = memo;
         recordedRuns.set(runId, memo);
@@ -507,13 +508,12 @@ describe('Round 5 — Bugs U3, U5 & U6: Zero-shift IDE gutter, Open in Git Modul
     assert.equal(posted[1].body.adhoc.env_overrides.TESTCONTAINERS_RYUK_DISABLED, 'true');
 
     // 2. Launch a Go `main.go` Debug session, terminate it, and verify `lastDebugLaunch` replays cleanly!
-    const d1 = await debugEnvMod.launchDebugSession(
+    await debugEnvMod.launchDebugSession(
       host,
       {
         language: 'go',
         launch: { program: '/ws/promotions/main.go', cwd: '/ws/promotions', args: ['--port=8080'] },
       },
-      null,
       () => {},
     );
     assert.equal(posted.length, 3);
@@ -524,8 +524,7 @@ describe('Round 5 — Bugs U3, U5 & U6: Zero-shift IDE gutter, Open in Git Modul
 
     // Replay `host.lastDebugLaunch` (what `ide.restartDebug()` executes after termination)
     assert.ok(host.lastDebugLaunch, 'launchDebugSession must record lastDebugLaunch');
-    const d2 = await debugEnvMod.launchDebugSession(host, host.lastDebugLaunch, d1, () => {});
-    d2?.abort();
+    await debugEnvMod.launchDebugSession(host, host.lastDebugLaunch, () => {});
     assert.equal(posted.length, 4);
     assert.equal(posted[3].url, '/ide/debug/sessions');
     assert.equal(posted[3].body.launch.program, '/ws/promotions/main.go');
@@ -544,8 +543,7 @@ describe('Round 5 — Bugs U3, U5 & U6: Zero-shift IDE gutter, Open in Git Modul
     const rToolbar = await debugEnvMod.launchIdeRun(host, {}, null, null);
     rToolbar.poller?.stop();
     rToolbar.sseCtl?.abort();
-    const dToolbar = await debugEnvMod.launchDebugSession(host, {}, null, () => {});
-    dToolbar?.abort();
+    await debugEnvMod.launchDebugSession(host, {}, () => {});
     assert.equal(posted[5].body.break_on_exceptions, true);
     assert.equal(host.lastDebugLaunch?.launch?.program, '/ws/promotions/cmd/api/server.go');
 
@@ -561,8 +559,7 @@ describe('Round 5 — Bugs U3, U5 & U6: Zero-shift IDE gutter, Open in Git Modul
     rReplay.poller?.stop();
     rReplay.sseCtl?.abort();
     assert.equal(posted[6].body.adhoc.target_path, '/ws/promotions/cmd/api/server.go');
-    const dReplay = await debugEnvMod.launchDebugSession(host, host.lastDebugLaunch, null, () => {});
-    dReplay?.abort();
+    await debugEnvMod.launchDebugSession(host, host.lastDebugLaunch, () => {});
     assert.equal(posted[7].body.launch.program, '/ws/promotions/cmd/api/server.go');
     assert.equal(posted[7].body.language, 'go');
   });

@@ -47,7 +47,7 @@ pub const MIN_AUDIT_LOG_DAYS: i64 = 30;
 /// Smallest per-item `work_events` history kept regardless of age.
 pub const MIN_KEEP_PER_ITEM: i64 = 50;
 /// Rows deleted per statement (one short write transaction each).
-const BATCH: i64 = 1_000;
+pub(crate) const BATCH: i64 = 1_000;
 /// Pause between batches: lets writers queued in SQLite's busy handler take
 /// the lock before the pruner's next batch.
 const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(25);
@@ -275,7 +275,12 @@ impl RetentionRepo {
 
     /// Run a batched `DELETE … WHERE rowid IN (<select> LIMIT BATCH)` until a
     /// batch comes back short. `q` must carry its own `LIMIT {BATCH}`.
-    async fn delete_batched(&self, q: &str, binds: &[&str], what: &'static str) -> Result<u64> {
+    pub(crate) async fn delete_batched(
+        &self,
+        q: &str,
+        binds: &[&str],
+        what: &'static str,
+    ) -> Result<u64> {
         let mut total = 0u64;
         loop {
             let mut query = sqlx::query(sqlx::AssertSqlSafe(q));

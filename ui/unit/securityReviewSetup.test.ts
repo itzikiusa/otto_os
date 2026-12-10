@@ -10,10 +10,14 @@ import { loadSource } from './sourceHarness.ts';
 import { reviewsForRoots } from '../src/modules/ide/security/securityReviews.ts';
 
 const plural = loadSource(new URL('../src/lib/plural.ts', import.meta.url), {});
-const sr = loadSource(new URL('../src/modules/threads/flows/securityReview.ts', import.meta.url), { '../../../lib/plural': plural });
+/** A fake localStorage the "reload" below shares with the first load. */
+const disk = new Map<string, string>();
+const storage = { lsGet: (k: string) => disk.get(k) ?? null, lsSet: (k: string, v: string) => void disk.set(k, v) };
+const load = () => loadSource(new URL('../src/modules/threads/flows/securityReview.ts', import.meta.url), { '../../../lib/plural': plural, '../../../lib/storage': storage }, { structuredClone });
+const sr = load();
 const {
   defaultRunConfig, outwardLines, profileDraft, profileProblem, profileUpsert, runConfig, startBlock,
-  targetUpsert, targetDraft, targetProblem, typedHostOk, parseExpected, setupSummary,
+  targetUpsert, targetDraft, targetProblem, typedHostOk, parseExpected, setupSummary, keepSetup, keptSetup, launchSetup,
 } = sr;
 const plain = <V>(v: V): V => JSON.parse(JSON.stringify(v)); // vm-realm objects → this realm
 const eq = (a: unknown, b: unknown, m?: string): void => assert.deepEqual(plain(a), plain(b), m ?? '');
@@ -23,15 +27,15 @@ const later = '2027-01-08T12:00:00Z';
 
 function profile(extra: Record<string, unknown> = {}) {
   return {
-    id: 'p1', target_id: 't1', name: 'playerA', role: 'primary', kind: 'login',
-    login: { method: 'POST', path: '/login', content_type: 'application/json', body_template: '{"u":"{{username}}","p":"{{password}}"}', vars: { brand_id: '12' }, extract: { from: 'json', name: '$.token' } },
+    id: 'p1', target_id: 't1', name: 'alice', role: 'primary', kind: 'login',
+    login: { method: 'POST', path: '/login', content_type: 'application/json', body_template: '{"u":"{{username}}","p":"{{password}}"}', vars: { tenant: '12' }, extract: { from: 'json', name: '$.token' } },
     inject: { as: 'bearer', name: '' }, logout_paths: [], has_secret: true, username_hint: 'pl…@…',
     last_login: { at: 't', ok: true, status: 200, detail: '' }, created_at: 't', updated_at: 't', ...extra,
   } as never;
 }
 function target(extra: Record<string, unknown> = {}) {
   return {
-    id: 't1', workspace_id: 'w', created_by: 'u', name: 'player-gw', base_url: 'https://gw.example.test', repo_path: '/src/go_gateway',
+    id: 't1', workspace_id: 'w', created_by: 'u', name: 'svc-gateway', base_url: 'https://gw.example.test', repo_path: '/src/gateway',
     environment: 'staging', allow_private: false, allowed_methods: ['GET', 'HEAD', 'OPTIONS'], unsafe_methods_ok: false,
     path_excludes: [], expected: [], rate_rps: 3, max_concurrency: 2, request_budget: 2000,
     confirmation: { confirmed_by: 'u', confirmed_at: 't', addresses: ['203.0.113.7'], expires_at: later },
@@ -46,19 +50,19 @@ test('start gate: a confirmed target with a working account starts', () => {
 });
 
 test('start gate: an unconfirmed or expired target blocks the start', () => {
-  assert.match(startBlock(cfg(), [target({ confirmation: null })], NOW) ?? '', /player-gw is not confirmed/);
+  assert.match(startBlock(cfg(), [target({ confirmation: null })], NOW) ?? '', /svc-gateway is not confirmed/);
   const expired = { confirmed_by: 'u', confirmed_at: 't', addresses: ['203.0.113.7'], expires_at: '2026-12-01T00:00:00Z' };
   assert.match(startBlock(cfg(), [target({ confirmation: expired })], NOW) ?? '', /expired/);
   assert.match(startBlock(cfg(), [], NOW) ?? '', /deleted/);
 });
 
 test('start gate: a failed login or a missing secret blocks the start', () => {
-  assert.match(startBlock(cfg(), [target({ profiles: [profile({ last_login: { at: 't', ok: false } })] })], NOW) ?? '', /Login failed for playerA/);
+  assert.match(startBlock(cfg(), [target({ profiles: [profile({ last_login: { at: 't', ok: false } })] })], NOW) ?? '', /Login failed for alice/);
   assert.match(startBlock(cfg(), [target({ profiles: [profile({ has_secret: false })] })], NOW) ?? '', /no secret/);
   assert.match(startBlock(cfg([{ target_id: 't1', primary: 'p1', secondary: 'p1' }]), [target()], NOW) ?? '', /different/);
   // A failed SECOND account blocks too.
-  const b = profile({ id: 'p2', name: 'playerB', role: 'secondary', last_login: { at: 't', ok: false } });
-  assert.match(startBlock(cfg([{ target_id: 't1', primary: 'p1', secondary: 'p2' }]), [target({ profiles: [profile(), b] })], NOW) ?? '', /playerB/);
+  const b = profile({ id: 'p2', name: 'bob', role: 'secondary', last_login: { at: 't', ok: false } });
+  assert.match(startBlock(cfg([{ target_id: 't1', primary: 'p1', secondary: 'p2' }]), [target({ profiles: [profile(), b] })], NOW) ?? '', /bob/);
 });
 
 test('live checks need a target; without targets the run is a static review', () => {
@@ -67,12 +71,12 @@ test('live checks need a target; without targets the run is a static review', ()
   eq(stat.checks, ['sast', 'deps', 'secrets', 'iac']);
   eq(stat.lanes, []);
   assert.equal(startBlock(stat, [], NOW), null);
-  eq(runConfig(cfg(), [target()], true).repos, ['/src/go_gateway']);
+  eq(runConfig(cfg(), [target()], true).repos, ['/src/gateway']);
 });
 
 test('the outward summary names host, addresses, methods, rate and accounts — never a secret', () => {
   const [line] = outwardLines(cfg(), [target()]);
-  assert.match(line, /player-gw: https:\/\/gw\.example\.test · → 203\.0\.113\.7 · GET\/HEAD\/OPTIONS · 3 req\/s, ≤ 2000 requests · as playerA/);
+  assert.match(line, /svc-gateway: https:\/\/gw\.example\.test · → 203\.0\.113\.7 · GET\/HEAD\/OPTIONS · 3 req\/s, ≤ 2000 requests · as alice/);
 });
 
 test('secrets are write-only: a draft from a GET has empty secret fields, saving it unchanged sends no secret', () => {
@@ -84,11 +88,11 @@ test('secrets are write-only: a draft from a GET has empty secret fields, saving
   assert.equal(profileProblem(d), null, 'a saved account can be re-saved without re-entering its secret');
   const req = profileUpsert(d);
   assert.ok(!('secret' in req), 'no secret key: the stored one is kept');
-  eq(req.login?.vars, { brand_id: '12' });
+  eq(req.login?.vars, { tenant: '12' });
   // Replacing needs both halves of a login; a static token sends only the value.
   assert.match(profileProblem({ ...d, password: 'x' }) ?? '', /username and the password/);
   eq(profileUpsert({ ...d, username: 'a', password: 'b' }).secret, { username: 'a', password: 'b' });
-  const s = profileDraft(profile({ kind: 'static', login: null, inject: { as: 'header', name: 'jwt-auth' } }));
+  const s = profileDraft(profile({ kind: 'static', login: null, inject: { as: 'header', name: 'x-auth-token' } }));
   assert.equal(s.value, '');
   eq(profileUpsert({ ...s, value: 'tok' }).secret, { value: 'tok' });
   // A new account has no secret yet: it must be entered.
@@ -96,16 +100,16 @@ test('secrets are write-only: a draft from a GET has empty secret fields, saving
 });
 
 test('targets: production is forced safe at 1 req/s and confirmed by typing the host', () => {
-  const d = { ...targetDraft(), name: 'cbo', base_url: 'https://cbo.example.test/', repo_path: '/src/cbo', environment: 'production' as const, unsafe_methods_ok: true, rate_rps: 10, expected: 'head 405 NewCBOSessionGuard\nnot a rule' };
+  const d = { ...targetDraft(), name: 'ops', base_url: 'https://ops.example.test/', repo_path: '/src/ops', environment: 'production' as const, unsafe_methods_ok: true, rate_rps: 10, expected: 'head 405 SessionGuard\nnot a rule' };
   const up = targetUpsert(d);
   assert.equal(up.unsafe_methods_ok, false);
   assert.equal(up.rate_rps, 1);
-  assert.equal(up.base_url, 'https://cbo.example.test');
-  eq(up.expected, [{ method: 'HEAD', status: 405, note: 'NewCBOSessionGuard' }]);
+  assert.equal(up.base_url, 'https://ops.example.test');
+  eq(up.expected, [{ method: 'HEAD', status: 405, note: 'SessionGuard' }]);
   eq(up.path_excludes, ['*/logout*', '*/delete*', '*/password*', '*/reset*']);
-  assert.equal(typedHostOk({ base_url: 'https://cbo.example.test', environment: 'production' }, 'cbo.example.test'), true);
-  assert.equal(typedHostOk({ base_url: 'https://cbo.example.test', environment: 'production' }, ''), false);
-  assert.equal(typedHostOk({ base_url: 'https://cbo.example.test', environment: 'staging' }, ''), true);
+  assert.equal(typedHostOk({ base_url: 'https://ops.example.test', environment: 'production' }, 'ops.example.test'), true);
+  assert.equal(typedHostOk({ base_url: 'https://ops.example.test', environment: 'production' }, ''), false);
+  assert.equal(typedHostOk({ base_url: 'https://ops.example.test', environment: 'staging' }, ''), true);
   eq(parseExpected('GET 200'), [{ method: 'GET', status: 200 }]);
 });
 
@@ -133,10 +137,49 @@ test('IDE Security page: the reviews whose targets or roots map to the project',
   const run = (id: string, security: unknown, created_at: string) => ({ id, created_at, config: { security } }) as never;
   const runs = [
     run('a', cfg(), '2026-12-08'),
-    run('b', { ...cfg([]), repos: ['/src/go_gateway/svc'] }, '2026-12-09'),
+    run('b', { ...cfg([]), repos: ['/src/gateway/svc'] }, '2026-12-09'),
     run('c', { ...cfg([]), repos: ['/elsewhere'] }, '2026-12-09'),
     run('d', null, '2026-12-09'),
   ];
-  eq(reviewsForRoots(runs, [target()], ['/src/go_gateway']).map((r: { id: string }) => r.id), ['b', 'a']);
-  eq(reviewsForRoots(runs, [target()], ['/src/go']), [], 'a sibling prefix is not a parent');
+  eq(reviewsForRoots(runs, [target()], ['/src/gateway']).map((r: { id: string }) => r.id), ['b', 'a']);
+  eq(reviewsForRoots(runs, [target()], ['/src/gate']), [], 'a sibling prefix is not a parent');
+});
+
+test('a production host with a port is confirmed by its name, as the daemon compares it', () => {
+  const t = { base_url: 'https://staging.example.com:8443', environment: 'production' as const };
+  assert.equal(typedHostOk(t, 'staging.example.com'), true);
+  assert.equal(typedHostOk(t, 'staging.example.com:8443'), false);
+});
+
+test('kept set-up: the wizard left half-filled comes back on reopen, and after a reload without its secrets', () => {
+  assert.equal(keptSetup('w1'), null, 'nothing kept yet: the strip says static review');
+  const draft = { ...profileDraft(null), name: 'alice', username: 'alice', password: 's3cret-pw' };
+  const left = {
+    step: 2,
+    cfg: cfg(),
+    reposFromTargets: true,
+    targetForm: { ...targetDraft(), name: 'shop', base_url: 'https://staging.example.com', environment: 'production', repo_path: '/w/shop', path_excludes: '' },
+    profileForm: { targetId: 't1', draft },
+  };
+  keepSetup('w1', left);
+  eq(keptSetup('w1'), left, 'reopened in the same window: everything, the typed password included');
+  assert.equal(keptSetup('w2'), null, 'per workspace');
+  assert.equal(setupSummary(keptSetup('w1')?.cfg), '1 target · 5 checks · report only', 'the strip counts the kept targets');
+  assert.ok(![...disk.values()].some((v) => v.includes('s3cret-pw')), 'no secret on disk');
+
+  const reloaded = load().keptSetup('w1');
+  eq(reloaded.targetForm, left.targetForm, 'after a reload the half-filled target form is back');
+  eq({ ...reloaded, profileForm: null }, { ...left, profileForm: null });
+  assert.equal(reloaded.profileForm.draft.name, 'alice');
+  assert.equal(reloaded.profileForm.draft.password, '', 'secrets are re-entered after a reload');
+  assert.equal(reloaded.profileForm.draft.username, '');
+});
+
+test('Launch outside the wizard: a static kept set-up runs as kept, one with targets must be confirmed first', () => {
+  assert.equal(launchSetup(null), null, 'never opened: the preset as it is');
+  assert.equal(launchSetup({ step: 3, cfg: cfg(), reposFromTargets: false, targetForm: null, profileForm: null }), null, 'targets: Start review from Confirm');
+  const stat = launchSetup({ step: 0, cfg: { ...cfg([]), fix: true }, reposFromTargets: true, targetForm: null, profileForm: null });
+  eq(stat.checks, ['sast', 'deps', 'secrets', 'iac'], 'no live checks without a target');
+  eq(stat.repos, []);
+  assert.equal(stat.fix, true);
 });

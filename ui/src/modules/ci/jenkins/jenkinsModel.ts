@@ -1,19 +1,13 @@
 // Pure helpers of the Jenkins console (no Svelte, no I/O): the job tree's
 // visible rows, the build the page opens on, the stage the log lands on,
-// status words, exact rebuild correlation, popover clamping, and the capped
-// log buffer (design jenkins-devops.md §3, §6).
+// status words, exact rebuild correlation and popover clamping (design
+// jenkins-devops.md §3, §6).
 import type { JenkinsBuildSummary, JenkinsJob, JenkinsStage } from '../../../lib/api/types';
 import type { StatusInfo } from '../../../lib/status';
 import { jobLabel } from '../../../lib/jenkins/replayModel.ts';
 
 export { jobLabel };
 
-/** Lines the log pane keeps: the visible window plus 2,000 (design §6). */
-export const LOG_KEEP = 2_000 + 120;
-/** Maximum characters retained for a single log line before truncating. */
-export const LOG_MAX_LINE_BYTES = 16 * 1024;
-/** Maximum total characters retained across the entire log buffer. */
-export const LOG_MAX_TOTAL_BYTES = 1024 * 1024;
 const LINE_TRUNC_MARKER = ' … [line truncated]';
 
 export interface PagedJenkinsJob extends JenkinsJob {
@@ -167,6 +161,19 @@ export function openingJob(tree: readonly JenkinsJob[], remembered: string | nul
   return (newest(all.filter((j) => j.last_build)) ?? all[0])?.full_name ?? null;
 }
 
+/** The job the page opens on when it has no saved place (DESIGN §6 landing
+ *  rule): the first job waiting for input, else the first pinned one, else
+ *  `openingJob`. With the `hot` setting, `openingJob` straight away. */
+export function landingJob(
+  tree: readonly JenkinsJob[],
+  waiting: readonly string[],
+  pinned: readonly string[],
+  remembered: string | null,
+  mode: 'place' | 'hot',
+): string | null {
+  return (mode === 'place' ? (waiting[0] ?? pinned[0]) : undefined) ?? openingJob(tree, remembered);
+}
+
 /** The stage the log lands on: the first failed (or unstable) leaf — a
  *  failing parallel branch rather than its parent — else the running one. */
 export function landingStage(stages: readonly JenkinsStage[]): JenkinsStage | null {
@@ -180,15 +187,6 @@ export function landingStage(stages: readonly JenkinsStage[]): JenkinsStage | nu
   return find(stages, (s) => s === 'failed' || s === 'failure') ?? find(stages, (s) => s === 'unstable') ?? find(stages, (s) => s === 'running');
 }
 
-// Every escape sequence a console carries: CSI (colours, cursor), OSC
-// (titles, OSC 8 links; ended by BEL or ESC \) and the two-byte ones
-// (charset selects, keypad modes).
-// eslint-disable-next-line no-control-regex
-const ESCAPES = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[()][0-9A-Za-z]|[=>78ABDEHMNOZc])/g;
-
-/** A console line without its escape sequences. */
-export const stripAnsi = (line: string): string => line.replace(ESCAPES, '');
-
 /** "1 h 3 min", "2 min 5 s", "12 s", "0.4 s". */
 export function durationText(ms: number): string {
   if (ms < 1000) return `${(Math.max(0, ms) / 1000).toFixed(1)} s`;
@@ -201,139 +199,6 @@ export function durationText(ms: number): string {
 
 /** The parent multibranch / folder of `full` ("" at the root). */
 export const parentOf = (full: string): string => full.slice(0, Math.max(0, full.lastIndexOf('/')));
-
-/** The capped log buffer: complete lines (at most `keep` lines and bounded
- *  total/per-line byte budgets) + the unfinished tail of the last chunk. */
-export interface LogBuf {
-  lines: string[];
-  partial: string;
-  dropped: number;
-  bytes: number;
-  omittedBytes: number;
-  partialTruncated: boolean;
-}
-
-export function emptyLog(): LogBuf {
-  return { lines: [], partial: '', dropped: 0, bytes: 0, omittedBytes: 0, partialTruncated: false };
-}
-
-function capLine(line: string, maxLineBytes: number, buf: LogBuf): { text: string; truncated: boolean } {
-  if (line.length <= maxLineBytes) return { text: line, truncated: false };
-  const omitted = line.length - maxLineBytes;
-  buf.omittedBytes += omitted;
-  return { text: line.slice(0, maxLineBytes) + LINE_TRUNC_MARKER, truncated: true };
-}
-
-function evictBudget(buf: LogBuf, keep: number, maxTotalBytes: number): void {
-  const over = buf.lines.length - keep;
-  if (over > 0) {
-    for (let i = 0; i < over; i++) buf.bytes -= buf.lines[i].length;
-    buf.lines.splice(0, over);
-    buf.dropped += over;
-  }
-  if (buf.bytes > maxTotalBytes && buf.lines.length > 0) {
-    let drop = 0;
-    while (drop < buf.lines.length && buf.bytes > maxTotalBytes) {
-      buf.bytes -= buf.lines[drop].length;
-      drop++;
-    }
-    if (drop > 0) {
-      buf.lines.splice(0, drop);
-      buf.dropped += drop;
-    }
-  }
-  if (buf.bytes < 0) buf.bytes = 0;
-}
-
-/** Append a chunk IN PLACE (`lines` is mutated: bump a version to redraw).
- *  Enforces line count, per-line length, and total retained size budgets so a
- *  producer that omits newlines cannot grow the buffer without bound. */
-export function appendLog(
-  buf: LogBuf,
-  text: string,
-  keep = LOG_KEEP,
-  maxLineBytes = LOG_MAX_LINE_BYTES,
-  maxTotalBytes = LOG_MAX_TOTAL_BYTES,
-): void {
-  if (!text) return;
-  let pos = 0;
-
-  // If the current partial line already hit its per-line cap, discard any
-  // continuation bytes until the next newline without allocating/growing.
-  if (buf.partialTruncated) {
-    const nl = text.indexOf('\n');
-    if (nl < 0) {
-      buf.omittedBytes += text.length;
-      return;
-    }
-    buf.omittedBytes += nl;
-    buf.lines.push(buf.partial);
-    // `buf.partial` length is already accounted for in `buf.bytes`.
-    buf.partial = '';
-    buf.partialTruncated = false;
-    pos = nl + 1;
-    if (pos >= text.length) {
-      evictBudget(buf, keep, maxTotalBytes);
-      return;
-    }
-  }
-
-  // Handle the first segment joining onto `buf.partial`.
-  const firstNl = text.indexOf('\n', pos);
-  if (firstNl < 0) {
-    const tail = text.slice(pos);
-    const room = maxLineBytes - buf.partial.length;
-    if (tail.length <= room) {
-      buf.partial += tail;
-      buf.bytes += tail.length;
-    } else {
-      const take = Math.max(0, room);
-      const omitted = tail.length - take;
-      const added = tail.slice(0, take) + LINE_TRUNC_MARKER;
-      buf.partial += added;
-      buf.bytes += added.length;
-      buf.omittedBytes += omitted;
-      buf.partialTruncated = true;
-    }
-    evictBudget(buf, keep, maxTotalBytes);
-    return;
-  }
-
-  // Complete the in-progress partial line.
-  const firstPart = text.slice(pos, firstNl);
-  buf.bytes -= buf.partial.length;
-  const completed = capLine(buf.partial + firstPart, maxLineBytes, buf);
-  buf.partial = '';
-  buf.partialTruncated = false;
-  buf.lines.push(completed.text);
-  buf.bytes += completed.text.length;
-  pos = firstNl + 1;
-
-  // Process remaining lines in `text` without creating a giant intermediate string.
-  while (pos < text.length) {
-    const nl = text.indexOf('\n', pos);
-    if (nl < 0) {
-      const rem = text.slice(pos);
-      const capped = capLine(rem, maxLineBytes, buf);
-      buf.partial = capped.text;
-      buf.bytes += capped.text.length;
-      buf.partialTruncated = capped.truncated;
-      break;
-    }
-    const seg = text.slice(pos, nl);
-    const capped = capLine(seg, maxLineBytes, buf);
-    buf.lines.push(capped.text);
-    buf.bytes += capped.text.length;
-    pos = nl + 1;
-  }
-
-  evictBudget(buf, keep, maxTotalBytes);
-}
-
-/** Every line to draw: the complete ones and the unfinished last line. */
-export function logRows(buf: LogBuf): string[] {
-  return buf.partial ? [...buf.lines, buf.partial] : buf.lines;
-}
 
 export interface CauseEntry {
   short_description: string;

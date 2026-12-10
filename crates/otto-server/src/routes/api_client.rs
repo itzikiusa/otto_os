@@ -1,8 +1,10 @@
-//! API client ("Postman" section) endpoints, workspace-scoped under
+//! API client ("Postman" section) endpoints under
 //! `/api/v1/workspaces/{wid}/api-client/...` (plus the workspace-agnostic
-//! `POST /api-client/import-curl`). Editor role is required for every
-//! workspace-scoped route; mutations and reads alike (the API client is a
-//! collaborative authoring surface).
+//! `POST /api-client/import-curl`). The API client is app-wide: lists span
+//! every workspace the caller holds a role in ([`reach`]); a row is read
+//! with Viewer and changed with Editor in the workspace it lives in, and the
+//! path's `wid` names where a new top-level row is filed and whose
+//! `settings.api_client` (local targets, retention) apply.
 //!
 //! Execution runs through the daemon via a shared `reqwest` client (mirroring
 //! the browser proxy), so requests dodge webview CORS/CSP and get real timing.
@@ -26,7 +28,7 @@ use otto_core::api::{
 };
 use otto_core::domain::{
     ApiAutomation, ApiCollection, ApiEnvironment, ApiHistoryEntry, ApiHistorySummary, ApiRequest,
-    WorkspaceRole,
+    User, WorkspaceRole,
 };
 use otto_core::event::Event;
 use otto_core::{Error, Id};
@@ -73,6 +75,90 @@ fn repo(ctx: &ServerCtx) -> ApiClientRepo {
     ApiClientRepo::new(ctx.pool.clone())
 }
 
+/// Every workspace `user` holds `min` in. The API client is app-wide: its
+/// lists span all of them, whichever workspace the path names (that only
+/// decides where a new top-level row is filed and whose settings apply), so
+/// a person sees exactly what switching workspace showed them; root, all.
+pub(crate) async fn reach(
+    ctx: &ServerCtx,
+    user: &User,
+    min: WorkspaceRole,
+) -> otto_core::Result<Vec<Id>> {
+    let mut out = Vec::new();
+    for ws in ctx.workspaces.list_all().await? {
+        // Never Scratch: every user is an implicit Editor there (see
+        // `scratch_guard`), so a row in it would be everyone's.
+        if ws.id != otto_core::domain::SCRATCH_WORKSPACE_ID
+            && ctx.roles.check(user, &ws.id, min).await.is_ok()
+        {
+            out.push(ws.id);
+        }
+    }
+    Ok(out)
+}
+
+/// `/api/v1/workspaces/scratch/api-client/…` is served as the caller's API
+/// home, so the app-wide API client also works with no workspace open (or
+/// none left) without ever filing a row in Scratch, which every user can
+/// write (`routes::scratch_guard` 404s every other family there). The home
+/// is the first workspace — unarchived before removed, oldest first — where
+/// the caller is Editor: a removed one still lists everywhere and comes back
+/// on restore. With none at all, 409. Rewrites the path BEFORE routing (axum
+/// binds `{wid}` while routing), so it authenticates the bearer itself; the
+/// regular auth chokepoint still runs on the rewritten request.
+pub async fn scratch_api_home(
+    State(ctx): State<ServerCtx>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(rest) = req
+        .uri()
+        .path()
+        .strip_prefix("/api/v1/workspaces/scratch/api-client/")
+        .map(str::to_owned)
+    else {
+        return next.run(req).await;
+    };
+    let token = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        });
+    let Some(Ok(auth)) = (match token {
+        Some(t) => Some(ctx.authenticator.authenticate(t).await),
+        None => None,
+    }) else {
+        return next.run(req).await; // the auth chokepoint answers 401
+    };
+    let reach = reach(&ctx, &auth.effective_user, WorkspaceRole::Editor).await;
+    let Some(home) = reach.unwrap_or_default().into_iter().next() else {
+        return ApiError(Error::Conflict(
+            "add a workspace to use the API client: Scratch is shared by everyone, so it holds no API items"
+                .into(),
+        ))
+        .into_response();
+    };
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    match format!("/api/v1/workspaces/{home}/api-client/{rest}{query}").parse() {
+        Ok(uri) => *req.uri_mut() = uri,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    }
+    next.run(req).await
+}
+
+/// [`repo`] within `user`'s [`reach`] for `min`.
+async fn scoped(ctx: &ServerCtx, user: &User, min: WorkspaceRole) -> ApiResult<ApiClientRepo> {
+    Ok(repo(ctx).within(reach(ctx, user, min).await?))
+}
+
 // ===========================================================================
 // Agent-facing overview
 // ===========================================================================
@@ -92,7 +178,7 @@ pub async fn overview(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<ApiOverview>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
-    let repo = repo(&ctx);
+    let repo = scoped(&ctx, &user, WorkspaceRole::Viewer).await?;
     let collections = repo.list_collections(&wid).await?;
     let requests = repo
         .list_request_summaries(&wid, query.collection_id.as_ref())
@@ -233,9 +319,9 @@ pub async fn export_openapi(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
-    let repo = repo(&ctx);
+    let repo = scoped(&ctx, &user, WorkspaceRole::Viewer).await?;
     let collection = repo.get_collection(&id).await?;
-    ensure_in_workspace(&collection.workspace_id, &wid)?;
+    require_ws_role(&ctx, &user, &collection.workspace_id, WorkspaceRole::Viewer).await?;
     let requests = repo.list_requests(&wid, Some(&id)).await?;
     Ok(Json(collection_to_openapi(&collection, &requests)))
 }
@@ -530,8 +616,9 @@ pub async fn oauth2_token(
     // refresh_token belongs to the token endpoint saved on its request — the
     // caller picks `token_url` here, so any other host needs a person's
     // confirmation before the marker is resolved.
+    let repo = scoped(&ctx, &user, WorkspaceRole::Editor).await?;
     if let Some(host) = unbound_oauth_secret_host(
-        &repo(&ctx),
+        &repo,
         &wid,
         &req.token_url,
         [&req.client_secret, &req.password, &req.refresh_token],
@@ -548,10 +635,10 @@ pub async fn oauth2_token(
     // auth replayed by the UI) — resolve them from the Keychain, workspace-
     // checked, exactly like execute.
     let client_secret =
-        resolve_marker_or_string(&ctx, &wid, &req.client_secret, "client_secret").await?;
-    let password = resolve_marker_or_string(&ctx, &wid, &req.password, "password").await?;
+        resolve_marker_or_string(&ctx, &repo, &wid, &req.client_secret, "client_secret").await?;
+    let password = resolve_marker_or_string(&ctx, &repo, &wid, &req.password, "password").await?;
     let refresh_token =
-        resolve_marker_or_string(&ctx, &wid, &req.refresh_token, "refresh_token").await?;
+        resolve_marker_or_string(&ctx, &repo, &wid, &req.refresh_token, "refresh_token").await?;
 
     let mut form: Vec<(&str, &str)> = Vec::new();
     match req.grant.as_str() {
@@ -669,10 +756,11 @@ pub(crate) fn oauth_error_message(status: u16, parsed: &Value, text: &str) -> St
 
 /// Resolve one string-or-marker field (`oauth2/token`): plain strings pass
 /// through; a `{"$secret": "otto.api.request.<id>"}` marker is looked up in
-/// the Keychain after verifying the referenced request lives in `wid`. The
+/// the Keychain after verifying `repo` reaches the referenced request. The
 /// blob member is `field` (member names match the oauth2 auth object).
 async fn resolve_marker_or_string(
     ctx: &ServerCtx,
+    repo: &ApiClientRepo,
     wid: &Id,
     v: &Value,
     field: &str,
@@ -691,12 +779,12 @@ async fn resolve_marker_or_string(
                     "{field} has an unsupported secret ref"
                 )))
             })?;
-            let request = repo(ctx).get_request(&rid.to_string()).await.map_err(|_| {
+            let request = repo.get_request(&rid.to_string()).await.map_err(|_| {
                 ApiError(Error::Invalid(format!(
                     "{field} references an unknown request"
                 )))
             })?;
-            ensure_in_workspace(&request.workspace_id, wid)?;
+            ensure_in_workspace(repo, &request.workspace_id, wid)?;
             let blob = api_secrets::load_blob_async(&ctx.secrets, r).await;
             Ok(blob.get(field).cloned().unwrap_or_default())
         }
@@ -756,8 +844,8 @@ pub async fn secure_all(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
-    let (requests_secured, env_keys_secured) =
-        secure_all_sweep(&repo(&ctx), &ctx.secrets, &wid).await?;
+    let repo = scoped(&ctx, &user, WorkspaceRole::Editor).await?;
+    let (requests_secured, env_keys_secured) = secure_all_sweep(&repo, &ctx.secrets, &wid).await?;
     if requests_secured > 0 {
         notify_changed(&ctx, &wid, "request", None, false);
     }
@@ -867,15 +955,6 @@ pub(crate) fn stamp_agent(extras: Option<Value>, session_id: Option<&str>) -> Va
         }),
     );
     Value::Object(extras)
-}
-
-/// 404 when an entity belongs to a different workspace than the path's `wid`.
-fn ensure_in_workspace(entity_ws: &Id, wid: &Id) -> Result<(), ApiError> {
-    if entity_ws == wid {
-        Ok(())
-    } else {
-        Err(ApiError(Error::NotFound("not in this workspace".into())))
-    }
 }
 
 /// Default a JSON value to an empty array when it arrives as null (the DTOs use

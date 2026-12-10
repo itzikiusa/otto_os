@@ -11,7 +11,11 @@ import * as graphqlVars from '../src/lib/api/graphqlVars.ts';
 import * as secretShapes from '../src/lib/api/apiSecretShapes.ts';
 
 function setup(overrides: Record<string, unknown> = {}, runScript?: (...args: any[]) => Promise<any>) {
-  const ws = {currentId: 'A'};
+  // The store names its home workspace, not the active one, so a switch
+  // leaves it alone; these race tests move the HOME (a removed home falls
+  // back to the active workspace), which is what `ws.currentId = …` does here.
+  let store: any = null, active: string | null = 'A';
+  const ws = {get currentId(): any { return active; }, set currentId(id: string | null) { active = id; if (store) store.home.saved = id; }};
   const notices: string[] = [];
   const api: Record<string, any> = {get: async () => [], patch: async () => ({}), post: async () => ({}), ...overrides};
   // The API client's "Send" rides the long lane (`api.long.post`).
@@ -52,6 +56,7 @@ function setup(overrides: Record<string, unknown> = {}, runScript?: (...args: an
   };
   parts.load(context);
   transpileFileCached(new URL('../src/lib/stores/apiClient.svelte.ts', import.meta.url)).runInNewContext(context);
+  store = context.exports.apiClient;
   return {v: context.exports.apiClient, ws, notices, appLive: parts.appLive, extras: context.exports.draftToExtras};
 }
 
@@ -393,13 +398,13 @@ test('api_client_changed patches the loaded workspace and expires others', async
   v.noteClientChanged({workspace_id:'A',kind:'request',id:'r2',deleted:true});
   await new Promise((r) => setTimeout(r, 400));
   assert.equal(v.requests.length, 0);
-  // Another workspace's change: nothing fetched now; its next entry reloads.
+  // The lists hold every workspace's rows: a change made in another
+  // workspace patches them just the same.
   ws.currentId = 'B';
   await v.loadAll();
-  const n = gets.length;
   v.noteClientChanged({workspace_id:'A',kind:'request',id:'r3',deleted:false});
   await new Promise((r) => setTimeout(r, 400));
-  assert.equal(gets.length, n);
+  assert.equal(gets.filter((g) => g.endsWith('/workspaces/B/api-client/requests/r3')).length, 1);
 });
 
 // ── Per-tab response slots ─────────────────────────────────────────────────

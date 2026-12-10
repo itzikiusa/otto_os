@@ -6,8 +6,8 @@
 // from the dock's ⋯. An explicit hide (`ideDockPrefs.hiddenDockTabs`) wins over everything
 // except being the open tab.
 
-export const IDE_DOCK_ORDER = ['terminal', 'problems', 'git', 'run', 'find', 'console', 'sql', 'devices', 'debug', 'usages', 'macro', 'dbwatch'] as const;
-export const IDE_DOCK_ON_DEMAND: readonly string[] = ['find', 'console', 'sql', 'devices', 'debug', 'usages', 'macro', 'dbwatch'];
+export const IDE_DOCK_ORDER = ['terminal', 'problems', 'git', 'run', 'services', 'find', 'console', 'sql', 'devices', 'debug', 'usages', 'macro', 'dbwatch', 'goopt'] as const;
+export const IDE_DOCK_ON_DEMAND: readonly string[] = ['services', 'find', 'console', 'sql', 'devices', 'debug', 'usages', 'macro', 'dbwatch', 'goopt'];
 
 export interface IdeDockTabFacts {
   /** Explicitly hidden from the dock's ⋯ (the persisted preference). */

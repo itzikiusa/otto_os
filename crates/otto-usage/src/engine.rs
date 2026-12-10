@@ -2976,6 +2976,10 @@ fn spawn_idle_stopper(
                 _ = changed.notified() => continue,
             }
             let Some(ch) = ch.upgrade() else { break };
+            // The same tick bounds the server's console log (a runaway error
+            // loop once wrote gigabytes into it during one run).
+            let rot = ch.clone();
+            let _ = tokio::task::spawn_blocking(move || rot.rotate_console_log()).await;
             let secs = idle_secs.load(Ordering::Relaxed);
             if secs > 0 {
                 ch.maybe_park(Duration::from_secs(secs)).await;

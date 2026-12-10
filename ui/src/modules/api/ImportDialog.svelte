@@ -7,7 +7,8 @@
   import Modal from '../../lib/components/Modal.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import { apiClient, type PostmanSyncSummary } from '../../lib/stores/apiClient.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
+  /** The API client's home workspace: stable across workspace switches. */
+  const homeWs = $derived(apiClient.wsId());
   import { plural } from '../../lib/plural';
 
   type Mode = 'curl' | 'file' | 'postman';
@@ -22,7 +23,7 @@
 
   // svelte-ignore state_referenced_locally
   let mode = $state<Mode>(initial);
-  const canEdit = $derived(ws.myRole !== 'viewer');
+  const canEdit = $derived(apiClient.home.canEdit);
   const MODES: { id: Mode; label: string }[] = [
     { id: 'curl', label: 'curl command' },
     { id: 'file', label: 'File' },
@@ -59,7 +60,7 @@
   }
 
   async function syncPostman(): Promise<void> {
-    const targetWorkspaceId = ws.currentId;
+    const targetWorkspaceId = homeWs;
     if (!targetWorkspaceId) return;
     busy = true;
     pmSummary = null;
@@ -93,7 +94,7 @@
       <button type="button" class="btn pick" disabled={!canEdit} onclick={() => fileInput?.click()}>
         <Icon name="file" size={13} />Choose file…
       </button>
-      {#if !canEdit}<p class="hint">You have viewer access to this workspace, so you can’t add collections.</p>{/if}
+      {#if !canEdit}<p class="hint">You have viewer access, so you can’t add collections.</p>{/if}
     {:else}
       <p class="lead">Fetch <strong>every collection and environment</strong> from your Postman account in one go, using a Postman API key (postman.co → Settings → API keys). Otto calls api.getpostman.com from the daemon.</p>
       <div class="field">

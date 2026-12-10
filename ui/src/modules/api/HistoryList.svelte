@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Everything sent from this workspace, newest first: method + path, host,
+  // Everything sent, from every workspace, newest first: method + path, host,
   // status and when. Opening a row loads its request into a tab (it is NOT
   // re-sent; masked credentials are never sent back — see loadHistoryIntoDraft).
   import type { Snippet } from 'svelte';
@@ -15,9 +15,10 @@
   import StatusChip from './StatusChip.svelte';
   import RetentionDialog from './RetentionDialog.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
+  /** The API client's home workspace: stable across workspace switches. */
+  const homeWs = $derived(apiClient.wsId());
   import { api } from '../../lib/api/client';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
   import { rel } from '../../lib/stores/now.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { splitUrl } from '../../lib/api/apiVars';
@@ -32,7 +33,7 @@
   }
   let { views, onopen }: Props = $props();
 
-  const canEdit = $derived(ws.myRole !== 'viewer');
+  const canEdit = $derived(apiClient.home.canEdit);
   let retentionOpen = $state(false);
 
   // Search: every whitespace-separated token must match method/url/status —
@@ -53,7 +54,7 @@
   let olderGen = 0;
 
   $effect(() => {
-    void ws.currentId;
+    void homeWs;
     olderGen++;
     olderRows = null;
     olderLimit = HISTORY_PAGE;
@@ -63,7 +64,7 @@
   });
 
   async function loadOlderHistory(): Promise<void> {
-    const wid = ws.currentId;
+    const wid = homeWs;
     if (!wid || olderLoading || olderExhausted) return;
     const nextLimit = Math.min(HISTORY_MAX_BROWSE, olderLimit + 150);
     const gen = ++olderGen;
@@ -73,12 +74,12 @@
       const rows = await api.get<ApiHistorySummary[]>(
         `/workspaces/${wid}/api-client/history/summaries?limit=${nextLimit}`,
       );
-      if (gen !== olderGen || ws.currentId !== wid) return;
+      if (gen !== olderGen || homeWs !== wid) return;
       olderRows = rows;
       olderLimit = nextLimit;
       if (rows.length < nextLimit || nextLimit >= HISTORY_MAX_BROWSE) olderExhausted = true;
     } catch (e) {
-      if (gen !== olderGen || ws.currentId !== wid) return;
+      if (gen !== olderGen || homeWs !== wid) return;
       olderError = loadErrorText(e);
     } finally {
       if (gen === olderGen) olderLoading = false;
@@ -165,7 +166,7 @@
 
   async function clear(): Promise<void> {
     if (!(await confirmer.ask(
-      'Delete all request history in this workspace, including the stored responses? Saved requests are not affected.',
+      'Delete all request history you can edit, including the stored responses? Saved requests are not affected.',
       { title: 'Clear history', confirmLabel: 'Clear history' },
     ))) return;
     await apiClient.clearHistory();
@@ -182,10 +183,10 @@
   // with no limit set — an inline offer of retention presets. Opt-in only:
   // nothing is deleted until someone picks a preset and confirms.
   $effect(() => {
-    if (ws.currentId) void apiClient.loadStorage();
+    if (homeWs) void apiClient.loadStorage();
   });
   const gauge = $derived(apiClient.storage);
-  const dismissKey = $derived(`otto_api_storage_banner_dismissed:${ws.currentId ?? ''}`);
+  const dismissKey = $derived(`otto_api_storage_banner_dismissed:${homeWs ?? ''}`);
   let dismissed = $state(false);
   $effect(() => {
     try { dismissed = localStorage.getItem(dismissKey) === '1'; } catch { dismissed = false; }
@@ -206,7 +207,7 @@
       p.runsKeep ? `keeps the newest ${p.runsKeep} runs of each automation` : '',
     ].filter(Boolean).join(', ');
     if (!(await confirmer.ask(
-      `This workspace’s history ${what}. Older entries, with their stored responses, are deleted now and after every request — for everyone in the workspace. Saved requests are not affected.`,
+      `History ${what}. Older entries, with their stored responses, are deleted now and after every request — for everyone who shares them. Saved requests are not affected.`,
       { title: `Retention: ${p.label}`, confirmLabel: 'Apply retention' },
     ))) return;
     applying = true;
@@ -255,7 +256,7 @@
       title="Show only requests that agents sent through Otto’s tools"
       onclick={() => (apiClient.historyAgentOnly = !apiClient.historyAgentOnly)}
     >Agent runs only</button>
-    <span class="ret" title="History retention (workspace setting)">{retentionText}{#if gauge} · {formatBytes(gauge.history_bytes)}{/if}</span>
+    <span class="ret" title="History retention">{retentionText}{#if gauge} · {formatBytes(gauge.history_bytes)}{/if}</span>
   </div>
 {/snippet}
 

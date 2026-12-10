@@ -32,9 +32,7 @@ pub async fn start(
     let automation = ApiClientRepo::new(ctx.pool.clone())
         .get_automation(&id)
         .await?;
-    if automation.workspace_id != wid {
-        return Err(ApiError(Error::NotFound("automation".into())));
-    }
+    require_ws_role(&ctx, &user, &automation.workspace_id, WorkspaceRole::Editor).await?;
     let agent = engine::is_agent_caller(&headers, &auth);
     let (run, task) =
         engine::start_run(ctx.clone_arc(), automation, options, &user.id, agent, None).await?;
@@ -54,8 +52,9 @@ pub async fn list(
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<Vec<ApiAutomationRun>>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
+    let reach = crate::routes::api_client::reach(&ctx, &user, WorkspaceRole::Editor).await?;
     let rows = ApiRunsRepo(ctx.pool.clone())
-        .list(&wid, q.automation_id.as_deref(), q.before.as_deref())
+        .list(&reach, q.automation_id.as_deref(), q.before.as_deref())
         .await
         .map_err(db_error)?;
     Ok(Json(rows))
@@ -72,9 +71,11 @@ pub async fn get(
 ) -> ApiResult<Json<ApiAutomationRun>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
     let repo = ApiRunsRepo(ctx.pool.clone());
+    let ws = repo.workspace_of(&id).await.map_err(db_error)?;
+    require_ws_role(&ctx, &user, &ws, WorkspaceRole::Editor).await?;
     let run = match q.after {
-        Some(after) => repo.get_after(&wid, &id, after).await,
-        None => repo.get(&wid, &id).await,
+        Some(after) => repo.get_after(&ws, &id, after).await,
+        None => repo.get(&ws, &id).await,
     }
     .map_err(db_error)?;
     Ok(Json(run))
@@ -85,10 +86,10 @@ pub async fn cancel(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<ApiAutomationRun>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
-    let run = ApiRunsRepo(ctx.pool.clone())
-        .get(&wid, &id)
-        .await
-        .map_err(db_error)?;
+    let runs = ApiRunsRepo(ctx.pool.clone());
+    let ws = runs.workspace_of(&id).await.map_err(db_error)?;
+    require_ws_role(&ctx, &user, &ws, WorkspaceRole::Editor).await?;
+    let run = runs.get(&ws, &id).await.map_err(db_error)?;
     engine::cancel_run(&id);
     Ok(Json(run))
 }

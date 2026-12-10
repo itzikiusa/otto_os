@@ -82,6 +82,20 @@ export async function openNewSessionSheet(page: Page): Promise<Locator> {
   return dialog;
 }
 
+/** Look for `text` with the build log's own find field (the daemon searches
+ *  the whole log; the first hit opens its stage and block and scrolls to it)
+ *  and expect it on screen. Typed again until it shows: a running build's
+ *  line may not be written yet. */
+export async function expectInBuildLog(page: Page, text: string, timeout = 30_000): Promise<void> {
+  const log = page.getByTestId('jk-log');
+  const find = log.getByPlaceholder('Find in log');
+  await expect(async () => {
+    await find.fill('');
+    await find.fill(text);
+    await expect(log.getByTestId('jk-loglist')).toContainText(text, { timeout: 3_000 });
+  }).toPass({ timeout });
+}
+
 /** Every control takes a finger on a phone: 44 × 44 px (the owner's rule; a
  *  hit area may exceed the glyph, so this measures the control's own box). */
 export async function expectFingerSized(...targets: Locator[]): Promise<void> {
@@ -327,6 +341,15 @@ export const tourVideoPath = process.env.OTTO_E2E_TOUR_VIDEO;
  * Linux runner it sent Control+A to the iPhone (WebKit) project, which
  * CodeMirror ignores — 19 iPhone DB tests failed on that alone (S12-304).
  */
+/** Open a Jenkins job from the jobs pane through its filter, so a folded folder
+ *  (the newest failure may be another job's) does not hide it. */
+export async function openJenkinsJob(page: Page, job: string): Promise<void> {
+  await page.getByTestId('jk-filter').fill(job);
+  await page.getByTestId(`jk-job-${job}`).click();
+  // A phone pushes the build over the list; the filter clears only where it shows.
+  if (await page.getByTestId('jk-filter').isVisible()) await page.getByTestId('jk-filter').fill('');
+}
+
 export async function editorSelectAll(page: Page): Promise<string> {
   const apple = await page.evaluate(() => {
     const ios =

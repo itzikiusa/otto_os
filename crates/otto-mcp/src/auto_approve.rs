@@ -18,8 +18,11 @@
 //! category rule, and a per-tool rule covers it only when the rule carries the
 //! second explicit toggle `allow_irreversible`.
 
+use std::collections::BTreeMap;
+
 use otto_core::Error;
 use otto_state::McpAutoApproveRule;
+use serde_json::Value;
 
 use crate::outward::{mutating_categories, tool_category, tool_is_dangerous, tool_is_irreversible};
 
@@ -43,6 +46,20 @@ pub struct AutoApproveCall<'a> {
     pub workspace_id: Option<&'a str>,
     /// The calling agent session, when the credential is bound to one.
     pub session_id: Option<&'a str>,
+    /// The call's resolved arguments, for a rule's `args_match`. `None`
+    /// (no call to compare: a catalog badge, an outbound-server preview)
+    /// is never covered by a narrowed rule.
+    pub args: Option<&'a Value>,
+}
+
+/// An argument as the text `args_match` compares (strings as they are,
+/// numbers and booleans spelled out).
+fn arg_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
+        _ => None,
+    }
 }
 
 /// Does `rule` cover `call`? Pure; ignores nothing but ordering.
@@ -60,6 +77,17 @@ pub fn covers(rule: &McpAutoApproveRule, call: &AutoApproveCall) -> bool {
     };
     if !in_scope {
         return false;
+    }
+    if let Some(want) = &rule.args_match {
+        let Some(args) = call.args else {
+            return false;
+        };
+        if !want
+            .iter()
+            .all(|(k, v)| args.get(k).and_then(arg_text).as_ref() == Some(v))
+        {
+            return false;
+        }
     }
     match rule.target_kind.as_str() {
         TARGET_TOOL => rule.target == call.tool && (!call.irreversible || rule.allow_irreversible),
@@ -111,10 +139,13 @@ pub fn audit_reason(rule: &McpAutoApproveRule) -> String {
         _ => format!("tool otto.{}", rule.target),
     };
     format!(
-        "auto-approved by policy '{}' ({}, {}{}) [rule {}]",
+        "auto-approved by policy '{}' ({}, {}{}{}) [rule {}]",
         rule.name,
         scope_label(rule),
         target,
+        narrowed_text(rule.args_match.as_ref())
+            .map(|n| format!(", {n}"))
+            .unwrap_or_default(),
         if rule.allow_irreversible {
             ", irreversible allowed"
         } else {
@@ -181,19 +212,67 @@ pub fn validate_target(
     }
 }
 
-/// The name a rule gets when none is given: `"<target> — <scope>"`.
-pub fn default_name(kind: &str, target: &str, scope: &str) -> String {
+/// A narrowing names arguments the tool takes, each with a value; a
+/// category rule takes none. Pure (catalog lookup only).
+pub fn validate_args_match(
+    kind: &str,
+    target: &str,
+    want: Option<BTreeMap<String, String>>,
+) -> Result<Option<BTreeMap<String, String>>, Error> {
+    let Some(want) = want.filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    if kind != TARGET_TOOL {
+        return Err(Error::Invalid(
+            "args_match narrows a per-tool rule only".into(),
+        ));
+    }
+    let specs = crate::outward::otto_tool_specs();
+    let props = specs
+        .iter()
+        .find(|s| s["name"] == format!("otto.{target}"))
+        .and_then(|s| s.pointer("/inputSchema/properties"))
+        .and_then(Value::as_object);
+    for (k, v) in &want {
+        if v.trim().is_empty() || !props.is_some_and(|p| p.contains_key(k)) {
+            return Err(Error::Invalid(format!(
+                "args_match: '{k}' is not an argument of otto.{target}, or it has no value"
+            )));
+        }
+    }
+    Ok(Some(want))
+}
+
+/// `"only when job = team/app and …"` for a rule narrowed by `args_match`.
+pub fn narrowed_text(args_match: Option<&BTreeMap<String, String>>) -> Option<String> {
+    let m = args_match.filter(|m| !m.is_empty())?;
+    let each: Vec<String> = m.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+    Some(format!("only when {}", each.join(" and ")))
+}
+
+/// The name a rule gets when none is given: `"<target> — <scope>"`; a
+/// narrowed rule says what it is narrowed to instead of "everywhere".
+pub fn default_name(
+    kind: &str,
+    target: &str,
+    scope: &str,
+    args_match: Option<&BTreeMap<String, String>>,
+) -> String {
     let what = if kind == TARGET_CATEGORY {
         format!("{target} writes")
     } else {
         format!("otto.{target}")
     };
     let wher = match scope {
-        SCOPE_WORKSPACE => "this workspace",
-        SCOPE_SESSION => "one session",
-        _ => "everywhere",
+        SCOPE_WORKSPACE => Some("this workspace"),
+        SCOPE_SESSION => Some("one session"),
+        _ => None,
     };
-    format!("{what} — {wher}")
+    match (wher, narrowed_text(args_match)) {
+        (Some(w), Some(n)) => format!("{what} — {w}, {n}"),
+        (None, Some(n)) => format!("{what} — {n}"),
+        (w, None) => format!("{what} — {}", w.unwrap_or("everywhere")),
+    }
 }
 
 #[cfg(test)]
@@ -212,6 +291,7 @@ mod tests {
             target: target.into(),
             allow_irreversible: false,
             note: None,
+            args_match: None,
             created_by: "u".into(),
             created_at: "now".into(),
             updated_at: "now".into(),
@@ -225,6 +305,37 @@ mod tests {
             irreversible: false,
             workspace_id: Some("ws1"),
             session_id: Some("s1"),
+            args: None,
+        }
+    }
+
+    /// `args_match` narrows a per-tool rule to the calls whose resolved
+    /// arguments carry each value (numbers spelled out); a call with no
+    /// arguments to compare, a missing or different value is not covered.
+    #[test]
+    fn a_narrowed_rule_covers_only_matching_arguments() {
+        let mut r = rule("n", SCOPE_GLOBAL, TARGET_TOOL, "argocd_action");
+        r.args_match = Some(
+            [("connection_id", "c1"), ("app", "shop"), ("id", "3")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+        );
+        let rules = vec![r];
+        let mut c = call("argocd_action", "Argo CD");
+        assert!(resolve(&rules, &c).is_none(), "no arguments to compare");
+        let hit =
+            serde_json::json!({"connection_id": "c1", "app": "shop", "id": 3, "action": "sync"});
+        c.args = Some(&hit);
+        assert_eq!(resolve(&rules, &c).unwrap().id, "n");
+        let misses = [
+            serde_json::json!({"connection_id": "c2", "app": "shop", "id": 3}),
+            serde_json::json!({"connection_id": "c1", "app": "shop"}),
+            serde_json::json!({"connection_id": "c1", "app": "shop", "id": "4"}),
+            serde_json::json!({"connection_id": ["c1"], "app": "shop", "id": 3}),
+        ];
+        for miss in &misses {
+            c.args = Some(miss);
+            assert!(resolve(&rules, &c).is_none(), "{miss}");
         }
     }
 
@@ -302,6 +413,37 @@ mod tests {
         assert_eq!(
             resolve(&rules[..2], &call("create_pr", "Git")).unwrap().id,
             "g-tool"
+        );
+    }
+
+    /// A rule narrowed by `args_match` never reads "everywhere": its name and
+    /// its audit reason say what it is narrowed to.
+    #[test]
+    fn a_narrowed_rule_names_what_it_is_narrowed_to() {
+        let only: BTreeMap<String, String> = [
+            ("job".to_string(), "team/app".to_string()),
+            ("controller_id".to_string(), "ci".to_string()),
+        ]
+        .into();
+        let name = default_name(TARGET_TOOL, "jenkins_build", SCOPE_GLOBAL, Some(&only));
+        assert_eq!(
+            name,
+            "otto.jenkins_build — only when controller_id = ci and job = team/app"
+        );
+        assert_eq!(
+            default_name(TARGET_TOOL, "jenkins_build", SCOPE_WORKSPACE, Some(&only)),
+            "otto.jenkins_build — this workspace, only when controller_id = ci and job = team/app"
+        );
+        assert_eq!(
+            default_name(TARGET_TOOL, "jenkins_build", SCOPE_GLOBAL, None),
+            "otto.jenkins_build — everywhere"
+        );
+        let mut r = rule("narrow", SCOPE_GLOBAL, TARGET_TOOL, "jenkins_build");
+        r.args_match = Some(only);
+        let reason = audit_reason(&r);
+        assert!(
+            reason.contains("only when controller_id = ci and job = team/app"),
+            "{reason}"
         );
     }
 

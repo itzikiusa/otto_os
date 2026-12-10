@@ -1,9 +1,12 @@
 <script lang="ts">
-  // The build page (design §3): a header row (status, build, duration,
-  // cause, branch / commit, parameters), the stage graph (parallel branches
-  // stacked), then Log · Tests · Artefacts · Changes. A failed build opens
-  // on its failing stage's log (the console picks the stage).
-  import { untrack } from 'svelte';
+  // The build page (CI/CD DESIGN §3): the facts row (status, the build picker,
+  // version, duration, who, branch and commit; the parameters behind one chip
+  // — on a phone the row folds to status, number and version), the input
+  // step banner (and its dialog), the stage graph (parallel branches stacked, scrolling
+  // sideways), then Log · Tests · Artefacts · Changes and the registered tabs
+  // (buildTabs.ts: Environments, History). A failed build opens on its failing
+  // stage's log (the console picks the stage).
+  import { untrack, type Snippet } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import StatusBadge from '../../../lib/components/StatusBadge.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
@@ -14,24 +17,42 @@
   import { now } from '../../../lib/stores/now.svelte';
   import { toastError } from '../../../lib/toastError';
   import { jenkinsApi } from '../../../lib/api/jenkins';
-  import type { JenkinsBuildSummary, JenkinsBuildViewExt, JenkinsStage } from '../../../lib/api/types';
+  import type { JenkinsBuildFacts, JenkinsBuildSummary, JenkinsBuildViewExt, JenkinsStage } from '../../../lib/api/types';
+  import { rel } from '../../../lib/stores/now.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
+  import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import { buildHint, buildLabel, pickerBuilds, versionText, type PickFilter } from './buildFacts';
+  import { buildTabs } from './buildTabs';
   import { formatBytes, streamArtifactDownload } from './artifactDownload';
   import StageGraph from './StageGraph.svelte';
   import BuildLog from './BuildLog.svelte';
+  import { buildStem, logApi } from './log/logApi';
+  import { logViewKey } from './log/logViewState.svelte';
+  import InputBanner from './input/InputBanner.svelte';
+  import InputCard from './input/InputCard.svelte';
+  import { answeredText, type BuildInputs } from './input/buildInputs.svelte';
   import { buildStatus, durationText } from './jenkinsModel';
+  import { auth } from '../../../lib/stores/auth.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
-  import type { JenkinsBuildTab } from './jenkinsViewState';
+  import { getJenkinsViewState, setJenkinsViewState, type JenkinsBuildTab } from './jenkinsViewState';
 
   interface Props {
     controller: string;
     job: string;
     builds: JenkinsBuildSummary[];
+    /** The job's newest cached builds (history): the picker's rows. */
+    recent?: JenkinsBuildFacts[];
+    /** This build's cached facts (version, who started it). */
+    facts?: JenkinsBuildFacts;
+    /** The build's input steps: the approval banner, the log's card and the dialog. */
+    inputs?: BuildInputs;
+    /** Phone: the build's primary action, first in the log's bottom bar. */
+    phoneAction?: Snippet;
     view: JenkinsBuildViewExt;
     /** The stage whose log is shown; null = the whole log. */
     stage: JenkinsStage | null;
     onstage: (s: JenkinsStage | null) => void;
     onpick: (number: number) => void;
-    refresh: number;
     /** The build's page in Jenkins. */
     buildUrl: string;
     /** Controlled build detail tab (persisted across module switches by JenkinsConsole). */
@@ -56,11 +77,14 @@
     controller,
     job,
     builds,
+    recent = [],
+    facts,
+    inputs,
+    phoneAction,
     view,
     stage,
     onstage,
     onpick,
-    refresh,
     buildUrl,
     tab: controlledTab,
     ontab,
@@ -84,30 +108,44 @@
     ontab?.(next);
   }
   const d = $derived(view.detail);
-  const st = $derived(buildStatus(d));
+  const st = $derived(inputs?.pending.length ? { key: 'waiting', label: 'Waiting for input', tone: 'warning' as const } : buildStatus(d));
   const elapsed = $derived(d.building ? Math.max(0, now() - d.timestamp) : d.duration_ms);
   const tests = $derived(view.tests);
+  const InputDialog = lazyComponent(() => import('./input/InputDialog.svelte'));
+  const extras = buildTabs.map((t) => ({ ...t, lazy: lazyComponent(t.load) }));
+  // Ended "deploy…" stages, parallel branches too: the Environments tab reads git again when one ends.
+  const deploysEnded = $derived(
+    view.stages.stages.flatMap((s) => [s, ...s.children]).filter((s) => /deploy/i.test(s.name) && /^(success|failed|unstable|aborted)$/.test(s.status)).length,
+  );
+  const shownExtras = $derived(extras.filter((t) => !t.show || t.show(controller, job)));
+  const extra = $derived(shownExtras.find((t) => t.id === tab));
   const tabs = $derived([
-    { id: 'log' as const, label: 'Log' },
-    { id: 'tests' as const, label: 'Tests', count: tests ? (tests.failed ? `${tests.failed} failed` : tests.passed) : undefined },
-    { id: 'artefacts' as const, label: 'Artefacts', count: d.artifacts.length || undefined },
-    { id: 'changes' as const, label: 'Changes', count: d.changes.length || undefined },
+    { id: 'log' as Tab, label: 'Log' },
+    { id: 'tests' as Tab, label: 'Tests', count: tests ? (tests.failed ? `${tests.failed} failed` : tests.passed) : undefined },
+    { id: 'artefacts' as Tab, label: 'Artefacts', count: d.artifacts.length || undefined },
+    { id: 'changes' as Tab, label: 'Changes', count: d.changes.length || undefined },
+    ...shownExtras.map((t) => ({ id: t.id, label: t.label })),
   ]);
+  const version = $derived(versionText(facts ?? d));
+  const who = $derived(facts?.started_by ?? d.causes[0]);
+  /** A Rebuild or Replay says so beside who started it ("Replayed #12"). */
+  const origin = $derived(d.causes.find((c) => /^(Rebuilt|Replayed) #\d+$/.test(c)));
+  /** Phone: the facts row folds to status, number and version. */
+  let factsOpen = $state(false);
+  const folded = $derived(viewport.isPhone && !factsOpen);
   const graphView = $derived(view.stages.source === 'graph_view');
-  /** "OS=linux › Build": the selected stage and its parent (a matrix cell's
-   *  stages share names); the whole path is the button's title. */
-  const stagePath = $derived.by(() => {
-    const path = (list: JenkinsStage[], id: string): string[] | null => {
-      for (const s of list) {
-        if (s.id === id) return [s.name];
-        const sub = path(s.children, id);
-        if (sub) return [s.name, ...sub];
-      }
-      return null;
-    };
-    return stage ? (path(view.stages.stages, stage.id) ?? [stage.name]).join(' › ') : '';
+  /** What the approval dialog shows is being approved (what this page already holds). */
+  const approvalFacts = $derived.by(() => {
+    const at = view.stages.stages.findIndex((s) => s.status === 'paused');
+    const top = at < 0 ? view.stages.stages : view.stages.stages.slice(0, at);
+    const done = top.filter((s) => s.status === 'success').length;
+    const branch = (d.branch ?? '').replace(/^refs\/remotes\/origin\//, '');
+    return [
+      { label: 'Version', value: version ?? '' },
+      { label: 'Branch', value: [branch, d.revision?.slice(0, 7)].filter(Boolean).join(' @ ') },
+      { label: 'Before this step', value: [top.length ? `${done} of ${top.length} stages passed` : '', tests ? `${tests.passed + tests.failed + tests.skipped} tests, ${tests.failed} failed` : ''].filter(Boolean).join(' · ') },
+    ].filter((f) => f.value);
   });
-  const stageShort = $derived(stagePath.split(' › ').slice(-2).join(' › '));
   const shownParams = $derived(d.parameters.map((p) => `${p.name}=${p.secret ? '••• (set)' : String(p.value ?? '')}`));
 
   function pickStage(s: JenkinsStage): void {
@@ -115,11 +153,38 @@
     onstage(s);
   }
 
-  /** The build switcher: the header's menu button, not a native select (redesign.md "HeaderChrome"). */
+  /** The build picker (DESIGN §3, mockup 3b): the last builds with result,
+   *  version, who, when and duration; All / Failed / Succeeded; a link to
+   *  History. The shared menu (clamped, scrolls, a sheet on the phone). */
+  let pickFilter = $state<PickFilter>('all');
   function pickBuild(e: MouseEvent): void {
-    const list = builds.some((b) => b.number === d.number) ? builds : [d, ...builds];
-    const items = list.map((b) => ({ label: `#${b.number} · ${buildStatus(b).label}`, checked: b.number === d.number, action: () => (b.number !== d.number ? onpick(b.number) : undefined) }));
-    ctxMenu.show(e, items, { filter: list.length > 8, filterPlaceholder: 'Find a build' });
+    const anchor = e.currentTarget as HTMLElement;
+    const show = () => {
+      const filters: { id: PickFilter; label: string }[] = [
+        { id: 'all', label: 'All builds' },
+        { id: 'failure', label: 'Failed' },
+        { id: 'success', label: 'Succeeded' },
+      ];
+      const head = filters.map((f) => ({ label: f.label, checked: pickFilter === f.id, pinned: true, action: () => { pickFilter = f.id; queueMicrotask(show); } }));
+      const rows = recent.length
+        ? pickerBuilds(recent, pickFilter).map((b) => ({ label: buildLabel(b), hint: buildHint(b, (ms) => rel(ms, { compact: true })), checked: b.number === d.number, action: () => (b.number !== d.number ? onpick(b.number) : undefined) }))
+        : (builds.some((b) => b.number === d.number) ? builds : [d, ...builds]).map((b) => ({ label: `#${b.number} · ${buildStatus(b).label}`, checked: b.number === d.number, action: () => (b.number !== d.number ? onpick(b.number) : undefined) }));
+      const tail = shownExtras.some((t) => t.id === 'history') ? [{ separator: true, pinned: true }, { label: 'Open full history', icon: 'clock', pinned: true, action: () => setTab('history') }] : [];
+      ctxMenu.showAt(anchor, [...head, { separator: true, pinned: true }, ...(rows.length ? rows : [{ label: 'No builds match', disabled: true }]), ...tail], { filter: rows.length > 8, filterPlaceholder: 'Find a build', wide: true });
+    };
+    show();
+  }
+
+  /** Kept scroll of the Tests, Artefacts and Changes tabs (per connection). */
+  function keepScroll(node: HTMLElement, t: JenkinsBuildTab) {
+    node.scrollTop = getJenkinsViewState(controller)?.tabScroll[t] ?? 0;
+    const save = () => setJenkinsViewState(controller, { tabScroll: { ...getJenkinsViewState(controller)?.tabScroll, [t]: node.scrollTop } });
+    node.addEventListener('scroll', save, { passive: true });
+    return { destroy: () => node.removeEventListener('scroll', save) };
+  }
+
+  function showParams(e: MouseEvent): void {
+    ctxMenu.show(e, shownParams.map((p, i) => ({ label: p, title: p, action: () => void copyWithToast(String(d.parameters[i].secret ? '' : (d.parameters[i].value ?? '')), d.parameters[i].name), disabled: d.parameters[i].secret })));
   }
 
   interface ActiveDownload {
@@ -174,12 +239,25 @@
   }
 </script>
 
+{#snippet inputCard(d: Record<string, unknown>)}
+  {@const step = inputs?.pending.find((s) => s.message === d.message) ?? inputs?.pending[0]}
+  <InputCard message={String(d.message ?? 'Input requested')} waiting={!answeredText(d)} production={step?.production} answered={answeredText(d)} onreview={step ? () => inputs?.review(step.id) : undefined} />
+{/snippet}
+{#if inputs?.open && InputDialog.component}
+  <InputDialog.component controller={inputs.ctrl()} {job} number={d.number} inputId={inputs.open} facts={approvalFacts} canAnswer={auth.can('ci', 'edit')} onclose={() => inputs && (inputs.open = null)} onanswered={() => inputs?.answered()} />
+{/if}
+
 <div class="build" data-testid="jk-build" data-number={d.number} data-result={st.key}>
   <div class="head">
     <StatusBadge status={st} testid="jk-build-status" />
     <button type="button" class="btn small ghost num" aria-haspopup="menu" aria-label="Build #{d.number}: pick another build" title="Pick a build" onclick={pickBuild} data-testid="jk-build-pick">#{d.number}<Icon name="chevronDown" size={12} /></button>
+    {#if version}<span class="version mono" title={d.display_name} data-testid="jk-build-version">{version}</span>{/if}
+    {#if viewport.isPhone}
+      <button type="button" class="icon-btn" aria-expanded={factsOpen} aria-label={factsOpen ? 'Fewer details' : 'More details'} title={factsOpen ? 'Fewer details' : 'More details'} onclick={() => (factsOpen = !factsOpen)}><Icon name="info" size={14} /></button>
+    {/if}
+    {#if !folded}
     <span class="meta" title="Duration">{durationText(elapsed)}{d.building && d.estimated_duration_ms > 0 ? ` of about ${durationText(d.estimated_duration_ms)}` : ''}</span>
-    {#if d.causes.length}<span class="meta">{d.causes.join(' · ')}</span>{/if}
+    {#if who}<span class="meta" title={d.causes.join(' · ')}><Icon name="user" size={12} /> {who}{origin && origin !== who ? ` · ${origin}` : ''}</span>{/if}
     {#if d.branch || d.revision}
       <span class="meta mono" title={d.revision}>
         <Icon name="branch" size={12} /> {(d.branch ?? '').replace(/^refs\/remotes\/origin\//, '')}{d.revision ? ` @ ${d.revision.slice(0, 8)}` : ''}
@@ -188,11 +266,18 @@
         {/if}
       </span>
     {/if}
-    {#each shownParams as p, i (i)}<Badge variant="outline" label={p} title={p} />{/each}
+    {#if shownParams.length === 1}
+      <Badge variant="outline" label={shownParams[0]} title={shownParams[0]} />
+    {:else if shownParams.length > 1}
+      <button type="button" class="btn small ghost" aria-haspopup="menu" onclick={showParams} data-testid="jk-build-params">{shownParams.length} parameters<Icon name="chevronDown" size={12} /></button>
+    {/if}
+    {/if}
     {#if ondiagnose && !d.building && (d.result === 'FAILURE' || d.result === 'UNSTABLE')}
       <button type="button" class="btn small diag" onclick={ondiagnose} data-testid="jk-diagnose-btn"><Icon name="assistant" size={12} />Diagnose with an agent…</button>
     {/if}
   </div>
+
+  {#if inputs?.pending.length}<InputBanner inputs={inputs.pending} onreview={(id) => inputs?.review(id)} />{/if}
 
   {#if view.stages_error}
     <div class="part-error" data-testid="jk-stages-error">
@@ -211,29 +296,11 @@
 
   <div class="panel" role="tabpanel" id="jk-build-panel-{tab}" aria-labelledby="jk-build-tab-{tab}">
     {#if tab === 'log'}
-      {#if graphView}
-        <div class="log-bar">
-          <div class="segmented" role="group" aria-label="Log">
-            <button type="button" class:active={!stage} aria-pressed={!stage} onclick={() => onstage(null)} data-testid="jk-log-whole">Whole log</button>
-            <button
-              type="button"
-              class:active={!!stage}
-              aria-pressed={!!stage}
-              title={stage ? stagePath : 'Pick a stage in the graph'}
-              onclick={() => { const first = view.stages.stages[0]; if (first) onstage(first); }}
-              data-testid="jk-log-stage"
-              class="stage-btn"
-            >{stage ? `This stage: ${stageShort}` : 'This stage'}</button>
-          </div>
-        </div>
-      {:else if view.stages.source === 'stage_view'}
-        <p class="notice" data-testid="jk-log-whole-only">The whole log: a stage’s own log needs the Pipeline Graph View plugin on this controller.</p>
-      {/if}
       {#key `${controller}|${job}|${d.number}`}
-        <BuildLog {controller} {job} number={d.number} {stage} {refresh} consoleUrl="{buildUrl}console" />
+        <BuildLog source={{ key: logViewKey(controller, job, d.number), api: logApi(controller, job, d.number), stem: buildStem(job, d.number), open: { label: 'Open in Jenkins', url: `${buildUrl}console` } }} {stage} inputCard={inputs ? inputCard : undefined} {phoneAction} />
       {/key}
     {:else if tab === 'tests'}
-      <div class="scroll" data-testid="jk-tests">
+      <div class="scroll" use:keepScroll={'tests'} data-testid="jk-tests">
         {#if view.tests_error}
           <div class="part-error" data-testid="jk-tests-error">
             <LoadState variant="compact" what="the test results" loading={testsLoading} error={testsLoading ? '' : view.tests_error} onretry={onretrytests} empty />
@@ -274,7 +341,7 @@
         {/if}
       </div>
     {:else if tab === 'artefacts'}
-      <div class="scroll" data-testid="jk-artefacts">
+      <div class="scroll" use:keepScroll={'artefacts'} data-testid="jk-artefacts">
         {#if extrasError && d.extras_loaded === false}
           <div class="part-error">
             <LoadState variant="compact" what="the artefacts" error={extrasError} onretry={onretryextras} empty />
@@ -309,8 +376,14 @@
           </ul>
         {/if}
       </div>
+    {:else if extra}
+      {#if extra.lazy.component}
+        <extra.lazy.component {controller} {job} number={d.number} {onpick} {deploysEnded} />
+      {:else}
+        <div class="part-error"><LoadState variant="compact" what={extra.label} loading={!extra.lazy.error} error={extra.lazy.error ?? ''} onretry={extra.lazy.retry} empty /></div>
+      {/if}
     {:else}
-      <div class="scroll" data-testid="jk-changes">
+      <div class="scroll" use:keepScroll={'changes'} data-testid="jk-changes">
         {#if extrasError && d.extras_loaded === false}
           <div class="part-error">
             <LoadState variant="compact" what="the changes" error={extrasError} onretry={onretryextras} empty />
@@ -356,6 +429,16 @@
     font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
+  .version {
+    padding: 1px 6px;
+    border: 1px solid var(--separator);
+    border-radius: var(--radius-s);
+    font-size: var(--fs-s);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .meta {
     display: inline-flex;
     align-items: center;
@@ -383,24 +466,6 @@
     flex-direction: column;
     flex: 1;
     min-height: 0;
-  }
-  .log-bar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 16px;
-  }
-  .log-bar .segmented {
-    min-width: 0;
-    max-width: 100%;
-  }
-  .log-bar .segmented button {
-    white-space: nowrap;
-  }
-  .stage-btn {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
   .scroll {
     flex: 1;

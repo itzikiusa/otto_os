@@ -123,6 +123,33 @@ pub const REF_ARGS: &[(&str, &str, &str)] = &[
     ("k8s_action", "cluster_id", "k8s_cluster"),
     ("k8s_pod_http", "cluster_id", "k8s_cluster"),
     ("k8s_pod_actions_list", "cluster_id", "k8s_cluster"),
+    // A Jenkins controller by name or id.
+    ("jenkins_list_jobs", "controller_id", "jenkins_controller"),
+    ("jenkins_get_build", "controller_id", "jenkins_controller"),
+    ("jenkins_build_log", "controller_id", "jenkins_controller"),
+    ("jenkins_lint", "controller_id", "jenkins_controller"),
+    ("jenkins_steps", "controller_id", "jenkins_controller"),
+    ("jenkins_get_job", "controller_id", "jenkins_controller"),
+    (
+        "jenkins_build_outline",
+        "controller_id",
+        "jenkins_controller",
+    ),
+    ("jenkins_wait_build", "controller_id", "jenkins_controller"),
+    ("ci_environments", "controller_id", "jenkins_controller"),
+    ("jenkins_build", "controller_id", "jenkins_controller"),
+    (
+        "jenkins_build_action",
+        "controller_id",
+        "jenkins_controller",
+    ),
+    ("argocd_list_apps", "connection_id", "argocd_connection"),
+    ("argocd_get_app", "connection_id", "argocd_connection"),
+    ("argocd_action", "connection_id", "argocd_connection"),
+    ("gha_list_runs", "connection_id", "gha_connection"),
+    ("gha_get_run", "connection_id", "gha_connection"),
+    ("gha_run_outline", "connection_id", "gha_connection"),
+    ("gha_action", "connection_id", "gha_connection"),
 ];
 
 /// Governed list tools served by the cross-workspace `agent_refs` directory:
@@ -318,6 +345,11 @@ pub fn pin_global(tool: &str) -> bool {
         || tool.starts_with("sim_")
         // Jenkins controllers are global rows; lint's `path` is a workspace file.
         || (tool.starts_with("jenkins_") && tool != "jenkins_lint")
+        || tool == "ci_environments"
+        // Argo CD connections are global rows.
+        || tool.starts_with("argocd_")
+        // GitHub Actions connections are the caller's own rows, not a workspace's.
+        || tool.starts_with("gha_")
         || DIRECTORY_TOOLS.iter().any(|(t, _)| *t == tool)
         || matches!(
             tool,

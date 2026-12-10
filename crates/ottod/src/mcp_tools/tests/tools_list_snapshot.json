@@ -48,12 +48,16 @@
     "otto_api_run_automation",
     "otto_api_upsert_request",
     "otto_approve_improvement_edit",
+    "otto_argocd_action",
+    "otto_argocd_get_app",
+    "otto_argocd_list_apps",
     "otto_ask_human_approval",
     "otto_broadcast_message",
     "otto_cancel_3d_job",
     "otto_cancel_audio_job",
     "otto_cancel_production",
     "otto_cancel_workflow_run",
+    "otto_ci_environments",
     "otto_close_session",
     "otto_comment_confluence_page",
     "otto_comment_issue",
@@ -102,15 +106,24 @@
     "otto_get_thread_flow",
     "otto_get_workflow",
     "otto_get_workflow_run",
+    "otto_gha_action",
+    "otto_gha_get_run",
+    "otto_gha_list_runs",
+    "otto_gha_run_outline",
     "otto_git_pr_review",
     "otto_git_status",
     "otto_instructions_propose",
+    "otto_jenkins_build",
+    "otto_jenkins_build_action",
     "otto_jenkins_build_log",
+    "otto_jenkins_build_outline",
     "otto_jenkins_get_build",
+    "otto_jenkins_get_job",
     "otto_jenkins_lint",
     "otto_jenkins_list_controllers",
     "otto_jenkins_list_jobs",
     "otto_jenkins_steps",
+    "otto_jenkins_wait_build",
     "otto_list_3d_jobs",
     "otto_list_3d_providers",
     "otto_list_agent_rooms",
@@ -427,12 +440,16 @@
     "otto_api_run_automation",
     "otto_api_upsert_request",
     "otto_approve_improvement_edit",
+    "otto_argocd_action",
+    "otto_argocd_get_app",
+    "otto_argocd_list_apps",
     "otto_ask_human_approval",
     "otto_broadcast_message",
     "otto_cancel_3d_job",
     "otto_cancel_audio_job",
     "otto_cancel_production",
     "otto_cancel_workflow_run",
+    "otto_ci_environments",
     "otto_close_session",
     "otto_comment_confluence_page",
     "otto_comment_issue",
@@ -481,15 +498,24 @@
     "otto_get_thread_flow",
     "otto_get_workflow",
     "otto_get_workflow_run",
+    "otto_gha_action",
+    "otto_gha_get_run",
+    "otto_gha_list_runs",
+    "otto_gha_run_outline",
     "otto_git_pr_review",
     "otto_git_status",
     "otto_instructions_propose",
+    "otto_jenkins_build",
+    "otto_jenkins_build_action",
     "otto_jenkins_build_log",
+    "otto_jenkins_build_outline",
     "otto_jenkins_get_build",
+    "otto_jenkins_get_job",
     "otto_jenkins_lint",
     "otto_jenkins_list_controllers",
     "otto_jenkins_list_jobs",
     "otto_jenkins_steps",
+    "otto_jenkins_wait_build",
     "otto_list_3d_jobs",
     "otto_list_3d_providers",
     "otto_list_agent_rooms",
@@ -628,12 +654,16 @@
     "otto_add_personal_agent_schedule",
     "otto_answer_flow_question",
     "otto_approve_improvement_edit",
+    "otto_argocd_action",
+    "otto_argocd_get_app",
+    "otto_argocd_list_apps",
     "otto_ask_human_approval",
     "otto_broadcast_message",
     "otto_cancel_3d_job",
     "otto_cancel_audio_job",
     "otto_cancel_production",
     "otto_cancel_workflow_run",
+    "otto_ci_environments",
     "otto_comment_confluence_page",
     "otto_comment_issue",
     "otto_consume_broker_messages",
@@ -673,13 +703,22 @@
     "otto_get_self_improvement_config",
     "otto_get_thread_flow",
     "otto_get_workflow",
+    "otto_gha_action",
+    "otto_gha_get_run",
+    "otto_gha_list_runs",
+    "otto_gha_run_outline",
     "otto_git_status",
+    "otto_jenkins_build",
+    "otto_jenkins_build_action",
     "otto_jenkins_build_log",
+    "otto_jenkins_build_outline",
     "otto_jenkins_get_build",
+    "otto_jenkins_get_job",
     "otto_jenkins_lint",
     "otto_jenkins_list_controllers",
     "otto_jenkins_list_jobs",
     "otto_jenkins_steps",
+    "otto_jenkins_wait_build",
     "otto_list_3d_jobs",
     "otto_list_3d_providers",
     "otto_list_audio_jobs",
@@ -6009,6 +6048,347 @@
         },
         "limit": {
           "type": "integer"
+        }
+      }
+    },
+    "otto_ci_environments": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        }
+      }
+    },
+    "otto_jenkins_get_job": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        }
+      }
+    },
+    "otto_jenkins_build_outline": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job",
+        "number"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        },
+        "number": {
+          "type": "integer"
+        },
+        "block": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_jenkins_wait_build": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job",
+        "number"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        },
+        "number": {
+          "type": "integer"
+        },
+        "timeout_s": {
+          "type": "integer"
+        }
+      }
+    },
+    "otto_jenkins_build": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "parameters": {
+          "type": "object"
+        },
+        "dry_run": {
+          "type": "boolean"
+        }
+      }
+    },
+    "otto_jenkins_build_action": {
+      "type": "object",
+      "required": [
+        "controller_id",
+        "job",
+        "number",
+        "action"
+      ],
+      "properties": {
+        "controller_id": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string",
+          "description": "Full name, e.g. team/svc/main"
+        },
+        "number": {
+          "type": "integer"
+        },
+        "action": {
+          "enum": [
+            "abort",
+            "rebuild",
+            "input_proceed",
+            "input_abort"
+          ]
+        },
+        "input_id": {
+          "type": "string"
+        },
+        "values": {
+          "type": "object"
+        }
+      }
+    },
+    "otto_argocd_list_apps": {
+      "type": "object",
+      "properties": {
+        "connection_id": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "q": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_argocd_get_app": {
+      "type": "object",
+      "required": [
+        "connection_id",
+        "app"
+      ],
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "description": "Connection id or name"
+        },
+        "app": {
+          "type": "string"
+        },
+        "part": {
+          "type": "string"
+        },
+        "app_namespace": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_argocd_action": {
+      "type": "object",
+      "required": [
+        "connection_id",
+        "app",
+        "action"
+      ],
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "description": "Connection id or name"
+        },
+        "app": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "app_namespace": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "prune": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "group": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_gha_list_runs": {
+      "type": "object",
+      "properties": {
+        "connection_id": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "workflow_id": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_gha_get_run": {
+      "type": "object",
+      "required": [
+        "connection_id",
+        "repo",
+        "run_id"
+      ],
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "description": "Connection id or name"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "integer"
+        },
+        "attempt": {
+          "type": "integer"
+        }
+      }
+    },
+    "otto_gha_run_outline": {
+      "type": "object",
+      "required": [
+        "connection_id",
+        "repo",
+        "job_id"
+      ],
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "description": "Connection id or name"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "job_id": {
+          "type": "integer"
+        },
+        "block": {
+          "type": "integer"
+        }
+      }
+    },
+    "otto_gha_action": {
+      "type": "object",
+      "required": [
+        "connection_id",
+        "repo",
+        "action",
+        "workflow"
+      ],
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "description": "Connection id or name"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "workflow": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "integer"
+        },
+        "job_id": {
+          "type": "integer"
+        },
+        "workflow_id": {
+          "type": "integer"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "inputs": {
+          "type": "object"
+        },
+        "debug": {
+          "type": "boolean"
+        },
+        "state": {
+          "type": "string"
+        },
+        "comment": {
+          "type": "string"
+        },
+        "dry_run": {
+          "type": "boolean"
         }
       }
     },

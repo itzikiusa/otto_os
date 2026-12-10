@@ -18,7 +18,7 @@
   import { toasts } from '../../../lib/toast.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { jenkinsApi } from '../../../lib/api/jenkins';
-  import type { Environment, JenkinsController, JenkinsProof, JenkinsTestResp } from '../../../lib/api/types';
+  import { JENKINS_DEFAULT_VERSION_PATTERN, type Environment, type JenkinsController, type JenkinsProof, type JenkinsTestResp } from '../../../lib/api/types';
 
   interface Props {
     /** The CI page's Jenkins connections (providers.ts list). */
@@ -41,6 +41,8 @@
   let token = $state('');
   let env = $state<Environment>('dev');
   let allowPrivate = $state(false);
+  let versionPattern = $state('');
+  let prodPattern = $state('prod');
   let busy = $state(false);
   let error = $state('');
 
@@ -55,6 +57,8 @@
     username = c === 'new' ? '' : c.username;
     env = c === 'new' ? 'dev' : c.environment;
     allowPrivate = c === 'new' ? false : c.allow_private;
+    versionPattern = c === 'new' ? '' : (c.version_pattern ?? '');
+    prodPattern = c === 'new' ? 'prod' : (c.prod_pattern ?? 'prod');
   }
   if (untrack(() => startAdding)) openForm('new');
 
@@ -102,6 +106,8 @@
         username: username.trim(),
         environment: env,
         allow_private: allowPrivate,
+        version_pattern: versionPattern.trim(),
+        prod_pattern: prodPattern.trim(),
         ...(token.trim() ? { token: token.trim() } : {}),
       };
       const saved =
@@ -238,6 +244,16 @@
           {/each}
         </div>
         {#if env === 'prod'}<span class="hint danger">Production controllers get the red treatment, and Build, Abort and Replay ask you to type the job name.</span>{/if}
+      </div>
+      <div class="field">
+        <label for="jc-version">Version pattern</label>
+        <input id="jc-version" class="input mono" dir="ltr" bind:value={versionPattern} placeholder={JENKINS_DEFAULT_VERSION_PATTERN} autocapitalize="off" autocomplete="off" spellcheck={false} />
+        <span class="hint">Optional. The regex that reads a build’s version (its <code>version</code> group) from the name, description or parameters; empty uses the default.</span>
+      </div>
+      <div class="field">
+        <label for="jc-prod-pattern">Production input steps</label>
+        <input id="jc-prod-pattern" class="input mono" dir="ltr" autocomplete="off" spellcheck="false" bind:value={prodPattern} placeholder="prod" />
+        <span class="hint">Words, comma-separated: an approval whose message or stage contains one asks for the job name. Empty = only on a production controller.</span>
       </div>
       <label class="check">
         <input type="checkbox" bind:checked={allowPrivate} />

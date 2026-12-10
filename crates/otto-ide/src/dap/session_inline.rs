@@ -559,6 +559,17 @@ pub(super) fn build_session_title(req: &IdeStartDebugReq, adapter: &str) -> Stri
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(&req.language);
+    // An npm script (the toolbar names it) says which script, not `package.json`.
+    if prog_label.eq_ignore_ascii_case("package.json") {
+        if let Some(script) = req
+            .launch
+            .env
+            .get("OTTO_NPM_SCRIPT")
+            .filter(|s| !s.is_empty())
+        {
+            return format!("Debug npm run {script} ({adapter})");
+        }
+    }
     format!("Debug {prog_label} ({adapter})")
 }
 
@@ -623,6 +634,27 @@ pub(super) async fn stop_entry(entry: &SessionEntry) {
     entry.mark_terminated();
 }
 
+/// How long Kill waits for the adapter's `disconnect` before killing its processes.
+const KILL_DISCONNECT: Duration = Duration::from_millis(250);
+
+/// Kill (Stop pressed twice): no graceful `terminate`, a short `disconnect` that ends
+/// the debuggee, then the session's processes are killed. It never waits on the
+/// lifecycle lock: a boot in flight is cancelled, and a Stop already tearing the
+/// connection down ends it within its own bounded timeouts.
+pub(super) async fn kill_entry(entry: &SessionEntry) {
+    entry.bump_generation();
+    entry.targets.clear();
+    let conn = entry.conn.write().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(conn) = conn {
+        conn.wire.retire();
+        let args = json!({ "terminateDebuggee": !conn.attached });
+        let _ = tokio::time::timeout(KILL_DISCONNECT, conn.wire.request("disconnect", Some(args)))
+            .await;
+        conn.shutdown_immediately();
+    }
+    entry.mark_terminated();
+}
+
 /// Graceful `terminate`/`disconnect` allowed per session on daemon shutdown.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(1200);
 /// How long shutdown waits for a cancelled boot to let go of the session.
@@ -646,6 +678,32 @@ fn force_disconnect(entry: &SessionEntry) {
     let conn = entry.conn.write().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(conn) = conn {
         conn.shutdown_immediately();
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn an_npm_script_session_is_titled_by_its_script() {
+        let mut req = IdeStartDebugReq {
+            language: "javascript".into(),
+            ..Default::default()
+        };
+        req.launch.program = "/ws/web/package.json".into();
+        req.launch
+            .env
+            .insert("OTTO_NPM_SCRIPT".into(), "start".into());
+        assert_eq!(
+            build_session_title(&req, "node-inspector"),
+            "Debug npm run start (node-inspector)"
+        );
+        req.launch.program = "/ws/web/server.ts".into();
+        assert_eq!(
+            build_session_title(&req, "node-inspector"),
+            "Debug server.ts (node-inspector)"
+        );
     }
 }
 

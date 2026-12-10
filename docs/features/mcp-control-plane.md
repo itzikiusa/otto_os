@@ -670,7 +670,8 @@ Every governed `tools/call` to a **registered server** — from the UI tester an
 live-agent gateway — funnels through one choke point. (Otto's own `otto.*` tools use
 their own choke point, `governed_invoke`: per-token scope → enable → git repo
 resolution → approval (a mutating tool unless an **auto-approve rule** covers it —
-audited `auto_approved` — or a trusted token write grant clears it, under the global
+audited `auto_approved` — or a trusted token write grant clears it (never for the CI
+actions `argocd_action`, `jenkins_build`, `jenkins_build_action`), under the global
 `mcp_require_approval_dangerous` switch) → dry-run → execute → audit. Allowlists,
 policies and per-tool server rules below do not apply to them.) The stages run in
 this order; the **first** decisive stage wins:
@@ -1203,7 +1204,9 @@ reads), `mcp_require_approval_dangerous` (default `true`),
 migration 0146 and no longer read; auto-approve lives in the
 `mcp_auto_approve_rules` table, CP40–CP43),
 `mcp_trust_token_write_grant` (default `true` — a `kind='mcp'` token minted with
-`allow_writes` skips the per-call prompt), `mcp_health_interval_secs`
+`allow_writes` skips the per-call prompt, except for `argocd_action`,
+`jenkins_build` and `jenkins_build_action`, which ask unless an auto-approve
+rule covers the call), `mcp_health_interval_secs`
 (default `300`; `0` = off).
 
 ---

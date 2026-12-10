@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
-import { openPage } from './helpers';
+import { expectInBuildLog, openPage, openJenkinsJob } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Jenkins review fixes — REAL end-to-end against the Jenkins sandbox
@@ -18,7 +18,7 @@ import { openPage } from './helpers';
 //
 // Run (sandbox up through heavy.sh dev/jenkins-sandbox/up.sh):
 //   cd ui && OTTO_E2E_BIN=<repo>/target/debug/ottod \
-//     npx playwright test desktop-jenkins-review-fixes --project=desktop-browser
+//     npx playwright test desktop-jenkins-review-fixes --project=desktop-browser --workers=1
 // ─────────────────────────────────────────────────────────────────────────────
 
 test.describe.configure({ mode: 'serial', timeout: 240_000 });
@@ -111,7 +111,7 @@ test.afterAll(async () => {
   if (api && ctl) await api.ctx.delete(c()).catch(() => {});
 });
 
-test('a console over 32 MiB opens at its tail', async ({ page }) => {
+test('a console over 32 MiB opens, whole, through the log engine', async ({ page }) => {
   const head = await jenkins(`job/${PROBE}/1/logText/progressiveText?start=0`, { method: 'HEAD' });
   const size = Number(head.headers.get('x-text-size'));
   expect(size).toBeGreaterThan(CAP);
@@ -134,8 +134,10 @@ test('a console over 32 MiB opens at its tail', async ({ page }) => {
   await openPage(page, 'ci');
   await page.getByTestId(`jk-job-${PROBE}`).click();
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '1', { timeout: 30_000 });
-  await expect(page.getByTestId('jk-log-kept')).toHaveText(/Earlier lines are not kept here\./, { timeout: 30_000 });
-  await expect(page.getByTestId('jk-log')).toContainText('Finished: SUCCESS');
+  // The page reads it through the log engine: the whole console, never whole in the page.
+  await expect(page.getByTestId('jk-log')).toContainText(/[\d,]+ lines/, { timeout: 60_000 });
+  await expectInBuildLog(page, 'big log line 420000 ', 60_000);
+  await expectInBuildLog(page, 'Finished: SUCCESS', 60_000);
   await shot(page, 'desktop-light-big-log-tail');
 });
 
@@ -179,12 +181,15 @@ test('a secret-looking parameter is redacted on the page, for agents and in the 
     localStorage.setItem(`otto.lastSelection.jenkins.job.${id}`, 'team/app');
   }, ctl);
   await openPage(page, 'ci');
-  await page.getByTestId('jk-job-team/app').click();
+  await openJenkinsJob(page, 'team/app');
   await page.getByTestId('jk-build-pick').click();
   await page.getByRole('menuitemcheckbox', { name: new RegExp(`^#${n} ·`) }).click();
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', String(n), { timeout: 30_000 });
-  await expect(page.getByTestId('jk-build')).toContainText('GREETING=');
   await expect(page.getByTestId('jk-build')).not.toContainText(SECRET);
+  // The parameters sit behind one chip.
+  await page.getByTestId('jk-build-params').click();
+  await expect(page.locator('.ctx-menu')).toContainText('GREETING=');
+  await expect(page.locator('.ctx-menu')).not.toContainText(SECRET);
   await shot(page, 'desktop-light-redacted-parameter');
 });
 

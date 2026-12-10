@@ -677,12 +677,12 @@ pub(super) mod tests {
         let _ = ctx
             .ide()
             .environments
-            .stop_run_for_user(&user, &run_a)
+            .stop_run_for_user(&user, &run_a, true)
             .await;
         let _ = ctx
             .ide()
             .environments
-            .stop_run_for_user(&user, &run_b)
+            .stop_run_for_user(&user, &run_b, true)
             .await;
     }
 
@@ -930,7 +930,7 @@ printf '%s\n' '{"template-id":"nuclei-ran","matched-at":"'"$TARGET"'/nuclei","in
         let _ = ctx
             .ide()
             .environments
-            .stop_run_for_user(&user, &run_id)
+            .stop_run_for_user(&user, &run_id, true)
             .await;
 
         assert_eq!(
@@ -1094,7 +1094,7 @@ printf '%s\n' '{{"template-id":"nuclei-ran","matched-at":"'"$TARGET"'/nuclei","i
         let _ = ctx
             .ide()
             .environments
-            .stop_run_for_user(&user, &run_id)
+            .stop_run_for_user(&user, &run_id, true)
             .await;
         server.abort();
 

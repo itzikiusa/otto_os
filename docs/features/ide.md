@@ -369,6 +369,32 @@ secret environment variable values stored in the macOS Keychain via
   `python`, `shell`, `compound`, `custom`), launched in the **Run** bottom dock
   (`POST /ide/runs`) with live output and structured test-result trees, or
   stopped via `POST /ide/runs/{run_id}/stop`.
+- **Stop, then Stop again to kill.** Stop sends SIGTERM to a local run's whole
+  process group and gives the program 30 s to shut down (a Go service can take
+  ~15 s to drain); meanwhile the run says **Stopping…** and the Stop button turns
+  into **Kill** (the Run panel, the toolbar and Services). A second press
+  (`?force=true`) SIGKILLs the whole group at once; nobody pressing it, the group
+  is killed when the 30 s end. **Restart** (the Run panel's Re-run on a live run)
+  stops, waits for the end and starts again; pressed while the old program is
+  still stopping it kills it now, then starts once. For a debug session the
+  second Stop is `kill`: no graceful `terminate`, a short `disconnect` that
+  ends the debuggee, then its processes are killed. A remote (SSH) run's `ssh`
+  is killed at the first Stop, as before.
+- **Services** (bottom dock, shown while the project has run configurations):
+  every run configuration of the open project (saved and detected), one row each
+  with its kind and state — Running, Debugging, Paused, Stopping…, Exited (code),
+  Stopped — and Run / Debug, or Stop / Restart while it runs. Several services
+  run at once. Live services sit in **Running** at the top, the rest
+  alphabetically (case-insensitive) in one group per project folder; a filter
+  matches the name, kind or folder. Clicking a service with a run shows its
+  output in the Run panel, a debugging one its debug session. ⋯ has **Save
+  configuration** for a detected one (it then stays in the list) and **Edit
+  configurations…**. Run states come from one `GET /ide/runs/events` stream
+  while the list is on screen (no polling). Filter, selection, scroll and
+  collapsed groups are kept per project (local storage, the 40 most recent
+  projects). On a phone each row has one action (Run, or Stop/Kill) plus ⋯.
+  Saved configurations live in the daemon's database per project
+  (`ide_run_configs`); nothing starts on its own.
 - Maven / Gradle runs read the JUnit XML reports the run wrote (`TEST-*.xml`
   under `**/target/surefire-reports` and `**/build/test-results/**`) for one row
   per test with its time and failure message, instead of the console's one row
@@ -490,6 +516,35 @@ plus zero-install built-in bridges across every major ecosystem: `dlv dap` (Go),
 or built-in `otto-node-cdp` (`node --inspect-brk=0` CDP), `codelldb` /
 `lldb-dap` or built-in `otto-lldb-dap` (`/usr/bin/lldb` for Rust, Zig, and C/C++ / Unreal, with Zig, C++ STL, and Unreal LLDB pretty-printers, PID/process-name attach, post-mortem core-dump loading, `POST /ide/debug/sessions/{id}/set-variable`, and Zig panic / C++ `__cxa_throw` exception breakpoints), and
 `otto-sh-dap` (`DEBUG` trap for Bash/Zsh), plus a deterministic mock adapter.
+
+**Several debug sessions at once** (as in JetBrains). Debug a second target —
+another run configuration, test or program, from any project folder of the
+window, in any language (two Go services and an Angular app, say) — and the first
+keeps running. Only a second run of the *same* launch (same run configuration, or
+same program and test) asks "Stop and debug again". Each session has its own
+threads, frames, variables, watch values (the watch expressions are shared and
+evaluated in the shown session), REPL lines and console. With two or more, a row
+of chips under the debugger toolbar lists them: name (the run configuration's, else
+the program or test) · language · state (`starting`, `running`, `paused`,
+`exited`). Click a chip to show that session — the toolbar, the phone's touch
+debug bar (which names it), ⌃/F-key shortcuts and the editor's paused line all
+follow the shown session; right-click it for Restart, Stop or Close (an exited one). ⋯ has **Stop
+all debug sessions** and, on an exited session, **Close this session**. When a
+session stops at a breakpoint and no other session is paused, it is shown; when
+another one is already paused it is only marked (an orange outline) so the view
+is not taken away. Breakpoints are shared, and each goes to the session it belongs to: a breakpoint
+in a file of a session's project folder (the window folder holding its working
+directory; nested folders: the deepest) goes only to that session, so two Go
+services from two projects each get their own; one in a file of no session's
+folder goes to every session of its language (a `.ts` one never reaches Delve).
+A session that starts or ends moves the breakpoints at once. A breakpoint is shown
+verified once any session bound it.
+The shown session is kept per project across page, window and project switches, a
+reload and a restart (re-attached when the debugger opens); each session's
+selected thread and frame are the daemon's. One person can have 8 live sessions:
+a ninth start says "8 debug sessions are already running: stop one to start
+another". An agent debugging through the IDE drives its own session even while
+you look at another.
 
 **Attach to process…** (the launch-target menu's footer, the phone ⋯ › Run
 target, or ⌘K; offered to the root user on a local project only) debugs a
@@ -1169,6 +1224,36 @@ the typed confirmation a write on a Production connection needs, and an
 approved reviewed change where access is enforced. Statements run on the
 connection's default database; qualify names or `USE` another one in the batch.
 
+### 14d. Go Optimization (escape analysis, struct layout, pprof)
+
+A Go project (a root `go.mod` / `go.work`, or a Go file open) gets a **Go Optimization** tool window in the dock
+(⋯ › Go Optimization, or ⌘K "Go optimization"). Local projects only; nothing runs until you press **Run** /
+**Capture**, and **Stop** kills the tool's whole process group. Each run uses the project's run environment
+(its Go SDK, `GOFLAGS`, `GOPRIVATE`…).
+
+- **Scope** (escape analysis and struct layout): whole project (every `go.mod` up to four levels down), uncommitted
+  Go files (from the Git status), the current file, or a custom file / folder. A file scope analyses its package and
+  keeps that file's results.
+- **Escape analysis** runs `go build -o /dev/null -gcflags=-m` and lists the compiler's notes grouped by file:
+  escapes to heap, moved to heap, leaking params (shown by default), plus stays-on-stack, inlining and other notes
+  behind the filter chips. Click a row to open the line. ⋯ › **Mark heap escapes in the editor** puts them in the
+  findings gutter. At most 20 000 notes per run.
+- **Struct layout** reads every struct's field sizes and alignments with `go/types` (a small standard-library-only
+  probe run with `go run` over `go list -export` data, so nothing is downloaded — the `fieldalignment` analyzer
+  lives in `golang.org/x/tools` and is not part of a Go install) and lists the structs a different field order makes
+  smaller: size now, smallest size, saving, fields, and the smallest order (zero-size fields first, then by
+  alignment). **Apply reorder** applies the shown draft (one undo step in an open file); a declaration like
+  `a, b int` or fields sharing a line get no draft.
+- **Profiles**: capture CPU / heap / allocations / block / mutex profiles from a test or benchmark
+  (`go test -count=1 -run … -bench … -cpuprofile …`, the test binary kept out of the project), or any profile —
+  goroutines too — from a running service's `/debug/pprof` (`go tool pprof -proto`; the service needs
+  `net/http/pprof`). Profiles are stored per project under the IDE's data (`ide-go-profiles/`, 30 profiles /
+  256 MB per project, 64 MB each). Open one for its **Top** functions (flat / cum, click to open the source line)
+  or its **Flame graph** (click a frame to zoom, the breadcrumb zooms out); switch the sample type (e.g.
+  `alloc_space` / `inuse_space`).
+- Kept per project, across page switches, reloads and restarts: the tool, scope, filters, last results, selection,
+  folded files, scroll, the selected profile, its view and zoom, and the capture form.
+
 ## API & WebSocket summary
 
 Full schemas and route tables live in [`docs/contracts/api.md`](../contracts/api.md)
@@ -1193,8 +1278,13 @@ Full schemas and route tables live in [`docs/contracts/api.md`](../contracts/api
   `GET /ide/environments`, `PUT /ide/environments`,
   `POST /ide/environments/python-venv`, `POST /ide/run-configs`,
   `DELETE /ide/run-configs/{id}`.
+- Go Optimization: `POST /ide/go-opt/escape`, `POST /ide/go-opt/structs`,
+  `POST /ide/go-opt/cancel`, `POST /ide/go-opt/profiles`,
+  `POST /ide/go-opt/profiles/capture`, `POST /ide/go-opt/profiles/view`,
+  `POST /ide/go-opt/profiles/delete`.
 - Run & DAP Debugger: `POST /ide/runs`, `GET /ide/runs/{run_id}`,
-  `GET /ide/runs/{run_id}/events`, `POST /ide/runs/{run_id}/stop`,
+  `GET /ide/runs/{run_id}/events`, `POST /ide/runs/{run_id}/stop?force=`,
+  `GET /ide/runs`, `GET /ide/runs/events` (Services),
   `GET /ide/runs/{run_id}/coverage`, `GET /ide/runs/{run_id}/history`,
   `POST /ide/debug/sessions`,
   `GET /ide/debug/sessions`, `GET /ide/debug/sessions/{id}`,

@@ -7,7 +7,6 @@
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import type { Id } from '../../lib/api/types';
 
@@ -19,7 +18,7 @@
   }
   let { views, selectedId, onselect }: Props = $props();
 
-  const canEdit = $derived(ws.myRole !== 'viewer');
+  const canEdit = $derived(apiClient.home.canEdit);
 
   async function create(): Promise<void> {
     const n = await confirmer.promptText('Name', { title: 'New automation', confirmLabel: 'Create', initial: '' });

@@ -71,6 +71,8 @@ export type ApiBodyMode = 'none' | 'json' | 'raw' | 'form' | 'multipart' | 'grap
 
 export interface ApiCollection {
   id: Id;
+  /** Origin workspace. The API client is app-wide: lists hold every
+   *  reachable workspace's rows; this is where a row is filed. */
   workspace_id: Id;
   name: string;
   parent_id: Id | null;

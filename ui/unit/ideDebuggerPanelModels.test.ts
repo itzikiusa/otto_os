@@ -17,10 +17,10 @@ import {
   chordAria,
   debugErrorCard,
   inferErrorKind,
-  pickReattachSession,
   threadOptionLabel,
   withKeyHint,
 } from '../src/modules/ide/debug/ideDebugPanelModel.ts';
+import { reattachableSessions } from '../src/modules/ide/debug/ideDebugSessions.ts';
 import {
   collectValues,
   copyExpression,
@@ -193,15 +193,16 @@ describe('failure card (I2-10)', () => {
 });
 
 describe('re-attach, threads, tooltips (I2-14, I2-05, I2-06)', () => {
-  it('re-attaches only to a live session of this project', () => {
+  it('re-attaches only to the live sessions of this project, oldest first', () => {
     const sessions = [
+      { id: 'newest', state: 'paused', target_root: '/ws/me' },
       { id: 'other', state: 'paused', target_root: '/ws/other' },
       { id: 'done', state: 'terminated', target_root: '/ws/me' },
       { id: 'mine', state: 'running', target_root: '/ws/me/' },
     ];
-    assert.equal(pickReattachSession(sessions, '/ws/me')?.id, 'mine');
-    assert.equal(pickReattachSession(sessions.slice(0, 2), '/ws/me'), null);
-    assert.equal(pickReattachSession([{ id: 'old', state: 'paused' }], '/ws/me')?.id, 'old', 'no target_root: old daemon');
+    assert.deepEqual(reattachableSessions(sessions, '/ws/me').map((s) => s.id), ['mine', 'newest']);
+    assert.deepEqual(reattachableSessions(sessions.slice(1, 3), '/ws/me'), []);
+    assert.deepEqual(reattachableSessions([{ id: 'old', state: 'paused' }], '/ws/me').map((s) => s.id), ['old'], 'no target_root: old daemon');
   });
 
   it('thread option text carries the active thread stop reason', () => {

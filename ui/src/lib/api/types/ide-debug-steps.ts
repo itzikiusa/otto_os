@@ -54,6 +54,8 @@ export type IdeDebugAction =
   | 'select_frame'
   | 'restart'
   | 'stop'
+  /** Stop pressed twice: no graceful `terminate`, the debuggee is killed. */
+  | 'kill'
   /** Debug All: end the current step and start the next. */
   | 'skip_step'
   /** Java: build again and reload changed method bodies (HotSwap). */

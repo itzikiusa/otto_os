@@ -141,7 +141,7 @@ describe('run target from the phone ⋯', () => {
 describe('phone ⋯ rows (ideActions)', () => {
   // Every runtime import is a no-op stub: the test reads which rows the ⋯ builds.
   const stub: Record<string, unknown> = new Proxy({}, { get: () => () => undefined });
-  const ide = { hasTarget: true, activePath: '/repo/main.go', target: { kind: 'local', root: '/repo' }, keymapPreset: 'jetbrains', bottomDockOpen: false, buildToolKind: null };
+  const ide = { hasTarget: true, activePath: '/repo/main.go', target: { kind: 'local', root: '/repo' }, treeRootEntries: [], keymapPreset: 'jetbrains', bottomDockOpen: false, buildToolKind: null };
   const auth = { isRoot: true };
   const mod = loadSource(new URL('../src/modules/ide/shell/ideActions.ts', import.meta.url), {
     '../../../lib/stores/auth.svelte': { auth },
@@ -151,6 +151,7 @@ describe('phone ⋯ rows (ideActions)', () => {
     '../editor/idePreviewMode.svelte': { idePreviewMode: stub },
     '../debug/ideAttachState.svelte': { attachDialog: { open: false } },
     '../ideStore.svelte': { ide },
+    '../goopt/ideGoOptModel': { isGoProject: () => true },
     '../search/ideQuickOpen.svelte': stub,
     '../store/ideAgentController.svelte': { ideAgent: { panelOpen: false } },
     '../console/ideConsoleOpen': { isPythonFile: (p: string) => /\.py$/.test(p), openPythonConsole: () => {} },

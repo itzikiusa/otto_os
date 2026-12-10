@@ -13,7 +13,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::sse_framing::{
     build_debug_delta_sse_response, build_debug_sse_response, build_run_delta_sse_response,
-    build_run_sse_response,
+    build_run_sse_response, build_runs_list_sse_response,
 };
 use super::ApiResult;
 use crate::dap::DapStartContext;
@@ -23,8 +23,9 @@ use crate::types::{
     IdeDebugPortResp, IdeDebugReadMemoryReq, IdeDebugReadMemoryResp, IdeDebugSessionResp,
     IdeDebugSessionsResp, IdeDebugSetVariableReq, IdeDebugSetVariableResp, IdeDebugState,
     IdeDebugVariablesReq, IdeDebugVariablesResp, IdeOkResp, IdeProcessListResp, IdeRunConfigResp,
-    IdeRunConfigsResp, IdeRunResp, IdeSetBreakpointsReq, IdeStartDebugReq, IdeStartRunReq,
-    IdeTargetKind, IdeTargetQuery, IdeTargetSpec, IdeUpsertRunConfigReq,
+    IdeRunConfigsResp, IdeRunResp, IdeRunsResp, IdeSetBreakpointsReq, IdeStartDebugReq,
+    IdeStartRunReq, IdeStopRunQuery, IdeTargetKind, IdeTargetQuery, IdeTargetSpec,
+    IdeUpsertRunConfigReq,
 };
 use crate::IdeCtx;
 
@@ -270,6 +271,38 @@ pub(super) async fn start_run(
     Ok(Json(IdeRunResp { run }))
 }
 
+/// `GET /ide/runs`: the caller's runs of the project (the IDE's Services list).
+pub(super) async fn list_runs(
+    State(ctx): State<Arc<dyn IdeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(q): Query<IdeTargetQuery>,
+) -> ApiResult<Json<IdeRunsResp>> {
+    let target = q.into_target_spec()?;
+    ctx.ide().targets.resolve(&ctx, &user, &target).await?;
+    let runs = ctx
+        .ide()
+        .environments
+        .list_runs_for_user(&user, &target.project_key());
+    Ok(Json(IdeRunsResp { runs }))
+}
+
+/// `GET /ide/runs/events`: that list now, then again each time a run starts, starts
+/// stopping or ends.
+pub(super) async fn stream_runs(
+    State(ctx): State<Arc<dyn IdeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(q): Query<IdeTargetQuery>,
+) -> ApiResult<Response> {
+    let target = q.into_target_spec()?;
+    ctx.ide().targets.resolve(&ctx, &user, &target).await?;
+    let envs = ctx.ide().environments.clone();
+    let key = target.project_key();
+    let rx = envs.subscribe_run_changes();
+    Ok(build_runs_list_sse_response(rx, move || IdeRunsResp {
+        runs: envs.list_runs_for_user(&user, &key),
+    }))
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct GetRunQuery {
     #[serde(default)]
@@ -335,11 +368,12 @@ pub(super) async fn stop_run(
     State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(run_id): Path<String>,
+    Query(q): Query<IdeStopRunQuery>,
 ) -> ApiResult<Json<IdeRunResp>> {
     let run = ctx
         .ide()
         .environments
-        .stop_run_for_user(&user, &run_id)
+        .stop_run_for_user(&user, &run_id, q.force)
         .await?;
     Ok(Json(IdeRunResp { run }))
 }

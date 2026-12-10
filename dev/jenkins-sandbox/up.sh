@@ -65,6 +65,9 @@ for pair in admin:ADMIN otto-reader:READER otto-builder:BUILDER otto-builder-nor
   fi
 done
 ADMIN="admin:$OTTO_JS_ADMIN_TOKEN"
+# On a reused home the boot-time Job DSL run can lose items it adds in new
+# folders; a reload applies the JCasC jobs again (idempotent).
+curl -sf -u "$ADMIN" -X POST "$URL/configuration-as-code/reload" -o /dev/null
 
 # The inbound agent: its secret comes from the node's JNLP file.
 OTTO_JS_AGENT_SECRET=$(curl -sf -u "$ADMIN" "$URL/computer/agent-linux/jenkins-agent.jnlp" \
@@ -87,5 +90,23 @@ for _ in $(seq 1 60); do
   [ "$n" -ge 2 ] && break
   sleep 2
 done
+# A Pipeline learns its parameters on a run, and the reload above forgets them:
+# build team/app once (the e2e specs build it with parameters, which Jenkins
+# refuses until then).
+if [ "$(curl -sf -u "$ADMIN" "$URL/job/team/job/app/api/json?tree=property%5BparameterDefinitions%5Bname%5D%5D" | json 'sum(len(p.get("parameterDefinitions") or []) for p in d["property"])' || echo 1)" = 0 ]; then
+  curl -sf -u "$ADMIN" -X POST "$URL/job/team/job/app/build?delay=0" -o /dev/null
+  for _ in $(seq 1 60); do
+    curl -sf -u "$ADMIN" "$URL/job/team/job/app/lastBuild/api/json?tree=building" | json 'd["building"]' | grep -q False && break
+    sleep 2
+  done
+fi
+# History fixtures: 45 builds of acme/shop-build on a few branches, queued once.
+b=$(curl -sf -u "$ADMIN" "$URL/job/acme/job/shop-build/api/json?tree=nextBuildNumber" | json 'd["nextBuildNumber"]' || echo 99)
+if [ "$b" -le 1 ]; then
+  for i in $(seq 1 45); do
+    br=$(echo main release/2.0 feature/cart hotfix/2.0.1 | cut -d' ' -f$((i % 4 + 1)))
+    curl -sf -u "$ADMIN" -X POST "$URL/job/acme/job/shop-build/buildWithParameters" --data-urlencode "gitBranch=$br" --data-urlencode "NOTE=seed $i" -o /dev/null
+  done
+fi
 echo "sandbox up: $URL (branches indexed in team/svc: $n)"
 echo "env file: $ENV_FILE"

@@ -9,6 +9,7 @@
 //! `pipeline`). The `/jenkins/*` router (`http.rs`) is backed by
 //! [`JenkinsCtx`]; otto-server implements it in `modules/ctx_impls.rs`.
 pub mod actions;
+pub mod agent;
 pub mod assist;
 pub mod builds;
 pub mod catalog;
@@ -17,15 +18,22 @@ pub mod console;
 pub mod controllers;
 pub mod diagnose;
 pub mod dsl;
+pub mod envs;
+pub mod facts;
+pub mod history;
 pub mod http;
+pub mod inputs;
+pub mod joblog;
 pub mod jobs;
 pub mod lsp;
 pub mod nodes;
+pub mod pins;
 pub mod pipeline;
 pub mod reads;
 pub mod registry;
 pub mod replay;
 pub mod rules;
+pub mod save;
 pub mod steps;
 
 use std::sync::Arc;
@@ -44,6 +52,16 @@ pub use http::route_capability;
 pub trait JenkinsCtx: Send + Sync + 'static {
     fn pool(&self) -> DbPool;
     fn secrets(&self) -> &Arc<dyn SecretStore>;
+    /// The daemon's data dir (the Environments tab's git cache lives under it).
+    fn data_dir(&self) -> &std::path::Path;
+    /// Where the Jenkins log cache lives (`<data_dir>/jenkins-logs`).
+    fn log_cache_root(&self) -> Option<std::path::PathBuf> {
+        Some(self.data_dir().join(joblog::cache::DIR))
+    }
+    /// Where Save to Downloads writes (the person's `~/Downloads`).
+    fn downloads_dir(&self) -> Option<std::path::PathBuf> {
+        save::downloads_dir()
+    }
 }
 
 /// All `/jenkins/*` routes (handler-relative templates; nested under `/api/v1`).

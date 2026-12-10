@@ -179,13 +179,20 @@ pub(super) async fn resolve_js_ts_adapter(
         .as_deref()
         .is_some_and(|s| !s.is_empty());
     if !has_test_name && req.target.kind == IdeTargetKind::Local {
-        let (effective_prog, effective_args) =
-            unwrap_framework_dev_program(&program, &args, ctx.run_config.as_ref());
+        let (effective_prog, effective_args) = unwrap_framework_dev_program(
+            &program,
+            &args,
+            ctx.run_config.as_ref(),
+            env.get("OTTO_NPM_SCRIPT").map(String::as_str),
+        );
         if let Some((entry, fw_args)) =
             resolve_web_framework_cli_entry(&cwd, &effective_prog, &effective_args)
         {
             program = entry;
             args = fw_args;
+        } else if effective_prog != program && Path::new(&effective_prog).is_file() {
+            // An `npm run` script that is plain `node <file>`: debug that file.
+            (program, args) = (effective_prog, effective_args);
         }
     }
 
@@ -293,12 +300,23 @@ pub(crate) fn unwrap_framework_dev_program(
     program: &str,
     args: &[String],
     run_config: Option<&crate::types::IdeRunConfig>,
+    npm_script: Option<&str>,
 ) -> (String, Vec<String>) {
     let base = Path::new(program)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(program);
     if base.eq_ignore_ascii_case("package.json") {
+        // The script the toolbar names (`OTTO_NPM_SCRIPT`), else the configuration's `run <script>`.
+        let script = npm_script.or_else(|| {
+            let a = &run_config?.args;
+            matches!(a.first().map(String::as_str), Some("run" | "run-script"))
+                .then(|| a.get(1).map(String::as_str))
+                .flatten()
+        });
+        if let Some(entry) = script.and_then(|s| node_script_entry(Path::new(program), s)) {
+            return entry;
+        }
         if let Some(cfg) = run_config {
             let mut rest = cfg.args.as_slice();
             if rest.first().map(String::as_str) == Some("--no-install") {
@@ -312,6 +330,32 @@ pub(crate) fn unwrap_framework_dev_program(
         }
     }
     (program.to_string(), args.to_vec())
+}
+
+/// `package.json`'s `script` when it is plain `node [--flags] <file> [args]` (no shell syntax):
+/// the file (beside `package.json`) and its args. The flags are dropped: the debugger's Node
+/// adds its own (`.ts` files get type stripping).
+fn node_script_entry(manifest: &Path, script: &str) -> Option<(String, Vec<String>)> {
+    let raw = std::fs::read_to_string(manifest).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let cmd = val.get("scripts")?.get(script)?.as_str()?;
+    if cmd.contains(['&', '|', ';', '<', '>', '$', '`', '"', '\'']) {
+        return None;
+    }
+    let mut toks = cmd.split_whitespace();
+    if toks.next()? != "node" {
+        return None;
+    }
+    let mut toks = toks.skip_while(|t| t.starts_with('-'));
+    let file = toks.next()?;
+    let ext = Path::new(file).extension().and_then(|e| e.to_str())?;
+    matches!(ext, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts").then(|| {
+        let path = manifest.with_file_name(file);
+        (
+            path.to_string_lossy().into_owned(),
+            toks.map(String::from).collect(),
+        )
+    })
 }
 
 /// A test runner the Node inspector bridge cannot debug: Playwright runs tests in
@@ -1395,9 +1439,46 @@ mod tests {
             ..Default::default()
         };
         let (unwrapped_prog, unwrapped_args) =
-            unwrap_framework_dev_program("/ws/package.json", &[], Some(&fw_cfg));
+            unwrap_framework_dev_program("/ws/package.json", &[], Some(&fw_cfg), None);
         assert_eq!(unwrapped_prog, "vite");
         assert_eq!(unwrapped_args, vec!["--port", "5173"]);
+
+        // An `npm run` script that is plain `node [--flags] <file> [args]` debugs the file.
+        let node_pkg = tempfile::tempdir().unwrap();
+        let manifest = node_pkg.path().join("package.json");
+        std::fs::write(
+            &manifest,
+            r#"{"scripts":{"start":"node server.ts","dev":"node --watch --env-file=.env src/app.mjs --port 3000","build":"tsc && node out.js","env":"node -r dotenv/config x.js"}}"#,
+        )
+        .unwrap();
+        let npm_cfg = |script: &str| crate::types::IdeRunConfig {
+            runner: crate::types::IdeRunnerKind::Npm,
+            command: Some("npm".into()),
+            args: vec!["run".into(), script.into()],
+            ..Default::default()
+        };
+        let m = manifest.to_string_lossy().into_owned();
+        let unwrap =
+            |script: &str| unwrap_framework_dev_program(&m, &[], Some(&npm_cfg(script)), None);
+        let dir = node_pkg.path();
+        let file = |rel: &str| dir.join(rel).to_string_lossy().into_owned();
+        assert_eq!(unwrap("start"), (file("server.ts"), vec![]));
+        assert_eq!(
+            unwrap("dev"),
+            (file("src/app.mjs"), vec!["--port".into(), "3000".into()])
+        );
+        // The toolbar names the script in OTTO_NPM_SCRIPT, with no configuration.
+        assert_eq!(
+            unwrap_framework_dev_program(&m, &[], None, Some("start")),
+            (file("server.ts"), vec![])
+        );
+        for shelled in ["build", "env", "missing"] {
+            assert_eq!(
+                unwrap(shelled),
+                (m.clone(), vec![]),
+                "{shelled} stays as is"
+            );
+        }
 
         let tmp_disc = tempfile::tempdir().unwrap();
         // BUG-29: package.json Playwright report script stays `npm run test:e2e:report`

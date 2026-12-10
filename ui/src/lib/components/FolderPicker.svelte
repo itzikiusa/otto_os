@@ -199,10 +199,10 @@
 
 <Modal {title} onclose={closePicker} width={620}>
   <div class="navigation" aria-label="Folder navigation">
-    <button class="btn" disabled={loading || backIndex === null} onclick={() => traverse(backIndex)}>Back</button>
-    <button class="btn" disabled={loading || forwardIndex === null} onclick={() => traverse(forwardIndex)}>Forward</button>
-    <button class="btn" disabled={loading || !view?.parent} onclick={() => view?.parent && load(view.parent)}>Up</button>
-    <button class="btn favorite-action" disabled={!view || loading || !!error} onclick={favoriteCurrent}>
+    <button type="button" class="btn" disabled={loading || backIndex === null} onclick={() => traverse(backIndex)}>Back</button>
+    <button type="button" class="btn" disabled={loading || forwardIndex === null} onclick={() => traverse(forwardIndex)}>Forward</button>
+    <button type="button" class="btn" disabled={loading || !view?.parent} onclick={() => view?.parent && load(view.parent)}>Up</button>
+    <button type="button" class="btn favorite-action" disabled={!view || loading || !!error} onclick={favoriteCurrent}>
       {view && shortcuts.favorites.includes(view.path) ? 'Remove favorite' : 'Add favorite'}
     </button>
   </div>
@@ -211,14 +211,14 @@
     <nav bind:this={crumbsElement} class="crumb mono" dir="ltr" aria-label="Folder path" data-path={view.path}>
       {#each folderCrumbs(view.path) as part, i (part.path)}
         {#if i > 1}<span aria-hidden="true">/</span>{/if}
-        <button title={part.path} aria-current={part.path === view.path ? 'location' : undefined}
+        <button type="button" title={part.path} aria-current={part.path === view.path ? 'location' : undefined}
           disabled={loading} onclick={() => load(part.path)}>{part.label}</button>
       {/each}
     </nav>
   {/if}
 
   <div class="pick-tools">
-    <input dir="ltr" class="input filter-input" placeholder="Filter…" aria-label="Filter folders" bind:this={filterElement} bind:value={filter} data-autofocus />
+    <input dir="ltr" class="input filter-input" placeholder="Filter…" aria-label="Filter folders" bind:this={filterElement} bind:value={filter} onkeydown={(e) => { if (e.key === 'Enter') e.preventDefault(); }} data-autofocus />
     <label class="hidden-toggle" title="Show dotfiles (names starting with .)">
       <input type="checkbox" bind:checked={showHidden} />
       Show hidden
@@ -232,8 +232,8 @@
         <div class="shortcut-list">
           {#each shortcuts.favorites as path (path)}
             <div class="favorite-row">
-              <button title={path} disabled={loading} class:current={path === view?.path} onclick={() => load(path)}>{folderName(path)}</button>
-              <button class="remove-favorite" aria-label={`Remove ${folderName(path)} from favorites`} title="Remove favorite"
+              <button type="button" title={path} disabled={loading} class:current={path === view?.path} onclick={() => load(path)}>{folderName(path)}</button>
+              <button type="button" class="remove-favorite" aria-label={`Remove ${folderName(path)} from favorites`} title="Remove favorite"
                 onclick={() => updateShortcuts(current => toggleFavorite(current, path))}><Icon name="x" size={12} /></button>
             </div>
           {:else}<p class="dim">Save a folder with Add favorite.</p>{/each}
@@ -243,7 +243,7 @@
         <h4>Recents</h4>
         <div class="shortcut-list">
           {#each shortcuts.recents as path (path)}
-            <button title={path} disabled={loading} class:current={path === view?.path} onclick={() => load(path)}>{folderName(path)}</button>
+            <button type="button" title={path} disabled={loading} class:current={path === view?.path} onclick={() => load(path)}>{folderName(path)}</button>
           {:else}<p class="dim">Folders you open appear here.</p>{/each}
         </div>
       </section>
@@ -264,13 +264,13 @@
           {/if}
         </div>
         <div class="err-actions">
-          {#if view}<button class="btn" onclick={() => view && load(view.path)}>Return to last opened folder</button>{/if}
-          <button class="btn" bind:this={retryElement} onclick={() => load(lastAttempt.path, lastAttempt.index)}>Retry</button>
+          {#if view}<button type="button" class="btn" onclick={() => view && load(view.path)}>Return to last opened folder</button>{/if}
+          <button type="button" class="btn" bind:this={retryElement} onclick={() => load(lastAttempt.path, lastAttempt.index)}>Retry</button>
         </div>
       </div>
     {:else if view}
       {#if view.parent !== null}
-        <button class="row" onclick={() => load(view!.parent!)}>
+        <button type="button" class="row" onclick={() => load(view!.parent!)}>
           <Icon name="folder" size={14} />
           <span class="grow">..</span>
           <span class="dim">up</span>
@@ -286,7 +286,7 @@
             {#snippet row(e: FsEntry, index: number)}
               <div class="row-wrap" role="row" aria-rowindex={index + 1}>
                 <div class="entry-cell" role="gridcell" id={cellId(index, 0)} aria-colindex={1} aria-selected={position.index === index && position.action === 0}>
-                  <button class="row" class:file-row={!e.is_dir} tabindex="-1" title={e.path}
+                  <button type="button" class="row" class:file-row={!e.is_dir} tabindex="-1" title={e.path}
                     onpointerenter={() => (position = { index, action: 0 })}
                     onclick={() => activate(index, 0)}>
                     <Icon name={e.is_dir ? (e.is_git_repo ? 'branch' : 'folder') : 'file'} size={14} />
@@ -297,7 +297,7 @@
                 </div>
                 {#if gridAction(e, 1, gitOnly)}
                   <div role="gridcell" id={cellId(index, 1)} aria-colindex={2} aria-selected={position.index === index && position.action === 1}>
-                    <button class="use" tabindex="-1" title={`Use ${e.name}`} onclick={() => activate(index, 1)}>Use</button>
+                    <button type="button" class="use" tabindex="-1" title={`Use ${e.name}`} onclick={() => activate(index, 1)}>Use</button>
                   </div>
                 {/if}
               </div>
@@ -325,12 +325,12 @@
   </div>
 
   {#snippet footer()}
-    <button class="btn" onclick={closePicker}>Cancel</button>
+    <button type="button" class="btn" onclick={closePicker}>Cancel</button>
     <!-- Always selectable when picking a plain folder; in gitOnly mode, selectable
          once you've navigated INTO a git repo (so you're not forced to pick it
          from the parent listing). -->
     {#if !files && (!gitOnly || view?.is_git_repo)}
-      <button class="btn primary" disabled={!view || loading || !!error} onclick={() => view && pick(view.path)}>
+      <button type="button" class="btn primary" disabled={!view || loading || !!error} onclick={() => view && pick(view.path)}>
         {gitOnly ? 'Use this repository' : 'Use this folder'}
       </button>
     {/if}

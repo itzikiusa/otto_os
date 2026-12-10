@@ -52,7 +52,8 @@ export function mockUsageLimits(now: number = Date.now()): LimitsResp {
     label: 'Work',
     source: 'account',
     status: 'stale',
-    reason: null,
+    reason:
+      'Codex has not reported live limits for this login yet. These numbers are from its last turn Otto saw; use since then (in Otto, a terminal or another device) is not counted.',
     plan: 'plus',
     taken_at: iso(now - 5 * HOUR),
     windows: [

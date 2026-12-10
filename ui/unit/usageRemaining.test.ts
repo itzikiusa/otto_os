@@ -10,8 +10,11 @@ import {
   CHECK_CONFIRM,
   checkDue,
   checkStatusText,
+  creditsLine,
   creditsText,
   formatSpan,
+  limitSummary,
+  usingCredits,
   isStale,
   limitReachedShown,
   planLabel,
@@ -59,8 +62,9 @@ test('a fresh window reads "N% left · resets in …"', () => {
 
 test('a stale window carries the age of its reading', () => {
   const text = windowText(win({ left_percent: 8, resets_at: iso(NOW + 30 * HOUR) }), true, iso(NOW - 5 * HOUR), NOW);
-  assert.equal(text, '8% left 5 h ago · resets in 1 d 6 h');
-  assert.match(windowText(win(), true, null, NOW), /^87% left \(old reading\)/);
+  // Past tense: an old percent never reads as the state now.
+  assert.equal(text, 'was 8% left 5 h ago · resets in 1 d 6 h');
+  assert.match(windowText(win(), true, null, NOW), /^was 87% left \(old reading\)/);
 });
 
 test('a reset window shows no percent — by the server or by the clock', () => {
@@ -205,4 +209,42 @@ test('the Threads meter reads the login the session runs on, never another of th
   // The session's login has no fresh numbers: nothing, not another login's.
   assert.equal(providerMeter([row({}, 100), { ...work, taken_at: iso(NOW - 3 * HOUR) }], 'codex', 1800, NOW, 'acc-work'), null);
   assert.equal(providerMeter([work], 'codex', 1800, NOW), null);
+});
+
+test('a login whose plan is used up but runs on credits says so, with the balance and its age', () => {
+  const weekly = (left: number): WindowLimit =>
+    win({ id: 'primary', name: 'Weekly', window_minutes: 10080, used_percent: 100 - left, left_percent: left, resets_at: iso(NOW + 98 * HOUR) });
+  const row = (over: Partial<AccountLimits>): AccountLimits => ({
+    key: 'codex:account:acc-work', provider: 'codex', account_id: 'acc-work', label: 'work', source: 'account', status: 'ok', reason: null,
+    plan: 'pro', taken_at: iso(NOW - 2 * MIN), limit_reached: null, windows: [weekly(0)],
+    credits: { has_credits: true, unlimited: false, balance: '62166.9884250000' },
+    ...over,
+  });
+  const live = row({});
+  assert.equal(usingCredits(live, NOW), true);
+  assert.equal(creditsLine(live, false, NOW), 'Weekly limit reached — now using credits · Credits: 62,166.99 (read 2 min ago)');
+  // Not "new turns wait for the reset", even when the CLI flags the window reached.
+  assert.equal(limitSummary(live, false, NOW).kind, 'none');
+  assert.equal(limitSummary(row({ limit_reached: 'primary' }), false, NOW).kind, 'none');
+  // No credits left (or none at all): the plan limit blocks, and says so.
+  const broke = row({ limit_reached: 'primary', credits: { has_credits: false, unlimited: false, balance: '0' } });
+  assert.equal(usingCredits(broke, NOW), false);
+  assert.equal(creditsLine(broke, false, NOW), '');
+  assert.equal(limitSummary(broke, false, NOW).kind, 'full');
+  assert.equal(usingCredits(row({ credits: null }), NOW), false);
+  assert.equal(usingCredits(row({ credits: { has_credits: true, unlimited: false, balance: '0' } }), NOW), false);
+  assert.equal(usingCredits(row({ credits: { has_credits: false, unlimited: true, balance: null } }), NOW), true);
+  // Allowance left: credits are only a balance.
+  const ok = row({ windows: [weekly(11)] });
+  assert.equal(usingCredits(ok, NOW), false);
+  assert.equal(creditsLine(ok, false, NOW), 'Credits: 62,166.99');
+  // An old reading: the balance carries its age.
+  assert.equal(creditsLine({ ...ok, taken_at: iso(NOW - 47 * HOUR) }, true, NOW), 'Credits: 62,166.99 (read 1 d 23 h ago)');
+  // Only a model bucket is used up: the main allowance still runs, no credits line.
+  const bucket = row({ windows: [weekly(40), { ...weekly(0), id: 'codex_spark:primary', name: 'Codex Spark · Weekly' }] });
+  assert.equal(usingCredits(bucket, NOW), false);
+  // The window reset since: nothing is used up any more.
+  assert.equal(usingCredits(row({ windows: [{ ...weekly(0), resets_at: iso(NOW - MIN) }] }), NOW), false);
+  // The Threads meter's tooltip names the credits too.
+  assert.ok(providerMeter([live], 'codex', 1800, NOW, 'acc-work')!.lines.includes(creditsLine(live, false, NOW)));
 });

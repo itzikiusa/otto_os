@@ -210,6 +210,7 @@ pub struct AccountLimits {
     /// `default` (the CLI's own home) | `config_dir` (`~/.claude-*`) | `account`.
     pub source: String,
     pub status: LimitStatus,
+    /// Why there are no numbers (`unknown`), or why a `stale` Codex row's are old.
     pub reason: Option<String>,
     /// As the CLI names it (`pro`, `plus`, …).
     pub plan: Option<String>,
@@ -962,6 +963,7 @@ fn codex_row(
     now: DateTime<Utc>,
 ) -> AccountLimits {
     let found = scan::latest_cached(sessions);
+    let live_err = live.and_then(|r| r.answer.as_ref().err());
     let live_parsed = live
         .and_then(|r| r.answer.as_ref().ok())
         .filter(|p| p.main.is_some());
@@ -1019,7 +1021,11 @@ fn codex_row(
             } else {
                 "No Codex turn on this login has reported limits yet."
             };
-            return unknown_row(key, "codex", account_id, label, source, reason);
+            let reason = match live_err {
+                Some(e) => format!("{} {reason}", live_failed(e)),
+                None => reason.to_string(),
+            };
+            return unknown_row(key, "codex", account_id, label, source, &reason);
         };
         (main, &found.extra)
     };
@@ -1059,7 +1065,14 @@ fn codex_row(
         } else {
             LimitStatus::Ok
         },
-        reason: None,
+        // Old numbers say where they come from, so they never read as the state now.
+        reason: stale.then(|| {
+            let why = live_err.map_or_else(
+                || "Codex has not reported live limits for this login yet.".to_string(),
+                |e| live_failed(e),
+            );
+            format!("{why} These numbers are from its last turn Otto saw; use since then (in Otto, a terminal or another device) is not counted.")
+        }),
         plan: main.plan.clone(),
         taken_at: Some(main.taken_at),
         windows,
@@ -1067,6 +1080,11 @@ fn codex_row(
         limit_reached,
         check: None,
     }
+}
+
+/// The live `codex app-server` check's failure as a sentence.
+fn live_failed(e: &str) -> String {
+    format!("Live check failed: {}.", e.trim_end_matches('.'))
 }
 
 /// `limit_reached` of a row whose newest turn was refused.
@@ -2072,5 +2090,122 @@ mod tests {
         assert_eq!(acc_row.status, LimitStatus::Ok);
         assert_eq!(acc_row.windows[0].used_percent, Some(100.0));
         assert_eq!(acc_row.limit_reached.as_deref(), Some("primary"));
+    }
+
+    /// A named login's last turn in Otto, in the current CLI's rollout shape
+    /// (weekly-only `primary`, `secondary: null`, `individual_limit` and
+    /// `spend_control_reached`, credits with a decimal-string balance).
+    fn weekly_line(ts: &str, used: f64, resets_at: i64, balance: &str) -> String {
+        format!(
+            r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"token_count","info":null,"rate_limits":{{"limit_id":"codex","limit_name":null,"primary":{{"used_percent":{used},"window_minutes":10080,"resets_at":{resets_at}}},"secondary":null,"credits":{{"has_credits":true,"unlimited":false,"balance":"{balance}"}},"individual_limit":null,"spend_control_reached":null,"plan_type":"pro","rate_limit_reached_type":null}}}}}}"#
+        )
+    }
+
+    /// The owner's case: the default login is fresh, the named `work` login
+    /// ran its last turn in Otto two days ago and is used up now (spending
+    /// credits) from elsewhere. While its live check fails the row is Stale and
+    /// says why the numbers are old; once Codex answers for it, the row is the
+    /// live state: weekly used up, credits with the balance as reported now.
+    #[test]
+    fn a_named_codex_login_is_live_when_codex_answers_and_says_why_when_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let default_home = home.join(".codex");
+        let acc_home = dir.path().join("provider-accounts/acc1");
+        let reset = at("2026-11-16T09:00:00Z").timestamp();
+        rollout(
+            &default_home.join("sessions"),
+            &weekly_line("2026-11-12T11:55:00Z", 100.0, reset, "0"),
+        );
+        rollout(
+            &acc_home.join("sessions"),
+            &weekly_line("2026-11-10T12:00:00Z", 89.0, reset, "62500.0000000000"),
+        );
+        let env = RootsEnv {
+            explicit: None,
+            isolated: false,
+            codex_home: None,
+        };
+        let now = at("2026-11-12T12:00:00Z");
+        let accounts = [account("acc1", "codex", "work")];
+        let rows_with = |readings: &codex::CodexReadings| {
+            build_filtered(
+                &accounts,
+                true,
+                dir.path(),
+                &home,
+                &env,
+                &Default::default(),
+                &Default::default(),
+                readings,
+                now,
+                None,
+            )
+        };
+
+        let failed = codex::CodexReadings::from([(
+            acc_home.clone(),
+            codex::CodexReading {
+                taken_at: now,
+                epoch: 0,
+                answer: Err("codex refused account/rateLimits/read: codex account authentication required to read rate limits".into()),
+            },
+        )]);
+        let rows = rows_with(&failed);
+        let default_row = rows.iter().find(|r| r.key == "codex:default").unwrap();
+        assert_eq!(default_row.status, LimitStatus::Ok);
+        assert_eq!(default_row.reason, None);
+        let work = rows.iter().find(|r| r.key == "codex:account:acc1").unwrap();
+        assert_eq!(work.status, LimitStatus::Stale);
+        assert_eq!(work.taken_at, Some(at("2026-11-10T12:00:00Z")));
+        let reason = work.reason.as_deref().expect("a stale row says why");
+        assert!(reason.contains("authentication required"), "{reason}");
+        assert!(reason.contains("last turn Otto saw"), "{reason}");
+
+        // No live reading at all (Codex not installed, first probe in flight).
+        let rows = rows_with(&Default::default());
+        let work = rows.iter().find(|r| r.key == "codex:account:acc1").unwrap();
+        assert_eq!(work.status, LimitStatus::Stale);
+        assert!(work
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("not reported live limits"));
+
+        let live = codex::parse_rate_limits(
+            &serde_json::json!({
+                "rateLimits": {
+                    "limitId": "codex",
+                    "limitName": null,
+                    "primary": { "usedPercent": 100, "windowDurationMins": 10080, "resetsAt": reset },
+                    "secondary": null,
+                    "credits": { "hasCredits": true, "unlimited": false, "balance": "62166.9884250000" },
+                    "individualLimit": null,
+                    "spendControlReached": null,
+                    "planType": "pro",
+                    "rateLimitReachedType": null
+                }
+            }),
+            now,
+        );
+        let answered = codex::CodexReadings::from([(
+            acc_home,
+            codex::CodexReading {
+                taken_at: now,
+                epoch: 0,
+                answer: Ok(live),
+            },
+        )]);
+        let rows = rows_with(&answered);
+        let work = rows.iter().find(|r| r.key == "codex:account:acc1").unwrap();
+        assert_eq!(work.status, LimitStatus::Ok);
+        assert_eq!(work.reason, None);
+        assert_eq!(work.taken_at, Some(now));
+        assert_eq!(work.windows.len(), 1);
+        assert_eq!(work.windows[0].name, "Weekly");
+        assert_eq!(work.windows[0].left_percent, Some(0.0));
+        let credits = work.credits.as_ref().unwrap();
+        assert!(credits.has_credits);
+        assert_eq!(credits.balance.as_deref(), Some("62166.9884250000"));
     }
 }

@@ -68,7 +68,7 @@
 
   // The draft lives in the store so the page + panel share one editing target.
   const draft = $derived(apiClient.draft);
-  const canEdit = $derived(ws.myRole !== 'viewer');
+  const canEdit = $derived(apiClient.home.canEdit);
 
   /** Body editors stop colouring while a line is longer than this: a pasted
    *  minified JSON is one wrapped line of tens of thousands of highlight spans
@@ -308,11 +308,11 @@
     // Scope completion to (workspace, tabId, rowId) rather than full draft object
     // identity so editing an unrelated header/URL while reading never drops the file (UX #66).
     const tabId = apiClient.draft.tabId;
-    const wid = ws.currentId;
+    const wid = apiClient.wsId();
     const rowId = formRows[i]?.id;
     if (rowId === undefined) return;
     const findRowIndex = (): number => {
-      if (ws.currentId !== wid || apiClient.draft.tabId !== tabId || apiClient.draft.body_mode !== 'multipart') return -1;
+      if (apiClient.wsId() !== wid || apiClient.draft.tabId !== tabId || apiClient.draft.body_mode !== 'multipart') return -1;
       return formRows.findIndex((r) => r.id === rowId && r.type === 'file');
     };
     try {
@@ -393,12 +393,12 @@
     oauthAbort = null;
     fetchingToken = false;
   };
-  // Cancel any in-flight OAuth poll on unmount, workspace switch, or tab switch.
-  $effect(() => { void ws.currentId; void draft.tabId; return cancelOAuthToken; });
+  // Cancel any in-flight OAuth poll on unmount or tab switch.
+  $effect(() => { void draft.tabId; return cancelOAuthToken; });
 
   async function fetchOAuthToken(): Promise<void> {
     if (fetchingToken || draft.auth.type !== 'oauth2') return;
-    const wid = ws.currentId;
+    const wid = apiClient.wsId();
     if (!wid) return;
     const tabId = draft.tabId;
     if (!draft.auth.token_url.trim()) { tokenUrlError = 'Enter the OAuth token endpoint first.'; return; }
@@ -410,7 +410,7 @@
     try {
       const outcome = await runOAuthTokenFlow({
         wid, draft, signal: ac.signal,
-        isCurrent: () => ws.currentId === wid && apiClient.draft.tabId === tabId,
+        isCurrent: () => apiClient.wsId() === wid && apiClient.draft.tabId === tabId,
       });
       if (outcome.kind === 'signed_in') {
         toasts.success('Signed in', 'The access token is stored in the Keychain.');
@@ -488,7 +488,7 @@
   });
   // Hydrate SSH connections lazily when Settings is opened (perf A13).
   $effect(() => {
-    const wid = ws.currentId;
+    const wid = apiClient.wsId();
     if (wid && tab === 'settings') untrack(() => void apiClient.loadSshConnections());
   });
 
@@ -521,8 +521,8 @@
     input.value = '';
     if (!f) return;
     const owner = apiClient.draft;
-    const wid = ws.currentId;
-    const current = () => ws.currentId === wid && apiClient.draft === owner;
+    const wid = apiClient.wsId();
+    const current = () => apiClient.wsId() === wid && apiClient.draft === owner;
     try {
       const text = await f.text();
       if (!current()) return;
@@ -534,11 +534,11 @@
     }
   }
   async function parseProto(): Promise<void> {
-    const wid = ws.currentId;
+    const wid = apiClient.wsId();
     if (!wid) return;
     if (!draft.proto?.trim()) { toasts.error('No .proto file', 'Upload a .proto file first.'); return; }
     const owner = apiClient.draft;
-    const current = () => ws.currentId === wid && apiClient.draft === owner;
+    const current = () => apiClient.wsId() === wid && apiClient.draft === owner;
     grpcParsing = true;
     try {
       const res = await api.post<{ services: GrpcService[] }>(`/workspaces/${wid}/api-client/grpc/describe`, { proto: draft.proto });
@@ -555,13 +555,13 @@
   }
   let grpcReflecting = $state(false);
   async function reflectGrpc(): Promise<void> {
-    const wid = ws.currentId;
+    const wid = apiClient.wsId();
     if (!wid) return;
     if (!draft.url.trim()) { toasts.error('Enter the server URL first', 'Reflection asks the gRPC server for its services.'); return; }
     // Stage reflection before touching any uploaded .proto so a failed reflection
     // never discards the user's schema (UX #70).
     const owner = apiClient.draft;
-    const current = () => ws.currentId === wid && apiClient.draft === owner;
+    const current = () => apiClient.wsId() === wid && apiClient.draft === owner;
     grpcReflecting = true;
     try {
       const env = apiClient.activeEnv;
@@ -589,7 +589,7 @@
     }
   }
   $effect(() => {
-    const wid = ws.currentId;
+    const wid = apiClient.wsId();
     const openIds = apiClient.tabs.map((t) => t.tabId);
     const activeTabId = draft.tabId;
     untrack(() => {
@@ -655,7 +655,7 @@
       preRequestScript: draft.pre_request_script,
     });
     if (prod.isProd && prod.mayMutate) {
-      const tabId = draft.tabId, wid = ws.currentId;
+      const tabId = draft.tabId, wid = apiClient.wsId();
       const snapUrl = draft.url, snapMethod = draft.method, snapKind = draft.kind, snapPre = draft.pre_request_script ?? '';
       const targetUrl = prod.resolvedUrl || '(no URL)';
       const isGrpc = draft.kind === 'grpc';
@@ -670,7 +670,7 @@
       const cur = apiClient.draft;
       if (
         !ok ||
-        ws.currentId !== wid ||
+        apiClient.wsId() !== wid ||
         cur.tabId !== tabId ||
         (apiClient.activeEnv?.id ?? null) !== envId ||
         cur.url !== snapUrl ||
@@ -684,7 +684,7 @@
       case 'grpc': void apiClient.executeGrpc(); break;
       case 'sse':
       case 'websocket':
-        if (ws.currentId) apiStream.connect(ws.currentId, draft.kind, {
+        if (apiClient.wsId()) apiStream.connect(apiClient.wsId()!, draft.kind, {
           method: draft.method, url: draft.url, headers: draft.headers, query: draft.query,
           body: draft.body, body_mode: draft.body_mode, auth: draft.auth,
           environment_id: apiClient.activeEnv?.id ?? null, vars: { ...apiClient.runtimeVars },
@@ -741,7 +741,7 @@
     }
   }
 
-  // Session variables (in-memory, per workspace).
+  // Session variables (in-memory).
   let varsOpen = $state(false);
   const varEntries = $derived(Object.entries(apiClient.runtimeVars));
   let newVarKey = $state('');
@@ -758,22 +758,22 @@
     cookiesOpen = true;
     void apiClient.loadCookies();
   }
-  /** Turning this on relaxes the guard for the whole workspace, so ask first. */
+  /** Turning this on relaxes the guard for every API request, so ask first. */
   async function setAllowLocal(on: boolean): Promise<void> {
-    const workspaceId = ws.currentId;
+    const workspaceId = apiClient.wsId();
     if (on && !(await confirmer.ask(
-      'API requests in this workspace will be able to reach localhost and private-network addresses (10.x, 192.168.x, …). Cloud-metadata addresses (169.254.x) and Otto’s own port (7700) stay blocked. Use this for local development servers. Everyone in the workspace is affected; you can block them again here.',
+      'API requests will be able to reach localhost and private-network addresses (10.x, 192.168.x, …). Cloud-metadata addresses (169.254.x) and Otto’s own port (7700) stay blocked. Use this for local development servers. Everyone who shares this setting is affected; you can block them again here.',
       { title: 'Allow private addresses?', confirmLabel: 'Allow private addresses', danger: false },
     ))) return;
-    if (ws.currentId !== workspaceId) return;
+    if (apiClient.wsId() !== workspaceId) return;
     try {
       await apiClient.setAllowLocal(on);
     } catch (e) {
-      toasts.error('Couldn’t change the setting', loadErrorText(e) || 'Only a workspace admin can change it.');
+      toasts.error('Couldn’t change the setting', loadErrorText(e) || 'Only an admin can change it.');
     }
   }
   async function clearCookies(): Promise<void> {
-    if (!(await confirmer.ask('Delete every cookie Otto has collected for this workspace? Later requests won’t send them.', { title: 'Clear cookies', confirmLabel: 'Clear cookies' }))) return;
+    if (!(await confirmer.ask('Delete every cookie Otto has collected for the API client? Later requests won’t send them.', { title: 'Clear cookies', confirmLabel: 'Clear cookies' }))) return;
     await apiClient.clearCookies();
   }
 
@@ -804,7 +804,7 @@
   /** ⌘S: a saved request saves in place; a new one asks for a name and a place. */
   async function save(): Promise<void> {
     if (!canEdit) {
-      toasts.error('Read-only', 'You have viewer access to this workspace, so you can’t save requests.');
+      toasts.error('Read-only', 'You have viewer access, so you can’t save requests.');
       return;
     }
     if (saved) {
@@ -1364,7 +1364,7 @@
 
 {#if cookiesOpen}
   <Modal title="Cookie jar" width={620} onclose={() => (cookiesOpen = false)}>
-    <p class="tab-help">Cookies that responses in this workspace set. Otto sends them back on later requests to the same site, like a browser. They’re kept in memory until the daemon restarts.</p>
+    <p class="tab-help">Cookies that responses set. Otto sends them back on later requests to the same site, like a browser. They’re kept in memory until the daemon restarts.</p>
     <LoadState
       what="cookies"
       variant="compact"

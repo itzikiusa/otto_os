@@ -14,8 +14,8 @@ use super::session_inline::{
     fetch_scopes_with_variables, load_and_compute_inline_values, try_cached_ssh_inline_values,
 };
 use crate::types::{
-    IdeBreakpoint, IdeDebugState, IdeInlineValue, IdeScope, IdeStackFrame, IdeTargetSpec,
-    IdeThreadInfo,
+    IdeBreakpoint, IdeDebugState, IdeInlineValue, IdeScope, IdeStackFrame, IdeStartDebugReq,
+    IdeTargetSpec, IdeThreadInfo,
 };
 
 #[derive(Default)]
@@ -30,11 +30,88 @@ fn synced_bp_cache() -> &'static Mutex<HashMap<(String, usize), SyncedWireBreakp
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The family of source files a debug adapter for `language` sets breakpoints in
+/// (one LLDB family for Rust, C/C++ and Zig); `None` when unknown.
+pub(super) fn language_family(language: &str) -> Option<&'static str> {
+    Some(match language {
+        "go" => "go",
+        "python" | "py" => "py",
+        "rust" | "cpp" | "c" | "zig" => "native",
+        "java" | "kotlin" | "scala" => "jvm",
+        "javascript" | "typescript" | "node" | "browser" => "js",
+        "csharp" | "unity" => "dotnet",
+        "shell" | "bash" => "shell",
+        _ => return None,
+    })
+}
+
+/// `path` is a source file of a known family other than `family`.
+pub(super) fn is_foreign_file(family: Option<&str>, path: &str) -> bool {
+    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+    let file_family = match ext.to_ascii_lowercase().as_str() {
+        "go" => "go",
+        "py" | "pyi" => "py",
+        "rs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" | "m" | "mm" | "zig" => {
+            "native"
+        }
+        "java" | "kt" | "kts" | "scala" | "groovy" => "jvm",
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "vue" | "svelte" => "js",
+        "cs" => "dotnet",
+        "sh" | "bash" | "zsh" => "shell",
+        _ => return false,
+    };
+    family.is_some_and(|f| f != file_family)
+}
+
+/// `path` is `root` or inside it.
+fn is_under(path: &str, root: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The folder a session's breakpoints belong to: the deepest project folder of
+/// the window holding its working directory (else its program's folder), else
+/// that place itself.
+pub(super) fn session_root(req: &IdeStartDebugReq) -> String {
+    let t = &req.target;
+    let place = match req.launch.cwd.as_deref().map(str::trim) {
+        Some(cwd) if !cwd.is_empty() => cwd.to_string(),
+        _ => std::path::Path::new(&req.launch.program)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| t.root.clone(), |p| p.to_string_lossy().into_owned()),
+    };
+    let place = normalize_target_path(t, &place);
+    std::iter::once(t.root.clone())
+        .chain(t.merged_extra_roots())
+        .chain(req.project_folders.iter().cloned())
+        .map(|r| normalize_target_path(t, &r))
+        .filter(|r| !r.is_empty() && is_under(&place, r))
+        .max_by_key(String::len)
+        .unwrap_or(place)
+}
+
+/// Another live session's project folder holds `path` more closely than
+/// `own` (nested folders: the deepest wins). A file in no session's folder is
+/// routed by its language alone.
+fn routed_elsewhere(peers: &[(Option<&str>, String)], own: &str, path: &str) -> bool {
+    peers
+        .iter()
+        .filter(|(family, root)| !is_foreign_file(*family, path) && is_under(path, root))
+        .map(|(_, root)| root)
+        .max_by_key(|root| root.len())
+        .is_some_and(|best| best != own)
+}
+
 pub(super) async fn sync_all_breakpoints(
     entry: &SessionEntry,
     conn: &ActiveConnection,
 ) -> Result<()> {
-    let mut bps = entry.read_snapshot().breakpoints;
+    let snap = entry.read_snapshot();
+    let family = language_family(&snap.language);
+    let mut bps = snap.breakpoints;
+    let peers = entry.peer_roots();
     let target = entry
         .orig_req
         .read()
@@ -52,7 +129,13 @@ pub(super) async fn sync_all_breakpoints(
 
     for (idx, bp) in bps.iter_mut().enumerate() {
         bp.path = display_target_path(&target, &bp.path);
-        if !bp.enabled {
+        let wire_path = normalize_target_path(&target, &bp.path);
+        // Breakpoints are shared by every session: one in another language's
+        // file, or in another session's project folder, is never sent here.
+        if !bp.enabled
+            || is_foreign_file(family, &bp.path)
+            || routed_elsewhere(&peers, &entry.bp_root, &wire_path)
+        {
             bp.verified = None;
             bp.message = None;
             continue;
@@ -67,7 +150,6 @@ pub(super) async fn sync_all_breakpoints(
         if let Some(log) = bp.log_message.as_deref().filter(|s| !s.trim().is_empty()) {
             obj["logMessage"] = json!(log);
         }
-        let wire_path = normalize_target_path(&target, &bp.path);
         by_file.entry(wire_path).or_default().push((Some(idx), obj));
     }
 

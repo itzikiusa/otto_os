@@ -45,13 +45,15 @@ interface World {
   runFinished: boolean;
   calls: string[];
   posts: { path: string; body: unknown }[];
+  logReads: string[];
 }
 
 function tree(folder: string | null): unknown[] {
   if (folder === 'team/svc') return [job('team/svc/main', 'pipeline', { last_build: sum(4, 'SUCCESS', false, 90_000) }), job('team/svc/feature%2Fx', 'pipeline', { last_build: sum(2, 'SUCCESS', false, 80_000) })];
   if (folder === 'org/team') return [job('org/team/repo', 'multibranch', { children: [job('org/team/repo/main', 'pipeline', { last_build: sum(1, 'SUCCESS', false, 70_000) })] })];
+  if (folder === 'org/team/repo') return [job('org/team/repo/main', 'pipeline', { last_build: sum(1, 'SUCCESS', false, 70_000) })];
   // The default read: two levels (org/team's own jobs are not read).
-  return [
+  const root = [
     job('team', 'folder', { children: [
       job('team/app', 'pipeline', { last_build: sum(7, 'FAILURE', false, 1000) }),
       job('team/legacy', 'pipeline', { last_build: sum(2, 'SUCCESS', false, 50_000) }),
@@ -60,6 +62,10 @@ function tree(folder: string | null): unknown[] {
     ] }),
     job('org', 'folder', { children: [job('org/team', 'folder')] }),
   ];
+  // Like the daemon, a folder's read lists only that folder's jobs (their full
+  // names start with it) — never the root's, whatever folder is asked.
+  if (!folder) return root;
+  return (root.find((j) => j.full_name === folder) as { children?: unknown[] } | undefined)?.children ?? [];
 }
 
 function buildView(w: World, full: string, n: number): unknown {
@@ -94,8 +100,72 @@ function buildView(w: World, full: string, n: number): unknown {
   return { detail: detail(sum(n, 'SUCCESS')), stages: { source: 'graph_view', stages: [] }, tests: null };
 }
 
+/** A build's console as the daemon's log engine serves it (docs/contracts/api.md
+ *  "Jenkins log engine"): one stage per name, each with one shell block; the
+ *  `failed` one exits 2. Lines name the controller, so a switch shows. */
+function fakeLog(names: string[], failed: string | null, on: string) {
+  const lines = ['Started by user otto'];
+  const stages: Record<string, unknown>[] = [];
+  const blocks: { id: number; stage: number; lines: [number, number]; [k: string]: unknown }[] = [];
+  let firstError: { line: number; stage: number; block: number } | undefined;
+  names.forEach((name, i) => {
+    const s0 = lines.length;
+    lines.push('[Pipeline] { (' + name + ')');
+    const b0 = lines.length;
+    const fail = name === failed;
+    lines.push('+ make ' + name.toLowerCase(), name + ' step output on ' + on, ...Array.from({ length: 40 }, (_, k) => name + ' detail ' + k));
+    if (fail) lines.push('./src/cart.go:12:3: undefined: cartTotal', 'vendor/other.go:3:1: not in the repo', 'ERROR: script returned exit code 2');
+    else lines.push('done');
+    const b1 = lines.length;
+    lines.push('[Pipeline] }');
+    if (fail) firstError = { line: b1 - 1, stage: i + 1, block: i };
+    blocks.push({ id: i, stage: i + 1, kind: 'shell', title: 'make ' + name.toLowerCase(), summary: fail ? 'exit 2' : 'exit 0', status: fail ? 'failed' : 'ok', lines: [b0, b1], bytes: [0, 0], errors: fail ? 1 : 0, warnings: 0, fields: { command: 'make ' + name.toLowerCase(), commands: 1, exit_code: fail ? 2 : 0 } });
+    stages.push({ id: i + 1, parent: 0, depth: 1, name, kind: 'stage', status: fail ? 'failed' : 'success', lines: [s0, lines.length], bytes: [0, 0], blocks: 1, errors: fail ? 1 : 0, warnings: 0, ...(fail ? { first_error: b1 - 1 } : {}) });
+  });
+  lines.push('Finished: ' + (failed ? 'FAILURE' : 'SUCCESS'));
+  const root = { id: 0, depth: 0, name: '', kind: 'root', status: failed ? 'failed' : 'success', lines: [0, lines.length], bytes: [0, 0], blocks: 0, errors: failed ? 1 : 0, warnings: 0 };
+  const outline = { fetched: 100, total: 100, lines: lines.length, more: false, complete: true, result: failed ? 'FAILURE' : 'SUCCESS', errors: failed ? 1 : 0, warnings: 0, first_error: firstError, stages: [root, ...stages] };
+  return { lines, blocks, outline };
+}
+
+/** The log routes (`/log/outline`, `blocks`, `block`, `lines`, `search`) over `fakeLog`. */
+function logRoute(rest: string, qp: (k: string) => string | null, c: { name: string }): unknown {
+  const job = qp('job')!;
+  const names = job === 'team/app' ? ['Checkout', 'Build'] : job === 'team/legacy' ? ['Build', 'Test'] : ['Build'];
+  const log = fakeLog(names, job === 'team/app' ? 'Build' : null, c.name);
+  const n = (k: string) => Number(qp(k) ?? 0);
+  if (rest === 'log/outline') return { job, number: n('number'), ...log.outline };
+  if (rest === 'log/blocks') {
+    const list = log.blocks.filter((b) => b.stage === n('stage'));
+    return { stage: n('stage'), blocks: list, total: list.length, offset: 0 };
+  }
+  if (rest === 'log/block') {
+    const b = log.blocks[n('block')];
+    return { block: b, formatted: true, parts: [{ kind: 'command', lines: [b.lines[0], b.lines[0] + 1], data: { command: b.title } }, { kind: 'plain', lines: [b.lines[0] + 1, b.lines[1]] }] };
+  }
+  if (rest === 'log/lines') {
+    const from = n('from');
+    return { from, lines: log.lines.slice(from, from + (n('count') || 500)).map((text) => ({ text })), total: log.lines.length, complete: true };
+  }
+  if (rest === 'log/filter' && qp('kind') === 'git') {
+    // The checkout's remote: the job's repository.
+    const b = { ...log.blocks[0], kind: 'git', fields: { remote: 'https://example.com/acme/app.git' } };
+    return { total: 1, hits: [{ line: b.lines[0], stage: b.stage, block: b.id, text: '' }], blocks: [b], offset: 0, complete: true };
+  }
+  if (rest === 'log/search') {
+    const q = (qp('q') ?? '').toLowerCase();
+    const hits = log.lines.flatMap((text, line) => {
+      if (!text.toLowerCase().includes(q)) return [];
+      const b = log.blocks.find((x) => x.lines[0] <= line && line < x.lines[1]);
+      return [{ line, stage: b?.stage ?? 0, block: b?.id ?? 0, col: text.toLowerCase().indexOf(q), excerpt: text }];
+    });
+    return { q, count: hits.length, hits, offset: 0, complete: true };
+  }
+  return null;
+}
+
 async function standIn(page: Page): Promise<World> {
-  const w: World = { failBuild: false, runFinished: false, calls: [], posts: [] };
+  const w: World = { failBuild: false, runFinished: false, calls: [], posts: [], logReads: [] };
   await page.route('**/api/v1/jenkins/**', async (route: Route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -130,8 +200,11 @@ async function standIn(page: Page): Promise<World> {
     }
     if (rest === 'build') return route.fulfill({ json: { queue_id: 9 } });
     if (rest.startsWith('queue/')) return route.fulfill({ json: { id: 9, task: 'x', blocked: false, stuck: false, in_queue_since: NOW, cancelled: false, build_number: 3 } });
-    if (rest === 'log') return route.fulfill({ json: { text: '+ make build\nstarted on ' + c.name + '\n', next_offset: 40, more: false, dropped_lines: 0, truncated: false } });
-    if (rest === 'stage-log') return route.fulfill({ json: { text: 'stage ' + qp('node') + ' on ' + c.name + '\n', dropped_lines: 0 } });
+    if (rest.startsWith('log/')) {
+      w.logReads.push(rest);
+      const v = logRoute(rest, qp, c);
+      if (v) return route.fulfill({ json: v });
+    }
     if (rest === 'diagnose') {
       return route.fulfill({ json: { job: qp('job'), number: Number(qp('number')), result: 'FAILURE', causes: [], remotes: [], parameters: [], stages: [], log: 'x', log_source: 'console', log_lines_dropped: 0, tests: [], redacted: 0 } });
     }
@@ -159,14 +232,14 @@ test('a matrix build: duplicate test cases and commits render, the nested failin
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-number', '7', { timeout: 20_000 });
   // The page title is CI; the controller is the connection switcher beside it.
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('CI');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('CI/CD');
   await expect(page.getByTestId('jk-controller')).toContainText('ci-dev');
-  // Two levels down: Matrix › OS=linux › Build has its own box, and the log landed on it.
+  // Two levels down: Matrix › OS=linux › Build has its own box, and it is picked.
   await expect(page.locator('[data-testid="jk-stage"][data-stage="Build"]')).toHaveCount(2);
   await expect(page.locator('[data-testid="jk-stage"][data-stage="Build"][aria-pressed="true"]')).toHaveAttribute('data-status', 'failed');
-  await expect(page.getByTestId('jk-log-stage')).toHaveText('This stage: OS=linux › Build');
-  await expect(page.getByTestId('jk-log-stage')).toHaveAttribute('title', 'Matrix › OS=linux › Build');
-  await expect(page.getByTestId('jk-log')).toContainText('stage 4 on ci-dev');
+  // The log landed on the first error: its failed block is open.
+  await expect(page.getByTestId('jk-loglist')).toContainText('ERROR: script returned exit code 2');
+  await expect(page.getByTestId('jk-loglist')).toContainText('Build step output on ci-dev');
   await shot(page, 'mock-matrix-stage');
   await page.getByRole('tab', { name: /Tests/ }).click();
   await expect(page.getByTestId('jk-tests').locator('.fail')).toHaveCount(2);
@@ -177,6 +250,89 @@ test('a matrix build: duplicate test cases and commits render, the nested failin
   await expect(page.getByTestId('jk-changes').locator('li')).toHaveCount(2);
   // Opening a build never asks Jenkins' Replay page (the dialog does).
   expect(w.calls.filter((c) => c.includes('replay/preview'))).toEqual([]);
+});
+
+test('the build log lands on the error, folds and finds; mode, folds, find and place survive a page switch and a reload', async ({ page }) => {
+  const w = await standIn(page);
+  // The job's repository is registered and open as an IDE project.
+  await page.route('**/api/v1/git/repos', (route) => route.fulfill({ json: [{ id: 'r-app', name: 'app', path: '/work/acme-app', remote_url: 'git@example.com:acme/app.git' }] }));
+  await page.route('**/api/v1/ide/projects', (route) => route.fulfill({ json: { projects: [{ id: 'p-app', name: 'app', primaryRoot: '/work/acme-app', folders: [], pinned: false, updatedAt: 1 }] } }));
+  await page.route('**/api/v1/fs/resolve', async (route) => {
+    const { candidates } = route.request().postDataJSON() as { candidates: string[] };
+    const ours = (c: string) => c.endsWith('src/cart.go');
+    return route.fulfill({ json: { results: candidates.map((c) => ({ candidate: c, exists: ours(c), is_dir: false, ...(ours(c) ? { path: '/work/acme-app/src/cart.go' } : {}) })) } });
+  });
+  await openPage(page, 'ci');
+  const list = page.getByTestId('jk-loglist');
+  // Scrolled as a person does (a script's scrollTop is not the person's place).
+  const wheel = async (dy: number): Promise<void> => {
+    await list.hover();
+    await page.mouse.wheel(0, dy);
+  };
+  // A failed build opens on its first error: the failed stage and block are open.
+  await expect(list).toContainText('ERROR: script returned exit code 2', { timeout: 20_000 });
+  // A file:line of the job's repo opens in the IDE; one that is not there stays text.
+  const fileLink = list.getByTestId('jk-log-file-link');
+  await expect(fileLink).toHaveCount(1);
+  await expect(fileLink).toHaveText('./src/cart.go:12:3');
+  expect(decodeURIComponent((await fileLink.getAttribute('href'))!)).toBe('#/ide?root=/work/acme-app&file=/work/acme-app/src/cart.go&line=12');
+  await expect(list).toContainText('vendor/other.go:3:1: not in the repo');
+  const checkout = page.locator('[data-testid="jk-log-stage-row"][data-stage="1"]');
+  const build = page.locator('[data-testid="jk-log-stage-row"][data-stage="2"]');
+  const checkoutBlock = page.locator('[data-testid="jk-log-block-row"][data-block="0"] button.hit-area');
+  await expect(build).toHaveAttribute('aria-expanded', 'true');
+  // A stage that succeeded is closed; open it and its block.
+  await expect(checkout).toHaveAttribute('aria-expanded', 'false');
+  await checkout.click();
+  await expect(checkoutBlock).toHaveAttribute('aria-expanded', 'false');
+  await checkoutBlock.click();
+  await wheel(-100_000);
+  await expect(list).toContainText('Checkout step output on ci-dev');
+  // Fold the failed stage: its lines go.
+  await build.click();
+  await expect(build).toHaveAttribute('aria-expanded', 'false');
+  await expect(list).not.toContainText('ERROR: script returned');
+  // Find runs in the daemon; its hit opens the folded stage and block again.
+  const find = page.getByTestId('jk-log-find');
+  await find.fill('build detail 39');
+  await expect(page.getByTestId('jk-log')).toContainText('1/1');
+  await expect(list).toContainText('Build detail 39');
+  await expect(build).toHaveAttribute('aria-expanded', 'true');
+  expect(w.logReads.filter((r) => r === 'log/search')).toHaveLength(1);
+  await shot(page, 'mock-log-find');
+  const expectKept = async (): Promise<void> => {
+    await expect(find).toHaveValue('build detail 39', { timeout: 20_000 });
+    await expect(page.getByTestId('jk-log')).toContainText('1/1');
+    // The place: the hit's line is still in view.
+    await expect(list).toContainText('Build detail 39');
+    await wheel(-100_000);
+    await expect(checkout).toHaveAttribute('aria-expanded', 'true');
+    await expect(checkoutBlock).toHaveAttribute('aria-expanded', 'true');
+    await expect(list).toContainText('Checkout step output on ci-dev');
+  };
+  // The kept state is written debounced: wait for it.
+  const stored = () => page.evaluate(() => localStorage.getItem('otto_ci_logview_v1') ?? '');
+  const written = async (was: string): Promise<void> => {
+    await expect.poll(stored).not.toBe(was);
+  };
+  await expect.poll(stored).toContain('"text":"build detail 39"');
+  // Another page and back, then a reload.
+  await openPage(page, 'home');
+  await openPage(page, 'ci');
+  await expectKept();
+  const was = await stored();
+  await wheel(100_000);
+  await expect(list).toContainText('Build detail 39');
+  await written(was);
+  await page.reload();
+  await expectKept();
+  // Raw is kept too.
+  await page.getByTestId('jk-log-raw').click();
+  await expect(page.getByTestId('jk-log-raw')).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(stored).toContain('"mode":"raw"');
+  await page.reload();
+  await expect(page.getByTestId('jk-log-raw')).toHaveAttribute('aria-pressed', 'true', { timeout: 20_000 });
+  await expect(list).toContainText('[Pipeline] { (Checkout)');
 });
 
 test('a branch name shows decoded and filters by its real name', async ({ page }) => {
@@ -201,11 +357,11 @@ test('Stage View only: plain stage boxes, no per-stage switch, and why', async (
   const boxes = page.getByTestId('jk-stage');
   await expect(boxes).toHaveCount(2);
   await expect(page.locator('button[data-testid="jk-stage"]')).toHaveCount(0);
-  await expect(page.getByTestId('jk-log-stage')).toHaveCount(0);
-  await expect(page.getByTestId('jk-log-whole-only')).toContainText('Pipeline Graph View');
+  // The log needs no stage log from Jenkins: its own stages fold.
+  await expect(page.locator('[data-testid="jk-log-stage-row"]')).toHaveCount(2);
   await shot(page, 'mock-stage-view-only');
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.getByTestId('jk-log-whole-only')).toBeVisible();
+  await expect(page.locator('[data-testid="jk-log-stage-row"]').first()).toBeVisible();
   await shot(page, 'mock-phone-stage-view-only');
 });
 
@@ -242,7 +398,7 @@ test('a job four levels deep keeps its row and Build after its build finishes', 
   await expect(build).toHaveAttribute('data-number', '1');
   // The first read said running; the next says it finished, so the tree is read again (two levels).
   await expect(build).toHaveAttribute('data-result', 'succeeded', { timeout: 15_000 });
-  await expect.poll(() => w.calls.filter((c) => c === 'GET /jenkins/controllers/c1/jobs').length, { timeout: 10_000 }).toBeGreaterThan(1);
+  await expect.poll(() => w.calls.filter((c) => c.startsWith('GET /jenkins/controllers/c1/jobs?')).length, { timeout: 10_000 }).toBeGreaterThan(1);
   await expect(page.getByTestId('jk-job-org/team/repo/main')).toBeVisible();
   await expect(page.getByTestId('jk-build-btn')).toBeVisible();
 });
@@ -262,7 +418,7 @@ test('saving in the Controllers dialog keeps the open build', async ({ page }) =
   // The dialog re-read the list; the console did not start over (one tree read).
   await expect.poll(() => w.calls.filter((c) => c === 'GET /jenkins/controllers').length).toBeGreaterThan(1);
   await page.waitForLoadState('networkidle');
-  expect(w.calls.filter((c) => c === 'GET /jenkins/controllers/c1/jobs')).toHaveLength(1);
+  expect(w.calls.filter((c) => c.startsWith('GET /jenkins/controllers/c1/jobs?'))).toHaveLength(1);
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('jk-job-team/legacy')).toHaveClass(/selected/);
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '2');
@@ -308,6 +464,9 @@ test('the CI page: the switcher names each connection’s provider, Add connecti
   await expect(page.getByRole('menuitemcheckbox', { name: /ci-dev/ })).toContainText('Jenkins');
   await shot(page, 'ci-switcher');
   await page.getByRole('menuitem', { name: 'Add connection…' }).click();
+  // Which provider first (Jenkins or Argo CD), then its form names it.
+  await expect(page.getByRole('button', { name: 'Argo CD' })).toBeVisible();
+  await page.getByRole('button', { name: 'Jenkins', exact: true }).click();
   const dlg = page.getByRole('dialog', { name: 'Add connection' });
   await expect(dlg.getByTestId('ci-provider')).toHaveText('Jenkins');
   await shot(page, 'ci-add-connection');
@@ -329,6 +488,7 @@ test('no connection yet: the CI empty state offers Add connection', async ({ pag
   await expect(page.getByText('No CI connection yet')).toBeVisible({ timeout: 20_000 });
   await shot(page, 'ci-empty');
   await page.getByRole('button', { name: 'Add connection' }).click();
+  await page.getByRole('button', { name: 'Jenkins', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'Add connection' }).getByTestId('ci-provider')).toHaveText('Jenkins');
 });
 

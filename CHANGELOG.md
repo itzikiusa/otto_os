@@ -5,6 +5,32 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.14
+
+- **CI/CD — the Jenkins console, redesigned** (the page is now called CI/CD).
+  - Jobs pane in groups: **Waiting for input**, Pinned, Recent and All jobs. Pins are saved per person, so a pinned job is pinned in every window and on the phone. The filter also finds jobs inside folders you have not opened.
+  - **Structured build log.** Stages and typed blocks (shell, HTTP, loops, JSON, Docker, tests, stack traces, input steps and more). A failed build opens on its first error. Find, Filter (errors, warnings, stage, kind, text), Raw mode, timestamps and Follow. Logs of 100 MB and more are read through a daemon cache and are never held whole in the page. In the desktop app, Download saves straight to Downloads. A `file:line` opens in the IDE when the job's repository is an open project.
+  - **Approvals.** A build paused on an input step shows a banner, a card in the log and a **Review approval…** action. The dialog shows what is being approved (version, branch and commit, stages passed) and the step's parameters. A production step asks for a typed confirmation. It works the same on the phone.
+  - **History** tab (success rate, median duration, the stage that fails most, filter and search) and **Find builds** across jobs and controllers by version, commit, branch or person.
+  - **Environments** tab: the version deployed to each environment, read from a deploy repository (branch template, path inside the repository, version key; per-job overrides). Compare two environments, see the source repository's release branches, and the live state from Argo CD.
+- **Argo CD.** Connections by token; the application list with sync and health filters; the application page (resource tree with Argo Rollouts, history, diff, events, logs, manifest); and actions that confirm first: sync, refresh, roll back, and Rollout promote, abort, retry, restart, pause. A production connection asks for the application name. Phone layouts included.
+- **GitHub Actions** joins the CI/CD page as a third provider. A connection uses one of your GitHub accounts (Settings ▸ Git accounts) and the repositories you pick.
+  - Workflows pane in groups: **Waiting for approval**, Pinned, Recent and All. The run page shows the **jobs graph** (laid out by `needs`, matrix jobs grouped, live while the run is in progress), the attempt picker, and tabs for Log, Summary (annotations), Artefacts, Changes and History.
+  - The log is the same structured view as Jenkins: job, steps and typed blocks, GitHub's groups folded, errors and warnings found for you. GitHub releases a job's log when that job ends, so a running job shows its steps live and its log appears by itself when it finishes.
+  - Run workflow (with the workflow's declared inputs), Re-run (all, failed or one job), Cancel, and **Review approval…** for runs waiting on a protected environment. Each confirms first.
+  - Agent tools: `gha_list_runs`, `gha_get_run`, `gha_run_outline` and `gha_action` (always asks for approval).
+- **Agent tools (MCP).** `jenkins_get_job`, `jenkins_build` (with a dry run), `jenkins_build_action`, `jenkins_wait_build`, `jenkins_build_outline`, `ci_environments`, `argocd_list_apps`, `argocd_get_app` and `argocd_action`. A call that acts as you always files an approval card unless an auto-approve rule covers it, also for tokens with a write grant. Rules can be narrowed with **Only when** and show **Includes production**.
+- **IDE.**
+  - Several debug sessions in one window: a session switcher, breakpoints routed to the session of their own project folder, Stop all, and sessions that re-attach after a reload.
+  - **Services** tab: every run configuration with its live state. Stop sends a graceful stop; a second press kills at once.
+  - **Go Optimization**: escape analysis with editor marks, struct layout with an Apply reorder draft, and CPU and heap profiles (benchmark or a running service) with a flame graph.
+  - Debug an npm script that runs `node <file>`.
+- **Settings ▸ Storage.** What Otto keeps on this Mac, by category, with a preview before any clean-up and optional automatic clean-up (off by default). The embedded ClickHouse console log is capped.
+- **The API client is app-wide.** Collections, environments and history show in every workspace; names that collide carry their workspace.
+- **Fixes.**
+  - Security Review set-up: a refused target shows its reason inline (it was a corner toast), the half-filled set-up survives a reload, and Launch no longer skips Confirm.
+  - Usage ▸ Remaining: a named Codex login's limits refresh again (the live check now uses that login's Keychain sign-in). A used-up weekly limit with credits left says **now using credits**, and a stale row says why.
+
 ### What's new in 0.7.13
 
 - **Security Review flow — authenticated testing of live targets** (`/security`).

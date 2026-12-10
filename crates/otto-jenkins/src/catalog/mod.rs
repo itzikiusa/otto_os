@@ -768,7 +768,7 @@ pub async fn ensure_for(
         .await
         .map_err(|e| e.to_string());
     let now = chrono::Utc::now().timestamp();
-    let meta = ensure(client, id, &ctl.name, &ctl.url, &root, refresh, now).await;
+    let meta = ensure(client, &ctl.id, &ctl.name, &ctl.url, &root, refresh, now).await;
     Ok((meta, root))
 }
 

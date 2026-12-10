@@ -9,6 +9,8 @@
   import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
   import type { JenkinsStage } from '../../../lib/api/types';
   import { durationText, stageAccessibleLabel, stageStatus, stageTooltip } from './jenkinsModel';
+  import { now } from '../../../lib/stores/now.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
 
   interface Props {
     stages: JenkinsStage[];
@@ -39,18 +41,21 @@
     if (selected) graph?.querySelector('.stage.sel')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   });
 
+  // Graph View gives a running stage no duration: count from its start.
+  const took = (s: JenkinsStage, live?: boolean) => durationText(live && !s.duration_ms && s.start_ms ? Math.max(0, now() - s.start_ms) : s.duration_ms);
+
   const ICON: Record<string, IconName> = { succeeded: 'check', failed: 'x', unstable: 'warning', waiting: 'pause', aborted: 'stop', queued: 'clock', skipped: 'minus' };
 </script>
 
 {#snippet face(s: JenkinsStage, st: ReturnType<typeof stageStatus>)}
   {#if st.live}<span class="spinner" style:--spinner-size="12px" aria-hidden="true"></span>{:else}<span class="st-icon"><Icon name={ICON[st.key] ?? 'dot'} size={12} /></span>{/if}
   <span class="st-name">{s.name}</span>
-  <span class="st-dur">{durationText(s.duration_ms)}</span>
+  <span class="st-dur">{took(s, st.live)}</span>
 {/snippet}
 
 {#snippet box(s: JenkinsStage, ancestors: readonly string[])}
   {@const st = stageStatus(s.status)}
-  {@const dur = durationText(s.duration_ms)}
+  {@const dur = took(s, st.live)}
   {@const label = stageAccessibleLabel(ancestors, s.name, st.label, dur)}
   {@const tip = stageTooltip(ancestors, s.name, st.label, dur)}
   {#if onselect}
@@ -81,7 +86,7 @@
   </div>
 {/snippet}
 
-<div class="graph" class:fade-start={fadeStart} class:fade-end={fadeEnd} role="group" aria-label="Stages" data-testid="jk-stages" bind:this={graph} onscroll={edges}>
+<div class="graph" class:phone={viewport.isPhone} class:fade-start={fadeStart} class:fade-end={fadeEnd} role="group" aria-label="Stages" data-testid="jk-stages" bind:this={graph} onscroll={edges}>
   {#each stages as s, i (s.id)}
     {#if i > 0}<span class="link" aria-hidden="true"></span>{/if}
     <div class="col">
@@ -99,6 +104,19 @@
     overflow-x: auto;
     padding: 8px 16px 10px;
     scrollbar-width: thin;
+  }
+  /* On a desktop the stages wrap onto more rows: nothing hides sideways. A
+     phone keeps one row that scrolls (design §3), with the edge fades. */
+  .graph:not(.phone) {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  /* Wrapped, a connector would dangle at a row's end. */
+  .graph:not(.phone) .link {
+    display: none;
+  }
+  .graph.phone .stage {
+    min-height: 44px;
   }
   /* Edge fades (the shared Tabs strip's): a stage hides past this edge. */
   .graph.fade-end {

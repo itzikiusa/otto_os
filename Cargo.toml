@@ -54,6 +54,9 @@ members = [
     "crates/otto-containers",
     "crates/otto-media",
     "crates/otto-jenkins",
+    "crates/otto-argocd",
+    "crates/otto-gha",
+    "crates/otto-storage",
 ]
 # Custom plugins are out-of-process sidecars installed at RUNTIME under
 # ~/otto-plugins (not workspace members, not compiled into the app). See
@@ -120,6 +123,9 @@ otto-security = { path = "crates/otto-security" }
 otto-simulators = { path = "crates/otto-simulators" }
 otto-media = { path = "crates/otto-media" }
 otto-jenkins = { path = "crates/otto-jenkins" }
+otto-argocd = { path = "crates/otto-argocd" }
+otto-gha = { path = "crates/otto-gha" }
+otto-storage = { path = "crates/otto-storage" }
 
 # Tree-sitter repo map (otto-context). A coherent grammar set pinned to one
 # tree-sitter ABI; `ignore` walks the repo honoring .gitignore.
@@ -262,6 +268,10 @@ opt-level = 1
 opt-level = 1
 [profile.release.package.regex-automata]
 opt-level = 1
+# The Jenkins log parser runs over whole consoles (100 MB: 3.6 s at -O0,
+# 0.53 s at -O2; -Os 2.0 s).
+[profile.release.package.otto-jenkins]
+opt-level = 2
 
 # Dedicated release-distribution profile for shipped binaries (.github/workflows/release.yml).
 # Keeps local `deploy.sh` (`--release`) fast while shrinking shipped binary/DMG
@@ -309,6 +319,8 @@ opt-level = 2
 [profile.dist.package.libz-sys]
 opt-level = 2
 [profile.dist.package.flate2]
+opt-level = 2
+[profile.dist.package.otto-jenkins]
 opt-level = 2
 
 # Vendored vt100 fork (upstream 0.18.1): reflow-on-resize, full-width

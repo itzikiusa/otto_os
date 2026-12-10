@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
+use tokio::sync::watch;
 
 use super::runner_cmd::resolve_program_in_env;
 use super::shell_env::collect_safe_non_root_base_env;
@@ -28,27 +29,39 @@ impl Drop for ChildProcessGroupGuard {
     }
 }
 
-pub(super) async fn kill_child_process_group(
+/// How long Stop lets a program shut down on SIGTERM (a Go service can take ~15 s to
+/// drain) before its process group is killed. Stop again kills at once.
+pub(super) const STOP_GRACE: Duration = Duration::from_secs(30);
+
+/// Stop a running step: SIGTERM its process group, then SIGKILL the group once the
+/// program exits, `grace` passes or another Stop arrives (`kill_now` skips the
+/// SIGTERM). A remote run's `ssh` is killed at once; its EOF watcher ends the program.
+pub(super) async fn stop_child_process_group(
     child: &mut tokio::process::Child,
     pid: Option<u32>,
     is_local: bool,
+    kill_now: impl Fn() -> bool,
+    stop_rx: &mut watch::Receiver<bool>,
+    grace: Duration,
 ) {
     #[cfg(unix)]
     if is_local {
         if let Some(p) = pid {
-            crate::lsp_host::pool_spawn::term_process_group_sync(p);
-            if tokio::time::timeout(Duration::from_millis(150), child.wait())
-                .await
-                .is_ok()
-            {
-                crate::lsp_host::pool_spawn::kill_process_group_sync(p);
-                return;
+            if !kill_now() {
+                crate::lsp_host::pool_spawn::term_process_group_sync(p);
+                tokio::select! {
+                    _ = child.wait() => {}
+                    _ = stop_rx.changed() => {}
+                    _ = tokio::time::sleep(grace) => {}
+                }
             }
             crate::lsp_host::pool_spawn::kill_process_group_sync(p);
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            return;
         }
     }
     #[cfg(not(unix))]
-    let _ = (pid, is_local);
+    let _ = (pid, is_local, kill_now, stop_rx, grace);
 
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_millis(120), child.wait()).await;

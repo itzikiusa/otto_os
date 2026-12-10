@@ -23,7 +23,7 @@ pub(super) use super::session_entry::{
 };
 pub use super::session_inline::compute_inline_values;
 pub(super) use super::session_inline::mark_resumed;
-use super::session_inline::{build_session_title, shutdown_entry, stop_entry};
+use super::session_inline::{build_session_title, kill_entry, shutdown_entry, stop_entry};
 use super::session_inspect::{
     select_frame_and_refresh, sync_all_breakpoints, sync_breakpoints_everywhere,
 };
@@ -43,6 +43,8 @@ use crate::types::{
 pub(crate) const MAX_DEBUG_OUTPUT: usize = 400;
 pub(crate) const MAX_DEBUG_OUTPUT_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_TERMINATED_DEBUG_SESSIONS: usize = 4;
+/// Debug sessions one person may have live (starting, running or paused) at once.
+pub(crate) const MAX_LIVE_DEBUG_SESSIONS: usize = 8;
 
 /// Optional host/environment context passed when starting a debug session.
 #[derive(Clone, Default)]
@@ -434,6 +436,21 @@ impl DapManager {
         matches.into_iter().next().map(|(_, snap)| snap)
     }
 
+    /// Refuse a start while `owner` already has [`MAX_LIVE_DEBUG_SESSIONS`] live sessions.
+    fn ensure_capacity(&self, owner: &str) -> Result<()> {
+        let live = self
+            .sessions
+            .iter()
+            .filter(|e| e.value().owner_user_id == owner && !e.value().is_terminal())
+            .count();
+        if live >= MAX_LIVE_DEBUG_SESSIONS {
+            return Err(Error::Conflict(format!(
+                "{MAX_LIVE_DEBUG_SESSIONS} debug sessions are already running: stop one to start another"
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn get_entry(&self, id: &str) -> Result<Arc<SessionEntry>> {
         self.sessions
             .get(id)
@@ -493,6 +510,8 @@ impl DapManager {
         let meta = (id.clone(), title, language, adapter);
         let entry = SessionEntry::new(seq, meta, initial_output, req.clone(), ctx);
         self.sessions.insert(id, entry.clone());
+        let _ = entry.peers.set(Arc::downgrade(&self.sessions));
+        entry.resync_peers();
         evict_terminated_sessions(&self.sessions);
         entry
     }
@@ -530,6 +549,7 @@ impl DapManager {
         mut req: IdeStartDebugReq,
         mut ctx: DapStartContext,
     ) -> Result<IdeDebugSessionSnapshot> {
+        self.ensure_capacity(&ctx.owner_user_id)?;
         Self::prepare_start_inputs(&mut req, &mut ctx);
         let resolved = otto_telemetry::context::measure_result(
             "ide.dap.resolve_adapter",
@@ -567,6 +587,7 @@ impl DapManager {
         IdeDebugSessionSnapshot,
         broadcast::Receiver<IdeDebugSessionSnapshot>,
     )> {
+        self.ensure_capacity(&ctx.owner_user_id)?;
         Self::prepare_start_inputs(&mut req, &mut ctx);
         let (language, provisional_adapter) =
             preflight_debug_request(&self.data_dir, &req, &ctx, Some(&self.environments))?;
@@ -695,6 +716,7 @@ impl DapManager {
     {
         let adapter_str = adapter_name.into();
         let ctx = DapStartContext::new().with_caller_is_root(caller_is_root);
+        self.ensure_capacity(&ctx.owner_user_id)?;
         let lang = req.language.clone();
         let entry = self.register_entry(&mut req, ctx, lang, adapter_str.clone(), Vec::new());
 
@@ -767,6 +789,11 @@ impl DapManager {
                 evict_terminated_sessions(&self.sessions);
                 return Ok(entry.read_snapshot());
             }
+            IdeDebugAction::Kill => {
+                kill_entry(&entry).await;
+                evict_terminated_sessions(&self.sessions);
+                return Ok(entry.read_snapshot());
+            }
             IdeDebugAction::Restart => return self.restart_entry(&entry).await,
             IdeDebugAction::SkipStep => {
                 if !skip_step(&self.sessions, &entry).await {
@@ -830,6 +857,7 @@ impl DapManager {
             IdeDebugAction::SelectFrame
             | IdeDebugAction::Restart
             | IdeDebugAction::Stop
+            | IdeDebugAction::Kill
             | IdeDebugAction::SkipStep
             | IdeDebugAction::HotSwap => {}
         }
@@ -900,3 +928,7 @@ mod round5_tests;
 #[cfg(test)]
 #[path = "session_round6_tests.rs"]
 mod round6_tests;
+
+#[cfg(test)]
+#[path = "session_multi_tests.rs"]
+mod multi_tests;

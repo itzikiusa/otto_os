@@ -1,0 +1,756 @@
+//! The History tab, Find builds and the "search all jobs" fill (design
+//! `otto-ci-redesign` §3, §7, §10) over the build-facts cache (`facts.rs`).
+//! All `ci:View`: nothing here writes to Jenkins.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::{Json, Router};
+use chrono::Utc;
+use futures_util::{stream, StreamExt};
+use otto_core::{Error, Id, Result};
+use otto_state::convert::{dberr, fmt};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::controllers::{self, JenkinsController};
+use crate::facts::{self, BuildFacts, VersionPattern, PAGE, PARALLEL};
+use crate::http::ApiResult;
+use crate::jobs::{self, JobKind, JobNode};
+use crate::JenkinsCtx;
+
+pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
+    Router::new()
+        .route("/jenkins/controllers/{id}/history", get(history))
+        .route("/jenkins/search", get(search))
+        .route(
+            "/jenkins/controllers/{id}/facts/fill",
+            get(fill_state).post(start_fill).delete(cancel_fill),
+        )
+}
+
+/// `result` filter: Jenkins' result in lower case, or `running`.
+fn result_matches(f: &BuildFacts, want: Option<&str>) -> bool {
+    match want.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") => true,
+        Some("running") => f.building,
+        Some(w) => f
+            .result
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(w)),
+    }
+}
+
+/// Which fields of a build a search text matches (empty: none). `q` is
+/// matched case-insensitively as a substring; a commit by prefix (4+ hex
+/// characters); an image tag `<version>-<number>-<sha>` matches that build.
+pub fn matches(f: &BuildFacts, q: &str) -> Vec<&'static str> {
+    let ql = q.trim().to_lowercase();
+    if ql.is_empty() {
+        return Vec::new();
+    }
+    let has = |s: Option<&str>| s.is_some_and(|s| s.to_lowercase().contains(&ql));
+    let mut out = Vec::new();
+    let tag = image_tag(&ql);
+    if has(f.version.as_deref())
+        || tag
+            .as_ref()
+            .is_some_and(|(v, n)| f.version.as_deref() == Some(v) && *n == f.number)
+    {
+        out.push("version");
+    }
+    if has(f.branch.as_deref()) {
+        out.push("branch");
+    }
+    if ql.len() >= 4
+        && ql.bytes().all(|b| b.is_ascii_hexdigit())
+        && f.commit
+            .as_deref()
+            .is_some_and(|c| c.to_lowercase().starts_with(&ql))
+    {
+        out.push("commit");
+    }
+    if f.parameters
+        .iter()
+        .any(|p| !p.secret && p.value.as_ref().is_some_and(|v| has(Some(&value_text(v)))))
+    {
+        out.push("parameter");
+    }
+    if has(f.started_by.as_deref()) {
+        out.push("person");
+    }
+    if has(Some(&f.display_name)) {
+        out.push("name");
+    }
+    out
+}
+
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// `1.02.03-12-abc1234` → `("1.02.03", 12)`.
+fn image_tag(q: &str) -> Option<(String, u64)> {
+    let mut parts = q.trim_start_matches('v').rsplitn(3, '-');
+    let (sha, number, version) = (parts.next()?, parts.next()?, parts.next()?);
+    let ok = sha.len() >= 6
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        && version.contains('.')
+        && version.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    if !ok {
+        return None;
+    }
+    Some((version.to_string(), number.parse().ok()?))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FailingStage {
+    pub name: String,
+    pub failures: usize,
+    pub of_failures: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DurationBar {
+    pub number: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    pub duration_ms: i64,
+}
+
+/// The summary strip (`JenkinsHistorySummary`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Summary {
+    pub builds: usize,
+    pub finished: usize,
+    pub succeeded: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub success_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_duration_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failing_stage: Option<FailingStage>,
+    pub durations: Vec<DurationBar>,
+}
+
+fn failed(f: &BuildFacts) -> bool {
+    matches!(f.result.as_deref(), Some("FAILURE" | "UNSTABLE"))
+}
+
+/// The strip over the newest [`PAGE`] of `rows` (newest first).
+pub fn summary(rows: &[BuildFacts]) -> Summary {
+    let window = &rows[..rows.len().min(PAGE)];
+    let finished: Vec<&BuildFacts> = window.iter().filter(|f| !f.building).collect();
+    let succeeded = finished
+        .iter()
+        .filter(|f| f.result.as_deref() == Some("SUCCESS"))
+        .count();
+    let mut times: Vec<i64> = finished.iter().map(|f| f.duration_ms).collect();
+    times.sort_unstable();
+    let median =
+        (!times.is_empty()).then(|| (times[(times.len() - 1) / 2] + times[times.len() / 2]) / 2);
+    let fails: Vec<&BuildFacts> = window.iter().filter(|f| failed(f)).collect();
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for f in &fails {
+        let ticks = f.stages.as_deref().unwrap_or_default();
+        let tick = ticks
+            .iter()
+            // Graph View says "failure", Stage View "failed".
+            .find(|t| matches!(t.status.as_str(), "failed" | "failure"))
+            .or_else(|| ticks.iter().find(|t| t.status == "unstable"));
+        if let Some(t) = tick {
+            match counts.iter_mut().find(|(n, _)| *n == t.name) {
+                Some((_, c)) => *c += 1,
+                None => counts.push((t.name.clone(), 1)),
+            }
+        }
+    }
+    // The most failures; on a tie the one that failed most recently (first seen).
+    let mut best: Option<(String, usize)> = None;
+    for (name, c) in counts {
+        if best.as_ref().is_none_or(|(_, b)| c > *b) {
+            best = Some((name, c));
+        }
+    }
+    Summary {
+        builds: window.len(),
+        finished: finished.len(),
+        succeeded,
+        success_rate: (!finished.is_empty()).then(|| succeeded as f64 / finished.len() as f64),
+        median_duration_ms: median,
+        failing_stage: best.map(|(name, failures)| FailingStage {
+            name,
+            failures,
+            of_failures: fails.len(),
+        }),
+        durations: window
+            .iter()
+            .rev()
+            .map(|f| DurationBar {
+                number: f.number,
+                result: f.result.clone(),
+                duration_ms: f.duration_ms,
+            })
+            .collect(),
+    }
+}
+
+#[derive(Deserialize)]
+struct HistoryQ {
+    job: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    result: Option<String>,
+    q: Option<String>,
+    refresh: Option<bool>,
+    stages: Option<bool>,
+}
+
+/// `GET …/history` (`JenkinsHistory`).
+#[derive(Debug, Serialize)]
+pub struct History {
+    pub rows: Vec<BuildFacts>,
+    pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    pub more_in_jenkins: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refreshed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_error: Option<String>,
+    pub summary: Summary,
+}
+
+/// GET …/history?job=&offset=&limit=&result=&q=&refresh=&stages= — one
+/// job's builds from the cache, refreshed first at `offset=0`; a Jenkins that
+/// fails to answer leaves the cached answer with `refresh_error`.
+async fn history(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<HistoryQ>,
+) -> ApiResult<Json<History>> {
+    let ctl = controllers::get(&ctx.pool(), &id).await?;
+    let pool = ctx.pool();
+    let pattern = VersionPattern::new(ctl.version_pattern.as_deref())?;
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(PAGE).clamp(1, 100);
+    let text = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let unfiltered = text.is_none() && q.result.as_deref().is_none_or(str::is_empty);
+    let client = controllers::client_for(ctx.as_ref(), &ctl)
+        .await
+        .map_err(Error::from);
+    let mut refresh_error = None;
+    let mut refreshed_at = None;
+    let mut rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
+    if let Ok(c) = &client {
+        if offset == 0 {
+            match facts::refresh(
+                &pool,
+                c,
+                &ctl.id,
+                &pattern,
+                &q.job,
+                None,
+                q.refresh == Some(true),
+            )
+            .await
+            {
+                Ok(r) if r.asked => refreshed_at = Some(fmt(Utc::now())),
+                Ok(_) => {}
+                Err(e) => refresh_error = Some(e.to_string()),
+            }
+            rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
+        }
+        if unfiltered
+            && refresh_error.is_none()
+            && offset + limit > rows.len()
+            && facts::more_in_jenkins(&pool, &ctl.id, &q.job).await?
+        {
+            if let Err(e) = facts::fetch_older(
+                &pool,
+                c,
+                &ctl.id,
+                &pattern,
+                &q.job,
+                rows.len(),
+                offset + limit - rows.len(),
+            )
+            .await
+            {
+                refresh_error = Some(e.to_string());
+            }
+            rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
+        }
+    } else if let Err(e) = &client {
+        refresh_error = Some(e.to_string());
+    }
+    if q.stages == Some(true) {
+        if let Ok(c) = &client {
+            // The page's rows and the failed builds the summary looks at.
+            let (page_numbers, window_fails): (Vec<u64>, Vec<u64>) = {
+                let page: Vec<u64> = rows
+                    .iter()
+                    .filter(|f| {
+                        result_matches(f, q.result.as_deref())
+                            && text.is_none_or(|t| !matches(f, t).is_empty())
+                    })
+                    .skip(offset)
+                    .take(limit)
+                    .map(|f| f.number)
+                    .collect();
+                let fails = rows
+                    .iter()
+                    .take(PAGE)
+                    .filter(|f| failed(f))
+                    .map(|f| f.number)
+                    .collect();
+                (page, fails)
+            };
+            let mut wanted: Vec<&mut BuildFacts> = rows
+                .iter_mut()
+                .filter(|f| page_numbers.contains(&f.number) || window_fails.contains(&f.number))
+                .collect();
+            facts::fill_ticks(&pool, c, &mut wanted).await?;
+        }
+    }
+    let summary = summary(&rows);
+    let more_in_jenkins = facts::more_in_jenkins(&pool, &ctl.id, &q.job).await?;
+    let hits: Vec<BuildFacts> = rows
+        .into_iter()
+        .filter(|f| {
+            result_matches(f, q.result.as_deref()) && text.is_none_or(|t| !matches(f, t).is_empty())
+        })
+        .collect();
+    let total = hits.len();
+    let page: Vec<BuildFacts> = hits.into_iter().skip(offset).take(limit).collect();
+    let next = offset + page.len();
+    Ok(Json(History {
+        rows: page,
+        total,
+        next_offset: (next < total).then_some(next),
+        more_in_jenkins,
+        refreshed_at,
+        refresh_error,
+        summary,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SearchQ {
+    q: Option<String>,
+    controller: Option<String>,
+    result: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+/// One Find-builds hit (`JenkinsBuildHit`).
+#[derive(Debug, Serialize)]
+pub struct BuildHit {
+    #[serde(flatten)]
+    pub facts: BuildFacts,
+    pub controller_name: String,
+    pub matched: Vec<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BuildSearch {
+    pub rows: Vec<BuildHit>,
+    pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    pub jobs_searched: usize,
+}
+
+/// GET /jenkins/search?q=&controller=&result=&offset=&limit= — builds across
+/// jobs from the cache only (no request to Jenkins), newest first.
+async fn search(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Query(q): Query<SearchQ>,
+) -> ApiResult<Json<BuildSearch>> {
+    let text =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Invalid("Send q, the text to search for.".into()))?;
+    let pool = ctx.pool();
+    let scope = match q.controller.as_deref().filter(|c| !c.is_empty()) {
+        Some(c) => Some(controllers::get(&pool, &c.to_string()).await?.id),
+        None => None,
+    };
+    let ql = text.to_lowercase();
+    let tag = image_tag(&ql);
+    // A coarse pre-filter in SQLite; `matches` decides.
+    let rows = sqlx::query(
+        "SELECT f.controller_id, f.job, f.number, f.result, f.building, f.timestamp, f.duration_ms, f.display_name, \
+         f.description, f.version, f.branch, f.commit_sha, f.parameters, f.started_by, f.stages, c.name AS controller_name \
+         FROM jenkins_build_facts f JOIN jenkins_controllers c ON c.id = f.controller_id \
+         WHERE (?1 IS NULL OR f.controller_id = ?1) AND (instr(lower(coalesce(f.version, '') || char(10) || \
+         coalesce(f.branch, '') || char(10) || coalesce(f.commit_sha, '') || char(10) || f.parameters || char(10) || \
+         coalesce(f.started_by, '') || char(10) || f.display_name), ?2) > 0 OR (f.version = ?3 AND f.number = ?4)) \
+         ORDER BY f.timestamp DESC, f.number DESC",
+    )
+    .bind(&scope)
+    .bind(&ql)
+    .bind(tag.as_ref().map(|(v, _)| v.clone()))
+    .bind(tag.as_ref().map(|(_, n)| *n as i64))
+    .fetch_all(&pool)
+    .await
+    .map_err(dberr("search jenkins build facts"))?;
+    use sqlx::Row;
+    let hits: Vec<BuildHit> = rows
+        .iter()
+        .filter_map(|r| {
+            let f = facts::from_row(r);
+            let matched = matches(&f, text);
+            (!matched.is_empty() && result_matches(&f, q.result.as_deref())).then(|| BuildHit {
+                controller_name: r.get("controller_name"),
+                facts: f,
+                matched,
+            })
+        })
+        .collect();
+    let jobs_searched: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT controller_id, job FROM jenkins_build_facts WHERE ?1 IS NULL OR controller_id = ?1)",
+    )
+    .bind(&scope)
+    .fetch_one(&pool)
+    .await
+    .map_err(dberr("count jenkins jobs"))?;
+    let total = hits.len();
+    let offset = q.offset.unwrap_or(0).min(total);
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let page: Vec<BuildHit> = hits.into_iter().skip(offset).take(limit).collect();
+    let next = offset + page.len();
+    Ok(Json(BuildSearch {
+        rows: page,
+        total,
+        next_offset: (next < total).then_some(next),
+        jobs_searched: jobs_searched as usize,
+    }))
+}
+
+/// The "search all jobs" fill of one controller (`JenkinsFillState`).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FillState {
+    /// `idle`, `running`, `done`, `cancelled`, `failed`.
+    pub state: &'static str,
+    pub jobs_total: usize,
+    pub jobs_done: usize,
+    pub builds_added: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+type Fill = (Arc<Mutex<FillState>>, Arc<AtomicBool>);
+static FILLS: LazyLock<Mutex<HashMap<Id, Fill>>> = LazyLock::new(Mutex::default);
+
+fn fill_of(id: &Id) -> Option<Fill> {
+    FILLS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .cloned()
+}
+
+fn snapshot(f: Option<Fill>) -> FillState {
+    f.map(|(s, _)| s.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        .unwrap_or(FillState {
+            state: "idle",
+            ..FillState::default()
+        })
+}
+
+/// Jobs that hold builds, depth-first, with their newest build number.
+fn buildable(nodes: Vec<JobNode>, out: &mut Vec<(String, Option<u64>, bool)>) {
+    for n in nodes {
+        if matches!(
+            n.kind,
+            JobKind::Pipeline | JobKind::Freestyle | JobKind::Other
+        ) {
+            let last = n.last_build.as_ref();
+            out.push((
+                n.full_name,
+                last.map(|b| b.number),
+                last.is_some_and(|b| b.building),
+            ));
+        }
+        if let Some(kids) = n.children {
+            buildable(kids, out);
+        }
+    }
+}
+
+/// Fill the cache for every job of the controller, [`PARALLEL`] jobs at a
+/// time; a job whose newest build is cached and finished costs nothing.
+pub async fn run_fill(
+    ctx: Arc<dyn JenkinsCtx>,
+    ctl: JenkinsController,
+    state: Arc<Mutex<FillState>>,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
+    let pool = ctx.pool();
+    let pattern = VersionPattern::new(ctl.version_pattern.as_deref())?;
+    let c = controllers::client_for(ctx.as_ref(), &ctl)
+        .await
+        .map_err(Error::from)?;
+    let tree = jobs::job_tree(&c, None, 4).await.map_err(Error::from)?;
+    let mut all = Vec::new();
+    buildable(tree, &mut all);
+    state.lock().unwrap_or_else(|p| p.into_inner()).jobs_total = all.len();
+    let (pool, c, pattern, id, stop) = (&pool, &c, &pattern, &ctl.id, &*stop);
+    let mut runs = stream::iter(all)
+        .map(|(job, newest, building)| async move {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(0);
+            }
+            let cached = facts::newest(pool, id, &job).await?;
+            let up_to_date = newest.is_none()
+                || (!building && cached.is_some_and(|f| Some(f.number) == newest && !f.building));
+            if up_to_date {
+                return Ok(0);
+            }
+            facts::refresh(pool, c, id, pattern, &job, Some(newest), false)
+                .await
+                .map(|r| r.builds)
+        })
+        .buffer_unordered(PARALLEL);
+    while let Some(r) = runs.next().await {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
+        s.jobs_done += 1;
+        match r {
+            Ok(n) => s.builds_added += n,
+            Err(e) => s.error = Some(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
+/// POST …/facts/fill → 202 — start the fill, or answer the running one.
+async fn start_fill(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+) -> ApiResult<(StatusCode, Json<FillState>)> {
+    let ctl = controllers::get(&ctx.pool(), &id).await?;
+    let fill = {
+        let mut fills = FILLS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(f) = fills
+            .get(&ctl.id)
+            .filter(|(s, _)| s.lock().unwrap_or_else(|p| p.into_inner()).state == "running")
+        {
+            return Ok((StatusCode::ACCEPTED, Json(snapshot(Some(f.clone())))));
+        }
+        let f: Fill = (
+            Arc::new(Mutex::new(FillState {
+                state: "running",
+                started_at: Some(fmt(Utc::now())),
+                ..FillState::default()
+            })),
+            Arc::new(AtomicBool::new(false)),
+        );
+        fills.insert(ctl.id.clone(), f.clone());
+        f
+    };
+    let (state, stop) = fill.clone();
+    tokio::spawn(async move {
+        let r = run_fill(ctx, ctl, state.clone(), stop.clone()).await;
+        let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
+        s.finished_at = Some(fmt(Utc::now()));
+        s.state = match r {
+            _ if stop.load(Ordering::Relaxed) => "cancelled",
+            Ok(()) => "done",
+            Err(e) => {
+                s.error = Some(e.to_string());
+                "failed"
+            }
+        };
+    });
+    Ok((StatusCode::ACCEPTED, Json(snapshot(Some(fill)))))
+}
+
+/// GET …/facts/fill — the progress line.
+async fn fill_state(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<FillState>> {
+    let ctl = controllers::get(&ctx.pool(), &id).await?;
+    Ok(Json(snapshot(fill_of(&ctl.id))))
+}
+
+/// DELETE …/facts/fill — cancel; what it cached stays.
+async fn cancel_fill(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<FillState>> {
+    let ctl = controllers::get(&ctx.pool(), &id).await?;
+    let fill = fill_of(&ctl.id);
+    if let Some((s, stop)) = &fill {
+        let mut s = s.lock().unwrap_or_else(|p| p.into_inner());
+        if s.state == "running" {
+            stop.store(true, Ordering::Relaxed);
+            s.state = "cancelled";
+        }
+    }
+    Ok(Json(snapshot(fill)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builds::BuildParam;
+    use crate::facts::StageTick;
+    use serde_json::json;
+
+    fn build(number: u64, result: Option<&str>, duration_ms: i64) -> BuildFacts {
+        BuildFacts {
+            controller_id: "c1".into(),
+            job: "shop/api".into(),
+            number,
+            result: result.map(str::to_string),
+            building: result.is_none(),
+            timestamp: number as i64,
+            duration_ms,
+            display_name: format!("#{number} - release/1.02.03 [abc{number:04}]"),
+            description: None,
+            version: Some("1.02.03".into()),
+            branch: Some("origin/release/1.02.03".into()),
+            commit: Some(format!("abc{number:04}ff")),
+            parameters: vec![
+                BuildParam {
+                    name: "TARGET".into(),
+                    value: Some(json!("staging-eu")),
+                    secret: false,
+                },
+                BuildParam {
+                    name: "PASS".into(),
+                    value: None,
+                    secret: true,
+                },
+            ],
+            started_by: Some("A. Person".into()),
+            stages: None,
+        }
+    }
+
+    #[test]
+    fn a_search_names_the_fields_it_matched() {
+        let f = build(12, Some("SUCCESS"), 1);
+        assert_eq!(matches(&f, "1.02.03"), ["version", "branch", "name"]);
+        assert_eq!(matches(&f, "STAGING"), ["parameter"]);
+        assert_eq!(matches(&f, "a. per"), ["person"]);
+        assert_eq!(matches(&f, "abc0012"), ["commit", "name"]);
+        assert_eq!(
+            matches(&f, "c0012ff"),
+            Vec::<&str>::new(),
+            "a commit matches by prefix"
+        );
+        assert_eq!(
+            matches(&f, "abc"),
+            ["name"],
+            "under 4 characters is not a commit"
+        );
+        assert!(
+            matches(&f, "PASS").is_empty(),
+            "a parameter's name is not its value"
+        );
+        assert!(matches(&f, "  ").is_empty());
+        // An image tag finds exactly its build.
+        assert_eq!(matches(&f, "1.02.03-12-abc0012"), ["version"]);
+        assert!(matches(&build(13, Some("SUCCESS"), 1), "1.02.03-12-abc0012").is_empty());
+    }
+
+    #[test]
+    fn image_tags_split_into_version_and_number() {
+        assert_eq!(
+            image_tag("1.02.03-12-abc1234"),
+            Some(("1.02.03".into(), 12))
+        );
+        assert_eq!(image_tag("v4.1.2-217-5e0c9ab"), Some(("4.1.2".into(), 217)));
+        assert_eq!(image_tag("1.02.03"), None);
+        assert_eq!(image_tag("feature-12-abc1234"), None);
+        assert_eq!(image_tag("1.2-x-abc1234"), None);
+        assert_eq!(image_tag("1.2-3-xyz"), None);
+    }
+
+    #[test]
+    fn results_filter_by_word_or_running() {
+        let ok = build(1, Some("SUCCESS"), 1);
+        let run = build(2, None, 1);
+        assert!(result_matches(&ok, Some("success")) && !result_matches(&ok, Some("failure")));
+        assert!(result_matches(&run, Some("running")) && !result_matches(&ok, Some("running")));
+        assert!(result_matches(&run, None) && result_matches(&run, Some("")));
+    }
+
+    #[test]
+    fn the_summary_counts_finished_builds_and_the_stage_that_fails_most() {
+        let tick = |name: &str, status: &str| StageTick {
+            name: name.into(),
+            status: status.into(),
+            duration_ms: 1,
+        };
+        let mut rows = vec![
+            build(6, None, 999_999),
+            build(5, Some("FAILURE"), 40),
+            build(4, Some("SUCCESS"), 10),
+            build(3, Some("FAILURE"), 30),
+            build(2, Some("UNSTABLE"), 20),
+            build(1, Some("ABORTED"), 50),
+        ];
+        rows[1].stages = Some(vec![tick("Build", "success"), tick("Test", "failure")]);
+        rows[3].stages = Some(vec![tick("Build", "failed"), tick("Test", "skipped")]);
+        rows[4].stages = Some(vec![tick("Build", "success"), tick("Test", "unstable")]);
+        let s = summary(&rows);
+        assert_eq!((s.builds, s.finished, s.succeeded), (6, 5, 1));
+        assert_eq!(s.success_rate, Some(0.2));
+        assert_eq!(
+            s.median_duration_ms,
+            Some(30),
+            "running builds are left out"
+        );
+        assert_eq!(
+            s.failing_stage,
+            Some(FailingStage {
+                name: "Test".into(),
+                failures: 2,
+                of_failures: 3
+            })
+        );
+        assert_eq!(
+            s.durations.first().map(|d| d.number),
+            Some(1),
+            "oldest first"
+        );
+        assert_eq!(s.durations.last().map(|d| d.number), Some(6));
+        // Even count: the mean of the two middle ones; nothing finished: no rate.
+        assert_eq!(summary(&rows[2..]).median_duration_ms, Some(25));
+        let none = summary(&rows[..1]);
+        assert_eq!(
+            (
+                none.success_rate,
+                none.median_duration_ms,
+                none.failing_stage
+            ),
+            (None, None, None)
+        );
+        // Only the newest PAGE builds count.
+        let many: Vec<BuildFacts> = (1..=40)
+            .rev()
+            .map(|n| build(n, Some("SUCCESS"), n as i64))
+            .collect();
+        assert_eq!(summary(&many).builds, PAGE);
+    }
+}

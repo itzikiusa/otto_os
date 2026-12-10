@@ -26,6 +26,9 @@ function component(path: string, state: Record<string, any>) {
     );
   }).map(node => node.getText(file)).join('\n');
   const context: Record<string, any> = { exports: {}, plural, pluralNoun, toastError: (message: string, cause: unknown) => { state.toasts?.error(message, cause); }, Error, DOMException, AbortController, onDestroy: (callback: () => void) => lifecycle.push(callback), destroy: () => { for (const callback of lifecycle) callback(); }, ws: { currentId: 'workspace-A' }, lsGet: () => null, lsSet: () => {}, LS_FORMAT: 'fmt', LS_DIR: 'dir', mappingProblem: null, canMap: false, preview: null, keyedEngine: false, onConflict: 'fail', $state: { snapshot: (v: unknown) => structuredClone(v) }, ...state };
+  // The API dialogs name the API client's home workspace; here it follows
+  // `ws.currentId`, so a switch mid-save stands for the home moving.
+  if (context.apiClient) context.apiClient.wsId ??= () => context.ws.currentId;
   runInNewContext(ts.transpileModule(functions, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, context);
   return context;
 }

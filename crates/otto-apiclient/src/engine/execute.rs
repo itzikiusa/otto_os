@@ -50,12 +50,12 @@ pub async fn run_saved(
     headers: &HeaderMap,
     req: RunSavedRequestReq,
 ) -> EngineResult<RunSavedRequestResp> {
-    let repo = ctx.repo();
+    let repo = ctx.repo_for(&user.id).await?;
     let (request, (mut vars, environment, env_blob)) = tokio::try_join!(
         async { repo.get_request(id).await.map_err(EngineError::from) },
         resolve_environment(ctx, &repo, wid, req.environment_id.as_ref()),
     )?;
-    ensure_in_workspace(&request.workspace_id, wid)?;
+    ensure_in_workspace(&repo, &request.workspace_id, wid)?;
     let extras = request.extras.clone().unwrap_or(Value::Null);
     let transport = extras
         .get("transport")
@@ -224,7 +224,7 @@ pub async fn run_saved(
     });
     let (source, session_id) = caller_source(headers);
     let (proxy_res, allow_local) = tokio::join!(
-        resolve_socks_proxy_leased(ctx, wid, exec.ssh_connection_id.as_ref(), &user.id),
+        resolve_socks_proxy_leased(ctx, exec.ssh_connection_id.as_ref(), &user.id),
         workspace_allows_local(ctx, wid),
     );
     let proxy = match proxy_res {
@@ -414,7 +414,7 @@ pub async fn execute_service(
     req: ExecuteApiReq,
 ) -> EngineResult<ApiResponse> {
     ctx.require_editor(user, wid).await?;
-    let repo = ctx.repo();
+    let repo = ctx.repo_for(&user.id).await?;
 
     // Resolve the environment variable map (Keychain-backed secrets included),
     // then layer runtime overrides (from post-response scripts / chaining).
@@ -551,7 +551,7 @@ pub async fn execute_service(
     // entire duration of `build_and_send_with`.
     let debug_allows_local = debug.is_some() && !is_agent_credential(auth);
     let (proxy_res, ws_allow_local) = tokio::join!(
-        resolve_socks_proxy_leased(ctx, wid, req.ssh_connection_id.as_ref(), &user.id),
+        resolve_socks_proxy_leased(ctx, req.ssh_connection_id.as_ref(), &user.id),
         async {
             if debug_allows_local {
                 true

@@ -5,12 +5,36 @@ import { confirmProd, isProdEnv } from '../../../lib/confirmProd';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
 import { jenkinsApi } from '../../../lib/api/jenkins';
-import type { JenkinsController } from '../../../lib/api/types';
+import type { JenkinsController, JenkinsParamDef } from '../../../lib/api/types';
 import { jenkinsExtApi } from './jenkinsExtApi';
 import { jobLabel } from './jenkinsModel';
 
 export function whereText(full: string, ctrlName: string, n?: number): string {
   return `${jobLabel(full)}${n ? ` #${n}` : ''} on ${ctrlName}`;
+}
+
+/** Build: confirm what is sent (a password shows as set; on prod the job's
+ *  name is typed), then queue it. `null` = not confirmed, or the page moved on. */
+export async function runStartBuild(
+  targetCtrl: JenkinsController,
+  full: string,
+  params: JenkinsParamDef[],
+  values: Record<string, string>,
+  stillTarget: () => boolean,
+): Promise<{ queue_id?: number } | null> {
+  const secret = new Set(params.filter((p) => p.kind === 'password').map((p) => p.name));
+  const what = Object.entries(values)
+    .map(([k, v]) => `${k} = ${secret.has(k) ? '••• (set)' : v}`)
+    .join('\n');
+  const ok = await confirmProd({
+    env: targetCtrl.environment,
+    where: `${jobLabel(full)} on ${targetCtrl.name}`,
+    verb: 'Build',
+    what: what || 'No parameters (the job’s defaults).',
+    typed: isProdEnv(targetCtrl.environment) ? jobLabel(full) : undefined,
+  });
+  if (!ok || !stillTarget()) return null;
+  return jenkinsApi.startBuild(targetCtrl.id, full, values, full);
 }
 
 export async function runAbort(opts: {

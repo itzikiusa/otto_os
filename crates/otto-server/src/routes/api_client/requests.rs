@@ -21,7 +21,8 @@ pub async fn list_requests(
 ) -> ApiResult<Json<Vec<ApiRequest>>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
     Ok(Json(
-        repo(&ctx)
+        scoped(&ctx, &user, WorkspaceRole::Viewer)
+            .await?
             .list_requests(&wid, filter.collection_id.as_ref())
             .await?,
     ))
@@ -38,7 +39,8 @@ pub async fn list_request_summaries(
 ) -> ApiResult<Json<Vec<ApiOverviewRequest>>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
     Ok(Json(
-        repo(&ctx)
+        scoped(&ctx, &user, WorkspaceRole::Viewer)
+            .await?
             .list_request_summaries(&wid, filter.collection_id.as_ref())
             .await?,
     ))
@@ -53,7 +55,7 @@ pub async fn get_request(
 ) -> ApiResult<Json<ApiRequest>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
     let req = repo(&ctx).get_request(&id).await?;
-    ensure_in_workspace(&req.workspace_id, &wid)?;
+    require_ws_role(&ctx, &user, &req.workspace_id, WorkspaceRole::Viewer).await?;
     Ok(Json(if shape.shape.as_deref() == Some("agent") {
         shape_request_agent(req)
     } else {
@@ -94,8 +96,9 @@ pub async fn create_request(
     if let Some(session_id) = &author {
         extras = Some(stamp_agent(extras, session_id.as_deref()));
     }
-    ensure_collection_in_workspace(&repo(&ctx), req.collection_id.as_deref(), &wid).await?;
-    let position = repo(&ctx)
+    let home = collection_home(&ctx, &user, req.collection_id.as_deref(), &wid).await?;
+    let position = scoped(&ctx, &user, WorkspaceRole::Viewer)
+        .await?
         .count_requests(&wid, req.collection_id.as_ref())
         .await?;
 
@@ -117,11 +120,17 @@ pub async fn create_request(
         api_secrets::store_blob_async(&ctx.secrets, &own_ref, &blob).await?;
     }
 
-    let mut new = req_to_new(&wid, req, position, extras);
+    let mut new = req_to_new(&home, req, position, extras);
     new.id = Some(id);
     new.auth = auth_row;
     let created = repo(&ctx).create_request(new).await?;
-    notify_changed(&ctx, &wid, "request", Some(&created.id), false);
+    notify_changed(
+        &ctx,
+        &created.workspace_id,
+        "request",
+        Some(&created.id),
+        false,
+    );
     Ok(Json(created))
 }
 
@@ -138,12 +147,16 @@ pub async fn update_request(
     let _credential_guard = api_secrets::request_guard(&id).await;
     let repo = repo(&ctx);
     let existing = repo.get_request(&id).await?;
-    ensure_in_workspace(&existing.workspace_id, &wid)?;
+    require_ws_role(&ctx, &user, &existing.workspace_id, WorkspaceRole::Editor).await?;
     // Only a CHANGED collection is validated, so an unrelated edit of a
-    // legacy row still saves.
-    if req.collection_id != existing.collection_id {
-        ensure_collection_in_workspace(&repo, req.collection_id.as_deref(), &wid).await?;
-    }
+    // legacy row still saves; filed into another workspace's collection,
+    // the request moves to that workspace with it.
+    let home = if req.collection_id != existing.collection_id {
+        let to = existing.workspace_id.clone();
+        collection_home(&ctx, &user, req.collection_id.as_deref(), &to).await?
+    } else {
+        existing.workspace_id.clone()
+    };
     let incoming_extras = validate_extras(req.extras.clone())?;
     let mut extras = if req.extras.is_none() {
         existing.extras.clone()
@@ -192,7 +205,7 @@ pub async fn update_request(
     };
 
     req.auth = auth_row.clone();
-    let mut new = req_to_new(&wid, req, existing.position, extras);
+    let mut new = req_to_new(&home, req, existing.position, extras);
     new.auth = auth_row;
     let updated = match repo.update_request(&id, new).await {
         Ok(updated) => updated,
@@ -203,7 +216,7 @@ pub async fn update_request(
             return Err(error.into());
         }
     };
-    notify_changed(&ctx, &wid, "request", Some(&id), false);
+    notify_changed(&ctx, &updated.workspace_id, "request", Some(&id), false);
     Ok(Json(updated))
 }
 
@@ -221,11 +234,12 @@ pub async fn delete_request(
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
     let _credential_guard = api_secrets::request_guard(&id).await;
     let repo = repo(&ctx);
-    ensure_in_workspace(&repo.get_request(&id).await?.workspace_id, &wid)?;
+    let ws = repo.get_request(&id).await?.workspace_id;
+    require_ws_role(&ctx, &user, &ws, WorkspaceRole::Editor).await?;
     repo.delete_request(&id).await?;
     // Best-effort: drop the request's Keychain blob with it.
     let _ = otto_core::secrets::delete_async(&ctx.secrets, &api_secrets::request_ref(&id)).await;
-    notify_changed(&ctx, &wid, "request", Some(&id), true);
+    notify_changed(&ctx, &ws, "request", Some(&id), true);
     Ok(StatusCode::NO_CONTENT)
 }
 

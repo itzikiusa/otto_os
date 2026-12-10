@@ -1,4 +1,4 @@
-# CI
+# CI/CD
 
 Providers: Jenkins (the only one today; the page shell and the provider
 registry are `ui/src/modules/ci/CiPage.svelte` and `providers.ts`).
@@ -7,25 +7,41 @@ Design: `jenkins-devops.md` (§4 layer 1 for this page's authoring section).
 Controllers and the console are described in `docs/contracts/api.md`
 "Jenkins console".
 
-## The CI page
+## The CI/CD page
 
-Sidebar → Infrastructure → **CI** (route `#/ci`; the 0.7.1-rc.1 route
+Sidebar → Infrastructure → **CI/CD** (route `#/ci`; the 0.7.1-rc.1 route
 `#/jenkins` still lands here; feature `ci`, which reads an rc.1 grant
 stored as `jenkins`). With no connection the page says **No CI connection
 yet** and offers **Add connection** (Admin): its form shows **Provider
-Jenkins**, then the controller's fields. With one it opens on
-the controller's **most recent failed or running build** (else the job you
-had open, else the newest build).
+Jenkins**, then the controller's fields. With one it opens **where you left
+it** (job, build, stage, tab, filter, folded groups, scrolls — see "Kept
+state"); with no saved place, on the first job in **Waiting for input**, else
+the first **Pinned** job, else the job you had open, else the newest build.
+The jobs pane's ⋯ has **Open on the latest failed or running build**, the
+0.7 landing, as a setting (per device): with it on, a reload opens there
+instead of on the kept build.
 
-- **Header.** The page title **CI**, then the connection (a switcher menu
+- **Header.** The page title **CI/CD**, then the connection (a switcher menu
   when there are several, each with its provider, "Jenkins · prod", and
   **Add connection…**), its environment
   badge (prod has the red line under the header), and one primary action,
   **Build** (**Build…** when the job has parameters). ⋯ holds Abort (a running
   build), Rebuild (Pipeline jobs), Scan repository now (a branch of a
-  multibranch project; also on the multibranch row's menu), Open in Jenkins,
-  Copy link and Connections….
-- **Jobs pane.** Folders, multibranch projects and their branches as a tree
+  multibranch project; also on the multibranch row's menu), Pin / Unpin,
+  Open in Jenkins, Copy link and Connections….
+- **Jobs pane.** A filter, then groups that fold (and stay folded):
+  **Waiting for input** (builds paused on an input step), **Pinned** (yours,
+  across every connection — another connection's pin says where and opens
+  there), **Recent** (the last 8 builds you opened in this window, pinned
+  jobs left out) and **All jobs**. Empty groups are left out; while the
+  filter has text every group is open and shows only its matches. Filtering
+  is local (no request). Each job row has a pin toggle; pins are stored by
+  the daemon (`GET/POST/DELETE /jenkins/pins`). **Tab** in a filter with
+  text, or ⌘K **Find builds…**, opens **Find builds**: one search across
+  builds Otto has read (version, branch, commit, parameter value, person),
+  on this connection or all of them (Tab switches); **Search all jobs…**
+  reads the rest with a visible, stoppable progress line. Its query and
+  scope are kept. **All jobs** holds folders, multibranch projects and their branches as a tree
   (two levels at once, deeper levels on expand and kept when the tree is
   read again), each job with its last build's status word (a branch job by
   its real name, `feature/x`, also in the filter and the prod typed
@@ -33,22 +49,29 @@ had open, else the newest build).
   **Queue n · Agents x/y online**. The strip opens a popover with what waits
   and why ("Waiting for next available executor on ‘linux’") and every agent
   with its executors, labels and offline reason.
-- **Build page.** Status, a build picker (the newest 30), duration (and the
-  estimate while running), causes ("Rebuilt #4"), branch and commit, the
-  parameters (a password shows as "set"; a value that looks like a secret
-  is redacted, like failed-test text and commit messages — the same for
-  `otto.jenkins_get_build`). Below: the stage graph (Pipeline Graph View,
+- **Build page.** One facts row: status, the build picker, the version
+  (the build's version, else its display name), duration (and the estimate
+  while running), who started it, branch and commit, and the parameters
+  behind one chip (a password shows as "set"; a value that looks like a
+  secret is redacted, like failed-test text and commit messages — the same
+  for `otto.jenkins_get_build`). The picker lists the last 15 builds with
+  result, version, who, when and duration, a **Failed / Succeeded** filter
+  and **Open full history**. Then a state banner (an input step waiting), the stage graph (Pipeline Graph View,
   nested stages — a matrix cell's — at any depth, the selected one scrolled
   into view, a fading edge where it continues; Stage View's flat list as a
   fallback; a one-line notice with neither), then
-  **Log · Tests · Artefacts · Changes**. A stage graph or test report Jenkins
+  **Log · Tests · Artefacts · Changes · Environments · History** (Environments
+  only when the job has a linked repository; a tab is one entry in
+  `ui/src/modules/ci/jenkins/buildTabs.ts`). **History** is the job's
+  builds from the daemon's cache (`GET …/history`): a summary (success
+  rate, median duration, the stage that fails most, a duration sparkline),
+  a search (version, branch, commit, person), **All / Succeeded / Failed /
+  Running / Aborted**, and one row per build with a tick per stage, so where
+  each build stopped shows at a glance; **Load older builds** pages on. A stage graph or test report Jenkins
   fails to answer shows its own one-line error; the rest of the page stays.
-  Artefacts download whatever their size (streamed through the daemon). The log is the
-  **whole log** or **this stage** (named with its parent, "OS=linux ›
-  Build"; with Stage View only there is no stage switch and the page says
-  why); a failed build lands on its failing stage — the innermost failing
-  branch, not its parent — and the log follows its end while you are at the
-  bottom. While a build runs, a refresh Jenkins fails to answer keeps the
+  Artefacts download whatever their size (streamed through the daemon). The log
+  is described in [The build log](#the-build-log); picking a stage in the graph
+  opens that stage in it. While a build runs, a refresh Jenkins fails to answer keeps the
   page as it was with **Reconnecting…** and tries again, slower each time
   (up to 30 s). A parameter kind Otto cannot fill (File, Credentials,
   plugin kinds) shows read-only in the Build form and Jenkins uses its
@@ -59,18 +82,232 @@ had open, else the newest build).
   user may build the job (Jenkins draws its Build link for it). Rebuild is
   Jenkins' own (`replay/rebuild`): the same script and parameters, passwords
   included. The API refuses all three for an agent session's credential.
-- **Load.** One log poller per build in a window, every 1 s while the page
-  is visible and 5 s while hidden, stopping when Jenkins says the log is
-  complete; the pane keeps the last 2,000 lines (plus what is on screen) and
-  says how many earlier lines it let go, with **Open the full log in
-  Jenkins**. A long log opens at its last 1 MiB ("Earlier lines are not kept
-  here"), so a log of any size opens without reading it whole. A running build's header and stages are re-read every 3 s (5 s
-  hidden); the strip every 15 s while visible.
-- **Phone and tablet.** The job list is the page on a phone; a job pushes its
-  build with "‹ Jobs". The stage graph scrolls sideways.
+- **Load.** A running build's header and stages are re-read every 3 s (5 s
+  hidden); the strip every 15 s while visible. The log reads itself (see
+  [The build log](#the-build-log)).
+- **Kept state.** Per connection and per window, in memory and on disk
+  (entries older than 30 days are dropped; sign-out clears them): the job,
+  build, stage and tab, the filter, folded groups and open folders, the
+  jobs list's scroll, Recent, History's search/filter/scroll/selected row,
+  the Tests/Artefacts/Changes scroll, Find builds' query, and on a phone
+  which level was shown. Returning to the page paints the kept build from
+  memory with no request first, then refreshes once after the frame. A kept
+  build Jenkins no longer has opens the job's newest, with a one-line note.
+- **Phone and tablet.** The job list is the page on a phone (60 px, two-line
+  rows); a job pushes its build with "‹ Jobs", and back returns to the same
+  scroll with the same groups open. The build's facts fold to status, build
+  and version (ⓘ shows the rest); the stage graph and the tabs scroll
+  sideways; History's rows stack.
 
 Live check: `ui/e2e/desktop-jenkins-console.spec.ts` against the sandbox
 (`dev/jenkins-sandbox`), which it skips without.
+
+## Pins, build history and Find builds
+
+Contract: `docs/contracts/api.md` "Jenkins: pins, build facts, history and
+search". Code: `crates/otto-jenkins/src/facts.rs` (the cache), `history.rs`
+(History, Find builds, the fill), `pins.rs`; migration 0266.
+
+- **Pins** are saved in the daemon per person and controller, so a job pinned
+  in one window is pinned in every window and on the phone. Pinning sends
+  nothing to Jenkins. Pins from several controllers can be listed together
+  (`GET /jenkins/pins`), each with its controller's name.
+- **Build facts.** Otto keeps, per controller, job and build: result, start,
+  duration, display name, description, **version**, branch, commit,
+  parameters (redacted; passwords never read), who started it and, once a page
+  asks, the stage ticks. They come from Jenkins' job API with a field list, a
+  page at a time.
+- **When Otto asks Jenkins.** A finished build is fetched once and never
+  again. A refresh costs one request when nothing changed (the job's newest
+  build number), plus one for the new builds, plus one per build that was
+  still running. A job refreshed in the last 15 s is not asked again. Refreshes
+  happen when a job is opened, for pinned jobs on the page's 15 s status tick,
+  and in "Search all jobs". Nothing else polls.
+- **Version.** Read with a per-controller regex (`version_pattern` on the
+  controller, **Version pattern** in Connections… → edit) from the display name, then the description, then the
+  parameter values. The default reads `1.02.03` from
+  `#12 - release/1.02.03 [abc1234] by someone` and from an image tag
+  `1.02.03-12-abc1234`. Changing the pattern re-reads the cached builds.
+- **History** (`…/history`): newest first, filter by result, text search,
+  and the summary strip — success rate and median duration of the newest 30
+  builds, the stage that fails most, duration bars. Paging past what Otto has
+  cached reads the next older page from Jenkins; filters and search only read
+  the cache. When Jenkins does not answer, the cached rows still show with the
+  reason.
+- **Find builds** (`/jenkins/search`) searches the cache across jobs, on one
+  controller or all: version, branch, commit prefix, parameter value, person,
+  display name, or an image tag (`<version>-<number>-<sha>` finds exactly
+  that build). It covers jobs that were opened, pinned or filled.
+- **Search all jobs** (`…/facts/fill`) fills the cache for every job of a
+  controller: the job tree, then each job's newest 30 builds, four requests
+  at a time, with a progress line, cancellable. A job whose newest build is
+  already cached and finished costs nothing.
+- **A controller by name.** Every `/jenkins/controllers/{id}/…` route (and
+  so every agent tool that calls one) takes the controller's name as well as
+  its id; a name two controllers share is refused with their ids.
+- Removing a controller removes its pins and cached facts. Per job the cache
+  keeps the newest 300 builds (ten History pages): a refresh that writes new
+  builds drops the older ones, and paging back reads them from Jenkins again.
+
+## The build log
+
+The **Log** tab is the structured log (design `otto-ci-redesign` §4): the
+daemon's log engine (`docs/contracts/api.md` "Jenkins log engine") parses
+the console into stages and typed blocks, and the page loads three levels
+only when they are needed — the stages, an open stage's blocks (in pages of
+500), an open block's body — and the lines themselves in windows of 500
+(at most 200 windows kept). Nothing holds the whole log, so a 100 MB console
+opens like a small one; the list is virtualized (a few hundred rows mounted
+at most). Code: `ui/src/modules/ci/jenkins/BuildLog.svelte` and
+`ui/src/modules/ci/jenkins/log/`.
+
+- **Stages and blocks.** A stage row has its status, start time and
+  duration ("failed after 2 min 41 s"); a block row is one line — its kind
+  (SH, HTTP, JSON, DOCKER, TEST, TRACE, LOOP, …), what ran, and the outcome on
+  the right (exit code, HTTP status, "→ 1.27", counts, size, duration).
+  Open by default: a stage that failed, runs or waits for input, and inside
+  it a block that failed, runs or waits; everything else is closed.
+  **Expand all / Collapse all** in the toolbar; **⌥-click** a row opens it and
+  folds its siblings. `[Pipeline]` marker blocks show with **Show pipeline
+  steps** (⋯).
+- **Block bodies.** Shell: each `+ command` is a sub-header, a column layout
+  a table. HTTP call: method, URL (a link), status; request and response
+  headers and the body on demand. Loop: one row per check with its
+  key=value fields, changed values marked; the last check open. JSON:
+  pretty, foldable nodes. Docker build: one row per step (cached / done, time
+  bar), each step's output on demand; push: layers and digest. YAML and files:
+  highlighted with Otto's highlighter, numbered, folded past 12 lines. Tests:
+  failures first, passing rows folded. Stack traces: the message, the
+  application frames, library frames folded. Application logs: time, level,
+  logger, message; long INFO runs folded. Git, Kubernetes / Helm rows, other
+  tools' fold groups. An input step's block holds the approval card. Every
+  renderer is loaded on first use; whatever a renderer does not format stays
+  its lines. A block over the daemon's formatting size stays plain lines with
+  **Format anyway**. ANSI colours are rendered (on the theme's colours) and
+  URLs are links.
+- **Toolbar** (one row): **Structured | Raw** (Raw is the untouched console,
+  windowed the same way), **Find** (searched in the daemon over the whole log:
+  count, ↩ / ⇧↩ next and previous, **Aa** match case; a hit in a closed stage
+  or block opens it), **Errors n** and **Warnings n**, the filter menu (a
+  stage, a block kind, "only lines containing…"; a filter shows each hit
+  under its stage and block), the line count (and "12 MB of 104 MB" while
+  the daemon still downloads a finished log), **Follow** while the build
+  runs, timestamps (clock, time since start, off), expand / collapse all,
+  **Download** (whole log, this stage, or the filtered result — streamed by
+  the daemon) and ⋯ (wrap lines, show pipeline steps, timestamps, jump to the
+  first error, jump to the end, open in Jenkins). ⌘F inside the log focuses
+  its find field.
+- **Where a download goes** (the log, and artefacts alike). In the desktop
+  app the daemon writes the file straight into `~/Downloads`
+  (`POST …/log/download/save`, `POST …/artifact/save`) and Finder shows
+  it: nothing passes through the page, whatever its size; an existing file
+  is never overwritten (`app-7 (1).log`); Cancel removes the part written.
+  In a browser with a save picker (Chrome, Edge) it streams to the file you
+  pick. Elsewhere (Safari, Firefox, a phone) the page still collects it and
+  stops at 128 MB: open the build in Jenkins for a bigger file.
+- **Where it opens.** Where you left it; else a failed build at its first
+  error (its stage and block opened); else the stage picked in the stage
+  graph; else a running build follows its end.
+- **Kept per build** (`log/logViewState.svelte.ts`, localStorage key
+  `otto_ci_logview_v1`; the last 150 builds, 30 days): Structured / Raw,
+  which stages, blocks and sub-folds you opened or closed, the scroll
+  position as a line anchor (new lines arriving do not move it), the find
+  text and current hit, the filters and the timestamps mode. Wrap and "show
+  pipeline steps" are kept for all builds.
+- **Running builds.** The outline is read again every second while the page
+  is visible (paused while hidden) until it is final; each read patches only
+  what is open at the end (the last block page of a loaded stage, an open
+  block that grew, the last window of lines).
+- **Phone.** The log gets the room: no top toolbar; one bottom bar holds the
+  build's primary action, Find, Filter (with the number of filters on),
+  Download and ⋯ (Structured / Raw, Follow, expand / collapse, wrap,
+  timestamps). Find turns the bar into the find field with ↑ ↓ and Done, the
+  Match case / Errors / Warnings chips above it. Stage and block rows are at
+  least 44 px; a block row puts its outcome on a second line; lines wrap and
+  timestamps are off by default.
+
+## Log engine (structured log)
+
+The daemon reads a build's console into a cache file and parses it into an
+outline (code: `crates/otto-jenkins/src/joblog/`; routes: `docs/contracts/api.md`
+"Jenkins log engine"). The page loads it in three lazy levels — stages, a
+stage's blocks, a block's lines — so no log is ever held whole in the window.
+
+- **Download.** `logText/progressiveText` from where the last read stopped,
+  at most 16 MiB / about 2 s per request; a 100 MB log fills over several
+  calls and the outline reports `fetched` of `total` bytes. Hidden console
+  notes are removed and CRLF becomes LF, so the file reads like
+  `consoleText`. A running build parses only the new bytes each time.
+- **Outline.** Stages (nested and parallel branches) → blocks, one per step
+  (`sh`, `httpRequest`, `sleep`, `input`, `checkout`, …) or a run of
+  `echo`-like steps; wrapper steps (`withCredentials`, `dir`, …) are
+  structure. A sequence of blocks repeated three times or more (a poll loop)
+  folds into one `loop` block with its checks. Each block has a kind, title,
+  summary fields (command, HTTP status, Docker steps, test counts, approver,
+  commit), status and error/warning counts.
+- **Formatted body.** Opening a block runs the detectors over its lines only:
+  HTTP calls, JSON, YAML and other files, tables, Docker build/push, test
+  results, frontend builds, stack traces, key=value rows (changed keys marked),
+  application logs, git, input, Kubernetes/Helm, and other CI tools' fold
+  groups. A block over 2 MiB / 20,000 lines stays plain unless forced.
+- **Safety.** No line is dropped or reordered: the blocks cover every line
+  exactly once, in order. An unbalanced marker closes at its parent's end,
+  stage nesting stops at 32 levels, each detector is bounded in size and time
+  and leaves plain text when unsure.
+- **Cache.** `<data_dir>/jenkins-logs/<controller>/`, one `.log` (and, once
+  the build finished, an `.outline.json`) per build. A finished build is
+  answered from disk while the log file is the size it was parsed at. Capped
+  at 1 GiB: the oldest finished builds go first. Settings → Storage reads
+  `GET /jenkins/log-cache` and clears with `DELETE /jenkins/log-cache`
+  (CI Admin).
+- **Agents.** `…/log/agent-outline` is the compact, redacted form (stage
+  paths, failing blocks with a short excerpt, optionally one block's text)
+  behind `otto.jenkins_build_outline`.
+- **Speed.** 25 real consoles (8 MB) parse in about 55 ms; 100 MB in about
+  0.5 s (optimised build).
+
+**Troubleshooting.** A log that looks stale after a Jenkins-side rewrite:
+clear the cache in Settings → Storage. A block that shows plain text: it was
+over the formatting cap (use **Format anyway**) or no detector was sure.
+
+## Input steps (approvals)
+
+A Pipeline paused on `input` shows as **Waiting for input** in the jobs pane
+(read in the status request Otto already makes; no extra polling). The
+approval dialog (`ui/src/modules/ci/jenkins/input/InputDialog.svelte`)
+shows what is being approved — the step's message, the build, the controller
+and its environment, the stage and who may answer — then the step's own
+fields: string, text, password, choice, boolean and multi-select. A step with
+a field Otto cannot fill (a file, a credentials picker, a plugin kind) offers
+**Answer in Jenkins** instead.
+
+- Proceed and Abort both ask once more and name the Jenkins user the answer
+  is sent as (the controller's user).
+- A **production step** asks for the job's name first. A step is a production
+  one when the controller is tagged `prod`, or when its message, id or stage
+  name contains a word of the controller's **Production input steps** pattern
+  (Settings → controllers; default `prod`, comma-separated, case-insensitive;
+  empty = only the `prod` tag).
+- A half-filled form is kept while you look away (also over a reload); Cancel
+  or a sent answer clears it. Passwords are never kept.
+- On a phone the dialog is a bottom sheet with finger-sized controls.
+- An agent session's own credential is refused (403); an agent answers only
+  through `otto.jenkins_build_action`, which asks you first.
+
+## Agent tools
+
+Agents read a job's parameters, recent builds and pending inputs
+(`otto_jenkins_get_job`), a build's compact log outline
+(`otto_jenkins_build_outline`, opt-in), and wait up to 12 s for a build
+(`otto_jenkins_wait_build`). Two actions — `otto_jenkins_build` (with
+`dry_run` to check without sending) and `otto_jenkins_build_action` (abort,
+rebuild, proceed or abort an input step) — are off until enabled under MCP →
+Otto server, and every call waits for your approval — also from an MCP
+token with a write grant, which skips the card for other writes. The card names the
+controller, PRODUCTION when it is, the values and the Jenkins user. An
+auto-approve rule for one of them needs the irreversible toggle and can be
+narrowed to a controller and job; a rule that can reach production says
+**includes production**.
 
 ## Who can use a controller
 
@@ -89,7 +326,7 @@ controller's URL to another scheme, host or port asks for the token again.
 **Agents.** `otto.jenkins_build_log` being off only keeps that tool out of
 the agents' tool list; it is not a security boundary. An agent session's API
 token acts as its owner, so an owner with CI View lets it call the read
-routes (`…/log`, `…/stage-log`, `…/artifact`, `…/diagnose`) directly, and
+routes (`…/log`, `…/log/*`, `…/stage-log`, `…/artifact`, `…/diagnose`) directly, and
 `…/log` is the console as Jenkins wrote it. Build, Abort, Rebuild and Replay
 refuse an agent credential whatever it holds.
 
@@ -288,3 +525,121 @@ the value is still masked.
 
 The project-wide **Security → Pipeline rules** source (baseline, SARIF,
 schedules) and the other JX rules come in a later release.
+
+## Argo CD on the CI/CD page
+
+Argo CD is the page's second provider (`ui/src/modules/ci/argocd/`; the daemon
+side, routes and agent tools: [argocd.md](./argocd.md), contract
+`docs/contracts/api.md` "Argo CD").
+
+- **Connection.** Add connection → **Argo CD**: name, server URL, a local
+  account's API token (`argocd account generate-token --account <name>`, not an
+  SSO login; kept in the Keychain), environment tag and the private-address
+  opt-in. **Test** shows the Argo CD version, the account it saw and whether it
+  may sync. The header's connection switcher lists Jenkins controllers and Argo
+  CD servers together; ⋯ → **Connections…** manages the selected kind.
+- **Applications.** Filter text (name, project or destination namespace), the
+  **All / Out of sync / Unhealthy** chips, groups by project that fold, two-line
+  rows (name; sync, health, version = the first image's tag, age). Virtualized.
+  The page opens on the application you left, else the first one listed.
+- **Application.** Status row (sync, health, version, revision, last sync,
+  auto-sync), a running or failed operation and the conditions, then tabs:
+  **Resources** (the resource tree as foldable rows with each node's health,
+  the sync status of the top-level resources, and each Rollout's strategy, step
+  and replicas above it), **History** (each sync, **Roll back…** on the earlier
+  ones), **Diff** (live against desired per resource), **Events**, **Logs** (one
+  pod's last 500 lines) and **Manifest**. Diff, Events, Logs and Manifest are
+  read when their tab opens and on Reload.
+- **Actions.** The header's one primary is **Sync…** (revision, prune, dry run);
+  ⋯ holds Refresh, Hard refresh, Roll back… (opens History), Stop sync… and each
+  Rollout's own verbs (Promote, Promote full, Abort, Retry, Pause, …, as Argo CD
+  offers them); a node's ⋯ (or right-click) has Restart for a workload, the
+  Rollout verbs and Show logs for a pod. Every action confirms what it does, on
+  which application and who sees it; on a **prod** connection everything that
+  changes the cluster asks you to type the application's name (Refresh and Hard
+  refresh only re-read git and do not). Actions need CI Edit; nothing runs on
+  its own.
+- **Updates** only while the page is visible: the list every 60 s, the open
+  application every 20 s (4 s while a sync runs or it is progressing).
+- **Kept state** per connection and window, across page switches, reloads and
+  restarts: the application, tab, filter and chip, folded groups, folded tree
+  nodes per application, the list's and tabs' scroll, the Logs pod and the
+  phone's level.
+- **Phone.** Applications, then the application (‹ Apps); a bottom bar with
+  Sync…, Refresh and **Actions…**, a sheet listing every action with what it
+  does (unavailable ones say why).
+- **Elsewhere on the page** (`argocd/argoLinks.ts`): `openInArgoCd(name)` opens
+  an application by name from a Jenkins build; `argoEnvLive(rows)` gives the
+  Environments tab its Live column (Synced, "Git is ahead · not synced" when
+  Argo CD is out of sync or synced to another commit than the branch head,
+  "Runs <version>" when the cluster runs another version, or the health);
+  `argoLiveFor(names)` is the raw read (sync, health, revision, images,
+  version). One application list per connection, kept 30 s.
+
+## GitHub Actions on the CI/CD page
+
+GitHub Actions is the page's third provider (`ui/src/modules/ci/github/`; the
+daemon side, routes and agent tools: [github-actions.md](./github-actions.md),
+contract `docs/contracts/api.md` "GitHub Actions").
+
+- **Connection.** Add connection → **GitHub Actions**: one of your own GitHub
+  accounts from Settings ▸ Git accounts (no new token; without one the dialog
+  sends you there), the repositories to show (search the account's
+  repositories, or type `owner/name`) and the production words (default
+  `prod`). A connection is yours alone: actions are sent as that account.
+- **Pane.** Filter (workflow, repository, run title, branch), then **Waiting
+  for approval** (runs whose deployment waits for a review), **Pinned**,
+  **Recent** (workflows you opened) and **All** (repositories → their
+  workflows, read when a repository is opened; the filter opens them all).
+  A workflow row shows its newest run. Right-click: Pin, Run workflow…, Open in
+  GitHub. A cold start lands on the first run waiting for approval, then the
+  first pin, then the newest run; afterwards where you left. The GitHub rate
+  limit shows in the pane's footer when it runs low.
+- **Run page** (the Jenkins build page's layout): status, the run picker
+  (`#n ▾`, the workflow's newest 30 runs), the attempt picker when it ran more
+  than once, title, workflow, event, branch @ commit (copy), who, duration;
+  the **Waiting for approval** banner; the **jobs graph** — the workflow file's
+  `needs` as columns, a matrix's jobs as one node with their count; a node
+  opens to its jobs and their steps with status and duration (live while the
+  run goes; on a phone the columns stack); picking a job shows its log, a step
+  shows the job's log at that step. Tabs: **Log** · **Summary** (each job's
+  annotations as a Problems list, failures first; a row opens that job's log,
+  its `file:line` opens on GitHub at the run's commit) · **Artefacts**
+  (downloads through the same path as Jenkins artefacts) · **Changes** (commits
+  since the workflow's previous run on the branch) · **History** (success
+  rate, median duration, the job that fails most, duration bars; search,
+  status, branch, person and event filters).
+- **Log.** The same structured log view as Jenkins (log engine, find, filter,
+  raw, follow, download, timestamps, kept place, file:line → IDE when the
+  repository is an open project), one job at a time, its steps as the
+  sections. The page opens on the first failed job's first error. GitHub
+  releases a job's log only when that job ends (a moment after, its storage
+  still answers "not found"; the daemon reads that as not released yet, not
+  as an error): while a job runs the page says so and its steps update live
+  above; finished jobs are readable while the rest of the run goes on, and a
+  job's log appears on its own once GitHub has it (Follow works per job, not
+  per line).
+- **Actions.** The header's one primary follows the run: **Review approval…**
+  while a deployment waits, else **Run workflow…**. ⋯ holds Run workflow…,
+  Re-run… (all jobs, failed jobs, or the job on screen; *Enable debug logging*
+  off unless ticked), Cancel run…, Pin workflow, Open in GitHub, Copy link,
+  Refresh and Connections…. **Run workflow** asks for the ref and the inputs
+  the workflow file declares at that ref (string, number, choice, boolean,
+  environment). **Review** shows the run's facts, the environments waiting (the
+  ones your account may approve ticked), reviewers and a comment; Approve and
+  Reject confirm and say who the answer is sent as. A production environment
+  (its name holds a production word) asks you to type the workflow's name, in
+  the review and when Run workflow targets one. Actions need CI Edit; nothing
+  runs on its own.
+- **Updates** only while the page is visible: the pane every 15 s, a running
+  run every 5 s (the daemon revalidates with ETags, so an unchanged answer costs
+  no rate limit). A finished run is read once; a re-run seen by the pane starts
+  following it again.
+- **Kept state** per connection and window, across page switches, reloads and
+  restarts: the workflow, run, attempt and job, the tab, the filter, folded
+  groups, opened repositories, graph nodes opened to their steps, the History
+  filters, the list's and tabs' scroll, the Recent list and the phone's level;
+  the log's own place, folds and find per job.
+- **Phone.** Workflows, then the run (‹ Workflows); the graph is a vertical
+  list, controls are 44 px, the primary action sits in the log's bottom bar,
+  and Review / Run workflow are bottom sheets.

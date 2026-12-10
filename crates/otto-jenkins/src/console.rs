@@ -87,6 +87,10 @@ pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
         .route("/jenkins/controllers/{id}/log", get(log))
         .route("/jenkins/controllers/{id}/stage-log", get(stage_log))
         .route("/jenkins/controllers/{id}/artifact", get(artifact))
+        .route(
+            "/jenkins/controllers/{id}/artifact/save",
+            post(artifact_save),
+        )
         .route("/jenkins/controllers/{id}/abort", post(abort))
         .route("/jenkins/controllers/{id}/rebuild", post(rebuild))
 }
@@ -311,6 +315,9 @@ pub struct JenkinsStatus {
     pub queue_has_more: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agents_has_more: Option<bool>,
+    /// Builds paused on an input step (the jobs pane's "Waiting for input"),
+    /// read in the same `computer` request as the agents.
+    pub waiting_input: Vec<crate::inputs::WaitingBuild>,
 }
 
 async fn status(
@@ -322,14 +329,16 @@ async fn status(
     if q.summary == Some(true) {
         let (qc, ac) = tokio::join!(nodes::queue_count(&c), nodes::agents_counts(&c));
         let qc = qc?;
-        let ac = ac?;
+        let (ac, waiting_input) = ac?;
         return Ok(Json(JenkinsStatus {
             queue: Vec::new(),
             agents: Agents {
                 busy_executors: ac.busy_executors,
                 total_executors: ac.total_executors,
                 agents: Vec::new(),
+                waiting_input: Vec::new(),
             },
+            waiting_input,
             summary_only: Some(true),
             queue_count: Some(qc),
             agents_online: Some(ac.online),
@@ -341,6 +350,7 @@ async fn status(
     let (queue, agents) = tokio::join!(nodes::queue(&c), nodes::agents(&c));
     let mut queue = queue?;
     let mut agents = agents?;
+    let waiting_input = std::mem::take(&mut agents.waiting_input);
     let queue_count = queue.len();
     let agents_total = agents.agents.len();
     let agents_online = agents.agents.iter().filter(|a| !a.offline).count();
@@ -374,6 +384,7 @@ async fn status(
         agents_total: Some(agents_total),
         queue_has_more,
         agents_has_more,
+        waiting_input,
     }))
 }
 
@@ -758,6 +769,24 @@ async fn artifact(
     Ok(out)
 }
 
+/// POST …/artifact/save — the artefact written into the person's Downloads
+/// folder (the desktop app's download; see `crate::save`).
+async fn artifact_save(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<ArtifactQ>,
+) -> ApiResult<Json<crate::save::Saved>> {
+    crate::save::person_only()?;
+    let dir = ctx
+        .downloads_dir()
+        .ok_or_else(|| Error::Invalid("Otto can't find your Downloads folder.".into()))?;
+    let (_, c) = open(ctx.as_ref(), &id).await?;
+    let resp = builds::download_artifact(&c, &q.job, q.number, &q.path).await?;
+    Ok(Json(
+        crate::save::to_dir(&dir, &download_name(&q.path), resp.bytes_stream()).await?,
+    ))
+}
+
 /// POST …/build — start `job` (a multibranch project: scan it).
 #[derive(Debug, Deserialize)]
 pub struct BuildReq {
@@ -796,7 +825,7 @@ async fn build(
         ctx.as_ref(),
         &user,
         "build",
-        &id,
+        &ctl.id,
         json!({ "job": req.job, "parameters": shown, "queue_id": t.queue_id }),
     )
     .await;
@@ -832,12 +861,19 @@ async fn abort(
 ) -> ApiResult<axum::http::StatusCode> {
     let (ctl, c) = open(ctx.as_ref(), &id).await?;
     check_confirm(&ctl, &req.job, "abort", req.confirm_name.as_deref())?;
+    // A stop on a finished build does nothing: say so instead of "ok".
+    if let Some(result) = actions::finished(&c, &req.job, req.number).await? {
+        return Err(ApiErr(otto_core::Error::Conflict(format!(
+            "{} #{} already finished ({result}): nothing was aborted.",
+            req.job, req.number
+        ))));
+    }
     actions::abort(&c, &req.job, req.number).await?;
     audit(
         ctx.as_ref(),
         &user,
         "abort",
-        &id,
+        &ctl.id,
         json!({ "job": req.job, "number": req.number }),
     )
     .await;
@@ -857,7 +893,7 @@ async fn rebuild(
         ctx.as_ref(),
         &user,
         "rebuild",
-        &id,
+        &ctl.id,
         json!({ "job": req.job, "number": req.number, "queue_id": t.queue_id }),
     )
     .await;

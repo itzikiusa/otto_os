@@ -1,10 +1,15 @@
-// Streaming artifact downloader for Jenkins builds:
+// Streaming downloader for Jenkins builds (artefacts and build logs):
+// - The desktop app on this Mac: the daemon writes the file into ~/Downloads
+//   (`POST <download route>/save`) and Finder shows it — nothing passes
+//   through the page (its WKWebView can neither stream to disk nor download).
 // - Streams directly to a chosen file via File System Access API when available
 //   (zero Blob buffering in the webview).
 // - Falls back to a bounded, cancellable ReadableStream transfer with live
-//   progress when showSaveFilePicker is unavailable (WKWebView / headless).
-import { authedResponse, isAbortError } from '../../../lib/api/client';
+//   progress when showSaveFilePicker is unavailable (Safari, a phone, headless).
+import { api, authedResponse, isAbortError } from '../../../lib/api/client';
+import type { JenkinsSaved } from '../../../lib/api/types';
 import { downloadBlobUrl } from '../../../lib/downloadBlob';
+import { canRevealInFinder, revealInFinder } from '../../../lib/pathLinks/open';
 
 /** Maximum artifact size buffered in webview RAM when direct file streaming is unavailable. */
 export const FALLBACK_MAX_ARTIFACT_BYTES = 128 * 1024 * 1024;
@@ -61,6 +66,18 @@ export async function streamArtifactDownload(
   signal: AbortSignal,
   onProgress: (p: DownloadProgress) => void,
 ): Promise<boolean> {
+  if (canRevealInFinder()) {
+    try {
+      const saved = await api.long.post<JenkinsSaved>(apiPath.replace('?', '/save?'), undefined, signal);
+      onProgress({ loaded: saved.bytes, total: saved.bytes });
+      void revealInFinder(saved.path);
+      return true;
+    } catch (e) {
+      if (signal.aborted || isAbortError(e)) return false;
+      throw e;
+    }
+  }
+
   let fileHandle: FileSystemHandleLike | null = null;
   if (canStreamToFile()) {
     try {

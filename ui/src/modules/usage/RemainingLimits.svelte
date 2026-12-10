@@ -1,8 +1,9 @@
 <script lang="ts">
   // "Remaining" — the top of the Usage page: how much of each subscription
   // limit is left, per provider login, and when it resets (GET /usage/limits).
-  // Numbers come from what the CLIs already write locally (Codex rollouts);
-  // a login Otto has nothing for says so, with why. A percent is never shown
+  // Numbers come from the CLIs themselves (Codex's live answer, else its
+  // rollouts); a login Otto has nothing for says so, with why, and so does
+  // a stale one. A percent is never shown
   // without its age once it is old (limitsText.ts keeps that rule).
   import { onMount } from 'svelte';
   import { router } from '../../lib/router.svelte';
@@ -15,12 +16,13 @@
   import {
     ageText,
     barTone,
-    creditsText,
+    creditsLine,
     isStale,
     limitSummary,
     meterLabel,
     planLabel,
     providerName,
+    usingCredits,
     windowReset,
     windowText,
   } from './limitsText';
@@ -90,7 +92,16 @@
               {#if !(a.check?.enabled && a.check.error)}<p class="reason small dim" data-testid="limits-unknown">{a.reason ?? 'Otto has no reading for this login.'}</p>{/if}
             {:else}
               {@const summary = limitSummary(a, stale, now)}
-              {#if summary.kind !== 'none'}
+              {@const credits = creditsLine(a, stale, now)}
+              {@const onCredits = usingCredits(a, now)}
+              <!-- Old numbers say why (the daemon's words), so they never read as the state now. -->
+              {#if stale && a.reason}<p class="reason small dim" data-testid="limits-stale-reason">{a.reason}</p>{/if}
+              {#if onCredits}
+                <!-- Used up, but turns go on and draw on credits: a warning, not "wait for the reset". -->
+                <p class="reached small partial" data-testid="limits-credits" data-kind="credits">
+                  <Icon name="warning" size={12} /> {credits}
+                </p>
+              {:else if summary.kind !== 'none'}
                 <!-- Partial: some model groups wait while others still run (warning, not danger). -->
                 <p class="reached small" class:partial={summary.kind === 'partial'} data-testid="limits-reached" data-kind={summary.kind}>
                   <Icon name="warning" size={12} /> {summary.text}
@@ -118,8 +129,8 @@
                   </div>
                 {/each}
               </div>
-              {#if creditsText(a.credits)}
-                <p class="credits small dim">{creditsText(a.credits)}</p>
+              {#if credits && !onCredits}
+                <p class="credits small dim" data-testid="limits-credits">{credits}</p>
               {/if}
             {/if}
             {#if a.provider === 'claude' && a.check}

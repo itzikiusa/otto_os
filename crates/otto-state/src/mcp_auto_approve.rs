@@ -4,6 +4,8 @@
 //! / category, the irreversible guardrail, scope ids) and the match itself live
 //! in the daemon (`otto_server::mcp_auto_approve`, `otto_mcp::auto_approve`).
 
+use std::collections::BTreeMap;
+
 use chrono::Utc;
 use otto_core::{new_id, Id, Result};
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,10 @@ pub struct McpAutoApproveRule {
     /// tool when this is true. Always false on a category rule.
     pub allow_irreversible: bool,
     pub note: Option<String>,
+    /// Narrowing (migration 0268): the rule covers only calls whose resolved
+    /// arguments carry each of these values. `None` = every call of the tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_match: Option<BTreeMap<String, String>>,
     pub created_by: Id,
     pub created_at: String,
     pub updated_at: String,
@@ -50,6 +56,7 @@ pub struct NewAutoApproveRule {
     pub target: String,
     pub allow_irreversible: bool,
     pub note: Option<String>,
+    pub args_match: Option<BTreeMap<String, String>>,
     pub created_by: Id,
 }
 
@@ -74,6 +81,11 @@ fn row_to_rule(r: &sqlx::sqlite::SqliteRow) -> McpAutoApproveRule {
         target: r.get("target"),
         allow_irreversible: r.get::<i64, _>("allow_irreversible") != 0,
         note: r.get("note"),
+        // Unreadable JSON cannot narrow anything: treated as a rule that
+        // matches no call (`otto_mcp::auto_approve::covers`), never as "any".
+        args_match: r.get::<Option<String>, _>("args_match").map(|s| {
+            serde_json::from_str(&s).unwrap_or_else(|_| BTreeMap::from([(String::new(), s)]))
+        }),
         created_by: r.get("created_by"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
@@ -143,8 +155,8 @@ impl McpAutoApproveRepo {
         sqlx::query(
             "INSERT INTO mcp_auto_approve_rules
                (id, name, enabled, scope, workspace_id, session_id, target_kind, target,
-                allow_irreversible, note, created_by, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                allow_irreversible, note, args_match, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&n.name)
@@ -156,6 +168,11 @@ impl McpAutoApproveRepo {
         .bind(&n.target)
         .bind(n.allow_irreversible as i64)
         .bind(&n.note)
+        .bind(
+            n.args_match
+                .as_ref()
+                .and_then(|m| serde_json::to_string(m).ok()),
+        )
         .bind(&n.created_by)
         .bind(&now)
         .bind(&now)
@@ -247,6 +264,7 @@ mod tests {
             target: target.into(),
             allow_irreversible: false,
             note: None,
+            args_match: None,
             created_by: user.clone(),
         }
     }

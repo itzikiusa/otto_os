@@ -1,6 +1,7 @@
-// API client ("Postman") store — workspace-scoped collections, requests,
-// environments, history, plus a live "draft" request the builder edits and
-// executes through the daemon. Reads `ws.currentId` only (never mutates it).
+// API client ("Postman") store — the person's collections, requests,
+// environments and history from EVERY workspace, plus a live "draft" request
+// the builder edits and executes through the daemon. Calls name the home
+// workspace (./apiClient/home.svelte.ts), never the active one.
 //
 // The one façade the UI imports (arch-6-03). It owns the workspace's lists,
 // their loading and the publication-ownership token, and forwards to its parts
@@ -34,6 +35,7 @@ import { ApiExecute } from './apiClient/execute.svelte';
 import { ApiCookies } from './apiClient/cookies.svelte';
 import { ApiCollectionsSync, type PostmanSyncSummary } from './apiClient/collectionsSync';
 import { importCurl, toCurl } from './apiClient/curl';
+import { ApiHome } from './apiClient/home.svelte';
 import { countOr0, RELOAD_FRESH_MS, summaryItems, type ApiCookie, type ApiDraft, type TabResponse } from './apiClient/model';
 
 export type { PostmanSyncSummary } from './apiClient/collectionsSync';
@@ -74,8 +76,8 @@ export class ApiClientStore {
   requestViewTick = $state(0);
   showRequestView(): void { this.requestViewTick++; }
 
-  // Workspace `settings.api_client` — owned here, not by the shell's ws store.
-  private get wsSettings(): ApiClientWsSettings | undefined { return ws.current?.settings?.api_client; }
+  // The home workspace's `settings.api_client` — owned here, not by the shell's ws store.
+  private get wsSettings(): ApiClientWsSettings | undefined { return this.home.settings; }
   get allowLocal(): boolean { return this.wsSettings?.allow_local === true; }
   get historyRetention(): { rows: number; days: number } {
     return { rows: countOr0(this.wsSettings?.history_max_rows), days: countOr0(this.wsSettings?.history_max_days) };
@@ -85,7 +87,8 @@ export class ApiClientStore {
   setHistoryRetention(rows: number, days: number): Promise<void> { return this.patchWsSettings({ history_max_rows: rows, history_max_days: days }); }
   setRunsKeep(keep: number): Promise<void> { return this.patchWsSettings({ automation_runs_keep: keep }); }
   private async patchWsSettings(patch: ApiClientWsSettings): Promise<void> {
-    if (ws.currentId && ws.current) await ws.patchSettings(ws.currentId, { api_client: patch });
+    const id = this.wsId();
+    if (id) await ws.patchSettings(id, { api_client: patch });
   }
 
   async ensureLoaded(): Promise<void> {
@@ -174,7 +177,9 @@ export class ApiClientStore {
     this.environments.find((e) => e.is_active) ?? null,
   );
 
-  wsId(): Id | null { return ws.currentId; }
+  /** The home workspace every call names (see ./apiClient/home.svelte.ts). */
+  readonly home = new ApiHome();
+  wsId(): Id | null { return this.home.id(); }
   base(): string | null { const id = this.wsId(); return id ? `/workspaces/${id}/api-client` : null; }
 
   /** Capture publication ownership; a server write may finish after this visit
@@ -212,8 +217,9 @@ export class ApiClientStore {
     const wid = this.wsId();
     const base = this.base();
     if (!wid || !base) return;
-    // Restore this workspace's persisted open tabs up front (works even when
-    // the fetches below fail — the drafts are device-local, not server data).
+    this.home.adopt(wid);
+    // Restore the persisted open tabs up front (works even when the fetches
+    // below fail — the drafts are device-local, not server data).
     this.restoreTabs(wid);
     if (
       !opts.force &&
@@ -393,9 +399,10 @@ export class ApiClientStore {
       void this.historyRefresh.request();
     }
   }
-  noteHistoryAppended(workspaceId: string, entryId?: string): void {
+  /** A send in ANY workspace landed: the list shows them all. */
+  noteHistoryAppended(_workspaceId: string, entryId?: string): void {
     if (appLive.connected()) this.wsHistoryLive = true;
-    if (workspaceId !== this.wsId()) return;
+    if (!this.wsId()) return;
     if (!this.historyLoaded && this.historyLoadError === null && this.historyRefresh.idle) return;
     void this.historyRefresh.request(entryId);
   }
@@ -460,17 +467,18 @@ export class ApiClientStore {
     }
   }
 
+  /** A row changed in ANY workspace (the lists hold them all). */
   noteClientChanged(ev: { workspace_id: Id; kind: string; id: Id | null; deleted: boolean }): void {
-    if (this.loadedAt?.wid !== ev.workspace_id || this.wsId() !== ev.workspace_id) {
-      if (this.loadedAt?.wid === ev.workspace_id) this.loadedAt = null;
+    const wid = this.wsId();
+    if (!wid || this.loadedAt?.wid !== wid) {
       if (ev.kind === 'automation') this.automationsLoadedAt = null;
       return;
     }
-    if ((this.bulkWritesByWs.get(ev.workspace_id) ?? 0) > 0 && (ev.kind === 'request' || ev.kind === 'collection')) return;
-    if (ev.kind === 'request' && ev.id && this.drafts.consumeOwnRequestEcho(this.echoKey(ev.workspace_id, ev.id, ev.deleted))) return;
-    const q = this.changeQueue?.wid === ev.workspace_id
+    if ((this.bulkWritesByWs.get(wid) ?? 0) > 0 && (ev.kind === 'request' || ev.kind === 'collection')) return;
+    if (ev.kind === 'request' && ev.id && this.drafts.consumeOwnRequestEcho(this.echoKey(wid, ev.id, ev.deleted))) return;
+    const q = this.changeQueue?.wid === wid
       ? this.changeQueue
-      : (this.changeQueue = { kinds: new Set(), requests: new Map(), wid: ev.workspace_id });
+      : (this.changeQueue = { kinds: new Set(), requests: new Map(), wid });
     if (ev.kind === 'request' && ev.id && q.requests.size < 50) q.requests.set(ev.id, ev.deleted);
     else q.kinds.add(ev.kind);
     if (this.changeTimer === null) this.changeTimer = setTimeout(() => void this.flushClientChanges(), 300);

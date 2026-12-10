@@ -246,7 +246,6 @@ pub(crate) async fn socks_proxy_lease(cfg: &SshTunnelConfig) -> Result<LeasedSoc
 /// cache eviction can never kill the `ssh -D` process mid-request.
 pub async fn resolve_socks_proxy_leased(
     ctx: &dyn ApiClientCtx,
-    wid: &Id,
     ssh_connection_id: Option<&Id>,
     actor: &Id,
 ) -> Result<Option<LeasedSocksProxy>, String> {
@@ -260,13 +259,8 @@ pub async fn resolve_socks_proxy_leased(
             conn.name
         ));
     }
-    // Global profiles (workspace_id = None) are visible everywhere; otherwise it
-    // must belong to this workspace.
-    if let Some(ws) = &conn.workspace_id {
-        if ws != wid {
-            return Err("SSH tunnel connection belongs to another workspace".into());
-        }
-    }
+    // Any workspace's profile: the API client is app-wide, and the actor's
+    // "shell" grant on the connection (above) is what decides its use.
     let cfg = ssh_config_from_conn(&conn)?;
     Ok(Some(socks_proxy_lease(&cfg).await?))
 }
@@ -275,15 +269,12 @@ pub async fn resolve_socks_proxy_leased(
 /// `ssh_connection_id`. `Ok(None)` when no tunnel is requested.
 pub async fn resolve_socks_proxy(
     ctx: &dyn ApiClientCtx,
-    wid: &Id,
     ssh_connection_id: Option<&Id>,
     actor: &Id,
 ) -> Result<Option<String>, String> {
-    Ok(
-        resolve_socks_proxy_leased(ctx, wid, ssh_connection_id, actor)
-            .await?
-            .map(|lease| lease.url),
-    )
+    Ok(resolve_socks_proxy_leased(ctx, ssh_connection_id, actor)
+        .await?
+        .map(|lease| lease.url))
 }
 
 #[cfg(test)]

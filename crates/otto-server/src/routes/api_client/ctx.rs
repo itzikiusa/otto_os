@@ -26,6 +26,17 @@ impl ApiClientCtx for ServerCtx {
         super::repo(self)
     }
 
+    async fn repo_for(&self, actor: &Id) -> otto_core::Result<ApiClientRepo> {
+        // No user row (a synthetic actor): the path's workspace only, as before.
+        let Ok(user) = otto_state::UsersRepo::new(self.pool.clone())
+            .get(actor)
+            .await
+        else {
+            return Ok(super::repo(self));
+        };
+        Ok(super::repo(self).within(super::reach(self, &user, WorkspaceRole::Editor).await?))
+    }
+
     fn secrets(&self) -> &Arc<dyn SecretStore> {
         &self.secrets
     }

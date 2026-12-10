@@ -82,12 +82,11 @@ describe('JenkinsConsole controller capture during build launch', () => {
           queuePolledOn.push(controllerId);
           return { stop() {} };
         },
-        confirmProd: async () => true,
+        runStartBuild: (c: { id: string }) => {
+          startedOn.push(c.id);
+          return startReq.promise;
+        },
         jenkinsApi: {
-          startBuild: (controllerId: string) => {
-            startedOn.push(controllerId);
-            return startReq.promise;
-          },
           queueItem: async (controllerId: string) => {
             queuePolledOn.push(controllerId);
             return { cancelled: true };

@@ -16,7 +16,7 @@ use otto_flows::security::Verdict;
 use otto_flows::types::{RunStatus, StartThreadFlowReq};
 use otto_flows::{FlowsService, RuntimeFlowExecutor, SecurityHost};
 use otto_ide::http::security_targets::{review_job, review_targets};
-use otto_security::review::fixture::{Fixture, ALICE, BOB, CBO_TOKEN};
+use otto_security::review::fixture::{Fixture, ALICE, BOB, PARTNER_TOKEN};
 use otto_security::review::profiles::{
     self, Extract, Inject, InjectAs, Kind, LoginSpec, ProfileSpec, Role, Secret, Source,
 };
@@ -136,7 +136,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
         .create("sec-review", "unused", "Reviewer", true)
         .await
         .unwrap();
-    // Two repositories the route discovery reads: the api's and the cbo's.
+    // Two repositories the route discovery reads: the api's and the partner's.
     let root = temp.path().join("ws");
     for (repo, code) in [
         (
@@ -148,7 +148,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
              router.get('/api/legacy/me', requireAuth, legacyMe);\n",
         ),
         (
-            "cbo",
+            "partner",
             "const router = express.Router();\nrouter.get('/v1/me', requireAuth, me);\n",
         ),
     ] {
@@ -180,19 +180,19 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
         kind: Kind::Static,
         inject: Inject {
             as_: InjectAs::Header,
-            name: "jwt-auth".into(),
+            name: "x-partner-key".into(),
         },
         ..ProfileSpec::default()
     };
-    let (cbo, cbo_accounts) = target(
+    let (partner, partner_accounts) = target(
         &pool,
         &secrets,
         owner,
-        ("cbo", fixture.cbo_url(), &root.join("cbo")),
+        ("partner", fixture.partner_url(), &root.join("partner")),
         vec![(
             operator,
             Secret::Static {
-                value: CBO_TOKEN.into(),
+                value: PARTNER_TOKEN.into(),
             },
         )],
     )
@@ -274,7 +274,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
         preset_id: "/security".into(),
         root_session_id: None,
         title: Some("Review the gateways".into()),
-        prompt: "Review the api and the cbo\nOTTO_FAKE: reply {\"declined\":{\"reason\":\"not allowed here\"}}"
+        prompt: "Review the api and the partner\nOTTO_FAKE: reply {\"declined\":{\"reason\":\"not allowed here\"}}"
             .into(),
         cwd: ws.root_path.clone(),
         skills: vec![],
@@ -287,7 +287,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
                 "lanes": ["access_control", "exposure"],
                 "targets": [
                     {"target_id": api, "primary": api_accounts[0], "secondary": api_accounts[1]},
-                    {"target_id": cbo, "primary": cbo_accounts[0]},
+                    {"target_id": partner, "primary": partner_accounts[0]},
                 ],
                 "fix": false,
             },
@@ -331,7 +331,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
             .filter(|f| f.meta.get("target").and_then(Value::as_str) == Some(target))
             .collect()
     };
-    for target in ["api", "cbo"] {
+    for target in ["api", "partner"] {
         assert!(
             !on(target).is_empty(),
             "no daemon finding on {target}: {:#?}",
@@ -379,7 +379,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
     secrets_seen.extend([
         ALICE.1.into(),
         BOB.1.into(),
-        CBO_TOKEN.into(),
+        PARTNER_TOKEN.into(),
         UNPICKED.into(),
     ]);
     let mut transcripts = String::new();
@@ -469,4 +469,88 @@ async fn a_cancelled_review_job_sends_no_request() {
     .await;
     assert!(fixture.arrivals().is_empty(), "{job}");
     assert!(job["notes"].to_string().contains("cancelled"), "{job}");
+}
+
+/// POST `body` to `uri` on the IDE router as `user` (the auth middleware's extension).
+async fn post_as(
+    app: &axum::Router,
+    user: &otto_core::domain::User,
+    uri: &str,
+    body: Value,
+) -> (axum::http::StatusCode, Value) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let mut req = axum::http::Request::post(uri)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    req.extensions_mut()
+        .insert(otto_core::auth::AuthUser(user.clone()));
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// The set-up wizard's "Add target" exactly as it sends it for a Production
+/// target: an https staging URL, the disabled rate field's forced 1 req/s, no
+/// excludes or expected notes, an absolute repository picked with Browse….
+/// It is saved safe and unconfirmed; a repository outside the workspace is
+/// refused with the folder it must be in, a missing one says so.
+#[tokio::test]
+async fn the_wizard_s_production_target_is_saved_and_a_refusal_says_what_to_pick() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = otto_server::test_support::mem_pool().await;
+    let user = otto_state::UsersRepo::new(pool.clone())
+        .create("sec-setup", "unused", "Reviewer", true)
+        .await
+        .unwrap();
+    let root = temp.path().join("ws");
+    std::fs::create_dir_all(root.join("shop")).unwrap();
+    std::fs::create_dir_all(temp.path().join("elsewhere")).unwrap();
+    let ws = otto_state::WorkspacesRepo::new(pool.clone())
+        .create("Shop", root.to_str().unwrap(), &user.id)
+        .await
+        .unwrap();
+    let ctx = otto_server::ServerCtx::for_tests(&pool, temp.path().join("data")).await;
+    let app = otto_ide::api_router(Arc::new(ctx));
+    let uri = format!("/workspaces/{}/security-targets", ws.id);
+    let body = |name: &str, repo: &Path| {
+        json!({"name": name, "base_url": "https://staging.example.com", "repo_path": repo,
+            "environment": "production", "unsafe_methods_ok": false, "path_excludes": [],
+            "expected": [], "rate_rps": 1})
+    };
+
+    let (status, saved) = post_as(&app, &user, &uri, body("shop", &root.join("shop"))).await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["environment"], "production");
+    assert_eq!(saved["base_url"], "https://staging.example.com");
+    assert_eq!(saved["rate_rps"], 1.0);
+    assert_eq!(saved["allowed_methods"], json!(["GET", "HEAD", "OPTIONS"]));
+    assert_eq!(saved["path_excludes"], json!([]));
+    assert_eq!(
+        saved["confirmation"],
+        Value::Null,
+        "a new target is unconfirmed"
+    );
+    assert_eq!(saved["profiles"], json!([]));
+
+    let outside = temp.path().join("elsewhere");
+    let (status, refused) = post_as(&app, &user, &uri, body("other", &outside)).await;
+    assert_eq!(status, 400, "{refused}");
+    let text = refused.to_string();
+    assert!(
+        text.contains(root.to_str().unwrap()),
+        "names the workspace folder: {text}"
+    );
+
+    let (status, missing) = post_as(&app, &user, &uri, body("gone", &root.join("nope"))).await;
+    assert_eq!(status, 400, "{missing}");
+    assert!(
+        missing.to_string().contains("There is no folder at"),
+        "{missing}"
+    );
 }

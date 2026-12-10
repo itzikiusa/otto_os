@@ -190,7 +190,16 @@ pub const DEFAULT_ENABLED: &[&str] = &[
     "jenkins_get_build",
     "jenkins_lint",
     "jenkins_steps",
+    "ci_environments",
+    "jenkins_get_job",
+    "jenkins_wait_build",
     // (Vault v2 structural reads removed — Vault feature disabled.)
+    // Argo CD reads (`ci`: View).
+    "argocd_list_apps",
+    "argocd_get_app",
+    // GitHub Actions reads (`ci`: View); the log outline is opt-in.
+    "gha_list_runs",
+    "gha_get_run",
 ];
 pub const DANGEROUS: &[&str] = &[
     "start_thread_flow",
@@ -312,6 +321,13 @@ pub const DANGEROUS: &[&str] = &[
     // Mobile Simulators & Emulators controls (`browser`: Edit, reversible).
     "sim_action",
     "sim_input",
+    // Jenkins actions (`jenkins`: Edit; replayed as the person once approved).
+    "jenkins_build",
+    "jenkins_build_action",
+    // Argo CD sync / rollback / stop / Rollout verbs (`ci`: Edit).
+    "argocd_action",
+    // GitHub Actions dispatch / re-run / cancel / deployment review (`ci`: Edit).
+    "gha_action",
 ];
 
 /// The **irreversible** tier of [`DANGEROUS`] — the guardrail for auto-approve
@@ -340,6 +356,14 @@ pub const IRREVERSIBLE: &[&str] = &[
     "query_db",
     // Removes the clip row and its audio file.
     "delete_voice_clip",
+    // A started build deploys, an aborted one or an answered input step
+    // cannot be taken back.
+    "jenkins_build",
+    "jenkins_build_action",
+    // A sync / rollback / Rollout verb against a live cluster through Argo CD.
+    "argocd_action",
+    // A dispatched or re-run workflow deploys; an approved deployment goes out.
+    "gha_action",
 ];
 
 /// The IRREVERSIBLE writers an agent session's in-session stdio bridge
@@ -369,6 +393,20 @@ pub const NATIVE_SESSION_WRITERS: &[&str] = &[
     // them straight to their routes, so they ride the governed path too.
     "aws_logs_insights",
     "aws_athena_query",
+];
+
+/// Governed tools whose route refuses an agent session's credential outright
+/// (the CI actions: a person confirms them). The governed path runs such a
+/// call as the person once a person approved it or the person's
+/// auto-approve rule covered it — the approval is the confirmation — and
+/// otherwise keeps the agent binding, which the route refuses. A token's
+/// write grant never skips their card. Each entry must also be in
+/// [`DANGEROUS`].
+pub const GOVERNED_AS_PERSON: &[&str] = &[
+    "argocd_action",
+    "jenkins_build",
+    "jenkins_build_action",
+    "gha_action",
 ];
 
 /// Governed tools whose self-call target is a PERSON-ONLY (Admin-class)
@@ -639,6 +677,8 @@ pub const OPT_IN_READS: &[&str] = &[
     "k8s_logs",
     "sim_logs",
     "jenkins_build_log",
+    "jenkins_build_outline",
+    "gha_run_outline",
     // (search_memory + Vault v2 content reads removed — Vault feature disabled.)
 ];
 
@@ -1288,6 +1328,8 @@ fn extra_tool_specs() -> impl Iterator<Item = Value> {
         .chain(super::goals::specs())
         .chain(super::simulators::specs())
         .chain(super::jenkins::specs())
+        .chain(super::argocd::specs())
+        .chain(super::gha::specs())
         .chain(ui_commands::specs())
 }
 
@@ -2121,6 +2163,35 @@ pub async fn detail_with_target(pool: &otto_state::DbPool, tool: &str, args: &Va
                 .map(|c| ("Cluster", c.name, c.environment)),
             None => None,
         }
+    } else if short.starts_with("argocd_") {
+        match id("connection_id") {
+            Some(id) => sqlx::query_as::<_, (String, String)>(
+                "SELECT name, environment FROM argocd_connections WHERE id = ?",
+            )
+            .bind(&id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .map(|(name, env)| {
+                let env = otto_core::domain::Environment::parse(&env).unwrap_or_default();
+                ("Argo CD connection", name, env)
+            }),
+            None => None,
+        }
+    } else if short.starts_with("gha_") {
+        match id("connection_id") {
+            Some(id) => {
+                sqlx::query_scalar::<_, String>("SELECT name FROM gha_connections WHERE id = ?")
+                    .bind(&id)
+                    .fetch_optional(pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|name| ("GitHub Actions connection", name, Default::default()))
+            }
+            None => None,
+        }
     } else if short.starts_with("aws_") {
         match id("account_id") {
             Some(id) => otto_state::AwsAccountsRepo::new(pool.clone())
@@ -2130,6 +2201,11 @@ pub async fn detail_with_target(pool: &otto_state::DbPool, tool: &str, args: &Va
                 .map(|a| ("AWS account", a.name, a.environment)),
             None => None,
         }
+    } else if short.starts_with("jenkins_") {
+        if let Some(d) = jenkins_target(pool, &detail, args).await {
+            return d;
+        }
+        None
     } else {
         None
     };
@@ -2168,6 +2244,36 @@ pub async fn detail_with_target(pool: &otto_state::DbPool, tool: &str, args: &Va
     }
 }
 
+/// A Jenkins action's card: the controller by name, PRODUCTION when it is
+/// tagged so or the job (or input step) matches its production pattern, and
+/// the Jenkins user the action is sent as.
+async fn jenkins_target(pool: &otto_state::DbPool, detail: &str, args: &Value) -> Option<String> {
+    let id = args.get("controller_id").and_then(Value::as_str)?;
+    let (name, env, user, pattern): (String, String, String, String) = sqlx::query_as(
+        "SELECT name, environment, username, prod_pattern FROM jenkins_controllers WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .ok()??;
+    let named = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let hay = format!("{} {}", named("job"), named("input_id"));
+    let prod = env == "prod"
+        || pattern
+            .split(',')
+            .map(|w| w.trim().to_lowercase())
+            .any(|w| !w.is_empty() && hay.contains(&w));
+    Some(format!(
+        "{}Jenkins '{name}': {detail} — sent as Jenkins user '{user}'",
+        if prod { "PRODUCTION · " } else { "" }
+    ))
+}
+
 /// Build the human-facing approval detail. For scheduled-task create/update it
 /// surfaces the prompt + cadence + destination so the approver knows exactly what
 /// recurring autonomous capability they are granting (security review fix).
@@ -2178,6 +2284,9 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> String {
         .or_else(|| super::flows::dangerous_detail(short, args))
         .or_else(|| super::goals::dangerous_detail(short, args))
         .or_else(|| super::simulators::dangerous_detail(short, args))
+        .or_else(|| super::jenkins::dangerous_detail(short, args))
+        .or_else(|| super::argocd::dangerous_detail(short, args))
+        .or_else(|| super::gha::dangerous_detail(short, args))
     {
         return d;
     }

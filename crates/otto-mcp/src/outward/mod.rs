@@ -14,9 +14,11 @@
 //! - [`jsonrpc`] — the Streamable HTTP JSON-RPC framing behind the narrow
 //!   [`OutwardTools`] trait the server implements.
 
+pub mod argocd;
 pub mod catalog;
 pub mod exec;
 pub mod flows;
+pub mod gha;
 pub mod goals;
 pub mod jenkins;
 pub mod jsonrpc;

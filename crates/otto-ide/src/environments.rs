@@ -30,6 +30,8 @@ mod tests;
 mod tests_coverage;
 #[cfg(test)]
 mod tests_runs;
+#[cfg(test)]
+mod tests_stop;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -495,6 +497,8 @@ pub struct EnvironmentManager {
     snapshots: Arc<RwLock<SnapshotStore>>,
     snapshots_hydrated: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    /// Signals each run start, stop request and end (`GET /ide/runs/events`).
+    run_changes: tokio::sync::broadcast::Sender<()>,
 }
 
 impl EnvironmentManager {
@@ -513,6 +517,7 @@ impl EnvironmentManager {
             snapshots: Arc::new(RwLock::new(SnapshotStore::default())),
             snapshots_hydrated: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(1)),
+            run_changes: tokio::sync::broadcast::channel(16).0,
         }
     }
 
@@ -824,7 +829,7 @@ impl EnvironmentManager {
         let handles: Vec<Arc<runner::ActiveRunHandle>> =
             self.runs.iter().map(|e| Arc::clone(e.value())).collect();
         for h in handles {
-            let _ = h.stop();
+            let _ = h.stop(true);
         }
         for pid in pids {
             runner_proc::cleanup_remaining_process_group(Some(pid), true).await;
