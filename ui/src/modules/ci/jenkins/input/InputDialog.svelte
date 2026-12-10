@@ -148,7 +148,7 @@
     {#if step && data}
       <div class="body" data-testid="jk-input">
         <p class="lead">
-          <strong>{label} #{number}</strong> is paused on an input step.{#if canAnswer} Your answer is sent to Jenkins as
+          <strong>{label} #{number}</strong> is paused on an input step.{#if canAnswer}{' '}Your answer is sent to Jenkins as
           <strong>{who}</strong> and everyone who can see this build sees it.{/if}
         </p>
         {#if data.inputs.length > 1}
