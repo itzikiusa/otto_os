@@ -40,6 +40,10 @@
   let { rows, q, selWf, selRun, scroll, error, rate, menu, rowmenu, onq, onfold, onrepo, onworkflow, onrun, onscroll, onretry }: Props = $props();
 
   const rowH = $derived(viewport.navDrawer ? 64 : 48);
+  /** One row looks selected: the open waiting run's row, else the open workflow's first row (Pinned/Recent before All). */
+  const selKey = $derived(
+    (rows.find((r) => r.kind === 'run' && r.run.id === selRun) ?? rows.find((r) => r.kind === 'wf' && selWf === `${r.repo}#${r.id}`))?.key ?? null,
+  );
   const resetAt = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   function onmenu(e: MouseEvent, r: PaneRow): void {
     const items = rowmenu(r);
@@ -82,9 +86,9 @@
             <button
               type="button"
               class="item"
-              class:sel={selRun === r.run.id}
+              class:sel={selKey === r.key}
               style:block-size="{rowH}px"
-              aria-current={selRun === r.run.id ? 'true' : undefined}
+              aria-current={selKey === r.key ? 'true' : undefined}
               title="{r.run.name} #{r.run.run_number} · {r.run.repo} · {st.label}"
               onclick={() => onrun(r)}
               oncontextmenu={(e) => onmenu(e, r)}
@@ -100,9 +104,9 @@
               type="button"
               class="item"
               class:nested={r.nested}
-              class:sel={selWf === `${r.repo}#${r.id}`}
+              class:sel={selKey === r.key}
               style:block-size="{rowH}px"
-              aria-current={selWf === `${r.repo}#${r.id}` ? 'true' : undefined}
+              aria-current={selKey === r.key ? 'true' : undefined}
               title="{r.name} · {r.repo}{st ? ` · ${st.label}` : ''}"
               onclick={() => onworkflow(r.repo, r.id)}
               oncontextmenu={(e) => onmenu(e, r)}
