@@ -57,6 +57,24 @@ workspace is active. Switching the active workspace reloads and resets nothing.
   both stay; the collections tree and the environment picker show the origin
   workspace as a small label next to such names only.
 - **One active environment** app-wide: activating one deactivates the rest.
+- **Removing a workspace loses nothing.** Otto's workspace delete is a
+  remove (an archive, restorable from *Removed workspaces…*); no API row is
+  deleted or moved. Its collections, requests, environments (with their
+  Keychain secrets — the references are per row id), automations, runs and
+  history stay listed and usable from every other workspace, and from the
+  next one added when it was the last. If it was this device's home, the next
+  load adopts the active workspace as home and carries the old home's open
+  tabs and folds over. (No code path hard-deletes a workspace row; only that
+  would cascade-delete its API rows.)
+- **MCP tokens pinned to one workspace.** The pin does not narrow the API
+  client. Agents call the same routes under the pinned workspace's path, and
+  those routes are app-wide, so a pinned token sees — and, within its own
+  read/write scope and the usual approvals, uses — every API item its user
+  reaches: `api_list` and `api_history` list all of them, and a request,
+  environment or automation named by id or name resolves across them (the
+  friendly-reference lookup reads the same app-wide `/overview`). To keep an
+  agent away from another workspace's API items, give it a user (or token
+  owner) who is not a member there, not a workspace pin.
 - **Upgrading.** The first open merges what this device kept per workspace —
   open tabs (`otto_api_tabs_v1:<workspace>`) and folded folders
   (`otto_api_col_collapsed:<workspace>`) — into the home's slots; the old slots

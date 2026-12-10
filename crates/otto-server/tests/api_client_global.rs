@@ -464,3 +464,64 @@ async fn a_member_reaches_only_their_workspaces() {
         .await;
     assert_eq!(st, 403, "nor file into its collection");
 }
+
+/// Removing a workspace (Otto's "delete": an archive, restorable from
+/// "Removed workspaces…") loses no API item: its collections, requests,
+/// environments (with Keychain secrets) and history stay listed and usable
+/// from the remaining workspace — and, with none left, from the next one.
+#[tokio::test]
+async fn removing_a_workspace_loses_no_api_item() {
+    use wiremock::matchers::{header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(header("authorization", "Bearer secret-of-wb"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .mount(&upstream)
+        .await;
+    let d = boot().await;
+    let (_, env_b) = seed(&d, &upstream.uri()).await;
+    let t = &d.alice;
+    let (st, _) = d.send("DELETE", t, "/workspaces/wb", None).await;
+    assert_eq!(st, 204);
+    assert_eq!(d.names(t, "wa", "collections").await, ["Shop", "Shop"]);
+    assert_eq!(
+        d.names(t, "wa", "requests/summaries").await,
+        ["List items", "List items"]
+    );
+    assert_eq!(d.names(t, "wa", "environments").await, ["dev-wa", "dev-wb"]);
+    let resp = d
+        .ok(
+            "POST",
+            t,
+            "/workspaces/wa/api-client/execute",
+            Some(
+                json!({"method": "GET", "url": "{{base}}/wb", "environment_id": env_b,
+                "headers": [{"key": "Authorization", "value": "Bearer {{TOKEN}}"}]}),
+            ),
+        )
+        .await;
+    assert_eq!(
+        resp["status"], 200,
+        "wb's stored secret still resolves: {resp}"
+    );
+    assert_eq!(d.names(t, "wa", "history/summaries").await.len(), 3);
+    // wb's member keeps reaching what came from wb, as restoring it would show.
+    assert_eq!(d.names(&d.bob, "wb", "collections").await, ["Shop"]);
+
+    // The last workspace goes too: nothing is deleted, and the next
+    // workspace the person adds lists all of it.
+    let (st, _) = d.send("DELETE", t, "/workspaces/wa", None).await;
+    assert_eq!(st, 204);
+    sqlx::query(
+        "INSERT INTO workspaces (id, name, root_path, settings_json, archived, created_at)
+         VALUES ('wc', 'wc', '/tmp', '{}', 0, ?)",
+    )
+    .bind(Utc::now().to_rfc3339())
+    .execute(&d.pool)
+    .await
+    .unwrap();
+    assert_eq!(d.names(t, "wc", "collections").await, ["Shop", "Shop"]);
+    assert_eq!(d.names(t, "wc", "environments").await, ["dev-wa", "dev-wb"]);
+    assert_eq!(d.names(t, "wc", "history/summaries").await.len(), 3);
+}
