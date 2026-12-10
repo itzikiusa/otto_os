@@ -118,7 +118,7 @@ class EnvStore {
   source(controller: string, job: string): Loaded<JenkinsEnvSources> {
     return this.sources[keyOf(controller, job)] ?? empty();
   }
-  /** `commits`: the rows' source commits, named from the cache after the read. */
+  /** `commits`: the rows' versions; their source commits are fetched and named after the read. */
   loadSources(controller: string, job: string, filter: string, force = false, commits: string[] = []): void {
     this.#run(this.sources, keyOf(controller, job), filter, force, () => envApi.sources(controller, job, filter, commits));
   }

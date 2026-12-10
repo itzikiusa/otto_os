@@ -124,12 +124,18 @@ e.g. after a Storage clean-up). Its source half needs nothing from the
 network once both source commits are in the cache (after the source card or
 an earlier compare); otherwise it lists the release branches and tags
 (`ls-remote`) and fetches the history of the matching ones (commits only;
-trees too when a folder narrows it).
+trees too when a folder narrows it), plus, whatever the filter, the refs that
+hold a source commit the cache lacks: the branches and tags whose tip is that
+commit, else (the branch moved on) the first 10 branches whose name contains
+the version's release (`6.00.09` in `6.00.09-370-879dcda3`).
 
 The **source card** lists the refs with `git ls-remote` (the first 500 by name
 when more match), then fetches the history of the listed ones the cache lacks
 in one fetch — the same history a compare fetches, so the next compare needs
-none — and reads all their dates with one local git. A re-read with no new
+none — and reads all their dates with one local git. The rows' source commits
+ride in that fetch the same way (by tip, else by release), so the table's By
+column and the compare find them even when the filter matches only marker
+tags on other commits; the card still lists only the filter's refs. A re-read with no new
 ref is one network git, a new tag two. If that fetch fails or times out, the
 list comes back undated, by name. The table and the card are separate
 requests: the table never waits for the card, and a long first history fetch
@@ -174,4 +180,4 @@ the next read fetches what it needs again.
 | "timed out after 30s" | The git host did not answer; check the address and your network / VPN. |
 | A row says "No such branch" | The filled branch does not exist: check the deploy name, project and template, or type the branch for this job. |
 | Version shows "—" | The version key is not in the file at that path and the commit subject has no `ver:`; fix the key or the path. |
-| Source commits: "… is not on a branch or tag the releases filter matches" | Widen the releases filter so it includes the branches the versions were built from. |
+| Source commits: "… is not in the source repository's history Otto read …" | The commit is on no branch or tag the filter matches, no ref has it as its tip, and no branch is named for its release: it may be on a branch that no longer exists. Widen the releases filter to include the branch it was built from, if there is one. |
