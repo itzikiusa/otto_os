@@ -323,7 +323,7 @@ fn a_5_mb_log_parses_quickly_and_whole() {
     let mut i = 0u64;
     while text.len() < 5 * 1024 * 1024 {
         let s = i / 2000;
-        if i % 2000 == 0 {
+        if i.is_multiple_of(2000) {
             text.push_str(&format!(
                 "2026-01-02T03:{:02}:{:02}.0000000Z ##[group]Run step {s}\n",
                 s / 60 % 60,

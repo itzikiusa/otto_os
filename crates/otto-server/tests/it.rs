@@ -26,8 +26,6 @@ mod agent_run_recovery;
 mod api_client_global;
 #[path = "argocd_governed.rs"]
 mod argocd_governed;
-#[path = "gha_governed.rs"]
-mod gha_governed;
 #[path = "auth_security.rs"]
 mod auth_security;
 #[path = "canvas_refs_api.rs"]
@@ -40,6 +38,8 @@ mod email_sender_storage;
 mod flows_api_check;
 #[path = "foundation_integrity.rs"]
 mod foundation_integrity;
+#[path = "gha_governed.rs"]
+mod gha_governed;
 #[path = "git_spawn_guard.rs"]
 mod git_spawn_guard;
 #[path = "grants_api.rs"]
