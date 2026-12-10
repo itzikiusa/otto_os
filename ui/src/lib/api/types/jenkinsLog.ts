@@ -11,7 +11,8 @@ export type JenkinsLogKind =
   | 'tests' | 'frontend' | 'stack' | 'fields' | 'app_log' | 'git' | 'input'
   | 'k8s' | 'group' | 'plain';
 
-export type JenkinsLogStageStatus = 'success' | 'failed' | 'skipped' | 'running' | 'waiting';
+export type JenkinsLogStageStatus =
+  | 'success' | 'failed' | 'unstable' | 'aborted' | 'skipped' | 'running' | 'waiting';
 export type JenkinsLogBlockStatus = 'ok' | 'failed' | 'warning' | 'running' | 'waiting';
 
 /** A line range: `[first, end)`, 0-based line indexes (shown as index + 1). */
@@ -33,6 +34,8 @@ export interface JenkinsLogStage {
   kind: 'root' | 'stage' | 'branch';
   status: JenkinsLogStageStatus;
   lines: JenkinsLogRange;
+  /** Byte range in the cached text. */
+  bytes: [number, number];
   /** Unix ms of its first / last timestamped line (consoles with timestamps). */
   start_ms?: number;
   end_ms?: number;
@@ -84,6 +87,8 @@ export interface JenkinsLogBlock {
   summary?: string;
   status: JenkinsLogBlockStatus;
   lines: JenkinsLogRange;
+  /** Byte range in the cached text. */
+  bytes: [number, number];
   errors: number;
   warnings: number;
   start_ms?: number;
