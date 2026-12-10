@@ -1,0 +1,83 @@
+// One job's build facts (docs/contracts/api.md "Jenkins: pins, build facts,
+// history and search"): the newest page, read once when the job is opened
+// (the build picker and the facts row read it), and the History tab's own
+// filtered, paged list with stage ticks. Kept per connection in page memory
+// (jenkinsPageMemory.ts), so a return paints it without a request.
+import { jenkinsApi } from '../../../lib/api/jenkins';
+import { loadErrorText } from '../../../lib/loadError';
+import type { JenkinsBuildFacts, JenkinsHistory, JenkinsResultFilter } from '../../../lib/api/types';
+import type { HistoryResult } from './jenkinsViewState';
+
+/** The History tab's filter words → the route's `result`. */
+const RESULT: Record<HistoryResult, JenkinsResultFilter | undefined> = {
+  all: undefined,
+  success: 'success',
+  failure: 'failure',
+  running: 'running',
+  aborted: 'aborted',
+};
+
+export class JenkinsHistoryStore {
+  /** The job the data below belongs to. */
+  job = $state<string | null>(null);
+  /** The newest page, unfiltered (picker, facts row). */
+  recent = $state.raw<JenkinsHistory | null>(null);
+  recentError = $state('');
+  /** The History tab: what it shows, for which query. */
+  tab = $state.raw<JenkinsHistory | null>(null);
+  tabKey = $state('');
+  tabLoading = $state(false);
+  tabMore = $state(false);
+  tabError = $state('');
+  private seq = 0;
+  private tabSeq = 0;
+
+  /** The cached facts of build `n` of the open job. */
+  facts(n: number | null): JenkinsBuildFacts | undefined {
+    if (n === null) return undefined;
+    return this.recent?.rows.find((r) => r.number === n) ?? this.tab?.rows.find((r) => r.number === n);
+  }
+
+  /** A job was opened (or its builds changed): read its newest page. */
+  async open(ctrlId: string, job: string, isCurrent: () => boolean, refresh = true): Promise<void> {
+    if (this.job !== job) {
+      this.job = job;
+      this.recent = null;
+      this.tab = null;
+      this.tabKey = '';
+    }
+    const my = ++this.seq;
+    try {
+      const r = await jenkinsApi.history(ctrlId, job, { refresh, limit: 30 });
+      if (my !== this.seq || !isCurrent() || this.job !== job) return;
+      this.recent = r;
+      this.recentError = '';
+    } catch (e) {
+      if (my === this.seq && isCurrent()) this.recentError = loadErrorText(e);
+    }
+  }
+
+  /** The History tab's list for (search, result); `more` appends the next page. */
+  async loadTab(ctrlId: string, job: string, search: string, result: HistoryResult, isCurrent: () => boolean, more = false): Promise<void> {
+    const key = `${job}\n${search.trim()}\n${result}`;
+    const offset = more ? this.tab?.next_offset : 0;
+    if (more && (offset === undefined || this.tabKey !== key)) return;
+    const my = ++this.tabSeq;
+    if (more) this.tabMore = true;
+    else this.tabLoading = true;
+    try {
+      const r = await jenkinsApi.history(ctrlId, job, { offset, limit: 50, q: search.trim() || undefined, result: RESULT[result], stages: true });
+      if (my !== this.tabSeq || !isCurrent()) return;
+      this.tab = more && this.tab ? { ...r, rows: [...this.tab.rows, ...r.rows] } : r;
+      this.tabKey = key;
+      this.tabError = '';
+    } catch (e) {
+      if (my === this.tabSeq && isCurrent()) this.tabError = loadErrorText(e);
+    } finally {
+      if (my === this.tabSeq) {
+        this.tabLoading = false;
+        this.tabMore = false;
+      }
+    }
+  }
+}

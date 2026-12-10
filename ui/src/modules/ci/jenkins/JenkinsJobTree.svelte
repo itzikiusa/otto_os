@@ -6,6 +6,10 @@
   //   across virtualized rows via pinnedIndex + scrollIndex.
   // - Supports per-folder & root pagination ("Load more" past child 500) and
   //   surfaces stale-refresh errors inline without hiding the populated tree.
+  // - Above the tree, the groups of DESIGN §3 (jobGroups.ts): Waiting for
+  //   input, Pinned, Recent, then the All jobs header; each folds and the
+  //   console keeps which. A pin toggle on a job's row (hover / focus, and its
+  //   menu). The list's scroll position is handed back to the console to keep.
   import { tick } from 'svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import SideRow from '../../../lib/components/side/SideRow.svelte';
@@ -13,8 +17,12 @@
   import type { IconName } from '../../../lib/components/Icon.svelte';
   import type { GlyphStatus } from '../../../lib/components/StatusGlyph.svelte';
   import type { MenuItem } from '../../../lib/contextmenu.svelte';
+  import Icon from '../../../lib/components/Icon.svelte';
   import { rel } from '../../../lib/stores/now.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
   import { buildStatus, isContainer, jobLabel, visibleRows, type PagedJenkinsJob } from './jenkinsModel';
+  import { groupRows, type GroupEntry, type GroupRow } from './jobGroups';
+  import type { JobGroup } from './jenkinsViewState';
 
   interface Props {
     tree: PagedJenkinsJob[];
@@ -35,7 +43,22 @@
     onretrytree: () => void;
     onclearfilter: () => void;
     rowmenu: (j: PagedJenkinsJob) => MenuItem[];
+    /** The groups above the tree (all empty: the tree alone). */
+    groups?: { waiting: GroupEntry[]; pinned: GroupEntry[]; recent: GroupEntry[] };
+    collapsed?: ReadonlySet<JobGroup>;
+    ontogglegroup?: (g: JobGroup) => void;
+    /** Leaf jobs (on this connection) shown pinned. */
+    pinned?: ReadonlySet<string>;
+    onpin?: (job: string, on: boolean) => void;
+    onopenentry?: (e: GroupEntry) => void;
+    entrymenu?: (e: GroupEntry) => MenuItem[];
+    /** Leaf jobs loaded (the All jobs count). */
+    allCount?: number | null;
+    /** The list's scroll position to restore once, and where it goes on scroll. */
+    scroll?: number;
+    onscroll?: (top: number) => void;
   }
+  const NO_GROUPS = { waiting: [], pinned: [], recent: [] };
   let {
     tree,
     open,
@@ -55,9 +78,20 @@
     onretrytree,
     onclearfilter,
     rowmenu,
+    groups = NO_GROUPS,
+    collapsed = new Set<JobGroup>(),
+    ontogglegroup,
+    pinned = new Set<string>(),
+    onpin,
+    onopenentry,
+    entrymenu,
+    allCount = null,
+    scroll = 0,
+    onscroll,
   }: Props = $props();
 
   type FlatItem =
+    | GroupRow
     | { kind: 'job'; key: string; job: PagedJenkinsJob; depth: number }
     | { kind: 'folder_loading'; key: string; job: PagedJenkinsJob; depth: number }
     | { kind: 'folder_error'; key: string; job: PagedJenkinsJob; depth: number; error: string }
@@ -82,11 +116,12 @@
     other: 'file',
   };
 
-  const rows = $derived(visibleRows(tree, open, filter));
+  const head = $derived(groupRows(groups, collapsed, filter, allCount));
+  const rows = $derived(head.allOpen ? visibleRows(tree, open, filter) : []);
   const hasFilter = $derived(!!filter.trim());
 
   const items = $derived.by<FlatItem[]>(() => {
-    const out: FlatItem[] = [];
+    const out: FlatItem[] = [...head.head];
     // Track open container stack so each folder's "Load more" appears right after its children.
     const stack: { job: PagedJenkinsJob; depth: number }[] = [];
     const flushDeeperThan = (depth: number) => {
@@ -125,13 +160,29 @@
     }
     flushDeeperThan(0);
 
-    if (rootNextOffset !== null && !hasFilter) {
+    if (rootNextOffset !== null && !hasFilter && head.allOpen) {
       out.push({ kind: 'root_more', key: 'more:__root__', depth: 0 });
     }
     return out;
   });
 
   let treeEl = $state<HTMLDivElement | null>(null);
+  /** Phone rows are taller (DESIGN phone screen 1: 60 px, two lines). */
+  const rowH = $derived(viewport.isPhone ? 60 : 48);
+
+  // Restore the kept scroll position once the list has rows, then report each
+  // change (scroll does not bubble: listened for in the capture phase).
+  let restored = false;
+  $effect(() => {
+    if (restored || !treeEl || items.length === 0) return;
+    restored = true;
+    const list = treeEl.querySelector<HTMLElement>('.tree-vlist');
+    if (list && scroll > 0) list.scrollTop = scroll;
+  });
+  function onScrollCapture(e: Event): void {
+    const t = e.target as HTMLElement;
+    if (restored && t.classList?.contains('tree-vlist')) onscroll?.(t.scrollTop);
+  }
   let focusedIndex = $state(-1);
   let scrollIndex = $state(-1);
   let scrollVersion = $state(0);
@@ -152,24 +203,19 @@
     target?.focus();
   }
 
+  const interactive = (it: FlatItem) => it.kind !== 'folder_loading' && it.kind !== 'folder_error';
+
   function nextInteractive(from: number, dir: 1 | -1): number {
-    for (let i = from + dir; i >= 0 && i < items.length; i += dir) {
-      const k = items[i].kind;
-      if (k === 'job' || k === 'folder_more' || k === 'root_more') return i;
-    }
+    for (let i = from + dir; i >= 0 && i < items.length; i += dir) if (interactive(items[i])) return i;
     return from;
   }
 
   function firstInteractive(): number {
-    return items.findIndex((it) => it.kind === 'job' || it.kind === 'folder_more' || it.kind === 'root_more');
+    return items.findIndex(interactive);
   }
 
   function lastInteractive(): number {
-    for (let i = items.length - 1; i >= 0; i--) {
-      const k = items[i].kind;
-      if (k === 'job' || k === 'folder_more' || k === 'root_more') return i;
-    }
-    return -1;
+    return items.findLastIndex(interactive);
   }
 
   function onTreeKeydown(e: KeyboardEvent): void {
@@ -207,8 +253,14 @@
       if (last >= 0) void focusAt(last);
       return;
     }
-    if (item.kind !== 'job') return;
     const rtl = getComputedStyle(holder).direction === 'rtl';
+    if (item.kind === 'group' && !hasFilter && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (item.open === (e.key === (rtl ? 'ArrowRight' : 'ArrowLeft'))) ontogglegroup?.(item.group);
+      return;
+    }
+    if (item.kind !== 'job') return;
     const isExpandKey = rtl ? e.key === 'ArrowLeft' : e.key === 'ArrowRight';
     const isCollapseKey = rtl ? e.key === 'ArrowRight' : e.key === 'ArrowLeft';
     const container = isContainer(item.job);
@@ -240,7 +292,7 @@
   }
 </script>
 
-<div class="tree-wrap" bind:this={treeEl} role="tree" aria-label="Jobs" tabindex="-1" onkeydown={onTreeKeydown}>
+<div class="tree-wrap" style:--tree-row="{rowH}px" bind:this={treeEl} role="tree" aria-label="Jobs" tabindex="-1" onkeydown={onTreeKeydown} onscrollcapture={onScrollCapture}>
   {#if treeError && tree.length > 0}
     <div class="tree-stale" data-testid="jk-tree-stale">
       <LoadState variant="compact" what="the job list" error={treeError} empty={false} onretry={onretrytree} />
@@ -251,18 +303,43 @@
   {:else}
     <VirtualList
       {items}
-      estimateHeight={48}
+      estimateHeight={rowH}
       overscan={10}
       class="tree-vlist"
       pinnedIndex={focusedIndex}
       {scrollIndex}
       {scrollVersion}
       key={(it) => it.key}
-      findText={(it) => (it.kind === 'job' ? jobLabel(it.job.full_name) : '')}
+      findText={(it) => (it.kind === 'job' ? jobLabel(it.job.full_name) : it.kind === 'entry' ? jobLabel(it.entry.job) : it.kind === 'group' ? it.label : '')}
     >
       {#snippet row(item, idx)}
         <div class="tree-item" data-tree-idx={idx} onfocusin={() => (focusedIndex = idx)}>
-          {#if item.kind === 'job'}
+          {#if item.kind === 'group'}
+            <button type="button" class="group" aria-expanded={item.open} aria-disabled={hasFilter} onclick={() => !hasFilter && ontogglegroup?.(item.group)} data-testid="jk-group-{item.group}">
+              <Icon name={item.open ? 'chevronDown' : 'chevronRight'} size={12} />
+              <span class="group-label">{item.label}</span>
+              {#if item.count !== null}<span class="group-count">{item.count}</span>{/if}
+            </button>
+          {:else if item.kind === 'entry'}
+            {@const en = item.entry}
+            {@const st = en.build ? buildStatus(en.build) : null}
+            <SideRow
+              status={item.group === 'waiting' ? 'approval' : st ? GLYPH[st.key] : 'idle'}
+              title={jobLabel(en.job)}
+              meta={[en.where, en.number ?? en.build?.number ? `#${en.number ?? en.build?.number}` : '', en.note ?? st?.label ?? ''].filter(Boolean).join(' · ')}
+              selected={!en.where && en.job === selected}
+              menu={entrymenu ? () => entrymenu(en) : undefined}
+              testid="jk-{item.group}-{en.job}"
+              onclick={() => onopenentry?.(en)}
+            >
+              {#snippet trailing()}{#if en.at}{rel(en.at, { compact: true })}{/if}{#if item.group === 'pinned' || (!en.where && pinned.has(en.job))}<span class="pin-mark" aria-label="Pinned"><Icon name="pin" size={12} /></span>{/if}{/snippet}
+              {#snippet actions()}
+                {#if item.group === 'pinned' && onpin}
+                  <button type="button" class="icon-btn" aria-label="Unpin {jobLabel(en.job)}" title="Unpin" onclick={(e) => { e.stopPropagation(); onpin(en.job, false); }}><Icon name="pin" size={12} /></button>
+                {/if}
+              {/snippet}
+            </SideRow>
+          {:else if item.kind === 'job'}
             {@const j = item.job}
             <SideRow
               tree
@@ -281,7 +358,13 @@
                 else onselect(j);
               }}
             >
-              {#snippet trailing()}{#if j.last_build && !isContainer(j)}{rel(j.last_build.timestamp, { compact: true })}{/if}{/snippet}
+              {#snippet trailing()}{#if j.last_build && !isContainer(j)}{rel(j.last_build.timestamp, { compact: true })}{/if}{#if pinned.has(j.full_name)}<span class="pin-mark" aria-label="Pinned"><Icon name="pin" size={12} /></span>{/if}{/snippet}
+              {#snippet actions()}
+                {#if onpin && !isContainer(j)}
+                  {@const on = pinned.has(j.full_name)}
+                  <button type="button" class="icon-btn" class:pin-on={on} aria-pressed={on} aria-label="{on ? 'Unpin' : 'Pin'} {jobLabel(j.full_name)}" title={on ? 'Unpin' : 'Pin'} onclick={(e) => { e.stopPropagation(); onpin(j.full_name, !on); }} data-testid="jk-pin-{j.full_name}"><Icon name="pin" size={12} /></button>
+                {/if}
+              {/snippet}
             </SideRow>
           {:else if item.kind === 'folder_loading'}
             <div class="folder-state" style="padding-inline-start: {(item.depth + 1) * 14 + 12}px">
@@ -349,7 +432,7 @@
   /* Fixed row height: VirtualList positions rows at index × estimateHeight,
      so jobs (title + meta line) and folders (title only) share one height. */
   .tree-item {
-    height: 48px;
+    height: var(--tree-row);
     display: flex;
     flex-direction: column;
     justify-content: center;
@@ -369,5 +452,46 @@
   }
   .root-more {
     padding-inline-start: 12px;
+  }
+  /* A group header: the label sits at the bottom of the fixed 48 px row, so
+     the space above it separates the groups. */
+  .group {
+    display: flex;
+    align-items: flex-end;
+    gap: 6px;
+    height: 100%;
+    width: 100%;
+    padding: 0 12px 6px;
+    border: 0;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    text-align: start;
+    cursor: pointer;
+  }
+  .group[aria-disabled='true'] {
+    cursor: default;
+  }
+  .group:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
+  }
+  .group-label {
+    flex: 1;
+    min-width: 0;
+  }
+  .group-count {
+    font-variant-numeric: tabular-nums;
+    font-weight: 400;
+  }
+  .pin-on,
+  .pin-mark {
+    color: var(--accent-text);
+  }
+  .pin-mark {
+    margin-inline-start: 4px;
   }
 </style>

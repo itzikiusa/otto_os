@@ -159,7 +159,7 @@ test('a matrix build: duplicate test cases and commits render, the nested failin
   const build = page.getByTestId('jk-build');
   await expect(build).toHaveAttribute('data-number', '7', { timeout: 20_000 });
   // The page title is CI; the controller is the connection switcher beside it.
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('CI');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('CI/CD');
   await expect(page.getByTestId('jk-controller')).toContainText('ci-dev');
   // Two levels down: Matrix › OS=linux › Build has its own box, and the log landed on it.
   await expect(page.locator('[data-testid="jk-stage"][data-stage="Build"]')).toHaveCount(2);

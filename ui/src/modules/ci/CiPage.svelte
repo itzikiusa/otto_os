@@ -12,6 +12,7 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { recallSelection, rememberSelection } from '../../lib/lastSelection';
+  import { winKey } from '../../lib/win';
   import { toastError } from '../../lib/toastError';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { ciProviders, pickEntry, type CiEntry, type CiProvider } from './providers';
@@ -27,7 +28,8 @@
   let loading = $state(true);
   let error = $state('');
   // 0.7.1-rc.1 remembered the Jenkins page's controller under its own key.
-  const initialSelectedId = recallSelection('ci.connection') ?? recallSelection('jenkins.controller');
+  // Per window (the main window keeps the 0.7 key).
+  const initialSelectedId = recallSelection(winKey('ci.connection')) ?? recallSelection('ci.connection') ?? recallSelection('jenkins.controller');
   let selectedId = $state(initialSelectedId);
   let dialog = $state<{ provider: CiProvider; adding: boolean } | null>(null);
   const canAdmin = $derived(auth.can('ci', 'admin'));
@@ -65,7 +67,7 @@
 
   function select(id: string): void {
     selectedId = id;
-    rememberSelection('ci.connection', id);
+    rememberSelection(winKey('ci.connection'), id);
     const hit = entries.find((e) => e.connection.id === id);
     if (hit) rememberSelection('ci.provider', hit.provider.id);
   }
@@ -110,7 +112,7 @@
       {/snippet}
     </Console.component>
   {:else}
-    <PageHeader title="CI" icon="pipeline" more={entries.length > 0 ? more : undefined}>
+    <PageHeader title="CI/CD" icon="pipeline" more={entries.length > 0 ? more : undefined}>
       {#snippet badge()}
         {#if sel && EnvBadge.component}<EnvBadge.component env={sel.connection.environment} />{/if}
       {/snippet}
@@ -128,7 +130,7 @@
           onaction={canAdmin ? add : undefined}
         />
       {:else}
-        <LoadState variant="page" what="CI" loading={!EmptyState.error} error={EmptyState.error ?? ''} onretry={EmptyState.retry} />
+        <LoadState variant="page" what="CI/CD" loading={!EmptyState.error} error={EmptyState.error ?? ''} onretry={EmptyState.retry} />
       {/if}
     {:else}
       <LoadState variant="page" what="the {sel.provider.label} console" loading={!Console?.error} error={Console?.error ?? ''} onretry={Console?.retry} />
