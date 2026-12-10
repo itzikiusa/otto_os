@@ -57,7 +57,8 @@ not held by your agent fails instead of waiting.
   A missing branch, file or key shows why instead of a version.
 - **By**: whose change the row deploys, the author of the version's source
   commit, read from the source repository's cache (which the releases card
-  below fetches; no extra network git for the table). While the cache lacks
+  below fetches, and whose read names the rows' commits right after its fetch;
+  no extra network git for the table). While the cache lacks
   that commit, or with no source repository, it names the deploy commit's
   author; the tooltip says which (commit, subject, author, date). Beneath it,
   for a row with a build, **approved by** the person who answered that

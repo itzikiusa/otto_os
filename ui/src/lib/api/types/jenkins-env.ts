@@ -121,4 +121,6 @@ export interface JenkinsEnvSources {
   filter: string;
   refs: JenkinsEnvSourceRef[];
   truncated: boolean;
+  /** The asked `commits` (rows' `source_commit`) the cache holds after this read. */
+  commits?: Record<string, JenkinsEnvCommit>;
 }

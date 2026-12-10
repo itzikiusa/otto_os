@@ -39,8 +39,10 @@ export const envApi = {
     api.long.get<JenkinsEnvCompare>(
       `${ctl(c)}/environments/compare?${jq(job)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
     ),
-  sources: (c: string, job: string, filter: string) =>
-    api.long.get<JenkinsEnvSources>(`${ctl(c)}/environments/sources?${jq(job)}&filter=${encodeURIComponent(filter)}`),
+  sources: (c: string, job: string, filter: string, commits: string[] = []) =>
+    api.long.get<JenkinsEnvSources>(
+      `${ctl(c)}/environments/sources?${jq(job)}&filter=${encodeURIComponent(filter)}&commits=${encodeURIComponent(commits.join(','))}`,
+    ),
 };
 
 export interface Loaded<T> {
@@ -116,8 +118,9 @@ class EnvStore {
   source(controller: string, job: string): Loaded<JenkinsEnvSources> {
     return this.sources[keyOf(controller, job)] ?? empty();
   }
-  loadSources(controller: string, job: string, filter: string, force = false): void {
-    this.#run(this.sources, keyOf(controller, job), filter, force, () => envApi.sources(controller, job, filter));
+  /** `commits`: the rows' source commits, named from the cache after the read. */
+  loadSources(controller: string, job: string, filter: string, force = false, commits: string[] = []): void {
+    this.#run(this.sources, keyOf(controller, job), filter, force, () => envApi.sources(controller, job, filter, commits));
   }
 
   compare(controller: string, job: string): Loaded<JenkinsEnvCompare> {

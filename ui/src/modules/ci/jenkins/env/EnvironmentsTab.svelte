@@ -54,6 +54,8 @@
   const presetName = $derived(cfg?.presets?.name || 'presets');
   const ownEnvs = $derived(!!cfg?.links[job]?.environments);
   const pair = $derived(picked.length === 2 && data ? picked : null);
+  // Source commits the releases card's read named (the cache lacked them when the rows were read).
+  const srcCommits = $derived(envStore.source(controller, job).data?.commits ?? {});
 
   let argoLive = $state<EnvLiveProvider | undefined>();
   const liveOf = $derived(live ?? argoLive);
@@ -146,7 +148,7 @@
           {@const on = picked.includes(r.name)}
           {@const state = liveOf?.(r)}
           {@const own = r.changed ?? r.commit}
-          {@const who = changeBy(r)}
+          {@const who = changeBy({ ...r, source: r.source ?? srcCommits[r.source_commit ?? ''] })}
           {@const ok = r.build != null ? approvalFor(r.name, own?.date, envStore.approvalsOf(controller, job, r.build)) : null}
           <div class="erow" class:on role="row" data-env={r.name}>
             <span role="cell">

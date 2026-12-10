@@ -683,15 +683,20 @@ async fn with_sources(reader: &Reader, link: &ResolvedLink, mut rows: Vec<EnvRow
         return rows;
     };
     let dir = reader.repo_dir(repo);
-    let found = join_all(rows.iter().map(|r| async {
-        let sha = git::full_sha(&dir, r.source_commit.as_deref()?).await?;
-        git::commit(&dir, &sha).await.ok()
-    }))
+    let found = join_all(
+        rows.iter()
+            .map(|r| async { cached_commit(&dir, r.source_commit.as_deref()?).await }),
+    )
     .await;
     for (r, s) in rows.iter_mut().zip(found) {
         r.source = s;
     }
     rows
+}
+
+/// The commit an abbreviated `sha` names in the cache at `dir`, if it has it.
+async fn cached_commit(dir: &FsPath, sha: &str) -> Option<CommitInfo> {
+    git::commit(dir, &git::full_sha(dir, sha).await?).await.ok()
 }
 
 /// Why a branch head gave no version, for the row's inline error.
@@ -898,6 +903,10 @@ pub struct EnvSources {
     pub refs: Vec<RemoteRef>,
     /// More matched than [`MAX_SOURCE_REFS`].
     pub truncated: bool,
+    /// The asked `commits` the cache holds after this read (whose change a
+    /// row deploys, when the table's read came before this fetch).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub commits: BTreeMap<String, CommitInfo>,
 }
 
 /// The source repository's branches and tags whose name matches `filter`
@@ -941,6 +950,7 @@ pub async fn sources(
         filter: filter.into(),
         refs,
         truncated,
+        commits: BTreeMap::new(),
     })
 }
 
@@ -995,6 +1005,8 @@ struct CompareQ {
 struct SourcesQ {
     job: String,
     filter: Option<String>,
+    /// Comma-separated source commits to name from the cache after the read.
+    commits: Option<String>,
 }
 
 /// GET …/env-config — ci:View
@@ -1168,5 +1180,19 @@ async fn get_sources(
     let filter = q.filter.unwrap_or(link.releases_filter);
     let reader = Reader::new(ctx.data_dir());
     let path = link.source_path.as_deref();
-    Ok(Json(sources(&reader, &repo, filter.trim(), path).await?))
+    let mut out = sources(&reader, &repo, filter.trim(), path).await?;
+    let dir = reader.repo_dir(&repo);
+    for sha in q
+        .commits
+        .iter()
+        .flat_map(|c| c.split(','))
+        .take(MAX_SOURCE_REFS)
+    {
+        if let Some(c) = source_commit_of(&format!("-{sha}")) {
+            if let Some(info) = cached_commit(&dir, &c).await {
+                out.commits.insert(c, info);
+            }
+        }
+    }
+    Ok(Json(out))
 }
