@@ -8,7 +8,8 @@
 //! Writes are audited as `gha.*`. The log routes are the Jenkins log
 //! engine's ([`otto_jenkins::joblog::routes::log_router`]) over [`crate::log`].
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -416,6 +417,33 @@ async fn file_at(
     String::from_utf8(bytes).map_err(|_| format!("{path} is not text."))
 }
 
+/// Workflow files by (connection, repo, path, commit): a commit's file never
+/// changes, so a live run's 5 s refresh reads it from GitHub once. Small and
+/// bounded (emptied when full).
+static FILES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
+const FILES_MAX: usize = 64;
+
+async fn file_at_commit(
+    gh: &Gh,
+    conn: &Id,
+    repo: &str,
+    path: &str,
+    sha: &str,
+) -> std::result::Result<String, String> {
+    let key = format!("{conn}\n{repo}\n{path}\n{sha}");
+    let files = || FILES.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(f) = files().get(&key) {
+        return Ok(f.clone());
+    }
+    let f = file_at(gh, repo, path, sha).await?;
+    let mut m = files();
+    if m.len() >= FILES_MAX {
+        m.clear();
+    }
+    m.insert(key, f.clone());
+    Ok(f)
+}
+
 async fn run(
     State(ctx): Ctx,
     Extension(AuthUser(user)): Who,
@@ -455,7 +483,7 @@ async fn run(
         } else {
             Vec::new()
         };
-    let file = file_at(&gh, &repo, &r.path, &r.summary.head_sha).await;
+    let file = file_at_commit(&gh, &c.id, &repo, &r.path, &r.summary.head_sha).await;
     let graph = runs::graph(
         file.as_deref().map_err(Clone::clone),
         &mut jobs,

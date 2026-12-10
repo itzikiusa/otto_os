@@ -531,6 +531,12 @@ async fn a_run_with_its_jobs_graph_and_pending_deployments() {
     assert_eq!(v["jobs"][2]["node"], "test");
     assert_eq!(v["pending"], json!([]));
 
+    // A refresh reads the run and its jobs again, the workflow file at that commit once.
+    o.fake.clear();
+    let (_, again) = o.get("/run?repo=acme/shop&run_id=101").await;
+    assert_eq!(again["graph"], v["graph"]);
+    assert!(!o.fake.seen().iter().any(|s| s.uri.contains("/contents/")));
+
     let (_, w) = o.get("/run?repo=acme/shop&run_id=100").await;
     assert_eq!(w["pending"][0]["environment"]["name"], "production");
     assert_eq!(w["pending"][0]["production"], true);
