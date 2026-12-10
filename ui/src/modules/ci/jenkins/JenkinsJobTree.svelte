@@ -29,6 +29,8 @@
     open: ReadonlySet<string>;
     filter: string;
     selected: string | null;
+    /** The build on screen: picks the one Waiting row when a job has several. */
+    selectedNumber?: number | null;
     treeError: string;
     folderLoading: ReadonlySet<string>;
     folderErrors: Record<string, string>;
@@ -64,6 +66,7 @@
     open,
     filter,
     selected,
+    selectedNumber = null,
     treeError,
     folderLoading,
     folderErrors,
@@ -329,7 +332,7 @@
               status={item.group === 'waiting' ? 'approval' : st ? GLYPH[st.key] : 'idle'}
               title={label.slice(label.lastIndexOf('/') + 1)}
               meta={[en.where, en.number ?? en.build?.number ? `#${en.number ?? en.build?.number}` : '', en.note ?? st?.label ?? '', label.slice(0, Math.max(0, label.lastIndexOf('/')))].filter(Boolean).join(' · ')}
-              selected={!en.where && en.job === selected}
+              selected={!en.where && en.job === selected && (item.group !== 'waiting' || en.number == null || en.number === selectedNumber)}
               menu={entrymenu ? () => entrymenu(en) : undefined}
               testid="jk-{item.group}-{en.job}"
               onclick={() => onopenentry?.(en)}
