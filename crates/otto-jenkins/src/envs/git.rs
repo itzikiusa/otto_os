@@ -357,7 +357,8 @@ pub async fn commits_between(
 }
 
 /// Bytes the cache holds (for the Storage settings page). Blocking walk:
-/// call it off the async runtime.
+/// call it off the async runtime (`spawn_blocking`).
+#[allow(clippy::disallowed_methods)]
 pub fn cache_usage(data_dir: &Path) -> u64 {
     fn walk(p: &Path) -> u64 {
         let Ok(rd) = std::fs::read_dir(p) else {

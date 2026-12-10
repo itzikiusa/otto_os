@@ -1,5 +1,6 @@
 //! Template filling, overrides, parsing, and the git reads against local
 //! bare repositories in temp dirs (no network).
+#![allow(clippy::disallowed_methods)] // fixture setup: blocking git and fs
 
 use std::collections::BTreeMap;
 use std::path::Path;
