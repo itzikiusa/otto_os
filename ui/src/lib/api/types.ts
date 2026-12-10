@@ -7,6 +7,7 @@
 
 export * from './types/activity';
 export * from './types/argocd';
+export * from './types/gha';
 export * from './types/agent-runtime';
 export * from './types/api-client';
 export * from './types/auth';
