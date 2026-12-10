@@ -917,7 +917,7 @@ fn test_row(line: &str) -> Option<TestRow> {
         }
     }
     // Jest / Vitest
-    for (p, r) in [("✓ ", "pass"), ("√ ", "pass"), ("✕ ", "fail"), ("× ", "fail"), ("○ skipped ", "skip")] {
+    for (p, r) in [("✓ ", "pass"), ("√ ", "pass"), ("✕ ", "fail"), ("✘ ", "fail"), ("× ", "fail"), ("○ skipped ", "skip")] {
         if let Some(rest) = t.strip_prefix(p) {
             if rest.contains(" › ") || rest.starts_with(|c: char| c.is_ascii_digit()) {
                 // Playwright: "✓  1 [chromium] › a.spec.ts:3:5 › title (1.2s)"

@@ -556,7 +556,7 @@ impl Parser {
             b.status = BlockStatus::Failed;
         }
         match b.kind {
-            Kind::Shell | Kind::Plain | Kind::Step | Kind::Echo => {}
+            Kind::Shell | Kind::Plain | Kind::Step | Kind::Echo | Kind::DockerBuild | Kind::DockerPush | Kind::Tests => {}
             Kind::Http => return http_signal(b, t),
             Kind::Git => return git_signal(b, t),
             Kind::Sleep => {
