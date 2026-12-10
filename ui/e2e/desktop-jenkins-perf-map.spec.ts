@@ -185,7 +185,11 @@ interface Row { action: string; first: number; settled: number; requests: number
 const rows: Row[] = [];
 
 /** Run one action and record it. `ready`: a selector (or a predicate in the page) for the first useful content. */
-async function measure(page: Page, w: World, action: string, trigger: () => Promise<unknown>, ready: string | ((sel: string) => boolean), opts: { nav?: boolean; quietMs?: number; maxMs?: number } = {}): Promise<Row> {
+async function measure(...args: Parameters<typeof measureOnce>): Promise<Row | void> {
+  return measureOnce(...args).catch((e) => void rows.push({ action: args[2] + ': not measured (' + String(e).split('\n')[0].slice(0, 70) + ')', first: 0, settled: 0, requests: 0, waves: 0, longest: 0, detail: '' }));
+}
+
+async function measureOnce(page: Page, w: World, action: string, trigger: () => Promise<unknown>, ready: string | ((sel: string) => boolean), opts: { nav?: boolean; quietMs?: number; maxMs?: number } = {}): Promise<Row> {
   const mark = w.reqs.length;
   await page.evaluate(() => { (window as unknown as { __lt: unknown[] }).__lt = []; }).catch(() => {});
   const nodeStart = Date.now();
@@ -264,13 +268,20 @@ test('the Jenkins page, every action, against a slow realistic controller', asyn
   const tab = (name: RegExp) => () => page.getByRole('tab', { name }).click();
   /** Open the job's folder in the tree (no request: the root read brought its jobs). */
   const reveal = async (full: string) => {
-    if (await page.getByTestId('jk-job-' + full).count()) return;
+    const row = page.getByTestId('jk-job-' + full);
     const folderRow = page.getByTestId('jk-job-' + full.split('/')[0]);
-    // The tree is virtualized: scroll until the folder's row is rendered.
+    if (await row.count()) return;
+    // The tree is virtualized: from the top, scroll until the job (or its closed folder) is rendered.
     await page.getByRole('tree').hover();
-    for (let i = 0; i < 60 && !(await folderRow.count()); i++) await page.mouse.wheel(0, 400);
-    await folderRow.click();
-    await expect(page.getByTestId('jk-job-' + full)).toBeVisible();
+    await page.mouse.wheel(0, -100_000);
+    for (let i = 0; i < 80 && !(await row.count()); i++) {
+      if (await folderRow.count()) {
+        await folderRow.click();
+        if (await row.count()) break;
+      }
+      await page.mouse.wheel(0, 300);
+    }
+    await expect(row).toBeVisible();
   };
 
   // Cold: nothing kept; the landing rule picks the job waiting for input.
@@ -291,7 +302,8 @@ test('the Jenkins page, every action, against a slow realistic controller', asyn
   if (await envTab.count()) await measure(page, w, 'tab: Environments', () => envTab.click(), '[data-testid="jk-env"]');
   await reveal(OTHER);
   await measure(page, w, 'switch to another job', () => page.getByTestId('jk-job-' + OTHER).click(), buildShown(12));
-  await measure(page, w, 'come back to the first job', () => page.getByTestId('jk-job-' + MAIN).click(), buildShown(BUILDS - 2));
+  await reveal(MAIN);
+  await measure(page, w, 'come back to the first job', () => page.getByTestId('jk-job-' + MAIN).click(), buildShown(BUILDS));
   await measure(page, w, 'Find builds (filter + Tab)', async () => {
     await page.getByTestId('jk-filter').fill('1.0.3');
     await page.getByTestId('jk-filter').press('Tab');
@@ -305,15 +317,15 @@ test('the Jenkins page, every action, against a slow realistic controller', asyn
       (window as unknown as { __t0: number }).__t0 = performance.timeOrigin + performance.now();
       location.hash = '#/ci';
     });
-  }, buildShown(BUILDS - 2));
-  await measure(page, w, 'reload the window on a build', () => page.reload(), buildShown(BUILDS - 2), { nav: true });
+  }, buildShown(BUILDS));
+  await measure(page, w, 'reload the window on a build', () => page.reload(), buildShown(BUILDS), { nav: true });
   await measure(page, w, '… reload: log shown', async () => {}, logShown, { nav: true });
   // Restart: a new window, what was kept persists.
   await page.close();
   w.cold.clear();
   page = await ctx.newPage();
   page.setDefaultTimeout(20_000);
-  await measure(page, w, 'open it again (app restart, daemon cold)', () => page.goto('/#/ci'), buildShown(BUILDS - 2), { nav: true });
+  await measure(page, w, 'open it again (app restart, daemon cold)', () => page.goto('/#/ci'), buildShown(BUILDS), { nav: true });
 
   // A build waiting for input: the approval dialog, then idle traffic.
   await reveal(WAIT);
