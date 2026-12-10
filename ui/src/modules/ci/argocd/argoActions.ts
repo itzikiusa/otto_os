@@ -64,6 +64,7 @@ export function confirmFor(conn: ArgoCdConnection, app: string, o: { id: string;
     what: `${o.what} ${whoSees(conn)}`,
     typed: isProdEnv(conn.environment) && changesCluster(o.id) ? app : undefined,
     danger: o.danger ?? false,
+    readOnly: !changesCluster(o.id),
   };
 }
 
