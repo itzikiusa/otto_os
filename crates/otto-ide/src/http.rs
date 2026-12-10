@@ -9,6 +9,8 @@
 mod collab_sse;
 #[path = "http/db_watch.rs"]
 mod db_watch;
+#[path = "http/go_opt.rs"]
+mod go_opt;
 #[path = "http/intelligence.rs"]
 mod intelligence;
 #[path = "http/notebooks.rs"]
@@ -280,6 +282,20 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
                 .route("/ide/projects/folders/bulk", post(add_project_folders_bulk))
                 .route("/ide/deps/inspect", post(deps_inspect))
                 .route("/ide/deps/action", post(deps_action))
+                // Go Optimization: escape analysis, struct layout, pprof profiles
+                .route("/ide/go-opt/escape", post(go_opt::go_escape))
+                .route("/ide/go-opt/structs", post(go_opt::go_structs))
+                .route("/ide/go-opt/cancel", post(go_opt::go_cancel))
+                .route("/ide/go-opt/profiles", post(go_opt::go_profiles_list))
+                .route(
+                    "/ide/go-opt/profiles/capture",
+                    post(go_opt::go_profile_capture),
+                )
+                .route("/ide/go-opt/profiles/view", post(go_opt::go_profile_view))
+                .route(
+                    "/ide/go-opt/profiles/delete",
+                    post(go_opt::go_profile_delete),
+                )
                 .route("/ide/build-tools/model", post(build_tools_model))
                 .route("/ide/spring/actuator", post(spring_actuator))
                 .route(
