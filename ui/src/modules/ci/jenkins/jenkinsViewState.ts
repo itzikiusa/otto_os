@@ -51,6 +51,8 @@ export interface JenkinsControllerViewState {
   history: HistoryViewState;
   /** Scroll of the Tests, Artefacts and Changes tabs. */
   tabScroll: Partial<Record<JenkinsBuildTab, number>>;
+  /** Find builds: the last query and whether it searched every connection. */
+  find: { q: string; all: boolean };
   /** Last change, epoch ms (entries older than MAX_AGE_MS are dropped). */
   at: number;
 }
@@ -74,6 +76,7 @@ const fresh = (): JenkinsControllerViewState => ({
   recents: [],
   history: { search: '', result: 'all', scroll: 0, selected: null },
   tabScroll: {},
+  find: { q: '', all: false },
   at: 0,
 });
 

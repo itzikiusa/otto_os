@@ -28,7 +28,7 @@
   import BuildLog from './BuildLog.svelte';
   import { buildStatus, durationText } from './jenkinsModel';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
-  import type { JenkinsBuildTab } from './jenkinsViewState';
+  import { getJenkinsViewState, setJenkinsViewState, type JenkinsBuildTab } from './jenkinsViewState';
 
   interface Props {
     controller: string;
@@ -163,6 +163,14 @@
     show();
   }
 
+  /** Kept scroll of the Tests, Artefacts and Changes tabs (per connection). */
+  function keepScroll(node: HTMLElement, t: JenkinsBuildTab) {
+    node.scrollTop = getJenkinsViewState(controller)?.tabScroll[t] ?? 0;
+    const save = () => setJenkinsViewState(controller, { tabScroll: { ...getJenkinsViewState(controller)?.tabScroll, [t]: node.scrollTop } });
+    node.addEventListener('scroll', save, { passive: true });
+    return { destroy: () => node.removeEventListener('scroll', save) };
+  }
+
   function showParams(e: MouseEvent): void {
     ctxMenu.show(e, shownParams.map((p, i) => ({ label: p, title: p, action: () => void copyWithToast(String(d.parameters[i].secret ? '' : (d.parameters[i].value ?? '')), d.parameters[i].name), disabled: d.parameters[i].secret })));
   }
@@ -225,7 +233,7 @@
     <button type="button" class="btn small ghost num" aria-haspopup="menu" aria-label="Build #{d.number}: pick another build" title="Pick a build" onclick={pickBuild} data-testid="jk-build-pick">#{d.number}<Icon name="chevronDown" size={12} /></button>
     {#if version}<span class="version mono" title={d.display_name} data-testid="jk-build-version">{version}</span>{/if}
     {#if viewport.isPhone}
-      <button type="button" class="icon-btn" aria-expanded={factsOpen} aria-label={factsOpen ? 'Fewer details' : 'More details'} title={factsOpen ? 'Fewer details' : 'More details'} onclick={() => (factsOpen = !factsOpen)}><Icon name={factsOpen ? 'chevronUp' : 'chevronDown'} size={14} /></button>
+      <button type="button" class="icon-btn" aria-expanded={factsOpen} aria-label={factsOpen ? 'Fewer details' : 'More details'} title={factsOpen ? 'Fewer details' : 'More details'} onclick={() => (factsOpen = !factsOpen)}><Icon name="info" size={14} /></button>
     {/if}
     {#if !folded}
     <span class="meta" title="Duration">{durationText(elapsed)}{d.building && d.estimated_duration_ms > 0 ? ` of about ${durationText(d.estimated_duration_ms)}` : ''}</span>
@@ -290,7 +298,7 @@
         <BuildLog {controller} {job} number={d.number} {stage} {refresh} consoleUrl="{buildUrl}console" />
       {/key}
     {:else if tab === 'tests'}
-      <div class="scroll" data-testid="jk-tests">
+      <div class="scroll" use:keepScroll={'tests'} data-testid="jk-tests">
         {#if view.tests_error}
           <div class="part-error" data-testid="jk-tests-error">
             <LoadState variant="compact" what="the test results" loading={testsLoading} error={testsLoading ? '' : view.tests_error} onretry={onretrytests} empty />
@@ -331,7 +339,7 @@
         {/if}
       </div>
     {:else if tab === 'artefacts'}
-      <div class="scroll" data-testid="jk-artefacts">
+      <div class="scroll" use:keepScroll={'artefacts'} data-testid="jk-artefacts">
         {#if extrasError && d.extras_loaded === false}
           <div class="part-error">
             <LoadState variant="compact" what="the artefacts" error={extrasError} onretry={onretryextras} empty />
@@ -373,7 +381,7 @@
         <div class="part-error"><LoadState variant="compact" what={extra.label} loading={!extra.lazy.error} error={extra.lazy.error ?? ''} onretry={extra.lazy.retry} empty /></div>
       {/if}
     {:else}
-      <div class="scroll" data-testid="jk-changes">
+      <div class="scroll" use:keepScroll={'changes'} data-testid="jk-changes">
         {#if extrasError && d.extras_loaded === false}
           <div class="part-error">
             <LoadState variant="compact" what="the changes" error={extrasError} onretry={onretryextras} empty />

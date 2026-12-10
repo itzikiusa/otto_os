@@ -85,7 +85,7 @@
       class="input"
       dir="auto"
       aria-label="Filter jobs (Tab: find builds)"
-      placeholder="Filter jobs, Tab finds builds…"
+      placeholder="Filter jobs, or search builds…"
       value={pane.filter}
       oninput={(e) => pane.setFilter(e.currentTarget.value)}
       onkeydown={keys}

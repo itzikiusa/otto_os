@@ -577,6 +577,8 @@
     if (selected) {
       const url = buildStore.number !== null ? `${jobUrl(selected)}${buildStore.number}/` : jobUrl(selected);
       if (items.length) items.push({ separator: true });
+      const pinned = pane.pinnedHere.has(selected);
+      items.push({ label: pinned ? 'Unpin' : 'Pin', icon: 'pin', action: () => void pane.togglePin(selected!, !pinned) });
       items.push({ label: 'Open in Jenkins', icon: 'external', action: () => void openExternal(url) });
       items.push({ label: 'Copy link', icon: 'link', action: () => void copyWithToast(url, 'Link') });
     }

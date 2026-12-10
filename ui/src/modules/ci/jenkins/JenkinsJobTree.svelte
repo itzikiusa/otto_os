@@ -19,6 +19,7 @@
   import type { MenuItem } from '../../../lib/contextmenu.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { rel } from '../../../lib/stores/now.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
   import { buildStatus, isContainer, jobLabel, visibleRows, type PagedJenkinsJob } from './jenkinsModel';
   import { groupRows, type GroupEntry, type GroupRow } from './jobGroups';
   import type { JobGroup } from './jenkinsViewState';
@@ -166,6 +167,8 @@
   });
 
   let treeEl = $state<HTMLDivElement | null>(null);
+  /** Phone rows are taller (DESIGN phone screen 1: 60 px, two lines). */
+  const rowH = $derived(viewport.isPhone ? 60 : 48);
 
   // Restore the kept scroll position once the list has rows, then report each
   // change (scroll does not bubble: listened for in the capture phase).
@@ -289,7 +292,7 @@
   }
 </script>
 
-<div class="tree-wrap" bind:this={treeEl} role="tree" aria-label="Jobs" tabindex="-1" onkeydown={onTreeKeydown} onscrollcapture={onScrollCapture}>
+<div class="tree-wrap" style:--tree-row="{rowH}px" bind:this={treeEl} role="tree" aria-label="Jobs" tabindex="-1" onkeydown={onTreeKeydown} onscrollcapture={onScrollCapture}>
   {#if treeError && tree.length > 0}
     <div class="tree-stale" data-testid="jk-tree-stale">
       <LoadState variant="compact" what="the job list" error={treeError} empty={false} onretry={onretrytree} />
@@ -300,7 +303,7 @@
   {:else}
     <VirtualList
       {items}
-      estimateHeight={48}
+      estimateHeight={rowH}
       overscan={10}
       class="tree-vlist"
       pinnedIndex={focusedIndex}
@@ -329,7 +332,7 @@
               testid="jk-{item.group}-{en.job}"
               onclick={() => onopenentry?.(en)}
             >
-              {#snippet trailing()}{#if en.at}{rel(en.at, { compact: true })}{/if}{/snippet}
+              {#snippet trailing()}{#if en.at}{rel(en.at, { compact: true })}{/if}{#if item.group === 'pinned' || (!en.where && pinned.has(en.job))}<span class="pin-mark" aria-label="Pinned"><Icon name="pin" size={12} /></span>{/if}{/snippet}
               {#snippet actions()}
                 {#if item.group === 'pinned' && onpin}
                   <button type="button" class="icon-btn" aria-label="Unpin {jobLabel(en.job)}" title="Unpin" onclick={(e) => { e.stopPropagation(); onpin(en.job, false); }}><Icon name="pin" size={12} /></button>
@@ -355,7 +358,7 @@
                 else onselect(j);
               }}
             >
-              {#snippet trailing()}{#if j.last_build && !isContainer(j)}{rel(j.last_build.timestamp, { compact: true })}{/if}{/snippet}
+              {#snippet trailing()}{#if j.last_build && !isContainer(j)}{rel(j.last_build.timestamp, { compact: true })}{/if}{#if pinned.has(j.full_name)}<span class="pin-mark" aria-label="Pinned"><Icon name="pin" size={12} /></span>{/if}{/snippet}
               {#snippet actions()}
                 {#if onpin && !isContainer(j)}
                   {@const on = pinned.has(j.full_name)}
@@ -429,7 +432,7 @@
   /* Fixed row height: VirtualList positions rows at index × estimateHeight,
      so jobs (title + meta line) and folders (title only) share one height. */
   .tree-item {
-    height: 48px;
+    height: var(--tree-row);
     display: flex;
     flex-direction: column;
     justify-content: center;
@@ -484,7 +487,11 @@
     font-variant-numeric: tabular-nums;
     font-weight: 400;
   }
-  .pin-on {
+  .pin-on,
+  .pin-mark {
     color: var(--accent-text);
+  }
+  .pin-mark {
+    margin-inline-start: 4px;
   }
 </style>

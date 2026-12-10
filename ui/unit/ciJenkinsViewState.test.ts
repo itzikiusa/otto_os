@@ -39,6 +39,7 @@ const place = {
   phoneBuild: true,
   history: { search: '1.02', result: 'failure', scroll: 300, selected: 41 },
   tabScroll: { tests: 120 },
+  find: { q: '1.02.03', all: true },
 };
 
 test('leaving the page and returning keeps every part of the place (memory, no disk read)', () => {
@@ -66,6 +67,7 @@ test('a reload or restart lands in the same place (disk), and a stage of "defaul
   assert.deepEqual(plain(got.history), place.history);
   assert.equal(got.listScroll, 480);
   assert.equal(got.phoneBuild, true);
+  assert.deepEqual(plain(got.find), { q: '1.02.03', all: true });
   assert.equal(b.getJenkinsViewState('c2').stageId, undefined);
   assert.deepEqual(plain(b.getJenkinsViewState('c2').history), { search: '', result: 'all', scroll: 0, selected: null }, 'missing parts take defaults');
 });

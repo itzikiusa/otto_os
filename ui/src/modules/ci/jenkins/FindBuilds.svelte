@@ -16,6 +16,7 @@
   import { rel } from '../../../lib/stores/now.svelte';
   import type { JenkinsBuildHit, JenkinsBuildSearch, JenkinsController, JenkinsFillState } from '../../../lib/api/types';
   import { versionText } from './buildFacts';
+  import { getJenkinsViewState, setJenkinsViewState } from './jenkinsViewState';
   import { buildStatus, jobLabel } from './jenkinsModel';
 
   interface Props {
@@ -26,9 +27,12 @@
   }
   let { controller, query, onopen, onclose }: Props = $props();
 
+  // Kept per connection: an empty start reopens the last query and scope.
   // svelte-ignore state_referenced_locally
-  let q = $state(query);
-  let all = $state(false);
+  const kept = getJenkinsViewState(controller.id)?.find;
+  // svelte-ignore state_referenced_locally
+  let q = $state(query || kept?.q || '');
+  let all = $state(kept?.all ?? false);
   let res = $state.raw<JenkinsBuildSearch | null>(null);
   let loading = $state(false);
   let error = $state('');
@@ -61,11 +65,13 @@
     }
   }
 
-  // Typing searches after a pause; switching scope searches at once.
+  // Typing searches after a pause (and is kept); switching scope too.
   $effect(() => {
-    void q;
-    void all;
-    const t = setTimeout(() => void run(), 200);
+    const find = { q, all };
+    const t = setTimeout(() => {
+      setJenkinsViewState(controller.id, { find });
+      void run();
+    }, 200);
     return () => clearTimeout(t);
   });
 
