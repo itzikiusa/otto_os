@@ -142,7 +142,7 @@
           variant="page"
           icon="pipeline"
           title="No CI connection yet"
-          body={canAdmin ? 'Connect a CI server to see its jobs, builds and logs here. Otto supports Jenkins and Argo CD.' : 'Ask an admin to connect a CI server.'}
+          body={canAdmin ? 'Connect a CI server to see its jobs, builds and logs here. Otto supports Jenkins, Argo CD and GitHub Actions.' : 'Ask an admin to connect a CI server.'}
           actionLabel={canAdmin ? 'Add connection' : undefined}
           onaction={canAdmin ? () => void add() : undefined}
         />

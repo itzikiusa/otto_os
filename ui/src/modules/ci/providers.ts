@@ -4,7 +4,7 @@
 // connection's provider console. Each entry brings its connections, its
 // Add / Edit dialog and its console; the dialog and the console load as their
 // own chunks (all behind one import of providerChunks.ts). Two providers:
-// Jenkins and Argo CD (DESIGN §8).
+// Jenkins, Argo CD (DESIGN §8) and GitHub Actions.
 import type { Component } from 'svelte';
 import type { chunks } from './providerChunks';
 import type { IconName } from '../../lib/components/Icon.svelte';
@@ -15,7 +15,8 @@ import type { Environment } from '../../lib/api/types';
 export interface CiConnection {
   id: string;
   name: string;
-  environment: Environment;
+  /** null: the provider tags no environment (GitHub Actions: production is per deployment environment). */
+  environment: Environment | null;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -37,17 +38,18 @@ export interface CiProvider {
 
 const load = () => import('./providerChunks');
 const parts = (id: keyof typeof chunks) => ({
-  list: () => load().then((m) => m.chunks[id].list()),
-  dialog: () => load().then((m) => m.chunks[id].dialog()),
-  console: () => load().then((m) => m.chunks[id].console()),
+  list: () => load().then((m): Promise<CiConnection[]> => m.chunks[id].list()),
+  dialog: () => load().then((m): ReturnType<Lazy> => m.chunks[id].dialog()),
+  console: () => load().then((m): ReturnType<Lazy> => m.chunks[id].console()),
 });
 
 export const ciProviders: readonly CiProvider[] = [
   { id: 'jenkins', label: 'Jenkins', icon: 'pipeline', ...parts('jenkins') },
   { id: 'argocd', label: 'Argo CD', icon: 'helm', ...parts('argocd') },
+  { id: 'github', label: 'GitHub Actions', icon: 'play', ...parts('github') },
 ];
 
-/** Add connection asks which provider first (Jenkins or Argo CD). */
+/** Add connection asks which provider first (Jenkins, Argo CD or GitHub Actions). */
 export const chooseProvider = (): Promise<CiProvider | undefined> => load().then((m) => m.chooseKind(ciProviders));
 
 /** One connection of one provider, as the shell lists it. */

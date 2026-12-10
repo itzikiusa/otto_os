@@ -575,3 +575,71 @@ side, routes and agent tools: [argocd.md](./argocd.md), contract
   "Runs <version>" when the cluster runs another version, or the health);
   `argoLiveFor(names)` is the raw read (sync, health, revision, images,
   version). One application list per connection, kept 30 s.
+
+## GitHub Actions on the CI/CD page
+
+GitHub Actions is the page's third provider (`ui/src/modules/ci/github/`; the
+daemon side, routes and agent tools: [github-actions.md](./github-actions.md),
+contract `docs/contracts/api.md` "GitHub Actions").
+
+- **Connection.** Add connection → **GitHub Actions**: one of your own GitHub
+  accounts from Settings ▸ Git accounts (no new token; without one the dialog
+  sends you there), the repositories to show (search the account's
+  repositories, or type `owner/name`) and the production words (default
+  `prod`). A connection is yours alone: actions are sent as that account.
+- **Pane.** Filter (workflow, repository, run title, branch), then **Waiting
+  for approval** (runs whose deployment waits for a review), **Pinned**,
+  **Recent** (workflows you opened) and **All** (repositories → their
+  workflows, read when a repository is opened; the filter opens them all).
+  A workflow row shows its newest run. Right-click: Pin, Run workflow…, Open in
+  GitHub. A cold start lands on the first run waiting for approval, then the
+  first pin, then the newest run; afterwards where you left. The GitHub rate
+  limit shows in the pane's footer when it runs low.
+- **Run page** (the Jenkins build page's layout): status, the run picker
+  (`#n ▾`, the workflow's newest 30 runs), the attempt picker when it ran more
+  than once, title, workflow, event, branch @ commit (copy), who, duration;
+  the **Waiting for approval** banner; the **jobs graph** — the workflow file's
+  `needs` as columns, a matrix's jobs as one node with their count; a node
+  opens to its jobs and their steps with status and duration (live while the
+  run goes; on a phone the columns stack); picking a job shows its log, a step
+  shows the job's log at that step. Tabs: **Log** · **Summary** (each job's
+  annotations as a Problems list, failures first; a row opens that job's log,
+  its `file:line` opens on GitHub at the run's commit) · **Artefacts**
+  (downloads through the same path as Jenkins artefacts) · **Changes** (commits
+  since the workflow's previous run on the branch) · **History** (success
+  rate, median duration, the job that fails most, duration bars; search,
+  status, branch, person and event filters).
+- **Log.** The same structured log view as Jenkins (log engine, find, filter,
+  raw, follow, download, timestamps, kept place, file:line → IDE when the
+  repository is an open project), one job at a time, its steps as the
+  sections. The page opens on the first failed job's first error. GitHub
+  releases a job's log only when that job ends (a moment after, its storage
+  still answers "not found"; the daemon reads that as not released yet, not
+  as an error): while a job runs the page says so and its steps update live
+  above; finished jobs are readable while the rest of the run goes on, and a
+  job's log appears on its own once GitHub has it (Follow works per job, not
+  per line).
+- **Actions.** The header's one primary follows the run: **Review approval…**
+  while a deployment waits, else **Run workflow…**. ⋯ holds Run workflow…,
+  Re-run… (all jobs, failed jobs, or the job on screen; *Enable debug logging*
+  off unless ticked), Cancel run…, Pin workflow, Open in GitHub, Copy link,
+  Refresh and Connections…. **Run workflow** asks for the ref and the inputs
+  the workflow file declares at that ref (string, number, choice, boolean,
+  environment). **Review** shows the run's facts, the environments waiting (the
+  ones your account may approve ticked), reviewers and a comment; Approve and
+  Reject confirm and say who the answer is sent as. A production environment
+  (its name holds a production word) asks you to type the workflow's name, in
+  the review and when Run workflow targets one. Actions need CI Edit; nothing
+  runs on its own.
+- **Updates** only while the page is visible: the pane every 15 s, a running
+  run every 5 s (the daemon revalidates with ETags, so an unchanged answer costs
+  no rate limit). A finished run is read once; a re-run seen by the pane starts
+  following it again.
+- **Kept state** per connection and window, across page switches, reloads and
+  restarts: the workflow, run, attempt and job, the tab, the filter, folded
+  groups, opened repositories, graph nodes opened to their steps, the History
+  filters, the list's and tabs' scroll, the Recent list and the phone's level;
+  the log's own place, folds and find per job.
+- **Phone.** Workflows, then the run (‹ Workflows); the graph is a vertical
+  list, controls are 44 px, the primary action sits in the log's bottom bar,
+  and Review / Run workflow are bottom sheets.

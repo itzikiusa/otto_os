@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import { ciProviders, pickEntry, type CiEntry } from '../src/modules/ci/providers.ts';
 import { knownHash, renamedRoute } from '../src/lib/routeKeys.ts';
 
-test('two providers, Jenkins and Argo CD, each with its own lazy dialog and console', () => {
-  assert.deepEqual(ciProviders.map((p) => [p.id, p.label, p.icon]), [['jenkins', 'Jenkins', 'pipeline'], ['argocd', 'Argo CD', 'helm']]);
+test('three providers, Jenkins, Argo CD and GitHub Actions, each with its own lazy dialog and console', () => {
+  assert.deepEqual(ciProviders.map((p) => [p.id, p.label, p.icon]), [['jenkins', 'Jenkins', 'pipeline'], ['argocd', 'Argo CD', 'helm'], ['github', 'GitHub Actions', 'play']]);
   for (const p of ciProviders) {
     assert.equal(typeof p.list, 'function');
     assert.equal(typeof p.dialog, 'function');

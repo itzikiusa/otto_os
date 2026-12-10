@@ -7,10 +7,12 @@
   import type { JenkinsInputStep } from '../../../../lib/api/types';
 
   interface Props {
-    inputs: JenkinsInputStep[];
+    /** The waiting steps (GitHub Actions: the environments waiting for a review). */
+    inputs: Pick<JenkinsInputStep, 'id' | 'message' | 'stage' | 'production'>[];
+    title?: string;
     onreview: (inputId: string) => void;
   }
-  let { inputs, onreview }: Props = $props();
+  let { inputs, title = 'Waiting for input', onreview }: Props = $props();
   const first = $derived(inputs[0]);
 </script>
 
@@ -18,7 +20,7 @@
   <div class="banner" class:prod={first.production} data-testid="jk-input-banner">
     <Icon name="hand" size={14} />
     <span class="text">
-      <strong>Waiting for input</strong>
+      <strong>{title}</strong>
       <span class="msg">{first.message || first.id}{first.stage ? ` · ${first.stage}` : ''}{inputs.length > 1 ? ` · +${inputs.length - 1} more` : ''}</span>
     </span>
     <button type="button" class="btn primary" onclick={() => onreview(first.id)}>{first.production ? 'Review approval…' : 'Answer…'}</button>

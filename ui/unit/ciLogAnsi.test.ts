@@ -55,3 +55,17 @@ test('markSpans splits matches across styled spans, case-insensitive unless aske
   const link = markSpans(lineSpans('go https://x.example.com/a now'), 'example', false);
   assert.ok(link.some((s) => s.mark && s.href === 'https://x.example.com/a'));
 });
+
+test('GitHub Actions markers show as a word, not the marker; the rest keeps its colours and links', () => {
+  const t = (line: string) => lineSpans(line).map((s) => [s.text, s.cls ?? '', s.href ?? '']);
+  assert.deepEqual(t('##[error]Process completed with exit code 1.'), [['Error: ', 'fg-red b', ''], ['Process completed with exit code 1.', '', '']]);
+  assert.deepEqual(t('##[warning]Node 16 is deprecated'), [['Warning: ', 'fg-yellow b', ''], ['Node 16 is deprecated', '', '']]);
+  assert.deepEqual(t('##[notice]see https://example.com/x'), [['Notice: ', 'fg-blue b', ''], ['see ', '', ''], ['https://example.com/x', '', 'https://example.com/x']]);
+  assert.deepEqual(t('##[group]Run make build'), [['▸ ', 'dim', ''], ['Run make build', '', '']]);
+  assert.deepEqual(t('##[endgroup]'), []);
+  assert.deepEqual(t('[command]/usr/bin/git version'), [['$ ', 'dim', ''], ['/usr/bin/git version', '', '']]);
+  assert.deepEqual(t('##[command]\x1b[31mred\x1b[0m'), [['$ ', 'dim', ''], ['red', 'fg-red', '']]);
+  // Not at the start, or not a marker: text as written.
+  assert.deepEqual(t('echo ##[error]x'), [['echo ##[error]x', '', '']]);
+  assert.deepEqual(t('##[unknown]x'), [['##[unknown]x', '', '']]);
+});

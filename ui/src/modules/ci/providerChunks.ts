@@ -15,6 +15,12 @@ export const chunks = {
     dialog: () => import('./argocd/ArgoConnectionsModal.svelte'),
     console: () => import('./argocd/ArgoConsole.svelte'),
   },
+  github: {
+    // GhaConnection has no environment tag: the shell reads none (its production is per environment, prod_pattern).
+    list: () => import('../../lib/api/gha').then((m) => m.ghaApi.listConnections()).then((l) => l.map((c) => ({ ...c, environment: null }))),
+    dialog: () => import('./github/GhaConnectionsModal.svelte'),
+    console: () => import('./github/GhaConsole.svelte'),
+  },
 };
 
 /** Add connection: which kind (then that provider's form opens). */
