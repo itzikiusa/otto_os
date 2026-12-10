@@ -42,30 +42,51 @@ const FORCE_TIME: Duration = Duration::from_secs(2);
 /// Lines one window carries at most.
 const WINDOW_MAX: u32 = 2_000;
 
+/// The log engine's routes for Jenkins. Another provider (GitHub Actions)
+/// mounts the same `pub` handlers over its own [`LogSource`]; the paths stay
+/// literals so the route inventory and policy tests see them.
 pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
-    log_router("/jenkins/controllers/{id}", "/jenkins/log-cache")
-}
-
-/// The log engine's routes for one provider: `{base}/log/…` (`base` holds
-/// the `{id}` segment) and the cache's `GET` / `DELETE {cache}`.
-pub fn log_router<S: LogSource + ?Sized>(base: &str, cache: &str) -> Router<Arc<S>> {
     Router::new()
-        .route(&format!("{base}/log/outline"), get(outline::<S>))
-        .route(&format!("{base}/log/blocks"), get(blocks::<S>))
-        .route(&format!("{base}/log/block"), get(block::<S>))
-        .route(&format!("{base}/log/lines"), get(lines::<S>))
-        .route(&format!("{base}/log/search"), get(search::<S>))
-        .route(&format!("{base}/log/filter"), get(filter::<S>))
-        .route(&format!("{base}/log/download"), get(download::<S>))
         .route(
-            &format!("{base}/log/download/save"),
-            post(download_save::<S>),
+            "/jenkins/controllers/{id}/log/outline",
+            get(outline::<dyn JenkinsCtx>),
         )
         .route(
-            &format!("{base}/log/agent-outline"),
-            get(agent_outline::<S>),
+            "/jenkins/controllers/{id}/log/blocks",
+            get(blocks::<dyn JenkinsCtx>),
         )
-        .route(cache, get(cache_usage::<S>).delete(cache_clear::<S>))
+        .route(
+            "/jenkins/controllers/{id}/log/block",
+            get(block::<dyn JenkinsCtx>),
+        )
+        .route(
+            "/jenkins/controllers/{id}/log/lines",
+            get(lines::<dyn JenkinsCtx>),
+        )
+        .route(
+            "/jenkins/controllers/{id}/log/search",
+            get(search::<dyn JenkinsCtx>),
+        )
+        .route(
+            "/jenkins/controllers/{id}/log/filter",
+            get(filter::<dyn JenkinsCtx>),
+        )
+        .route(
+            "/jenkins/controllers/{id}/log/download",
+            get(download::<dyn JenkinsCtx>),
+        )
+        .route(
+            "/jenkins/controllers/{id}/log/download/save",
+            post(download_save::<dyn JenkinsCtx>),
+        )
+        .route(
+            "/jenkins/controllers/{id}/log/agent-outline",
+            get(agent_outline::<dyn JenkinsCtx>),
+        )
+        .route(
+            "/jenkins/log-cache",
+            get(cache_usage::<dyn JenkinsCtx>).delete(cache_clear::<dyn JenkinsCtx>),
+        )
 }
 
 /// Where a provider's build logs come from (Jenkins' console, a GitHub
@@ -228,7 +249,7 @@ fn header_of(b: &Block) -> Block {
 }
 
 #[derive(Serialize)]
-struct OutlineView<'a> {
+pub struct OutlineView<'a> {
     job: &'a str,
     number: u64,
     fetched: u64,
@@ -249,7 +270,7 @@ struct OutlineView<'a> {
 }
 
 /// GET …/log/outline — the stages, and where the download stands.
-async fn outline<S: LogSource + ?Sized>(
+pub async fn outline<S: LogSource + ?Sized>(
     State(ctx): State<Arc<S>>,
     user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
@@ -276,7 +297,7 @@ async fn outline<S: LogSource + ?Sized>(
 }
 
 #[derive(Debug, Deserialize)]
-struct BlocksQ {
+pub struct BlocksQ {
     job: String,
     number: u64,
     #[serde(default)]
@@ -288,7 +309,7 @@ struct BlocksQ {
 }
 
 /// GET …/log/blocks — a stage's top-level blocks, one page.
-async fn blocks<S: LogSource + ?Sized>(
+pub async fn blocks<S: LogSource + ?Sized>(
     State(ctx): State<Arc<S>>,
     user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
@@ -323,7 +344,7 @@ async fn blocks<S: LogSource + ?Sized>(
 }
 
 #[derive(Debug, Deserialize)]
-struct BlockQ {
+pub struct BlockQ {
     job: String,
     number: u64,
     block: u32,
@@ -332,7 +353,7 @@ struct BlockQ {
 }
 
 /// GET …/log/block — a block's formatted body.
-async fn block<S: LogSource + ?Sized>(
+pub async fn block<S: LogSource + ?Sized>(
     State(ctx): State<Arc<S>>,
     user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
@@ -436,7 +457,7 @@ fn loop_parts(o: &Outline, l: &Block, texts: &[String]) -> Vec<Part> {
 }
 
 #[derive(Debug, Deserialize)]
-struct LinesQ {
+pub struct LinesQ {
     job: String,
     number: u64,
     from: Option<u32>,
@@ -447,7 +468,7 @@ struct LinesQ {
 }
 
 #[derive(Serialize)]
-struct LinesView {
+pub struct LinesView {
     from: u32,
     lines: Vec<Line>,
     total: u32,
@@ -455,7 +476,7 @@ struct LinesView {
 }
 
 /// GET …/log/lines — a window of lines (of the log, a block or a stage).
-async fn lines<S: LogSource + ?Sized>(
+pub async fn lines<S: LogSource + ?Sized>(
     State(ctx): State<Arc<S>>,
     user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
@@ -500,7 +521,7 @@ async fn lines<S: LogSource + ?Sized>(
 }
 
 #[derive(Debug, Deserialize)]
-struct SearchQ {
+pub struct SearchQ {
     job: String,
     number: u64,
     q: String,
@@ -512,7 +533,7 @@ struct SearchQ {
 }
 
 /// GET …/log/search — every line containing `q`, counted; one page of hits.
-async fn search<S: LogSource + ?Sized>(
+pub async fn search<S: LogSource + ?Sized>(
     State(ctx): State<Arc<S>>,
     user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
@@ -535,7 +556,7 @@ async fn search<S: LogSource + ?Sized>(
 }
 
 #[derive(Debug, Deserialize)]
-struct FilterQ {
+pub struct FilterQ {
     job: String,
     number: u64,
     #[serde(default)]
@@ -573,7 +594,7 @@ impl FilterQ {
 }
 
 /// GET …/log/filter — matching lines with their stage and block headers.
-async fn filter<S: LogSource + ?Sized>(
+pub async fn filter<S: LogSource + ?Sized>(
     State(ctx): State<Arc<S>>,
     user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
@@ -680,7 +701,7 @@ fn streamed(
 }
 
 /// GET …/log/download — the whole log, a stage, or a filter's result, streamed.
-async fn download<S: LogSource + ?Sized>(
+pub async fn download<S: LogSource + ?Sized>(
     State(ctx): State<Arc<S>>,
     user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
@@ -692,7 +713,7 @@ async fn download<S: LogSource + ?Sized>(
 
 /// POST …/log/download/save — the same stream written into the person's
 /// Downloads folder (the desktop app's download; see `crate::save`).
-async fn download_save<S: LogSource + ?Sized>(
+pub async fn download_save<S: LogSource + ?Sized>(
     State(ctx): State<Arc<S>>,
     user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
@@ -754,7 +775,7 @@ async fn download_body<S: LogSource + ?Sized>(
 }
 
 #[derive(Debug, Deserialize)]
-struct AgentQ {
+pub struct AgentQ {
     job: String,
     number: u64,
     block: Option<u32>,
@@ -770,7 +791,7 @@ const FAILING_MAX: usize = 10;
 /// GET …/log/agent-outline — the compact, redacted outline behind
 /// `otto.jenkins_build_outline`: stage paths, failing blocks with excerpts,
 /// and optionally one block's text.
-async fn agent_outline<S: LogSource + ?Sized>(
+pub async fn agent_outline<S: LogSource + ?Sized>(
     State(ctx): State<Arc<S>>,
     user: Option<Extension<AuthUser>>,
     Path(id): Path<Id>,
@@ -902,7 +923,7 @@ fn agent_view(log: &std::path::Path, o: &Outline, want: Option<u32>) -> std::io:
 }
 
 /// GET /jenkins/log-cache — its size on disk.
-async fn cache_usage<S: LogSource + ?Sized>(
+pub async fn cache_usage<S: LogSource + ?Sized>(
     State(ctx): State<Arc<S>>,
 ) -> ApiResult<Json<cache::Usage>> {
     let root = root(ctx.as_ref())?;
@@ -910,7 +931,7 @@ async fn cache_usage<S: LogSource + ?Sized>(
 }
 
 /// DELETE /jenkins/log-cache — remove every cached log.
-async fn cache_clear<S: LogSource + ?Sized>(
+pub async fn cache_clear<S: LogSource + ?Sized>(
     State(ctx): State<Arc<S>>,
 ) -> ApiResult<Json<cache::Cleared>> {
     let root = root(ctx.as_ref())?;

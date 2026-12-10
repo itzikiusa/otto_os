@@ -43,6 +43,10 @@ pub struct Rate {
     pub low: bool,
 }
 
+/// [`Gh::download`]'s error when GitHub's storage has no file there yet (a
+/// job's log is released when the job ends).
+pub const NOT_RELEASED: &str = "GitHub has not released this file yet: try again in a moment.";
+
 static RATES: LazyLock<Mutex<HashMap<String, Rate>>> = LazyLock::new(Mutex::default);
 type Etag = (String, Value);
 static ETAGS: LazyLock<Mutex<HashMap<String, Etag>>> = LazyLock::new(Mutex::default);
@@ -309,6 +313,12 @@ impl Gh {
                 "Couldn't download {path} from GitHub's storage ({e})."
             ))
         })?;
+        // A job's log is on the storage host only once the job has ended (and a
+        // moment after): before that the signed address answers 404
+        // `BlobNotFound` (XML, not GitHub's JSON) — a state, not an error.
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Err(Error::Conflict(NOT_RELEASED.into()));
+        }
         if !resp.status().is_success() {
             return Err(Error::Upstream(format!(
                 "GitHub's storage answered {} for {path}. Try again in a moment.",

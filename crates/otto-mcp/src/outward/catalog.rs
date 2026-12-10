@@ -197,6 +197,9 @@ pub const DEFAULT_ENABLED: &[&str] = &[
     // Argo CD reads (`ci`: View).
     "argocd_list_apps",
     "argocd_get_app",
+    // GitHub Actions reads (`ci`: View); the log outline is opt-in.
+    "gha_list_runs",
+    "gha_get_run",
 ];
 pub const DANGEROUS: &[&str] = &[
     "start_thread_flow",
@@ -323,6 +326,8 @@ pub const DANGEROUS: &[&str] = &[
     "jenkins_build_action",
     // Argo CD sync / rollback / stop / Rollout verbs (`ci`: Edit).
     "argocd_action",
+    // GitHub Actions dispatch / re-run / cancel / deployment review (`ci`: Edit).
+    "gha_action",
 ];
 
 /// The **irreversible** tier of [`DANGEROUS`] — the guardrail for auto-approve
@@ -357,6 +362,8 @@ pub const IRREVERSIBLE: &[&str] = &[
     "jenkins_build_action",
     // A sync / rollback / Rollout verb against a live cluster through Argo CD.
     "argocd_action",
+    // A dispatched or re-run workflow deploys; an approved deployment goes out.
+    "gha_action",
 ];
 
 /// The IRREVERSIBLE writers an agent session's in-session stdio bridge
@@ -395,7 +402,12 @@ pub const NATIVE_SESSION_WRITERS: &[&str] = &[
 /// otherwise keeps the agent binding, which the route refuses. A token's
 /// write grant never skips their card. Each entry must also be in
 /// [`DANGEROUS`].
-pub const GOVERNED_AS_PERSON: &[&str] = &["argocd_action", "jenkins_build", "jenkins_build_action"];
+pub const GOVERNED_AS_PERSON: &[&str] = &[
+    "argocd_action",
+    "jenkins_build",
+    "jenkins_build_action",
+    "gha_action",
+];
 
 /// Governed tools whose self-call target is a PERSON-ONLY (Admin-class)
 /// route: deciding an improvement edit is the governed twin of the Admin
@@ -666,6 +678,7 @@ pub const OPT_IN_READS: &[&str] = &[
     "sim_logs",
     "jenkins_build_log",
     "jenkins_build_outline",
+    "gha_run_outline",
     // (search_memory + Vault v2 content reads removed — Vault feature disabled.)
 ];
 
@@ -1316,6 +1329,7 @@ fn extra_tool_specs() -> impl Iterator<Item = Value> {
         .chain(super::simulators::specs())
         .chain(super::jenkins::specs())
         .chain(super::argocd::specs())
+        .chain(super::gha::specs())
         .chain(ui_commands::specs())
 }
 
@@ -2165,6 +2179,19 @@ pub async fn detail_with_target(pool: &otto_state::DbPool, tool: &str, args: &Va
             }),
             None => None,
         }
+    } else if short.starts_with("gha_") {
+        match id("connection_id") {
+            Some(id) => {
+                sqlx::query_scalar::<_, String>("SELECT name FROM gha_connections WHERE id = ?")
+                    .bind(&id)
+                    .fetch_optional(pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|name| ("GitHub Actions connection", name, Default::default()))
+            }
+            None => None,
+        }
     } else if short.starts_with("aws_") {
         match id("account_id") {
             Some(id) => otto_state::AwsAccountsRepo::new(pool.clone())
@@ -2259,6 +2286,7 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> String {
         .or_else(|| super::simulators::dangerous_detail(short, args))
         .or_else(|| super::jenkins::dangerous_detail(short, args))
         .or_else(|| super::argocd::dangerous_detail(short, args))
+        .or_else(|| super::gha::dangerous_detail(short, args))
     {
         return d;
     }

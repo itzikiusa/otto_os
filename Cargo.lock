@@ -5088,6 +5088,7 @@ dependencies = [
  "otto-design",
  "otto-design-assist",
  "otto-flows",
+ "otto-gha",
  "otto-git",
  "otto-ide",
  "otto-improve",
@@ -5253,6 +5254,7 @@ version = "0.7.0"
 dependencies = [
  "chrono",
  "otto-core",
+ "otto-gha",
  "otto-jenkins",
  "otto-state",
  "otto-usage",

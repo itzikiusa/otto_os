@@ -636,6 +636,7 @@ pub(super) const NARROW_HIDDEN_PREFIXES: &[&str] = &[
     "otto_jenkins_",
     "otto_ci_",
     "otto_argocd_",
+    "otto_gha_",
     "otto_list_broker_",
     "otto_get_broker_",
     "otto_consume_broker_",

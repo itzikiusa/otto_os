@@ -106,6 +106,10 @@
     "otto_get_thread_flow",
     "otto_get_workflow",
     "otto_get_workflow_run",
+    "otto_gha_action",
+    "otto_gha_get_run",
+    "otto_gha_list_runs",
+    "otto_gha_run_outline",
     "otto_git_pr_review",
     "otto_git_status",
     "otto_instructions_propose",
@@ -494,6 +498,10 @@
     "otto_get_thread_flow",
     "otto_get_workflow",
     "otto_get_workflow_run",
+    "otto_gha_action",
+    "otto_gha_get_run",
+    "otto_gha_list_runs",
+    "otto_gha_run_outline",
     "otto_git_pr_review",
     "otto_git_status",
     "otto_instructions_propose",
@@ -695,6 +703,10 @@
     "otto_get_self_improvement_config",
     "otto_get_thread_flow",
     "otto_get_workflow",
+    "otto_gha_action",
+    "otto_gha_get_run",
+    "otto_gha_list_runs",
+    "otto_gha_run_outline",
     "otto_git_status",
     "otto_jenkins_build",
     "otto_jenkins_build_action",
@@ -6260,6 +6272,123 @@
         },
         "version": {
           "type": "string"
+        }
+      }
+    },
+    "otto_gha_list_runs": {
+      "type": "object",
+      "properties": {
+        "connection_id": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "workflow_id": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_gha_get_run": {
+      "type": "object",
+      "required": [
+        "connection_id",
+        "repo",
+        "run_id"
+      ],
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "description": "Connection id or name"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "integer"
+        },
+        "attempt": {
+          "type": "integer"
+        }
+      }
+    },
+    "otto_gha_run_outline": {
+      "type": "object",
+      "required": [
+        "connection_id",
+        "repo",
+        "job_id"
+      ],
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "description": "Connection id or name"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "job_id": {
+          "type": "integer"
+        },
+        "block": {
+          "type": "integer"
+        }
+      }
+    },
+    "otto_gha_action": {
+      "type": "object",
+      "required": [
+        "connection_id",
+        "repo",
+        "action",
+        "workflow"
+      ],
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "description": "Connection id or name"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "workflow": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "integer"
+        },
+        "job_id": {
+          "type": "integer"
+        },
+        "workflow_id": {
+          "type": "integer"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "inputs": {
+          "type": "object"
+        },
+        "debug": {
+          "type": "boolean"
+        },
+        "state": {
+          "type": "string"
+        },
+        "comment": {
+          "type": "string"
+        },
+        "dry_run": {
+          "type": "boolean"
         }
       }
     },

@@ -367,6 +367,14 @@ pub(crate) const KINDS: &[RefKind] = &[
         "argocd_list_apps",
     ),
     kind(
+        "gha_connection",
+        "GitHub Actions connection",
+        Scope::Global,
+        "/api/v1/gha/connections",
+        &["name", "account_login"],
+        "gha_list_runs",
+    ),
+    kind(
         "design_artifact",
         "design artifact",
         Scope::Global,

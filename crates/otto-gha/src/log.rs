@@ -20,7 +20,7 @@ use axum::body::Body;
 use otto_core::domain::User;
 use otto_core::{Error, Id};
 use otto_jenkins::http::ApiResult;
-use otto_jenkins::joblog::parse::{clip, exit_code, level, split_ts, strip_ansi, Level};
+use otto_jenkins::joblog::parse::{clip, level, split_ts, strip_ansi, Level};
 use otto_jenkins::joblog::routes::{LogSource, Snap};
 use otto_jenkins::joblog::{
     cache, Block, BlockStatus, Kind, Outline, Pos, Stage, StageKind, StageStatus, CHECKPOINT,
@@ -316,7 +316,7 @@ impl GhParser {
                 self.out.errors += 1;
                 if t.starts_with("##[error]") {
                     b.status = BlockStatus::Failed;
-                    if let Some(code) = exit_code(t).filter(|&c| c != 0) {
+                    if let Some(code) = gh_exit(t).filter(|&c| c != 0) {
                         b.fields.insert("exit_code".into(), code.into());
                         b.summary = Some(format!("exit {code}"));
                     }
@@ -374,6 +374,14 @@ impl GhParser {
         o.finished = true;
         self.out
     }
+}
+
+/// The runner's `##[error]Process completed with exit code N.`
+fn gh_exit(t: &str) -> Option<i64> {
+    let rest = &t[t.find("exit code ")? + "exit code ".len()..];
+    rest[..rest.bytes().take_while(u8::is_ascii_digit).count()]
+        .parse()
+        .ok()
 }
 
 /// Parse a whole log at once (tests, and a cache file read again).
@@ -618,20 +626,27 @@ impl LogSource for dyn GhaCtx {
             &gh.get(&format!("repos/{repo}/actions/jobs/{number}"), &[])
                 .await?,
         );
+        // GitHub releases a job's log when the job ends (a running job's log
+        // address answers 404, and so does a just-finished one for about a
+        // second): until then an empty outline over an empty file — every view
+        // answers "nothing yet", nothing is cached, the page asks again.
+        let pending = || Snap {
+            o: Arc::new(GhParser::new(Vec::new()).out),
+            log: PathBuf::from("/dev/null"),
+            fetched: 0,
+            total: None,
+            more: true,
+            complete: false,
+            pending: true,
+        };
         if j.status != "completed" {
-            // GitHub has no log for a job that has not finished: an empty
-            // outline over an empty file (every view answers "nothing yet").
-            return Ok(Snap {
-                o: Arc::new(GhParser::new(Vec::new()).out),
-                log: PathBuf::from("/dev/null"),
-                fetched: 0,
-                total: None,
-                more: true,
-                complete: false,
-                pending: true,
-            });
+            return Ok(pending());
         }
-        Ok(ready(fetch(&gh, repo, &j, &stem, &root).await?, log))
+        match fetch(&gh, repo, &j, &stem, &root).await {
+            Ok(o) => Ok(ready(o, log)),
+            Err(Error::Conflict(m)) if m == crate::client::NOT_RELEASED => Ok(pending()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn uncached(

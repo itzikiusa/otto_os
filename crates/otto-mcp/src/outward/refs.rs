@@ -146,6 +146,10 @@ pub const REF_ARGS: &[(&str, &str, &str)] = &[
     ("argocd_list_apps", "connection_id", "argocd_connection"),
     ("argocd_get_app", "connection_id", "argocd_connection"),
     ("argocd_action", "connection_id", "argocd_connection"),
+    ("gha_list_runs", "connection_id", "gha_connection"),
+    ("gha_get_run", "connection_id", "gha_connection"),
+    ("gha_run_outline", "connection_id", "gha_connection"),
+    ("gha_action", "connection_id", "gha_connection"),
 ];
 
 /// Governed list tools served by the cross-workspace `agent_refs` directory:
@@ -344,6 +348,8 @@ pub fn pin_global(tool: &str) -> bool {
         || tool == "ci_environments"
         // Argo CD connections are global rows.
         || tool.starts_with("argocd_")
+        // GitHub Actions connections are the caller's own rows, not a workspace's.
+        || tool.starts_with("gha_")
         || DIRECTORY_TOOLS.iter().any(|(t, _)| *t == tool)
         || matches!(
             tool,

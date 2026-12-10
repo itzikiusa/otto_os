@@ -67,35 +67,55 @@ pub fn route_capability(p: &str, get: bool) -> Option<Capability> {
 
 /// REST routes; the server nests this under `/api/v1` and supplies the state.
 pub fn api_router(ctx: Arc<dyn GhaCtx>) -> Router {
-    const C: &str = "/gha/connections/{id}";
+    use otto_jenkins::joblog::routes::{
+        agent_outline, block, blocks, cache_clear, cache_usage, download, download_save, filter,
+        lines, outline, search,
+    };
+    type L = dyn GhaCtx;
     Router::new()
         .route(
             "/gha/connections",
             get(list_connections).post(create_connection),
         )
         .route(
-            C,
+            "/gha/connections/{id}",
             get(get_connection)
                 .patch(update_connection)
                 .delete(delete_connection),
         )
-        .route(&format!("{C}/status"), get(status))
-        .route(&format!("{C}/workflows"), get(workflows))
-        .route(&format!("{C}/runs"), get(list_runs))
-        .route(&format!("{C}/run"), get(run))
-        .route(&format!("{C}/run/annotations"), get(annotations))
-        .route(&format!("{C}/run/artifacts"), get(artifacts))
-        .route(&format!("{C}/run/changes"), get(changes))
-        .route(&format!("{C}/artifact"), get(artifact))
-        .route(&format!("{C}/artifact/save"), post(artifact_save))
-        .route(&format!("{C}/history"), get(history))
-        .route(&format!("{C}/dispatch-form"), get(dispatch_form))
-        .route(&format!("{C}/pins"), get(list_pins).put(put_pin))
-        .route(&format!("{C}/action"), post(action))
-        .merge(otto_jenkins::joblog::routes::log_router::<dyn GhaCtx>(
-            C,
+        .route("/gha/connections/{id}/status", get(status))
+        .route("/gha/connections/{id}/workflows", get(workflows))
+        .route("/gha/connections/{id}/runs", get(list_runs))
+        .route("/gha/connections/{id}/run", get(run))
+        .route("/gha/connections/{id}/run/annotations", get(annotations))
+        .route("/gha/connections/{id}/run/artifacts", get(artifacts))
+        .route("/gha/connections/{id}/run/changes", get(changes))
+        .route("/gha/connections/{id}/artifact", get(artifact))
+        .route("/gha/connections/{id}/artifact/save", post(artifact_save))
+        .route("/gha/connections/{id}/history", get(history))
+        .route("/gha/connections/{id}/dispatch-form", get(dispatch_form))
+        .route("/gha/connections/{id}/pins", get(list_pins).put(put_pin))
+        .route("/gha/connections/{id}/action", post(action))
+        // The Jenkins log engine over GitHub's job logs (`log.rs`).
+        .route("/gha/connections/{id}/log/outline", get(outline::<L>))
+        .route("/gha/connections/{id}/log/blocks", get(blocks::<L>))
+        .route("/gha/connections/{id}/log/block", get(block::<L>))
+        .route("/gha/connections/{id}/log/lines", get(lines::<L>))
+        .route("/gha/connections/{id}/log/search", get(search::<L>))
+        .route("/gha/connections/{id}/log/filter", get(filter::<L>))
+        .route("/gha/connections/{id}/log/download", get(download::<L>))
+        .route(
+            "/gha/connections/{id}/log/download/save",
+            post(download_save::<L>),
+        )
+        .route(
+            "/gha/connections/{id}/log/agent-outline",
+            get(agent_outline::<L>),
+        )
+        .route(
             "/gha/log-cache",
-        ))
+            get(cache_usage::<L>).delete(cache_clear::<L>),
+        )
         .with_state(ctx)
 }
 

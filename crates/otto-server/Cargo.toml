@@ -65,6 +65,7 @@ otto-k8s.workspace = true
 otto-containers.workspace = true
 otto-jenkins.workspace = true
 otto-argocd.workspace = true
+otto-gha.workspace = true
 otto-storage.workspace = true
 otto-ssh.workspace = true
 otto-ide.workspace = true

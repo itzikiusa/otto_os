@@ -312,10 +312,10 @@ pub const CATEGORIES: &[Category] = &[
         id: "ci-logs",
         label: "CI/CD build logs",
         group: "files",
-        hint: "Jenkins consoles the build page has read, with their parsed outlines (capped at 1 GB, oldest \
-               builds first). A log not fetched within the window is removed and read from Jenkins again \
-               when it is next opened.",
-        sources: &[Source::Paths(&[otto_jenkins::joblog::cache::DIR])],
+        hint: "Jenkins consoles and GitHub Actions job logs the build page has read, with their parsed \
+               outlines (each capped at 1 GB, oldest builds first). A log not fetched within the window is \
+               removed and read again when it is next opened.",
+        sources: &[Source::Paths(&[otto_jenkins::joblog::cache::DIR, otto_gha::log::DIR])],
         clean: Clean::OldEntries,
     },
     Category {
