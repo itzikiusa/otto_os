@@ -24,7 +24,7 @@
 
 <Modal title={app} width={460} bottom {onclose}>
   <p class="lead">
-    Each action confirms what it does and who sees it.{#if isProdEnv(conn.environment)} This connection is <b class="prod">prod</b>: it asks for the application name.{/if}
+    Each action confirms what it does and who sees it.{#if isProdEnv(conn.environment)}{' '}This connection is <b class="prod">prod</b>: it asks for the application name.{/if}
   </p>
   <ul class="acts" data-testid="argo-actions-sheet">
     {#each items as it, i (it.id)}

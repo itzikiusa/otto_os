@@ -49,8 +49,10 @@
     onselect: (id: string) => void;
     onmanage: () => void;
     switcher?: Snippet;
+    /** Every CI connection to switch to (CiPage): the phone's ⋯ "Connection" submenu. */
+    switchItems?: () => MenuItem[];
   }
-  let { connections, selected, onselect, onmanage, switcher }: Props = $props();
+  let { connections, selected, onselect, onmanage, switcher, switchItems }: Props = $props();
 
   const conn = $derived(connections.find((c) => c.id === selected) ?? connections[0]);
   const connId = $derived(conn.id);
@@ -278,9 +280,9 @@
     out.push({ label: 'Open in Argo CD', icon: 'external', action: () => void openExternal(argoUrl) });
     out.push({ label: 'Copy link', icon: 'link', action: () => void copyWithToast(argoUrl, 'Link') });
     out.push({ separator: true });
-    if (viewport.navDrawer && connections.length > 1) {
-      out.push({ label: 'Connection', icon: 'helm', hint: conn.name, children: connections.map((c) => ({ label: c.name, checked: c.id === conn.id, action: () => onselect(c.id) })) });
-    }
+    // The phone has no header switcher: every CI connection (Jenkins too) is here.
+    const conns = switchItems?.() ?? [];
+    if (viewport.navDrawer && conns.length > 1) out.push({ label: 'Connection', icon: 'helm', hint: conn.name, children: conns });
     out.push({ label: 'Connections…', icon: 'helm', action: onmanage });
     return out;
   }

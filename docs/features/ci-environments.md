@@ -48,11 +48,13 @@ not held by your agent fails instead of waiting.
 ## What the tab shows
 
 - One row per environment: **version in git**, the **build** inside that
-  version (`6.0.1-334-abc1234` → #334; click to open it), when the branch head
+  version (`6.0.1-334-abc1234` → #334; click to open it), when it
   **changed**, the **branch · path** (a link to that location on GitHub,
   GitLab, Bitbucket Cloud or Bitbucket Server; plain text for other hosts), and
-  the head **commit**. A branch that does not exist shows why instead of a
-  version.
+  the **commit**. With a branch per environment, changed and commit are the
+  branch head; with folders on one branch, the last commit that touched the
+  environment's folder (the Live column still compares Argo CD with the head).
+  A missing branch, file or key shows why instead of a version.
 - A **Live** column appears only when an Argo CD provider is passed to the tab;
   without one it is absent.
 - **Compare**: pick two rows. The card shows what moving the first one's version
@@ -60,7 +62,8 @@ not held by your agent fails instead of waiting.
   branches and paths (two branches, two folders on one branch, or both), and,
   with a source repository, the source commits between the two versions (the
   hex tail of each version is its source commit; with a folder, only commits
-  touching it). **Swap** reverses the direction.
+  touching it). **Swap** reverses the direction. With an empty releases filter
+  the compare searches only the last 30 branches by name, and the card says so.
 - **Source repository**: its branches and tags matching the filter, with the
   commit and the environments whose version was built from it. Branches / Tags
   narrows the kind.
@@ -71,10 +74,12 @@ kind, and its scroll — across tabs, pages, windows, reloads and restarts.
 ## How it is read
 
 Only when the tab opens (a read under a minute old is shown again without a new
-one) or on **Refresh** — never on a timer.
+one), on **Refresh**, or when a "deploy…" stage of the build on screen ends (from
+the stages the build page already follows) — never on a timer.
 
 1. `git ls-remote` for the environment branches' heads.
-2. A depth-1 fetch of only the heads the cache does not hold yet, into a bare
+2. A fetch of only the heads the cache does not hold yet (depth 1; 100 commits
+   when an environment has a path, to find when its folder last changed), into a bare
    repository Otto owns: `<data dir>/jenkins/env-git/<hash of the URL>.git`. The
    cache is a partial clone (`blob:none`): commits and trees come down, file
    contents only when read, so only the version files at the environments'

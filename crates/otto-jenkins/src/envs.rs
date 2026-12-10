@@ -501,6 +501,11 @@ pub struct EnvRow {
     /// The branch head; absent when the branch is missing or unreadable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<CommitInfo>,
+    /// With a `path`: the newest commit on the branch that touched it (a
+    /// folder per environment on one branch changes when its folder does);
+    /// absent for the root, or when that is past the history read ([`PATH_DEPTH`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<CommitInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -520,8 +525,13 @@ pub struct Environments {
     pub read_at: DateTime<Utc>,
 }
 
-/// Read every environment's branch head: `ls-remote`, a depth-1 fetch of
-/// the heads the cache lacks, then the commit and the version file.
+/// History fetched for a link whose environments have a path: enough to
+/// find when each folder last changed (the heads alone otherwise).
+pub const PATH_DEPTH: u32 = 100;
+
+/// Read every environment's branch head: `ls-remote`, a fetch of the heads
+/// the cache lacks (depth 1, or [`PATH_DEPTH`] when a path needs its last
+/// change), then the commit and the version file.
 pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<Vec<EnvRow>> {
     let branches: Vec<String> = link.environments.iter().map(|e| e.branch.clone()).collect();
     let heads = reader.heads(&link.deploy_repo, &branches).await?;
@@ -529,14 +539,17 @@ pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<V
         .iter()
         .map(|(b, sha)| (format!("refs/heads/{b}"), sha.clone()))
         .collect();
+    let paths = link.environments.iter().any(|e| !e.path.is_empty());
+    let depth = if paths { PATH_DEPTH } else { 1 };
     let dir = reader
-        .fetch(&link.deploy_repo, &refs, Some(1), None)
+        .fetch(&link.deploy_repo, &refs, Some(depth), None)
         .await?;
     let mut rows = Vec::with_capacity(link.environments.len());
     for e in &link.environments {
         let mut row = EnvRow {
             env: e.clone(),
             commit: None,
+            changed: None,
             version: None,
             build: None,
             source_commit: None,
@@ -547,8 +560,15 @@ pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<V
             Some(sha) => match git::commit(&dir, sha).await {
                 Err(err) => row.error = Some(err.to_string()),
                 Ok(c) => {
+                    if !e.path.is_empty() {
+                        row.changed = git::last_change(&dir, sha, &e.path).await;
+                    }
                     let file = git::file_at(&dir, sha, &e.version_path).await;
-                    row.version = version_of(file.as_deref(), &link.version_key, &c.subject);
+                    let subject = &row.changed.as_ref().unwrap_or(&c).subject;
+                    row.version = version_of(file.as_deref(), &link.version_key, subject);
+                    if row.version.is_none() {
+                        row.error = Some(missing_version(file.is_some(), link, &e.version_path));
+                    }
                     row.build = row.version.as_deref().and_then(build_of);
                     row.source_commit = row.version.as_deref().and_then(source_commit_of);
                     row.commit = Some(c);
@@ -558,6 +578,16 @@ pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<V
         rows.push(row);
     }
     Ok(rows)
+}
+
+/// Why a branch head gave no version, for the row's inline error.
+fn missing_version(has_file: bool, link: &ResolvedLink, path: &str) -> String {
+    let subject = "the head commit's subject names none";
+    match (link.version_key.as_str(), has_file) {
+        ("", _) => format!("No version: {subject}."),
+        (key, true) => format!("No version: {path} has no {key}, and {subject}."),
+        (_, false) => format!("No version: {path} is not on this branch, and {subject}."),
+    }
 }
 
 /// `GET …/environments/compare?job=&from=&to=`: what moving `from`'s
@@ -582,6 +612,39 @@ pub struct SourceCompare {
     /// Why the commits could not be listed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// With an empty releases filter: which branches were searched, when
+    /// not all of them ([`MAX_COMPARE_BRANCHES`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limited: Option<String>,
+}
+
+/// Branches a compare fetches the history of when the releases filter is
+/// empty: the last ones by name (release names sort by version).
+pub const MAX_COMPARE_BRANCHES: usize = 30;
+
+/// The refs whose history a compare fetches: those the releases filter
+/// matches, or with an empty filter the last [`MAX_COMPARE_BRANCHES`]
+/// branches by name, and then a line saying so.
+pub fn compare_refs<'a>(
+    refs: &'a [RemoteRef],
+    filter: &str,
+) -> (Vec<&'a RemoteRef>, Option<String>) {
+    if !filter.is_empty() {
+        return (
+            refs.iter()
+                .filter(|r| git::name_matches(&r.name, filter))
+                .collect(),
+            None,
+        );
+    }
+    let mut branches: Vec<&RemoteRef> = refs.iter().filter(|r| r.kind == RefKind::Branch).collect();
+    branches.sort_by(|a, b| b.name.cmp(&a.name));
+    let all = branches.len();
+    branches.truncate(MAX_COMPARE_BRANCHES);
+    let limited = (all > MAX_COMPARE_BRANCHES).then(|| {
+        format!("The releases filter is empty: searched the last {MAX_COMPARE_BRANCHES} of {all} branches by name. Set a filter to choose which.")
+    });
+    (branches, limited)
 }
 
 pub async fn compare(
@@ -634,25 +697,22 @@ async fn source_compare(
         ahead: Vec::new(),
         behind: Vec::new(),
         note: None,
+        limited: None,
     };
     let (Some(f), Some(t)) = (&from.source_commit, &to.source_commit) else {
         out.note = Some("The versions do not end in a source commit.".into());
         return out;
     };
+    let limited_out = &mut out.limited;
     let listed = async {
         // The release branches and tags hold the deployed commits: fetch
         // their history only — commits, plus trees when a path narrows it;
         // never file contents.
         let refs = reader.refs(repo).await?;
-        let wanted = refs
-            .iter()
-            .filter(|r| {
-                if filter.is_empty() {
-                    r.kind == RefKind::Branch
-                } else {
-                    git::name_matches(&r.name, filter)
-                }
-            })
+        let (picked, limited) = compare_refs(&refs, filter);
+        *limited_out = limited;
+        let wanted = picked
+            .into_iter()
             .map(|r| (full_ref(r), r.commit.clone()))
             .collect();
         let filter = if path.is_some() {
