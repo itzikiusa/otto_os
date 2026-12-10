@@ -126,6 +126,8 @@
   ]);
   const version = $derived(versionText(facts ?? d));
   const who = $derived(facts?.started_by ?? d.causes[0]);
+  /** A Rebuild or Replay says so beside who started it ("Replayed #12"). */
+  const origin = $derived(d.causes.find((c) => /^(Rebuilt|Replayed) #\d+$/.test(c)));
   /** Phone: the facts row folds to status, number and version. */
   let factsOpen = $state(false);
   const folded = $derived(viewport.isPhone && !factsOpen);
@@ -253,7 +255,7 @@
     {/if}
     {#if !folded}
     <span class="meta" title="Duration">{durationText(elapsed)}{d.building && d.estimated_duration_ms > 0 ? ` of about ${durationText(d.estimated_duration_ms)}` : ''}</span>
-    {#if who}<span class="meta" title={d.causes.join(' · ')}><Icon name="user" size={12} /> {who}</span>{/if}
+    {#if who}<span class="meta" title={d.causes.join(' · ')}><Icon name="user" size={12} /> {who}{origin && origin !== who ? ` · ${origin}` : ''}</span>{/if}
     {#if d.branch || d.revision}
       <span class="meta mono" title={d.revision}>
         <Icon name="branch" size={12} /> {(d.branch ?? '').replace(/^refs\/remotes\/origin\//, '')}{d.revision ? ` @ ${d.revision.slice(0, 8)}` : ''}

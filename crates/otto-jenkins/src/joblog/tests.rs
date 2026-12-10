@@ -331,6 +331,29 @@ fn a_failed_build_names_its_failing_step_stage_and_skipped_stage() {
 }
 
 #[test]
+fn an_aborted_build_ends_on_its_result_not_on_jenkins_error_id() {
+    let text = [
+        "Started by user otto-builder",
+        "[Pipeline] stage",
+        "[Pipeline] { (Build)",
+        "[Pipeline] sh",
+        "+ sleep 120",
+        "Sending interrupt signal to process",
+        "[Pipeline] }",
+        "[Pipeline] // stage",
+        "[Pipeline] End of Pipeline",
+        "org.jenkinsci.plugins.workflow.actions.ErrorAction$ErrorId: d715af42-a33a-4db6-92ef-99b6b1ea70ae",
+        "Finished: ABORTED",
+        "",
+    ]
+    .join("\n");
+    let o = parse_all(text.as_bytes());
+    check_invariants(text.as_bytes(), &o);
+    assert_eq!(o.result.as_deref(), Some("ABORTED"));
+    assert_eq!(o.blocks.last().unwrap().title, "Finished: ABORTED");
+}
+
+#[test]
 fn unbalanced_markers_close_at_the_end_and_keep_every_line() {
     let text = stamped(&[
         "[Pipeline] stage",

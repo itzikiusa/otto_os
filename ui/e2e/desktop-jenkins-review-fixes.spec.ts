@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
-import { expectInBuildLog, openPage } from './helpers';
+import { expectInBuildLog, openPage, openJenkinsJob } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Jenkins review fixes — REAL end-to-end against the Jenkins sandbox
@@ -18,7 +18,7 @@ import { expectInBuildLog, openPage } from './helpers';
 //
 // Run (sandbox up through heavy.sh dev/jenkins-sandbox/up.sh):
 //   cd ui && OTTO_E2E_BIN=<repo>/target/debug/ottod \
-//     npx playwright test desktop-jenkins-review-fixes --project=desktop-browser
+//     npx playwright test desktop-jenkins-review-fixes --project=desktop-browser --workers=1
 // ─────────────────────────────────────────────────────────────────────────────
 
 test.describe.configure({ mode: 'serial', timeout: 240_000 });
@@ -181,12 +181,15 @@ test('a secret-looking parameter is redacted on the page, for agents and in the 
     localStorage.setItem(`otto.lastSelection.jenkins.job.${id}`, 'team/app');
   }, ctl);
   await openPage(page, 'ci');
-  await page.getByTestId('jk-job-team/app').click();
+  await openJenkinsJob(page, 'team/app');
   await page.getByTestId('jk-build-pick').click();
   await page.getByRole('menuitemcheckbox', { name: new RegExp(`^#${n} ·`) }).click();
   await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', String(n), { timeout: 30_000 });
-  await expect(page.getByTestId('jk-build')).toContainText('GREETING=');
   await expect(page.getByTestId('jk-build')).not.toContainText(SECRET);
+  // The parameters sit behind one chip.
+  await page.getByTestId('jk-build-params').click();
+  await expect(page.locator('.ctx-menu')).toContainText('GREETING=');
+  await expect(page.locator('.ctx-menu')).not.toContainText(SECRET);
   await shot(page, 'desktop-light-redacted-parameter');
 });
 

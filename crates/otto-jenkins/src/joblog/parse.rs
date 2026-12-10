@@ -610,6 +610,16 @@ impl Parser {
         }
         let acc = &mut self.open[idx].acc;
         let b = &mut out.blocks[id as usize];
+        // Jenkins' "…ErrorAction$ErrorId: <uuid>" (an aborted or failed run's
+        // internal id) names nothing: the block's next line titles it.
+        const ERROR_ID: &str = "org.jenkinsci.plugins.workflow.actions.ErrorAction$ErrorId: ";
+        if b.kind == Kind::Plain
+            && b.title.starts_with(ERROR_ID)
+            && !t.is_empty()
+            && !t.starts_with(ERROR_ID)
+        {
+            b.title = clip(t);
+        }
         if acc.want_title && !t.is_empty() {
             acc.want_title = false;
             if b.kind == Kind::Input {
