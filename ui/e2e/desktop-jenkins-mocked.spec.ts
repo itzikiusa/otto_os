@@ -459,6 +459,9 @@ test('the CI page: the switcher names each connection’s provider, Add connecti
   await expect(page.getByRole('menuitemcheckbox', { name: /ci-dev/ })).toContainText('Jenkins');
   await shot(page, 'ci-switcher');
   await page.getByRole('menuitem', { name: 'Add connection…' }).click();
+  // Which provider first (Jenkins or Argo CD), then its form names it.
+  await expect(page.getByRole('button', { name: 'Argo CD' })).toBeVisible();
+  await page.getByRole('button', { name: 'Jenkins', exact: true }).click();
   const dlg = page.getByRole('dialog', { name: 'Add connection' });
   await expect(dlg.getByTestId('ci-provider')).toHaveText('Jenkins');
   await shot(page, 'ci-add-connection');
@@ -480,6 +483,7 @@ test('no connection yet: the CI empty state offers Add connection', async ({ pag
   await expect(page.getByText('No CI connection yet')).toBeVisible({ timeout: 20_000 });
   await shot(page, 'ci-empty');
   await page.getByRole('button', { name: 'Add connection' }).click();
+  await page.getByRole('button', { name: 'Jenkins', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'Add connection' }).getByTestId('ci-provider')).toHaveText('Jenkins');
 });
 
