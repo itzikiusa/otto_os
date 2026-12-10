@@ -189,7 +189,7 @@ fn the_bom_and_crlf_go_and_any_chunking_gives_the_same_lines() {
     };
     assert_eq!(whole.len(), 24);
     assert!(whole[0].starts_with(b"2026-01-02T03:04:05.1000000Z Current"));
-    assert!(whole.iter().all(|l| !l.ends_with(b"\r")));
+    assert!(whole.iter().all(|l| l.last() != Some(&b'\r')));
     for cut in 1..raw.len() {
         let (mut buf, mut first, mut out) = (Vec::new(), true, Vec::new());
         for part in [&raw[..cut], &raw[cut..]] {
