@@ -42,6 +42,12 @@
   const GLYPH: Record<string, GlyphStatus> = { running: 'running', succeeded: 'success', failed: 'failed', unstable: 'needs', aborted: 'idle', not_built: 'idle', none: 'idle' };
 
   const key = $derived(`${job}\n${search.trim()}\n${result}`);
+  // A new build of the job, or its newest one finishing (the page re-reads
+  // the job's newest page then): read the list again — no polling of its own.
+  const newest = $derived.by(() => {
+    const r = store.job === job ? store.recent?.rows[0] : undefined;
+    return `${number}\n${r ? `${r.number}:${r.building}` : ''}`;
+  });
   const data = $derived(store.tab && store.tabKey === key ? store.tab : null);
   const isCurrent = () => true;
   const load = (more = false) => void store.loadTab(controller, job, search, result, isCurrent, more);
@@ -52,6 +58,7 @@
   let first = true;
   $effect(() => {
     void key;
+    void newest;
     untrack(() => {
       clearTimeout(timer);
       const delay = first ? 0 : 250;
