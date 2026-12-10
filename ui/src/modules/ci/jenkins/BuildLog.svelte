@@ -217,7 +217,8 @@
     const { index, there } = seekRow(rows, p.line);
     if (index < 0) return;
     target = { index, offset: rows[index].line === p.line ? p.offset : 0, center: p.center, v: ++tv };
-    if (there) pending = null;
+    // A body still loading above would push the line down when it lands: seek again then.
+    if (there && !rows.slice(0, index).some((r) => r.t === 'wait')) pending = null;
   }
   $effect(() => {
     void rows;
