@@ -1,0 +1,24 @@
+[package]
+name = "otto-argocd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+[dependencies]
+otto-core = { workspace = true }
+otto-state = { workspace = true }
+otto-netguard = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+sqlx = { workspace = true }
+reqwest = { workspace = true }
+tracing = { workspace = true }
+futures-util = { workspace = true }

@@ -191,6 +191,9 @@ pub const DEFAULT_ENABLED: &[&str] = &[
     "jenkins_lint",
     "jenkins_steps",
     // (Vault v2 structural reads removed — Vault feature disabled.)
+    // Argo CD reads (`ci`: View).
+    "argocd_list_apps",
+    "argocd_get_app",
 ];
 pub const DANGEROUS: &[&str] = &[
     "start_thread_flow",
@@ -312,6 +315,8 @@ pub const DANGEROUS: &[&str] = &[
     // Mobile Simulators & Emulators controls (`browser`: Edit, reversible).
     "sim_action",
     "sim_input",
+    // Argo CD sync / rollback / stop / Rollout verbs (`ci`: Edit).
+    "argocd_action",
 ];
 
 /// The **irreversible** tier of [`DANGEROUS`] — the guardrail for auto-approve
@@ -340,6 +345,8 @@ pub const IRREVERSIBLE: &[&str] = &[
     "query_db",
     // Removes the clip row and its audio file.
     "delete_voice_clip",
+    // A sync / rollback / Rollout verb against a live cluster through Argo CD.
+    "argocd_action",
 ];
 
 /// The IRREVERSIBLE writers an agent session's in-session stdio bridge
@@ -370,6 +377,14 @@ pub const NATIVE_SESSION_WRITERS: &[&str] = &[
     "aws_logs_insights",
     "aws_athena_query",
 ];
+
+/// Governed tools whose route refuses an agent session's credential outright
+/// (the CI actions: a person confirms them). The governed path runs such a
+/// call as the person once a person approved it or the person's
+/// auto-approve rule covered it — the approval is the confirmation — and
+/// otherwise keeps the agent binding, which the route refuses. Each entry
+/// must also be in [`DANGEROUS`].
+pub const GOVERNED_AS_PERSON: &[&str] = &["argocd_action"];
 
 /// Governed tools whose self-call target is a PERSON-ONLY (Admin-class)
 /// route: deciding an improvement edit is the governed twin of the Admin
@@ -1288,6 +1303,7 @@ fn extra_tool_specs() -> impl Iterator<Item = Value> {
         .chain(super::goals::specs())
         .chain(super::simulators::specs())
         .chain(super::jenkins::specs())
+        .chain(super::argocd::specs())
         .chain(ui_commands::specs())
 }
 
@@ -2121,6 +2137,22 @@ pub async fn detail_with_target(pool: &otto_state::DbPool, tool: &str, args: &Va
                 .map(|c| ("Cluster", c.name, c.environment)),
             None => None,
         }
+    } else if short.starts_with("argocd_") {
+        match id("connection_id") {
+            Some(id) => sqlx::query_as::<_, (String, String)>(
+                "SELECT name, environment FROM argocd_connections WHERE id = ?",
+            )
+            .bind(&id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .map(|(name, env)| {
+                let env = otto_core::domain::Environment::parse(&env).unwrap_or_default();
+                ("Argo CD connection", name, env)
+            }),
+            None => None,
+        }
     } else if short.starts_with("aws_") {
         match id("account_id") {
             Some(id) => otto_state::AwsAccountsRepo::new(pool.clone())
@@ -2178,6 +2210,7 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> String {
         .or_else(|| super::flows::dangerous_detail(short, args))
         .or_else(|| super::goals::dangerous_detail(short, args))
         .or_else(|| super::simulators::dangerous_detail(short, args))
+        .or_else(|| super::argocd::dangerous_detail(short, args))
     {
         return d;
     }

@@ -456,6 +456,7 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
         "k8s" => k8s_policy(p, get).unwrap_or(Deny),
         "containers" => containers_policy(p, get).unwrap_or(Deny),
         "jenkins" => otto_jenkins::route_capability(p, get).map_or(Deny, |c| Require(Ci, c)),
+        "argocd" => otto_argocd::route_capability(p, get).map_or(Deny, |c| Require(Ci, c)),
         "workspaces" => workspaces_policy(method, p, get, put, write),
         _ if p.contains("/__e2e/") => Exempt,
         _ if p.ends_with("/self-improvement") => {
@@ -1197,6 +1198,7 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/mcp/otto-server/enabled"
             )
             || matches!(p, "/jenkins/controllers" | "/jenkins/controllers/{id}")
+            || matches!(p, "/argocd/connections" | "/argocd/connections/{id}")
             // Kubeconfigs name an `exec` plugin the daemon runs (S11-303).
             || matches!(
                 p,

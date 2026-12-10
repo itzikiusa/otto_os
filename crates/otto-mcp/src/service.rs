@@ -1256,6 +1256,7 @@ impl McpService {
                 irreversible: crate::outward::tool_is_irreversible(bare_tool),
                 workspace_id,
                 session_id: None,
+                args: None,
             };
             match auto_approve::resolve(&aa_rules, &aa_call) {
                 Some(rule) => {
@@ -2325,6 +2326,7 @@ done
                 allow_irreversible: false,
                 enabled: true,
                 note: None,
+                args_match: None,
                 created_by: "root".into(),
             })
             .await

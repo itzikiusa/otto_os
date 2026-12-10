@@ -20,6 +20,7 @@
 
 use otto_core::Error;
 use otto_state::McpAutoApproveRule;
+use serde_json::Value;
 
 use crate::outward::{mutating_categories, tool_category, tool_is_dangerous, tool_is_irreversible};
 
@@ -43,6 +44,20 @@ pub struct AutoApproveCall<'a> {
     pub workspace_id: Option<&'a str>,
     /// The calling agent session, when the credential is bound to one.
     pub session_id: Option<&'a str>,
+    /// The call's resolved arguments, for a rule's `args_match`. `None`
+    /// (no call to compare: a catalog badge, an outbound-server preview)
+    /// is never covered by a narrowed rule.
+    pub args: Option<&'a Value>,
+}
+
+/// An argument as the text `args_match` compares (strings as they are,
+/// numbers and booleans spelled out).
+fn arg_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
+        _ => None,
+    }
 }
 
 /// Does `rule` cover `call`? Pure; ignores nothing but ordering.
@@ -60,6 +75,17 @@ pub fn covers(rule: &McpAutoApproveRule, call: &AutoApproveCall) -> bool {
     };
     if !in_scope {
         return false;
+    }
+    if let Some(want) = &rule.args_match {
+        let Some(args) = call.args else {
+            return false;
+        };
+        if !want
+            .iter()
+            .all(|(k, v)| args.get(k).and_then(arg_text).as_ref() == Some(v))
+        {
+            return false;
+        }
     }
     match rule.target_kind.as_str() {
         TARGET_TOOL => rule.target == call.tool && (!call.irreversible || rule.allow_irreversible),
@@ -212,6 +238,7 @@ mod tests {
             target: target.into(),
             allow_irreversible: false,
             note: None,
+            args_match: None,
             created_by: "u".into(),
             created_at: "now".into(),
             updated_at: "now".into(),
@@ -225,6 +252,36 @@ mod tests {
             irreversible: false,
             workspace_id: Some("ws1"),
             session_id: Some("s1"),
+            args: None,
+        }
+    }
+
+    /// `args_match` narrows a per-tool rule to the calls whose resolved
+    /// arguments carry each value (numbers spelled out); a call with no
+    /// arguments to compare, a missing or different value is not covered.
+    #[test]
+    fn a_narrowed_rule_covers_only_matching_arguments() {
+        let mut r = rule("n", SCOPE_GLOBAL, TARGET_TOOL, "argocd_action");
+        r.args_match = Some(
+            [("connection_id", "c1"), ("app", "shop"), ("id", "3")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+        );
+        let rules = vec![r];
+        let mut c = call("argocd_action", "Argo CD");
+        assert!(resolve(&rules, &c).is_none(), "no arguments to compare");
+        let hit = serde_json::json!({"connection_id": "c1", "app": "shop", "id": 3, "action": "sync"});
+        c.args = Some(&hit);
+        assert_eq!(resolve(&rules, &c).unwrap().id, "n");
+        let misses = [
+            serde_json::json!({"connection_id": "c2", "app": "shop", "id": 3}),
+            serde_json::json!({"connection_id": "c1", "app": "shop"}),
+            serde_json::json!({"connection_id": "c1", "app": "shop", "id": "4"}),
+            serde_json::json!({"connection_id": ["c1"], "app": "shop", "id": 3}),
+        ];
+        for miss in &misses {
+            c.args = Some(miss);
+            assert!(resolve(&rules, &c).is_none(), "{miss}");
         }
     }
 
