@@ -132,7 +132,7 @@
               </button>
             </span>
             <span role="cell" class="name">{r.name}</span>
-            <span role="cell" class="mono ver">
+            <span role="cell" class="mono ver" class:errcell={!r.version && !!r.error}>
               {#if r.version}{r.version}{:else if r.error}<span class="err" title={r.error}>{r.error}</span>{:else}—{/if}
             </span>
             <span role="cell" class="mono">
@@ -229,7 +229,17 @@
     border-block-end: 1px solid var(--border);
   }
   .with-live .erow {
-    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 2fr) 72px minmax(110px, 1fr);
+    grid-template-columns: 28px minmax(90px, 1fr) minmax(140px, 1.4fr) 64px 84px minmax(160px, 2fr) 72px minmax(150px, 1.2fr);
+  }
+  /* A row without a version (so without a build) says why across both columns. */
+  .table:not(.phone) .errcell {
+    grid-column: 3 / 5;
+  }
+  .table:not(.phone) .errcell + span {
+    display: none;
+  }
+  .erow > .errcell {
+    white-space: normal;
   }
   .erow.head {
     color: var(--text-dim);

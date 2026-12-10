@@ -201,13 +201,12 @@
       {:else}
         <ol class="history" use:keepScroll={{ top: p.tabScroll.history ?? 0, ready: true, onscroll: (t) => p.onscroll('history', t) }} data-testid="argo-history">
           {#each p.detail.history as h, i (h.id)}
+            {@const who = h.initiated_by?.automated ? 'auto-sync' : (h.initiated_by?.username ?? '')}
             <li class="hrow">
               <div class="hmain">
                 <span class="hrev"><b>#{h.id}</b> <span class="mono" dir="ltr" title={h.revision}>{shortRev(h.revision)}</span></span>
                 {#if h.source?.target_revision || h.source?.path}<span class="dim mono" dir="ltr">{[h.source.target_revision, h.source.path ?? h.source.chart].filter(Boolean).join(' · ')}</span>{/if}
-                <span class="dim">
-                  {h.initiated_by?.automated ? 'auto-sync' : (h.initiated_by?.username ?? '')}{#if h.deployed_at} · <RelTime iso={h.deployed_at} />{/if}
-                </span>
+                <span class="dim">{who}{#if who && h.deployed_at}{' · '}{/if}{#if h.deployed_at}<RelTime iso={h.deployed_at} />{/if}</span>
               </div>
               {#if i === 0}
                 <span class="chip">current</span>
