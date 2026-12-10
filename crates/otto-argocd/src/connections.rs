@@ -267,11 +267,17 @@ pub async fn client_for(
     let token = match &c.secret_ref {
         Some(sref) => otto_core::secrets::get_async(ctx.secrets(), sref)
             .await
-            .map_err(|e| ArgoError::Auth(format!("Couldn't read the API token from the Keychain ({e}).")))?,
+            .map_err(|e| {
+                ArgoError::Auth(format!(
+                    "Couldn't read the API token from the Keychain ({e})."
+                ))
+            })?,
         None => None,
     }
     .ok_or_else(|| {
-        ArgoError::Auth("No API token is stored for this connection. Edit it and paste a token.".into())
+        ArgoError::Auth(
+            "No API token is stored for this connection. Edit it and paste a token.".into(),
+        )
     })?;
     let client = ArgoClient::new(
         &Target {
@@ -333,7 +339,10 @@ pub async fn test(ctx: &dyn ArgoCdCtx, c: &ArgoCdConnection) -> ArgoCdTestResp {
     let (version, user, can) = tokio::join!(
         client.get(&["api", "version"], &[]),
         client.get(&["api", "v1", "session", "userinfo"], &[]),
-        client.get(&["api", "v1", "account", "can-i", "applications", "sync", "*"], &[]),
+        client.get(
+            &["api", "v1", "account", "can-i", "applications", "sync", "*"],
+            &[]
+        ),
     );
     let user = match user {
         Ok(u) => u,
@@ -347,8 +356,16 @@ pub async fn test(ctx: &dyn ArgoCdCtx, c: &ArgoCdConnection) -> ArgoCdTestResp {
     let version = version
         .ok()
         .and_then(|v| v.get("Version").and_then(Value::as_str).map(str::to_string));
-    let username = user.get("username").and_then(Value::as_str).map(str::to_string);
-    let can_sync = match can.ok().as_ref().and_then(|v| v.get("value")).and_then(Value::as_str) {
+    let username = user
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let can_sync = match can
+        .ok()
+        .as_ref()
+        .and_then(|v| v.get("value"))
+        .and_then(Value::as_str)
+    {
         Some("yes") => Proof::Yes,
         Some("no") => Proof::No,
         _ => Proof::Unknown,

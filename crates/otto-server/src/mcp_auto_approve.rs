@@ -350,7 +350,10 @@ async fn includes_production(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Opti
     if rule.target_kind != TARGET_TOOL || rule.target != "argocd_action" {
         return None;
     }
-    let named = rule.args_match.as_ref().and_then(|m| m.get("connection_id"));
+    let named = rule
+        .args_match
+        .as_ref()
+        .and_then(|m| m.get("connection_id"));
     let conns = otto_argocd::connections::list(&ctx.pool).await.ok()?;
     Some(conns.iter().any(|c| {
         c.environment == otto_core::domain::Environment::Prod && named.is_none_or(|id| *id == c.id)
@@ -460,9 +463,8 @@ pub async fn create_rule(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let args_match =
-        validate_args_match(req.target_kind.as_str(), &target, req.args_match.clone())
-            .map_err(ApiError)?;
+    let args_match = validate_args_match(req.target_kind.as_str(), &target, req.args_match.clone())
+        .map_err(ApiError)?;
     let workspace_id = nonempty(&req.workspace_id);
     let session_id = nonempty(&req.session_id);
     match req.scope.as_str() {

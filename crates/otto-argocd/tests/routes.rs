@@ -80,29 +80,36 @@ impl Fake {
 }
 
 /// A stand-in Argo CD: `reply(method, path?query, json body)`.
-async fn fake(reply: impl Fn(&Method, &str, &Value) -> (StatusCode, String) + Send + Sync + 'static) -> Fake {
+async fn fake(
+    reply: impl Fn(&Method, &str, &Value) -> (StatusCode, String) + Send + Sync + 'static,
+) -> Fake {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let reply: Reply = Arc::new(reply);
     let (log, r) = (seen.clone(), reply.clone());
-    let app = Router::new().fallback(move |method: Method, uri: Uri, headers: axum::http::HeaderMap, body: Bytes| {
-        let (log, r) = (log.clone(), r.clone());
-        async move {
-            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let pq = uri.path_and_query().map(|p| p.to_string()).unwrap_or_default();
-            log.lock().unwrap().push(Seen {
-                method: method.clone(),
-                uri: pq.clone(),
-                auth: headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string(),
-                body: body.clone(),
-            });
-            let (status, text) = r(&method, &pq, &body);
-            (status, [("content-type", "application/json")], text).into_response()
-        }
-    });
+    let app = Router::new().fallback(
+        move |method: Method, uri: Uri, headers: axum::http::HeaderMap, body: Bytes| {
+            let (log, r) = (log.clone(), r.clone());
+            async move {
+                let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let pq = uri
+                    .path_and_query()
+                    .map(|p| p.to_string())
+                    .unwrap_or_default();
+                log.lock().unwrap().push(Seen {
+                    method: method.clone(),
+                    uri: pq.clone(),
+                    auth: headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string(),
+                    body: body.clone(),
+                });
+                let (status, text) = r(&method, &pq, &body);
+                (status, [("content-type", "application/json")], text).into_response()
+            }
+        },
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -273,9 +280,15 @@ async fn reads_map_argo_cds_fields() {
     assert_eq!(list[0]["name"], "billing", "name-sorted");
     assert_eq!(list[0]["app_namespace"], "team-ns");
     assert_eq!(list[0]["chart"], "billing", "first of spec.sources");
-    assert_eq!(list[0]["revision"], "2.0.0", "first of status.sync.revisions");
+    assert_eq!(
+        list[0]["revision"], "2.0.0",
+        "first of status.sync.revisions"
+    );
     assert_eq!(list[0]["auto_sync"], false, "automated.enabled false");
-    assert_eq!(list[0]["destination"], json!({"name": "in-cluster", "namespace": "billing"}));
+    assert_eq!(
+        list[0]["destination"],
+        json!({"name": "in-cluster", "namespace": "billing"})
+    );
     let shop = &list[1];
     assert_eq!(
         shop,
@@ -295,11 +308,23 @@ async fn reads_map_argo_cds_fields() {
 
     let (s, d) = get_json(&format!("{at}/apps/shop?app_namespace=argocd")).await;
     assert_eq!(s, 200, "{d}");
-    assert!(f.last().uri.ends_with("/api/v1/applications/shop?appNamespace=argocd"), "{:?}", f.last());
+    assert!(
+        f.last()
+            .uri
+            .ends_with("/api/v1/applications/shop?appNamespace=argocd"),
+        "{:?}",
+        f.last()
+    );
     assert_eq!(d["history"][0]["id"], 4, "newest first");
-    assert_eq!(d["history"][0]["initiated_by"], json!({"username": "alice", "automated": false}));
+    assert_eq!(
+        d["history"][0]["initiated_by"],
+        json!({"username": "alice", "automated": false})
+    );
     assert_eq!(d["history"][1]["source"]["path"], "shop/prod");
-    assert_eq!(d["conditions"][0], json!({"type": "SyncError", "message": "boom", "last_transition": "2026-12-09T10:00:00Z"}));
+    assert_eq!(
+        d["conditions"][0],
+        json!({"type": "SyncError", "message": "boom", "last_transition": "2026-12-09T10:00:00Z"})
+    );
     assert_eq!(d["resources"][0]["requires_pruning"], true);
     assert_eq!(d["resources"][0]["health"], "Degraded");
     assert_eq!(d["last_operation"]["phase"], "Running");
@@ -307,14 +332,23 @@ async fn reads_map_argo_cds_fields() {
     assert_eq!(d["last_operation"]["initiated_by"]["automated"], true);
     assert_eq!(d["last_operation"]["results"][0]["hook_phase"], "Running");
     assert_eq!(d["external_urls"], json!(["https://shop.example.com"]));
-    assert_eq!(d["sync_policy"], json!({"automated": true, "prune": true, "self_heal": false}));
+    assert_eq!(
+        d["sync_policy"],
+        json!({"automated": true, "prune": true, "self_heal": false})
+    );
 
     let (_, t) = get_json(&format!("{at}/apps/shop/tree")).await;
     let nodes = t["nodes"].as_array().unwrap();
     assert_eq!(nodes.len(), 3, "orphaned nodes left out");
     assert_eq!(nodes[1]["parents"], json!(["r1"]));
-    assert_eq!(nodes[1]["info"], json!([{"name": "Revision", "value": "Rev:2"}]));
-    assert_eq!(nodes[2]["images"], json!(["registry.example.com/shop:1.4.2"]));
+    assert_eq!(
+        nodes[1]["info"],
+        json!([{"name": "Revision", "value": "Rev:2"}])
+    );
+    assert_eq!(
+        nodes[2]["images"],
+        json!(["registry.example.com/shop:1.4.2"])
+    );
     assert!(nodes[2].get("group").is_none(), "core group");
 
     let (_, ev) = get_json(&format!("{at}/apps/shop/events?resource_name=web")).await;
@@ -322,7 +356,10 @@ async fn reads_map_argo_cds_fields() {
     assert_eq!(ev[0]["reason"], "SyncFailed", "newest first");
     assert_eq!(ev[0]["count"], 3);
     assert_eq!(ev[1]["source"], "argocd-server");
-    assert_eq!(ev[1]["object"], json!({"kind": "Application", "name": "shop", "namespace": "argocd"}));
+    assert_eq!(
+        ev[1]["object"],
+        json!({"kind": "Application", "name": "shop", "namespace": "argocd"})
+    );
 
     let (_, diff) = get_json(&format!("{at}/apps/shop/diff")).await;
     assert_eq!(diff.as_array().unwrap().len(), 3);
@@ -336,15 +373,32 @@ async fn reads_map_argo_cds_fields() {
 
     let (_, m) = get_json(&format!("{at}/apps/shop/manifests?revision=abc123")).await;
     assert!(f.last().uri.contains("revision=abc123"));
-    assert_eq!(m, json!({"revision": "abc123", "source_type": "Helm", "manifests": ["{\"kind\":\"Service\"}"]}));
+    assert_eq!(
+        m,
+        json!({"revision": "abc123", "source_type": "Helm", "manifests": ["{\"kind\":\"Service\"}"]})
+    );
 
-    let (s, logs) = get_json(&format!("{at}/apps/shop/logs?pod=web-6d4-x&namespace=shop&tail=2")).await;
+    let (s, logs) = get_json(&format!(
+        "{at}/apps/shop/logs?pod=web-6d4-x&namespace=shop&tail=2"
+    ))
+    .await;
     assert_eq!(s, 200, "{logs}");
     let seen = f.last().uri;
-    assert!(seen.contains("tailLines=2") && seen.contains("follow=false") && seen.contains("namespace=shop"), "{seen}");
+    assert!(
+        seen.contains("tailLines=2")
+            && seen.contains("follow=false")
+            && seen.contains("namespace=shop"),
+        "{seen}"
+    );
     assert_eq!(logs["truncated"], true);
     assert_eq!(logs["lines"].as_array().unwrap().len(), 2);
-    assert!(!logs["lines"][0]["text"].as_str().unwrap().contains("hunter2secret"), "redacted: {logs}");
+    assert!(
+        !logs["lines"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hunter2secret"),
+        "redacted: {logs}"
+    );
     assert_eq!(logs["lines"][1]["text"], "line three");
     let (s, _) = get_json(&format!("{at}/apps/shop/logs")).await;
     assert_eq!(s, 400, "pod is required");
@@ -360,7 +414,10 @@ async fn reads_map_argo_cds_fields() {
             "actions": [{"name": "resume", "disabled": false}, {"name": "promote-full", "disabled": false}, {"name": "retry", "disabled": true}]
         }])
     );
-    assert!(f.seen().iter().any(|x| x.uri.contains("/resource?") && x.uri.contains("kind=Rollout") && x.uri.contains("group=argoproj.io") && x.uri.contains("resourceName=web")));
+    assert!(f.seen().iter().any(|x| x.uri.contains("/resource?")
+        && x.uri.contains("kind=Rollout")
+        && x.uri.contains("group=argoproj.io")
+        && x.uri.contains("resourceName=web")));
 }
 
 #[tokio::test]
@@ -369,42 +426,92 @@ async fn each_action_sends_argo_cds_request() {
     let (base, id, ctx) = otto(f.port, Environment::Dev).await;
     let app = format!("{base}/argocd/connections/{id}/apps/shop");
 
-    let (s, r) = post(&format!("{app}/sync"), json!({"confirm_name": "shop", "revision": "v2", "prune": true, "dry_run": true}), false).await;
+    let (s, r) = post(
+        &format!("{app}/sync"),
+        json!({"confirm_name": "shop", "revision": "v2", "prune": true, "dry_run": true}),
+        false,
+    )
+    .await;
     assert_eq!(s, 200, "{r}");
     assert_eq!(f.last().method, Method::POST);
-    assert_eq!(f.last().body, json!({"name": "shop", "revision": "v2", "prune": true, "dryRun": true}));
+    assert_eq!(
+        f.last().body,
+        json!({"name": "shop", "revision": "v2", "prune": true, "dryRun": true})
+    );
     assert_eq!(r["app"]["name"], "shop");
 
     let (s, _) = post(&format!("{app}/refresh"), json!({"hard": true}), false).await;
     assert_eq!(s, 200);
-    assert!(f.last().uri.ends_with("/api/v1/applications/shop?refresh=hard"), "{:?}", f.last());
+    assert!(
+        f.last()
+            .uri
+            .ends_with("/api/v1/applications/shop?refresh=hard"),
+        "{:?}",
+        f.last()
+    );
     post(&format!("{app}/refresh"), json!({}), false).await;
     assert!(f.last().uri.ends_with("refresh=normal"));
 
-    let (s, _) = post(&format!("{app}/rollback?app_namespace=argocd"), json!({"confirm_name": "shop", "id": 3}), false).await;
+    let (s, _) = post(
+        &format!("{app}/rollback?app_namespace=argocd"),
+        json!({"confirm_name": "shop", "id": 3}),
+        false,
+    )
+    .await;
     assert_eq!(s, 200);
-    assert_eq!(f.last().body, json!({"name": "shop", "id": 3, "prune": false, "dryRun": false, "appNamespace": "argocd"}));
+    assert_eq!(
+        f.last().body,
+        json!({"name": "shop", "id": 3, "prune": false, "dryRun": false, "appNamespace": "argocd"})
+    );
 
-    let (s, r) = post(&format!("{app}/stop"), json!({"confirm_name": "shop"}), false).await;
+    let (s, r) = post(
+        &format!("{app}/stop"),
+        json!({"confirm_name": "shop"}),
+        false,
+    )
+    .await;
     assert_eq!(s, 200, "{r}");
     assert_eq!(f.last().method, Method::DELETE);
-    assert!(f.last().uri.ends_with("/api/v1/applications/shop/operation"));
+    assert!(f
+        .last()
+        .uri
+        .ends_with("/api/v1/applications/shop/operation"));
     assert!(r.get("app").is_none());
 
     // promote = Argo CD's "resume"; Rollout's group/version filled in.
     let (s, _) = post(&format!("{app}/resource-action"), json!({"confirm_name": "shop", "action": "resume", "kind": "Rollout", "name": "web", "namespace": "shop"}), false).await;
     assert_eq!(s, 200);
-    assert_eq!(f.last().body, json!({"name": "shop", "action": "resume", "kind": "Rollout", "group": "argoproj.io", "version": "v1alpha1", "namespace": "shop", "resourceName": "web"}));
-    let (s, r) = post(&format!("{app}/resource-action"), json!({"confirm_name": "shop", "action": "restart", "kind": "Widget", "name": "w"}), false).await;
+    assert_eq!(
+        f.last().body,
+        json!({"name": "shop", "action": "resume", "kind": "Rollout", "group": "argoproj.io", "version": "v1alpha1", "namespace": "shop", "resourceName": "web"})
+    );
+    let (s, r) = post(
+        &format!("{app}/resource-action"),
+        json!({"confirm_name": "shop", "action": "restart", "kind": "Widget", "name": "w"}),
+        false,
+    )
+    .await;
     assert_eq!(s, 400, "{r}");
 
     // Every action is audited with what was sent.
-    let rows: Vec<(String, String)> = sqlx::query_as("SELECT action, detail FROM audit_log WHERE action LIKE 'argocd.%' ORDER BY rowid")
-        .fetch_all(&ctx.pool)
-        .await
-        .unwrap();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, detail FROM audit_log WHERE action LIKE 'argocd.%' ORDER BY rowid",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
     let actions: Vec<&str> = rows.iter().map(|(a, _)| a.as_str()).collect();
-    assert_eq!(actions, ["argocd.sync", "argocd.refresh", "argocd.refresh", "argocd.rollback", "argocd.stop", "argocd.resource_action"]);
+    assert_eq!(
+        actions,
+        [
+            "argocd.sync",
+            "argocd.refresh",
+            "argocd.refresh",
+            "argocd.rollback",
+            "argocd.stop",
+            "argocd.resource_action"
+        ]
+    );
     assert!(rows[0].1.contains("\"dryRun\":true"), "{}", rows[0].1);
 }
 
@@ -425,7 +532,13 @@ async fn resource_actions_fall_back_to_the_v1_route() {
     assert_eq!(s, 200, "{r}");
     let last = f.last();
     assert_eq!(last.body, json!("restart"));
-    for part in ["namespace=shop", "resourceName=web", "version=v1", "group=apps", "kind=Deployment"] {
+    for part in [
+        "namespace=shop",
+        "resourceName=web",
+        "version=v1",
+        "group=apps",
+        "kind=Deployment",
+    ] {
         assert!(last.uri.contains(part), "{part}: {}", last.uri);
     }
 }
@@ -442,11 +555,20 @@ async fn an_agent_credential_cannot_act() {
         ("refresh", json!({})),
         ("rollback", json!({"confirm_name": "shop", "id": 3})),
         ("stop", json!({"confirm_name": "shop"})),
-        ("resource-action", json!({"confirm_name": "shop", "action": "restart", "kind": "Rollout", "name": "web"})),
+        (
+            "resource-action",
+            json!({"confirm_name": "shop", "action": "restart", "kind": "Rollout", "name": "web"}),
+        ),
     ] {
         let (s, v) = post(&format!("{app}/{route}"), body, true).await;
         assert_eq!(s, 403, "{route}: {v}");
-        assert!(v["message"].as_str().unwrap_or_default().contains(AGENT_REFUSED), "{route}: {v}");
+        assert!(
+            v["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(AGENT_REFUSED),
+            "{route}: {v}"
+        );
     }
     assert!(f.seen().is_empty(), "{:?}", f.seen());
 }
@@ -465,10 +587,21 @@ async fn actions_need_the_application_name() {
     ] {
         let (s, v) = post(&format!("{app}/{route}"), body, false).await;
         assert_eq!(s, 400, "{route}");
-        assert!(v["message"].as_str().unwrap().contains("production connection"), "{v}");
+        assert!(
+            v["message"]
+                .as_str()
+                .unwrap()
+                .contains("production connection"),
+            "{v}"
+        );
     }
     assert!(f.seen().is_empty());
-    let (s, _) = post(&format!("{app}/sync"), json!({"confirm_name": " shop "}), false).await;
+    let (s, _) = post(
+        &format!("{app}/sync"),
+        json!({"confirm_name": " shop "}),
+        false,
+    )
+    .await;
     assert_eq!(s, 200);
 }
 
@@ -477,10 +610,26 @@ async fn argo_cd_errors_map_to_problems_with_the_next_step() {
     let f = fake(|_, uri, _| {
         let path = uri.split('?').next().unwrap_or_default();
         match path {
-            "/api/v1/applications" => (StatusCode::UNAUTHORIZED, json!({"error": "invalid session: token has invalid claims", "code": 16}).to_string()),
-            "/api/v1/applications/locked" => (StatusCode::FORBIDDEN, json!({"message": "permission denied: applications, get, team/locked", "code": 7}).to_string()),
-            "/api/v1/applications/busy/sync" => (StatusCode::BAD_REQUEST, json!({"message": "another operation is already in progress", "code": 9}).to_string()),
-            _ => (StatusCode::NOT_FOUND, json!({"message": "applications.argoproj.io \"gone\" not found", "code": 5}).to_string()),
+            "/api/v1/applications" => (
+                StatusCode::UNAUTHORIZED,
+                json!({"error": "invalid session: token has invalid claims", "code": 16})
+                    .to_string(),
+            ),
+            "/api/v1/applications/locked" => (
+                StatusCode::FORBIDDEN,
+                json!({"message": "permission denied: applications, get, team/locked", "code": 7})
+                    .to_string(),
+            ),
+            "/api/v1/applications/busy/sync" => (
+                StatusCode::BAD_REQUEST,
+                json!({"message": "another operation is already in progress", "code": 9})
+                    .to_string(),
+            ),
+            _ => (
+                StatusCode::NOT_FOUND,
+                json!({"message": "applications.argoproj.io \"gone\" not found", "code": 5})
+                    .to_string(),
+            ),
         }
     })
     .await;
@@ -488,15 +637,32 @@ async fn argo_cd_errors_map_to_problems_with_the_next_step() {
     let at = format!("{base}/argocd/connections/{id}");
     let (s, v) = get_json(&format!("{at}/apps")).await;
     assert_eq!(s, 502, "Argo CD's 401 is never Otto's own 401");
-    assert!(v["message"].as_str().unwrap().contains("generate-token"), "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("generate-token"),
+        "{v}"
+    );
     let (s, v) = get_json(&format!("{at}/apps/locked")).await;
     assert_eq!(s, 502);
-    assert!(v["message"].as_str().unwrap().contains("argocd-rbac-cm"), "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("argocd-rbac-cm"),
+        "{v}"
+    );
     let (s, v) = get_json(&format!("{at}/apps/gone/tree")).await;
     assert_eq!(s, 404, "{v}");
-    let (s, v) = post(&format!("{at}/apps/busy/sync"), json!({"confirm_name": "busy"}), false).await;
+    let (s, v) = post(
+        &format!("{at}/apps/busy/sync"),
+        json!({"confirm_name": "busy"}),
+        false,
+    )
+    .await;
     assert_eq!(s, 409);
-    assert!(v["message"].as_str().unwrap().contains("already in progress"), "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("already in progress"),
+        "{v}"
+    );
     let (s, _) = get_json(&format!("{base}/argocd/connections/nope/apps")).await;
     assert_eq!(s, 404);
 }
@@ -505,13 +671,24 @@ async fn argo_cd_errors_map_to_problems_with_the_next_step() {
 async fn the_connection_test_proves_the_token() {
     let f = fake(argo).await;
     let (base, id, _) = otto(f.port, Environment::Dev).await;
-    let (s, t) = post(&format!("{base}/argocd/connections/{id}/test"), json!({}), false).await;
+    let (s, t) = post(
+        &format!("{base}/argocd/connections/{id}/test"),
+        json!({}),
+        false,
+    )
+    .await;
     assert_eq!(s, 200);
     assert_eq!(t["ok"], true, "{t}");
     assert_eq!(t["version"], "v3.1.0");
     assert_eq!(t["username"], "otto");
     assert_eq!(t["can_sync"], "yes");
-    assert!(f.seen().iter().any(|x| x.uri == "/api/v1/account/can-i/applications/sync/*"), "{:?}", f.seen());
+    assert!(
+        f.seen()
+            .iter()
+            .any(|x| x.uri == "/api/v1/account/can-i/applications/sync/*"),
+        "{:?}",
+        f.seen()
+    );
 
     // An anonymous answer is a token Argo CD did not accept.
     let anon = fake(|m, uri, b| {
@@ -523,7 +700,12 @@ async fn the_connection_test_proves_the_token() {
     })
     .await;
     let (base, id, _) = otto(anon.port, Environment::Dev).await;
-    let (_, t) = post(&format!("{base}/argocd/connections/{id}/test"), json!({}), false).await;
+    let (_, t) = post(
+        &format!("{base}/argocd/connections/{id}/test"),
+        json!({}),
+        false,
+    )
+    .await;
     assert_eq!(t["ok"], false);
     assert_eq!(t["problem"], "auth");
 }
@@ -534,28 +716,75 @@ async fn connections_keep_the_token_to_its_address() {
     let (base, id, ctx) = otto(f.port, Environment::Dev).await;
     let (_, list) = get_json(&format!("{base}/argocd/connections")).await;
     assert_eq!(list[0]["has_token"], true);
-    assert!(list[0].get("secret_ref").is_none() && !list.to_string().contains("tok-1"), "{list}");
-    assert_eq!(ctx.secrets.get(&format!("argocd-{id}")).unwrap().as_deref(), Some("tok-1"));
+    assert!(
+        list[0].get("secret_ref").is_none() && !list.to_string().contains("tok-1"),
+        "{list}"
+    );
+    assert_eq!(
+        ctx.secrets.get(&format!("argocd-{id}")).unwrap().as_deref(),
+        Some("tok-1")
+    );
 
-    let e = connections::update(&ctx, &id, PatchConnectionReq { url: Some("http://127.0.0.2:1/".into()), ..Default::default() })
-        .await
-        .unwrap_err();
+    let e = connections::update(
+        &ctx,
+        &id,
+        PatchConnectionReq {
+            url: Some("http://127.0.0.2:1/".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
     assert!(e.to_string().contains("paste the API token again"), "{e}");
-    let c = connections::update(&ctx, &id, PatchConnectionReq { name: Some("cd-prod".into()), environment: Some(Environment::Prod), ..Default::default() })
-        .await
-        .unwrap();
-    assert_eq!((c.name.as_str(), c.environment), ("cd-prod", Environment::Prod));
-    let e = connections::create(&ctx, &"u1".to_string(), CreateConnectionReq { name: "x".into(), url: "https://cd.example.com".into(), token: " ".into(), ..Default::default() })
-        .await
-        .unwrap_err();
+    let c = connections::update(
+        &ctx,
+        &id,
+        PatchConnectionReq {
+            name: Some("cd-prod".into()),
+            environment: Some(Environment::Prod),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (c.name.as_str(), c.environment),
+        ("cd-prod", Environment::Prod)
+    );
+    let e = connections::create(
+        &ctx,
+        &"u1".to_string(),
+        CreateConnectionReq {
+            name: "x".into(),
+            url: "https://cd.example.com".into(),
+            token: " ".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
     assert!(e.to_string().contains("API token is required"), "{e}");
-    let e = connections::create(&ctx, &"u1".to_string(), CreateConnectionReq { name: "x".into(), url: "http://169.254.169.254/".into(), token: "t".into(), allow_private: Some(true), ..Default::default() })
-        .await
-        .unwrap_err();
+    let e = connections::create(
+        &ctx,
+        &"u1".to_string(),
+        CreateConnectionReq {
+            name: "x".into(),
+            url: "http://169.254.169.254/".into(),
+            token: "t".into(),
+            allow_private: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(e, otto_core::Error::Invalid(_)), "{e}");
 
     connections::delete(&ctx, &id).await.unwrap();
-    assert_eq!(ctx.secrets.get(&format!("argocd-{id}")).unwrap(), None, "Keychain item removed");
+    assert_eq!(
+        ctx.secrets.get(&format!("argocd-{id}")).unwrap(),
+        None,
+        "Keychain item removed"
+    );
 }
 
 #[test]
@@ -566,8 +795,17 @@ fn route_capabilities() {
     assert_eq!(cap("/argocd/connections", false), Some(Admin));
     assert_eq!(cap("/argocd/connections/{id}", false), Some(Admin));
     assert_eq!(cap("/argocd/connections/{id}/test", false), Some(View));
-    assert_eq!(cap("/argocd/connections/{id}/apps/{app}/tree", true), Some(View));
-    assert_eq!(cap("/argocd/connections/{id}/apps/{app}/sync", false), Some(Edit));
-    assert_eq!(cap("/argocd/connections/{id}/apps/{app}/refresh", false), Some(Edit));
+    assert_eq!(
+        cap("/argocd/connections/{id}/apps/{app}/tree", true),
+        Some(View)
+    );
+    assert_eq!(
+        cap("/argocd/connections/{id}/apps/{app}/sync", false),
+        Some(Edit)
+    );
+    assert_eq!(
+        cap("/argocd/connections/{id}/apps/{app}/refresh", false),
+        Some(Edit)
+    );
     assert_eq!(cap("/jenkins/controllers", true), None);
 }

@@ -83,9 +83,9 @@ fn row_to_rule(r: &sqlx::sqlite::SqliteRow) -> McpAutoApproveRule {
         note: r.get("note"),
         // Unreadable JSON cannot narrow anything: treated as a rule that
         // matches no call (`otto_mcp::auto_approve::covers`), never as "any".
-        args_match: r
-            .get::<Option<String>, _>("args_match")
-            .map(|s| serde_json::from_str(&s).unwrap_or_else(|_| BTreeMap::from([(String::new(), s)]))),
+        args_match: r.get::<Option<String>, _>("args_match").map(|s| {
+            serde_json::from_str(&s).unwrap_or_else(|_| BTreeMap::from([(String::new(), s)]))
+        }),
         created_by: r.get("created_by"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
@@ -168,7 +168,11 @@ impl McpAutoApproveRepo {
         .bind(&n.target)
         .bind(n.allow_irreversible as i64)
         .bind(&n.note)
-        .bind(n.args_match.as_ref().and_then(|m| serde_json::to_string(m).ok()))
+        .bind(
+            n.args_match
+                .as_ref()
+                .and_then(|m| serde_json::to_string(m).ok()),
+        )
         .bind(&n.created_by)
         .bind(&now)
         .bind(&now)

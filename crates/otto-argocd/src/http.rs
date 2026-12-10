@@ -79,7 +79,11 @@ pub fn route_capability(p: &str, get: bool) -> Option<Capability> {
         });
     }
     if p == "/argocd/connections" || p == "/argocd/connections/{id}" {
-        return Some(if get { Capability::View } else { Capability::Admin });
+        return Some(if get {
+            Capability::View
+        } else {
+            Capability::Admin
+        });
     }
     None
 }
@@ -88,7 +92,10 @@ pub fn route_capability(p: &str, get: bool) -> Option<Capability> {
 pub fn api_router(ctx: Arc<dyn ArgoCdCtx>) -> Router {
     const APP: &str = "/argocd/connections/{id}/apps/{app}";
     Router::new()
-        .route("/argocd/connections", get(list_connections).post(create_connection))
+        .route(
+            "/argocd/connections",
+            get(list_connections).post(create_connection),
+        )
         .route(
             "/argocd/connections/{id}",
             get(get_connection)
@@ -142,7 +149,14 @@ async fn create_connection(
     Json(req): Json<CreateConnectionReq>,
 ) -> ApiResult<(StatusCode, Json<ArgoCdConnection>)> {
     let c = connections::create(ctx.as_ref(), &user.id, req).await?;
-    audit(ctx.as_ref(), &user, "connection_create", &c.id, conn_detail(&c)).await;
+    audit(
+        ctx.as_ref(),
+        &user,
+        "connection_create",
+        &c.id,
+        conn_detail(&c),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(c)))
 }
 
@@ -171,7 +185,14 @@ async fn delete_connection(
 ) -> ApiResult<StatusCode> {
     let c = connections::get(&ctx.pool(), &id).await?;
     connections::delete(ctx.as_ref(), &id).await?;
-    audit(ctx.as_ref(), &user, "connection_delete", &id, conn_detail(&c)).await;
+    audit(
+        ctx.as_ref(),
+        &user,
+        "connection_delete",
+        &id,
+        conn_detail(&c),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -213,7 +234,10 @@ pub struct AppQuery {
 
 impl AppQuery {
     fn ns(&self) -> Vec<(&'static str, String)> {
-        vec![("appNamespace", self.app_namespace.clone().unwrap_or_default())]
+        vec![(
+            "appNamespace",
+            self.app_namespace.clone().unwrap_or_default(),
+        )]
     }
 }
 
@@ -226,7 +250,10 @@ async fn list_apps(
 ) -> ApiResult<Json<Vec<ArgoCdApp>>> {
     let (_, c) = open(ctx.as_ref(), &id).await?;
     let list = c
-        .get(&APPS, &[("projects", q.project.clone().unwrap_or_default())])
+        .get(
+            &APPS,
+            &[("projects", q.project.clone().unwrap_or_default())],
+        )
         .await?;
     let needle = q.q.as_deref().map(str::to_lowercase).unwrap_or_default();
     let mut rows: Vec<ArgoCdApp> = list
@@ -271,11 +298,16 @@ async fn app_events(
     let (_, c) = open(ctx.as_ref(), &id).await?;
     let mut query = q.ns();
     query.extend([
-        ("resourceNamespace", q.resource_namespace.clone().unwrap_or_default()),
+        (
+            "resourceNamespace",
+            q.resource_namespace.clone().unwrap_or_default(),
+        ),
         ("resourceName", q.resource_name.clone().unwrap_or_default()),
         ("resourceUID", q.resource_uid.clone().unwrap_or_default()),
     ]);
-    let v = c.get(&[APPS[0], APPS[1], APPS[2], &app, "events"], &query).await?;
+    let v = c
+        .get(&[APPS[0], APPS[1], APPS[2], &app, "events"], &query)
+        .await?;
     Ok(Json(apps::events(&v)))
 }
 
@@ -286,7 +318,10 @@ async fn app_diff(
 ) -> ApiResult<Json<Vec<apps::ArgoCdDiffItem>>> {
     let (_, c) = open(ctx.as_ref(), &id).await?;
     let v = c
-        .get(&[APPS[0], APPS[1], APPS[2], &app, "managed-resources"], &q.ns())
+        .get(
+            &[APPS[0], APPS[1], APPS[2], &app, "managed-resources"],
+            &q.ns(),
+        )
         .await?;
     Ok(Json(apps::diff(&v, q.modified_only)))
 }
@@ -299,7 +334,9 @@ async fn app_manifests(
     let (_, c) = open(ctx.as_ref(), &id).await?;
     let mut query = q.ns();
     query.push(("revision", q.revision.clone().unwrap_or_default()));
-    let v = c.get(&[APPS[0], APPS[1], APPS[2], &app, "manifests"], &query).await?;
+    let v = c
+        .get(&[APPS[0], APPS[1], APPS[2], &app, "manifests"], &query)
+        .await?;
     Ok(Json(apps::manifests(&v)))
 }
 
@@ -320,11 +357,24 @@ async fn app_logs(
         ("namespace", q.namespace.clone().unwrap_or_default()),
         ("container", q.container.clone().unwrap_or_default()),
         ("tailLines", tail.to_string()),
-        ("sinceSeconds", q.since_seconds.map(|s| s.to_string()).unwrap_or_default()),
-        ("previous", if q.previous { "true".into() } else { String::new() }),
+        (
+            "sinceSeconds",
+            q.since_seconds.map(|s| s.to_string()).unwrap_or_default(),
+        ),
+        (
+            "previous",
+            if q.previous {
+                "true".into()
+            } else {
+                String::new()
+            },
+        ),
         ("follow", "false".into()),
     ]);
-    let url = c.url(&[APPS[0], APPS[1], APPS[2], &app, "pods", &pod, "logs"], &query);
+    let url = c.url(
+        &[APPS[0], APPS[1], APPS[2], &app, "pods", &pod, "logs"],
+        &query,
+    );
     let body = c.send(Method::GET, url, None).await?;
     Ok(Json(apps::logs(&body, tail)?))
 }
@@ -359,7 +409,12 @@ fn refuse_agent() -> Result<()> {
 
 /// A person confirmed this action on this application: `confirm_name` is
 /// its name (typed by the person on a prod connection).
-pub fn check_confirm(c: &ArgoCdConnection, app: &str, verb: &str, confirm: Option<&str>) -> Result<()> {
+pub fn check_confirm(
+    c: &ArgoCdConnection,
+    app: &str,
+    verb: &str,
+    confirm: Option<&str>,
+) -> Result<()> {
     refuse_agent()?;
     if confirm.map(str::trim) == Some(app) {
         return Ok(());
@@ -394,7 +449,10 @@ async fn act(
     }
     audit(ctx, user, action, &c.id, detail).await;
     let v = result?;
-    let app_row = v.pointer("/metadata/name").is_some().then(|| apps::app_row(&v));
+    let app_row = v
+        .pointer("/metadata/name")
+        .is_some()
+        .then(|| apps::app_row(&v));
     Ok(Json(ArgoCdActionResult {
         message: format!("{} sent for {app} on {}.", action.replace('_', " "), c.name),
         app: app_row,
@@ -454,7 +512,16 @@ async fn refresh(
     query.push(("refresh", kind.into()));
     let path = [APPS[0], APPS[1], APPS[2], &app];
     let run = c.get(&path, &query);
-    act(ctx.as_ref(), &user, &conn, "refresh", &app, json!({ "refresh": kind }), run).await
+    act(
+        ctx.as_ref(),
+        &user,
+        &conn,
+        "refresh",
+        &app,
+        json!({ "refresh": kind }),
+        run,
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -483,7 +550,16 @@ async fn rollback(
     }
     let url = c.url(&[APPS[0], APPS[1], APPS[2], &app, "rollback"], &[]);
     let run = c.json(Method::POST, url, Some(&body));
-    act(ctx.as_ref(), &user, &conn, "rollback", &app, body.clone(), run).await
+    act(
+        ctx.as_ref(),
+        &user,
+        &conn,
+        "rollback",
+        &app,
+        body.clone(),
+        run,
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -530,7 +606,10 @@ fn group_version(r: &ResourceActionReq) -> Result<(String, String)> {
     };
     match (r.version.as_deref().filter(|v| !v.is_empty()), known) {
         (Some(v), k) => Ok((
-            r.group.clone().or(k.map(|(g, _)| g.to_string())).unwrap_or_default(),
+            r.group
+                .clone()
+                .or(k.map(|(g, _)| g.to_string()))
+                .unwrap_or_default(),
             v.to_string(),
         )),
         (None, Some((g, v))) => Ok((r.group.clone().unwrap_or_else(|| g.into()), v.into())),
@@ -549,7 +628,12 @@ async fn resource_action(
     Json(req): Json<ResourceActionReq>,
 ) -> ApiResult<Json<ArgoCdActionResult>> {
     let conn = connections::get(&ctx.pool(), &id).await?;
-    check_confirm(&conn, &app, &format!("run {} on", req.action), req.confirm_name.as_deref())?;
+    check_confirm(
+        &conn,
+        &app,
+        &format!("run {} on", req.action),
+        req.confirm_name.as_deref(),
+    )?;
     if req.action.trim().is_empty() || req.name.trim().is_empty() {
         return Err(Error::Invalid("action and name are required".into()).into());
     }
@@ -564,7 +648,10 @@ async fn resource_action(
         body["appNamespace"] = json!(ns);
     }
     let run = async {
-        let v2 = c.url(&[APPS[0], APPS[1], APPS[2], &app, "resource", "actions", "v2"], &[]);
+        let v2 = c.url(
+            &[APPS[0], APPS[1], APPS[2], &app, "resource", "actions", "v2"],
+            &[],
+        );
         match c.json(Method::POST, v2, Some(&body)).await {
             // A server older than v2 (Argo CD < 3.1): the deprecated route,
             // the action name as the JSON body, the resource in the query.
@@ -577,11 +664,23 @@ async fn resource_action(
                     ("group", group.clone()),
                     ("kind", req.kind.clone()),
                 ]);
-                let v1 = c.url(&[APPS[0], APPS[1], APPS[2], &app, "resource", "actions"], &query);
+                let v1 = c.url(
+                    &[APPS[0], APPS[1], APPS[2], &app, "resource", "actions"],
+                    &query,
+                );
                 c.json(Method::POST, v1, Some(&json!(req.action))).await
             }
             other => other,
         }
     };
-    act(ctx.as_ref(), &user, &conn, "resource_action", &app, body.clone(), run).await
+    act(
+        ctx.as_ref(),
+        &user,
+        &conn,
+        "resource_action",
+        &app,
+        body.clone(),
+        run,
+    )
+    .await
 }

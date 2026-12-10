@@ -270,7 +270,8 @@ mod tests {
         let rules = vec![r];
         let mut c = call("argocd_action", "Argo CD");
         assert!(resolve(&rules, &c).is_none(), "no arguments to compare");
-        let hit = serde_json::json!({"connection_id": "c1", "app": "shop", "id": 3, "action": "sync"});
+        let hit =
+            serde_json::json!({"connection_id": "c1", "app": "shop", "id": 3, "action": "sync"});
         c.args = Some(&hit);
         assert_eq!(resolve(&rules, &c).unwrap().id, "n");
         let misses = [

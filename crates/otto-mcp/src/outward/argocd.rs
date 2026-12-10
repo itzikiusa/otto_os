@@ -77,7 +77,11 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
         });
     }
     let app = arg_str(args, "app")?;
-    let base = format!("{conns}/{}/apps/{}", seg(&arg_str(args, "connection_id")?), seg(&app));
+    let base = format!(
+        "{conns}/{}/apps/{}",
+        seg(&arg_str(args, "connection_id")?),
+        seg(&app)
+    );
     let ns = opt_query(args, &[("app_namespace", "app_namespace")]);
     let at = |suffix: &str| {
         if ns.is_empty() {
@@ -88,7 +92,10 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
     };
     match tool {
         "argocd_get_app" => {
-            let part = args.get("part").and_then(Value::as_str).unwrap_or("summary");
+            let part = args
+                .get("part")
+                .and_then(Value::as_str)
+                .unwrap_or("summary");
             let suffix = match part {
                 "summary" | "" => "",
                 "tree" => "/tree",
@@ -116,16 +123,14 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                     "/refresh"
                 }
                 "rollback" => {
-                    body["id"] = args
-                        .get("id")
-                        .cloned()
-                        .ok_or_else(|| Error::Invalid("rollback needs id (a history entry)".into()))?;
+                    body["id"] = args.get("id").cloned().ok_or_else(|| {
+                        Error::Invalid("rollback needs id (a history entry)".into())
+                    })?;
                     copy(args, &mut body, &["prune", "dry_run"]);
                     "/rollback"
                 }
                 "stop_sync" => "/stop",
-                "restart" | "promote" | "promote_full" | "abort" | "retry" | "pause"
-                | "resume" => {
+                "restart" | "promote" | "promote_full" | "abort" | "retry" | "pause" | "resume" => {
                     body["action"] = json!(match action.as_str() {
                         "promote" => "resume",
                         "promote_full" => "promote-full",
@@ -173,7 +178,9 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> Option<String> {
     if let Some(n) = args.get("name").and_then(Value::as_str) {
         extra.push(format!(
             "{} {n}{}",
-            args.get("kind").and_then(Value::as_str).unwrap_or("Rollout"),
+            args.get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("Rollout"),
             args.get("namespace")
                 .and_then(Value::as_str)
                 .map(|ns| format!(" in namespace '{ns}'"))
@@ -185,7 +192,11 @@ pub fn dangerous_detail(tool: &str, args: &Value) -> Option<String> {
         s("action"),
         s("app"),
         s("connection_id"),
-        if extra.is_empty() { String::new() } else { format!(" — {}", extra.join(", ")) }
+        if extra.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", extra.join(", "))
+        }
     ))
 }
 
@@ -231,9 +242,15 @@ mod tests {
             assert_eq!(call.method, Method::Get, "{tool}");
             call.path
         };
-        assert_eq!(get("argocd_list_apps", json!({})), "/api/v1/argocd/connections");
         assert_eq!(
-            get("argocd_list_apps", json!({"connection_id":"c1","project":"team","q":"shop"})),
+            get("argocd_list_apps", json!({})),
+            "/api/v1/argocd/connections"
+        );
+        assert_eq!(
+            get(
+                "argocd_list_apps",
+                json!({"connection_id":"c1","project":"team","q":"shop"})
+            ),
             "/api/v1/argocd/connections/c1/apps?project=team&q=shop"
         );
         assert_eq!(
@@ -242,11 +259,18 @@ mod tests {
         );
         for part in ["tree", "events", "diff", "rollouts"] {
             assert_eq!(
-                get("argocd_get_app", json!({"connection_id":"c1","app":"shop","part":part,"app_namespace":"team"})),
+                get(
+                    "argocd_get_app",
+                    json!({"connection_id":"c1","app":"shop","part":part,"app_namespace":"team"})
+                ),
                 format!("/api/v1/argocd/connections/c1/apps/shop/{part}?app_namespace=team")
             );
         }
-        assert!(exec_route("argocd_get_app", &json!({"connection_id":"c1","app":"shop","part":"logs"})).is_err());
+        assert!(exec_route(
+            "argocd_get_app",
+            &json!({"connection_id":"c1","app":"shop","part":"logs"})
+        )
+        .is_err());
         assert!(exec_route("argocd_get_app", &json!({"connection_id":"c1"})).is_err());
     }
 
@@ -260,22 +284,45 @@ mod tests {
         let base = |a: &str| json!({"connection_id":"c1","app":"shop","action":a});
         let with = |a: &str, extra: Value| {
             let mut v = base(a);
-            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
             v
         };
         let app = "/api/v1/argocd/connections/c1/apps/shop";
         assert_eq!(
-            post(with("sync", json!({"revision":"v2","prune":true,"dry_run":false,"junk":1}))),
-            (format!("{app}/sync"), json!({"confirm_name":"shop","revision":"v2","prune":true,"dry_run":false}))
+            post(with(
+                "sync",
+                json!({"revision":"v2","prune":true,"dry_run":false,"junk":1})
+            )),
+            (
+                format!("{app}/sync"),
+                json!({"confirm_name":"shop","revision":"v2","prune":true,"dry_run":false})
+            )
         );
-        assert_eq!(post(base("refresh")), (format!("{app}/refresh"), json!({"hard":false})));
-        assert_eq!(post(base("hard_refresh")), (format!("{app}/refresh"), json!({"hard":true})));
+        assert_eq!(
+            post(base("refresh")),
+            (format!("{app}/refresh"), json!({"hard":false}))
+        );
+        assert_eq!(
+            post(base("hard_refresh")),
+            (format!("{app}/refresh"), json!({"hard":true}))
+        );
         assert_eq!(
             post(with("rollback", json!({"id":3}))),
-            (format!("{app}/rollback"), json!({"confirm_name":"shop","id":3}))
+            (
+                format!("{app}/rollback"),
+                json!({"confirm_name":"shop","id":3})
+            )
         );
-        assert!(exec_route("argocd_action", &base("rollback")).is_err(), "rollback needs id");
-        assert_eq!(post(base("stop_sync")), (format!("{app}/stop"), json!({"confirm_name":"shop"})));
+        assert!(
+            exec_route("argocd_action", &base("rollback")).is_err(),
+            "rollback needs id"
+        );
+        assert_eq!(
+            post(base("stop_sync")),
+            (format!("{app}/stop"), json!({"confirm_name":"shop"}))
+        );
         for (tool_action, argo_action) in [
             ("promote", "resume"),
             ("promote_full", "promote-full"),
@@ -296,7 +343,10 @@ mod tests {
         }
         let (_, b) = post(with("restart", json!({"name":"web","kind":"Deployment"})));
         assert_eq!(b["kind"], "Deployment");
-        assert!(exec_route("argocd_action", &base("restart")).is_err(), "a resource action needs name");
+        assert!(
+            exec_route("argocd_action", &base("restart")).is_err(),
+            "a resource action needs name"
+        );
         assert!(exec_route("argocd_action", &base("delete")).is_err());
         let (path, _) = post(with("sync", json!({"app_namespace":"team"})));
         assert_eq!(path, format!("{app}/sync?app_namespace=team"));
@@ -309,8 +359,18 @@ mod tests {
             &json!({"connection_id":"c1","app":"shop","action":"sync","revision":"v2","prune":true}),
         )
         .unwrap();
-        assert!(d.contains("sync") && d.contains("'shop'") && d.contains("revision v2") && d.contains("PRUNE"), "{d}");
-        let d = dangerous_detail("argocd_action", &json!({"app":"shop","action":"promote","name":"web"})).unwrap();
+        assert!(
+            d.contains("sync")
+                && d.contains("'shop'")
+                && d.contains("revision v2")
+                && d.contains("PRUNE"),
+            "{d}"
+        );
+        let d = dangerous_detail(
+            "argocd_action",
+            &json!({"app":"shop","action":"promote","name":"web"}),
+        )
+        .unwrap();
         assert!(d.contains("Rollout web"), "{d}");
         assert!(dangerous_detail("argocd_get_app", &json!({})).is_none());
     }

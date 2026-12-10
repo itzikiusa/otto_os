@@ -280,14 +280,21 @@ impl ArgoClient {
     ) -> AResult<T> {
         let what = url.path().to_string();
         let bytes = self.send(method, url, body).await?;
-        let bytes = if bytes.is_empty() { b"{}".to_vec() } else { bytes };
+        let bytes = if bytes.is_empty() {
+            b"{}".to_vec()
+        } else {
+            bytes
+        };
         serde_json::from_slice(&bytes).map_err(|e| {
-            ArgoError::Upstream(format!("Argo CD answered {what} with something that is not the expected JSON ({e})."))
+            ArgoError::Upstream(format!(
+                "Argo CD answered {what} with something that is not the expected JSON ({e})."
+            ))
         })
     }
 
     pub async fn get(&self, segments: &[&str], query: &[(&str, String)]) -> AResult<Value> {
-        self.json(Method::GET, self.url(segments, query), None).await
+        self.json(Method::GET, self.url(segments, query), None)
+            .await
     }
 
     fn transport_error(&self, e: &reqwest::Error) -> ArgoError {
@@ -325,8 +332,18 @@ pub fn status_error(status: StatusCode, what: &str, body: &[u8]) -> ArgoError {
                 .iter()
                 .find_map(|k| v.get(*k).and_then(Value::as_str).map(str::to_string))
         })
-        .unwrap_or_else(|| String::from_utf8_lossy(body).trim().chars().take(300).collect());
-    let reason = if reason.is_empty() { String::new() } else { format!(": {reason}") };
+        .unwrap_or_else(|| {
+            String::from_utf8_lossy(body)
+                .trim()
+                .chars()
+                .take(300)
+                .collect()
+        });
+    let reason = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(": {reason}")
+    };
     match status {
         StatusCode::UNAUTHORIZED => ArgoError::Auth(format!(
             "Argo CD did not accept the API token (HTTP 401{reason}). Generate a new one for the local account (argocd account generate-token --account <name>) and edit this connection."
@@ -362,7 +379,9 @@ mod tests {
     #[test]
     fn urls_are_normalised_and_credentials_refused() {
         assert_eq!(
-            normalize_url(" https://cd.example.com/argo ").unwrap().as_str(),
+            normalize_url(" https://cd.example.com/argo ")
+                .unwrap()
+                .as_str(),
             "https://cd.example.com/argo/"
         );
         assert!(normalize_url("https://u:p@cd.example.com/").is_err());
@@ -374,7 +393,9 @@ mod tests {
     fn transport_and_private_rules() {
         assert!(ArgoClient::new(&target("http://127.0.0.1:8080", false), None).is_err());
         assert!(ArgoClient::new(&target("http://127.0.0.1:8080", true), None).is_ok());
-        let e = ArgoClient::new(&target("http://10.0.0.5", true), None).err().unwrap();
+        let e = ArgoClient::new(&target("http://10.0.0.5", true), None)
+            .err()
+            .unwrap();
         assert!(e.message().contains("https address"), "{e}");
         assert!(ArgoClient::new(&target("https://10.0.0.5", false), None).is_err());
         assert!(ArgoClient::new(&target("http://169.254.169.254/", true), None).is_err());
@@ -400,10 +421,25 @@ mod tests {
         let e = status_error(StatusCode::UNAUTHORIZED, "/api/v1/applications", b"{\"error\":\"invalid session\",\"code\":16,\"message\":\"invalid session: token is expired\"}");
         assert_eq!(e.kind(), "auth");
         assert!(e.message().contains("token is expired"), "{e}");
-        assert!(matches!(otto_core::Error::from(e), otto_core::Error::Upstream(_)));
-        let e = status_error(StatusCode::BAD_REQUEST, "/x", b"{\"message\":\"another operation is already in progress\"}");
-        assert!(matches!(otto_core::Error::from(e), otto_core::Error::Conflict(m) if m.contains("already in progress")));
-        assert!(matches!(status_error(StatusCode::NOT_FOUND, "/x", b""), ArgoError::NotFound(_)));
-        assert!(matches!(status_error(StatusCode::FORBIDDEN, "/x", b"{}"), ArgoError::Permission(_)));
+        assert!(matches!(
+            otto_core::Error::from(e),
+            otto_core::Error::Upstream(_)
+        ));
+        let e = status_error(
+            StatusCode::BAD_REQUEST,
+            "/x",
+            b"{\"message\":\"another operation is already in progress\"}",
+        );
+        assert!(
+            matches!(otto_core::Error::from(e), otto_core::Error::Conflict(m) if m.contains("already in progress"))
+        );
+        assert!(matches!(
+            status_error(StatusCode::NOT_FOUND, "/x", b""),
+            ArgoError::NotFound(_)
+        ));
+        assert!(matches!(
+            status_error(StatusCode::FORBIDDEN, "/x", b"{}"),
+            ArgoError::Permission(_)
+        ));
     }
 }

@@ -22,15 +22,21 @@ fn b(v: &Value, ptr: &str) -> bool {
 }
 
 fn i(v: &Value, ptr: &str) -> Option<i64> {
-    v.pointer(ptr).and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
+    v.pointer(ptr)
+        .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
 }
 
 fn arr<'a>(v: &'a Value, ptr: &str) -> &'a [Value] {
-    v.pointer(ptr).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+    v.pointer(ptr)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
 }
 
 fn strings(v: &Value, ptr: &str) -> Vec<String> {
-    arr(v, ptr).iter().filter_map(|x| x.as_str().map(str::to_string)).collect()
+    arr(v, ptr)
+        .iter()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -380,7 +386,10 @@ pub fn tree(v: &Value) -> ArgoCdTree {
                 kind: s(n, "/kind").unwrap_or_default(),
                 namespace: s(n, "/namespace"),
                 name: s(n, "/name").unwrap_or_default(),
-                parents: arr(n, "/parentRefs").iter().filter_map(|p| s(p, "/uid")).collect(),
+                parents: arr(n, "/parentRefs")
+                    .iter()
+                    .filter_map(|p| s(p, "/uid"))
+                    .collect(),
                 health: s(n, "/health/status").map(|status| Health {
                     status,
                     message: s(n, "/health/message"),
@@ -536,7 +545,9 @@ pub fn logs(body: &[u8], tail: usize) -> AResult<ArgoCdLogs> {
             continue;
         };
         if let Some(msg) = s(&rec, "/error/message") {
-            return Err(crate::client::ArgoError::Upstream(format!("Argo CD could not read the log: {msg}")));
+            return Err(crate::client::ArgoError::Upstream(format!(
+                "Argo CD could not read the log: {msg}"
+            )));
         }
         let Some(e) = rec.get("result") else { continue };
         if b(e, "/last") {
@@ -649,8 +660,11 @@ pub async fn rollouts(
     ns_query: &[(&str, String)],
 ) -> AResult<Vec<ArgoCdRollout>> {
     let t = tree(
-        &c.get(&["api", "v1", "applications", app, "resource-tree"], ns_query)
-            .await?,
+        &c.get(
+            &["api", "v1", "applications", app, "resource-tree"],
+            ns_query,
+        )
+        .await?,
     );
     let nodes: Vec<Node> = t
         .nodes
@@ -674,7 +688,11 @@ pub async fn rollouts(
         let (live, actions) = tokio::join!(c.get(&one, &q), c.get(&acts, &q));
         match live.and_then(|r| {
             serde_json::from_str::<Value>(r.get("manifest").and_then(Value::as_str).unwrap_or("{}"))
-                .map_err(|e| crate::client::ArgoError::Upstream(format!("the Rollout's manifest is not JSON ({e})")))
+                .map_err(|e| {
+                    crate::client::ArgoError::Upstream(format!(
+                        "the Rollout's manifest is not JSON ({e})"
+                    ))
+                })
         }) {
             Ok(obj) => rollout(n, &obj, &actions.unwrap_or_default()),
             Err(e) => {
