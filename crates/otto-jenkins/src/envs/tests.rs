@@ -520,6 +520,39 @@ async fn a_head_without_a_version_says_why() {
 }
 
 #[tokio::test]
+async fn a_folder_per_environment_changes_when_its_folder_does() {
+    let f = fixture();
+    let work = f._tmp.path().join("deploy-work");
+    let yml = "app:\n  service:\n    version: 1.0.2-13-abcdef0\n";
+    let later = commit(
+        &work,
+        "envs/staging/gateway/values.yml",
+        yml,
+        "staging only",
+    );
+    let bare = f.deploy.trim_start_matches("file://");
+    g(&work, &["push", "-q", bare, "main"]);
+    let mut link = fixture_link(&f);
+    for (e, env) in link.environments.iter_mut().zip(["staging", "production"]) {
+        e.branch = "main".into();
+        e.path = format!("envs/{env}/gateway");
+        e.version_path = format!("envs/{env}/gateway/values.yml");
+    }
+    let rows = read_environments(&Reader::new(&f.data), &link)
+        .await
+        .unwrap();
+    // Both read the one branch's head; each changed when its own folder did.
+    for row in &rows[..2] {
+        assert_eq!(row.commit.as_ref().unwrap().sha, later);
+    }
+    assert_eq!(rows[0].changed.as_ref().unwrap().sha, later);
+    assert_eq!(rows[0].version.as_deref(), Some("1.0.2-13-abcdef0"));
+    assert_eq!(rows[1].changed.as_ref().unwrap().subject, "envs");
+    // A branch per environment (root path) has no separate change.
+    assert_eq!(rows[2].changed, None);
+}
+
+#[tokio::test]
 async fn compare_diffs_the_version_file_and_lists_source_commits() {
     let f = fixture();
     let reader = Reader::new(&f.data);

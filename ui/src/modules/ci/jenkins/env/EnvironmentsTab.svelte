@@ -136,6 +136,7 @@
         {#each data.rows as r (r.name)}
           {@const on = picked.includes(r.name)}
           {@const state = liveOf?.(r)}
+          {@const own = r.changed ?? r.commit}
           <div class="erow" class:on role="row" data-env={r.name}>
             <span role="cell">
               <button type="button" class="pick" aria-pressed={on} aria-label="Compare {r.name}" title="Compare {r.name}" onclick={() => pick(r.name)}>
@@ -151,13 +152,13 @@
                 <button type="button" class="linkish" title="Open build #{r.build}" onclick={() => onpick?.(r.build!)}>#{r.build}</button>
               {:else if r.build != null}#{r.build}{/if}
             </span>
-            <span role="cell" class="dim">{#if r.commit}<RelTime iso={r.commit.date} />{/if}</span>
+            <span role="cell" class="dim">{#if own}<RelTime iso={own.date} />{/if}</span>
             <span role="cell" class="mono loc">
               {#if r.web_url}
                 <button type="button" class="linkish" title="Open {locationText(r)} on the git host" onclick={() => void openExternal(r.web_url)}>{locationText(r)}</button>
               {:else}<span title={locationText(r)}>{locationText(r)}</span>{/if}
             </span>
-            <span role="cell" class="mono dim" title={r.commit?.subject}>{shortSha(r.commit?.sha)}</span>
+            <span role="cell" class="mono dim" title={own?.subject}>{shortSha(own?.sha)}</span>
             {#if liveOf}
               <span role="cell">
                 {#if state && r.argocd_app && !live}

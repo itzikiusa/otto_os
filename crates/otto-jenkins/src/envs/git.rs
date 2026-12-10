@@ -279,6 +279,18 @@ pub async fn commit(dir: &Path, sha: &str) -> Result<CommitInfo> {
         .ok_or_else(|| Error::Upstream(format!("commit {sha} not found")))
 }
 
+/// The newest commit from `sha` that touched `path`; `None` when it is a
+/// shallow history's boundary, where every file looks added.
+pub async fn last_change(dir: &Path, sha: &str, path: &str) -> Option<CommitInfo> {
+    let format = "--format=%H%x00%s%x00%an%x00%cI";
+    let args = ["log", "-1", "--no-show-signature", format, sha, "--", path];
+    let out = git(Some(dir), &args, LOCAL_TIMEOUT).await.ok()?;
+    let c = parse_commits(&out).into_iter().next()?;
+    let shallow = tokio::fs::read_to_string(dir.join("shallow")).await;
+    let boundary = shallow.is_ok_and(|s| s.lines().any(|l| l == c.sha));
+    (!boundary).then_some(c)
+}
+
 fn parse_commits(out: &str) -> Vec<CommitInfo> {
     out.lines()
         .filter_map(|l| {
