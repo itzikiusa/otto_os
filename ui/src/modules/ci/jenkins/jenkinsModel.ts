@@ -167,6 +167,19 @@ export function openingJob(tree: readonly JenkinsJob[], remembered: string | nul
   return (newest(all.filter((j) => j.last_build)) ?? all[0])?.full_name ?? null;
 }
 
+/** The job the page opens on when it has no saved place (DESIGN §6 landing
+ *  rule): the first job waiting for input, else the first pinned one, else
+ *  `openingJob`. With the `hot` setting, `openingJob` straight away. */
+export function landingJob(
+  tree: readonly JenkinsJob[],
+  waiting: readonly string[],
+  pinned: readonly string[],
+  remembered: string | null,
+  mode: 'place' | 'hot',
+): string | null {
+  return (mode === 'place' ? (waiting[0] ?? pinned[0]) : undefined) ?? openingJob(tree, remembered);
+}
+
 /** The stage the log lands on: the first failed (or unstable) leaf — a
  *  failing parallel branch rather than its parent — else the running one. */
 export function landingStage(stages: readonly JenkinsStage[]): JenkinsStage | null {
