@@ -90,6 +90,16 @@ for _ in $(seq 1 60); do
   [ "$n" -ge 2 ] && break
   sleep 2
 done
+# A Pipeline learns its parameters on a run, and the reload above forgets them:
+# build team/app once (the e2e specs build it with parameters, which Jenkins
+# refuses until then).
+if [ "$(curl -sf -u "$ADMIN" "$URL/job/team/job/app/api/json?tree=property%5BparameterDefinitions%5Bname%5D%5D" | json 'sum(len(p.get("parameterDefinitions") or []) for p in d["property"])' || echo 1)" = 0 ]; then
+  curl -sf -u "$ADMIN" -X POST "$URL/job/team/job/app/build?delay=0" -o /dev/null
+  for _ in $(seq 1 60); do
+    curl -sf -u "$ADMIN" "$URL/job/team/job/app/lastBuild/api/json?tree=building" | json 'd["building"]' | grep -q False && break
+    sleep 2
+  done
+fi
 # History fixtures: 45 builds of acme/shop-build on a few branches, queued once.
 b=$(curl -sf -u "$ADMIN" "$URL/job/acme/job/shop-build/api/json?tree=nextBuildNumber" | json 'd["nextBuildNumber"]' || echo 99)
 if [ "$b" -le 1 ]; then
