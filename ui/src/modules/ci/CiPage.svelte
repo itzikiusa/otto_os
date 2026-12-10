@@ -15,8 +15,7 @@
   import { winKey } from '../../lib/win';
   import { toastError } from '../../lib/toastError';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { ciProviders, pickEntry, type CiEntry, type CiProvider } from './providers';
-  import { confirmer } from '../../lib/confirm.svelte';
+  import { chooseProvider, ciProviders, pickEntry, type CiEntry, type CiProvider } from './providers';
 
   const consoles = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.console)]));
   const dialogs = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.dialog)]));
@@ -76,11 +75,7 @@
   // Add connection asks which provider first (Jenkins or Argo CD), then opens
   // that provider's form.
   async function add(): Promise<void> {
-    const { value } = await confirmer.choose('Which kind of connection?', {
-      title: 'Add connection',
-      options: ciProviders.map((p) => ({ label: p.label, value: p.id, kind: 'normal' as const })),
-    });
-    const provider = ciProviders.find((p) => p.id === value);
+    const provider = await chooseProvider();
     if (provider) dialog = { provider, adding: true };
   }
 
