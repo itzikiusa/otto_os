@@ -49,9 +49,9 @@ class IdeServicesLive {
     this.connect(q);
   }
 
-  /** A Stop answer, shown until the next frame. */
+  /** A Stop answer, shown until the next frame; never over a frame that already says it ended. */
   patch(run: IdeRunState): void {
-    this.runs = this.runs.map((r) => (r.id === run.id ? { ...r, status: run.status, stopping: run.stopping, exit_code: run.exit_code } : r));
+    this.runs = this.runs.map((r) => (r.id === run.id && r.status === 'running' ? { ...r, status: run.status, stopping: run.stopping, exit_code: run.exit_code } : r));
   }
 }
 

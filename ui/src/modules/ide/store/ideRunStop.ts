@@ -35,6 +35,9 @@ export async function stopIdeRun(host: RunHost, runId: string | undefined, force
   const run = await requestRunStop(runId, force).catch(() => undefined);
   const cur = host.activeRun;
   if (run === undefined || cur?.id !== runId) return run ?? null;
+  // A kill ends the program within milliseconds: its stream's end frame can land before
+  // this answer (still `running`), which must not bring the run back to life.
+  if (run?.status === 'running' && cur.status !== 'running') return run;
   const next: IdeRunState = run ?? { ...cur, status: cur.status === 'running' ? 'stopped' : cur.status, stopping: false };
   host.activeRun = next;
   if (next.status !== 'running') {
