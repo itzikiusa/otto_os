@@ -597,10 +597,10 @@ class WorkspaceStore {
     // Hydrate best-effort scratch metadata async under the generation fence.
     void scratchReq.then((scratch) => { if (fresh()) this.scratch = scratch; });
     if (!current()) {
-      // Someone already chose the workspace — keep their choice.
+      // Someone already chose the workspace (a reload on `#/agents/<id>`) — keep it; its select() saw no list: load the other workspaces now.
       dropBoot();
       this.listSettled = true;
-      return;
+      return void this.refreshOtherSessions();
     }
     const target = workspaces.find((w) => w.id === saved) ?? workspaces[0] ?? null;
     if (target?.id !== saved) dropBoot();

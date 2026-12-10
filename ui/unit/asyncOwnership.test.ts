@@ -46,6 +46,8 @@ function bootWorkspace(saved: string, list: { id: string }[], archivedIn: string
     log.push(path);
     if (path === '/workspaces') return held.promise;
     if (path === '/workspaces/scratch') return Promise.resolve({ id: 'scratch' });
+    // Every workspace's live rows (the All-workspaces groups).
+    if (path === '/sessions?archived=false&foreground=true') return Promise.resolve(list.map((w) => ({ id: `${w.id}-session`, workspace_id: w.id, kind: 'agent', status: 'running', last_active_at: 't' })));
     if (path.includes('archived=true&limit=1')) {
       const ws = path.split('/')[2];
       return Promise.resolve(archivedIn.includes(ws) ? [{ id: `${ws}-old`, workspace_id: ws, archived: true }] : []);
@@ -280,4 +282,33 @@ test('a selection made while /workspaces is in flight keeps the list and settles
   assert.deepEqual(ws.workspaces.map((w: { id: string }) => w.id), ['A', 'B'], 'the list is applied, not dropped');
   assert.equal(ws.listSettled, true, 'never stuck unsettled');
   assert.equal(ws.currentId, 'B', 'the explicit selection wins over the saved default');
+});
+
+const crossLoads = (log: string[]) => log.filter((p) => p === '/sessions?archived=false&foreground=true').length;
+
+test('All workspaces: a reload loads the other workspaces once, also when a deep link selected before /workspaces landed', async () => {
+  // Plain boot: select() runs with the list known.
+  const plain = bootWorkspace('A', [{ id: 'A' }, { id: 'B' }, { id: 'C' }]);
+  delete plain.ws.refreshOtherSessions; // the real one
+  const booting = plain.ws.load();
+  plain.release();
+  await booting;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(plain.ws.otherWsSessions.map((s: { workspace_id: string }) => s.workspace_id).sort(), ['B', 'C']);
+  assert.equal(crossLoads(plain.log), 1, 'one request at boot');
+
+  // A reload on `#/agents/<id>`: the deep link selects the session's workspace
+  // while /workspaces is still in flight, so that select() knows no other workspace.
+  const { ws, log, release } = bootWorkspace('A', [{ id: 'A' }, { id: 'B' }, { id: 'C' }]);
+  delete ws.refreshOtherSessions;
+  const loading = ws.load();
+  await new Promise((resolve) => setImmediate(resolve));
+  const picking = ws.select('B');
+  release();
+  await loading;
+  await picking;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ws.currentId, 'B');
+  assert.deepEqual(ws.otherWsSessions.map((s: { workspace_id: string }) => s.workspace_id).sort(), ['A', 'C'], 'the other workspaces\' groups are back');
+  assert.equal(crossLoads(log), 1, 'asked once, when the list is known');
 });
