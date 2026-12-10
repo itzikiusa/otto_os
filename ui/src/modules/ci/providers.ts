@@ -3,7 +3,7 @@
 // switcher, Add connection, the empty state — and renders the selected
 // connection's provider console. Each entry brings its connections, its
 // Add / Edit dialog and its console; the dialog and the console load as their
-// own chunks. Today one provider: Jenkins. A second one is a second entry.
+// own chunks. Two providers: Jenkins and Argo CD (DESIGN §8).
 import type { Component } from 'svelte';
 import type { IconName } from '../../lib/components/Icon.svelte';
 import type { Environment } from '../../lib/api/types';
@@ -41,6 +41,14 @@ export const ciProviders: readonly CiProvider[] = [
     list: () => import('../../lib/api/jenkins').then((m) => m.jenkinsApi.listControllers()),
     dialog: () => import('./jenkins/ControllersModal.svelte'),
     console: () => import('./jenkins/JenkinsConsole.svelte'),
+  },
+  {
+    id: 'argocd',
+    label: 'Argo CD',
+    icon: 'helm',
+    list: () => import('../../lib/api/argocd').then((m) => m.argocdApi.listConnections()),
+    dialog: () => import('./argocd/ArgoConnectionsModal.svelte'),
+    console: () => import('./argocd/ArgoConsole.svelte'),
   },
 ];
 
