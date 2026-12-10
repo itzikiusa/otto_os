@@ -446,10 +446,15 @@ pub(crate) async fn governed_invoke(
     // Session/api callers have `mcp_scope == None` — no explicit grant, so they
     // stay gated. Governed by `mcp_trust_token_write_grant` for operators who
     // want the belt-and-braces prompt back. Calls remain audited either way.
+    // The CI actions that act outward as the person (`GOVERNED_AS_PERSON`: an
+    // Argo CD sync / rollback, a Jenkins build / abort / input answer — a
+    // production deploy among them) are not covered by a grant: each asks
+    // unless an auto-approve rule covers that call.
     let token_write_grant = auth
         .mcp_scope
         .as_ref()
         .is_some_and(|scope| scope.allow_writes)
+        && !GOVERNED_AS_PERSON.contains(&short.as_str())
         && trust_token_write_grant(ctx).await;
     let args_hash = canonical_hash(arguments);
     // The DECISION workspace (auto-approve scope, approval card, audit) is
