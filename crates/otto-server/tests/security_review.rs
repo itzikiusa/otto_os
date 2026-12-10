@@ -470,3 +470,74 @@ async fn a_cancelled_review_job_sends_no_request() {
     assert!(fixture.arrivals().is_empty(), "{job}");
     assert!(job["notes"].to_string().contains("cancelled"), "{job}");
 }
+
+/// POST `body` to `uri` on the IDE router as `user` (the auth middleware's extension).
+async fn post_as(
+    app: &axum::Router,
+    user: &otto_core::domain::User,
+    uri: &str,
+    body: Value,
+) -> (axum::http::StatusCode, Value) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let mut req = axum::http::Request::post(uri)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    req.extensions_mut()
+        .insert(otto_core::auth::AuthUser(user.clone()));
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// The set-up wizard's "Add target" exactly as it sends it for a Production
+/// target: an https staging URL, the disabled rate field's forced 1 req/s, no
+/// excludes or expected notes, an absolute repository picked with Browse….
+/// It is saved safe and unconfirmed; a repository outside the workspace is
+/// refused with the folder it must be in, a missing one says so.
+#[tokio::test]
+async fn the_wizard_s_production_target_is_saved_and_a_refusal_says_what_to_pick() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = otto_server::test_support::mem_pool().await;
+    let user = otto_state::UsersRepo::new(pool.clone())
+        .create("sec-setup", "unused", "Reviewer", true)
+        .await
+        .unwrap();
+    let root = temp.path().join("ws");
+    std::fs::create_dir_all(root.join("shop")).unwrap();
+    std::fs::create_dir_all(temp.path().join("elsewhere")).unwrap();
+    let ws = otto_state::WorkspacesRepo::new(pool.clone())
+        .create("Shop", root.to_str().unwrap(), &user.id)
+        .await
+        .unwrap();
+    let ctx = otto_server::ServerCtx::for_tests(&pool, temp.path().join("data")).await;
+    let app = otto_ide::api_router(Arc::new(ctx));
+    let uri = format!("/workspaces/{}/security-targets", ws.id);
+    let body = |name: &str, repo: &Path| {
+        json!({"name": name, "base_url": "https://staging.example.com", "repo_path": repo,
+            "environment": "production", "unsafe_methods_ok": false, "path_excludes": [],
+            "expected": [], "rate_rps": 1})
+    };
+
+    let (status, saved) = post_as(&app, &user, &uri, body("shop", &root.join("shop"))).await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["environment"], "production");
+    assert_eq!(saved["base_url"], "https://staging.example.com");
+    assert_eq!(saved["rate_rps"], 1.0);
+    assert_eq!(saved["allowed_methods"], json!(["GET", "HEAD", "OPTIONS"]));
+    assert_eq!(saved["path_excludes"], json!([]));
+    assert_eq!(saved["confirmation"], Value::Null, "a new target is unconfirmed");
+    assert_eq!(saved["profiles"], json!([]));
+
+    let outside = temp.path().join("elsewhere");
+    let (status, refused) = post_as(&app, &user, &uri, body("other", &outside)).await;
+    assert_eq!(status, 400, "{refused}");
+    let text = refused.to_string();
+    assert!(text.contains(root.to_str().unwrap()), "names the workspace folder: {text}");
+
+    let (status, missing) = post_as(&app, &user, &uri, body("gone", &root.join("nope"))).await;
+    assert_eq!(status, 400, "{missing}");
+    assert!(missing.to_string().contains("There is no folder at"), "{missing}");
+}

@@ -4,6 +4,8 @@
   // and accounts are saved as the person edits them (person-only routes); a
   // target is confirmed here by resolving its host and binding the addresses.
   // Secrets are write-only: the fields start empty, "Replace" re-enters.
+  // The wizard is kept as the person leaves it (keptSetup), and every failure
+  // shows inline where it happened.
   import { onMount, untrack } from 'svelte';
   import {
     confirmSecurityTarget, createSecurityProfile, createSecurityTarget, deleteSecurityProfile, deleteSecurityTarget,
@@ -16,36 +18,42 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { loadErrorText } from '../../../lib/loadError';
+  import { ws } from '../../../lib/stores/workspace.svelte';
   import { toasts } from '../../../lib/toast.svelte';
-  import { toastError } from '../../../lib/toastError';
   import FlowBadge from './FlowBadge.svelte';
   import {
-    CHECKS, LANES, defaultRunConfig, hostOf, isConfirmed, methodsLabel, outwardLines, profileDraft, profileProblem,
-    profileState, profileUpsert, runConfig, startBlock, targetDraft, targetProblem, targetState, targetUpsert, typedHostOk,
-    type ProfileDraft, type TargetDraft,
+    CHECKS, LANES, defaultRunConfig, hostOf, isConfirmed, keepSetup, keptSetup, methodsLabel, outwardLines, profileDraft,
+    profileProblem, profileState, profileUpsert, runConfig, startBlock, targetDraft, targetProblem, targetState, targetUpsert,
+    typedHostOk, type ProfileDraft, type TargetDraft,
   } from './securityReview';
 
   interface Props {
     workspaceId: string;
-    value: SecurityRunConfig | null;
+    /** Open on this step (Launch opens Confirm); else where the person left it. */
+    startStep?: number | null;
     onclose: () => void;
     /** The confirmed set-up; the strip launches the flow with it. */
     onstart: (cfg: SecurityRunConfig) => void;
   }
-  let { workspaceId, value, onclose, onstart }: Props = $props();
+  let { workspaceId, startStep = null, onclose, onstart }: Props = $props();
 
   const STEPS = ['Scope', 'Targets', 'Accounts', 'Confirm'] as const;
-  let step = $state(0);
-  // The set-up the strip holds when the modal opens; edits here stay local until Start review.
-  const initial = untrack(() => value);
-  let cfg = $state<SecurityRunConfig>(initial ? structuredClone($state.snapshot(initial)) : defaultRunConfig());
-  let reposFromTargets = $state((initial?.repos.length ?? 0) > 0);
+  // Kept per workspace; edits reach the run only through Start review.
+  const kept = untrack(() => keptSetup(workspaceId));
+  let step = $state(untrack(() => startStep) ?? kept?.step ?? 0);
+  let cfg = $state<SecurityRunConfig>(kept?.cfg ?? defaultRunConfig());
+  let reposFromTargets = $state(kept?.reposFromTargets ?? false);
   let targets = $state.raw<SecurityTarget[]>([]);
   let loading = $state(true);
   let error = $state('');
   let busy = $state(false);
-  let targetForm = $state<TargetDraft | null>(null);
-  let profileForm = $state<{ targetId: string; draft: ProfileDraft } | null>(null);
+  /** The last failed action, shown inline where it happened (`at`). */
+  let failure = $state<{ at: string; text: string } | null>(null);
+  let targetForm = $state<TargetDraft | null>(kept?.targetForm ?? null);
+  let profileForm = $state<{ targetId: string; draft: ProfileDraft } | null>(kept?.profileForm ?? null);
+  $effect(() => keepSetup(workspaceId, $state.snapshot({ step, cfg, reposFromTargets, targetForm, profileForm })));
+  /** Repositories must be folders of the workspace the review runs in. */
+  const root = $derived((ws.workspaces.find((w) => w.id === workspaceId) ?? (ws.scratch?.id === workspaceId ? ws.scratch : null))?.root_path ?? '');
   let confirming = $state<{ target: SecurityTarget; res: SecurityResolveResult; allowPrivate: boolean; typed: string } | null>(null);
   let tests = $state.raw<Record<string, LoginTestResult>>({});
 
@@ -86,19 +94,29 @@
     return list.includes(key) ? list.filter((k) => k !== key) : [...list, key];
   }
 
-  async function act(what: string, fn: () => Promise<void>): Promise<void> {
+  /** Runs a daemon action; a failure stays on screen at `at` until the next action. */
+  async function act(at: string, what: string, fn: () => Promise<void>): Promise<void> {
     busy = true;
+    failure = null;
     try {
       await fn();
     } catch (e) {
-      toastError(what, e);
+      failure = { at, text: `${what}: ${loadErrorText(e).replace(/^(invalid|conflict|not found):\s*/i, '')}` };
     } finally {
       busy = false;
     }
   }
+  function editTarget(t?: SecurityTarget): void {
+    failure = null;
+    targetForm = targetDraft(t);
+  }
+  function editProfile(targetId: string, draft: ProfileDraft): void {
+    failure = null;
+    profileForm = { targetId, draft };
+  }
 
   const saveTarget = (d: TargetDraft): Promise<void> =>
-    act('Couldn’t save the target', async () => {
+    act('target-form', 'Couldn’t save the target', async () => {
       const req = targetUpsert(d);
       const t = d.id ? await updateSecurityTarget(d.id, req) : await createSecurityTarget(workspaceId, req);
       replace(t);
@@ -109,7 +127,7 @@
   async function removeTarget(t: SecurityTarget): Promise<void> {
     const ok = await confirmer.ask(`Delete ${t.name} and its accounts? The saved passwords and tokens are removed from the Keychain.`, { title: 'Delete target?' });
     if (!ok) return;
-    await act('Couldn’t delete the target', async () => {
+    await act(`target:${t.id}`, 'Couldn’t delete the target', async () => {
       await deleteSecurityTarget(t.id);
       targets = targets.filter((x) => x.id !== t.id);
       cfg.targets = cfg.targets.filter((rt) => rt.target_id !== t.id);
@@ -117,13 +135,13 @@
   }
 
   const review = (t: SecurityTarget): Promise<void> =>
-    act('Couldn’t resolve the host', async () => {
+    act(`target:${t.id}`, 'Couldn’t resolve the host', async () => {
       const res = await resolveSecurityTarget(t.id);
       confirming = { target: t, res, allowPrivate: false, typed: '' };
     });
 
   const confirmTarget = (c: NonNullable<typeof confirming>): Promise<void> =>
-    act('Couldn’t confirm the target', async () => {
+    act(`target:${c.target.id}`, 'Couldn’t confirm the target', async () => {
       const typed_host = c.target.environment === 'production' ? c.typed.trim() : null;
       replace(await confirmSecurityTarget(c.target.id, { addresses: c.res.addresses, allow_private: c.allowPrivate, acknowledged: true, typed_host }));
       confirming = null;
@@ -131,7 +149,7 @@
     });
 
   const saveProfile = (targetId: string, d: ProfileDraft): Promise<void> =>
-    act('Couldn’t save the account', async () => {
+    act(`profile-form:${targetId}`, 'Couldn’t save the account', async () => {
       const req = profileUpsert(d);
       const p = d.id ? await updateSecurityProfile(d.id, req) : await createSecurityProfile(targetId, req);
       const t = targets.find((x) => x.id === targetId);
@@ -143,7 +161,7 @@
 
   async function removeProfile(t: SecurityTarget, id: string, name: string): Promise<void> {
     if (!(await confirmer.ask(`Delete the account ${name}? Its secret is removed from the Keychain.`, { title: 'Delete account?' }))) return;
-    await act('Couldn’t delete the account', async () => {
+    await act(`profile:${id}`, 'Couldn’t delete the account', async () => {
       await deleteSecurityProfile(id);
       replace({ ...t, profiles: t.profiles.filter((p) => p.id !== id) });
       for (const rt of cfg.targets) {
@@ -154,7 +172,7 @@
   }
 
   const testLogin = (t: SecurityTarget, id: string): Promise<void> =>
-    act('Couldn’t test the login', async () => {
+    act(`profile:${id}`, 'Couldn’t test the login', async () => {
       const r = await testSecurityProfile(id);
       tests = { ...tests, [id]: r };
       // The daemon recorded the attempt on the profile: reflect it so the gate sees a failure.
@@ -172,6 +190,10 @@
     onstart(final);
   }
 </script>
+
+{#snippet fail(at: string)}
+  {#if failure?.at === at}<p class="srs-err" role="alert" data-testid="srs-error">{failure.text}</p>{/if}
+{/snippet}
 
 <Modal title="Set up security review" width={680} height={620} {onclose} dismissable={!busy}>
   <ol class="srs-steps" aria-label="Steps">
@@ -213,7 +235,7 @@
     {:else if step === 1}
       <LoadState what="security targets" {loading} {error} empty={targets.length === 0 && !targetForm} onretry={() => void load()}>
         {#snippet emptyView()}
-          <EmptyState title="No targets yet" body="A target is a base URL you own and the repository it runs. Nothing is sent until you confirm it." actionLabel="Add target" onaction={() => (targetForm = targetDraft())} />
+          <EmptyState title="No targets yet" body="A target is a base URL you own and the repository it runs. Nothing is sent until you confirm it." actionLabel="Add target" onaction={() => editTarget()} />
         {/snippet}
         <ul class="srs-list" aria-label="Targets">
           {#each targets as t (t.id)}
@@ -227,9 +249,10 @@
               {#if !isConfirmed(t)}
                 <button type="button" class="btn small" disabled={busy} onclick={() => void review(t)} data-testid="srs-review-{t.id}">Review and confirm</button>
               {/if}
-              <button type="button" class="btn small ghost" disabled={busy} onclick={() => (targetForm = targetDraft(t))}>Edit</button>
+              <button type="button" class="btn small ghost" disabled={busy} onclick={() => editTarget(t)}>Edit</button>
               <button type="button" class="btn small ghost" disabled={busy} onclick={() => void removeTarget(t)}>Delete</button>
             </li>
+            {#if confirming?.target.id !== t.id}{@render fail(`target:${t.id}`)}{/if}
             {#if confirming?.target.id === t.id}
               {@const c = confirming}
               <li class="srs-panel" data-testid="srs-confirm-panel">
@@ -250,6 +273,7 @@
                     disabled={busy || (c.res.private && !c.allowPrivate) || !typedHostOk(t, c.typed)}
                     onclick={() => void confirmTarget(c)}>Confirm {hostOf(t.base_url)}</button>
                 </div>
+                {@render fail(`target:${t.id}`)}
               </li>
             {/if}
           {/each}
@@ -259,19 +283,23 @@
         {@const d = targetForm}
         <form class="srs-panel" data-testid="srs-target-form" onsubmit={(e) => { e.preventDefault(); if (!formProblem) void saveTarget(d); }}>
           <div class="srs-grid">
-            <label class="srs-field"><span>Name</span><input class="input" dir="auto" bind:value={d.name} placeholder="player-gw" /></label>
+            <label class="srs-field"><span>Name</span><input class="input" dir="auto" bind:value={d.name} placeholder="svc-gateway" /></label>
             <label class="srs-field"><span>Base URL</span><input class="input" dir="ltr" bind:value={d.base_url} placeholder="https://api.example.com" /></label>
             <label class="srs-field"><span>Environment</span>
               <select class="input" bind:value={d.environment}>
                 <option value="local">Local</option><option value="staging">Staging</option><option value="production">Production</option>
               </select>
             </label>
-            <label class="srs-field"><span>Requests per second</span><input class="input" type="number" min="1" max="20" bind:value={d.rate_rps} disabled={d.environment === 'production'} /></label>
+            <label class="srs-field"><span>Requests per second</span>
+              {#if d.environment === 'production'}<input class="input" value="1" disabled />{:else}<input class="input" type="number" min="1" max="20" bind:value={d.rate_rps} />{/if}
+            </label>
           </div>
-          <div class="srs-field"><span>Repository</span>
-            <PathField bind:value={d.repo_path}><input class="input" dir="ltr" bind:value={d.repo_path} aria-label="Repository folder" placeholder="~/src/service" /></PathField>
+          <div class="srs-field"><span>Repository{#if root}<span class="srs-dim"> · a folder inside <span class="mono">{root}</span></span>{/if}</span>
+            <PathField bind:value={d.repo_path} start={root}><input class="input" dir="ltr" bind:value={d.repo_path} aria-label="Repository folder" placeholder={root ? `${root}/…` : ''} /></PathField>
           </div>
-          {#if d.environment !== 'production'}
+          {#if d.environment === 'production'}
+            <p class="srs-dim" data-testid="srs-production-rule">Production: GET, HEAD and OPTIONS only, at 1 req/s, no Nuclei or ZAP. You confirm it by typing its host name.</p>
+          {:else}
             <label class="srs-check srs-warn">
               <input type="checkbox" bind:checked={d.unsafe_methods_ok} /> Allow state-changing requests (POST, PUT, PATCH, DELETE): agents may change data on this host
             </label>
@@ -281,13 +309,14 @@
             <label class="srs-field"><span>Expected by design (e.g. HEAD 405 session guard)</span><textarea class="input" rows="3" dir="ltr" bind:value={d.expected}></textarea></label>
           </div>
           {#if formProblem}<p class="srs-dim">{formProblem}</p>{/if}
+          {@render fail('target-form')}
           <div class="srs-actions">
-            <button type="button" class="btn small ghost" onclick={() => (targetForm = null)}>Cancel</button>
+            <button type="button" class="btn small ghost" onclick={() => { targetForm = null; failure = null; }}>Cancel</button>
             <button type="submit" class="btn small primary" disabled={busy || !!formProblem} data-testid="srs-target-save">{d.id ? 'Save (needs confirming again)' : 'Add target'}</button>
           </div>
         </form>
       {:else if targets.length > 0}
-        <button type="button" class="btn small srs-add" onclick={() => (targetForm = targetDraft())} data-testid="srs-add-target">Add target</button>
+        <button type="button" class="btn small srs-add" onclick={() => editTarget()} data-testid="srs-add-target">Add target</button>
       {/if}
     {:else if step === 2}
       {#if picked.length === 0}
@@ -316,9 +345,10 @@
                 <span class="srs-name srs-grow">{p.name} <span class="srs-dim">{p.kind === 'login' ? 'login' : 'static token'}{p.username_hint ? ` · ${p.username_hint}` : ''}</span></span>
                 <FlowBadge meta={profileState(p)} testid="srs-profile-state-{p.id}" />
                 {#if p.kind === 'login'}<button type="button" class="btn small" disabled={busy || !isConfirmed(t)} title={isConfirmed(t) ? 'Log in once and show what came back' : 'Confirm the target first'} onclick={() => void testLogin(t, p.id)}>Test login</button>{/if}
-                <button type="button" class="btn small ghost" disabled={busy} onclick={() => (profileForm = { targetId: t.id, draft: profileDraft(p) })}>Edit</button>
+                <button type="button" class="btn small ghost" disabled={busy} onclick={() => editProfile(t.id, profileDraft(p))}>Edit</button>
                 <button type="button" class="btn small ghost" disabled={busy} onclick={() => void removeProfile(t, p.id, p.name)}>Delete</button>
               </li>
+              {@render fail(`profile:${p.id}`)}
               {#if tests[p.id]}<li class="srs-dim" data-testid="srs-test-{p.id}">{testLine(tests[p.id])}</li>{/if}
             {/each}
           </ul>
@@ -326,7 +356,7 @@
             {@const d = profileForm.draft}
             <form class="srs-panel" data-testid="srs-profile-form" onsubmit={(e) => { e.preventDefault(); if (!formProblem) void saveProfile(t.id, d); }}>
               <div class="srs-grid">
-                <label class="srs-field"><span>Name</span><input class="input" dir="auto" bind:value={d.name} placeholder="playerA" /></label>
+                <label class="srs-field"><span>Name</span><input class="input" dir="auto" bind:value={d.name} placeholder="alice" /></label>
                 <label class="srs-field"><span>Kind</span>
                   <select class="input" bind:value={d.kind}><option value="login">Login request</option><option value="static">Static token or header</option></select>
                 </label>
@@ -337,7 +367,7 @@
               {#if d.kind === 'login'}
                 <div class="srs-grid">
                   <label class="srs-field srs-method"><span>Method</span><input class="input" dir="ltr" bind:value={d.method} /></label>
-                  <label class="srs-field"><span>Login path</span><input class="input" dir="ltr" bind:value={d.path} placeholder={'/v1/{{brand_id}}/login'} /></label>
+                  <label class="srs-field"><span>Login path</span><input class="input" dir="ltr" bind:value={d.path} placeholder={'/v1/{{tenant}}/login'} /></label>
                   <label class="srs-field"><span>Body type</span>
                     <select class="input" bind:value={d.content_type}><option value="application/json">JSON</option><option value="application/x-www-form-urlencoded">Form</option></select>
                   </label>
@@ -368,18 +398,19 @@
                   <select class="input" bind:value={d.inject_as}><option value="bearer">Authorization: Bearer</option><option value="header">Header</option><option value="cookie">Cookie</option></select>
                 </label>
                 {#if d.inject_as !== 'bearer'}
-                  <label class="srs-field"><span>{d.inject_as === 'header' ? 'Header' : 'Cookie'} name</span><input class="input" dir="ltr" bind:value={d.inject_name} placeholder="jwt-auth" /></label>
+                  <label class="srs-field"><span>{d.inject_as === 'header' ? 'Header' : 'Cookie'} name</span><input class="input" dir="ltr" bind:value={d.inject_name} placeholder="x-auth-token" /></label>
                 {/if}
               </div>
               <p class="srs-dim">Kept in the macOS Keychain. Agents see the account’s name only; Otto adds the credential to each request.</p>
               {#if formProblem}<p class="srs-dim">{formProblem}</p>{/if}
+              {@render fail(`profile-form:${t.id}`)}
               <div class="srs-actions">
-                <button type="button" class="btn small ghost" onclick={() => (profileForm = null)}>Cancel</button>
+                <button type="button" class="btn small ghost" onclick={() => { profileForm = null; failure = null; }}>Cancel</button>
                 <button type="submit" class="btn small primary" disabled={busy || !!formProblem} data-testid="srs-profile-save">{d.id ? 'Save account' : 'Add account'}</button>
               </div>
             </form>
           {:else}
-            <button type="button" class="btn small srs-add" onclick={() => (profileForm = { targetId: t.id, draft: profileDraft(null, t.profiles.some((p) => p.role === 'primary') ? 'secondary' : 'primary') })}>Add account</button>
+            <button type="button" class="btn small srs-add" onclick={() => editProfile(t.id, profileDraft(null, t.profiles.some((p) => p.role === 'primary') ? 'secondary' : 'primary'))}>Add account</button>
           {/if}
         </section>
       {/each}

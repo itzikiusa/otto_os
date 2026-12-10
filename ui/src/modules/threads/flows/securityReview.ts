@@ -18,6 +18,7 @@ import type {
   UpsertSecurityTarget,
 } from '../../../lib/api/types';
 import { plural } from '../../../lib/plural';
+import { lsGet, lsSet } from '../../../lib/storage';
 import type { StatusMeta } from './flowModel';
 
 export const SECURITY_PRESET_ID = 'security-audit';
@@ -167,7 +168,7 @@ export function targetDraft(t?: SecurityTarget | null): TargetDraft {
   };
 }
 
-/** `HEAD 405 NewCBOSessionGuard` → `{method, status, note}`; other lines are dropped. */
+/** `HEAD 405 SessionGuard` → `{method, status, note}`; other lines are dropped. */
 export function parseExpected(raw: string): SecurityExpected[] {
   return raw.split('\n').flatMap((line) => {
     const m = /^\s*([A-Za-z]+)\s+(\d{3})\b\s*(.*)$/.exec(line);
@@ -207,9 +208,10 @@ export function targetUpsert(d: TargetDraft): UpsertSecurityTarget {
   };
 }
 
+/** The host name without a port: what the daemon compares a typed production host with. */
 export const hostOf = (baseUrl: string): string => {
   try {
-    return new URL(baseUrl).host;
+    return new URL(baseUrl).hostname;
   } catch {
     return baseUrl;
   }
@@ -275,7 +277,7 @@ export function profileDraft(p?: SecurityAuthProfile | null, role: SecurityProfi
 }
 
 export function profileProblem(d: ProfileDraft): string | null {
-  if (!d.name.trim()) return 'Name the account, e.g. playerA.';
+  if (!d.name.trim()) return 'Name the account, e.g. alice.';
   if (d.inject_as !== 'bearer' && !d.inject_name.trim()) return `Name the ${d.inject_as} the credential goes in.`;
   if (d.kind === 'login') {
     if (!d.path.startsWith('/') || d.path.startsWith('//')) return 'The login path starts with one / (a path on the target).';
@@ -312,4 +314,46 @@ export function profileUpsert(d: ProfileDraft): UpsertAuthProfile {
   if (login && d.username && d.password) out.secret = { username: d.username, password: d.password };
   if (!login && d.value) out.secret = { value: d.value };
   return out;
+}
+
+// ── Kept set-up ───────────────────────────────────────────────────────────
+
+/** The wizard as the person left it, per workspace: step, set-up and
+ *  half-filled forms survive closing it, another page, a reload and a restart.
+ *  Storage never holds a secret: an account form's secret fields live in
+ *  memory only (this page load). */
+export interface KeptSetup {
+  step: number;
+  cfg: SecurityRunConfig;
+  reposFromTargets: boolean;
+  targetForm: TargetDraft | null;
+  profileForm: { targetId: string; draft: ProfileDraft } | null;
+}
+
+const keptKey = (workspaceId: string): string => `otto.securityReview.setup.${workspaceId}`;
+const keptInMemory = new Map<string, KeptSetup>();
+
+export function keptSetup(workspaceId: string): KeptSetup | null {
+  const live = keptInMemory.get(workspaceId);
+  if (live) return structuredClone(live);
+  try {
+    const s = JSON.parse(lsGet(keptKey(workspaceId)) ?? 'null') as Partial<KeptSetup> | null;
+    if (!s) return null;
+    return { step: s.step ?? 0, cfg: { ...defaultRunConfig(), ...s.cfg }, reposFromTargets: !!s.reposFromTargets, targetForm: s.targetForm ?? null, profileForm: s.profileForm ?? null };
+  } catch {
+    return null;
+  }
+}
+
+export function keepSetup(workspaceId: string, s: KeptSetup): void {
+  keptInMemory.set(workspaceId, structuredClone(s));
+  const profileForm = s.profileForm && { ...s.profileForm, draft: { ...s.profileForm.draft, username: '', password: '', value: '' } };
+  lsSet(keptKey(workspaceId), JSON.stringify({ ...s, profileForm }));
+}
+
+/** What Launch outside the wizard starts with: a kept set-up without live
+ *  targets, as it would run (nothing outward to confirm). Null when there is
+ *  none, or when it picks targets: those start from the wizard's Confirm step. */
+export function launchSetup(kept: KeptSetup | null): SecurityRunConfig | null {
+  return kept && !kept.cfg.targets.length ? runConfig(kept.cfg, [], false) : null;
 }

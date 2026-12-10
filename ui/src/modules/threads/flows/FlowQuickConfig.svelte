@@ -7,13 +7,16 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
-  import { ws } from '../../../lib/stores/workspace.svelte';
   import { clampInt, presetIcon, presetSummary, shortcutLabel, type QuickConfig } from './flowModel';
   import { roleLabel } from './flowProviders';
-  import { SECURITY_PRESET_ID, setupSummary } from './securityReview';
+  import { SECURITY_PRESET_ID, keptSetup, setupSummary } from './securityReview';
 
   interface Props {
     preset: FlowPreset;
+    /** The workspace the flow starts in (the stage's, scratch included). */
+    workspaceId: string;
+    /** The Security Review set-up is open on this step; null = closed. */
+    setupAt?: number | null;
     quick: QuickConfig;
     /** Starting (worktree, folder check, the flow itself): Launch spins and waits. */
     busy: boolean;
@@ -23,16 +26,22 @@
     onclear: () => void;
     onlaunch: () => void;
   }
-  let { preset, quick = $bindable(), busy, viaShortcut, onpick, onedit, onclear, onlaunch }: Props = $props();
+  let { preset, workspaceId, setupAt = $bindable(null), quick = $bindable(), busy, viaShortcut, onpick, onedit, onclear, onlaunch }: Props = $props();
 
   let optionsOpen = $state(false);
   const SecuritySetup = lazyComponent(() => import('./SecurityReviewSetup.svelte'));
-  let setupOpen = $state(false);
   const security = $derived(preset.id === SECURITY_PRESET_ID);
-  /** The wizard's confirmed set-up: kept on the strip, then launched. */
+  /** The wizard as the person left it (re-read when it closes). */
+  let keptVersion = $state(0);
+  const kept = $derived.by(() => (keptVersion, keptSetup(workspaceId)));
+  function closeSetup(): void {
+    setupAt = null;
+    keptVersion++;
+  }
+  /** The wizard's confirmed set-up: launched now; closing without it starts nothing. */
   function startReview(cfg: SecurityRunConfig): void {
     quick.security = cfg;
-    setupOpen = false;
+    closeSetup();
     onlaunch();
   }
   const c = $derived(preset.config);
@@ -84,19 +93,19 @@
   {#if security}
     <div class="fqc-sec" data-testid="flow-security-setup">
       <Icon name="shield" size={13} />
-      <span class="fqc-sum ellipsis" data-testid="flow-security-summary">{setupSummary(quick.security)}</span>
-      <button type="button" class="btn small" disabled={busy} onclick={() => (setupOpen = true)} data-testid="flow-security-open">
-        {quick.security ? 'Edit set-up' : 'Set up review'}
+      <span class="fqc-sum ellipsis" data-testid="flow-security-summary">{setupSummary(kept?.cfg)}</span>
+      <button type="button" class="btn small" disabled={busy} onclick={() => { quick.security = null; setupAt = kept?.step ?? 0; }} data-testid="flow-security-open">
+        {kept ? 'Edit set-up' : 'Set up review'}
       </button>
     </div>
   {/if}
-  {#if setupOpen && ws.currentId}
+  {#if setupAt !== null}
     <LazyMount
       lazy={SecuritySetup}
       what="security review set-up"
       quiet
-      onerror={() => (setupOpen = false)}
-      props={{ workspaceId: ws.currentId, value: quick.security ?? null, onclose: () => (setupOpen = false), onstart: startReview }}
+      onerror={closeSetup}
+      props={{ workspaceId, startStep: setupAt, onclose: closeSetup, onstart: startReview }}
     />
   {/if}
   {#if optionsOpen}
