@@ -18,6 +18,8 @@
 //! category rule, and a per-tool rule covers it only when the rule carries the
 //! second explicit toggle `allow_irreversible`.
 
+use std::collections::BTreeMap;
+
 use otto_core::Error;
 use otto_state::McpAutoApproveRule;
 use serde_json::Value;
@@ -137,10 +139,13 @@ pub fn audit_reason(rule: &McpAutoApproveRule) -> String {
         _ => format!("tool otto.{}", rule.target),
     };
     format!(
-        "auto-approved by policy '{}' ({}, {}{}) [rule {}]",
+        "auto-approved by policy '{}' ({}, {}{}{}) [rule {}]",
         rule.name,
         scope_label(rule),
         target,
+        narrowed_text(rule.args_match.as_ref())
+            .map(|n| format!(", {n}"))
+            .unwrap_or_default(),
         if rule.allow_irreversible {
             ", irreversible allowed"
         } else {
@@ -207,19 +212,36 @@ pub fn validate_target(
     }
 }
 
-/// The name a rule gets when none is given: `"<target> — <scope>"`.
-pub fn default_name(kind: &str, target: &str, scope: &str) -> String {
+/// `"only when job = team/app and …"` for a rule narrowed by `args_match`.
+pub fn narrowed_text(args_match: Option<&BTreeMap<String, String>>) -> Option<String> {
+    let m = args_match.filter(|m| !m.is_empty())?;
+    let each: Vec<String> = m.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+    Some(format!("only when {}", each.join(" and ")))
+}
+
+/// The name a rule gets when none is given: `"<target> — <scope>"`; a
+/// narrowed rule says what it is narrowed to instead of "everywhere".
+pub fn default_name(
+    kind: &str,
+    target: &str,
+    scope: &str,
+    args_match: Option<&BTreeMap<String, String>>,
+) -> String {
     let what = if kind == TARGET_CATEGORY {
         format!("{target} writes")
     } else {
         format!("otto.{target}")
     };
     let wher = match scope {
-        SCOPE_WORKSPACE => "this workspace",
-        SCOPE_SESSION => "one session",
-        _ => "everywhere",
+        SCOPE_WORKSPACE => Some("this workspace"),
+        SCOPE_SESSION => Some("one session"),
+        _ => None,
     };
-    format!("{what} — {wher}")
+    match (wher, narrowed_text(args_match)) {
+        (Some(w), Some(n)) => format!("{what} — {w}, {n}"),
+        (None, Some(n)) => format!("{what} — {n}"),
+        (w, None) => format!("{what} — {}", w.unwrap_or("everywhere")),
+    }
 }
 
 #[cfg(test)]
@@ -360,6 +382,37 @@ mod tests {
         assert_eq!(
             resolve(&rules[..2], &call("create_pr", "Git")).unwrap().id,
             "g-tool"
+        );
+    }
+
+    /// A rule narrowed by `args_match` never reads "everywhere": its name and
+    /// its audit reason say what it is narrowed to.
+    #[test]
+    fn a_narrowed_rule_names_what_it_is_narrowed_to() {
+        let only: BTreeMap<String, String> = [
+            ("job".to_string(), "team/app".to_string()),
+            ("controller_id".to_string(), "ci".to_string()),
+        ]
+        .into();
+        let name = default_name(TARGET_TOOL, "jenkins_build", SCOPE_GLOBAL, Some(&only));
+        assert_eq!(
+            name,
+            "otto.jenkins_build — only when controller_id = ci and job = team/app"
+        );
+        assert_eq!(
+            default_name(TARGET_TOOL, "jenkins_build", SCOPE_WORKSPACE, Some(&only)),
+            "otto.jenkins_build — this workspace, only when controller_id = ci and job = team/app"
+        );
+        assert_eq!(
+            default_name(TARGET_TOOL, "jenkins_build", SCOPE_GLOBAL, None),
+            "otto.jenkins_build — everywhere"
+        );
+        let mut r = rule("narrow", SCOPE_GLOBAL, TARGET_TOOL, "jenkins_build");
+        r.args_match = Some(only);
+        let reason = audit_reason(&r);
+        assert!(
+            reason.contains("only when controller_id = ci and job = team/app"),
+            "{reason}"
         );
     }
 

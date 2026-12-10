@@ -58,7 +58,8 @@
   function scopeLabel(rule: McpAutoApproveRule): string {
     if (rule.scope === 'workspace') return `Workspace · ${rule.workspace_name ?? rule.workspace_id}`;
     if (rule.scope === 'session') return `Session · ${rule.session_title ?? rule.session_id}`;
-    return 'Everywhere';
+    // A narrowed rule never reads "Everywhere" (its "Only …" chip says where).
+    return rule.args_match && Object.keys(rule.args_match).length ? 'All workspaces' : 'Everywhere';
   }
 
   async function setEnabled(rule: McpAutoApproveRule, enabled: boolean, input: HTMLInputElement): Promise<void> {
