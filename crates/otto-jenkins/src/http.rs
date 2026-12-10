@@ -59,16 +59,20 @@ pub type ApiResult<T> = std::result::Result<T, ApiErr>;
 /// The `Feature::Ci` capability a `/jenkins/*` route template needs
 /// (`p` without `/api/v1`), `None` for any other path. View = read, test
 /// and lint; Edit = every other write under a controller (build, abort,
-/// replay, input); Admin = add / edit / remove controllers.
+/// replay, input); Admin = add / edit / remove controllers. Pins, build
+/// search and the facts fill are View: they write nothing to Jenkins.
 pub fn route_capability(p: &str, get: bool) -> Option<Capability> {
     if let Some(rest) = p.strip_prefix("/jenkins/controllers/{id}/") {
-        return Some(if get || matches!(rest, "test" | "lint") {
+        return Some(if get || matches!(rest, "test" | "lint" | "facts/fill") {
             Capability::View
         } else {
             Capability::Edit
         });
     }
-    if p == "/jenkins/image-digest" {
+    if matches!(
+        p,
+        "/jenkins/image-digest" | "/jenkins/pins" | "/jenkins/search"
+    ) {
         return Some(Capability::View);
     }
     if p == "/jenkins/controllers" || p == "/jenkins/controllers/{id}" {
@@ -101,6 +105,8 @@ pub fn api_router(ctx: Arc<dyn JenkinsCtx>) -> Router {
         .merge(crate::registry::router())
         .merge(crate::replay::router())
         .merge(crate::diagnose::router())
+        .merge(crate::history::router())
+        .merge(crate::pins::router())
         .with_state(ctx)
 }
 
@@ -174,7 +180,7 @@ async fn update_controller(
     let c = controllers::update(ctx.as_ref(), &id, req).await?;
     let mut detail = audit_detail(&c);
     detail["token_changed"] = token_changed.into();
-    audit(ctx.as_ref(), &user, "controller_update", &id, detail).await;
+    audit(ctx.as_ref(), &user, "controller_update", &c.id, detail).await;
     Ok(Json(c))
 }
 
@@ -185,12 +191,12 @@ async fn delete_controller(
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
     let c = controllers::get(&ctx.pool(), &id).await?;
-    controllers::delete(ctx.as_ref(), &id).await?;
+    controllers::delete(ctx.as_ref(), &c.id).await?;
     audit(
         ctx.as_ref(),
         &user,
         "controller_delete",
-        &id,
+        &c.id,
         audit_detail(&c),
     )
     .await;

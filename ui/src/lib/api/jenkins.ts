@@ -69,4 +69,24 @@ export const jenkinsApi = {
   /** The image pinned to its registry's current digest (the JX005 quick fix); `registry`: the
    *  host a docker.withRegistry / registryUrl pulls it from. */
   imageDigest: (image: string, registry?: string) => api.get<import('./types').JenkinsPinnedImage>(`/jenkins/image-digest?${q({ image, registry })}`),
+  /** The person's pins (all controllers, or one); `refresh` on the 15 s status tick. */
+  pins: (controller?: string, refresh = false) =>
+    api.bg.get<import('./types').JenkinsPin[]>(`/jenkins/pins?${q({ controller, refresh: refresh ? 'true' : undefined })}`),
+  pin: (controller: string, job: string) => api.post<import('./types').JenkinsPin>('/jenkins/pins', { controller, job }),
+  unpin: (controller: string, job: string) => api.del<void>(`/jenkins/pins?${q({ controller, job })}`),
+  /** One job's cached builds; `refresh` when the job is opened. */
+  history: (
+    id: string,
+    job: string,
+    o: { offset?: number; limit?: number; result?: import('./types').JenkinsResultFilter; q?: string; refresh?: boolean; stages?: boolean } = {},
+  ) =>
+    api.get<import('./types').JenkinsHistory>(
+      `${ctl(id)}/history?${q({ job, offset: o.offset, limit: o.limit, result: o.result, q: o.q, refresh: o.refresh ? 'true' : undefined, stages: o.stages ? 'true' : undefined })}`,
+    ),
+  /** Builds across jobs from the cache (one controller, or all). */
+  searchBuilds: (query: string, o: { controller?: string; result?: import('./types').JenkinsResultFilter; offset?: number; limit?: number } = {}) =>
+    api.get<import('./types').JenkinsBuildSearch>(`/jenkins/search?${q({ q: query, ...o })}`),
+  startFill: (id: string) => api.post<import('./types').JenkinsFillState>(`${ctl(id)}/facts/fill`, {}),
+  fillState: (id: string) => api.bg.get<import('./types').JenkinsFillState>(`${ctl(id)}/facts/fill`),
+  cancelFill: (id: string) => api.del<import('./types').JenkinsFillState>(`${ctl(id)}/facts/fill`),
 };

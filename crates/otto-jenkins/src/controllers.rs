@@ -36,6 +36,10 @@ pub struct JenkinsController {
     pub color: Option<String>,
     /// Loopback / LAN address allowed.
     pub allow_private: bool,
+    /// The regex build versions are read with; none = the default
+    /// ([`crate::facts::DEFAULT_VERSION_PATTERN`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_pattern: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_by: Option<Id>,
     pub created_at: DateTime<Utc>,
@@ -59,6 +63,8 @@ pub struct CreateControllerReq {
     pub color: Option<String>,
     #[serde(default)]
     pub allow_private: Option<bool>,
+    #[serde(default)]
+    pub version_pattern: Option<String>,
 }
 
 /// `PATCH /jenkins/controllers/{id}`: every field optional; `token` absent
@@ -73,6 +79,8 @@ pub struct PatchControllerReq {
     pub environment: Option<Environment>,
     pub color: Option<String>,
     pub allow_private: Option<bool>,
+    /// `""` = back to the default.
+    pub version_pattern: Option<String>,
 }
 
 fn secret_ref_for(id: &Id) -> String {
@@ -104,6 +112,7 @@ fn from_row(r: &sqlx::sqlite::SqliteRow) -> Result<JenkinsController> {
             .unwrap_or_default(),
         color: r.get("color"),
         allow_private: r.get::<i64, _>("allow_private") != 0,
+        version_pattern: r.get("version_pattern"),
         created_by: r.get("created_by"),
         created_at: ts(&r.get::<String, _>("created_at"))?,
         updated_at: ts(&r.get::<String, _>("updated_at"))?,
@@ -126,7 +135,7 @@ fn check_target(url: &str, allow_private: bool) -> Result<String> {
 
 pub async fn list(pool: &DbPool) -> Result<Vec<JenkinsController>> {
     let rows = sqlx::query(
-        "SELECT id, workspace_id, name, url, username, secret_ref, environment, color, allow_private, created_by, created_at, updated_at \
+        "SELECT id, workspace_id, name, url, username, secret_ref, environment, color, allow_private, version_pattern, created_by, created_at, updated_at \
          FROM jenkins_controllers ORDER BY name COLLATE NOCASE",
     )
         .fetch_all(pool)
@@ -135,17 +144,39 @@ pub async fn list(pool: &DbPool) -> Result<Vec<JenkinsController>> {
     rows.iter().map(from_row).collect()
 }
 
+/// A controller by its id or, failing that, its name (case-insensitive) —
+/// agents and links may name it ("ops"). A name two controllers share is
+/// refused with their ids.
 pub async fn get(pool: &DbPool, id: &Id) -> Result<JenkinsController> {
-    let row = sqlx::query(
-        "SELECT id, workspace_id, name, url, username, secret_ref, environment, color, allow_private, created_by, created_at, updated_at \
-         FROM jenkins_controllers WHERE id = ?",
+    let rows = sqlx::query(
+        "SELECT id, workspace_id, name, url, username, secret_ref, environment, color, allow_private, version_pattern, created_by, created_at, updated_at \
+         FROM jenkins_controllers WHERE id = ?1 OR name = ?1 COLLATE NOCASE ORDER BY id = ?1 DESC",
     )
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_all(pool)
         .await
-        .map_err(dberr("get jenkins controller"))?
-        .ok_or_else(|| Error::NotFound("Jenkins controller".into()))?;
-    from_row(&row)
+        .map_err(dberr("get jenkins controller"))?;
+    match rows.as_slice() {
+        [] => Err(Error::NotFound("Jenkins controller".into())),
+        [one, ..] if rows.len() == 1 || one.get::<String, _>("id") == *id => from_row(one),
+        many => {
+            let ids: Vec<String> = many.iter().map(|r| r.get("id")).collect();
+            Err(Error::Invalid(format!(
+                "{} controllers are named {id:?} ({}): use its id.",
+                ids.len(),
+                ids.join(", ")
+            )))
+        }
+    }
+}
+
+/// A version pattern as it is stored: none for blank, else it must compile.
+fn version_pattern(p: Option<String>) -> Result<Option<String>> {
+    let p = clean(p);
+    if let Some(p) = &p {
+        crate::facts::VersionPattern::new(Some(p))?;
+    }
+    Ok(p)
 }
 
 /// Add a controller: validate, store the token in the Keychain, insert.
@@ -160,13 +191,14 @@ pub async fn create(
     let workspace_id = clean(req.workspace_id);
     let allow_private = req.allow_private.unwrap_or(false);
     let url = check_target(&req.url, allow_private)?;
+    let pattern = version_pattern(req.version_pattern)?;
     let id = new_id();
     let sref = secret_ref_for(&id);
     otto_core::secrets::put_async(ctx.secrets(), &sref, &token).await?;
     let now = fmt(Utc::now());
     let inserted = sqlx::query(
         "INSERT INTO jenkins_controllers (id, workspace_id, name, url, username, secret_ref, environment, color, \
-         allow_private, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+         allow_private, version_pattern, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&id)
     .bind(&workspace_id)
@@ -177,6 +209,7 @@ pub async fn create(
     .bind(req.environment.unwrap_or_default().as_str())
     .bind(clean(req.color))
     .bind(allow_private as i64)
+    .bind(&pattern)
     .bind(actor)
     .bind(&now)
     .bind(&now)
@@ -198,6 +231,11 @@ pub async fn update(
     req: PatchControllerReq,
 ) -> Result<JenkinsController> {
     let cur = get(&ctx.pool(), id).await?;
+    let id = &cur.id;
+    let pattern = match req.version_pattern {
+        Some(p) => version_pattern(Some(p))?,
+        None => cur.version_pattern.clone(),
+    };
     let name = match req.name {
         Some(n) => required("name", &n)?,
         None => cur.name.clone(),
@@ -234,7 +272,7 @@ pub async fn update(
     }
     sqlx::query(
         "UPDATE jenkins_controllers SET workspace_id = ?, name = ?, url = ?, username = ?, secret_ref = ?, \
-         environment = ?, color = ?, allow_private = ?, updated_at = ? WHERE id = ?",
+         environment = ?, color = ?, allow_private = ?, version_pattern = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&workspace_id)
     .bind(&name)
@@ -244,11 +282,15 @@ pub async fn update(
     .bind(req.environment.unwrap_or(cur.environment).as_str())
     .bind(&color)
     .bind(allow_private as i64)
+    .bind(&pattern)
     .bind(fmt(Utc::now()))
     .bind(id)
     .execute(&ctx.pool())
     .await
     .map_err(dberr("update jenkins controller"))?;
+    if pattern != cur.version_pattern {
+        crate::facts::reread_versions(&ctx.pool(), id, pattern.as_deref()).await?;
+    }
     forget_controller_caches(id, &cur.url);
     forget_controller_caches(id, &url);
     get(&ctx.pool(), id).await
@@ -264,6 +306,7 @@ fn origin(url: &str) -> Option<reqwest::Url> {
 /// Remove a controller and its Keychain item.
 pub async fn delete(ctx: &dyn JenkinsCtx, id: &Id) -> Result<()> {
     let cur = get(&ctx.pool(), id).await?;
+    let id = &cur.id;
     if let Some(sref) = &cur.secret_ref {
         otto_core::secrets::delete_async(ctx.secrets(), sref).await?;
     }
@@ -695,6 +738,7 @@ mod tests {
             environment: Environment::Prod,
             color: None,
             allow_private: false,
+            version_pattern: None,
             created_by: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),

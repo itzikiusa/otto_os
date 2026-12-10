@@ -447,6 +447,7 @@ async fn steps_route(
     Path(id): Path<Id>,
     Query(q): Query<StepsQ>,
 ) -> ApiResult<Json<StepsResp>> {
+    let id = controllers::get(&ctx.pool(), &id).await?.id;
     let (meta, root) = catalog::ensure_for(ctx.as_ref(), &id, false).await?;
     // Never the bundled baseline: it is not what this controller has.
     if let (true, Some(e)) = (meta.source != "controller", meta.error) {
