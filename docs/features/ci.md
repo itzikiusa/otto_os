@@ -1,4 +1,4 @@
-# CI
+# CI/CD
 
 Providers: Jenkins (the only one today; the page shell and the provider
 registry are `ui/src/modules/ci/CiPage.svelte` and `providers.ts`).
@@ -7,25 +7,41 @@ Design: `jenkins-devops.md` (§4 layer 1 for this page's authoring section).
 Controllers and the console are described in `docs/contracts/api.md`
 "Jenkins console".
 
-## The CI page
+## The CI/CD page
 
-Sidebar → Infrastructure → **CI** (route `#/ci`; the 0.7.1-rc.1 route
+Sidebar → Infrastructure → **CI/CD** (route `#/ci`; the 0.7.1-rc.1 route
 `#/jenkins` still lands here; feature `ci`, which reads an rc.1 grant
 stored as `jenkins`). With no connection the page says **No CI connection
 yet** and offers **Add connection** (Admin): its form shows **Provider
-Jenkins**, then the controller's fields. With one it opens on
-the controller's **most recent failed or running build** (else the job you
-had open, else the newest build).
+Jenkins**, then the controller's fields. With one it opens **where you left
+it** (job, build, stage, tab, filter, folded groups, scrolls — see "Kept
+state"); with no saved place, on the first job in **Waiting for input**, else
+the first **Pinned** job, else the job you had open, else the newest build.
+The jobs pane's ⋯ has **Open on the latest failed or running build**, the
+0.7 landing, as a setting (per device): with it on, a reload opens there
+instead of on the kept build.
 
-- **Header.** The page title **CI**, then the connection (a switcher menu
+- **Header.** The page title **CI/CD**, then the connection (a switcher menu
   when there are several, each with its provider, "Jenkins · prod", and
   **Add connection…**), its environment
   badge (prod has the red line under the header), and one primary action,
   **Build** (**Build…** when the job has parameters). ⋯ holds Abort (a running
   build), Rebuild (Pipeline jobs), Scan repository now (a branch of a
-  multibranch project; also on the multibranch row's menu), Open in Jenkins,
-  Copy link and Connections….
-- **Jobs pane.** Folders, multibranch projects and their branches as a tree
+  multibranch project; also on the multibranch row's menu), Pin / Unpin,
+  Open in Jenkins, Copy link and Connections….
+- **Jobs pane.** A filter, then groups that fold (and stay folded):
+  **Waiting for input** (builds paused on an input step), **Pinned** (yours,
+  across every connection — another connection's pin says where and opens
+  there), **Recent** (the last 8 builds you opened in this window, pinned
+  jobs left out) and **All jobs**. Empty groups are left out; while the
+  filter has text every group is open and shows only its matches. Filtering
+  is local (no request). Each job row has a pin toggle; pins are stored by
+  the daemon (`GET/POST/DELETE /jenkins/pins`). **Tab** in a filter with
+  text, or ⌘K **Find builds…**, opens **Find builds**: one search across
+  builds Otto has read (version, branch, commit, parameter value, person),
+  on this connection or all of them (Tab switches); **Search all jobs…**
+  reads the rest with a visible, stoppable progress line. Its query and
+  scope are kept. **All jobs** holds folders, multibranch projects and their branches as a tree
   (two levels at once, deeper levels on expand and kept when the tree is
   read again), each job with its last build's status word (a branch job by
   its real name, `feature/x`, also in the filter and the prod typed
@@ -33,15 +49,25 @@ had open, else the newest build).
   **Queue n · Agents x/y online**. The strip opens a popover with what waits
   and why ("Waiting for next available executor on ‘linux’") and every agent
   with its executors, labels and offline reason.
-- **Build page.** Status, a build picker (the newest 30), duration (and the
-  estimate while running), causes ("Rebuilt #4"), branch and commit, the
-  parameters (a password shows as "set"; a value that looks like a secret
-  is redacted, like failed-test text and commit messages — the same for
-  `otto.jenkins_get_build`). Below: the stage graph (Pipeline Graph View,
+- **Build page.** One facts row: status, the build picker, the version
+  (the build's version, else its display name), duration (and the estimate
+  while running), who started it, branch and commit, and the parameters
+  behind one chip (a password shows as "set"; a value that looks like a
+  secret is redacted, like failed-test text and commit messages — the same
+  for `otto.jenkins_get_build`). The picker lists the last 15 builds with
+  result, version, who, when and duration, a **Failed / Succeeded** filter
+  and **Open full history**. Then a state banner (an input step waiting), the stage graph (Pipeline Graph View,
   nested stages — a matrix cell's — at any depth, the selected one scrolled
   into view, a fading edge where it continues; Stage View's flat list as a
   fallback; a one-line notice with neither), then
-  **Log · Tests · Artefacts · Changes**. A stage graph or test report Jenkins
+  **Log · Tests · Artefacts · Changes · Environments · History** (Environments
+  only when the job has a linked repository; a tab is one entry in
+  `ui/src/modules/ci/jenkins/buildTabs.ts`). **History** is the job's
+  builds from the daemon's cache (`GET …/history`): a summary (success
+  rate, median duration, the stage that fails most, a duration sparkline),
+  a search (version, branch, commit, person), **All / Succeeded / Failed /
+  Running / Aborted**, and one row per build with a tick per stage, so where
+  each build stopped shows at a glance; **Load older builds** pages on. A stage graph or test report Jenkins
   fails to answer shows its own one-line error; the rest of the page stays.
   Artefacts download whatever their size (streamed through the daemon). The log is the
   **whole log** or **this stage** (named with its parent, "OS=linux ›
@@ -66,8 +92,19 @@ had open, else the newest build).
   Jenkins**. A long log opens at its last 1 MiB ("Earlier lines are not kept
   here"), so a log of any size opens without reading it whole. A running build's header and stages are re-read every 3 s (5 s
   hidden); the strip every 15 s while visible.
-- **Phone and tablet.** The job list is the page on a phone; a job pushes its
-  build with "‹ Jobs". The stage graph scrolls sideways.
+- **Kept state.** Per connection and per window, in memory and on disk
+  (entries older than 30 days are dropped; sign-out clears them): the job,
+  build, stage and tab, the filter, folded groups and open folders, the
+  jobs list's scroll, Recent, History's search/filter/scroll/selected row,
+  the Tests/Artefacts/Changes scroll, Find builds' query, and on a phone
+  which level was shown. Returning to the page paints the kept build from
+  memory with no request first, then refreshes once after the frame. A kept
+  build Jenkins no longer has opens the job's newest, with a one-line note.
+- **Phone and tablet.** The job list is the page on a phone (60 px, two-line
+  rows); a job pushes its build with "‹ Jobs", and back returns to the same
+  scroll with the same groups open. The build's facts fold to status, build
+  and version (ⓘ shows the rest); the stage graph and the tabs scroll
+  sideways; History's rows stack.
 
 Live check: `ui/e2e/desktop-jenkins-console.spec.ts` against the sandbox
 (`dev/jenkins-sandbox`), which it skips without.
