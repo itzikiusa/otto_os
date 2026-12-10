@@ -888,6 +888,7 @@ pub fn module_routers(ctx: &ServerCtx) -> (Vec<Router>, Vec<Router>) {
         otto_containers::api_router(shared.clone()),
         otto_jenkins::api_router(shared.clone()),
         otto_argocd::api_router(shared.clone()),
+        otto_gha::api_router(shared.clone()),
         otto_dbviewer::api_router(shared.clone()),
         otto_brokers::api_router(shared.clone()),
         otto_mcp::api_router(shared.clone()),

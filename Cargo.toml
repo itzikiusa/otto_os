@@ -55,6 +55,7 @@ members = [
     "crates/otto-media",
     "crates/otto-jenkins",
     "crates/otto-argocd",
+    "crates/otto-gha",
     "crates/otto-storage",
 ]
 # Custom plugins are out-of-process sidecars installed at RUNTIME under
@@ -123,6 +124,7 @@ otto-simulators = { path = "crates/otto-simulators" }
 otto-media = { path = "crates/otto-media" }
 otto-jenkins = { path = "crates/otto-jenkins" }
 otto-argocd = { path = "crates/otto-argocd" }
+otto-gha = { path = "crates/otto-gha" }
 otto-storage = { path = "crates/otto-storage" }
 
 # Tree-sitter repo map (otto-context). A coherent grammar set pinned to one

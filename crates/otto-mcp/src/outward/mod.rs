@@ -18,6 +18,7 @@ pub mod argocd;
 pub mod catalog;
 pub mod exec;
 pub mod flows;
+pub mod gha;
 pub mod goals;
 pub mod jenkins;
 pub mod jsonrpc;

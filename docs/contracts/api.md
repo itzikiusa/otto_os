@@ -6726,6 +6726,128 @@ The structured log view (design `otto-ci-redesign` §4, §11; `crates/otto-jenki
 | GET | /jenkins/log-cache | ci:View | — | `JenkinsLogCacheUsage { bytes, builds, cap_bytes }` — the log cache's size on disk (Settings → Storage). Rust: `otto_jenkins::joblog::cache::usage(root)` |
 | DELETE | /jenkins/log-cache | ci:Admin | — | `JenkinsLogCacheCleared { removed_bytes, removed_builds }` — removes every cached log and outline (logs are read again from Jenkins when opened). Rust: `otto_jenkins::joblog::cache::clear(root)` |
 
+## GitHub Actions (`/gha/*`)
+
+GitHub Actions as the CI/CD page's third provider, next to Jenkins and Argo CD
+(`crates/otto-gha`; design `otto-ci-redesign` §3–§7, §10, §13). github.com only
+(`https://api.github.com`), as otto-git. A **connection** is one of the
+caller's own GitHub accounts from Settings ▸ Git accounts (`GET /git/accounts`,
+provider `github` without `api_base_url`; the token stays in the Keychain under
+the account's `token_ref` and is never returned) plus the repositories to show
+(`owner/name`; pick them from `GET /git/accounts/{id}/remote-repos`).
+Connections and pins are **per person**: a person sees and uses only their own
+(another person's connection id is 404), because a git account's token may be
+used only by its owner. Every GitHub request runs under otto-netguard (public
+addresses only, same-origin redirects except the log / artefact download, which
+follows GitHub's one redirect to its storage host WITHOUT the token), sends
+`Authorization: Bearer`, `Accept: application/vnd.github+json`,
+`X-GitHub-Api-Version: 2022-11-28`, and revalidates every GET with its
+`ETag` (`If-None-Match`; a `304` costs no rate limit), so an idle page costs
+nothing. Auth is the `ci` feature: View = reads and pins, Edit = the actions and
+connection writes (a person only: an agent session's credential is 403 on
+connection writes and on every action that sends something), Admin = clearing
+the log cache. Writes are audited: `gha.connection_create` / `_update` /
+`_delete`, `gha.dispatch`, `gha.rerun`, `gha.rerun_failed`, `gha.rerun_job`,
+`gha.cancel`, `gha.review` (connection, repo, run / workflow, every value sent).
+
+Upstream errors keep the Jenkins / Argo CD shape: `400` refused before
+sending, `404` the repository / run / job does not exist or the token cannot
+see it, `409` GitHub refused the state (a run that already finished, a
+deployment no longer waiting), `502` everything else with the next step in
+`message` (GitHub's 401 → "the token of git account X was not accepted: replace
+it in Settings ▸ Git accounts"; 403 → the token lacks the `actions` /
+`repo` / `workflow` permission, named; an exhausted rate limit → "GitHub's rate
+limit for this account is used up until HH:MM"). Every read that asked GitHub
+carries `rate?: GhaRate { remaining, limit, reset_at, low }` (`low` = under
+10 % or under 100 left: the page shows it).
+
+**Run statuses** are GitHub's: `status` ∈ `queued | in_progress | completed |
+waiting | requested | pending`, `conclusion` ∈ `success | failure | cancelled |
+skipped | neutral | timed_out | action_required | stale | startup_failure`
+(absent while running). `waiting` = a job waits for a protected environment's
+review (the pane's "Waiting for approval" group).
+
+| Method & path | Auth | Request | Response |
+|---|---|---|---|
+| GET /gha/connections | ci:View | — | `GhaConnection[]` (the caller's, name-sorted) — `{ id, name, account_id, account_label, account_login, repos: string[], prod_pattern, created_at, updated_at, account_missing? }`. `prod_pattern` (default `"prod"`): comma-separated words, case-insensitive; an environment whose name contains one is a production environment. `account_missing` = the git account was removed: Add it again or delete the connection |
+| POST /gha/connections | ci:Edit, a person | `CreateGhaConnectionReq { account_id, name?, repos: string[], prod_pattern? }` | 201 `GhaConnection` — 400: not the caller's account, not a github.com account, an empty or malformed repo (`owner/name`), more than 50 repos; `name` defaults to the account's label |
+| GET /gha/connections/{id} | ci:View | — | `GhaConnection` |
+| PATCH /gha/connections/{id} | ci:Edit, a person | partial `{ name?, repos?, prod_pattern?, account_id? }` | `GhaConnection` |
+| DELETE /gha/connections/{id} | ci:Edit, a person | — | 204 — also its pins (the git account and its token are untouched) |
+| GET /gha/connections/{id}/status | ci:View | — | `GhaStatus { repos: [{ repo, waiting: GhaRunSummary[], running: GhaRunSummary[], recent: GhaRunSummary[], error? }], rate? }` — the left pane's groups: ONE conditional request per repository (`GET /repos/{o}/{r}/actions/runs?per_page=30`, ETag), all repos in parallel; `recent` = the newest 10 finished runs. A repo that fails keeps its `error` and the rest stand. The page asks while visible (15 s); an unchanged repo costs no rate limit |
+| GET /gha/connections/{id}/workflows?repo= | ci:View | — | `GhaWorkflow[]` (name-sorted) — `{ id, name, path, state, html_url, dispatchable? }` from `GET /repos/{o}/{r}/actions/workflows` (`state`: `active`, `disabled_manually`, …; `dispatchable` is known only after `dispatch-form`) |
+| GET /gha/connections/{id}/runs?repo=&workflow_id=&branch=&actor=&event=&status=&page=&per_page= | ci:View | — | `GhaRunPage { runs: GhaRunSummary[], total, page, next_page? }` — newest first (`per_page` 1–100, default 30). `GhaRunSummary { id, repo, workflow_id, name, display_title, run_number, run_attempt, event, status, conclusion?, head_branch?, head_sha, actor?: { login, avatar_url? }, created_at, run_started_at?, updated_at, duration_ms?, html_url }` — `duration_ms` = `updated_at − run_started_at` once completed |
+| GET /gha/connections/{id}/run?repo=&run_id=&attempt= | ci:View | — | `GhaRunView { run: GhaRun, jobs: GhaJob[], pending: GhaPendingDeployment[], graph: GhaGraph, rate? }` — the run page in ONE call (the run, its jobs and steps for `attempt` (default the latest), its pending deployments when `waiting`, and the jobs graph). `GhaRun` = `GhaRunSummary` + `{ path, attempts (= the latest `run_attempt`), triggering_actor?, head_commit?: { id, message, author?, timestamp? }, pull_requests: number[], workflow_html_url? }`. `GhaJob { id, name, status, conclusion?, started_at?, completed_at?, duration_ms?, runner_name?, labels: string[], html_url, run_attempt, steps: GhaStep[], log: "available" \| "pending", node? }` — `log: "pending"` = the job has not finished: GitHub serves a job's log only once it has (its steps, statuses and timings are live meanwhile); `node` = the graph node key it belongs to. `GhaStep { number, name, status, conclusion?, started_at?, completed_at?, duration_ms? }`. `GhaPendingDeployment { environment: { id, name, html_url? }, wait_timer, wait_timer_started_at?, current_user_can_approve, reviewers: [{ type: "User"\|"Team", name }], production }`. `GhaGraph { source: "workflow_file"\|"jobs", nodes: [{ key, name, needs: string[], jobs: number[], status, conclusion?, matrix, uses? }], error? }` — the DAG from the workflow file's `needs` at the run's `head_sha` (`GET /repos/{o}/{r}/contents/{path}?ref=`, cached per sha); a matrix's instances are one node (`matrix: true`, `jobs` = their ids), a reusable workflow's jobs (`caller / called`) group under the caller (`uses` = what it calls; its inner `needs` are not drawn). A node's `status` / `conclusion` fold its jobs' (any failed → failure, any running → in_progress). An unreadable file (or one without `jobs`): `source: "jobs"` (every job a node, no edges) with the reason in `error`; a job that matches no job of the file stays `source: "workflow_file"`, becomes a node of its own (key = its id, no edges) and `error` says how many did. While a run is in progress the page asks again every 5 s while visible (ETag) |
+| GET /gha/connections/{id}/run/annotations?repo=&run_id=&attempt= | ci:View | — | `{ annotations: [{ job_id, job_name, level: "notice"\|"warning"\|"failure", title?, message, path, start_line, end_line, raw_details? }], truncated }` — each job's check-run annotations (`GET /repos/{o}/{r}/check-runs/{job_id}/annotations`, ≤ 50 per job; failures first). Messages redacted (`redact_data_text`) |
+| GET /gha/connections/{id}/run/artifacts?repo=&run_id= | ci:View | — | `{ artifacts: [{ id, name, size_in_bytes, expired, created_at?, expires_at?, digest? }] }` |
+| GET /gha/connections/{id}/artifact?repo=&artifact_id= | ci:View | — | the artefact's zip, streamed (`application/zip`, `Content-Disposition: attachment; filename="<name>.zip"`) — GitHub's redirect followed without the token; 409 when it expired |
+| POST /gha/connections/{id}/artifact/save?repo=&artifact_id= | ci:Edit, a person | — | Save to Downloads, as `…/jenkins/…/artifact/save`: `{ path, bytes }` |
+| GET /gha/connections/{id}/run/changes?repo=&run_id= | ci:View | — | `{ head_sha, base_sha?, commits: [{ sha, message, author?, date?, html_url }], truncated, compare_url? }` — the commits since the previous run of the same workflow on the same branch (`compare/{base}...{head}`, ≤ 50, newest first); without one, the head commit alone |
+| GET /gha/connections/{id}/history?repo=&workflow_id=&branch=&actor=&event=&status=&q=&limit= | ci:View | — | `GhaHistory { runs: GhaRunSummary[], total, scanned, success_rate?, median_duration_ms?, most_failing_job?: { name, failures, of }, branches: string[], actors: string[], events: string[] }` — the workflow's newest `limit` runs (default 100, ≤ 300; pages of 100, ETag) filtered by status (`success\|failure\|cancelled\|running`), branch, actor, event and `q` (substring of title, branch, actor, sha or run number). `success_rate` over the finished runs that matched; `most_failing_job` from the jobs of the newest 10 failed runs (`of` = failed runs read). `branches` / `actors` / `events` = the values seen (for the filter menus) |
+| GET /gha/connections/{id}/dispatch-form?repo=&workflow_id=&ref= | ci:View | — | `GhaDispatchForm { workflow_id, name, path, ref, default_branch, dispatchable, inputs: [{ name, type: "string"\|"choice"\|"boolean"\|"number"\|"environment", description?, required, default?, options? }], environments: string[], error? }` — the workflow file at `ref` (default: the repository's default branch): `dispatchable` = it declares `on: workflow_dispatch`; `inputs` its declared inputs in order (`options` for a choice); `environments` the repository's environments (for an `environment` input) |
+| GET /gha/connections/{id}/pins | ci:View | — | `GhaPin[]` — `{ repo, workflow_id }`, the caller's pinned workflows on this connection |
+| PUT /gha/connections/{id}/pins | ci:View | `{ repo, workflow_id, pinned: boolean }` | `GhaPin[]` (the whole list after the change) |
+| POST /gha/connections/{id}/action | ci:Edit | `GhaActionReq { action: "dispatch"\|"rerun"\|"rerun_failed"\|"rerun_job"\|"cancel"\|"review", repo, run_id?, job_id?, workflow_id?, ref?, inputs?: { [name]: string\|boolean\|number }, debug?: boolean, state?: "approved"\|"rejected", environment_ids?: number[], comment?, confirm_name, dry_run? }` | `GhaActionResult { action, repo, sent, production, message, run_id?, workflow_id?, environments?: string[], plan: { method, path, body? } }` — one route for every action. **dispatch** (`workflow_id`, `ref` default the default branch, `inputs`): every input is checked against the workflow file at `ref` (400: not declared, a choice it does not offer, a non-boolean for a boolean, a missing required input) → `POST /repos/{o}/{r}/actions/workflows/{workflow_id}/dispatches { ref, inputs }` (values sent as strings); `run_id` when GitHub returned the run's details. **rerun** / **rerun_failed** (`run_id`) → `POST …/runs/{run_id}/rerun` / `rerun-failed-jobs`; **rerun_job** (`job_id`) → `POST …/actions/jobs/{job_id}/rerun`; each with `{ enable_debug_logging: debug }` (default false). **cancel** (`run_id`) → `POST …/runs/{run_id}/cancel` (409 when it already finished). **review** (`run_id`, `state`, `comment`, `environment_ids` default every pending one the token can approve) → `POST …/runs/{run_id}/pending_deployments { environment_ids, state, comment }` (409 when nothing waits any more). `confirm_name` must be the workflow's name (the run's `name`; for dispatch the workflow's) — the UI sends it after its confirmation; when `production` the person types it. `production` = an environment reviewed, or an `environment` input dispatched, whose name contains a word of `prod_pattern`. `dry_run: true` sends nothing and answers the checked `plan` (`sent: false`); allowed for an agent credential. Otherwise an agent session's credential is **403** (an agent acts only through `otto.gha_action`, replayed as the person once approved) |
+
+### GitHub Actions log engine (`/gha/connections/{id}/log/*`)
+
+The SAME structured log view as the Jenkins log engine — the routes, query
+names and response types are those of "Jenkins log engine" above
+(`JenkinsLog*` in `ui/src/lib/api/types/jenkinsLog.ts`), under the base
+`/gha/connections/{id}/log` with **`job` = the repository (`owner/name`) and
+`number` = the job id**: `outline`, `blocks`, `block`, `lines`, `search`,
+`filter`, `download`, `download/save` (ci:Edit, a person), `agent-outline`
+(behind `otto.gha_run_outline`); and `GET` / `DELETE /gha/log-cache` (ci:View /
+ci:Admin). The UI's log model works unchanged with this base path.
+
+| Method | Path | Capability | Body | Response |
+|---|---|---|---|---|
+| GET | /gha/connections/{id}/log/outline?job=&number= | ci:View | — | `GhaLogOutline` (`JenkinsLogOutline` + `log_pending?: true`) |
+| GET | /gha/connections/{id}/log/blocks?job=&number=&stage=&offset=&limit= | ci:View | — | as Jenkins' `log/blocks` |
+| GET | /gha/connections/{id}/log/block?job=&number=&block= | ci:View | — | as Jenkins' `log/block` |
+| GET | /gha/connections/{id}/log/lines?job=&number=&from=&count= | ci:View | — | as Jenkins' `log/lines` |
+| GET | /gha/connections/{id}/log/search?job=&number=&q= | ci:View | — | as Jenkins' `log/search` |
+| GET | /gha/connections/{id}/log/filter?job=&number= | ci:View | — | as Jenkins' `log/filter` |
+| GET | /gha/connections/{id}/log/download?job=&number= | ci:View | — | the cached log as text |
+| POST | /gha/connections/{id}/log/download/save?job=&number= | ci:Edit (a person) | — | as Jenkins' `log/download/save` |
+| GET | /gha/connections/{id}/log/agent-outline?job=&number=&block= | ci:View | — | as Jenkins' `log/agent-outline` |
+| GET | /gha/log-cache | ci:View | — | as `GET /jenkins/log-cache` (the GitHub cache) |
+| DELETE | /gha/log-cache | ci:Admin | — | as `DELETE /jenkins/log-cache` |
+
+GitHub releases a job's log (`GET /repos/{o}/{r}/actions/jobs/{job_id}/logs`, a
+redirect to a plain-text file) **when the job ends**: for a running job, and for
+about a second after it ended, the redirect's file answers 404 `BlobNotFound`.
+For a job that is still queued or running, `outline` answers `{ …, lines: 0,
+more: true, complete: false, log_pending: true, stages: [stage 0] }` without
+asking GitHub; for a finished job whose file is not there yet it answers the
+same (a state, not an error; nothing is cached). Each finished job's log is
+readable as soon as THAT job ends, while the run still runs. The page follows a
+run at job granularity: it polls `…/run` while visible (steps tick live), asks
+`outline` again for a job whose `log` became `available` (and once more
+after a `log_pending` answer), and says in one line "GitHub releases a job's
+log when the job ends". A finished job's log is downloaded once into
+`<data_dir>/gha-logs/<connection>/<fnv64(repo)>-<job_id>.log` (the same disk
+cache as Jenkins: 1 GiB cap, oldest first; Settings ▸ Storage's build-log
+category counts it) and answered from disk from then on (`complete: true` after
+the first call; a re-run job has a new job id).
+
+How a GitHub log maps onto the outline: stage 0 is the job; **each step is a
+stage** (`kind: "stage"`, its name and status from the jobs API; a step's lines
+are found by its `##[group]Run …` header and its start/end times against each
+line's timestamp); inside a step, `##[group]`…`##[endgroup]` is a `group` block
+(its title the group's), the step's own output after the `Run` group is a
+`shell` block (title the command), `##[error]` / `##[warning]` lines (and the error /
+warning shapes the Jenkins engine knows) are error / warning lines (the
+filter's `errors` / `warnings`, `first_error`, the counts); every marker
+(`##[group]`, `##[endgroup]`, `##[error]`, `##[notice]`, `[command]`, …) stays
+in the line's text, so Find, Raw and Download show the log as GitHub wrote it
+and the page renders the markers; the `2026-01-02T03:04:05.1234567Z ` prefix
+becomes `ts` (as Jenkins' timestamper prefix does); ANSI colour is kept. The
+body detectors (HTTP, JSON, Docker, tests, stack traces, cargo / npm / go
+output, …) run on the content exactly as for Jenkins. `result` is the job's
+conclusion in Jenkins' words (`SUCCESS`, `FAILURE`, `ABORTED` for cancelled,
+`NOT_BUILT` for skipped).
+
 ## Resource access (connections, MCP, AWS, Kubernetes)
 
 Feature grants decide page availability. Enforced resource policies separately decide which resources/children are visible and which operations are allowed. Workspace membership, token scope, native credentials and approval requirements remain independent ceilings. Root bypasses resource rules; disabled identities do not. Ordinary feature administrators do not bypass enforced rules.

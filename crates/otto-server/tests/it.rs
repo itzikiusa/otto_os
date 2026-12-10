@@ -38,6 +38,8 @@ mod email_sender_storage;
 mod flows_api_check;
 #[path = "foundation_integrity.rs"]
 mod foundation_integrity;
+#[path = "gha_governed.rs"]
+mod gha_governed;
 #[path = "git_spawn_guard.rs"]
 mod git_spawn_guard;
 #[path = "grants_api.rs"]
