@@ -1,0 +1,510 @@
+<script module lang="ts">
+  import type { GhaPin, GhaRunPage, GhaRunView, GhaStatusResp } from '../../../lib/api/types';
+  import type { WorkflowsState } from './ghaModel';
+  // Page memory per connection (DESIGN §11 "Return to the CI page"): the
+  // pane's data, the open workflow's runs and the last run read, so a return
+  // paints at once and refreshes after.
+  interface Mem {
+    status?: GhaStatusResp;
+    pins?: GhaPin[];
+    workflows: Map<string, WorkflowsState>;
+    runs?: { wf: string; page: GhaRunPage };
+    view?: { key: string; view: GhaRunView };
+  }
+  const memory = new Map<string, Mem>();
+  function memFor(id: string): Mem {
+    let m = memory.get(id);
+    if (!m) memory.set(id, (m = { workflows: new Map() }));
+    return m;
+  }
+</script>
+
+<script lang="ts">
+  // The CI/CD page's GitHub Actions provider console (../providers.ts; the
+  // page shell CiPage owns which connection is selected and its switcher):
+  // the pane (GhaPane — Waiting for approval, Pinned, Recent, All) and the run
+  // page (GhaRunPage). The header's one primary follows the run: Review
+  // approval… while a deployment waits, else Run workflow…; the rest in ⋯.
+  // Reads repeat only while the page is visible: the pane every 15 s, an
+  // in-progress run every 5 s (both ETag-revalidated by the daemon, so an
+  // unchanged answer costs no rate limit); a finished run is not polled.
+  // Kept state per connection and window (ghaViewState.ts). Nothing starts
+  // on its own: every action is the person's, confirmed first.
+  import { untrack, type Snippet } from 'svelte';
+  import PageHeader from '../../../lib/components/PageHeader.svelte';
+  import PageBody from '../../../lib/components/PageBody.svelte';
+  import EmptyState from '../../../lib/components/EmptyState.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
+  import ListDetail from '../../../lib/components/side/ListDetail.svelte';
+  import type { MenuItem } from '../../../lib/contextmenu.svelte';
+  import { auth } from '../../../lib/stores/auth.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
+  import { loadErrorText } from '../../../lib/loadError';
+  import { copyWithToast } from '../../../lib/clipboard';
+  import { openExternal } from '../../../lib/external';
+  import { toastError } from '../../../lib/toastError';
+  import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import { ghaApi } from '../../../lib/api/gha';
+  import type { GhaActionResult, GhaConnection } from '../../../lib/api/types';
+  import { isLive, landing, landingJob, paneRows, runUrl, wfKey, type PaneRow } from './ghaModel';
+  import { runCancel, runRerun } from './ghaActions';
+  import { getGhaViewState, NO_HISTORY_FILTER, selectGha, setGhaViewState, type GhaHistoryFilter, type GhaSel, type GhaTab, type GhaViewState } from './ghaViewState';
+  import GhaPane from './GhaPane.svelte';
+  import GhaRunPage from './GhaRunPage.svelte';
+
+  const Dispatch = lazyComponent(() => import('./GhaDispatchModal.svelte'));
+  const Review = lazyComponent(() => import('./GhaReviewDialog.svelte'));
+
+  interface Props {
+    connections: GhaConnection[];
+    selected: string;
+    onselect: (id: string) => void;
+    onmanage: () => void;
+    switcher?: Snippet;
+    /** Every CI connection to switch to (CiPage): the phone's ⋯ "Connection" submenu. */
+    switchItems?: () => MenuItem[];
+  }
+  let { connections, selected, onmanage, switcher, switchItems }: Props = $props();
+
+  const conn = $derived(connections.find((c) => c.id === selected) ?? connections[0]);
+  const connId = $derived(conn.id);
+  const canEdit = $derived(auth.can('ci', 'edit'));
+
+  let status = $state.raw<GhaStatusResp | null>(null);
+  let statusError = $state('');
+  let pins = $state.raw<GhaPin[] | null>(null);
+  let workflows = $state.raw<Map<string, WorkflowsState>>(new Map());
+  // Kept view (ghaViewState), mirrored here for rendering.
+  let sel = $state.raw<GhaSel | null>(null);
+  let tab = $state<GhaTab>('log');
+  let q = $state('');
+  let folded = $state.raw<string[]>([]);
+  let openRepos = $state.raw<string[]>([]);
+  let openNodes = $state.raw<string[]>([]);
+  let history = $state.raw<GhaHistoryFilter>({ ...NO_HISTORY_FILTER });
+  let listScroll = $state(0);
+  let tabScroll = $state.raw<GhaViewState['tabScroll']>({});
+  let recent = $state.raw<GhaViewState['recent']>([]);
+  let phoneRun = $state(false);
+
+  let runs = $state.raw<GhaRunPage | null>(null);
+  let runsError = $state('');
+  let view = $state.raw<GhaRunView | null>(null);
+  let viewError = $state('');
+  let dispatchFor = $state<{ repo: string; workflow: number; ref?: string } | null>(null);
+  let reviewOpen = $state(false);
+  /** Bumped after an action: the run is read again now (and followed while it runs). */
+  let runNonce = $state(0);
+
+  let statusPoller: Poller | null = null;
+  let runPoller: Poller | null = null;
+
+  // A connection switch (or the first mount) restores that connection's kept
+  // view and paints from page memory, then reads the pane.
+  $effect(() => {
+    const id = connId;
+    untrack(() => {
+      const v = getGhaViewState(id);
+      sel = v.sel;
+      tab = v.tab;
+      q = v.q;
+      folded = v.folded;
+      // A first visit opens the repositories when there are only a few.
+      openRepos = v.at ? v.repos : conn.repos.length <= 3 ? [...conn.repos] : [];
+      openNodes = v.open;
+      history = v.history;
+      listScroll = v.listScroll;
+      tabScroll = v.tabScroll;
+      recent = v.recent;
+      phoneRun = v.phoneRun;
+      const m = memFor(id);
+      status = m.status ?? null;
+      statusError = '';
+      pins = m.pins ?? null;
+      workflows = m.workflows;
+      runs = m.runs && sel && m.runs.wf === wfKey(sel.repo, sel.workflow) ? m.runs.page : null;
+      runsError = '';
+      view = null;
+      viewError = '';
+      dispatchFor = null;
+      reviewOpen = false;
+      if (!m.pins) void loadPins(id);
+    });
+    statusPoller = untrack(() => pollWhileVisible((signal) => loadStatus(id, signal), { ms: 15_000 }));
+    return () => {
+      statusPoller?.stop();
+      statusPoller = null;
+    };
+  });
+
+  async function loadStatus(id: string, signal?: AbortSignal): Promise<boolean> {
+    try {
+      const s = await ghaApi.status(id, signal);
+      if (id !== connId) return true;
+      status = s;
+      statusError = '';
+      memFor(id).status = s;
+      land();
+      return true;
+    } catch (e) {
+      if (id === connId && !signal?.aborted) statusError = loadErrorText(e);
+      return false;
+    }
+  }
+
+  async function loadPins(id: string): Promise<void> {
+    let list: GhaPin[] = [];
+    try {
+      list = await ghaApi.pins(id);
+      memFor(id).pins = list;
+    } catch {
+      // No pins read: the groups show without them (Pin again from a row's menu).
+    }
+    if (id !== connId) return;
+    pins = list;
+    land();
+  }
+
+  /** A cold start (nothing kept) opens the first run waiting for approval, else the first pin, else the newest run. */
+  function land(): void {
+    if (sel || !status || !pins) return;
+    const s = landing(null, status, pins);
+    if (s) pick(s, false);
+  }
+
+  // A repository's workflows are read when it is opened (all of them while the filter has text).
+  const wanted = $derived(q.trim() ? conn.repos : conn.repos.filter((r) => openRepos.includes(r) || r === sel?.repo));
+  $effect(() => {
+    const id = connId;
+    const list = wanted;
+    untrack(() => {
+      for (const r of list) if (!workflows.has(r)) void loadWorkflows(id, r);
+    });
+  });
+  async function loadWorkflows(id: string, repo: string): Promise<void> {
+    const put = (st: WorkflowsState) => {
+      const m = memFor(id);
+      m.workflows = new Map(m.workflows).set(repo, st);
+      if (id === connId) workflows = m.workflows;
+    };
+    put('loading');
+    try {
+      put(await ghaApi.workflows(id, repo));
+    } catch (e) {
+      put({ error: loadErrorText(e) });
+    }
+  }
+
+  const rows = $derived(
+    paneRows({ repos: conn.repos, status, workflows, pins: pins ?? [], recent, q, folded: new Set(folded), openRepos: new Set(q.trim() ? conn.repos : openRepos) }),
+  );
+
+  // The open workflow's newest runs (the run picker, and "its newest run"):
+  // read when it opens and again when the pane's poll sees one of its runs change.
+  const wf = $derived(sel ? wfKey(sel.repo, sel.workflow) : null);
+  const seen = $derived.by(() => {
+    if (!sel || !status) return '';
+    const s = sel;
+    const r = status.repos.find((x) => x.repo === s.repo);
+    return (r ? [...r.waiting, ...r.running, ...r.recent] : []).filter((x) => x.workflow_id === s.workflow).map((x) => `${x.id}:${x.status}:${x.run_attempt}`).sort().join(',');
+  });
+  $effect(() => {
+    const k = wf;
+    void seen;
+    if (!k) return;
+    untrack(() => void loadRuns(connId, sel!));
+  });
+  async function loadRuns(id: string, s: GhaSel): Promise<void> {
+    const k = wfKey(s.repo, s.workflow);
+    try {
+      const page = await ghaApi.runs(id, { repo: s.repo, workflow_id: s.workflow, per_page: 30 });
+      memFor(id).runs = { wf: k, page };
+      if (id === connId && wf === k) {
+        runs = page;
+        runsError = '';
+      }
+    } catch (e) {
+      if (id === connId && wf === k) runsError = loadErrorText(e);
+    }
+  }
+
+  // The run on screen: the one picked, else the workflow's newest.
+  const runId = $derived(sel?.run ?? runs?.runs[0]?.id ?? null);
+  // What the pane's poll knows of it: a re-run of a finished run starts following it again.
+  const runSig = $derived.by(() => {
+    const r = status?.repos.flatMap((x) => [...x.waiting, ...x.running, ...x.recent]).find((x) => x.id === runId);
+    return r ? `${r.status}:${r.run_attempt}` : '';
+  });
+  const runKey = $derived(sel && runId ? JSON.stringify([connId, sel.repo, runId, sel.attempt]) : null);
+  $effect(() => {
+    const k = runKey;
+    void runSig;
+    void runNonce;
+    if (!k) return;
+    const [id, repo, rid, attempt] = JSON.parse(k) as [string, string, number, number | null];
+    untrack(() => {
+      const m = memFor(id).view;
+      if (view?.run.id !== rid) view = m?.key === k ? m.view : null;
+      viewError = '';
+    });
+    runPoller = untrack(() => pollWhileVisible((signal) => loadRun(id, repo, rid, attempt, k, signal), { ms: 5000 }));
+    return () => {
+      runPoller?.stop();
+      runPoller = null;
+    };
+  });
+  async function loadRun(id: string, repo: string, rid: number, attempt: number | null, k: string, signal: AbortSignal): Promise<boolean> {
+    try {
+      const v = await ghaApi.run(id, repo, rid, attempt ?? undefined, signal);
+      if (k !== runKey) return true;
+      view = v;
+      viewError = '';
+      memFor(id).view = { key: k, view: v };
+      // A finished run does not change: no more reads until an action or the pane says otherwise.
+      if (!isLive(v.run)) {
+        runPoller?.stop();
+        runPoller = null;
+      }
+      return true;
+    } catch (e) {
+      if (k === runKey && !signal.aborted) viewError = loadErrorText(e);
+      return false;
+    }
+  }
+
+  const job = $derived(view ? (view.jobs.find((j) => j.id === sel?.job) ?? landingJob(view.jobs)) : undefined);
+  const wfName = $derived(view?.run.name ?? runs?.runs[0]?.name ?? (sel ? rows.find((r) => r.kind === 'wf' && r.repo === sel!.repo && r.id === sel!.workflow) : undefined)?.name ?? '');
+
+  function keepSel(s: GhaSel): void {
+    sel = s;
+    setGhaViewState(connId, { sel: s });
+  }
+  function pick(s: GhaSel, push = true): void {
+    const same = sel?.repo === s.repo && sel.workflow === s.workflow;
+    if (!same) {
+      runs = null;
+      runsError = '';
+    }
+    if (!same || sel?.run !== s.run || sel?.attempt !== s.attempt) {
+      view = null;
+      viewError = '';
+    }
+    const v = selectGha(connId, s);
+    sel = s;
+    recent = v.recent;
+    tabScroll = v.tabScroll;
+    openNodes = v.open;
+    if (push) setPhone(true);
+  }
+  function setPhone(open: boolean): void {
+    phoneRun = open;
+    setGhaViewState(connId, { phoneRun: open });
+  }
+  function toggle(list: string[], x: string): string[] {
+    return list.includes(x) ? list.filter((y) => y !== x) : [...list, x];
+  }
+
+  /** After an action: read the run and the pane again now. */
+  let later: ReturnType<typeof setTimeout> | undefined;
+  function acted(res: GhaActionResult | null): void {
+    if (!res) return;
+    runNonce++;
+    statusPoller?.now();
+    if (res.action === 'dispatch') {
+      dispatchFor = null;
+      if (res.run_id && sel) pick({ ...sel, run: res.run_id, attempt: null, job: null }, false);
+      // GitHub lists a dispatched run a few seconds later.
+      clearTimeout(later);
+      later = setTimeout(() => {
+        statusPoller?.now();
+        if (sel) void loadRuns(connId, sel);
+      }, 4000);
+    }
+    if (res.action === 'review') reviewOpen = false;
+  }
+  $effect(() => () => clearTimeout(later));
+
+  async function togglePin(repo: string, id: number, on: boolean): Promise<void> {
+    try {
+      pins = await ghaApi.setPin(connId, repo, id, on);
+      memFor(connId).pins = pins;
+    } catch (e) {
+      toastError(on ? 'Couldn’t pin the workflow' : 'Couldn’t unpin the workflow', e);
+    }
+  }
+  const pinned = (repo: string, id: number) => !!pins?.some((p) => p.repo === repo && p.workflow_id === id);
+  const wfUrl = (repo: string, id: number) => {
+    const st = workflows.get(repo);
+    return (Array.isArray(st) ? st.find((w) => w.id === id)?.html_url : undefined) ?? `https://github.com/${repo}/actions`;
+  };
+
+  function rowmenu(r: PaneRow): MenuItem[] {
+    if (r.kind === 'run') return [{ label: 'Open in GitHub', icon: 'external', action: () => void openExternal(r.run.html_url) }];
+    if (r.kind !== 'wf') return [];
+    return [
+      { label: r.pinned ? 'Unpin' : 'Pin', icon: 'pin', action: () => void togglePin(r.repo, r.id, !r.pinned) },
+      ...(canEdit ? [{ label: 'Run workflow…', icon: 'play' as const, action: () => (dispatchFor = { repo: r.repo, workflow: r.id }) }] : []),
+      { label: 'Open in GitHub', icon: 'external', action: () => void openExternal(wfUrl(r.repo, r.id)) },
+    ];
+  }
+
+  const waiting = $derived(!!view?.pending.length);
+  const startRun = () => sel && (dispatchFor = { repo: sel.repo, workflow: sel.workflow, ref: view?.run.head_branch });
+  function more(): MenuItem[] {
+    const out: MenuItem[] = [];
+    const run = view?.run;
+    if (canEdit && sel && waiting) out.push({ label: 'Run workflow…', icon: 'play', action: startRun });
+    if (canEdit && run && !isLive(run)) out.push({ label: 'Re-run…', icon: 'refresh', action: () => void runRerun(conn, run, !!view?.jobs.some((j) => j.conclusion === 'failure'), job).then(acted) });
+    if (canEdit && run && isLive(run)) out.push({ label: 'Cancel run…', icon: 'stop', danger: true, action: () => void runCancel(conn, run).then(acted) });
+    if (sel) {
+      const s = sel;
+      const on = pinned(s.repo, s.workflow);
+      if (out.length) out.push({ separator: true });
+      out.push({ label: on ? 'Unpin workflow' : 'Pin workflow', icon: 'pin', action: () => void togglePin(s.repo, s.workflow, !on) });
+    }
+    if (run) {
+      const url = runUrl(run, sel?.attempt);
+      out.push({ label: 'Open in GitHub', icon: 'external', action: () => void openExternal(url) });
+      out.push({ label: 'Copy link', icon: 'link', action: () => void copyWithToast(url, 'Link') });
+    }
+    out.push({ label: 'Refresh', icon: 'refresh', action: refresh });
+    out.push({ separator: true });
+    // The phone has no header switcher: every CI connection is here.
+    const conns = switchItems?.() ?? [];
+    if (viewport.navDrawer && conns.length > 1) out.push({ label: 'Connection', icon: 'play', hint: conn.name, children: conns });
+    out.push({ label: 'Connections…', icon: 'play', action: onmanage });
+    return out;
+  }
+  function refresh(): void {
+    statusPoller?.now();
+    runNonce++;
+    if (sel) void loadRuns(connId, sel);
+  }
+  const paneMenu = (): MenuItem[] => [{ label: 'Refresh', icon: 'refresh', action: refresh }];
+  const rate = $derived(view?.rate?.low ? view.rate : status?.rate);
+</script>
+
+{#snippet primaryAction()}
+  {#if waiting}<button type="button" class="btn primary" onclick={() => (reviewOpen = true)} data-testid="gha-review-btn">Review approval…</button>
+  {:else if canEdit && sel}<button type="button" class="btn primary" onclick={startRun} data-testid="gha-run-btn">Run workflow…</button>{/if}
+{/snippet}
+
+<div class="gha" data-testid="gha-console">
+  <PageHeader title="CI/CD" icon="pipeline" {more}>
+    {#snippet badge()}
+      {#if !viewport.navDrawer}{@render switcher?.()}{/if}
+    {/snippet}
+    {#snippet actions()}{#if !viewport.navDrawer}{@render primaryAction()}{/if}{/snippet}
+  </PageHeader>
+
+  <PageBody fill padded={false}>
+    {#if conn.account_missing}
+      <EmptyState variant="page" icon="play" title="This connection’s GitHub account was removed" body="Pick another of your GitHub accounts for it, or remove the connection." actionLabel="Connections…" onaction={onmanage} />
+    {:else if !status && !pins?.length}
+      <LoadState variant="page" empty what="the workflows of {conn.name}" loading={!statusError} error={statusError} onretry={() => statusPoller?.now()} />
+    {:else}
+      <ListDetail module="ci" pane="gha" name="Workflows" open={phoneRun} onback={() => setPhone(false)} title={wfName || undefined}>
+        {#snippet list()}
+          <GhaPane
+            {rows}
+            {q}
+            selWf={wf}
+            selRun={view?.run.id ?? null}
+            scroll={listScroll}
+            error={status ? statusError : ''}
+            {rate}
+            menu={paneMenu}
+            {rowmenu}
+            onq={(v) => {
+              q = v;
+              setGhaViewState(connId, { q: v });
+            }}
+            onfold={(g) => {
+              folded = toggle(folded, g);
+              setGhaViewState(connId, { folded });
+            }}
+            onrepo={(r) => {
+              openRepos = toggle(openRepos, r);
+              setGhaViewState(connId, { repos: openRepos });
+            }}
+            onworkflow={(repo, id) => (sel?.repo === repo && sel.workflow === id ? setPhone(true) : pick({ repo, workflow: id, run: null, attempt: null, job: null }))}
+            onrun={(r) => pick({ repo: r.run.repo, workflow: r.run.workflow_id, run: r.run.id, attempt: null, job: null })}
+            onscroll={(top) => setGhaViewState(connId, { listScroll: top })}
+            onretry={() => statusPoller?.now()}
+          />
+        {/snippet}
+
+        {#if !sel}
+          <EmptyState variant="page" icon="play" title="No workflow runs yet" body="None of {conn.name}’s repositories has run a workflow lately. Pick a workflow in the list to run it." />
+        {:else if view}
+          <GhaRunPage
+            {conn}
+            {view}
+            runs={runs?.runs ?? []}
+            {job}
+            open={new Set(openNodes)}
+            {tab}
+            {tabScroll}
+            {history}
+            error={viewError}
+            phoneAction={viewport.navDrawer ? primaryAction : undefined}
+            onpickrun={(id) => pick({ ...sel!, run: id, attempt: null, job: null }, false)}
+            onattempt={(n) => pick({ ...sel!, run: view!.run.id, attempt: n, job: null }, false)}
+            onjob={(id) => keepSel({ ...sel!, job: id })}
+            ontoggle={(k) => {
+              openNodes = toggle(openNodes, k);
+              setGhaViewState(connId, { open: openNodes });
+            }}
+            ontab={(t) => {
+              tab = t;
+              setGhaViewState(connId, { tab: t });
+            }}
+            onscroll={(t, top) => {
+              tabScroll = { ...tabScroll, [t]: top };
+              setGhaViewState(connId, { tabScroll });
+            }}
+            onhistory={(f) => {
+              history = f;
+              setGhaViewState(connId, { history: f });
+            }}
+            onreview={() => (reviewOpen = true)}
+            onretry={() => (runPoller ? runPoller.now() : runNonce++)}
+          />
+        {:else if viewError || (runsError && !runs)}
+          <LoadState variant="page" empty what="the run" error={viewError || runsError} onretry={refresh} />
+        {:else if runs && runs.runs.length === 0 && sel.run === null}
+          <EmptyState
+            variant="page"
+            icon="play"
+            title="No runs of {wfName || 'this workflow'} yet"
+            body={canEdit ? 'Run it to see its jobs, graph and logs here.' : 'Nothing has run here yet.'}
+            actionLabel={canEdit ? 'Run workflow…' : undefined}
+            onaction={canEdit ? startRun : undefined}
+          />
+        {:else}
+          <LoadState variant="page" empty what="the run" loading />
+        {/if}
+      </ListDetail>
+    {/if}
+  </PageBody>
+</div>
+
+{#if dispatchFor && Dispatch.component}
+  <Dispatch.component {conn} repo={dispatchFor.repo} workflow={dispatchFor.workflow} initialRef={dispatchFor.ref} onclose={() => (dispatchFor = null)} ondone={acted} />
+{/if}
+{#if reviewOpen && view && Review.component}
+  <Review.component {conn} run={view.run} jobs={view.jobs} pending={view.pending} canAnswer={canEdit} onclose={() => (reviewOpen = false)} ondone={acted} />
+{/if}
+
+<style>
+  .gha {
+    display: flex;
+    flex-direction: column;
+    block-size: 100%;
+    min-block-size: 0;
+  }
+  .gha :global(.bottom .action .btn) {
+    min-block-size: 44px;
+  }
+</style>
