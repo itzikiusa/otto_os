@@ -467,6 +467,78 @@ async fn history_route_map() {
 /// Not used: the forced `refresh=true` of the picker skips the 15 s window.
 const FRESH: Duration = Duration::ZERO;
 
+/// Live, against `dev/jenkins-sandbox` (skips without it): a counting proxy
+/// in front of the real Jenkins (as the reader) shows a first History open
+/// of `acme/shop-build` is ONE request, and its rows carry what the
+/// per-build reads gave (version, branch, commit, parameters, who).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandbox_a_first_open_is_one_call_to_a_real_jenkins() {
+    let path = std::env::var("OTTO_JENKINS_SANDBOX_ENV").unwrap_or_else(|_| {
+        let tmp = std::env::var("TMPDIR").unwrap_or("/tmp".into());
+        format!("{}/otto-jenkins-sandbox.env", tmp.trim_end_matches('/'))
+    });
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        eprintln!("SKIP: no Jenkins sandbox env file at {path}");
+        return;
+    };
+    let env: HashMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
+    let auth = b64(format!("otto-reader:{}", env["OTTO_JS_READER_TOKEN"]).as_bytes());
+    let j = fake(move |line| {
+        use std::io::{Read, Write};
+        let path = line.split_whitespace().nth(1).unwrap_or("/");
+        let mut s = std::net::TcpStream::connect("127.0.0.1:18080").unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:18080\r\nAuthorization: Basic {auth}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        out
+    })
+    .await;
+    let (base, id, _) = otto(j.port).await;
+    let h = format!("{base}/jenkins/controllers/{id}/history?job=acme/shop-build&limit=50");
+    let v = get(h.clone()).await;
+    let seen = take(&j);
+    eprintln!("first open: {} request(s): {seen:?}", seen.len());
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let rows = v["rows"].as_array().unwrap();
+    assert!(rows.len() >= 45, "{}", rows.len());
+    let r = rows.iter().find(|r| r["number"] == 45).unwrap();
+    eprintln!("#45: {r}");
+    assert_eq!(r["version"], "2.0.45");
+    assert_eq!(r["commit"], "abc1045");
+    assert_eq!(r["started_by"], "Ada Admin");
+    assert!(r["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "NOTE"));
+    let v = get(format!("{h}&stages=true&fresh=1")).await;
+    let ticks = take(&j).len();
+    eprintln!(
+        "stage ticks behind: {ticks} request(s); #45: {}",
+        v["rows"][0]["stages"]
+    );
+    assert!(v["rows"][0]["stages"].is_array());
+}
+
+fn b64(bytes: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    bytes
+        .chunks(3)
+        .flat_map(|c| {
+            let n = (c[0] as u32) << 16
+                | (*c.get(1).unwrap_or(&0) as u32) << 8
+                | *c.get(2).unwrap_or(&0) as u32;
+            (0..4).map(move |i| {
+                if i <= c.len() {
+                    A[(n >> (18 - 6 * i) & 63) as usize] as char
+                } else {
+                    '='
+                }
+            })
+        })
+        .collect()
+}
+
 fn served(jobs: &Mutex<HashMap<String, Job>>, n: u64) -> usize {
     jobs.lock().unwrap()["api"]
         .served
