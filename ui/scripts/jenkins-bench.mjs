@@ -52,7 +52,7 @@ const MAIN = 'team-00/svc-00', WAIT = 'team-00/svc-02', RUN = 'team-00/svc-03';
 const STAGES = ['Checkout', 'Build', 'Test', 'Deploy'];
 function jobsModel() {
   const jobs = new Map(); // full name → { last, state: done | running | paused }
-  for (let k = 0; k < 10; k++) jobs.set('team-00/svc-0' + k, { last: k === 0 ? 120 : k === 1 ? 40 : k < 4 ? 12 : 20, state: k === 2 ? 'paused' : k === 3 ? 'running' : 'done' });
+  for (let k = 0; k < 10; k++) jobs.set('team-00/svc-0' + k, { last: k === 0 ? 120 : k === 1 ? 40 : k === 2 ? 12 : k === 3 ? 14 : 20, state: k === 2 ? 'paused' : k === 3 ? 'running' : 'done' });
   // The load pages: team-01, even = running, odd = finished.
   for (let k = 0; k < 20; k++) jobs.set('team-01/svc-' + String(k).padStart(2, '0'), { last: 30, state: k % 2 ? 'done' : 'running' });
   for (let f = 2; f < 5; f++) for (let k = 0; k < 10; k++) jobs.set('team-0' + f + '/svc-0' + k, { last: 10, state: 'done' });
@@ -180,6 +180,7 @@ function binOf(v) {
 }
 const freePort = () => new Promise((ok) => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => ok(p)); }); });
 const live = new Set();
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { for (const d of live) { try { process.kill(-d.pid, 'SIGKILL'); } catch { /* gone */ } cleanup(d.dir); } process.exit(130); });
 async function daemon(bin, dir, port) {
   const env = { ...process.env, OTTO_DATA_DIR: dir, OTTO_PORT: String(port), OTTO_E2E: '1', OTTO_SELF_IMPROVE: '0', OTTO_CLI_UPDATE: '0',
     OTTO_SECRETS: 'file', OTTO_SECRETS_ALLOW_PLAINTEXT: '1', OTTO_TAILSCALE_CLI: join(dir, 'no-tailscale'), CLAUDE_BIN: '/nonexistent/otto-bench',
@@ -201,7 +202,7 @@ async function stop(d) {
   live.delete(d);
 }
 function cleanup(dir) {
-  for (const d of [...live]) if (d.dir === dir) stop(d);
+  try { execFileSync('pkill', ['-9', '-f', dir]); } catch { /* none left */ }
   rmSync(dir, { recursive: true, force: true });
   rmSync(dir + '-scratches', { recursive: true, force: true });
 }
@@ -313,11 +314,11 @@ async function journey(bin) {
     page = await ctx.newPage();
     page.setDefaultTimeout(30_000);
     await step('9 daemon restart, same view', () => page.goto(s.d.base + '/#/ci'), [BUILD(firstNo), LOG]);
-    for (const [key, full] of [['10 waiting for input, ' + IDLE / 1000 + ' s', WAIT], ['11 running build, ' + IDLE / 1000 + ' s', RUN]]) {
+    for (const [key, full, n] of [['10 waiting for input, ' + IDLE / 1000 + ' s', WAIT, 12], ['11 running build, ' + IDLE / 1000 + ' s', RUN, 14]]) {
       try {
         await reveal(page, full);
         await page.getByTestId('jk-job-' + full).click();
-        await shown(page, [BUILD(12)]);
+        await shown(page, [BUILD(n)]);
         await sleep(3000);
         const mark = st.reqs.length;
         await sleep(IDLE);
