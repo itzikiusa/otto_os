@@ -3,6 +3,7 @@
 import { SvelteSet } from 'svelte/reactivity';
 import { loadErrorText } from '../../../lib/loadError';
 import { jenkinsExtApi } from './jenkinsExtApi';
+import type { JenkinsJobPage } from '../../../lib/api/types';
 import { findJob, isContainer, keepLoaded, type PagedJenkinsJob } from './jenkinsModel';
 
 export class JenkinsTreeStore {
@@ -15,6 +16,8 @@ export class JenkinsTreeStore {
   readonly open = new SvelteSet<string>();
   readonly folderLoading = new SvelteSet<string>();
   folderErrors = $state<Record<string, string>>({});
+  /** Reads (tree, job) answered from the daemon's saved copy whose Jenkins answer is on its way. */
+  refreshing = $state(0);
   private seq = 0;
   /** The whole tree (4 levels) was read for the filter on this controller. */
   deep = false;
@@ -43,34 +46,49 @@ export class JenkinsTreeStore {
   async load(ctrlId: string, isCurrent: () => boolean, depth?: number): Promise<PagedJenkinsJob[] | null> {
     const my = ++this.seq;
     this.loading = this.tree.length === 0;
+    const current = () => my === this.seq && isCurrent();
     try {
-      const page = await jenkinsExtApi.jobsPage(ctrlId, depth ? { depth } : undefined);
-      if (my !== this.seq || !isCurrent()) return null;
-      const merged = keepLoaded(page.jobs, this.tree);
-      if (page.has_more && this.tree.length > merged.length) {
-        const seen = new Set(merged.map((j) => j.full_name));
-        for (const old of this.tree) {
-          if (!seen.has(old.full_name)) {
-            merged.push(old);
-            seen.add(old.full_name);
-          }
-        }
-        // Keep the old cursor; an exhausted one (null) is revived at the loaded
-        // count so jobs added since stay reachable via "Load more" (deduped).
-        this.rootNextOffset ??= merged.length;
-      } else {
-        this.rootNextOffset = page.has_more ? (page.next_offset ?? merged.length) : null;
-      }
-      this.tree = merged;
-      this.error = '';
-      this.loadOpen(ctrlId, isCurrent);
-      return merged;
+      const page = await jenkinsExtApi.jobsPage(ctrlId, {
+        depth: depth || undefined,
+        onFresh: (fresh) => this.follow(fresh, (p) => current() && this.applyRoot(p, ctrlId, isCurrent)),
+      });
+      if (!current()) return null;
+      return this.applyRoot(page, ctrlId, isCurrent);
     } catch (e) {
-      if (my === this.seq && isCurrent()) this.error = loadErrorText(e);
+      if (current()) this.error = loadErrorText(e);
       return null;
     } finally {
-      if (my === this.seq && isCurrent()) this.loading = false;
+      if (current()) this.loading = false;
     }
+  }
+
+  /** The saved copy's Jenkins answer, once it lands (a swap in place: open
+   *  folders, selection and scroll stay); `refreshing` meanwhile. */
+  follow<T>(fresh: Promise<T>, apply: (v: T) => void): void {
+    this.refreshing++;
+    fresh.then(apply, () => {}).finally(() => this.refreshing--);
+  }
+
+  private applyRoot(page: JenkinsJobPage, ctrlId: string, isCurrent: () => boolean): PagedJenkinsJob[] {
+    const merged = keepLoaded(page.jobs, this.tree);
+    if (page.has_more && this.tree.length > merged.length) {
+      const seen = new Set(merged.map((j) => j.full_name));
+      for (const old of this.tree) {
+        if (!seen.has(old.full_name)) {
+          merged.push(old);
+          seen.add(old.full_name);
+        }
+      }
+      // Keep the old cursor; an exhausted one (null) is revived at the loaded
+      // count so jobs added since stay reachable via "Load more" (deduped).
+      this.rootNextOffset ??= merged.length;
+    } else {
+      this.rootNextOffset = page.has_more ? (page.next_offset ?? merged.length) : null;
+    }
+    this.tree = merged;
+    this.error = '';
+    this.loadOpen(ctrlId, isCurrent);
+    return merged;
   }
 
   async loadMoreRoot(ctrlId: string, isCurrent: () => boolean): Promise<void> {
@@ -95,14 +113,21 @@ export class JenkinsTreeStore {
     if (this.folderLoading.has(j.full_name)) return;
     this.folderLoading.add(j.full_name);
     this.clearFolderError(j.full_name);
-    try {
-      const page = await jenkinsExtApi.jobsPage(ctrlId, { folder: j.full_name, depth: 2 });
-      if (!isCurrent()) return;
-      j.children = page.jobs;
+    const apply = (page: JenkinsJobPage): void => {
+      j.children = keepLoaded(page.jobs, j.children ?? []);
       j.children_has_more = page.has_more;
       j.children_next_offset = page.has_more ? (page.next_offset ?? page.jobs.length) : undefined;
       this.tree = [...this.tree];
       this.loadOpen(ctrlId, isCurrent);
+    };
+    try {
+      const page = await jenkinsExtApi.jobsPage(ctrlId, {
+        folder: j.full_name,
+        depth: 2,
+        onFresh: (fresh) => this.follow(fresh, (p) => isCurrent() && apply(p)),
+      });
+      if (!isCurrent()) return;
+      apply(page);
     } catch (e) {
       if (isCurrent()) {
         this.folderErrors = { ...this.folderErrors, [j.full_name]: loadErrorText(e) };
@@ -160,16 +185,9 @@ export class JenkinsTreeStore {
       if (!isCurrent()) return;
       const node = findJob(this.tree, parts.slice(0, i).join('/'));
       if (!node || node.children) continue;
-      try {
-        const page = await jenkinsExtApi.jobsPage(ctrlId, { folder: node.full_name, depth: 2 });
-        if (!isCurrent()) return;
-        node.children = page.jobs;
-        node.children_has_more = page.has_more;
-        node.children_next_offset = page.has_more ? (page.next_offset ?? page.jobs.length) : undefined;
-        this.tree = [...this.tree];
-      } catch {
-        return;
-      }
+      // The saved copy at once, Jenkins' answer swapped in (`loadFolder`).
+      await this.loadFolder(ctrlId, node, isCurrent);
+      if (!node.children) return;
     }
   }
 }

@@ -25,6 +25,7 @@ pub mod http;
 pub mod inputs;
 pub mod joblog;
 pub mod jobs;
+pub mod kept;
 pub mod lsp;
 pub mod nodes;
 pub mod pins;
@@ -66,5 +67,33 @@ pub trait JenkinsCtx: Send + Sync + 'static {
 
 /// All `/jenkins/*` routes (handler-relative templates; nested under `/api/v1`).
 pub fn api_router(ctx: Arc<dyn JenkinsCtx>) -> Router {
-    http::api_router(ctx)
+    kept::init(ctx.data_dir());
+    http::api_router(ctx).layer(axum::middleware::from_fn(kept_reads))
+}
+
+/// Every route call reads through [`client::with_kept`] as its query asks
+/// ([`client::Reading::of`]): only `kept=1` may get a saved copy that may be
+/// old, marked `X-Otto-Refreshing: 1` (the UI asks again with `fresh=1`).
+async fn kept_reads(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let reading = client::Reading::of(req.uri().query());
+    let (mut resp, refreshing) = client::with_kept(reading, next.run(req)).await;
+    if refreshing {
+        resp.headers_mut().insert(
+            "x-otto-refreshing",
+            axum::http::HeaderValue::from_static("1"),
+        );
+    }
+    resp
+}
+
+/// Drop what the Jenkins reads hold in memory, as a daemon restart does (tests).
+#[doc(hidden)]
+pub fn forget_memory() {
+    client::forget_all();
+    builds::forget_memory();
+    controllers::forget_memory();
+    joblog::cache::forget_memory();
 }

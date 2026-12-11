@@ -2,7 +2,7 @@
 // the log's card, the dialog) and the console's header ("Review approval…").
 // Read once when the build shows paused or the status lists it
 // (`status.waiting_input`), and again after an answer — no polling of its own.
-import type { JenkinsAnsweredInput, JenkinsBuildViewExt, JenkinsController, JenkinsInputStep } from '../../../../lib/api/types';
+import type { JenkinsAnsweredInput, JenkinsBuildViewExt, JenkinsController, JenkinsInputStep, JenkinsPendingInputs } from '../../../../lib/api/types';
 import type { GroupEntry } from '../jobGroups';
 import { inputApi } from './inputApi';
 
@@ -53,10 +53,8 @@ export class BuildInputs {
       if (!key) return;
       const [id, job, n] = key.split('\n');
       let live = true;
-      inputApi.answered(id, job, Number(n)).then(
-        (a) => { if (live) this.done = a; },
-        () => {},
-      );
+      const set = (a: JenkinsAnsweredInput[]): void => { if (live) this.done = a; };
+      inputApi.answered(id, job, Number(n), (fresh) => void fresh.then(set, () => {})).then(set, () => {});
       return () => { live = false; };
     });
     $effect(() => {
@@ -68,10 +66,10 @@ export class BuildInputs {
       }
       const [id, job, n] = key.split('\n');
       let live = true;
-      inputApi.pending(id, job, Number(n)).then(
-        (p) => { if (live) this.pending = p.inputs; },
-        () => { if (live) this.pending = []; },
-      );
+      // The card may paint the daemon's saved copy, then Jenkins' answer; the
+      // dialog reads Jenkins itself and the answer is checked live by the daemon.
+      const set = (p: JenkinsPendingInputs): void => { if (live) this.pending = p.inputs; };
+      inputApi.pending(id, job, Number(n), (fresh) => void fresh.then(set, () => {})).then(set, () => { if (live) this.pending = []; });
       return () => { live = false; };
     });
   }

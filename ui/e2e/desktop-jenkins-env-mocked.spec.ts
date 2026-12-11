@@ -10,8 +10,9 @@ import { openPage } from './helpers';
 // build 368 with one approver, three staging rows on build 370 without one,
 // one of them falling back to the deploy commit's author, one failing), and a
 // source repository of twelve refs in mixed naming schemes, one undated.
-// Asserts the By column, the refs' order and times, and that a reopen after a
-// reload paints the kept read at once while the delayed read runs.
+// Asserts the By column, the refs' order and times, and that a reopen paints
+// the daemon's saved answer at once, then swaps in the delayed fresh read
+// with the rows, the compare pick and the scroll kept.
 // Screenshots go to OTTO_E2E_SHOTS when set.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -65,11 +66,14 @@ const ANSWERED: Record<number, unknown[]> = {
   370: [],
 };
 
-/** What the stand-in holds; `delay` holds back the environments read. */
-interface World { delay: number; envReads: number }
+/** What the stand-in holds: `delay` holds back the environments read;
+ *  `saved`: the daemon has a saved answer (sent at once, `refreshing`), and
+ *  the fresh read (`fresh=1`) waits for `landed` and brings `moved`'s
+ *  version for staging. */
+interface World { delay: number; envReads: number; freshReads: number; saved: boolean; moved: string; landed?: Promise<void> }
 
 async function standIn(page: Page): Promise<World> {
-  const w: World = { delay: 0, envReads: 0 };
+  const w: World = { delay: 0, envReads: 0, freshReads: 0, saved: false, moved: '' };
   await page.route('**/api/v1/jenkins/**', async (route: Route) => {
     const url = new URL(route.request().url());
     const p = url.pathname.replace(/^.*\/api\/v1/, '');
@@ -86,8 +90,15 @@ async function standIn(page: Page): Promise<World> {
     if (rest === 'env-config') return route.fulfill({ json: { presets: null, links: { [JOB]: { deploy_name: 'svc', source_repo: LINK.source_repo } } } });
     if (rest === 'environments') {
       w.envReads++;
+      // The daemon answers its saved copy only to a read that asks (`kept=1`).
+      if (w.saved && qp('kept') && !qp('fresh')) return route.fulfill({ json: { ...ENVS, read_at: ago(30), refreshing: true } });
       if (w.delay) await new Promise((ok) => setTimeout(ok, w.delay));
-      return route.fulfill({ json: { ...ENVS, read_at: new Date().toISOString() } });
+      const rows = ROWS.map((r) => (r.name === 'staging' && w.moved ? { ...r, version: w.moved } : r));
+      const read = () => route.fulfill({ json: { ...ENVS, rows, read_at: new Date().toISOString(), refreshing: false } });
+      // The fresh read lands when the test says so; the handler returns at once.
+      if (qp('fresh') && w.landed) return void (w.freshReads++, w.landed.then(read));
+      if (qp('fresh')) w.freshReads++;
+      return read();
     }
     if (rest === 'environments/sources') {
       return route.fulfill({ json: { repo: LINK.source_repo, filter: qp('filter') ?? '', refs: REFS, truncated: false, commits: {} } });
@@ -174,23 +185,39 @@ test('By names whose change each row deploys and who approved it; the refs are n
   await shot(page, 'desktop-1100-light');
 });
 
-test('a reopen paints the kept rows at once, says refreshing, then lands the new read', async ({ page }) => {
+test('a reopen paints the saved answer at once, says refreshing, then swaps in the fresh read in place', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const w = await standIn(page);
-  await openEnvs(page);
-  await expect(row(page, 'staging')).toBeVisible({ timeout: 20_000 });
-  const first = w.envReads;
-  // A reload drops the memory; the read kept on disk shows while the next one is held back.
-  w.delay = 6_000;
-  await page.reload();
-  await page.getByTestId('jk-job-' + JOB).locator('[data-side-row]').click();
+  w.saved = true;
+  // The fresh read lands when the test says so: the warm one (the job page
+  // opened) is still running when the tab paints.
+  let land = () => {};
+  w.landed = new Promise((ok) => (land = ok));
+  w.moved = '1.43.1-371';
+  // openEnvs without openPage's "network idle": the held-back read never idles.
+  await page.goto('/#/ci');
+  await page.getByTestId('jk-job-' + JOB).locator('[data-side-row]').click({ timeout: 20_000 });
+  await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '370', { timeout: 20_000 });
   await page.getByRole('tab', { name: /Environments/ }).click();
-  await expect(row(page, 'production-eu')).toBeVisible({ timeout: 3_000 });
-  // "read now · refreshing…": the kept read is seconds old here.
-  await expect(page.getByTestId('jk-env-read-at')).toHaveText(/^read \S.* · refreshing…$/);
-  expect(w.envReads).toBe(first + 1);
+  // The saved answer, at once: no wait for the held-back read.
+  await expect(row(page, 'staging')).toBeVisible({ timeout: 3_000 });
+  await expect(page.getByTestId('jk-env-read-at')).toHaveText(/^read 30m ago · refreshing…$/);
+  await expect(row(page, 'staging')).toContainText('1.43.0-370');
+  // Pick a row and scroll while the fresh read runs.
+  await row(page, 'production-eu').getByRole('button', { name: 'Compare production-eu' }).dispatchEvent('click');
+  const tab = page.getByTestId('jk-env-tab');
+  const scrolled = await tab.evaluate((el) => (el.scrollTop = 120, el.scrollTop));
+  const staging = await row(page, 'staging').elementHandle();
   await shot(page, 'desktop-1440-light-refreshing');
-  await expect(page.getByTestId('jk-env-read-at')).not.toContainText('refreshing', { timeout: 15_000 });
+  land();
+  // The fresh read lands: the new version in the same row element, the pick and the scroll kept.
+  await expect(page.getByTestId('jk-env-read-at')).not.toContainText('refreshing', { timeout: 20_000 });
+  await expect(row(page, 'staging')).toContainText('1.43.1-371');
+  expect(await staging!.evaluate((el) => el.isConnected)).toBe(true);
+  await expect(row(page, 'production-eu').getByRole('button', { name: 'Compare production-eu' })).toHaveAttribute('aria-pressed', 'true');
+  expect(await tab.evaluate((el) => el.scrollTop)).toBe(scrolled);
+  // One follow-up only: the warm read on opening the job and the tab's share it.
+  expect(w.freshReads).toBe(1);
 });
 
 test('phone: stacked rows, By readable, nothing scrolls sideways', async ({ page }) => {

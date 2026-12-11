@@ -2,13 +2,14 @@
 //! Every network git costs a whole SSH handshake (about 2 s on a hosted
 //! remote, and hosts refuse connection sharing), so the reads count them:
 //! one shallow `git fetch` of only the linked branches — it learns their
-//! heads and brings the commits — into a bare cache Otto owns
-//! (`<data_dir>/jenkins/env-git/<repo hash>.git`, no work tree), then one
-//! fetch of every version file the cache lacks, then local reads. The
-//! cache is a partial clone of its `origin`: commits and trees but no file
-//! contents (`blob:none`) except the version files read, which is as
-//! narrow as git allows (a server without filter support sends
-//! everything, which still works). Release names come from
+//! heads and brings the commits and their small files, the version files
+//! among them ([`DEPLOY_FILTER`]) — into a bare cache Otto
+//! owns (`<data_dir>/jenkins/env-git/<repo hash>.git`, no work tree), then,
+//! only when a version file did not come along (bigger than the limit),
+//! one fetch of those, then local reads. The cache is a
+//! partial clone of its `origin`: commits and trees but no other file
+//! contents, which is as narrow as git allows (a server without filter
+//! support sends everything, which still works). Release names come from
 //! `git ls-remote`. Nothing is ever pushed. Every git is otto-git-cmd's
 //! hardened command with SSH in BatchMode (it never prompts), and each
 //! one has a timeout.
@@ -19,7 +20,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use otto_core::{Error, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The cache folder under the daemon's data dir.
@@ -27,6 +28,13 @@ pub const CACHE_DIR: &str = "jenkins/env-git";
 /// Budget of one network git (`ls-remote`, `fetch`).
 pub const NET_TIMEOUT: Duration = Duration::from_secs(30);
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// The filter of a deploy repository's branch fetch, heads or 100 commits
+/// of history: the files up to 32 KB come along, so the version files (a
+/// few KB) ride in the fetch that learns the heads (one network git, not
+/// two), while rendered manifests and bundles stay out. A version file over
+/// it comes in a second fetch, as before.
+pub const DEPLOY_FILTER: &str = "blob:limit=32k";
+
 /// Commits a compare lists at most per direction.
 pub const MAX_COMMITS: usize = 100;
 
@@ -52,6 +60,7 @@ pub(super) static REPOS: otto_core::keyed_lock::KeyedLocks<PathBuf> =
     otto_core::keyed_lock::KeyedLocks::new();
 
 /// Reads one repository through the cache under `root`.
+#[derive(Clone)]
 pub struct Reader {
     pub root: PathBuf,
     pub net_timeout: Duration,
@@ -59,7 +68,7 @@ pub struct Reader {
 
 /// A branch or tag of a remote (`git ls-remote`), with its commit
 /// (an annotated tag's peeled commit).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteRef {
     pub name: String,
     pub kind: RefKind,
@@ -70,7 +79,7 @@ pub struct RemoteRef {
     pub date: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefKind {
     Branch,
@@ -78,7 +87,7 @@ pub enum RefKind {
 }
 
 /// A commit as the Environments tab shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitInfo {
     pub sha: String,
     pub subject: String,
@@ -282,7 +291,7 @@ impl Reader {
         Ok(dir)
     }
 
-    /// One fetch of `branches` of `url` at `depth` (`blob:none`): it learns
+    /// One fetch of `branches` of `url` at `depth` ([`DEPLOY_FILTER`]): it learns
     /// their heads and brings what the cache lacks, so its refs
     /// ([`local_heads`]) are the heads. Fails as a whole, fetching nothing,
     /// when the remote lacks one of them ([`is_missing_ref`]).
@@ -295,20 +304,13 @@ impl Reader {
         let dir = self.repo_dir(url);
         let _w = writer(&dir).await;
         init(&dir, url).await?;
+        let filter = format!("--filter={DEPLOY_FILTER}");
         let depth = format!("--depth={depth}");
         let specs: Vec<String> = branches
             .iter()
             .map(|b| format!("+refs/heads/{b}:refs/otto/heads/{b}"))
             .collect();
-        let mut args = vec![
-            "fetch",
-            "--no-tags",
-            "-q",
-            "--filter=blob:none",
-            &depth,
-            "--",
-            "origin",
-        ];
+        let mut args = vec!["fetch", "--no-tags", "-q", &filter, &depth, "--", "origin"];
         args.extend(specs.iter().map(String::as_str));
         git(Some(&dir), &args, self.net_timeout).await?;
         Ok(dir)

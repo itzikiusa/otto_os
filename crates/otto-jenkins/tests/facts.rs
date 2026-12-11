@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -50,11 +50,12 @@ fn range(line: &str) -> (usize, usize) {
     (a.parse().unwrap(), b.parse().unwrap())
 }
 
-/// Requests in flight now and at most; each answer takes `delay`.
+/// Requests in flight now and at most, and answered; each answer takes `delay`.
 #[derive(Default)]
 struct Meter {
     live: AtomicUsize,
     peak: AtomicUsize,
+    done: AtomicUsize,
     delay: Duration,
 }
 
@@ -71,6 +72,7 @@ async fn jenkins_metered(jobs: Arc<Mutex<HashMap<String, Job>>>, meter: Arc<Mete
         std::thread::sleep(meter.delay);
         let reply = answer(&jobs, line);
         meter.live.fetch_sub(1, Ordering::SeqCst);
+        meter.done.fetch_add(1, Ordering::SeqCst);
         reply
     })
     .await
@@ -175,21 +177,26 @@ fn take(j: &Fake) -> Vec<String> {
 
 #[tokio::test]
 async fn a_finished_build_is_fetched_once_and_a_quiet_refresh_costs_one_request() {
-    let jobs = jobs_with(&[("api", 40, &[40])]);
+    let jobs = jobs_with(&[("api", 70, &[70])]);
     let j = jenkins(jobs.clone()).await;
     let (base, _id, _) = otto(j.port).await;
     // Addressed by name: "ci" is the controller's name.
     let h = format!("{base}/jenkins/controllers/ci/history?job=api");
 
     let v = get(format!("{h}&refresh=true")).await;
-    assert_eq!(take(&j).len(), 2, "lastBuild + one page");
+    let seen = take(&j);
+    assert_eq!(seen.len(), 1, "one page: {seen:?}");
+    assert!(
+        seen[0].contains("allBuilds[") && seen[0].contains("{0,50}"),
+        "{seen:?}"
+    );
     assert_eq!(v["rows"].as_array().unwrap().len(), 30);
-    assert_eq!(v["rows"][0]["number"], 40);
+    assert_eq!(v["rows"][0]["number"], 70);
     assert_eq!(v["rows"][0]["building"], true);
-    assert_eq!(v["rows"][1]["version"], "1.0.0", "#39 - release/1.0.0");
-    assert_eq!(v["rows"][1]["commit"], "abc0039");
+    assert_eq!(v["rows"][1]["version"], "1.0.0", "#69 - release/1.0.0");
+    assert_eq!(v["rows"][1]["commit"], "abc0069");
     assert_eq!(v["rows"][1]["started_by"], "Person 1");
-    assert_eq!(v["total"], 30);
+    assert_eq!(v["total"], 50);
     assert_eq!(v["more_in_jenkins"], true);
     assert_eq!(v["summary"]["builds"], 30);
 
@@ -197,8 +204,8 @@ async fn a_finished_build_is_fetched_once_and_a_quiet_refresh_costs_one_request(
     get(h.clone()).await;
     assert!(take(&j).is_empty());
 
-    // Forced, nothing new: lastBuild alone (it reads the running #40 whole).
-    get(format!("{h}&refresh=true")).await;
+    // Forced, nothing new: lastBuild alone (it reads the running #70 whole).
+    get(format!("{h}&refresh=true&fresh=1")).await;
     let seen = take(&j);
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(
@@ -206,16 +213,18 @@ async fn a_finished_build_is_fetched_once_and_a_quiet_refresh_costs_one_request(
         "{seen:?}"
     );
 
-    // #40 finished, #41 started: lastBuild + a one-build page + #40.
+    // #70 finished, #71 started: lastBuild + one page back to #70.
     {
         let mut js = jobs.lock().unwrap();
         let a = js.get_mut("api").unwrap();
-        a.newest = 41;
-        a.running = vec![41];
+        a.newest = 71;
+        a.running = vec![71];
     }
-    let v = get(format!("{h}&refresh=true")).await;
-    assert_eq!(take(&j).len(), 3);
-    assert_eq!(v["rows"][0]["number"], 41);
+    let v = get(format!("{h}&refresh=true&fresh=1")).await;
+    let seen = take(&j);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[1].contains("{0,2}"), "{seen:?}");
+    assert_eq!(v["rows"][0]["number"], 71);
     assert_eq!(
         (
             v["rows"][1]["result"].as_str(),
@@ -224,26 +233,26 @@ async fn a_finished_build_is_fetched_once_and_a_quiet_refresh_costs_one_request(
         (Some("FAILURE"), Some(false))
     );
     jobs.lock().unwrap().get_mut("api").unwrap().running.clear();
-    get(format!("{h}&refresh=true")).await;
-    assert_eq!(take(&j).len(), 1, "lastBuild alone: it carries #41");
-    get(format!("{h}&refresh=true")).await;
+    get(format!("{h}&refresh=true&fresh=1")).await;
+    assert_eq!(take(&j).len(), 1, "lastBuild alone: it carries #71");
+    get(format!("{h}&refresh=true&fresh=1")).await;
     assert_eq!(take(&j).len(), 1, "everything finished: one request");
 
     // Paging past the cache reads the older builds once, then Jenkins is out.
-    let v = get(format!("{h}&offset=30&limit=30")).await;
+    let v = get(format!("{h}&offset=50&limit=30")).await;
     assert_eq!(take(&j).len(), 1);
     let rows = v["rows"].as_array().unwrap();
     assert_eq!(
         (
             rows.len(),
             rows[0]["number"].as_u64(),
-            rows[10]["number"].as_u64()
+            rows[20]["number"].as_u64()
         ),
-        (11, Some(11), Some(1))
+        (21, Some(21), Some(1))
     );
-    assert_eq!(v["total"], 41);
+    assert_eq!(v["total"], 71);
     assert_eq!(v["more_in_jenkins"], false);
-    get(format!("{h}&offset=30&limit=30")).await;
+    get(format!("{h}&offset=50&limit=30")).await;
     assert!(
         take(&j).is_empty(),
         "the cache holds every build Jenkins kept"
@@ -251,20 +260,292 @@ async fn a_finished_build_is_fetched_once_and_a_quiet_refresh_costs_one_request(
 
     // Every finished build was served exactly once; the running ones until they finished.
     let served = jobs.lock().unwrap().get("api").unwrap().served.clone();
-    for n in 1..=39 {
+    for n in 1..=69 {
         assert_eq!(served.get(&n), Some(&1), "#{n}: {served:?}");
     }
-    // (The forced refresh read the running #40 through the lastBuild probe.)
-    assert_eq!(served.get(&40), Some(&2));
+    assert_eq!(served.get(&70), Some(&2));
 
     // Filters and paging run on the cache.
     let v = get(format!("{h}&result=failure&limit=3")).await;
-    assert_eq!(v["total"], 8, "#5, #10, … #40");
+    assert_eq!(v["total"], 14, "#5, #10, … #70");
     assert_eq!(v["next_offset"], 3);
-    assert_eq!(v["rows"][0]["number"], 40);
-    let v = get(format!("{h}&q=env-7")).await;
+    assert_eq!(v["rows"][0]["number"], 70);
+    let v = get(format!("{h}&q=env-69")).await;
     assert_eq!(v["total"], 1);
     assert!(take(&j).is_empty(), "filters never fetch older pages");
+}
+
+/// GET `url`: (ms, the answer, whether a refresh runs behind it).
+async fn timed(url: &str) -> (u128, Value, bool) {
+    let t = Instant::now();
+    let r = reqwest::get(url).await.unwrap();
+    assert!(r.status().is_success(), "{url}: {}", r.status());
+    let behind = r.headers().get("x-otto-refreshing").is_some();
+    let v = r.json().await.unwrap();
+    (t.elapsed().as_millis(), v, behind)
+}
+
+/// The History tab against a controller that takes 100 ms an answer and a
+/// Keychain that takes 100 ms a read: a job Otto never read shows after one
+/// request; a job it read answers from the cache without waiting on either,
+/// also after its in-memory state is gone; one new build costs one build's
+/// read; rows read under another Jenkins user are never served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+async fn history_opens_at_once_and_reads_only_what_is_new() {
+    let jobs = jobs_with(&[("api", 60, &[])]);
+    let meter = Arc::new(Meter {
+        delay: Duration::from_millis(100),
+        ..Meter::default()
+    });
+    let j = jenkins_metered(jobs.clone(), meter.clone()).await;
+    let keychain = Arc::new(crate::perf::SlowSecrets::default());
+    let (base, id, _) = crate::routes::otto_with(j.port, keychain.clone()).await;
+    // The UI's reads (`getKept`): only they may get the kept rows at once.
+    let h = format!("{base}/jenkins/controllers/{id}/history?job=api&kept=1");
+    let tab = format!("{h}&limit=50&stages=true");
+    let picker = format!("{h}&limit=30&refresh=true");
+    let lists = |seen: &[String]| {
+        seen.iter()
+            .filter(|l| !l.contains("stages/tree"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // First open (the picker and the tab at once): one request before the rows show.
+    let (a, b) = tokio::join!(timed(&picker), timed(&tab));
+    let done = meter.done.load(Ordering::SeqCst);
+    eprintln!(
+        "first open: picker {} ms, tab {} ms, {done} upstream request(s) answered",
+        a.0, b.0
+    );
+    assert_eq!(done, 1, "{:?}", take(&j));
+    assert_eq!(lists(&take(&j)).len(), 1);
+    assert_eq!(b.1["rows"].as_array().unwrap().len(), 50);
+    assert!(b.2, "the stage ticks are read behind");
+    let v = get(format!("{tab}&fresh=1")).await;
+    assert_eq!(
+        v["rows"][49]["stages"][0]["name"], "Build",
+        "fresh waits for them"
+    );
+    take(&j);
+
+    // A re-open: the cache answers; the forced refresh runs behind.
+    let (ms, v, behind) = timed(&picker).await;
+    eprintln!("re-open: {ms} ms");
+    assert!(ms <= 20 && behind, "{ms} ms");
+    assert_eq!(v["rows"][0]["number"], 60);
+    let (ms, _, _) = timed(&tab).await;
+    assert!(ms <= 20, "{ms} ms");
+    get(format!("{picker}&fresh=1")).await;
+    let seen = lists(&take(&j));
+    assert!(
+        seen.len() == 1 && seen[0].contains("lastBuild["),
+        "{seen:?}"
+    );
+
+    // One new build finished upstream: the refresh reads that build alone.
+    jobs.lock().unwrap().get_mut("api").unwrap().newest = 61;
+    let (ms, v, behind) = timed(&picker).await;
+    assert!(ms <= 20 && behind, "{ms} ms");
+    assert_eq!(v["rows"][0]["number"], 60, "the kept rows at once");
+    let v = get(format!("{tab}&fresh=1")).await;
+    assert_eq!(v["rows"][0]["number"], 61);
+    let seen = take(&j);
+    assert_eq!(lists(&seen).len(), 1, "the probe carries #61: {seen:?}");
+    assert!(lists(&seen)[0].contains("lastBuild["), "{seen:?}");
+    assert_eq!(served(&jobs, 61), 0, "no page read for it");
+
+    // In-memory state gone (token, HTTP client and answer caches): still no wait.
+    let web = reqwest::Client::new();
+    let patch = |body: Value| {
+        web.patch(format!("{base}/jenkins/controllers/{id}"))
+            .json(&body)
+            .send()
+    };
+    assert!(patch(json!({"color": "blue"}))
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    otto_jenkins::client::forget_changing("");
+    let k0 = keychain.reads.load(Ordering::SeqCst);
+    let (ms, v, _) = timed(&picker).await;
+    eprintln!("after dropping in-memory state: {ms} ms");
+    assert!(ms <= 20, "{ms} ms");
+    assert_eq!(v["rows"][0]["number"], 61);
+    let (ms, _, behind) = timed(&tab).await;
+    assert!(ms <= 20 && behind, "{ms} ms: joins the picker's refresh");
+    assert_eq!(
+        keychain.reads.load(Ordering::SeqCst),
+        k0,
+        "the request path read no token"
+    );
+    get(format!("{picker}&fresh=1")).await;
+    take(&j);
+
+    // Another Jenkins user on the controller: the kept rows are not theirs.
+    assert!(patch(json!({"username": "someone-else"}))
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    let v = get(format!("{base}/jenkins/search?q=env-60")).await;
+    assert_eq!(v["total"], 0, "{v}");
+    let p = get(format!("{base}/jenkins/pins")).await;
+    assert_eq!(p, json!([]));
+    meter.done.store(0, Ordering::SeqCst);
+    let (_, v, _) = timed(&picker).await;
+    assert_eq!(
+        meter.done.load(Ordering::SeqCst),
+        1,
+        "read again, as a first open"
+    );
+    assert_eq!(v["rows"][0]["number"], 61);
+    assert_eq!(
+        get(format!("{base}/jenkins/search?q=env-60")).await["total"],
+        1
+    );
+}
+
+/// The before/after table of the History tab (`--nocapture`, no
+/// assertions, so it runs on old code too): ms until the rows show, and the
+/// upstream requests answered by then / in all once the work behind settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+async fn history_route_map() {
+    let jobs = jobs_with(&[("api", 60, &[])]);
+    let meter = Arc::new(Meter {
+        delay: Duration::from_millis(100),
+        ..Meter::default()
+    });
+    let j = jenkins_metered(jobs.clone(), meter.clone()).await;
+    let keychain = Arc::new(crate::perf::SlowSecrets::default());
+    let (base, id, _) = crate::routes::otto_with(j.port, keychain.clone()).await;
+    let h = format!("{base}/jenkins/controllers/{id}/history?job=api&kept=1");
+    let (tab, picker) = (
+        format!("{h}&limit=50&stages=true"),
+        format!("{h}&limit=30&refresh=true"),
+    );
+    let mut out = String::from("| step | ms until rows | upstream before rows | upstream in all | Keychain reads before rows |\n|---|---|---|---|---|\n");
+    let mut row = |step: &str, ms: u128, k0: usize| {
+        let before = meter.done.load(Ordering::SeqCst);
+        let kc = keychain.reads.load(Ordering::SeqCst) - k0;
+        std::thread::sleep(Duration::from_millis(1500));
+        let all = take(&j).len();
+        meter.done.store(0, Ordering::SeqCst);
+        out.push_str(&format!("| {step} | {ms} | {before} | {all} | {kc} |\n"));
+    };
+    let t = Instant::now();
+    tokio::join!(timed(&picker), timed(&tab));
+    row("first open (picker + tab)", t.elapsed().as_millis(), 0);
+    let k0 = keychain.reads.load(Ordering::SeqCst);
+    let t = Instant::now();
+    tokio::join!(timed(&picker), timed(&tab));
+    row("re-open", t.elapsed().as_millis(), k0);
+    jobs.lock().unwrap().get_mut("api").unwrap().newest = 61;
+    tokio::time::sleep(FRESH).await;
+    let k0 = keychain.reads.load(Ordering::SeqCst);
+    let t = Instant::now();
+    tokio::join!(timed(&picker), timed(&tab));
+    row("re-open, one new build", t.elapsed().as_millis(), k0);
+    let web = reqwest::Client::new();
+    web.patch(format!("{base}/jenkins/controllers/{id}"))
+        .json(&json!({"color": "blue"}))
+        .send()
+        .await
+        .unwrap();
+    otto_jenkins::client::forget_changing("");
+    let k0 = keychain.reads.load(Ordering::SeqCst);
+    let t = Instant::now();
+    tokio::join!(timed(&picker), timed(&tab));
+    row(
+        "re-open after dropping in-memory state",
+        t.elapsed().as_millis(),
+        k0,
+    );
+    eprintln!("{out}");
+}
+
+/// Not used: the forced `refresh=true` of the picker skips the 15 s window.
+const FRESH: Duration = Duration::ZERO;
+
+/// Live, against `dev/jenkins-sandbox` (skips without it): a counting proxy
+/// in front of the real Jenkins (as the reader) shows a first History open
+/// of `acme/shop-build` is ONE request, and its rows carry what the
+/// per-build reads gave (version, branch, commit, parameters, who).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandbox_a_first_open_is_one_call_to_a_real_jenkins() {
+    let path = std::env::var("OTTO_JENKINS_SANDBOX_ENV").unwrap_or_else(|_| {
+        let tmp = std::env::var("TMPDIR").unwrap_or("/tmp".into());
+        format!("{}/otto-jenkins-sandbox.env", tmp.trim_end_matches('/'))
+    });
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        eprintln!("SKIP: no Jenkins sandbox env file at {path}");
+        return;
+    };
+    let env: HashMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
+    let auth = b64(format!("otto-reader:{}", env["OTTO_JS_READER_TOKEN"]).as_bytes());
+    let j = fake(move |line| {
+        use std::io::{Read, Write};
+        let path = line.split_whitespace().nth(1).unwrap_or("/");
+        let mut s = std::net::TcpStream::connect("127.0.0.1:18080").unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:18080\r\nAuthorization: Basic {auth}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        out
+    })
+    .await;
+    let (base, id, _) = otto(j.port).await;
+    let h = format!("{base}/jenkins/controllers/{id}/history?job=acme/shop-build&limit=50");
+    let v = get(h.clone()).await;
+    let seen = take(&j);
+    eprintln!("first open: {} request(s): {seen:?}", seen.len());
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let rows = v["rows"].as_array().unwrap();
+    assert!(rows.len() >= 45, "{}", rows.len());
+    let r = rows.iter().find(|r| r["number"] == 45).unwrap();
+    eprintln!("#45: {r}");
+    assert_eq!(r["version"], "2.0.45");
+    assert_eq!(r["commit"], "abc1045");
+    assert_eq!(r["started_by"], "Ada Admin");
+    assert!(r["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "NOTE"));
+    let v = get(format!("{h}&stages=true&fresh=1")).await;
+    let ticks = take(&j).len();
+    eprintln!(
+        "stage ticks behind: {ticks} request(s); #45: {}",
+        v["rows"][0]["stages"]
+    );
+    assert!(v["rows"][0]["stages"].is_array());
+}
+
+fn b64(bytes: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    bytes
+        .chunks(3)
+        .flat_map(|c| {
+            let n = (c[0] as u32) << 16
+                | (*c.get(1).unwrap_or(&0) as u32) << 8
+                | *c.get(2).unwrap_or(&0) as u32;
+            (0..4).map(move |i| {
+                if i <= c.len() {
+                    A[(n >> (18 - 6 * i) & 63) as usize] as char
+                } else {
+                    '='
+                }
+            })
+        })
+        .collect()
+}
+
+fn served(jobs: &Mutex<HashMap<String, Job>>, n: u64) -> usize {
+    jobs.lock().unwrap()["api"]
+        .served
+        .get(&n)
+        .copied()
+        .unwrap_or(0)
 }
 
 #[tokio::test]
@@ -300,10 +581,10 @@ async fn a_job_keeps_its_newest_builds_once_new_ones_arrive() {
     );
 
     // A refresh with nothing new keeps them; a new build drops all past the newest KEEP.
-    get(format!("{h}&refresh=true")).await;
+    get(format!("{h}&refresh=true&fresh=1")).await;
     assert_eq!(cached("api").await.0, (keep + 100) as i64);
     jobs.lock().unwrap().get_mut("api").unwrap().newest = newest + 1;
-    let v = get(format!("{h}&refresh=true")).await;
+    let v = get(format!("{h}&refresh=true&fresh=1")).await;
     assert_eq!(
         cached("api").await,
         (keep as i64, (newest + 2 - keep) as i64)
@@ -330,7 +611,9 @@ async fn stage_ticks_are_fetched_lazily_and_kept_for_finished_builds() {
     let h = format!("{base}/jenkins/controllers/{id}/history?job=api");
     get(format!("{h}&refresh=true")).await;
     take(&j);
-    let v = get(format!("{h}&limit=3&stages=true")).await;
+    let (_, _, behind) = timed(&format!("{h}&limit=3&stages=true&kept=1")).await;
+    assert!(behind, "read behind the `kept=1` answer");
+    let v = get(format!("{h}&limit=3&stages=true&fresh=1")).await;
     let seen = take(&j);
     // Rows #12, #11, #10 plus the failed #5 of the summary window.
     assert_eq!(
@@ -347,11 +630,11 @@ async fn stage_ticks_are_fetched_lazily_and_kept_for_finished_builds() {
         json!({"name": "Test", "failures": 2, "of_failures": 2})
     );
     // Again within a second: the running #12's stages are shared too.
-    get(format!("{h}&limit=3&stages=true")).await;
+    get(format!("{h}&limit=3&stages=true&fresh=1")).await;
     assert!(!take(&j).iter().any(|l| l.contains("stages/tree")));
     // Later: only the running #12 is asked.
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    get(format!("{h}&limit=3&stages=true")).await;
+    get(format!("{h}&limit=3&stages=true&fresh=1")).await;
     let seen = take(&j);
     assert_eq!(
         seen.iter().filter(|l| l.contains("stages/tree")).count(),
@@ -489,7 +772,7 @@ async fn pins_are_per_person_idempotent_and_refresh_on_the_tick() {
     let list = get(format!("{base}/jenkins/pins?refresh=true")).await;
     assert!(list[0].get("last_build").is_none(), "{list}");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(take(&j).len(), 2, "lastBuild + one page");
+    assert_eq!(take(&j).len(), 1, "one page");
     let list = get(format!("{base}/jenkins/pins")).await;
     assert_eq!(list[0]["last_build"]["number"], 3);
     // The next tick within 15 s asks nothing.
@@ -603,4 +886,36 @@ async fn the_fill_reads_only_stale_jobs_four_at_a_time_and_can_be_cancelled() {
     let after = get(f.clone()).await;
     assert_eq!(after["state"], "cancelled");
     assert!(after["jobs_done"].as_u64().unwrap() < 10, "{after}");
+}
+
+/// Only `kept=1` gets the kept rows while a refresh runs behind. A plain
+/// read (an agent's, a script's) waits for Jenkins and shows the build that
+/// finished meanwhile; `kept=1&fresh=1` waits too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_kept_history_read_gets_rows_a_refresh_may_change() {
+    let jobs = jobs_with(&[("api", 10, &[10])]);
+    let meter = Arc::new(Meter {
+        delay: Duration::from_millis(100),
+        ..Meter::default()
+    });
+    let j = jenkins_metered(jobs.clone(), meter.clone()).await;
+    let (base, id, _) = otto(j.port).await;
+    let h = format!("{base}/jenkins/controllers/{id}/history?job=api&refresh=true");
+    let (_, v, _) = timed(&h).await;
+    assert_eq!(v["rows"][0]["building"], true, "{v}");
+
+    // #10 finished upstream: the plain read waits for it.
+    jobs.lock().unwrap().get_mut("api").unwrap().running.clear();
+    let (ms, v, behind) = timed(&h).await;
+    assert!(!behind && ms >= 100, "{ms} ms");
+    assert_eq!(v["rows"][0]["building"], false, "{v}");
+
+    // #11 finished upstream: `kept=1` answers the rows at once, marked.
+    jobs.lock().unwrap().get_mut("api").unwrap().newest = 11;
+    let (ms, v, behind) = timed(&format!("{h}&kept=1")).await;
+    assert!(behind && ms < 100, "{ms} ms");
+    assert_eq!(v["rows"][0]["number"], 10, "the kept rows");
+    let (_, v, behind) = timed(&format!("{h}&kept=1&fresh=1")).await;
+    assert!(!behind);
+    assert_eq!(v["rows"][0]["number"], 11, "{v}");
 }

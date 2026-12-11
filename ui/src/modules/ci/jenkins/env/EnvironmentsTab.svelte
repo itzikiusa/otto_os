@@ -8,8 +8,8 @@
   // the rows paint, envModel.approvalFor), and a Live column when Argo CD knows a row's application (argoLinks.ts,
   // loaded only when a row names one; a `live` prop overrides). Pick two
   // rows to compare them; the source repository's releases sit below. Read
-  // only when the tab opens (a read under a minute old is reused; an older
-  // one, kept on disk too, shows at once while it refreshes) or on Refresh. Kept per connection + job (envState): the two rows compared,
+  // only when the tab opens (a read under a minute old is reused; else the
+  // daemon's saved answer shows at once while it refreshes) or on Refresh. Kept per connection + job (envState): the two rows compared,
   // the releases filter and kind, the scroll. Phone: stacked rows.
   import { onMount, tick, untrack } from 'svelte';
   import Badge from '../../../../lib/components/Badge.svelte';

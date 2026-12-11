@@ -734,9 +734,16 @@ async fn source_commits_on_branches_outside_the_filter_are_found() {
     let rows = read_environments(&reader, &link).await.unwrap();
     let versions: Vec<&str> = rows.iter().filter_map(|r| r.version.as_deref()).collect();
     let (mut seen, mut steps) = (0, Vec::new());
-    let s = sources(&reader, &f.source, "deployed, hotfix", None, &versions)
-        .await
-        .unwrap();
+    let s = sources(
+        &reader,
+        &f.source,
+        "deployed, hotfix",
+        None,
+        &versions,
+        true,
+    )
+    .await
+    .unwrap();
     // The card lists the filter's refs only…
     let mut names: Vec<&str> = s.refs.iter().map(|r| r.name.as_str()).collect();
     names.sort();
@@ -750,9 +757,16 @@ async fn source_commits_on_branches_outside_the_filter_are_found() {
     let want = BTreeMap::from([(&rel[..8], rel.as_str()), (&feat[..8], feat.as_str())]);
     assert_eq!(got, want);
     steps.push(("first card read", net(&f.source, &mut seen)));
-    sources(&reader, &f.source, "deployed, hotfix", None, &versions)
-        .await
-        .unwrap();
+    sources(
+        &reader,
+        &f.source,
+        "deployed, hotfix",
+        None,
+        &versions,
+        true,
+    )
+    .await
+    .unwrap();
     steps.push(("card again", net(&f.source, &mut seen)));
     let rows = with_sources(&reader, &link, rows).await;
     let by: Vec<_> = rows[..2]
@@ -821,7 +835,7 @@ async fn a_release_branch_that_moved_on_is_found_by_its_release() {
 async fn sources_list_matching_branches_and_tags() {
     let f = fixture();
     let reader = Reader::new(&f.data);
-    let s = sources(&reader, &f.source, "release, V1", None, &[])
+    let s = sources(&reader, &f.source, "release, V1", None, &[], true)
         .await
         .unwrap();
     // (Their order is by date: source_refs_are_newest_first_by_tag_or_commit_date.)
@@ -841,7 +855,9 @@ async fn sources_list_matching_branches_and_tags() {
     );
     assert!(s.refs.iter().all(|r| r.date.is_some()), "{:?}", s.refs);
     assert!(!s.truncated);
-    let all = sources(&reader, &f.source, "", None, &[]).await.unwrap();
+    let all = sources(&reader, &f.source, "", None, &[], true)
+        .await
+        .unwrap();
     assert_eq!(all.refs.len(), 4, "{:?}", all.refs);
 }
 
@@ -1032,14 +1048,29 @@ async fn folders_per_environment_on_one_branch() {
     );
 }
 
+/// Commit `text` as `file` on the fixture's deploy `main` and push it.
+fn deploy_main(f: &Fixture, file: &str, text: &str) {
+    let work = f._tmp.path().join("deploy-work");
+    g(&work, &["checkout", "-q", "-f", "main"]);
+    commit(&work, file, text, "main");
+    let bare = f.deploy.trim_start_matches("ssh://localhost");
+    let bare = bare.trim_start_matches("file://");
+    g(&work, &["push", "-q", "-f", bare, "main"]);
+}
+
 #[tokio::test]
-async fn the_cache_holds_no_file_it_did_not_read() {
-    let f = fixture();
+async fn the_cache_holds_no_file_over_the_limit_and_fetches_nothing_more() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    // A rendered manifest beside the version files, over the 32 KB limit.
+    deploy_main(&f, "envs/rendered/all.yaml", &"x: 1\n".repeat(16 * 1024));
     let reader = Reader::new(&f.data);
-    let link = folders_link(&f);
-    let mut only_staging = link.clone();
+    let mut only_staging = folders_link(&f);
     only_staging.environments.truncate(1);
-    read_environments(&reader, &only_staging).await.unwrap();
+    let mut seen = 0;
+    let rows = read_environments(&reader, &only_staging).await.unwrap();
+    assert_eq!(rows[0].build, Some(12));
+    assert_eq!(net(&f.deploy, &mut seen), 1, "no second fetch");
     let dir = reader.repo_dir(&f.deploy);
     let blob = |p: &str| {
         let spec = format!("refs/otto/heads/main:{p}");
@@ -1054,9 +1085,32 @@ async fn the_cache_holds_no_file_it_did_not_read() {
     };
     assert!(blob("envs/staging/gateway/values.yml"));
     assert!(
-        !blob("envs/production/gateway/values.yml"),
-        "fetched a file nobody read"
+        !blob("envs/rendered/all.yaml"),
+        "fetched a file over the limit"
     );
+}
+
+#[tokio::test]
+async fn a_path_link_reads_in_one_network_git_and_a_big_file_in_two() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let reader = Reader::new(&f.data);
+    let link = folders_link(&f);
+    let mut seen = 0;
+    let rows = read_environments(&reader, &link).await.unwrap();
+    assert_eq!((rows[0].build, rows[1].build), (Some(12), Some(11)));
+    assert_eq!(
+        net(&f.deploy, &mut seen),
+        1,
+        "first read ever, 100 commits deep"
+    );
+    // Staging's version file grows over the limit: right, in two.
+    let pad = format!("# {}\n", "x".repeat(40 * 1024));
+    let yml = format!("{pad}app:\n  service:\n    version: 1.0.7-77-abcdef7\n");
+    deploy_main(&f, "envs/staging/gateway/values.yml", &yml);
+    let rows = read_environments(&reader, &link).await.unwrap();
+    assert_eq!((rows[0].build, rows[1].build), (Some(77), Some(11)));
+    assert_eq!(net(&f.deploy, &mut seen), 2, "the heads, then the big file");
 }
 
 #[tokio::test]
@@ -1076,9 +1130,9 @@ async fn a_source_path_narrows_the_commits_to_that_folder() {
 
 /// A stand-in `ssh` for `ssh://localhost/<path>` addresses: it serves the
 /// local repository at `<path>` and logs every connection — `ls-remote`,
-/// `fetch`, a lazy blob fetch inside `cat-file` — to `<path>/net.log`.
-pub(super) const FAKE_SSH: &str =
-    r#"sh -c 'eval "set -- $2"; echo "$1" >> "$2/net.log"; unset GIT_DIR; exec "$@"' fake-ssh"#;
+/// `fetch`, a lazy blob fetch inside `cat-file` — to `<path>/net.log`,
+/// after sleeping the seconds `<path>/net.delay` names, if any (a slow host).
+pub(super) const FAKE_SSH: &str = r#"sh -c 'eval "set -- $2"; echo "$1" >> "$2/net.log"; if [ -f "$2/net.delay" ]; then sleep "$(cat "$2/net.delay")"; fi; unset GIT_DIR; exec "$@"' fake-ssh"#;
 
 /// The fixture's repositories behind [`FAKE_SSH`].
 fn over_ssh(f: &mut Fixture) {
@@ -1114,7 +1168,7 @@ fn deploy_version(f: &Fixture, branch: &str, version: &str, new: bool) {
 }
 
 #[tokio::test]
-async fn a_read_costs_two_network_gits_whatever_the_environments() {
+async fn a_read_costs_one_network_git_whatever_the_environments() {
     let mut f = fixture();
     over_ssh(&mut f);
     let mut s = set();
@@ -1153,9 +1207,9 @@ async fn a_read_costs_two_network_gits_whatever_the_environments() {
     assert_eq!(
         steps,
         [
-            ("first read", 2),
+            ("first read", 1),
             ("nothing moved", 1),
-            ("one branch moved", 2),
+            ("one branch moved", 1),
             ("compare after a read", 0)
         ]
     );
@@ -1197,18 +1251,18 @@ async fn the_source_card_costs_two_network_gits_then_one() {
     over_ssh(&mut f);
     let reader = Reader::new(&f.data);
     let (mut seen, mut steps) = (0, Vec::new());
-    let s = sources(&reader, &f.source, "release, v1", None, &[])
+    let s = sources(&reader, &f.source, "release, v1", None, &[], true)
         .await
         .unwrap();
     assert_eq!(s.refs.len(), 2);
     steps.push(("first read", net(&f.source, &mut seen)));
-    sources(&reader, &f.source, "release, v1", None, &[])
+    sources(&reader, &f.source, "release, v1", None, &[], true)
         .await
         .unwrap();
     steps.push(("no new ref", net(&f.source, &mut seen)));
     let bare = f.source.trim_start_matches("ssh://localhost");
     g(Path::new(bare), &["tag", "v1.0.2", &f.c[1]]);
-    let s = sources(&reader, &f.source, "release, v1", None, &[])
+    let s = sources(&reader, &f.source, "release, v1", None, &[], true)
         .await
         .unwrap();
     assert_eq!(s.refs.len(), 3);
@@ -1299,7 +1353,7 @@ async fn source_refs_are_newest_first_by_tag_or_commit_date() {
     serve_filters(&bare);
     let url = format!("file://{}", bare.display());
     let reader = Reader::new(&tmp.path().join("data"));
-    let s = sources(&reader, &url, "deployed, release", None, &[])
+    let s = sources(&reader, &url, "deployed, release", None, &[], true)
         .await
         .unwrap();
     let got: Vec<(&str, String)> = s
@@ -1336,7 +1390,7 @@ async fn source_refs_are_newest_first_by_tag_or_commit_date() {
         root: blocked,
         net_timeout: Duration::from_secs(30),
     };
-    let s = sources(&reader, &url, "deployed, release", None, &[])
+    let s = sources(&reader, &url, "deployed, release", None, &[], true)
         .await
         .unwrap();
     let got: Vec<(&str, bool)> = s
@@ -1369,4 +1423,296 @@ async fn a_long_source_fetch_does_not_hold_up_the_deploy_read() {
     .expect("the deploy read waited for the source repository's writer")
     .unwrap();
     assert_eq!(rows[0].build, Some(12));
+}
+
+/// Each network git to `url` (behind [`FAKE_SSH`]) takes `secs` from now on.
+fn slow(url: &str, secs: u32) {
+    let dir = url.trim_start_matches("ssh://localhost");
+    std::fs::write(format!("{dir}/net.delay"), secs.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_held_table_answers_at_once_and_refreshes_behind() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let mut link = fixture_link(&f);
+    link.environments.truncate(2);
+    let reader = Reader::new(&f.data);
+    let mut seen = 0;
+    let first = environments(&reader, "job".into(), link.clone(), false)
+        .await
+        .unwrap();
+    assert!(!first.refreshing);
+    assert_eq!(net(&f.deploy, &mut seen), 1, "never read: the read itself");
+    slow(&f.deploy, 2);
+    // Held: the saved rows at once, a read behind them.
+    let t = Instant::now();
+    let held = environments(&reader, "job".into(), link.clone(), false)
+        .await
+        .unwrap();
+    let took = t.elapsed();
+    assert!(took < Duration::from_millis(200), "{took:?}");
+    assert!(held.refreshing);
+    assert_eq!(held.rows, first.rows);
+    assert_eq!(held.read_at, first.read_at);
+    // Two fresh asks join that read: one network git in all (nothing moved).
+    let t = Instant::now();
+    let (a, b) = tokio::join!(
+        environments(&reader, "job".into(), link.clone(), true),
+        environments(&reader, "job".into(), link.clone(), true)
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    assert!(!a.refreshing && !b.refreshing);
+    assert_eq!((a.read_at, &a.rows), (b.read_at, &first.rows));
+    assert!(a.read_at > first.read_at);
+    assert_eq!(net(&f.deploy, &mut seen), 1);
+    // A deploy moved staging: held answers the old version at once, fresh the new.
+    deploy_version(&f, "eu/staging/shop/gateway", "1.0.9-29-abcdef9", false);
+    let t = Instant::now();
+    let held = environments(&reader, "job".into(), link.clone(), false)
+        .await
+        .unwrap();
+    assert!(
+        t.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(held.rows[0].build, Some(12));
+    let fresh = environments(&reader, "job".into(), link.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(fresh.rows[0].build, Some(29));
+    assert_eq!(
+        net(&f.deploy, &mut seen),
+        1,
+        "the heads with the moved file"
+    );
+    // A restart: nothing in memory, the saved answer on disk still answers at once.
+    let flying = FLIGHTS
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with(&reader.root));
+    assert!(!flying);
+    let t = Instant::now();
+    let after = environments(&Reader::new(&f.data), "job".into(), link, false)
+        .await
+        .unwrap();
+    assert!(
+        t.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(after.rows, fresh.rows);
+    assert!(after.refreshing);
+}
+
+#[tokio::test]
+async fn the_first_source_card_answers_after_one_network_git() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    slow(&f.source, 2);
+    let reader = Reader::new(&f.data);
+    let mut seen = 0;
+    let t = Instant::now();
+    let first = sources(&reader, &f.source, "release, v1", None, &[], false)
+        .await
+        .unwrap();
+    let took = t.elapsed();
+    // The list once ls-remote gives it; the history fetch runs behind.
+    assert!(took < Duration::from_millis(3500), "{took:?}");
+    assert_eq!(net(&f.source, &mut seen), 1);
+    assert!(first.refreshing);
+    assert_eq!(first.refs.len(), 2);
+    assert!(
+        first.refs.iter().all(|r| r.date.is_none()),
+        "nothing held yet"
+    );
+    // The follow-up joins that fetch: dated, newest first.
+    let dated = sources(&reader, &f.source, "release, v1", None, &[], true)
+        .await
+        .unwrap();
+    assert!(!dated.refreshing);
+    assert!(
+        dated.refs.iter().all(|r| r.date.is_some()),
+        "{:?}",
+        dated.refs
+    );
+    assert_eq!(
+        net(&f.source, &mut seen),
+        1,
+        "the fetch only: no second ls-remote"
+    );
+    // Held: at once, as dated, a read behind.
+    let t = Instant::now();
+    let held = sources(&reader, &f.source, "release, v1", None, &[], false)
+        .await
+        .unwrap();
+    assert!(
+        t.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        t.elapsed()
+    );
+    assert!(held.refreshing);
+    assert_eq!(held.refs, dated.refs);
+}
+
+/// The before/after table: each step's time and network gits with every
+/// network git taking 2 s (the hosted remote's SSH handshake). Prints only.
+/// `cargo test -p otto-jenkins --lib -- --ignored --nocapture measure_reads_on_a_slow_host`
+#[tokio::test]
+#[ignore]
+async fn measure_reads_on_a_slow_host() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let mut link = fixture_link(&f);
+    link.environments.truncate(2);
+    slow(&f.deploy, 2);
+    slow(&f.source, 2);
+    let reader = Reader::new(&f.data);
+    let (mut dseen, mut sseen) = (0, 0);
+    let mut step = |what: &str, t: Instant, f: &Fixture| {
+        let (d, s) = (net(&f.deploy, &mut dseen), net(&f.source, &mut sseen));
+        eprintln!("| {what} | {} ms | {} |", t.elapsed().as_millis(), d + s);
+    };
+    let t = Instant::now();
+    environments(&reader, "j".into(), link.clone(), false)
+        .await
+        .unwrap();
+    step("environments first", t, &f);
+    let t = Instant::now();
+    environments(&reader, "j".into(), link.clone(), false)
+        .await
+        .unwrap();
+    step("environments again", t, &f);
+    let t = Instant::now();
+    environments(&reader, "j".into(), link.clone(), true)
+        .await
+        .unwrap();
+    step("environments fresh=1 (joins the read)", t, &f);
+    let t = Instant::now();
+    environments(&Reader::new(&f.data), "j".into(), link.clone(), false)
+        .await
+        .unwrap();
+    step("environments after a restart", t, &f);
+    let t = Instant::now();
+    environments(&reader, "j".into(), link.clone(), true)
+        .await
+        .unwrap();
+    step("(its refresh, fresh=1)", t, &f);
+    let t = Instant::now();
+    sources(&reader, &f.source, "release, v1", None, &[], false)
+        .await
+        .unwrap();
+    step("sources first", t, &f);
+    let t = Instant::now();
+    sources(&reader, &f.source, "release, v1", None, &[], true)
+        .await
+        .unwrap();
+    step("sources follow-up fresh=1", t, &f);
+    let t = Instant::now();
+    sources(&reader, &f.source, "release, v1", None, &[], false)
+        .await
+        .unwrap();
+    step("sources again", t, &f);
+    let t = Instant::now();
+    compare(&reader, &link, "Staging", "Production")
+        .await
+        .unwrap();
+    step("compare", t, &f);
+}
+
+/// The deploy repository's bare stand-in behind [`FAKE_SSH`].
+fn deploy_bare(f: &Fixture) -> &Path {
+    Path::new(f.deploy.trim_start_matches("ssh://localhost"))
+}
+
+#[tokio::test]
+async fn a_version_file_over_the_size_limit_comes_in_a_second_fetch() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let work = f._tmp.path().join("deploy-work");
+    let branch = "eu/staging/shop/gateway";
+    g(&work, &["checkout", "-q", "-f", branch]);
+    // 300 KB: over the 32k the head fetch brings along.
+    let pad = format!("# {}\n", "x".repeat(300 * 1024));
+    let yml = format!("{pad}app:\n  service:\n    version: 1.0.7-77-abcdef7\n");
+    commit(&work, "values.yml", &yml, "big values");
+    g(
+        &work,
+        &[
+            "push",
+            "-q",
+            "-f",
+            deploy_bare(&f).to_str().unwrap(),
+            branch,
+        ],
+    );
+    let mut link = fixture_link(&f);
+    link.environments.truncate(2);
+    let reader = Reader::new(&f.data);
+    let mut seen = 0;
+    let rows = read_environments(&reader, &link).await.unwrap();
+    assert_eq!(rows[0].build, Some(77), "{rows:?}");
+    assert_eq!(rows[1].build, Some(11), "{rows:?}");
+    assert_eq!(net(&f.deploy, &mut seen), 2, "the heads, then the big file");
+}
+
+#[tokio::test]
+async fn a_cache_made_the_old_way_still_reads() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let mut link = fixture_link(&f);
+    link.environments.truncate(2);
+    let reader = Reader::new(&f.data);
+    // The old read: the heads with no file contents (blob:none), then the
+    // version files in a fetch of their own.
+    let heads: BTreeMap<String, String> = link
+        .environments
+        .iter()
+        .map(|e| {
+            let sha = g(deploy_bare(&f), &["rev-parse", &e.branch]);
+            (format!("refs/heads/{}", e.branch), sha)
+        })
+        .collect();
+    reader
+        .fetch(&f.deploy, &heads, Some(1), None)
+        .await
+        .unwrap();
+    let old = cached_environments(&reader, &link).await.unwrap();
+    let mut seen = 0;
+    assert_eq!(net(&f.deploy, &mut seen), 2);
+    // Read now: the same rows, one network git.
+    assert_eq!(read_environments(&reader, &link).await.unwrap(), old);
+    assert_eq!(old[0].build, Some(12));
+    assert_eq!(net(&f.deploy, &mut seen), 1);
+    // A deploy moves staging: its new version file rides in that one fetch.
+    deploy_version(&f, "eu/staging/shop/gateway", "1.0.9-29-abcdef9", false);
+    let rows = read_environments(&reader, &link).await.unwrap();
+    assert_eq!(rows[0].build, Some(29));
+    assert_eq!(rows[1].build, Some(11));
+    assert_eq!(net(&f.deploy, &mut seen), 1);
+}
+
+#[tokio::test]
+async fn the_table_behind_a_saved_answer_refreshes_in_one_network_git() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let mut link = fixture_link(&f);
+    link.environments.truncate(2);
+    let reader = Reader::new(&f.data);
+    let mut seen = 0;
+    environments(&reader, "j".into(), link.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(net(&f.deploy, &mut seen), 1, "first read ever");
+    deploy_version(&f, "eu/production/shop/gateway", "1.0.8-58-abcdef8", false);
+    let fresh = environments(&reader, "j".into(), link, true).await.unwrap();
+    assert_eq!(fresh.rows[1].build, Some(58));
+    assert_eq!(
+        net(&f.deploy, &mut seen),
+        1,
+        "one environment's version moved"
+    );
 }

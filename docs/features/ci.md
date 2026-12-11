@@ -93,6 +93,21 @@ instead of on the kept build.
   which level was shown. Returning to the page paints the kept build from
   memory with no request first, then refreshes once after the frame. A kept
   build Jenkins no longer has opens the job's newest, with a one-line note.
+- **Saved answers.** The daemon keeps on disk what it read from Jenkins
+  (`crates/otto-jenkins/src/kept.rs`, per controller and token): a job tree,
+  job or build read seen before answers the page at once, also after a
+  restart, and the page swaps in Jenkins' answer when it lands (a quiet "Refreshing…" next
+  to the title meanwhile; open folders, selection and scroll stay). A finished
+  build's header, stages, tests, changes and answered inputs are read from
+  Jenkins once. A copy that may be old (a job tree, a running build, History
+  rows, Environments) goes only to a read that asks for it (`kept=1`, the
+  page's paint reads): the agent tools, workflows and scripts read plainly
+  and get Jenkins' (or git's) answer now, so an agent never acts on "waiting
+  for input" or "last build green" from an old copy. A running or paused
+  build's log shows what the daemon already holds when its page opens
+  (`kept=1` on the first outline read) while the due read from Jenkins runs
+  behind; the page's next poll shows the new lines. Size and clean-up:
+  Settings → Storage, "CI/CD saved answers".
 - **Phone and tablet.** The job list is the page on a phone (60 px, two-line
   rows); a job pushes its build with "‹ Jobs", and back returns to the same
   scroll with the same groups open. The build's facts fold to status, build
@@ -106,7 +121,7 @@ Live check: `ui/e2e/desktop-jenkins-console.spec.ts` against the sandbox
 
 Contract: `docs/contracts/api.md` "Jenkins: pins, build facts, history and
 search". Code: `crates/otto-jenkins/src/facts.rs` (the cache), `history.rs`
-(History, Find builds, the fill), `pins.rs`; migration 0266.
+(History, Find builds, the fill), `pins.rs`; migrations 0266 and 0274.
 
 - **Pins** are saved in the daemon per person and controller, so a job pinned
   in one window is pinned in every window and on the phone. Pinning sends
@@ -118,11 +133,21 @@ search". Code: `crates/otto-jenkins/src/facts.rs` (the cache), `history.rs`
   asks, the stage ticks. They come from Jenkins' job API with a field list, a
   page at a time.
 - **When Otto asks Jenkins.** A finished build is fetched once and never
-  again. A refresh costs one request when nothing changed (the job's newest
-  build number), plus one for the new builds, plus one per build that was
+  again. A job's first read is one request (its newest 50 builds). A refresh
+  costs one request when nothing changed or one build is new (the job's
+  newest build, read whole), plus one page when more builds are new or were
   still running. A job refreshed in the last 15 s is not asked again. Refreshes
   happen when a job is opened, for pinned jobs on the page's 15 s status tick,
   and in "Search all jobs". Nothing else polls.
+- **History opens at once.** For a job Otto has read before (in this run or
+  before a restart: the cache is in otto.db), History answers from the cache
+  without waiting on Jenkins (the page reads with `kept=1`; a plain read, an
+  agent's, waits); the refresh and missing stage ticks run behind and the rows
+  they bring slide in (`X-Otto-Refreshing: 1`, then the page asks again with
+  `fresh=1`) without moving the scroll position, the selection or
+  the filters. Only a job Otto never read waits, for one request.
+- **Whose rows.** Cached builds are served only while the controller keeps the
+  address and Jenkins user that read them; another user starts the job over.
 - **Version.** Read with a per-controller regex (`version_pattern` on the
   controller, **Version pattern** in Connections… → edit) from the display name, then the description, then the
   parameter values. The default reads `1.02.03` from

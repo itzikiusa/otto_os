@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -283,17 +284,20 @@ impl JenkinsClient {
                 Some(h) => h,
                 None => http_client(guard_for(target))?,
             },
-            scope: format!("{base}\n{}\n{:x}", target.username, {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                target.token.hash(&mut h);
-                h.finish()
+            scope: format!("{base}\n{}\n{}", target.username, {
+                use sha2::Digest;
+                hex::encode(&sha2::Sha256::digest(target.token.as_bytes())[..8])
             })
             .into(),
             base,
             username: target.username.clone(),
             token: target.token.clone(),
         })
+    }
+
+    /// Whose answers these are (controller URL, user, a hash of the token).
+    pub fn scope(&self) -> &str {
+        &self.scope
     }
 
     /// [`Self::scope`]-prefixed key of `path` (a build's markers use it too).
@@ -305,49 +309,85 @@ impl JenkinsClient {
     /// `fetch`, and a successful answer is reused for `ttl` (from when it
     /// was asked; [`Duration::ZERO`] = in-flight only, [`FOREVER`] = until
     /// evicted). A failure is never kept. Bounded by [`MEMO_MAX_BYTES`].
+    ///
+    /// Past that an immutable saved copy ([`crate::kept`], a finished
+    /// build's) answers every read but a [`Reading::Fresh`] one; any other
+    /// copy only a [`Reading::Kept`] one, at once, with a refresh behind it.
+    /// Every answer is saved for the next read, in this run or after a restart.
     pub async fn shared<F, Fut>(&self, key: &str, ttl: Duration, fetch: F) -> JResult<Arc<Vec<u8>>>
     where
         F: FnOnce(JenkinsClient) -> Fut,
         Fut: Future<Output = JResult<Vec<u8>>> + Send + 'static,
     {
-        let key = self.key(key);
-        let flight = {
-            let mut m = memo();
-            match m.slots.get(&key) {
-                Some(s) if s.flight.peek().is_none() || s.at.elapsed() < s.ttl => s.flight.clone(),
-                _ => {
-                    let fut = fetch(self.clone());
-                    let flight = async move { fut.await.map(Arc::new) }.boxed().shared();
-                    let at = Instant::now();
-                    m.slots.insert(
-                        key.clone(),
-                        Slot {
-                            flight: flight.clone(),
-                            at,
-                            ttl,
-                            bytes: 0,
-                        },
-                    );
-                    // Driven to its end even when every caller hung up (a
-                    // page navigated away): the answer is kept or, failed, dropped.
-                    let (k, f) = (key.clone(), flight.clone());
-                    tokio::spawn(async move {
-                        let res = f.await;
-                        let mut m = memo();
-                        if m.slots.get(&k).is_some_and(|s| s.at == at) {
-                            match res {
-                                Ok(body) => m.settle(&k, body.len()),
-                                Err(_) => {
-                                    m.slots.remove(&k);
-                                }
-                            }
-                        }
-                    });
-                    flight
+        let full = self.key(key);
+        let ready = memo()
+            .slots
+            .get(&full)
+            .filter(|s| s.at.elapsed() < s.ttl)
+            .and_then(|s| s.flight.peek().cloned());
+        if let Some(answer) = ready {
+            return answer;
+        }
+        let reading = Reading::now();
+        if reading != Reading::Fresh {
+            if let Some(k) = crate::kept::get(self, key).await {
+                if k.immutable {
+                    return Ok(Arc::new(k.body));
+                }
+                if reading == Reading::Kept {
+                    drop(self.flight(full, key, ttl, fetch));
+                    refreshing();
+                    return Ok(Arc::new(k.body));
                 }
             }
-        };
-        flight.await
+        }
+        self.flight(full, key, ttl, fetch).await
+    }
+
+    /// The memo's flight of `full` (joined, or started and driven to its
+    /// end even when every caller hung up: kept and saved, or dropped).
+    fn flight<F, Fut>(&self, full: String, key: &str, ttl: Duration, fetch: F) -> Flight
+    where
+        F: FnOnce(JenkinsClient) -> Fut,
+        Fut: Future<Output = JResult<Vec<u8>>> + Send + 'static,
+    {
+        let mut m = memo();
+        if let Some(s) = m.slots.get(&full) {
+            if s.flight.peek().is_none() || s.at.elapsed() < s.ttl {
+                return s.flight.clone();
+            }
+        }
+        let fut = fetch(self.clone());
+        let flight = async move { fut.await.map(Arc::new) }.boxed().shared();
+        let at = Instant::now();
+        m.slots.insert(
+            full.clone(),
+            Slot {
+                flight: flight.clone(),
+                at,
+                ttl,
+                bytes: 0,
+            },
+        );
+        let (f, c, key) = (flight.clone(), self.clone(), key.to_string());
+        tokio::spawn(async move {
+            let res = f.await;
+            {
+                let mut m = memo();
+                if m.slots.get(&full).is_some_and(|s| s.at == at) {
+                    match &res {
+                        Ok(body) => m.settle(&full, body.len()),
+                        Err(_) => {
+                            m.slots.remove(&full);
+                        }
+                    }
+                }
+            }
+            if let Ok(body) = res {
+                crate::kept::put(&c, &key, &body, ttl == FOREVER).await;
+            }
+        });
+        flight
     }
 
     /// GET `path` through [`Self::shared`].
@@ -766,6 +806,83 @@ impl Memo {
             total -= self.slots.remove(&old).map_or(0, |s| s.bytes);
         }
     }
+}
+
+tokio::task_local! {
+    /// How one route call reads ([`with_kept`]).
+    static READ: Read;
+}
+
+struct Read {
+    reading: Reading,
+    refreshing: AtomicBool,
+}
+
+/// What a read may answer with. A saved copy that may be old goes only to a
+/// client that asks for it (`kept=1`): agents, workflows and scripts read
+/// plainly and get Jenkins' answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reading {
+    /// No flag (0.7.15): the memo, else Jenkins; a finished build's
+    /// immutable copy, which cannot be old.
+    #[default]
+    Live,
+    /// `kept=1`: any saved copy at once, refreshed behind
+    /// (`X-Otto-Refreshing: 1`).
+    Kept,
+    /// `fresh=1` (wins over `kept=1`): wait for Jenkins, joining a refresh
+    /// in flight.
+    Fresh,
+}
+
+impl Reading {
+    /// The reading a request's query asks for (the Jenkins routes, History,
+    /// Environments and sources all decide by this).
+    pub fn of(query: Option<&str>) -> Self {
+        let has = |p: &str| query.is_some_and(|q| q.split('&').any(|x| x == p));
+        if has("fresh=1") {
+            Self::Fresh
+        } else if has("kept=1") {
+            Self::Kept
+        } else {
+            Self::Live
+        }
+    }
+
+    /// This route call's reading ([`with_kept`]); [`Reading::Live`] outside one.
+    pub fn now() -> Self {
+        READ.try_with(|r| r.reading).unwrap_or_default()
+    }
+}
+
+/// This route call answers a saved copy with a refresh behind it.
+pub(crate) fn refreshing() {
+    let _ = READ.try_with(|r| r.refreshing.store(true, Ordering::Relaxed));
+}
+
+/// Run one route call with `reading` ([`Reading`]). The flag is `true`
+/// when an answer was a saved copy with a refresh behind it (the route
+/// answers `X-Otto-Refreshing: 1`).
+pub async fn with_kept<F: Future>(reading: Reading, f: F) -> (F::Output, bool) {
+    let read = Read {
+        reading,
+        refreshing: AtomicBool::new(false),
+    };
+    READ.scope(read, async {
+        let out = f.await;
+        (out, READ.with(|r| r.refreshing.load(Ordering::Relaxed)))
+    })
+    .await
+}
+
+/// Forget every answer held in memory (what a daemon restart does; tests).
+pub fn forget_all() {
+    memo().slots.clear();
+}
+
+/// Forget every answer held under `prefix` (a [`JenkinsClient::key`]).
+pub fn forget_under(prefix: &str) {
+    memo().slots.retain(|k, _| !k.starts_with(prefix));
 }
 
 /// Forget the answers kept under `prefix` (a [`JenkinsClient::key`]) that

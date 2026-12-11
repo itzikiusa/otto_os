@@ -26,6 +26,7 @@ use super::detect::{self, Part};
 use super::parse::{level, split_ts, strip_ansi, Level};
 use super::read::{self, Filter, Line};
 use super::{cache, Block, Kind, Outline, Pos, Stage};
+use crate::client::Reading;
 use crate::controllers;
 use crate::http::ApiResult;
 use crate::JenkinsCtx;
@@ -186,6 +187,41 @@ fn root<S: LogSource + ?Sized>(ctx: &S) -> otto_core::Result<PathBuf> {
         .ok_or_else(|| Error::Internal("Otto has no data directory.".into()))
 }
 
+/// The due read of a build held in memory, after the answer (an outline
+/// read with `kept=1`, marked `X-Otto-Refreshing: 1`): one at a time per
+/// build; the next poll sees it.
+fn behind(
+    entry: std::sync::Arc<tokio::sync::Mutex<cache::Entry>>,
+    c: crate::client::JenkinsClient,
+    job: &str,
+    number: u64,
+    root: PathBuf,
+    paused: Option<std::time::Duration>,
+) {
+    static RUNNING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::LazyLock::new(Default::default);
+    let key = std::sync::Arc::as_ptr(&entry) as usize;
+    if !RUNNING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key)
+    {
+        return;
+    }
+    let job = job.to_string();
+    tokio::spawn(async move {
+        let mut e = entry.lock().await;
+        if !e.complete && e.due(paused) {
+            let _ = cache::sync(&mut e, &c, &job, number, &root).await;
+        }
+        drop(e);
+        RUNNING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+    });
+}
+
 /// The build's cache; with `step` (or nothing cached yet) after one bounded
 /// download step (none once complete). The page's views of a running build
 /// (blocks, block, lines, search, filter) read what is cached: the outline it
@@ -206,7 +242,12 @@ pub async fn snap(
         let c = controllers::client_for(ctx, &ctl).await?;
         paused = crate::builds::is_paused(&c, job, number).then_some(crate::builds::PAUSED_TTL);
         if e.fetched == 0 || (step && e.due(paused)) {
-            cache::sync(&mut e, &c, job, number, &root).await?;
+            if e.fetched > 0 && Reading::now() == Reading::Kept {
+                crate::client::refreshing();
+                behind(entry.clone(), c, job, number, root.clone(), paused);
+            } else {
+                cache::sync(&mut e, &c, job, number, &root).await?;
+            }
         }
     }
     Ok(Snap {

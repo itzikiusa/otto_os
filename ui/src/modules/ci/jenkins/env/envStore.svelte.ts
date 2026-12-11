@@ -1,13 +1,12 @@
 // Data of the Environments tab (DESIGN §9, contract "Jenkins — versions per
 // environment"): the connection's presets + links (one read per connection
 // per window, again after a save), and per job the environments, the source
-// repository's releases and a compare — read only when the tab opens (and
-// then only if the last read is older than FRESH_MS) or on Refresh. No timer.
-// The last environments read is kept on disk (envState): after a reload or
-// restart the tab shows it at once while the new read runs.
+// repository's releases and a compare — read when a linked job's page or the
+// tab opens (only if the last read is older than FRESH_MS) or on Refresh. No
+// timer. The daemon answers from its saved copy at once (`refreshing: true`)
+// while it reads behind; one `fresh` ask then swaps that read's rows in.
 import { api } from '../../../../lib/api/client';
 import { loadErrorText } from '../../../../lib/loadError';
-import { dropEnvReads, keepEnvRead, lastEnvRead } from './envState';
 import { inputApi } from '../input/inputApi';
 import type {
   JenkinsAnsweredInput,
@@ -33,15 +32,17 @@ export const envApi = {
   saveLink: (c: string, job: string, link: JenkinsJobLink) => api.put<JenkinsEnvResolvedLink>(`${ctl(c)}/env-link?${jq(job)}`, link),
   removeLink: (c: string, job: string) => api.del<void>(`${ctl(c)}/env-link?${jq(job)}`),
   removePresets: (c: string) => api.del<void>(`${ctl(c)}/env-presets`),
-  // git over the network: the slow lane.
-  environments: (c: string, job: string) => api.long.get<JenkinsEnvironments>(`${ctl(c)}/environments?${jq(job)}`),
+  // git over the network: the slow lane. Not `fresh`: the daemon's saved
+  // answer at once (`kept=1`, `refreshing`), else its read.
+  environments: (c: string, job: string, fresh = false) =>
+    api.long.get<JenkinsEnvironments>(`${ctl(c)}/environments?${jq(job)}${fresh ? '&fresh=1' : '&kept=1'}`),
   compare: (c: string, job: string, from: string, to: string) =>
     api.long.get<JenkinsEnvCompare>(
       `${ctl(c)}/environments/compare?${jq(job)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
     ),
-  sources: (c: string, job: string, filter: string, commits: string[] = []) =>
+  sources: (c: string, job: string, filter: string, commits: string[] = [], fresh = false) =>
     api.long.get<JenkinsEnvSources>(
-      `${ctl(c)}/environments/sources?${jq(job)}&filter=${encodeURIComponent(filter)}&commits=${encodeURIComponent(commits.join(','))}`,
+      `${ctl(c)}/environments/sources?${jq(job)}&filter=${encodeURIComponent(filter)}&commits=${encodeURIComponent(commits.join(','))}${fresh ? '&fresh=1' : '&kept=1'}`,
     ),
 };
 
@@ -69,11 +70,15 @@ class EnvStore {
   #asked = new Set<string>();
 
   /** For the tab registry's `show`: synchronous; the first call for a
-   *  connection starts its one config read (a job shows its tab once it lands). */
+   *  connection starts its one config read (a job shows its tab once it lands).
+   *  A linked job's page opening starts its environments read (none under
+   *  FRESH_MS old), so the tab finds it fresh. */
   hasLink(controller: string, job: string): boolean {
     const cfg = this.configs[controller];
     if (!cfg && !this.#asked.has(controller)) queueMicrotask(() => void this.loadConfig(controller));
-    return !!cfg && Object.hasOwn(cfg.links, job);
+    const linked = !!cfg && Object.hasOwn(cfg.links, job);
+    if (linked) queueMicrotask(() => this.loadEnvs(controller, job));
+    return linked;
   }
 
   async loadConfig(controller: string, force = false): Promise<JenkinsEnvConfig | null> {
@@ -88,31 +93,32 @@ class EnvStore {
     }
   }
 
-  #run<T>(map: Record<string, Loaded<T>>, key: string, want: string, force: boolean, read: () => Promise<T>): void {
+  /** `read(fresh)`; `force` reads fresh. A saved answer (`refreshing`) lands at
+   *  once, still loading, and one fresh read follows: its rows swap in (keyed
+   *  rows, so selection and scroll stay). */
+  #run<T extends object>(map: Record<string, Loaded<T>>, key: string, want: string, force: boolean, read: (fresh: boolean) => Promise<T>): void {
     const cur = map[key] ?? empty<T>();
     if (cur.loading && cur.key === want) return;
     if (!force && cur.key === want && cur.data && Date.now() - cur.at < FRESH_MS) return;
     map[key] = { ...cur, loading: true, error: null, key: want, data: cur.key === want ? cur.data : null };
-    read().then(
-      (data) => {
-        if (map[key]?.key === want) map[key] = { data, error: null, loading: false, at: Date.now(), key: want };
-      },
-      (e) => {
+    const land = (data: T): boolean => {
+      if (map[key]?.key !== want) return false;
+      const refreshing = 'refreshing' in data && data.refreshing === true;
+      map[key] = { data, error: null, loading: refreshing, at: Date.now(), key: want };
+      return refreshing;
+    };
+    read(force)
+      .then((data) => (land(data) ? read(true).then(land) : false))
+      .catch((e) => {
         if (map[key]?.key === want) map[key] = { ...map[key], error: loadErrorText(e), loading: false };
-      },
-    );
+      });
   }
 
   env(controller: string, job: string): Loaded<JenkinsEnvironments> {
     return this.envs[keyOf(controller, job)] ?? empty();
   }
   loadEnvs(controller: string, job: string, force = false): void {
-    const key = keyOf(controller, job);
-    const last = this.envs[key] ? null : lastEnvRead(controller, job);
-    if (last) this.envs[key] = { data: last, error: null, loading: false, at: 0, key: 'all' };
-    this.#run(this.envs, key, 'all', force, () =>
-      envApi.environments(controller, job).then((read) => (keepEnvRead(controller, job, read), read)),
-    );
+    this.#run(this.envs, keyOf(controller, job), 'all', force, (fresh) => envApi.environments(controller, job, fresh));
   }
 
   source(controller: string, job: string): Loaded<JenkinsEnvSources> {
@@ -120,7 +126,7 @@ class EnvStore {
   }
   /** `commits`: the rows' versions; their source commits are fetched and named after the read. */
   loadSources(controller: string, job: string, filter: string, force = false, commits: string[] = []): void {
-    this.#run(this.sources, keyOf(controller, job), filter, force, () => envApi.sources(controller, job, filter, commits));
+    this.#run(this.sources, keyOf(controller, job), filter, force, (fresh) => envApi.sources(controller, job, filter, commits, fresh));
   }
 
   compare(controller: string, job: string): Loaded<JenkinsEnvCompare> {
@@ -148,7 +154,6 @@ class EnvStore {
 
   /** After a link or presets change: every read of that connection is stale. */
   forget(controller: string): void {
-    dropEnvReads(controller);
     for (const map of [this.envs, this.sources, this.compares] as Record<string, Loaded<unknown>>[]) {
       for (const k of Object.keys(map)) if (k.startsWith(`${controller}\n`)) delete map[k];
     }

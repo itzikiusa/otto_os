@@ -88,7 +88,10 @@ export interface JenkinsEnvironments {
   job: string;
   link: JenkinsEnvResolvedLink;
   rows: JenkinsEnvRow[];
+  /** When the daemon's read landed (a saved answer: an earlier read). */
   read_at: string;
+  /** A saved answer with a read behind it: ask again with `fresh=1` for its result. */
+  refreshing: boolean;
 }
 
 export interface JenkinsEnvCompare {
@@ -121,6 +124,9 @@ export interface JenkinsEnvSources {
   filter: string;
   refs: JenkinsEnvSourceRef[];
   truncated: boolean;
-  /** The asked `commits` (rows' `source_commit`) the cache holds after this read. */
+  /** The asked `commits` (rows' `source_commit`) the cache holds. */
   commits?: Record<string, JenkinsEnvCommit>;
+  read_at: string;
+  /** As in `JenkinsEnvironments`. */
+  refreshing: boolean;
 }

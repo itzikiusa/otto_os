@@ -273,8 +273,7 @@ fn cors_layer() -> CorsLayer {
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
-            // Agent UI control: the result/progress POSTs name the Otto window
-            // (event-socket connection) the command was sent to.
+            // Agent UI control: result/progress POSTs name the window (socket) sent to.
             header::HeaderName::from_static("x-otto-ui-conn"),
             // Conditional list reads (k8s resources: an unchanged list is a 304).
             header::IF_NONE_MATCH,
@@ -286,6 +285,7 @@ fn cors_layer() -> CorsLayer {
             header::HeaderName::from_static("traceparent"),
             header::HeaderName::from_static(telemetry::ROUTE_HEADER),
             header::HeaderName::from_static(otto_dbviewer::http::SERVER_VERSION_HEADER),
+            header::HeaderName::from_static("x-otto-refreshing"), // a Jenkins saved copy
         ])
         // Every call carries `Authorization`, so every call is preflighted.
         // Without a max-age WebKit caches a preflight ~5 s (per URL), so a

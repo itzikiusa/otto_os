@@ -38,6 +38,8 @@
 
   interface Props {
     controller: string;
+    /** The header shown is the daemon's saved copy; Jenkins' answer is on its way. */
+    refreshing?: boolean;
     job: string;
     builds: JenkinsBuildSummary[];
     /** The job's newest cached builds (history): the picker's rows. */
@@ -98,6 +100,7 @@
     extrasLoading = false,
     extrasError = '',
     onretryextras,
+    refreshing = false,
   }: Props = $props();
 
   type Tab = JenkinsBuildTab;
@@ -252,6 +255,7 @@
     <StatusBadge status={st} testid="jk-build-status" />
     <button type="button" class="btn small ghost num" aria-haspopup="menu" aria-label="Build #{d.number}: pick another build" title="Pick a build" onclick={pickBuild} data-testid="jk-build-pick">#{d.number}<Icon name="chevronDown" size={12} /></button>
     {#if version}<span class="version mono" title={d.display_name} data-testid="jk-build-version">{version}</span>{/if}
+    {#if refreshing}<span class="meta" title="Showing what Otto read before while it asks Jenkins for the latest" data-testid="jk-build-refreshing">refreshing…</span>{/if}
     {#if viewport.isPhone}
       <button type="button" class="icon-btn" aria-expanded={factsOpen} aria-label={factsOpen ? 'Fewer details' : 'More details'} title={factsOpen ? 'Fewer details' : 'More details'} onclick={() => (factsOpen = !factsOpen)}><Icon name="info" size={14} /></button>
     {/if}

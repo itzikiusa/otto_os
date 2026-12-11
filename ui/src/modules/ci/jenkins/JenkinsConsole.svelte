@@ -85,6 +85,7 @@
   let selected = $state<string | null>(null);
   let jobView = $state<JenkinsJobViewExt | null>(null);
   let jobError = $state('');
+  const freshJob = (id: string, full: string) => (p: Promise<JenkinsJobViewExt>) => treeStore.follow(p, (v) => { if (mounted && ctrl.id === id && selected === full) { jobView = v; keepJob(mem, full, v); } }); // a saved copy's Jenkins answer, in place
   let canBuildRetrying = $state(false);
   let buildTab = $state<JenkinsBuildTab>('log');
   let queued = $state<ScopedQueue | null>(null);
@@ -282,7 +283,7 @@
     const full = selected;
     if (!full || (buildPrestarted && Date.now() - (mem.jobs.get(full)?.at ?? 0) < FRESH_MS)) return; // seen moments ago
     try {
-      const v = await jenkinsExtApi.job(id, full);
+      const v = await jenkinsExtApi.job(id, full, freshJob(id, full));
       if (!mounted || ctrl.id !== id || selected !== full) return;
       jobView = v;
       keepJob(mem, full, v);
@@ -334,7 +335,7 @@
     const full = selected;
     if (!full) return;
     try {
-      const v = await jenkinsExtApi.job(id, full);
+      const v = await jenkinsExtApi.job(id, full, freshJob(id, full));
       if (mounted && ctrl.id === id && selected === full) {
         jobView = v;
         keepJob(mem, full, v);
@@ -713,7 +714,7 @@
               builds={jobView?.builds ?? []}
               recent={historyStore.recent?.rows ?? []}
               facts={historyStore.facts(buildStore.view.detail.number)}
-              view={buildStore.view}
+              view={buildStore.view} refreshing={buildStore.refreshing > 0}
               stage={buildStore.stage}
               tab={buildTab}
               ontab={(t) => {

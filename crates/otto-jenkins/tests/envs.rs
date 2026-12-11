@@ -285,6 +285,56 @@ async fn presets_and_links_drive_the_environments_tab() {
     );
     assert!(env["rows"][1]["error"].is_string(), "{env}");
     assert!(env["read_at"].is_string());
+
+    // Only `kept=1` (the tab's paint read) may get the saved answer while
+    // the read runs behind; a plain read (`otto.ci_environments`) and
+    // `kept=1&fresh=1` wait for git.
+    let read = |q: &'static str| {
+        let (web, url) = (
+            web.clone(),
+            format!("{ctl}/environments?job=shop/gateway{q}"),
+        );
+        async move {
+            web.get(url)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let deploy = |build: u32| {
+        let work = tmp.path().join("work");
+        let v = format!("2.1.0-{build}-abc1234");
+        std::fs::write(work.join("values.yml"), format!("svc:\n  version: {v}\n")).unwrap();
+        g(
+            &work,
+            &["commit", "-q", "-am", &format!("gateway ver: {v}")],
+        );
+        let bare = tmp.path().join("deploy.git");
+        g(&work, &["push", "-q", bare.to_str().unwrap(), "HEAD"]);
+    };
+    deploy(42);
+    let env = read("").await;
+    assert_eq!(
+        (env["rows"][0]["build"].clone(), env["refreshing"].clone()),
+        (json!(42), json!(false)),
+        "{env}"
+    );
+    deploy(43);
+    let env = read("&kept=1").await;
+    assert_eq!(
+        (env["rows"][0]["build"].clone(), env["refreshing"].clone()),
+        (json!(42), json!(true)),
+        "{env}"
+    );
+    let env = read("&kept=1&fresh=1").await;
+    assert_eq!(
+        (env["rows"][0]["build"].clone(), env["refreshing"].clone()),
+        (json!(43), json!(false)),
+        "{env}"
+    );
     // The source card needs a source repository.
     let r = web
         .get(format!("{ctl}/environments/sources?job=shop/gateway"))
@@ -294,7 +344,8 @@ async fn presets_and_links_drive_the_environments_tab() {
     assert_eq!(r.status(), 400);
 
     // With one, the source read names the commits asked for that its fetch
-    // brought (whose change a row deploys); unknown ones are left out.
+    // brought (whose change a row deploys); unknown ones are left out. The
+    // first read answers before that fetch: `fresh=1` waits for it.
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     g(&src, &["init", "-q", "-b", "release/2.1"]);
@@ -320,7 +371,7 @@ async fn presets_and_links_drive_the_environments_tab() {
     let short = &sha[..7];
     let s: Value = web
         .get(format!(
-            "{ctl}/environments/sources?job=shop/gateway&commits={short},abc1234"
+            "{ctl}/environments/sources?job=shop/gateway&commits={short},abc1234&fresh=1"
         ))
         .send()
         .await
@@ -331,6 +382,33 @@ async fn presets_and_links_drive_the_environments_tab() {
     assert_eq!(s["commits"][short]["author"], "Test", "{s}");
     assert_eq!(s["commits"][short]["sha"], sha.as_str());
     assert!(s["commits"].get("abc1234").is_none(), "{s}");
+
+    // The same rule for the source card: a new release branch shows on a
+    // plain read; `kept=1` gets the saved list, marked; `kept=1&fresh=1` waits.
+    let sources = |q: &'static str| {
+        let (web, url) = (
+            web.clone(),
+            format!("{ctl}/environments/sources?job=shop/gateway{q}"),
+        );
+        async move {
+            web.get(url)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let has = |s: &Value, branch: &str| s["refs"].to_string().contains(branch);
+    g(&src, &["checkout", "-q", "-b", "release/2.2"]);
+    let s = sources("").await;
+    assert!(has(&s, "release/2.2") && s["refreshing"] == false, "{s}");
+    g(&src, &["checkout", "-q", "-b", "release/2.3"]);
+    let s = sources("&kept=1").await;
+    assert!(!has(&s, "release/2.3") && s["refreshing"] == true, "{s}");
+    let s = sources("&kept=1&fresh=1").await;
+    assert!(has(&s, "release/2.3") && s["refreshing"] == false, "{s}");
 
     let r = web
         .delete(format!("{ctl}/env-link?job=shop/gateway"))

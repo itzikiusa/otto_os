@@ -12,10 +12,13 @@
 //! environment list included. One deployment per job in this version; the
 //! JSON body leaves room for more.
 //!
-//! The reads (`git`) run only when the page asks (the tab opened, Refresh),
-//! never on a timer, and count network gits (each costs an SSH handshake):
-//! a table read is one or two whatever the number of environments, a
-//! compare reads the rows from the cache, the source card one or two.
+//! The reads (`git`) run only when the page asks (a linked job's page or
+//! the tab opened, Refresh), never on a timer, and count network gits (each
+//! costs an SSH handshake): a table read is one or two whatever the number
+//! of environments, a compare reads the rows from the cache, the source
+//! card one or two. A request that says `kept=1` ([`Reading::Kept`]) never
+//! waits for them once an answer is saved ([`answer`]): it gets that answer
+//! at once while the read runs behind. Any other request waits for the read.
 //! Writes need CI Edit and refuse an agent's credential.
 
 pub mod git;
@@ -23,8 +26,9 @@ pub mod git;
 mod tests;
 
 use std::collections::BTreeMap;
-use std::path::Path as FsPath;
-use std::sync::Arc;
+use std::future::Future;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -35,13 +39,16 @@ use otto_core::auth::AuthUser;
 use otto_core::{Error, Id, Result};
 use otto_state::convert::{dberr, fmt};
 use otto_state::DbPool;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 
+use crate::client::Reading;
 use crate::http::ApiResult;
 use crate::{controllers, JenkinsCtx};
-use futures_util::future::join_all;
+use futures_util::future::{join_all, BoxFuture, FutureExt, Shared};
 use git::{CommitInfo, Reader, RefKind, RemoteRef};
 
 pub const DEFAULT_VERSION_FILE: &str = "values.yml";
@@ -110,7 +117,7 @@ pub struct JobLink {
 }
 
 /// An environment with its templates filled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedEnv {
     pub name: String,
     pub branch: String,
@@ -505,7 +512,7 @@ fn person_only() -> Result<()> {
 // ---------------------------------------------------------------- reads
 
 /// One row of the Environments tab.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvRow {
     #[serde(flatten)]
     pub env: ResolvedEnv,
@@ -538,6 +545,33 @@ pub struct Environments {
     pub link: ResolvedLink,
     pub rows: Vec<EnvRow>,
     pub read_at: DateTime<Utc>,
+    /// A read runs behind this answer: ask again with `fresh` for its result.
+    pub refreshing: bool,
+}
+
+/// The table from the saved answer at once with a read behind it, or with
+/// `fresh` (or nothing saved) the read's own ([`answer`]): the request
+/// waits on the network only for a link never read before, or to join a read.
+pub async fn environments(
+    reader: &Reader,
+    job: String,
+    link: ResolvedLink,
+    fresh: bool,
+) -> Result<Environments> {
+    let at = answer_path(reader, &("environments", &link));
+    let (r, l) = (reader.clone(), link.clone());
+    let read = async move {
+        let rows = read_environments(&r, &l).await?;
+        Ok(with_sources(&r, &l, rows).await)
+    };
+    let (saved, refreshing) = answer(at, fresh, read).await?;
+    Ok(Environments {
+        job,
+        link,
+        rows: saved.body,
+        read_at: saved.read_at,
+        refreshing,
+    })
 }
 
 /// History fetched for a link whose environments have a path: enough to
@@ -549,8 +583,10 @@ pub const PATH_DEPTH: u32 = 100;
 /// their heads, then [`rows_at`]. Only when the remote lacks a branch
 /// (that fetch then fails as a whole) are the heads read with `ls-remote`
 /// and the others fetched, and a branch gone from the remote is dropped
-/// from the cache. Network gits: one when nothing moved, two when a head
-/// moved (the version files in one fetch), whatever the number of rows.
+/// from the cache. Network gits, whatever the number of rows: one (the
+/// version files ride in it, [`git::DEPLOY_FILTER`]); two when a moved
+/// head's version file did not (over the size limit), the second fetching
+/// those files.
 pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<Vec<EnvRow>> {
     let url = &link.deploy_repo;
     let branches: std::collections::BTreeSet<&str> = link
@@ -576,7 +612,8 @@ pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<V
                 .iter()
                 .map(|(b, sha)| (format!("refs/heads/{b}"), sha.clone()))
                 .collect();
-            reader.fetch(url, &refs, Some(depth), None).await?
+            let filter = Some(git::DEPLOY_FILTER);
+            reader.fetch(url, &refs, Some(depth), filter).await?
         }
         Err(e) => return Err(e),
     };
@@ -954,29 +991,30 @@ pub struct EnvSources {
     pub refs: Vec<RemoteRef>,
     /// More matched than [`MAX_SOURCE_REFS`].
     pub truncated: bool,
-    /// The asked `commits` the cache holds after this read (whose change a
-    /// row deploys, when the table's read came before this fetch), by commit.
+    /// The asked `commits` the cache holds (whose change a row deploys,
+    /// when the table's read came before the history fetch), by commit.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub commits: BTreeMap<String, CommitInfo>,
+    pub read_at: DateTime<Utc>,
+    /// A read runs behind this answer: ask again with `fresh` for its result.
+    pub refreshing: bool,
 }
 
-/// The source repository's branches and tags whose name matches `filter`
-/// (`git ls-remote`; the first [`MAX_SOURCE_REFS`] by name descending),
-/// newest first. Their dates are local reads once the cache holds them:
-/// one fetch of what it lacks, the same history a compare fetches
-/// (`path`: the link's source folder), so the next compare needs none.
-/// When that fetch fails the list comes back undated, by name. `versions`
-/// (the rows' versions, or bare source commits): the history of the refs
-/// holding their source commits ([`refs_holding`]) rides in that fetch, and
-/// those commits come back in `commits`.
-pub async fn sources(
-    reader: &Reader,
-    repo: &str,
+/// A source card's list as saved ([`Saved`]).
+#[derive(Serialize, Deserialize)]
+struct SourceList {
+    refs: Vec<RemoteRef>,
+    truncated: bool,
+}
+
+/// The refs of `all` matching `filter` (the first [`MAX_SOURCE_REFS`] by
+/// name descending; `true`: more matched), dated from `dates`
+/// ([`git::ref_dates`]), newest first; undated last, by name.
+fn listed(
+    all: &[RemoteRef],
     filter: &str,
-    path: Option<&str>,
-    versions: &[&str],
-) -> Result<EnvSources> {
-    let all = reader.refs(repo).await?;
+    dates: &BTreeMap<String, DateTime<Utc>>,
+) -> (Vec<RemoteRef>, bool) {
     let mut refs: Vec<RemoteRef> = all
         .iter()
         .filter(|r| git::name_matches(&r.name, filter))
@@ -985,46 +1023,198 @@ pub async fn sources(
     refs.sort_by(|a, b| b.name.cmp(&a.name));
     let truncated = refs.len() > MAX_SOURCE_REFS;
     refs.truncate(MAX_SOURCE_REFS);
-    let dir = reader.repo_dir(repo);
-    let asked: Vec<(String, Option<&str>)> = versions
-        .iter()
-        .filter_map(|v| Some((source_commit_of(&format!("-{v}"))?, release_of(v))))
-        .collect();
+    for r in &mut refs {
+        r.date = dates.get(&full_ref(r)).copied();
+    }
+    refs.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.name.cmp(&a.name)));
+    (refs, truncated)
+}
+
+/// The source card's read: the refs (`git ls-remote`, unless `known`),
+/// then one fetch of the listed refs' history the cache lacks (`path`: the
+/// link's source folder — the history a compare fetches, so the next
+/// compare needs none) and their dates from the cache. `versions` (the
+/// rows' versions, or bare source commits): the history of the refs holding
+/// the source commits the cache lacks ([`refs_holding`]) rides in that
+/// fetch. When it fails the list keeps the dates the cache had.
+async fn read_sources(
+    reader: Reader,
+    repo: String,
+    filter: String,
+    path: Option<String>,
+    versions: Vec<String>,
+    known: Option<Vec<RemoteRef>>,
+) -> Result<SourceList> {
+    let all = match known {
+        Some(all) => all,
+        None => reader.refs(&repo).await?,
+    };
+    let dir = reader.repo_dir(&repo);
     let mut lacking = Vec::new();
-    for a in &asked {
-        if git::full_sha(&dir, &a.0).await.is_none() {
-            lacking.push(a.clone());
+    for v in &versions {
+        let Some(c) = source_commit_of(&format!("-{v}")) else {
+            continue;
+        };
+        if git::full_sha(&dir, &c).await.is_none() {
+            lacking.push((c, release_of(v)));
         }
     }
-    let wanted = refs
+    let wanted = listed(&all, &filter, &BTreeMap::new())
+        .0
         .iter()
         .chain(refs_holding(&all, &lacking))
         .map(|r| (full_ref(r), r.commit.clone()))
         .collect();
-    let mut commits = BTreeMap::new();
-    if let Ok(dir) = reader
-        .fetch(repo, &wanted, None, Some(history_filter(path)))
-        .await
-    {
-        let dates = git::ref_dates(&dir).await;
-        for r in &mut refs {
-            r.date = dates.get(&full_ref(r)).copied();
-        }
-        // Newest first; undated last, by name.
-        refs.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.name.cmp(&a.name)));
-        for (c, _) in asked {
-            if let Some(info) = cached_commit(&dir, &c).await {
-                commits.insert(c, info);
-            }
-        }
-    }
+    let filter_kind = history_filter(path.as_deref());
+    let _ = reader.fetch(&repo, &wanted, None, Some(filter_kind)).await;
+    let (refs, truncated) = listed(&all, &filter, &git::ref_dates(&dir).await);
+    Ok(SourceList { refs, truncated })
+}
+
+/// The source repository's branches and tags whose name matches `filter`,
+/// newest first, from the saved answer at once with a read behind it
+/// ([`answer`]). The first read ever answers as soon as `ls-remote` lists
+/// them (one network git), dated where the cache holds a ref, while the
+/// history fetch that dates the rest runs behind. `commits` = the asked
+/// `versions`' source commits the cache holds (local reads).
+pub async fn sources(
+    reader: &Reader,
+    repo: &str,
+    filter: &str,
+    path: Option<&str>,
+    versions: &[&str],
+    fresh: bool,
+) -> Result<EnvSources> {
+    let at = answer_path(reader, &("sources", repo, filter, path));
+    let versions: Vec<String> = versions.iter().map(|v| v.to_string()).collect();
+    let dir = reader.repo_dir(repo);
+    let read = |known| {
+        let (repo, filter) = (repo.to_string(), filter.to_string());
+        let path = path.map(String::from);
+        read_sources(reader.clone(), repo, filter, path, versions.clone(), known)
+    };
+    let (list, read_at, refreshing) =
+        if !fresh && !tokio::fs::try_exists(&at).await.unwrap_or(false) {
+            let all = reader.refs(repo).await?;
+            let (refs, truncated) = listed(&all, filter, &git::ref_dates(&dir).await);
+            drop(refresh(at, read(Some(all))));
+            (SourceList { refs, truncated }, Utc::now(), true)
+        } else {
+            let (saved, refreshing) = answer(at, fresh, read(None)).await?;
+            (saved.body, saved.read_at, refreshing)
+        };
+    let held = versions
+        .iter()
+        .filter_map(|v| source_commit_of(&format!("-{v}")));
+    let held = join_all(held.map(|c| async {
+        let info = cached_commit(&dir, &c).await?;
+        Some((c, info))
+    }))
+    .await;
     Ok(EnvSources {
         repo: repo.into(),
         filter: filter.into(),
-        refs,
-        truncated,
-        commits,
+        refs: list.refs,
+        truncated: list.truncated,
+        commits: held.into_iter().flatten().collect(),
+        read_at,
+        refreshing,
     })
+}
+
+// ---------------------------------------------------------------- saved answers
+
+/// An answer as the daemon last read it, kept on disk beside the git cache
+/// (`answers/<hash>.json`): the next request answers from it at once, after
+/// a restart too, while a read runs behind it.
+#[derive(Serialize, Deserialize)]
+struct Saved<T> {
+    read_at: DateTime<Utc>,
+    body: T,
+}
+
+/// A read in flight; it lands as its saved answer's JSON.
+type Flight = Shared<BoxFuture<'static, Result<Arc<String>>>>;
+
+/// The reads in flight, by answer file: one at a time per answer.
+static FLIGHTS: LazyLock<Mutex<BTreeMap<PathBuf, Flight>>> = LazyLock::new(Default::default);
+
+/// Where the answer for `key` (what it answers: the link, the filter…) is saved.
+fn answer_path(reader: &Reader, key: &impl Serialize) -> PathBuf {
+    let key = serde_json::to_vec(key).unwrap_or_default();
+    let hash = hex::encode(Sha256::digest(&key));
+    reader
+        .root
+        .join("answers")
+        .join(format!("{}.json", &hash[..16]))
+}
+
+async fn load<T: DeserializeOwned>(at: &FsPath) -> Option<Saved<T>> {
+    serde_json::from_slice(&tokio::fs::read(at).await.ok()?).ok()
+}
+
+/// The read that refreshes the answer at `at`: the one in flight, else
+/// `read` started now on a task of its own, so it lands and is saved
+/// whoever waits for it (a cache that cannot be written still answers).
+fn refresh<T, F>(at: PathBuf, read: F) -> Flight
+where
+    T: Serialize + Send + 'static,
+    F: Future<Output = Result<T>> + Send + 'static,
+{
+    let mut flights = FLIGHTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(f) = flights.get(&at) {
+        return f.clone();
+    }
+    let key = at.clone();
+    let task = tokio::spawn(async move {
+        let saved = async {
+            let body = read.await?;
+            let text = to_json(&Saved {
+                read_at: Utc::now(),
+                body,
+            })?;
+            let tmp = key.with_extension("tmp");
+            let write = async {
+                tokio::fs::create_dir_all(key.parent().unwrap_or(&key)).await?;
+                tokio::fs::write(&tmp, &text).await?;
+                tokio::fs::rename(&tmp, &key).await
+            };
+            if let Err(e) = write.await {
+                tracing::warn!("save {}: {e}", key.display());
+            }
+            Ok(Arc::new(text))
+        }
+        .await;
+        FLIGHTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        saved
+    });
+    let flight = async move { task.await.map_err(|e| Error::Internal(e.to_string()))? }
+        .boxed()
+        .shared();
+    flights.insert(at, flight.clone());
+    flight
+}
+
+/// The answer saved at `at` at once, with `read` refreshing it behind
+/// (`true`: refreshing); with `fresh`, or nothing saved yet, the read's
+/// own answer, joining the one in flight.
+async fn answer<T, F>(at: PathBuf, fresh: bool, read: F) -> Result<(Saved<T>, bool)>
+where
+    T: Serialize + DeserializeOwned + Send + 'static,
+    F: Future<Output = Result<T>> + Send + 'static,
+{
+    if !fresh {
+        if let Some(saved) = load(&at).await {
+            drop(refresh(at, read));
+            return Ok((saved, true));
+        }
+    }
+    let text = refresh(at, read).await?;
+    let saved = serde_json::from_str(&text).map_err(|e| Error::Internal(e.to_string()))?;
+    Ok((saved, false))
 }
 
 // ---------------------------------------------------------------- routes
@@ -1220,13 +1410,8 @@ async fn get_environments(
 ) -> ApiResult<Json<Environments>> {
     let link = linked(&ctx.pool(), &id, &q.job).await?;
     let reader = Reader::new(ctx.data_dir());
-    let rows = with_sources(&reader, &link, read_environments(&reader, &link).await?).await;
-    Ok(Json(Environments {
-        job: q.job,
-        link,
-        rows,
-        read_at: Utc::now(),
-    }))
+    let wait = Reading::now() != Reading::Kept;
+    Ok(Json(environments(&reader, q.job, link, wait).await?))
 }
 
 /// GET …/environments/compare?job=&from=&to= — ci:View
@@ -1260,7 +1445,8 @@ async fn get_sources(
         .flat_map(|c| c.split(','))
         .take(MAX_SOURCE_REFS)
         .collect();
+    let wait = Reading::now() != Reading::Kept;
     Ok(Json(
-        sources(&reader, &repo, filter.trim(), path, &versions).await?,
+        sources(&reader, &repo, filter.trim(), path, &versions, wait).await?,
     ))
 }

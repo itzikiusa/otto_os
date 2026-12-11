@@ -3,6 +3,7 @@
 // crates/otto-jenkins). The console and editor add their calls here.
 
 import { api } from './client';
+import { getKept } from './keptRead';
 import type {
   CreateJenkinsControllerReq,
   JenkinsBuildView,
@@ -74,14 +75,18 @@ export const jenkinsApi = {
     api.bg.get<import('./types').JenkinsPin[]>(`/jenkins/pins?${q({ controller, refresh: refresh ? 'true' : undefined })}`),
   pin: (controller: string, job: string) => api.post<import('./types').JenkinsPin>('/jenkins/pins', { controller, job }),
   unpin: (controller: string, job: string) => api.del<void>(`/jenkins/pins?${q({ controller, job })}`),
-  /** One job's cached builds; `refresh` when the job is opened. */
+  /** One job's cached builds, at once; `refresh` when the job is opened.
+   *  When work runs behind the answer (new builds, stage ticks), `onRefresh`
+   *  gets the answer after it (`getKept`). */
   history: (
     id: string,
     job: string,
     o: { offset?: number; limit?: number; result?: import('./types').JenkinsResultFilter; q?: string; refresh?: boolean; stages?: boolean } = {},
+    onRefresh: (fresh: Promise<import('./types').JenkinsHistory>) => void = () => {},
   ) =>
-    api.get<import('./types').JenkinsHistory>(
+    getKept<import('./types').JenkinsHistory>(
       `${ctl(id)}/history?${q({ job, offset: o.offset, limit: o.limit, result: o.result, q: o.q, refresh: o.refresh ? 'true' : undefined, stages: o.stages ? 'true' : undefined })}`,
+      onRefresh,
     ),
   /** Builds across jobs from the cache (one controller, or all). */
   searchBuilds: (query: string, o: { controller?: string; result?: import('./types').JenkinsResultFilter; offset?: number; limit?: number } = {}) =>

@@ -84,32 +84,48 @@ not held by your agent fails instead of waiting.
   version was built from it. Branches / Tags narrows the kind.
 
 The tab keeps, per connection and job, the two rows compared, the filter and
-kind, and its scroll — across tabs, pages, windows, reloads and restarts. It
-also keeps the last environments read (the newest 20 connection + job reads,
-none older than 30 days, dropped when the link or presets change): the tab
-opens on it at once, "read … ago · refreshing…", while the new read runs.
+kind, and its scroll — across tabs, pages, windows, reloads and restarts.
 
 ## How it is read
 
-Only when the tab opens (a read under a minute old is shown again without a new
-one), on **Refresh**, or when a "deploy…" stage of the build on screen ends (from
-the stages the build page already follows) — never on a timer.
+**The daemon answers from its saved copy at once and refreshes behind it.** It
+keeps its last answer for each link (the table) and each source repository +
+filter (the card) on disk, beside the git cache
+(`<data dir>/jenkins/env-git/answers/`), so it survives a restart. The tab's
+reads ask for it (`kept=1`); a plain read — `otto.ci_environments`, a
+script — waits for git and gets what the deploy repository says now. A
+`kept=1` request answers from it with no network git — "read … ago · refreshing…" — and starts
+one read behind it (one at a time: a second request joins it). The tab then
+asks once more for that read's result (`fresh=1`) and swaps the rows in, the
+selection, compare picks and scroll unchanged. Refresh asks for a fresh read
+directly. Only a link never read before waits for the network; the source
+card's first read answers as soon as `ls-remote` lists the refs (one network
+git), dated where the cache already holds them, and the dates of the rest land
+with the follow-up.
+
+A read starts when a linked job's page opens (so the tab finds it fresh), when
+the tab opens (a read under a minute old is shown again without a new one), on
+**Refresh**, or when a "deploy…" stage of the build on screen ends (from the
+stages the build page already follows) — never on a timer.
 
 Every network git costs a whole SSH handshake (about 2 s against a hosted
-remote; hosts refuse SSH connection sharing), so a read keeps them few: **two
-for a first read and one when nothing moved, whatever the number of
-environments.**
+remote; hosts refuse SSH connection sharing), so a read keeps them few: **one,
+first read or not, whatever the number of environments** (two when a version
+file is over 32 KB).
 
 1. One `git fetch` of the environment branches (depth 1; 100 commits when an
    environment has a path, to find when its folder last changed) into a bare
    repository Otto owns: `<data dir>/jenkins/env-git/<hash of the URL>.git`. It
    learns the heads and brings what the cache lacks in one go; the refs it
-   writes are the heads. The cache is a partial clone (`blob:none`): commits
-   and trees come down, file contents only when read. A server without
-   partial-clone support sends the whole snapshot, which still works.
-2. One fetch of every version file (by its id, from the trees already there)
-   the cache does not hold yet — none when nothing moved. If the server
-   refuses that, each file is fetched on its own when read.
+   writes are the heads. The cache is a partial clone: commits and trees come
+   down with the files up to 32 KB (`blob:limit=32k`), with paths too (100
+   commits of history: only files that changed in them add to it), so the
+   version files (a few KB) arrive in this same fetch while rendered
+   manifests and bundles stay out. A server without partial-clone support
+   sends the whole snapshot, which still works.
+2. Only for a version file that did not come along (over 32 KB): one fetch
+   of those files by id, from the trees already there. If
+   the server refuses that, each file is fetched on its own when read.
 3. The head commit, last change and version file of each environment, read
    locally, all environments at once.
 
@@ -137,7 +153,7 @@ ride in that fetch the same way (by tip, else by release), so the table's By
 column and the compare find them even when the filter matches only marker
 tags on other commits; the card still lists only the filter's refs. A re-read with no new
 ref is one network git, a new tag two. If that fetch fails or times out, the
-list comes back undated, by name. The table and the card are separate
+list keeps only the dates the cache already had. The table and the card are separate
 requests: the table never waits for the card, and a long first history fetch
 of the source repository does not hold up the deploy repository's fetches
 (each cache repository has its own writer lock).

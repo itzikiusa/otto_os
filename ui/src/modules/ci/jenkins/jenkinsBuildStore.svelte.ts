@@ -35,6 +35,8 @@ export class JenkinsBuildStore {
   /** Live reads in a row that found nothing new (the console polls less often). */
   quiet = $state(0);
   missedError = $state('');
+  /** The header shown is the daemon's saved copy; Jenkins' answer is on its way. */
+  refreshing = $state(0);
   pendingStageId: string | null | undefined = undefined;
 
   resetAll(tabStageId?: string | null | undefined): void {
@@ -132,9 +134,7 @@ export class JenkinsBuildStore {
     isCurrent: () => boolean,
     onFinished: () => void,
   ): Promise<void> {
-    try {
-      const v = await jenkinsExtApi.buildHeader(ctrlId, job, n);
-      if (!isCurrent()) return;
+    const apply = (v: JenkinsBuildViewExt, land: boolean): void => {
       const finished = !!this.view?.detail.building && !v.detail.building;
       this.view = v;
       this.viewError = '';
@@ -143,6 +143,17 @@ export class JenkinsBuildStore {
       this.applyStagesUpdate(v, land, finished);
       this.ensureTabData(tab, ctrlId, job, isCurrent);
       if (finished) onFinished();
+    };
+    // A saved copy paints at once; Jenkins' answer swaps in place (the stage
+    // and tab stay), then the live poll goes on as before.
+    const follow = (fresh: Promise<JenkinsBuildViewExt>): void => {
+      this.refreshing++;
+      fresh.then((v) => { if (isCurrent()) apply(v, false); }, () => {}).finally(() => this.refreshing--);
+    };
+    try {
+      const v = await jenkinsExtApi.buildHeader(ctrlId, job, n, undefined, follow);
+      if (!isCurrent()) return;
+      apply(v, land);
     } catch (e) {
       if (!isCurrent()) return;
       if (this.view) {
