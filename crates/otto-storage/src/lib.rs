@@ -319,6 +319,16 @@ pub const CATEGORIES: &[Category] = &[
         clean: Clean::OldEntries,
     },
     Category {
+        id: "ci-kept",
+        label: "CI/CD saved answers",
+        group: "files",
+        hint: "What the CI/CD pages read from Jenkins (job trees, builds, stages, tests), kept so a page \
+               opened before shows at once (capped at 256 MB, oldest first). A copy not read again within \
+               the window is removed and read from Jenkins when it is next opened.",
+        sources: &[Source::Paths(&[otto_jenkins::kept::DIR])],
+        clean: Clean::OldEntries,
+    },
+    Category {
         id: "files-other",
         label: "Other files",
         group: "files",
