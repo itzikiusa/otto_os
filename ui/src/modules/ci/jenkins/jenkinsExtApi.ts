@@ -95,14 +95,15 @@ export const jenkinsExtApi = {
       signal,
     ),
 
-  buildHeader: (id: string, job: string, number: number, signal?: AbortSignal) =>
-    api.get<JenkinsBuildViewExt>(
-      `${ctl(id)}/build?${q({ job, number, mode: 'header', tests: 'counts' })}`,
-      signal,
-    ),
+  /** `onFresh`: the daemon answered its saved copy (an unfinished build); this is Jenkins' answer. */
+  buildHeader: (id: string, job: string, number: number, signal?: AbortSignal, onFresh?: (fresh: Promise<JenkinsBuildViewExt>) => void) => {
+    const path = `${ctl(id)}/build?${q({ job, number, mode: 'header', tests: 'counts' })}`;
+    return onFresh ? getKept<JenkinsBuildViewExt>(path, onFresh, signal) : api.get<JenkinsBuildViewExt>(path, signal);
+  },
 
+  /** The live poll: always Jenkins' answer (`fresh`), never a saved copy. */
   buildLive: (id: string, job: string, number: number, signal?: AbortSignal) =>
-    api.bg.get<JenkinsBuildViewExt>(`${ctl(id)}/build?${q({ job, number, mode: 'live' })}`, signal),
+    api.bg.get<JenkinsBuildViewExt>(`${ctl(id)}/build?${q({ job, number, mode: 'live', fresh: 1 })}`, signal),
 
   buildStages: (id: string, job: string, number: number, signal?: AbortSignal) =>
     api.get<{ stages: JenkinsBuildView['stages']; stages_error?: string }>(
