@@ -2,6 +2,7 @@
 // existing `/jenkins/controllers/{id}/*` routes so both the daemon and mocked
 // E2E stand-ins answer without 404s.
 import { api } from '../../../lib/api/client';
+import { getKept } from '../../../lib/api/keptRead';
 import type {
   JenkinsBuildDetail,
   JenkinsBuildViewExt,
@@ -25,28 +26,32 @@ const q = (o: Record<string, string | number | boolean | undefined>) =>
   ).toString();
 
 export const jenkinsExtApi = {
+  /** `onFresh`: the daemon answered its saved copy; this is Jenkins' answer. */
   async jobsPage(
     id: string,
-    opts: { folder?: string; depth?: number; offset?: number; limit?: number; signal?: AbortSignal } = {},
+    opts: {
+      folder?: string;
+      depth?: number;
+      offset?: number;
+      limit?: number;
+      signal?: AbortSignal;
+      onFresh?: (fresh: Promise<JenkinsJobPage>) => void;
+    } = {},
   ): Promise<JenkinsJobPage> {
-    const res = await api.get<JenkinsJobExt[] | JenkinsJobPage>(
-      `${ctl(id)}/jobs?${q({
-        folder: opts.folder,
-        depth: opts.depth,
-        offset: opts.offset,
-        limit: opts.limit,
-        paged: true,
-      })}`,
-      opts.signal,
-    );
-    if (Array.isArray(res)) {
-      return { jobs: res, has_more: false };
-    }
-    return {
-      jobs: res.jobs ?? [],
-      has_more: !!res.has_more,
-      next_offset: res.next_offset,
-    };
+    const path = `${ctl(id)}/jobs?${q({
+      folder: opts.folder,
+      depth: opts.depth,
+      offset: opts.offset,
+      limit: opts.limit,
+      paged: true,
+    })}`;
+    const page = (res: JenkinsJobExt[] | JenkinsJobPage): JenkinsJobPage =>
+      Array.isArray(res) ? { jobs: res, has_more: false } : { jobs: res.jobs ?? [], has_more: !!res.has_more, next_offset: res.next_offset };
+    const onFresh = opts.onFresh;
+    const res = onFresh
+      ? await getKept<JenkinsJobExt[] | JenkinsJobPage>(path, (fresh) => onFresh(fresh.then(page)), opts.signal)
+      : await api.get<JenkinsJobExt[] | JenkinsJobPage>(path, opts.signal);
+    return page(res);
   },
 
   statusSummary: (id: string, signal?: AbortSignal) =>
@@ -75,8 +80,11 @@ export const jenkinsExtApi = {
   queueItem: (id: string, item: number, signal?: AbortSignal) =>
     api.bg.get<JenkinsQueueState>(`${ctl(id)}/queue/${item}`, signal),
 
-  job: (id: string, job: string, signal?: AbortSignal) =>
-    api.get<JenkinsJobViewExt>(`${ctl(id)}/job?${q({ job })}`, signal),
+  /** `onFresh`: the daemon answered its saved copy; this is Jenkins' answer. */
+  job: (id: string, job: string, onFresh?: (fresh: Promise<JenkinsJobViewExt>) => void, signal?: AbortSignal) =>
+    onFresh
+      ? getKept<JenkinsJobViewExt>(`${ctl(id)}/job?${q({ job })}`, onFresh, signal)
+      : api.get<JenkinsJobViewExt>(`${ctl(id)}/job?${q({ job })}`, signal),
 
   jobCanBuildProbe: (id: string, job: string, signal?: AbortSignal) =>
     api.get<JenkinsJobViewExt>(`${ctl(id)}/job?${q({ job, probe_only: true })}`, signal),
