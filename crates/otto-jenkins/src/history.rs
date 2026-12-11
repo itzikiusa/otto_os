@@ -235,24 +235,24 @@ pub struct History {
 /// Work on a job that runs behind the answers (its list refresh, its stage
 /// ticks): one at a time per (controller, job, what); later reads join it.
 type Behind = Shared<BoxFuture<'static, std::result::Result<(), String>>>;
-static BEHIND: LazyLock<Mutex<HashMap<(Id, String, &'static str), Behind>>> =
-    LazyLock::new(Mutex::default);
+type Key = (Id, String, &'static str);
+static BEHIND: LazyLock<Mutex<HashMap<Key, Behind>>> = LazyLock::new(Mutex::default);
 
 /// The `key` work running behind, if any.
-fn in_flight(key: &(Id, String, &'static str)) -> Option<Behind> {
+fn in_flight(key: &Key) -> Option<Behind> {
     let m = BEHIND.lock().unwrap_or_else(|p| p.into_inner());
     m.get(key).filter(|b| b.peek().is_none()).cloned()
 }
 
 /// Join the `key` work running behind, or start `work` as it.
-fn behind<F>(key: (Id, String, &'static str), work: F) -> Behind
+fn behind<F>(key: Key, work: F) -> Behind
 where
     F: std::future::Future<Output = Result<()>> + Send + 'static,
 {
-    if let Some(b) = in_flight(&key) {
-        return b;
-    }
     let mut m = BEHIND.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(b) = m.get(&key).filter(|b| b.peek().is_none()) {
+        return b.clone();
+    }
     let b = work.map(|r| r.map_err(|e| e.to_string())).boxed().shared();
     m.insert(key.clone(), b.clone());
     let done = b.clone();
@@ -316,6 +316,16 @@ async fn history(
     } else if let Some(list) = in_flight(&(ctl.id.clone(), q.job.clone(), "list")) {
         work.push(list);
     }
+    let fresh = matches!(q.fresh.as_deref(), Some("1" | "true"));
+    if fresh {
+        // The rows the refresh brings, then their ticks below.
+        for w in std::mem::take(&mut work) {
+            if let Err(e) = w.await {
+                refresh_error = Some(e);
+            }
+            refreshed_at = Some(fmt(Utc::now()));
+        }
+    }
     let mut rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
     if unfiltered
         && refresh_error.is_none()
@@ -377,13 +387,12 @@ async fn history(
             }));
         }
     }
-    if matches!(q.fresh.as_deref(), Some("1" | "true")) && !work.is_empty() {
+    if fresh && !work.is_empty() {
         for w in &work {
             if let Err(e) = w.clone().await {
                 refresh_error = Some(e);
             }
         }
-        refreshed_at = Some(fmt(Utc::now()));
         rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
     }
     let summary = summary(&rows);
