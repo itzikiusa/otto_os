@@ -658,6 +658,8 @@ async fn fresh_waits_for_jenkins_and_returns_the_new_answer() {
     let rig = rig().await;
     let (_, _, _, v) = read(&rig, "jobs").await;
     assert_eq!(v[0]["children"][0]["color"], "blue_anime", "{v}");
+    // The copy is saved behind the answer: let it land before the restart.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     rig.st.done.store(true, Ordering::SeqCst);
     otto_jenkins::forget_memory();
     let (ms, reqs, refreshing, v) = read(&rig, "jobs").await;
