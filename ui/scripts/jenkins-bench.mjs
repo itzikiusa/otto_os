@@ -264,18 +264,42 @@ async function journey(bin) {
   const out = {};
   let page = await ctx.newPage();
   page.setDefaultTimeout(30_000);
-  page.reqs = [];
   await ctx.addInitScript(() => addEventListener('pointerdown', () => (window.__t0 = performance.timeOrigin + performance.now()), true));
-  page.on('request', (r) => { if (r.url().includes('/api/')) page.reqs.push({ req: r, start: Date.now(), url: r.method() + ' ' + r.url().replace(/^.*\/api\/v1/, '').slice(0, 110) }); });
-  page.on('requestfinished', (r) => { const x = page.reqs.find((q) => q.req === r); if (x) x.end = Date.now(); });
-  async function step(key, trigger, sels, { t0At } = {}) {
+  /** Every /api call of the page: start, end, and the daemon's X-Otto-Refreshing answer. */
+  const watch = (p) => {
+    p.reqs = [];
+    p.on('request', (r) => { if (r.url().includes('/api/')) p.reqs.push({ req: r, start: Date.now(), url: r.method() + ' ' + r.url().replace(/^.*\/api\/v1/, '').replace(/\/jenkins\/controllers\/[^/]+/, '').slice(0, 120) }); });
+    p.on('response', (r) => { const x = p.reqs.find((q) => q.req === r.request()); if (x) x.refreshing = r.headers()['x-otto-refreshing']; });
+    p.on('requestfinished', (r) => { const x = p.reqs.find((q) => q.req === r); if (x) x.end = Date.now(); });
+  };
+  watch(page);
+  /** A click step is timed from the press (pointerdown), not from Playwright's click call (which waits for the element to be stable first). */
+  async function step(key, trigger, sels, { t0At, click } = {}) {
     const mark = st.reqs.length;
-    const t0 = t0At ?? Date.now();
+    const seen = page.reqs.length;
+    let t0 = t0At ?? Date.now();
+    const call = t0;
     try {
+      await page.evaluate(() => (window.__t0 = 0)).catch(() => {});
       await trigger();
       const at = await shown(page, sels);
+      if (click) t0 = (await page.evaluate(() => window.__t0)) || t0;
       await quiet(st);
       out[key] = { ms: Math.round(at - t0), reqs: st.reqs.length - mark };
+      if (TRACE && /^[6789]/.test(key)) {
+        const nav = /^[89]/.test(key) ? await page.evaluate(() => {
+          const o = performance.timeOrigin;
+          const n = performance.getEntriesByType('navigation')[0];
+          const js = performance.getEntriesByType('resource').filter((e) => /\.js(\?|$)/.test(e.name)).map((e) => [e.name.split('/').pop(), o + e.responseEnd]);
+          return { start: o, doc: o + n.responseEnd, dcl: o + n.domContentLoadedEventEnd, load: o + n.loadEventEnd, main: js.find(([f]) => /^index-/.test(f)), ci: js.filter(([f]) => /ci|jenkins/i.test(f)) };
+        }) : null;
+        const rel = (x) => Math.round(x - t0);
+        log(key + (click ? ' (press +' + rel(t0) + ' after the click call at ' + Math.round(call - t0) + ')' : ''), '\n  ' + [
+          ...(nav ? ['nav start +' + rel(nav.start) + ', document +' + rel(nav.doc) + ', DOMContentLoaded +' + rel(nav.dcl) + ', load +' + rel(nav.load) + ', main bundle ' + (nav.main ? nav.main[0] + ' +' + rel(nav.main[1]) : '?') + ', CI chunks ' + nav.ci.map(([f, e]) => f + ' +' + rel(e)).join(' ')] : []),
+          ...page.reqs.slice(seen).filter((r) => r.start <= at + 50).map((r) => 'ui  +' + rel(r.start) + '..' + (r.end ? rel(r.end) : '?') + (r.refreshing ? ' [X-Otto-Refreshing: ' + r.refreshing + ']' : '') + ' ' + r.url),
+          ...st.reqs.slice(mark).filter((r) => r.t <= at + 50).map((r) => 'jen +' + rel(r.t) + '..' + rel(r.end) + ' ' + r.cat + ' ' + r.path.slice(0, 120)),
+          'content +' + rel(at)].join('\n  '));
+      }
     } catch (e) {
       out[key] = { error: String(e).split('\n')[0].slice(0, 100) };
       log(key, out[key].error);
@@ -306,17 +330,17 @@ async function journey(bin) {
     const first = await page.evaluate((id) => localStorage.getItem('otto.lastSelection.jenkins.job.' + id), s.id);
     const firstNo = await page.locator(BUILD()).getAttribute('data-number').catch(() => null);
     await reveal(page, MAIN);
-    await step('2 pick a job', () => page.getByTestId('jk-job-' + MAIN).click(), [BUILD(120)]);
+    await step('2 pick a job', () => page.getByTestId('jk-job-' + MAIN).click(), [BUILD(120)], { click: true });
     // 3 + 4: a finished build from the header's picker; its log (Log is the default tab).
     // 3 + 4: a finished build from the header's picker; its log (Log is the default tab).
     // Both are watched from the click (waiting for 3's quiet first would add ≥ 1 s to 4).
     await pickLog('3 pick a finished build', '4 open its log', 119);
-    await step('5 History tab', () => page.getByRole('tab', { name: /^History/ }).click(), ['[data-testid^="jk-history-row-"]']);
+    await step('5 History tab', () => page.getByRole('tab', { name: /^History/ }).click(), ['[data-testid^="jk-history-row-"]'], { click: true });
     const picks = [];
     const mark6 = st.reqs.length;
     for (const n of [117, 116, 115, 114, 113]) {
       if (!(await page.getByTestId('jk-history-row-' + n).count())) await page.getByRole('tab', { name: /^History/ }).click().catch(() => {});
-      await step('6 pick', () => page.getByTestId('jk-history-row-' + n).click(), [BUILD(n)]);
+      await step('6 pick', () => page.getByTestId('jk-history-row-' + n).click(), [BUILD(n)], { click: true });
       picks.push(out['6 pick']);
     }
     delete out['6 pick'];
@@ -328,13 +352,14 @@ async function journey(bin) {
     await page.getByRole('tab', { name: /^Log/ }).click(); // the come-back view is a build's log
     await shown(page, [LOG]);
     if (first) await reveal(page, first);
-    await step('7 back to the first job', () => page.getByTestId('jk-job-' + first).click(), [BUILD(firstNo), LOG]);
+    await step('7 back to the first job', () => page.getByTestId('jk-job-' + first).click(), [BUILD(firstNo), LOG], { click: true });
     await step('8 reload the window', () => page.reload(), [BUILD(firstNo), LOG]);
     await page.close();
     await stop(s.d);
     s.d = await daemon(bin, s.dir, s.port);
     page = await ctx.newPage();
     page.setDefaultTimeout(30_000);
+    watch(page);
     await step('9 daemon restart, same view', () => page.goto(s.d.base + '/#/ci'), [BUILD(firstNo), LOG]);
     for (const [key, full, n] of [['10 waiting for input, ' + IDLE / 1000 + ' s', WAIT, 12], ['11 running build, ' + IDLE / 1000 + ' s', RUN, 14]]) {
       try {
