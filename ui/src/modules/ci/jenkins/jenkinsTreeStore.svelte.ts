@@ -185,16 +185,9 @@ export class JenkinsTreeStore {
       if (!isCurrent()) return;
       const node = findJob(this.tree, parts.slice(0, i).join('/'));
       if (!node || node.children) continue;
-      try {
-        const page = await jenkinsExtApi.jobsPage(ctrlId, { folder: node.full_name, depth: 2 });
-        if (!isCurrent()) return;
-        node.children = page.jobs;
-        node.children_has_more = page.has_more;
-        node.children_next_offset = page.has_more ? (page.next_offset ?? page.jobs.length) : undefined;
-        this.tree = [...this.tree];
-      } catch {
-        return;
-      }
+      // The saved copy at once, Jenkins' answer swapped in (`loadFolder`).
+      await this.loadFolder(ctrlId, node, isCurrent);
+      if (!node.children) return;
     }
   }
 }

@@ -90,7 +90,8 @@ async function standIn(page: Page): Promise<World> {
     if (rest === 'env-config') return route.fulfill({ json: { presets: null, links: { [JOB]: { deploy_name: 'svc', source_repo: LINK.source_repo } } } });
     if (rest === 'environments') {
       w.envReads++;
-      if (w.saved && !qp('fresh')) return route.fulfill({ json: { ...ENVS, read_at: ago(30), refreshing: true } });
+      // The daemon answers its saved copy only to a read that asks (`kept=1`).
+      if (w.saved && qp('kept') && !qp('fresh')) return route.fulfill({ json: { ...ENVS, read_at: ago(30), refreshing: true } });
       if (w.delay) await new Promise((ok) => setTimeout(ok, w.delay));
       const rows = ROWS.map((r) => (r.name === 'staging' && w.moved ? { ...r, version: w.moved } : r));
       const read = () => route.fulfill({ json: { ...ENVS, rows, read_at: new Date().toISOString(), refreshing: false } });
