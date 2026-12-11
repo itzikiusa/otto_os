@@ -1130,7 +1130,7 @@ fn deploy_version(f: &Fixture, branch: &str, version: &str, new: bool) {
 }
 
 #[tokio::test]
-async fn a_read_costs_two_network_gits_whatever_the_environments() {
+async fn a_read_costs_one_network_git_whatever_the_environments() {
     let mut f = fixture();
     over_ssh(&mut f);
     let mut s = set();
@@ -1169,9 +1169,9 @@ async fn a_read_costs_two_network_gits_whatever_the_environments() {
     assert_eq!(
         steps,
         [
-            ("first read", 2),
+            ("first read", 1),
             ("nothing moved", 1),
-            ("one branch moved", 2),
+            ("one branch moved", 1),
             ("compare after a read", 0)
         ]
     );
@@ -1405,7 +1405,7 @@ async fn a_held_table_answers_at_once_and_refreshes_behind() {
         .await
         .unwrap();
     assert!(!first.refreshing);
-    assert_eq!(net(&f.deploy, &mut seen), 2, "never read: the read itself");
+    assert_eq!(net(&f.deploy, &mut seen), 1, "never read: the read itself");
     slow(&f.deploy, 2);
     // Held: the saved rows at once, a read behind them.
     let t = Instant::now();
@@ -1447,8 +1447,8 @@ async fn a_held_table_answers_at_once_and_refreshes_behind() {
     assert_eq!(fresh.rows[0].build, Some(29));
     assert_eq!(
         net(&f.deploy, &mut seen),
-        2,
-        "the heads, then the moved file"
+        1,
+        "the heads with the moved file"
     );
     // A restart: nothing in memory, the saved answer on disk still answers at once.
     let flying = FLIGHTS
@@ -1583,4 +1583,98 @@ async fn measure_reads_on_a_slow_host() {
         .await
         .unwrap();
     step("compare", t, &f);
+}
+
+/// The deploy repository's bare stand-in behind [`FAKE_SSH`].
+fn deploy_bare(f: &Fixture) -> &Path {
+    Path::new(f.deploy.trim_start_matches("ssh://localhost"))
+}
+
+#[tokio::test]
+async fn a_version_file_over_the_size_limit_comes_in_a_second_fetch() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let work = f._tmp.path().join("deploy-work");
+    let branch = "eu/staging/shop/gateway";
+    g(&work, &["checkout", "-q", "-f", branch]);
+    // 300 KB: over the 200k the head fetch brings along.
+    let pad = format!("# {}\n", "x".repeat(300 * 1024));
+    let yml = format!("{pad}app:\n  service:\n    version: 1.0.7-77-abcdef7\n");
+    commit(&work, "values.yml", &yml, "big values");
+    g(
+        &work,
+        &[
+            "push",
+            "-q",
+            "-f",
+            deploy_bare(&f).to_str().unwrap(),
+            branch,
+        ],
+    );
+    let mut link = fixture_link(&f);
+    link.environments.truncate(2);
+    let reader = Reader::new(&f.data);
+    let mut seen = 0;
+    let rows = read_environments(&reader, &link).await.unwrap();
+    assert_eq!(rows[0].build, Some(77), "{rows:?}");
+    assert_eq!(rows[1].build, Some(11), "{rows:?}");
+    assert_eq!(net(&f.deploy, &mut seen), 2, "the heads, then the big file");
+}
+
+#[tokio::test]
+async fn a_cache_made_the_old_way_still_reads() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let mut link = fixture_link(&f);
+    link.environments.truncate(2);
+    let reader = Reader::new(&f.data);
+    // The old read: the heads with no file contents (blob:none), then the
+    // version files in a fetch of their own.
+    let heads: BTreeMap<String, String> = link
+        .environments
+        .iter()
+        .map(|e| {
+            let sha = g(deploy_bare(&f), &["rev-parse", &e.branch]);
+            (format!("refs/heads/{}", e.branch), sha)
+        })
+        .collect();
+    reader
+        .fetch(&f.deploy, &heads, Some(1), None)
+        .await
+        .unwrap();
+    let old = cached_environments(&reader, &link).await.unwrap();
+    let mut seen = 0;
+    assert_eq!(net(&f.deploy, &mut seen), 2);
+    // Read now: the same rows, one network git.
+    assert_eq!(read_environments(&reader, &link).await.unwrap(), old);
+    assert_eq!(old[0].build, Some(12));
+    assert_eq!(net(&f.deploy, &mut seen), 1);
+    // A deploy moves staging: its new version file rides in that one fetch.
+    deploy_version(&f, "eu/staging/shop/gateway", "1.0.9-29-abcdef9", false);
+    let rows = read_environments(&reader, &link).await.unwrap();
+    assert_eq!(rows[0].build, Some(29));
+    assert_eq!(rows[1].build, Some(11));
+    assert_eq!(net(&f.deploy, &mut seen), 1);
+}
+
+#[tokio::test]
+async fn the_table_behind_a_saved_answer_refreshes_in_one_network_git() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let mut link = fixture_link(&f);
+    link.environments.truncate(2);
+    let reader = Reader::new(&f.data);
+    let mut seen = 0;
+    environments(&reader, "j".into(), link.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(net(&f.deploy, &mut seen), 1, "first read ever");
+    deploy_version(&f, "eu/production/shop/gateway", "1.0.8-58-abcdef8", false);
+    let fresh = environments(&reader, "j".into(), link, true).await.unwrap();
+    assert_eq!(fresh.rows[1].build, Some(58));
+    assert_eq!(
+        net(&f.deploy, &mut seen),
+        1,
+        "one environment's version moved"
+    );
 }
