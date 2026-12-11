@@ -114,7 +114,7 @@ Live check: `ui/e2e/desktop-jenkins-console.spec.ts` against the sandbox
 
 Contract: `docs/contracts/api.md` "Jenkins: pins, build facts, history and
 search". Code: `crates/otto-jenkins/src/facts.rs` (the cache), `history.rs`
-(History, Find builds, the fill), `pins.rs`; migration 0266.
+(History, Find builds, the fill), `pins.rs`; migrations 0266 and 0274.
 
 - **Pins** are saved in the daemon per person and controller, so a job pinned
   in one window is pinned in every window and on the phone. Pinning sends
@@ -126,11 +126,20 @@ search". Code: `crates/otto-jenkins/src/facts.rs` (the cache), `history.rs`
   asks, the stage ticks. They come from Jenkins' job API with a field list, a
   page at a time.
 - **When Otto asks Jenkins.** A finished build is fetched once and never
-  again. A refresh costs one request when nothing changed (the job's newest
-  build number), plus one for the new builds, plus one per build that was
+  again. A job's first read is one request (its newest 50 builds). A refresh
+  costs one request when nothing changed or one build is new (the job's
+  newest build, read whole), plus one page when more builds are new or were
   still running. A job refreshed in the last 15 s is not asked again. Refreshes
   happen when a job is opened, for pinned jobs on the page's 15 s status tick,
   and in "Search all jobs". Nothing else polls.
+- **History opens at once.** For a job Otto has read before (in this run or
+  before a restart: the cache is in otto.db), History answers from the cache
+  without waiting on Jenkins; the refresh and missing stage ticks run behind
+  and the rows they bring slide in (`X-Otto-Refreshing: 1`, then the page asks
+  again with `fresh=1`) without moving the scroll position, the selection or
+  the filters. Only a job Otto never read waits, for one request.
+- **Whose rows.** Cached builds are served only while the controller keeps the
+  address and Jenkins user that read them; another user starts the job over.
 - **Version.** Read with a per-controller regex (`version_pattern` on the
   controller, **Version pattern** in Connections… → edit) from the display name, then the description, then the
   parameter values. The default reads `1.02.03` from

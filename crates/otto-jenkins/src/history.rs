@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use futures_util::{stream, StreamExt};
 use otto_core::{Error, Id, Result};
 use otto_state::convert::{dberr, fmt};
@@ -211,6 +213,8 @@ struct HistoryQ {
     q: Option<String>,
     refresh: Option<bool>,
     stages: Option<bool>,
+    /// `1`: wait for the work behind (the `X-Otto-Refreshing` contract).
+    fresh: Option<String>,
 }
 
 /// `GET …/history` (`JenkinsHistory`).
@@ -228,14 +232,51 @@ pub struct History {
     pub summary: Summary,
 }
 
-/// GET …/history?job=&offset=&limit=&result=&q=&refresh=&stages= — one
-/// job's builds from the cache, refreshed first at `offset=0`; a Jenkins that
-/// fails to answer leaves the cached answer with `refresh_error`.
+/// Work on a job that runs behind the answers (its list refresh, its stage
+/// ticks): one at a time per (controller, job, what); later reads join it.
+type Behind = Shared<BoxFuture<'static, std::result::Result<(), String>>>;
+type Key = (Id, String, &'static str);
+static BEHIND: LazyLock<Mutex<HashMap<Key, Behind>>> = LazyLock::new(Mutex::default);
+
+/// The `key` work running behind, if any.
+fn in_flight(key: &Key) -> Option<Behind> {
+    let m = BEHIND.lock().unwrap_or_else(|p| p.into_inner());
+    m.get(key).filter(|b| b.peek().is_none()).cloned()
+}
+
+/// Join the `key` work running behind, or start `work` as it.
+fn behind<F>(key: Key, work: F) -> Behind
+where
+    F: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    let mut m = BEHIND.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(b) = m.get(&key).filter(|b| b.peek().is_none()) {
+        return b.clone();
+    }
+    let b = work.map(|r| r.map_err(|e| e.to_string())).boxed().shared();
+    m.insert(key.clone(), b.clone());
+    let done = b.clone();
+    tokio::spawn(async move {
+        let _ = done.clone().await;
+        let mut m = BEHIND.lock().unwrap_or_else(|p| p.into_inner());
+        if m.get(&key).is_some_and(|b| b.ptr_eq(&done)) {
+            m.remove(&key);
+        }
+    });
+    b
+}
+
+/// GET …/history?job=&offset=&limit=&result=&q=&refresh=&stages=&fresh= —
+/// one job's builds from the cache, at once: a job the controller's identity
+/// has read is never waited on (the refresh and the missing stage ticks run
+/// behind, `X-Otto-Refreshing: 1`; `fresh=1` waits for them). Only a job
+/// it never read waits for its first page (one request), and a page past
+/// the cache for the older one.
 async fn history(
     State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<HistoryQ>,
-) -> ApiResult<Json<History>> {
+) -> ApiResult<Response> {
     let ctl = controllers::get(&ctx.pool(), &id).await?;
     let pool = ctx.pool();
     let pattern = VersionPattern::new(ctl.version_pattern.as_deref())?;
@@ -243,39 +284,59 @@ async fn history(
     let limit = q.limit.unwrap_or(PAGE).clamp(1, 100);
     let text = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let unfiltered = text.is_none() && q.result.as_deref().is_none_or(str::is_empty);
-    let client = controllers::client_for(ctx.as_ref(), &ctl)
-        .await
-        .map_err(Error::from);
+    let kept = facts::kept(&pool, &ctl, &q.job).await?;
+    let mut work = Vec::new();
     let mut refresh_error = None;
     let mut refreshed_at = None;
-    let mut rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
-    if let Ok(c) = &client {
-        if offset == 0 {
-            match facts::refresh(
-                &pool,
-                c,
-                &ctl.id,
-                &pattern,
-                &q.job,
-                None,
-                q.refresh == Some(true),
-            )
-            .await
-            {
-                Ok(r) if r.asked => refreshed_at = Some(fmt(Utc::now())),
-                Ok(_) => {}
-                Err(e) => refresh_error = Some(e.to_string()),
+    if kept.is_none() || (offset == 0 && (q.refresh == Some(true) || kept == Some(false))) {
+        let (ctx, ctl, job, force) = (
+            ctx.clone(),
+            ctl.clone(),
+            q.job.clone(),
+            q.refresh == Some(true),
+        );
+        let list = behind((ctl.id.clone(), job.clone(), "list"), async move {
+            let pattern = VersionPattern::new(ctl.version_pattern.as_deref())?;
+            let c = controllers::client_for(ctx.as_ref(), &ctl)
+                .await
+                .map_err(Error::from)?;
+            facts::refresh(&ctx.pool(), &c, &ctl.id, &pattern, &job, None, force)
+                .await
+                .map(drop)
+        });
+        if kept.is_none() {
+            // Never read under this identity: the one request the rows wait for.
+            match list.await {
+                Ok(()) => refreshed_at = Some(fmt(Utc::now())),
+                Err(e) => refresh_error = Some(e),
             }
-            rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
+        } else {
+            work.push(list);
         }
-        if unfiltered
-            && refresh_error.is_none()
-            && offset + limit > rows.len()
-            && facts::more_in_jenkins(&pool, &ctl.id, &q.job).await?
-        {
-            if let Err(e) = facts::fetch_older(
+    } else if let Some(list) = in_flight(&(ctl.id.clone(), q.job.clone(), "list")) {
+        work.push(list);
+    }
+    let fresh = matches!(q.fresh.as_deref(), Some("1" | "true"));
+    if fresh {
+        // The rows the refresh brings, then their ticks below.
+        for w in std::mem::take(&mut work) {
+            if let Err(e) = w.await {
+                refresh_error = Some(e);
+            }
+            refreshed_at = Some(fmt(Utc::now()));
+        }
+    }
+    let mut rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
+    if unfiltered
+        && refresh_error.is_none()
+        && offset + limit > rows.len()
+        && facts::more_in_jenkins(&pool, &ctl.id, &q.job).await?
+    {
+        // Paging past the cache: builds Otto never read.
+        let older = match controllers::client_for(ctx.as_ref(), &ctl).await {
+            Ok(c) => facts::fetch_older(
                 &pool,
-                c,
+                &c,
                 &ctl.id,
                 &pattern,
                 &q.job,
@@ -283,42 +344,56 @@ async fn history(
                 offset + limit - rows.len(),
             )
             .await
-            {
-                refresh_error = Some(e.to_string());
-            }
-            rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
+            .map(drop),
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = older {
+            refresh_error = Some(e.to_string());
         }
-    } else if let Err(e) = &client {
-        refresh_error = Some(e.to_string());
+        rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
     }
     if q.stages == Some(true) {
-        if let Ok(c) = &client {
-            // The page's rows and the failed builds the summary looks at.
-            let (page_numbers, window_fails): (Vec<u64>, Vec<u64>) = {
-                let page: Vec<u64> = rows
-                    .iter()
-                    .filter(|f| {
-                        result_matches(f, q.result.as_deref())
-                            && text.is_none_or(|t| !matches(f, t).is_empty())
-                    })
-                    .skip(offset)
-                    .take(limit)
-                    .map(|f| f.number)
+        // The page's rows and the failed builds the summary looks at that
+        // have no ticks yet, and the running ones (theirs move).
+        let page: Vec<u64> = rows
+            .iter()
+            .filter(|f| {
+                result_matches(f, q.result.as_deref())
+                    && text.is_none_or(|t| !matches(f, t).is_empty())
+            })
+            .skip(offset)
+            .take(limit)
+            .map(|f| f.number)
+            .collect();
+        let wanted: Vec<u64> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| page.contains(&f.number) || (*i < PAGE && failed(f)))
+            .filter(|(_, f)| f.stages.is_none() || f.building)
+            .map(|(_, f)| f.number)
+            .collect();
+        if !wanted.is_empty() {
+            let (ctx, ctl, job) = (ctx.clone(), ctl.clone(), q.job.clone());
+            work.push(behind((ctl.id.clone(), job.clone(), "ticks"), async move {
+                let c = controllers::client_for(ctx.as_ref(), &ctl)
+                    .await
+                    .map_err(Error::from)?;
+                let mut rows = facts::job_rows(&ctx.pool(), &ctl.id, &job).await?;
+                let mut rows: Vec<&mut BuildFacts> = rows
+                    .iter_mut()
+                    .filter(|f| wanted.contains(&f.number))
                     .collect();
-                let fails = rows
-                    .iter()
-                    .take(PAGE)
-                    .filter(|f| failed(f))
-                    .map(|f| f.number)
-                    .collect();
-                (page, fails)
-            };
-            let mut wanted: Vec<&mut BuildFacts> = rows
-                .iter_mut()
-                .filter(|f| page_numbers.contains(&f.number) || window_fails.contains(&f.number))
-                .collect();
-            facts::fill_ticks(&pool, c, &mut wanted).await?;
+                facts::fill_ticks(&ctx.pool(), &c, &mut rows).await
+            }));
         }
+    }
+    if fresh && !work.is_empty() {
+        for w in &work {
+            if let Err(e) = w.clone().await {
+                refresh_error = Some(e);
+            }
+        }
+        rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
     }
     let summary = summary(&rows);
     let more_in_jenkins = facts::more_in_jenkins(&pool, &ctl.id, &q.job).await?;
@@ -331,7 +406,7 @@ async fn history(
     let total = hits.len();
     let page: Vec<BuildFacts> = hits.into_iter().skip(offset).take(limit).collect();
     let next = offset + page.len();
-    Ok(Json(History {
+    let mut res = Json(History {
         rows: page,
         total,
         next_offset: (next < total).then_some(next),
@@ -339,8 +414,17 @@ async fn history(
         refreshed_at,
         refresh_error,
         summary,
-    }))
+    })
+    .into_response();
+    if work.iter().any(|w| w.peek().is_none()) {
+        res.headers_mut()
+            .insert(REFRESHING, HeaderValue::from_static("1"));
+    }
+    Ok(res)
 }
+
+/// The answer came from the cache and a refresh runs behind it.
+pub const REFRESHING: &str = "x-otto-refreshing";
 
 #[derive(Deserialize)]
 struct SearchQ {
@@ -388,15 +472,17 @@ async fn search(
     let ql = text.to_lowercase();
     let tag = image_tag(&ql);
     // A coarse pre-filter in SQLite; `matches` decides.
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         "SELECT f.controller_id, f.job, f.number, f.result, f.building, f.timestamp, f.duration_ms, f.display_name, \
          f.description, f.version, f.branch, f.commit_sha, f.parameters, f.started_by, f.stages, c.name AS controller_name \
          FROM jenkins_build_facts f JOIN jenkins_controllers c ON c.id = f.controller_id \
-         WHERE (?1 IS NULL OR f.controller_id = ?1) AND (instr(lower(coalesce(f.version, '') || char(10) || \
+         WHERE (?1 IS NULL OR f.controller_id = ?1) AND ",
+        facts::mine!(),
+        " AND (instr(lower(coalesce(f.version, '') || char(10) || \
          coalesce(f.branch, '') || char(10) || coalesce(f.commit_sha, '') || char(10) || f.parameters || char(10) || \
          coalesce(f.started_by, '') || char(10) || f.display_name), ?2) > 0 OR (f.version = ?3 AND f.number = ?4)) \
          ORDER BY f.timestamp DESC, f.number DESC",
-    )
+    ))
     .bind(&scope)
     .bind(&ql)
     .bind(tag.as_ref().map(|(v, _)| v.clone()))
@@ -417,9 +503,11 @@ async fn search(
             })
         })
         .collect();
-    let jobs_searched: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM (SELECT DISTINCT controller_id, job FROM jenkins_build_facts WHERE ?1 IS NULL OR controller_id = ?1)",
-    )
+    let jobs_searched: i64 = sqlx::query_scalar(concat!(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT controller_id, job FROM jenkins_build_facts f WHERE (?1 IS NULL OR controller_id = ?1) AND ",
+        facts::mine!(),
+        ")"
+    ))
     .bind(&scope)
     .fetch_one(&pool)
     .await
