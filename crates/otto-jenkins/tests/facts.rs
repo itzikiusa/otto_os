@@ -300,7 +300,8 @@ async fn history_opens_at_once_and_reads_only_what_is_new() {
     let j = jenkins_metered(jobs.clone(), meter.clone()).await;
     let keychain = Arc::new(crate::perf::SlowSecrets::default());
     let (base, id, _) = crate::routes::otto_with(j.port, keychain.clone()).await;
-    let h = format!("{base}/jenkins/controllers/{id}/history?job=api");
+    // The UI's reads (`getKept`): only they may get the kept rows at once.
+    let h = format!("{base}/jenkins/controllers/{id}/history?job=api&kept=1");
     let tab = format!("{h}&limit=50&stages=true");
     let picker = format!("{h}&limit=30&refresh=true");
     let lists = |seen: &[String]| {
@@ -419,7 +420,7 @@ async fn history_route_map() {
     let j = jenkins_metered(jobs.clone(), meter.clone()).await;
     let keychain = Arc::new(crate::perf::SlowSecrets::default());
     let (base, id, _) = crate::routes::otto_with(j.port, keychain.clone()).await;
-    let h = format!("{base}/jenkins/controllers/{id}/history?job=api");
+    let h = format!("{base}/jenkins/controllers/{id}/history?job=api&kept=1");
     let (tab, picker) = (
         format!("{h}&limit=50&stages=true"),
         format!("{h}&limit=30&refresh=true"),
@@ -610,8 +611,8 @@ async fn stage_ticks_are_fetched_lazily_and_kept_for_finished_builds() {
     let h = format!("{base}/jenkins/controllers/{id}/history?job=api");
     get(format!("{h}&refresh=true")).await;
     take(&j);
-    let (_, _, behind) = timed(&format!("{h}&limit=3&stages=true")).await;
-    assert!(behind, "read behind the answer");
+    let (_, _, behind) = timed(&format!("{h}&limit=3&stages=true&kept=1")).await;
+    assert!(behind, "read behind the `kept=1` answer");
     let v = get(format!("{h}&limit=3&stages=true&fresh=1")).await;
     let seen = take(&j);
     // Rows #12, #11, #10 plus the failed #5 of the summary window.
@@ -885,4 +886,36 @@ async fn the_fill_reads_only_stale_jobs_four_at_a_time_and_can_be_cancelled() {
     let after = get(f.clone()).await;
     assert_eq!(after["state"], "cancelled");
     assert!(after["jobs_done"].as_u64().unwrap() < 10, "{after}");
+}
+
+/// Only `kept=1` gets the kept rows while a refresh runs behind. A plain
+/// read (an agent's, a script's) waits for Jenkins and shows the build that
+/// finished meanwhile; `kept=1&fresh=1` waits too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_kept_history_read_gets_rows_a_refresh_may_change() {
+    let jobs = jobs_with(&[("api", 10, &[10])]);
+    let meter = Arc::new(Meter {
+        delay: Duration::from_millis(100),
+        ..Meter::default()
+    });
+    let j = jenkins_metered(jobs.clone(), meter.clone()).await;
+    let (base, id, _) = otto(j.port).await;
+    let h = format!("{base}/jenkins/controllers/{id}/history?job=api&refresh=true");
+    let (_, v, _) = timed(&h).await;
+    assert_eq!(v["rows"][0]["building"], true, "{v}");
+
+    // #10 finished upstream: the plain read waits for it.
+    jobs.lock().unwrap().get_mut("api").unwrap().running.clear();
+    let (ms, v, behind) = timed(&h).await;
+    assert!(!behind && ms >= 100, "{ms} ms");
+    assert_eq!(v["rows"][0]["building"], false, "{v}");
+
+    // #11 finished upstream: `kept=1` answers the rows at once, marked.
+    jobs.lock().unwrap().get_mut("api").unwrap().newest = 11;
+    let (ms, v, behind) = timed(&format!("{h}&kept=1")).await;
+    assert!(behind && ms < 100, "{ms} ms");
+    assert_eq!(v["rows"][0]["number"], 10, "the kept rows");
+    let (_, v, behind) = timed(&format!("{h}&kept=1&fresh=1")).await;
+    assert!(!behind);
+    assert_eq!(v["rows"][0]["number"], 11, "{v}");
 }

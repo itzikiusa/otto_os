@@ -337,6 +337,10 @@ mod tests {
         let get = |tool: &str, args: Value| {
             let call = exec_route(tool, &args).unwrap();
             assert_eq!(call.method, Method::Get, "{tool}");
+            // A tool reads what Jenkins says now: never a saved copy that
+            // may be old (`kept=1`, docs/contracts/api.md "Saved copies";
+            // otto-jenkins `perf::only_a_kept_read_gets_a_copy_that_may_be_old`).
+            assert!(!call.path.contains("kept="), "{tool}: {}", call.path);
             call.path
         };
         assert_eq!(

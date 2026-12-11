@@ -560,12 +560,12 @@ async fn the_pins_tick_does_not_wait_for_jenkins() {
 /// the saved copy (`otto_jenkins::kept`) at once, in this run and after a
 /// restart. Delays per request are the owner's measured route p50s.
 fn kept_routes() -> Vec<(&'static str, String, u64)> {
-    let b = |rest: &str| format!("build?job=team/app&number={FINISHED}{rest}");
+    let b = |rest: &str| format!("build?job=team/app&number={FINISHED}{rest}&kept=1");
     vec![
-        ("jobs", "jobs".into(), 318),
-        ("job", "job?job=team/app".into(), 311),
-        ("status (strip)", "status?summary=true".into(), 98),
-        ("status (popover)", "status".into(), 98),
+        ("jobs", "jobs?kept=1".into(), 318),
+        ("job", "job?job=team/app&kept=1".into(), 311),
+        ("status (strip)", "status?summary=true&kept=1".into(), 98),
+        ("status (popover)", "status?kept=1".into(), 98),
         ("build header", b("&mode=header&tests=counts"), 99),
         ("build stages", b("&mode=stages"), 99),
         ("build tests", b("&mode=tests"), 99),
@@ -573,15 +573,15 @@ fn kept_routes() -> Vec<(&'static str, String, u64)> {
         ("build full", b(""), 99),
         (
             "log outline",
-            format!("log/outline?job=team/app&number={FINISHED}"),
+            format!("log/outline?job=team/app&number={FINISHED}&kept=1"),
             85,
         ),
         (
             "input answered",
-            format!("input/answered?job=team/app&number={FINISHED}"),
+            format!("input/answered?job=team/app&number={FINISHED}&kept=1"),
             114,
         ),
-        ("pins", "/jenkins/pins?refresh=true".into(), 254),
+        ("pins", "/jenkins/pins?refresh=true&kept=1".into(), 254),
     ]
 }
 
@@ -660,7 +660,7 @@ async fn a_view_read_before_answers_at_once_even_after_a_restart() {
     );
 }
 
-/// `fresh=1` waits for Jenkins and returns what changed; the plain read
+/// `fresh=1` waits for Jenkins and returns what changed; the `kept=1` read
 /// answered the saved copy and said a refresh runs behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fresh_waits_for_jenkins_and_returns_the_new_answer() {
@@ -671,7 +671,7 @@ async fn fresh_waits_for_jenkins_and_returns_the_new_answer() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     rig.st.done.store(true, Ordering::SeqCst);
     otto_jenkins::forget_memory();
-    let (ms, reqs, refreshing, v) = read(&rig, "jobs").await;
+    let (ms, reqs, refreshing, v) = read(&rig, "jobs?kept=1").await;
     assert!(
         refreshing && reqs == 0 && ms < 20 + KEYCHAIN.as_millis(),
         "{ms} ms {reqs}"
@@ -689,11 +689,11 @@ async fn fresh_waits_for_jenkins_and_returns_the_new_answer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_paused_build_answers_at_once_after_a_restart_and_acts_only_live() {
     let rig = rig().await;
-    let header = format!("build?job=team/app&number={PAUSED}&mode=header&tests=counts");
+    let header = format!("build?job=team/app&number={PAUSED}&mode=header&tests=counts&kept=1");
     let views = [
         header.clone(),
-        format!("input?job=team/app&number={PAUSED}"),
-        format!("input/answered?job=team/app&number={PAUSED}"),
+        format!("input?job=team/app&number={PAUSED}&kept=1"),
+        format!("input/answered?job=team/app&number={PAUSED}&kept=1"),
     ];
     for v in &views {
         read(&rig, v).await;
@@ -719,13 +719,14 @@ async fn a_paused_build_answers_at_once_after_a_restart_and_acts_only_live() {
         }
     }
     assert_eq!(card["inputs"][0]["id"], "Approve1", "{card}");
-    // Jenkins moves on (the step was answered there, the build finished).
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Jenkins moves on (the step was answered there, the build finished),
+    // past the memo's bound on the refreshes behind (`LIVE_TTL`).
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
     rig.st.done.store(true, Ordering::SeqCst);
     let (ms, _, refreshing, v) = read(&rig, &format!("{header}&fresh=1")).await;
     assert!(!refreshing && ms >= RTT.as_millis(), "{ms} ms");
     assert_eq!(v["detail"]["building"], false, "{v}");
-    // The plain card read may still be the copy; Approve acts on Jenkins' own read.
+    // The card's `kept=1` read may still be the copy; Approve acts on Jenkins' own read.
     let r = rig
         .web
         .post(rig.url("input/proceed"))
@@ -764,7 +765,7 @@ async fn a_saved_answer_is_never_served_to_another_identity() {
         let (web, base) = (web.clone(), base.clone());
         async move {
             let r = web
-                .get(format!("{base}/jenkins/controllers/{cid}/jobs"))
+                .get(format!("{base}/jenkins/controllers/{cid}/jobs?kept=1"))
                 .send()
                 .await
                 .unwrap();
@@ -786,4 +787,87 @@ async fn a_saved_answer_is_never_served_to_another_identity() {
     let n0 = st.count();
     assert!(get(id).await, "the reader's own copy");
     assert_eq!(st.count() - n0, 0);
+}
+
+/// A saved copy that may be old goes only to a client that asks for it
+/// (`kept=1`, the UI's paint reads). Once Jenkins moved on (the running and
+/// the paused build finished), a plain read of the jobs tree, the job, the
+/// paused build's header, its pending input and the agent tool
+/// `otto.jenkins_get_build`'s self-call asks Jenkins and shows the new state;
+/// `kept=1` answers the copy at once, marked; `kept=1&fresh=1` asks Jenkins.
+/// A finished build's copy can't be old: a plain read gets it with no request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_kept_read_gets_a_copy_that_may_be_old() {
+    type State = fn(&Value) -> Value;
+    let rig = rig().await;
+    // The exact path `otto_mcp::outward::jenkins::route_for("jenkins_get_build")`
+    // builds (asserted in otto-mcp), `/api/v1` stripped: no `kept=1` on it.
+    let tool = format!(
+        "/jenkins/controllers/{}/build?job=team%2Fapp&number={PAUSED}",
+        rig.id
+    );
+    let views: [(&str, String, State); 5] = [
+        ("jobs", "jobs?".into(), |v| {
+            v[0]["children"][0]["color"].clone()
+        }),
+        ("job", "job?job=team/app".into(), |v| {
+            v["builds"][0]["building"].clone()
+        }),
+        (
+            "header",
+            format!("build?job=team/app&number={PAUSED}&mode=header&tests=counts"),
+            |v| v["detail"]["building"].clone(),
+        ),
+        (
+            "input",
+            format!("input?job=team/app&number={PAUSED}"),
+            |v| v["inputs"].clone(),
+        ),
+        ("agent tool", tool, |v| v["detail"]["building"].clone()),
+    ];
+    let with = |route: &str, flags: &str| match flags {
+        "" => route.to_string(),
+        _ => format!("{route}&{flags}"),
+    };
+    let sealed = format!("build?job=team/app&number={FINISHED}&mode=header&tests=counts");
+    // The job list says #FINISHED is finished: its header is kept immutable.
+    read(&rig, "job?job=team/app").await;
+    read(&rig, &sealed).await;
+    let mut old = Vec::new();
+    for (_, route, state) in &views {
+        old.push(state(&read(&rig, route).await.3));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    rig.st.done.store(true, Ordering::SeqCst);
+
+    // `kept=1`: the copy at once, marked (the first read also waits for the Keychain).
+    otto_jenkins::forget_memory();
+    for (i, ((name, route, state), was)) in views.iter().zip(&old).enumerate() {
+        let (ms, reqs, refreshing, v) = read(&rig, &with(route, "kept=1")).await;
+        let budget = 20 + if i == 0 { KEYCHAIN.as_millis() } else { 0 };
+        assert!(
+            refreshing && reqs == 0 && ms < budget,
+            "{name}: {ms} ms, {reqs} requests"
+        );
+        assert_eq!(&state(&v), was, "{name}: the copy");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Plain and `kept=1&fresh=1`: Jenkins, now.
+    for flags in ["", "kept=1&fresh=1"] {
+        otto_jenkins::forget_memory();
+        for ((name, route, state), was) in views.iter().zip(&old) {
+            let (ms, reqs, refreshing, v) = read(&rig, &with(route, flags)).await;
+            assert!(
+                !refreshing && reqs > 0 && ms >= RTT.as_millis(),
+                "{name} [{flags}]: {ms} ms, {reqs} requests"
+            );
+            assert_ne!(&state(&v), was, "{name} [{flags}]: Jenkins' answer {v}");
+        }
+    }
+
+    otto_jenkins::forget_memory();
+    let (_, reqs, refreshing, v) = read(&rig, &sealed).await;
+    assert!(reqs == 0 && !refreshing, "a sealed build: {reqs} requests");
+    assert_eq!(v["detail"]["building"], false, "{v}");
 }

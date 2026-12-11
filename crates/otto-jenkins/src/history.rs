@@ -19,6 +19,7 @@ use otto_state::convert::{dberr, fmt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::client::Reading;
 use crate::controllers::{self, JenkinsController};
 use crate::facts::{self, BuildFacts, VersionPattern, PAGE, PARALLEL};
 use crate::http::ApiResult;
@@ -213,8 +214,6 @@ struct HistoryQ {
     q: Option<String>,
     refresh: Option<bool>,
     stages: Option<bool>,
-    /// `1`: wait for the work behind (the `X-Otto-Refreshing` contract).
-    fresh: Option<String>,
 }
 
 /// `GET …/history` (`JenkinsHistory`).
@@ -266,11 +265,11 @@ where
     b
 }
 
-/// GET …/history?job=&offset=&limit=&result=&q=&refresh=&stages=&fresh= —
-/// one job's builds from the cache, at once: a job the controller's identity
-/// has read is never waited on (the refresh and the missing stage ticks run
-/// behind, `X-Otto-Refreshing: 1`; `fresh=1` waits for them). Only a job
-/// it never read waits for its first page (one request), and a page past
+/// GET …/history?job=&offset=&limit=&result=&q=&refresh=&stages=&kept=&fresh= —
+/// one job's builds. With `kept=1` a job the controller's identity has read
+/// answers from the cache at once (the refresh and the missing stage ticks run
+/// behind, `X-Otto-Refreshing: 1`); any other read waits for them. A job it
+/// never read always waits for its first page (one request), and a page past
 /// the cache for the older one.
 async fn history(
     State(ctx): State<Arc<dyn JenkinsCtx>>,
@@ -316,8 +315,8 @@ async fn history(
     } else if let Some(list) = in_flight(&(ctl.id.clone(), q.job.clone(), "list")) {
         work.push(list);
     }
-    let fresh = matches!(q.fresh.as_deref(), Some("1" | "true"));
-    if fresh {
+    let wait = Reading::now() != Reading::Kept;
+    if wait {
         // The rows the refresh brings, then their ticks below.
         for w in std::mem::take(&mut work) {
             if let Err(e) = w.await {
@@ -387,7 +386,7 @@ async fn history(
             }));
         }
     }
-    if fresh && !work.is_empty() {
+    if wait && !work.is_empty() {
         for w in &work {
             if let Err(e) = w.clone().await {
                 refresh_error = Some(e);

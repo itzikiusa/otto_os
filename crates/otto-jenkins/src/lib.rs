@@ -71,18 +71,15 @@ pub fn api_router(ctx: Arc<dyn JenkinsCtx>) -> Router {
     http::api_router(ctx).layer(axum::middleware::from_fn(kept_reads))
 }
 
-/// Every route call reads through [`client::with_kept`]: `fresh=1` waits for
-/// Jenkins; an answer from a saved copy with a refresh behind it carries
-/// `X-Otto-Refreshing: 1` (the UI asks again with `fresh=1`).
+/// Every route call reads through [`client::with_kept`] as its query asks
+/// ([`client::Reading::of`]): only `kept=1` may get a saved copy that may be
+/// old, marked `X-Otto-Refreshing: 1` (the UI asks again with `fresh=1`).
 async fn kept_reads(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let fresh = req
-        .uri()
-        .query()
-        .is_some_and(|q| q.split('&').any(|p| p == "fresh=1"));
-    let (mut resp, refreshing) = client::with_kept(fresh, next.run(req)).await;
+    let reading = client::Reading::of(req.uri().query());
+    let (mut resp, refreshing) = client::with_kept(reading, next.run(req)).await;
     if refreshing {
         resp.headers_mut().insert(
             "x-otto-refreshing",

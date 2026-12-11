@@ -310,10 +310,10 @@ impl JenkinsClient {
     /// was asked; [`Duration::ZERO`] = in-flight only, [`FOREVER`] = until
     /// evicted). A failure is never kept. Bounded by [`MEMO_MAX_BYTES`].
     ///
-    /// Past that the saved copy ([`crate::kept`]) answers at once and a
-    /// refresh runs behind (none for an immutable copy: a finished build's),
-    /// unless the route call asked `fresh` ([`with_kept`]). Every answer
-    /// is saved for the next read, in this run or after a restart.
+    /// Past that an immutable saved copy ([`crate::kept`], a finished
+    /// build's) answers every read but a [`Reading::Fresh`] one; any other
+    /// copy only a [`Reading::Kept`] one, at once, with a refresh behind it.
+    /// Every answer is saved for the next read, in this run or after a restart.
     pub async fn shared<F, Fut>(&self, key: &str, ttl: Duration, fetch: F) -> JResult<Arc<Vec<u8>>>
     where
         F: FnOnce(JenkinsClient) -> Fut,
@@ -328,13 +328,17 @@ impl JenkinsClient {
         if let Some(answer) = ready {
             return answer;
         }
-        if !READ.try_with(|r| r.fresh).unwrap_or(false) {
+        let reading = Reading::now();
+        if reading != Reading::Fresh {
             if let Some(k) = crate::kept::get(self, key).await {
-                if !k.immutable {
+                if k.immutable {
+                    return Ok(Arc::new(k.body));
+                }
+                if reading == Reading::Kept {
                     drop(self.flight(full, key, ttl, fetch));
                     let _ = READ.try_with(|r| r.refreshing.store(true, Ordering::Relaxed));
+                    return Ok(Arc::new(k.body));
                 }
-                return Ok(Arc::new(k.body));
             }
         }
         self.flight(full, key, ttl, fetch).await
@@ -810,17 +814,53 @@ tokio::task_local! {
 }
 
 struct Read {
-    fresh: bool,
+    reading: Reading,
     refreshing: AtomicBool,
 }
 
-/// Run one route call: its shared reads answer from the saved copy unless
-/// `fresh` (then they wait for Jenkins, joining a refresh in flight). The
-/// flag is `true` when an answer was a saved copy with a refresh behind it
-/// (the route answers `X-Otto-Refreshing: 1`).
-pub async fn with_kept<F: Future>(fresh: bool, f: F) -> (F::Output, bool) {
+/// What a read may answer with. A saved copy that may be old goes only to a
+/// client that asks for it (`kept=1`): agents, workflows and scripts read
+/// plainly and get Jenkins' answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reading {
+    /// No flag (0.7.15): the memo, else Jenkins; a finished build's
+    /// immutable copy, which cannot be old.
+    #[default]
+    Live,
+    /// `kept=1`: any saved copy at once, refreshed behind
+    /// (`X-Otto-Refreshing: 1`).
+    Kept,
+    /// `fresh=1` (wins over `kept=1`): wait for Jenkins, joining a refresh
+    /// in flight.
+    Fresh,
+}
+
+impl Reading {
+    /// The reading a request's query asks for (the Jenkins routes, History,
+    /// Environments and sources all decide by this).
+    pub fn of(query: Option<&str>) -> Self {
+        let has = |p: &str| query.is_some_and(|q| q.split('&').any(|x| x == p));
+        if has("fresh=1") {
+            Self::Fresh
+        } else if has("kept=1") {
+            Self::Kept
+        } else {
+            Self::Live
+        }
+    }
+
+    /// This route call's reading ([`with_kept`]); [`Reading::Live`] outside one.
+    pub fn now() -> Self {
+        READ.try_with(|r| r.reading).unwrap_or_default()
+    }
+}
+
+/// Run one route call with `reading` ([`Reading`]). The flag is `true`
+/// when an answer was a saved copy with a refresh behind it (the route
+/// answers `X-Otto-Refreshing: 1`).
+pub async fn with_kept<F: Future>(reading: Reading, f: F) -> (F::Output, bool) {
     let read = Read {
-        fresh,
+        reading,
         refreshing: AtomicBool::new(false),
     };
     READ.scope(read, async {

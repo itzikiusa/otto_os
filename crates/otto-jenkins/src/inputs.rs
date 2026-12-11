@@ -753,9 +753,12 @@ pub async fn answer(
         return Err(Error::Forbidden(crate::console::AGENT_REFUSED.into()));
     }
     // Live, never a saved copy: the step acted on is the one Jenkins has now.
-    let steps = crate::client::with_kept(true, pending(c, ctl, &req.job, req.number))
-        .await
-        .0?;
+    let steps = crate::client::with_kept(
+        crate::client::Reading::Fresh,
+        pending(c, ctl, &req.job, req.number),
+    )
+    .await
+    .0?;
     let step = step_or_err(steps, req.input_id.as_deref())?;
     let verb = if proceed { "approve" } else { "reject" };
     crate::console::check_confirm(ctl, &req.job, verb, req.confirm_name.as_deref()).map_err(
@@ -808,8 +811,9 @@ async fn open(ctx: &dyn JenkinsCtx, id: &Id) -> ApiResult<(JenkinsController, Je
     Ok((ctl, c))
 }
 
-/// The card's read: a saved copy answers at once (`X-Otto-Refreshing: 1`)
-/// while Jenkins is read behind; `fresh=1` (the dialog) waits for Jenkins. An
+/// The card's read (`kept=1`): a saved copy answers at once
+/// (`X-Otto-Refreshing: 1`) while Jenkins is read behind; a plain read or
+/// `fresh=1` (the dialog) waits for Jenkins. An
 /// answer never acts on it: [`answer`] reads the steps live itself.
 async fn pending_route(
     State(ctx): State<Arc<dyn JenkinsCtx>>,

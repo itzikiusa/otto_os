@@ -32,16 +32,17 @@ export const envApi = {
   saveLink: (c: string, job: string, link: JenkinsJobLink) => api.put<JenkinsEnvResolvedLink>(`${ctl(c)}/env-link?${jq(job)}`, link),
   removeLink: (c: string, job: string) => api.del<void>(`${ctl(c)}/env-link?${jq(job)}`),
   removePresets: (c: string) => api.del<void>(`${ctl(c)}/env-presets`),
-  // git over the network: the slow lane.
+  // git over the network: the slow lane. Not `fresh`: the daemon's saved
+  // answer at once (`kept=1`, `refreshing`), else its read.
   environments: (c: string, job: string, fresh = false) =>
-    api.long.get<JenkinsEnvironments>(`${ctl(c)}/environments?${jq(job)}${fresh ? '&fresh=1' : ''}`),
+    api.long.get<JenkinsEnvironments>(`${ctl(c)}/environments?${jq(job)}${fresh ? '&fresh=1' : '&kept=1'}`),
   compare: (c: string, job: string, from: string, to: string) =>
     api.long.get<JenkinsEnvCompare>(
       `${ctl(c)}/environments/compare?${jq(job)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
     ),
   sources: (c: string, job: string, filter: string, commits: string[] = [], fresh = false) =>
     api.long.get<JenkinsEnvSources>(
-      `${ctl(c)}/environments/sources?${jq(job)}&filter=${encodeURIComponent(filter)}&commits=${encodeURIComponent(commits.join(','))}${fresh ? '&fresh=1' : ''}`,
+      `${ctl(c)}/environments/sources?${jq(job)}&filter=${encodeURIComponent(filter)}&commits=${encodeURIComponent(commits.join(','))}${fresh ? '&fresh=1' : '&kept=1'}`,
     ),
 };
 
