@@ -39,6 +39,7 @@ const RUNS = Number(arg('runs', 3));
 const IDLE = Number(arg('idle', 60)) * 1000;
 const LOAD = Number(arg('load', 60)) * 1000;
 const ONLY = arg('only', '');
+const TRACE = process.argv.includes('--trace'); // print steps 3-4's /api and Jenkins timeline
 const OUT = arg('out', join(REPO, 'ui/test-results/jenkins-bench.md'));
 const CACHE = join(tmpdir(), 'otto-jenkins-bench');
 const VERSIONS = arg('versions', 'v0.7.14,v0.7.15,next').split(',');
@@ -263,6 +264,10 @@ async function journey(bin) {
   const out = {};
   let page = await ctx.newPage();
   page.setDefaultTimeout(30_000);
+  page.reqs = [];
+  await ctx.addInitScript(() => addEventListener('pointerdown', () => (window.__t0 = performance.timeOrigin + performance.now()), true));
+  page.on('request', (r) => { if (r.url().includes('/api/')) page.reqs.push({ req: r, start: Date.now(), url: r.method() + ' ' + r.url().replace(/^.*\/api\/v1/, '').slice(0, 110) }); });
+  page.on('requestfinished', (r) => { const x = page.reqs.find((q) => q.req === r); if (x) x.end = Date.now(); });
   async function step(key, trigger, sels, { t0At } = {}) {
     const mark = st.reqs.length;
     const t0 = t0At ?? Date.now();
@@ -277,6 +282,24 @@ async function journey(bin) {
     }
     return t0;
   }
+  async function pickLog(k1, k2, n) {
+    const mark = st.reqs.length;
+    const seen = page.reqs.length;
+    let t0 = Date.now();
+    try {
+      await page.getByTestId('jk-build-pick').click();
+      await page.getByRole('menuitemcheckbox', { name: new RegExp('^#' + n + '\\b') }).click();
+      const [a, b] = await Promise.all([shown(page, [BUILD(n)]), shown(page, [BUILD(n), LOG])]);
+      t0 = await page.evaluate(() => window.__t0); // the menu item's pointerdown, not the menu's opening
+      await quiet(st);
+      out[k1] = { ms: Math.round(a - t0), reqs: st.reqs.slice(mark).filter((r) => r.t <= a).length };
+      out[k2] = { ms: Math.round(b - t0), reqs: st.reqs.length - mark };
+      if (TRACE) log(k2, '\n  ' + [...page.reqs.slice(seen).map((r) => 'ui  +' + (r.start - t0) + '..' + (r.end ? r.end - t0 : '?') + ' ' + r.url),
+        ...st.reqs.slice(mark).map((r) => 'jen +' + (r.t - t0) + '..' + (r.end - t0) + ' ' + r.cat + ' ' + r.path), 'shown header +' + Math.round(a - t0) + ' log +' + Math.round(b - t0)].join('\n  '));
+    } catch (e) {
+      out[k1] = out[k2] = { error: String(e).split('\n')[0].slice(0, 100) };
+    }
+  }
   try {
     st.reqs.length = 0;
     await step('1 open CI cold', () => page.goto(s.d.base + '/#/ci'), [BUILD(), LOG]);
@@ -285,13 +308,9 @@ async function journey(bin) {
     await reveal(page, MAIN);
     await step('2 pick a job', () => page.getByTestId('jk-job-' + MAIN).click(), [BUILD(120)]);
     // 3 + 4: a finished build from the header's picker; its log (Log is the default tab).
-    const mark3 = st.reqs.length;
-    const t3 = await step('3 pick a finished build', async () => {
-      await page.getByTestId('jk-build-pick').click();
-      await page.getByRole('menuitemcheckbox', { name: /^#119\b/ }).click();
-    }, [BUILD(119)]);
-    await step('4 open its log', async () => {}, [BUILD(119), LOG], { t0At: t3 });
-    if (out['4 open its log'].reqs !== undefined) out['4 open its log'].reqs = st.reqs.length - mark3;
+    // 3 + 4: a finished build from the header's picker; its log (Log is the default tab).
+    // Both are watched from the click (waiting for 3's quiet first would add ≥ 1 s to 4).
+    await pickLog('3 pick a finished build', '4 open its log', 119);
     await step('5 History tab', () => page.getByRole('tab', { name: /^History/ }).click(), ['[data-testid^="jk-history-row-"]']);
     const picks = [];
     const mark6 = st.reqs.length;
@@ -301,6 +320,9 @@ async function journey(bin) {
       picks.push(out['6 pick']);
     }
     delete out['6 pick'];
+    await page.getByRole('tab', { name: /^Log/ }).click();
+    await shown(page, [BUILD(113), LOG]);
+    await pickLog('6b back to a build seen before', '6b … its log', 119);
     out['6 five History picks (median ms)'] = picks.some((p) => p.error) ? { error: picks.find((p) => p.error).error } : { ms: median(picks.map((p) => p.ms)), reqs: st.reqs.length - mark6, each: picks.map((p) => p.ms) };
     out.landed = { job: first, number: firstNo };
     await page.getByRole('tab', { name: /^Log/ }).click(); // the come-back view is a build's log
