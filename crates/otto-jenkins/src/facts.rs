@@ -4,10 +4,16 @@
 //! times, display name, version, branch, commit, parameters, who started it
 //! and, once asked for, the stage ticks.
 //!
-//! A finished build never changes, so it is fetched once. A refresh asks
-//! Jenkins for the job's newest build number (one request) and reads only
-//! what is newer than the cache, plus the builds the cache still has as
-//! running. A job refreshed in the last [`FRESH_FOR`] is not asked again.
+//! A finished build never changes, so it is fetched once. A job's first
+//! read is one request (its newest [`FIRST`] builds). A refresh asks
+//! Jenkins for the job's newest build whole (one request) and reads, in one
+//! more page, what is newer than the cache and the builds the cache still
+//! has as running; a single new build is the probe itself. A job refreshed
+//! in the last [`FRESH_FOR`] is not asked again.
+//!
+//! Rows are served only to the Jenkins identity that read them (the
+//! controller's address and user, [`MINE`]); another one's first read
+//! starts the job over.
 //! Refreshes run when a job is opened, for pinned jobs on the page's status
 //! tick (`pins.rs`) and in the "search all jobs" fill (`search.rs`).
 //! A refresh that wrote new builds keeps the job's newest [`KEEP`] builds.
@@ -39,6 +45,8 @@ const MAX_PATTERN: usize = 1024;
 pub const FRESH_FOR: Duration = Duration::from_secs(15);
 /// Builds read per page (and the size of the summary window).
 pub const PAGE: usize = 30;
+/// Builds a job's first read brings: what the History tab shows at once.
+pub const FIRST: usize = 50;
 /// Builds kept per job (pinned or not): ten History pages. Older ones are
 /// dropped when a refresh writes new builds; paging back reads them again.
 pub const KEEP: usize = 10 * PAGE;
@@ -273,6 +281,23 @@ macro_rules! select_facts {
     };
 }
 
+/// The identity a job's rows were read under, as [`refresh`] stores it:
+/// the controller's (normalised) address and Jenkins user. A new token for
+/// the same user sees the same builds; another user or address does not.
+fn reader_of(c: &JenkinsClient) -> String {
+    format!("{}\n{}", c.base(), c.username())
+}
+
+/// SQL: the job `f` (a `jenkins_build_facts` row) was read under its
+/// controller's current identity (`reader_of`; the stored URL is normalised).
+macro_rules! mine {
+    () => {
+        "EXISTS (SELECT 1 FROM jenkins_job_facts s JOIN jenkins_controllers c ON c.id = s.controller_id \
+         WHERE s.controller_id = f.controller_id AND s.job = f.job AND s.reader = c.url || char(10) || c.username)"
+    };
+}
+pub(crate) use mine;
+
 pub(crate) fn from_row(r: &sqlx::sqlite::SqliteRow) -> BuildFacts {
     let json = |col: &str| r.get::<Option<String>, _>(col);
     BuildFacts {
@@ -296,7 +321,8 @@ pub(crate) fn from_row(r: &sqlx::sqlite::SqliteRow) -> BuildFacts {
     }
 }
 
-/// Insert or replace a build's facts; stored stage ticks are kept.
+/// Insert or replace a build's facts; stored stage ticks are kept, but for
+/// a build that just finished (they are read once more).
 pub async fn upsert(pool: &DbPool, f: &BuildFacts) -> Result<()> {
     sqlx::query(
         "INSERT INTO jenkins_build_facts (controller_id, job, number, result, building, timestamp, duration_ms, \
@@ -306,7 +332,9 @@ pub async fn upsert(pool: &DbPool, f: &BuildFacts) -> Result<()> {
          building = excluded.building, timestamp = excluded.timestamp, duration_ms = excluded.duration_ms, \
          display_name = excluded.display_name, description = excluded.description, version = excluded.version, \
          branch = excluded.branch, commit_sha = excluded.commit_sha, parameters = excluded.parameters, \
-         started_by = excluded.started_by, fetched_at = excluded.fetched_at",
+         started_by = excluded.started_by, fetched_at = excluded.fetched_at, \
+         stages = CASE WHEN jenkins_build_facts.building = 1 AND excluded.building = 0 THEN NULL \
+         ELSE jenkins_build_facts.stages END",
     )
     .bind(&f.controller_id)
     .bind(&f.job)
@@ -329,10 +357,12 @@ pub async fn upsert(pool: &DbPool, f: &BuildFacts) -> Result<()> {
     Ok(())
 }
 
-/// The job's cached builds, newest first.
+/// The job's cached builds the controller's identity read, newest first.
 pub async fn job_rows(pool: &DbPool, controller_id: &str, job: &str) -> Result<Vec<BuildFacts>> {
-    let rows = sqlx::query(select_facts!(
-        "WHERE controller_id = ? AND job = ? ORDER BY number DESC"
+    let rows = sqlx::query(concat!(
+        select_facts!("f WHERE controller_id = ? AND job = ? AND "),
+        mine!(),
+        " ORDER BY number DESC"
     ))
     .bind(controller_id)
     .bind(job)
@@ -342,10 +372,12 @@ pub async fn job_rows(pool: &DbPool, controller_id: &str, job: &str) -> Result<V
     Ok(rows.iter().map(from_row).collect())
 }
 
-/// The job's newest cached build.
+/// The job's newest cached build the controller's identity read.
 pub async fn newest(pool: &DbPool, controller_id: &str, job: &str) -> Result<Option<BuildFacts>> {
-    let row = sqlx::query(select_facts!(
-        "WHERE controller_id = ? AND job = ? ORDER BY number DESC LIMIT 1"
+    let row = sqlx::query(concat!(
+        select_facts!("f WHERE controller_id = ? AND job = ? AND "),
+        mine!(),
+        " ORDER BY number DESC LIMIT 1"
     ))
     .bind(controller_id)
     .bind(job)
@@ -355,13 +387,13 @@ pub async fn newest(pool: &DbPool, controller_id: &str, job: &str) -> Result<Opt
     Ok(row.as_ref().map(from_row))
 }
 
-/// `(refreshed_at, oldest_reached)` of a job.
+/// `(refreshed_at, oldest_reached, reader)` of a job.
 async fn job_state(
     pool: &DbPool,
     controller_id: &str,
     job: &str,
-) -> Result<(Option<DateTime<Utc>>, bool)> {
-    let row = sqlx::query("SELECT refreshed_at, oldest_reached FROM jenkins_job_facts WHERE controller_id = ? AND job = ?")
+) -> Result<(Option<DateTime<Utc>>, bool, Option<String>)> {
+    let row = sqlx::query("SELECT refreshed_at, oldest_reached, reader FROM jenkins_job_facts WHERE controller_id = ? AND job = ?")
         .bind(controller_id)
         .bind(job)
         .fetch_optional(pool)
@@ -372,9 +404,23 @@ async fn job_state(
             r.get::<Option<String>, _>("refreshed_at")
                 .and_then(|s| ts(&s).ok()),
             r.get::<i64, _>("oldest_reached") != 0,
+            r.get("reader"),
         ),
-        None => (None, false),
+        None => (None, false, None),
     })
+}
+
+/// `None`: the controller's identity never read this job; else whether
+/// its last refresh is under [`FRESH_FOR`] old.
+pub async fn kept(
+    pool: &DbPool,
+    ctl: &crate::controllers::JenkinsController,
+    job: &str,
+) -> Result<Option<bool>> {
+    let (at, _, who) = job_state(pool, &ctl.id, job).await?;
+    Ok(who
+        .is_some_and(|w| w == format!("{}\n{}", ctl.url, ctl.username))
+        .then(|| at.is_some_and(|t| (Utc::now() - t).to_std().is_ok_and(|age| age < FRESH_FOR))))
 }
 
 async fn set_job_state(
@@ -383,17 +429,20 @@ async fn set_job_state(
     job: &str,
     refreshed: bool,
     oldest_reached: Option<bool>,
+    reader: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO jenkins_job_facts (controller_id, job, refreshed_at, oldest_reached) VALUES (?1, ?2, ?3, COALESCE(?4, 0)) \
+        "INSERT INTO jenkins_job_facts (controller_id, job, refreshed_at, oldest_reached, reader) VALUES (?1, ?2, ?3, COALESCE(?4, 0), ?5) \
          ON CONFLICT(controller_id, job) DO UPDATE SET \
          refreshed_at = COALESCE(?3, jenkins_job_facts.refreshed_at), \
-         oldest_reached = COALESCE(?4, jenkins_job_facts.oldest_reached)",
+         oldest_reached = COALESCE(?4, jenkins_job_facts.oldest_reached), \
+         reader = COALESCE(?5, jenkins_job_facts.reader)",
     )
     .bind(controller_id)
     .bind(job)
     .bind(refreshed.then(|| fmt(Utc::now())))
     .bind(oldest_reached.map(i64::from))
+    .bind(reader)
     .execute(pool)
     .await
     .map_err(dberr("store jenkins job facts"))?;
@@ -435,17 +484,27 @@ pub async fn refresh(
     newest: Option<Option<u64>>,
     force: bool,
 ) -> Result<Refreshed> {
-    let (refreshed_at, _) = job_state(pool, controller_id, job).await?;
-    let fresh =
-        refreshed_at.is_some_and(|t| (Utc::now() - t).to_std().is_ok_and(|age| age < FRESH_FOR));
+    let me = reader_of(c);
+    let (refreshed_at, _, who) = job_state(pool, controller_id, job).await?;
+    let mine = who.as_deref() == Some(me.as_str());
+    let fresh = mine
+        && refreshed_at.is_some_and(|t| (Utc::now() - t).to_std().is_ok_and(|age| age < FRESH_FOR));
     if fresh && !force {
         return Ok(Refreshed::default());
     }
+    if !mine {
+        // Read under another identity (or never): start the job over.
+        forget_job(pool, controller_id, job).await?;
+    }
+    let mut cached = job_rows(pool, controller_id, job).await?;
     // The probe reads the newest build whole: when it is the one still
-    // running (the usual case), it needs no request of its own below.
+    // running, or the only new one, it needs no request of its own below. A
+    // first read skips it: its page says what is newest.
     let mut probed = None;
+    let first_read = newest.is_none() && cached.is_empty();
     let newest = match newest {
         Some(n) => n,
+        None if first_read => None,
         None => {
             let v: Value = c
                 .get_json(&format!(
@@ -454,61 +513,91 @@ pub async fn refresh(
                 ))
                 .await
                 .map_err(Error::from)?;
-            probed = v.get("lastBuild").filter(|b| b.is_object()).cloned();
+            probed = v
+                .get("lastBuild")
+                .filter(|b| b.is_object())
+                .map(|b| parse(controller_id, job, b, pattern));
             v.pointer("/lastBuild/number").and_then(Value::as_u64)
         }
     };
-    let mut cached = job_rows(pool, controller_id, job).await?;
+    let max_cached = cached.first().map_or(0, |f| f.number);
+    if newest.is_some_and(|n| max_cached > 0 && n - max_cached.min(n) > MAX_GAP) {
+        // Too far behind to join up: start this job's cache over.
+        forget_job(pool, controller_id, job).await?;
+        cached.clear();
+    }
     let max_cached = cached.first().map_or(0, |f| f.number);
     let mut written = HashSet::new();
-    if let Some(newest) = newest.filter(|n| *n > max_cached) {
-        let gap = newest - max_cached;
-        let count = if max_cached == 0 {
-            PAGE as u64
-        } else {
-            gap.min(MAX_GAP)
-        };
-        if max_cached > 0 && gap > MAX_GAP {
-            // Too far behind to join up: start this job's cache over.
-            forget_job(pool, controller_id, job).await?;
-            cached.clear();
-        }
-        let page = fetch_page(c, job, 0, count as usize)
-            .await
-            .map_err(Error::from)?;
-        for v in &page {
-            let f = parse(controller_id, job, v, pattern);
-            upsert(pool, &f).await?;
-            written.insert(f.number);
-        }
-        if max_cached == 0 || gap > MAX_GAP {
-            set_job_state(
-                pool,
-                controller_id,
-                job,
-                false,
-                Some(page.len() < count as usize),
-            )
-            .await?;
-        }
-        if !page.is_empty() {
-            prune(pool, controller_id, job).await?;
-        }
-    }
-    if let Some(b) = &probed {
-        let f = parse(controller_id, job, b, pattern);
-        if !written.contains(&f.number) && cached.iter().any(|c| c.number == f.number && c.building)
-        {
-            written.insert(f.number);
-            upsert(pool, &f).await?;
-        }
-    }
+    let mut oldest_reached = None;
+    let top = newest.unwrap_or(0);
     let running: Vec<u64> = cached
         .iter()
-        .filter(|f| f.building && !written.contains(&f.number))
+        .filter(|f| f.building)
         .map(|f| f.number)
         .collect();
-    for n in running {
+    if max_cached == 0 {
+        if first_read || newest.is_some() {
+            let page = fetch_page(c, job, 0, FIRST).await.map_err(Error::from)?;
+            for v in &page {
+                let f = parse(controller_id, job, v, pattern);
+                upsert(pool, &f).await?;
+                written.insert(f.number);
+            }
+            oldest_reached = Some(page.len() < FIRST);
+        }
+    } else {
+        // One page reads every build newer than the cache and back to the
+        // oldest one it has running (within MAX_GAP of the newest; the probe
+        // carries the newest).
+        let floor = running
+            .iter()
+            .filter(|n| {
+                top.saturating_sub(**n) < MAX_GAP && probed.as_ref().is_none_or(|p| p.number != **n)
+            })
+            .map(|n| n - 1)
+            .fold(max_cached, u64::min);
+        if top > floor {
+            let page = match probed.take() {
+                Some(p) if top - floor == 1 && p.number == top => vec![p],
+                p => {
+                    probed = p;
+                    fetch_page(c, job, 0, (top - floor) as usize)
+                        .await
+                        .map_err(Error::from)?
+                        .iter()
+                        .map(|v| parse(controller_id, job, v, pattern))
+                        .collect()
+                }
+            };
+            for f in &page {
+                upsert(pool, f).await?;
+                written.insert(f.number);
+            }
+            // A running build the page passed over is gone from Jenkins.
+            let gone: Vec<u64> = running
+                .iter()
+                .copied()
+                .filter(|n| *n > floor && !written.contains(n))
+                .collect();
+            for n in gone {
+                delete_build(pool, controller_id, job, n).await?;
+                written.insert(n);
+            }
+            if top > max_cached {
+                prune(pool, controller_id, job).await?;
+            }
+        }
+    }
+    if let Some(f) = probed.filter(|f| !written.contains(&f.number) && running.contains(&f.number))
+    {
+        written.insert(f.number);
+        upsert(pool, &f).await?;
+    }
+    let left: Vec<u64> = running
+        .into_iter()
+        .filter(|n| !written.contains(n))
+        .collect();
+    for n in left {
         match c
             .get_json::<Value>(&format!("{}{n}/api/json?tree={FIELDS}", job_path(job)))
             .await
@@ -519,7 +608,7 @@ pub async fn refresh(
         }
         written.insert(n);
     }
-    set_job_state(pool, controller_id, job, true, None).await?;
+    set_job_state(pool, controller_id, job, true, oldest_reached, Some(&me)).await?;
     Ok(Refreshed {
         builds: written.len(),
         asked: true,
@@ -545,7 +634,7 @@ pub async fn fetch_older(
         upsert(pool, &parse(controller_id, job, v, pattern)).await?;
     }
     if page.len() < want {
-        set_job_state(pool, controller_id, job, false, Some(true)).await?;
+        set_job_state(pool, controller_id, job, false, Some(true), None).await?;
     }
     Ok(page.len())
 }
@@ -584,7 +673,7 @@ async fn prune(pool: &DbPool, controller_id: &str, job: &str) -> Result<()> {
     .map_err(dberr("prune jenkins build facts"))?
     .rows_affected();
     if gone > 0 {
-        set_job_state(pool, controller_id, job, false, Some(false)).await?;
+        set_job_state(pool, controller_id, job, false, Some(false), None).await?;
     }
     Ok(())
 }
@@ -613,8 +702,10 @@ async fn ticks(c: &JenkinsClient, job: &str, number: u64) -> JResult<Vec<StageTi
         .collect())
 }
 
-/// Give `rows` that have none their stage ticks, [`PARALLEL`] at a time;
-/// a finished build's are stored. A build whose stage list fails keeps none.
+/// Give `rows` that have none, or are running, their stage ticks,
+/// [`TICKS_PARALLEL`] at a time, and store them (a running build's are read
+/// again; [`upsert`] drops them once it finished). A build whose stage
+/// list fails keeps what it had.
 pub async fn fill_ticks(
     pool: &DbPool,
     c: &JenkinsClient,
@@ -622,7 +713,7 @@ pub async fn fill_ticks(
 ) -> Result<()> {
     let wanted: Vec<(String, u64)> = rows
         .iter()
-        .filter(|f| f.stages.is_none())
+        .filter(|f| f.stages.is_none() || f.building)
         .map(|f| (f.job.clone(), f.number))
         .collect();
     let got: HashMap<u64, Vec<StageTick>> = stream::iter(wanted)
@@ -634,16 +725,14 @@ pub async fn fill_ticks(
     let mut tx = pool.begin().await.map_err(dberr("begin"))?;
     for f in rows.iter_mut() {
         if let Some(t) = got.get(&f.number) {
-            if !f.building {
-                sqlx::query("UPDATE jenkins_build_facts SET stages = ? WHERE controller_id = ? AND job = ? AND number = ?")
-                    .bind(serde_json::to_string(t).unwrap_or_default())
-                    .bind(&f.controller_id)
-                    .bind(&f.job)
-                    .bind(f.number as i64)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(dberr("store jenkins stage ticks"))?;
-            }
+            sqlx::query("UPDATE jenkins_build_facts SET stages = ? WHERE controller_id = ? AND job = ? AND number = ?")
+                .bind(serde_json::to_string(t).unwrap_or_default())
+                .bind(&f.controller_id)
+                .bind(&f.job)
+                .bind(f.number as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("store jenkins stage ticks"))?;
             f.stages = Some(t.clone());
         }
     }
