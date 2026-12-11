@@ -1519,3 +1519,68 @@ async fn the_first_source_card_answers_after_one_network_git() {
     assert!(held.refreshing);
     assert_eq!(held.refs, dated.refs);
 }
+
+/// The before/after table: each step's time and network gits with every
+/// network git taking 2 s (the hosted remote's SSH handshake). Prints only.
+/// `cargo test -p otto-jenkins --lib -- --ignored --nocapture measure_reads_on_a_slow_host`
+#[tokio::test]
+#[ignore]
+async fn measure_reads_on_a_slow_host() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let mut link = fixture_link(&f);
+    link.environments.truncate(2);
+    slow(&f.deploy, 2);
+    slow(&f.source, 2);
+    let reader = Reader::new(&f.data);
+    let (mut dseen, mut sseen) = (0, 0);
+    let mut step = |what: &str, t: Instant, f: &Fixture| {
+        let (d, s) = (net(&f.deploy, &mut dseen), net(&f.source, &mut sseen));
+        eprintln!("| {what} | {} ms | {} |", t.elapsed().as_millis(), d + s);
+    };
+    let t = Instant::now();
+    environments(&reader, "j".into(), link.clone(), false)
+        .await
+        .unwrap();
+    step("environments first", t, &f);
+    let t = Instant::now();
+    environments(&reader, "j".into(), link.clone(), false)
+        .await
+        .unwrap();
+    step("environments again", t, &f);
+    let t = Instant::now();
+    environments(&reader, "j".into(), link.clone(), true)
+        .await
+        .unwrap();
+    step("environments fresh=1 (joins the read)", t, &f);
+    let t = Instant::now();
+    environments(&Reader::new(&f.data), "j".into(), link.clone(), false)
+        .await
+        .unwrap();
+    step("environments after a restart", t, &f);
+    let t = Instant::now();
+    environments(&reader, "j".into(), link.clone(), true)
+        .await
+        .unwrap();
+    step("(its refresh, fresh=1)", t, &f);
+    let t = Instant::now();
+    sources(&reader, &f.source, "release, v1", None, &[], false)
+        .await
+        .unwrap();
+    step("sources first", t, &f);
+    let t = Instant::now();
+    sources(&reader, &f.source, "release, v1", None, &[], true)
+        .await
+        .unwrap();
+    step("sources follow-up fresh=1", t, &f);
+    let t = Instant::now();
+    sources(&reader, &f.source, "release, v1", None, &[], false)
+        .await
+        .unwrap();
+    step("sources again", t, &f);
+    let t = Instant::now();
+    compare(&reader, &link, "Staging", "Production")
+        .await
+        .unwrap();
+    step("compare", t, &f);
+}
