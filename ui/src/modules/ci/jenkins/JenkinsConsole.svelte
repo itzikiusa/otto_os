@@ -714,7 +714,7 @@
               builds={jobView?.builds ?? []}
               recent={historyStore.recent?.rows ?? []}
               facts={historyStore.facts(buildStore.view.detail.number)}
-              view={buildStore.view}
+              view={buildStore.view} refreshing={buildStore.refreshing > 0}
               stage={buildStore.stage}
               tab={buildTab}
               ontab={(t) => {

@@ -6555,7 +6555,12 @@ webview by CORS). The same read with **`fresh=1`** waits for Jenkins (joining
 the refresh in flight) and never answers a saved copy. A finished build's reads
 (header, stages, tests, changes, answered inputs) are saved once seen finished
 and never asked again (a build number seen with another start time, a
-recreated job, drops them); a running build's reads are never saved. Build /
+recreated job, drops them). A running or paused build's reads (header,
+stages, answered inputs, the pending-input card `GET …/input`) are saved as
+mutable copies: answered at once with the header, replaced by every live
+read; the page's live poll (`mode=live`) and the approval dialog read with
+`fresh=1`, and Proceed / Abort always read the pending steps live (a copy
+never decides what is submitted). Build /
 rebuild drop the job's saved build list; abort and an input answer drop the
 build's copies. Bounded at 256 MB and 14 days; Settings ▸ Storage category
 `ci-kept`. Applies to every `/jenkins/controllers/{id}/*` read below and

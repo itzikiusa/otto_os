@@ -189,6 +189,14 @@ fn answer(method: &str, path: &str, query: &str, done: bool) -> Response {
                 ok(json!({"failCount": 1, "passCount": 9, "skipCount": 0}).to_string())
             }
         }
+        "wfapi/pendingInputActions" => ok(if running && n == PAUSED {
+            json!([{"id": "Approve1", "proceedText": "Proceed", "message": "Deploy to prod?", "inputs": [],
+                "proceedUrl": format!("/job/team/job/app/{n}/wfapi/inputSubmit?inputId=Approve1"),
+                "abortUrl": format!("/job/team/job/app/{n}/input/Approve1/abort")}])
+        } else {
+            json!([])
+        }
+        .to_string()),
         "logText/progressiveText" => {
             let log = log_of(n, done);
             let start: usize = query.trim_start_matches("start=").parse().unwrap_or(0);
@@ -490,7 +498,8 @@ async fn a_paused_build_page_costs_jenkins_almost_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_finished_run_shows_within_a_second() {
     let rig = rig().await;
-    let live = format!("build?job=team/app&number={RUNNING}&mode=live");
+    // The page's live poll reads with `fresh=1` (a plain read may be the saved copy).
+    let live = format!("build?job=team/app&number={RUNNING}&mode=live&fresh=1");
     let v: Value = rig
         .web
         .get(rig.url(&live))
@@ -671,13 +680,62 @@ async fn fresh_waits_for_jenkins_and_returns_the_new_answer() {
     let (ms, _, refreshing, v) = read(&rig, "jobs?fresh=1").await;
     assert!(!refreshing && ms >= RTT.as_millis(), "{ms} ms");
     assert_eq!(v[0]["children"][0]["color"], "blue", "{v}");
-    // A running build's reads are never saved: they stay live.
-    let live = format!("build?job=team/app&number={PAUSED}&mode=live");
-    read(&rig, &live).await;
+}
+
+/// The page the owner lands on: a build waiting for input. After a restart
+/// its header, input card and answered inputs answer from the saved copy at
+/// once (refreshed behind); `fresh=1` returns what Jenkins says now; and a
+/// stale copy saying "waiting" can never submit: the action reads live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_build_answers_at_once_after_a_restart_and_acts_only_live() {
+    let rig = rig().await;
+    let header = format!("build?job=team/app&number={PAUSED}&mode=header&tests=counts");
+    let views = [
+        header.clone(),
+        format!("input?job=team/app&number={PAUSED}"),
+        format!("input/answered?job=team/app&number={PAUSED}"),
+    ];
+    for v in &views {
+        read(&rig, v).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
     otto_jenkins::forget_memory();
-    let (_, reqs, refreshing, v) = read(&rig, &live).await;
-    assert!(reqs >= 1 && !refreshing);
+    let mut card = Value::Null;
+    for (i, v) in views.iter().enumerate() {
+        let (ms, reqs, refreshing, body) = read(&rig, v).await;
+        // The first read after a restart also waits for the Keychain.
+        let budget = if i == 0 {
+            20 + KEYCHAIN.as_millis()
+        } else {
+            20
+        };
+        assert!(reqs == 0 && ms < budget, "{v}: {ms} ms, {reqs} requests");
+        assert!(
+            refreshing,
+            "{v}: a running build's copy is refreshed behind"
+        );
+        if i == 1 {
+            card = body;
+        }
+    }
+    assert_eq!(card["inputs"][0]["id"], "Approve1", "{card}");
+    // Jenkins moves on (the step was answered there, the build finished).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    rig.st.done.store(true, Ordering::SeqCst);
+    let (ms, _, refreshing, v) = read(&rig, &format!("{header}&fresh=1")).await;
+    assert!(!refreshing && ms >= RTT.as_millis(), "{ms} ms");
     assert_eq!(v["detail"]["building"], false, "{v}");
+    // The plain card read may still be the copy; Approve acts on Jenkins' own read.
+    let r = rig
+        .web
+        .post(rig.url("input/proceed"))
+        .json(&json!({"job": "team/app", "number": PAUSED, "input_id": "Approve1", "confirm_name": "team/app"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(!r.status().is_success(), "{}", r.status());
+    let seen = rig.st.seen.lock().unwrap().clone();
+    assert!(seen.iter().all(|s| !s.starts_with("POST")), "{seen:#?}");
 }
 
 /// A saved answer is only served to the identity that read it: another
