@@ -5,6 +5,14 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.16
+
+- **CI/CD opens from Otto's saved copy.** Anything Otto has read from Jenkins before (the jobs tree, a job, a build, History) shows at once, also after Otto restarts, and is refreshed right behind it; a quiet "refreshing" note shows meanwhile. A finished build is read from Jenkins once and never again. Approve and Abort always act on Jenkins' live answer.
+- **History.** The first open of a job is one request to Jenkins before the rows show (it was one per build). A job opened before shows from the saved rows, and only newer builds are asked for.
+- **Environments.** The table, the Source card and Compare answer from the last read at once and refresh behind it; they waited about two seconds per git connection every time. A first read takes one git connection instead of two.
+  - Fixed: in 0.7.15 the Source card's first read waited for the date of every branch and tag. The list now shows first and the dates fill in.
+- **Settings ▸ Storage** lists the saved CI/CD answers (at most 256 MB and 14 days) and can clear them.
+
 ### What's new in 0.7.15
 
 - **CI/CD ▸ Jenkins is much faster.**
