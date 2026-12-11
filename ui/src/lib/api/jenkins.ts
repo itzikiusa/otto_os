@@ -2,7 +2,8 @@
 // helper for the `/jenkins/*` routes (docs/contracts/api.md "Jenkins console",
 // crates/otto-jenkins). The console and editor add their calls here.
 
-import { api, authedResponse } from './client';
+import { api } from './client';
+import { getKept } from './keptRead';
 import type {
   CreateJenkinsControllerReq,
   JenkinsBuildView,
@@ -74,19 +75,19 @@ export const jenkinsApi = {
     api.bg.get<import('./types').JenkinsPin[]>(`/jenkins/pins?${q({ controller, refresh: refresh ? 'true' : undefined })}`),
   pin: (controller: string, job: string) => api.post<import('./types').JenkinsPin>('/jenkins/pins', { controller, job }),
   unpin: (controller: string, job: string) => api.del<void>(`/jenkins/pins?${q({ controller, job })}`),
-  /** One job's cached builds; `refresh` when the job is opened. `refreshing`:
-   *  the daemon answered from its copy and work runs behind (`X-Otto-Refreshing`);
-   *  `fresh` waits for that work. */
-  history: async (
+  /** One job's cached builds, at once; `refresh` when the job is opened.
+   *  When work runs behind the answer (new builds, stage ticks), `onRefresh`
+   *  gets the answer after it (`getKept`). */
+  history: (
     id: string,
     job: string,
-    o: { offset?: number; limit?: number; result?: import('./types').JenkinsResultFilter; q?: string; refresh?: boolean; stages?: boolean; fresh?: boolean } = {},
-  ): Promise<{ r: import('./types').JenkinsHistory; refreshing: boolean }> => {
-    const resp = await authedResponse(
-      `${ctl(id)}/history?${q({ job, offset: o.offset, limit: o.limit, result: o.result, q: o.q, refresh: o.refresh ? 'true' : undefined, stages: o.stages ? 'true' : undefined, fresh: o.fresh ? 1 : undefined })}`,
-    );
-    return { r: (await resp.json()) as import('./types').JenkinsHistory, refreshing: resp.headers.get('x-otto-refreshing') === '1' };
-  },
+    o: { offset?: number; limit?: number; result?: import('./types').JenkinsResultFilter; q?: string; refresh?: boolean; stages?: boolean } = {},
+    onRefresh: (fresh: Promise<import('./types').JenkinsHistory>) => void = () => {},
+  ) =>
+    getKept<import('./types').JenkinsHistory>(
+      `${ctl(id)}/history?${q({ job, offset: o.offset, limit: o.limit, result: o.result, q: o.q, refresh: o.refresh ? 'true' : undefined, stages: o.stages ? 'true' : undefined })}`,
+      onRefresh,
+    ),
   /** Builds across jobs from the cache (one controller, or all). */
   searchBuilds: (query: string, o: { controller?: string; result?: import('./types').JenkinsResultFilter; offset?: number; limit?: number } = {}) =>
     api.get<import('./types').JenkinsBuildSearch>(`/jenkins/search?${q({ q: query, ...o })}`),

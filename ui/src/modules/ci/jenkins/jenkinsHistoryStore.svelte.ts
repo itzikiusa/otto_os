@@ -80,8 +80,7 @@ export class JenkinsHistoryStore {
       return true;
     };
     try {
-      const first = await jenkinsApi.history(ctrlId, job, { refresh, limit: 30 });
-      if (show(first.r) && first.refreshing) show((await jenkinsApi.history(ctrlId, job, { limit: 30, fresh: true })).r);
+      show(await jenkinsApi.history(ctrlId, job, { refresh, limit: 30 }, (fresh) => void fresh.then(show, () => {})));
     } catch (e) {
       if (my === this.seq && isCurrent()) this.recentError = loadErrorText(e);
     }
@@ -110,8 +109,9 @@ export class JenkinsHistoryStore {
     };
     try {
       // The rows show at once; the same page again once the work behind them landed.
-      const first = await jenkinsApi.history(ctrlId, job, o);
-      if (show(first.r, first.refreshing) && first.refreshing) show((await jenkinsApi.history(ctrlId, job, { ...o, fresh: true })).r, false);
+      let behind = undefined as Promise<JenkinsHistory> | undefined;
+      show(await jenkinsApi.history(ctrlId, job, o, (fresh) => (behind = fresh)), behind !== undefined);
+      if (behind) show(await behind, false);
     } catch (e) {
       if (my === this.tabSeq && isCurrent()) this.tabError = loadErrorText(e);
     } finally {
