@@ -91,8 +91,10 @@ kind, and its scroll — across tabs, pages, windows, reloads and restarts.
 **The daemon answers from its saved copy at once and refreshes behind it.** It
 keeps its last answer for each link (the table) and each source repository +
 filter (the card) on disk, beside the git cache
-(`<data dir>/jenkins/env-git/answers/`), so it survives a restart. A request
-answers from it with no network git — "read … ago · refreshing…" — and starts
+(`<data dir>/jenkins/env-git/answers/`), so it survives a restart. The tab's
+reads ask for it (`kept=1`); a plain read — `otto.ci_environments`, a
+script — waits for git and gets what the deploy repository says now. A
+`kept=1` request answers from it with no network git — "read … ago · refreshing…" — and starts
 one read behind it (one at a time: a second request joins it). The tab then
 asks once more for that read's result (`fresh=1`) and swaps the rows in, the
 selection, compare picks and scroll unchanged. Refresh asks for a fresh read

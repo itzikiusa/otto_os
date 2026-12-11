@@ -95,11 +95,15 @@ instead of on the kept build.
   build Jenkins no longer has opens the job's newest, with a one-line note.
 - **Saved answers.** The daemon keeps on disk what it read from Jenkins
   (`crates/otto-jenkins/src/kept.rs`, per controller and token): a job tree,
-  job or status read seen before answers at once, also after a restart, and
-  the page swaps in Jenkins' answer when it lands (a quiet "Refreshing…" next
+  job or build read seen before answers the page at once, also after a
+  restart, and the page swaps in Jenkins' answer when it lands (a quiet "Refreshing…" next
   to the title meanwhile; open folders, selection and scroll stay). A finished
   build's header, stages, tests, changes and answered inputs are read from
-  Jenkins once; a running build is always read live. Size and clean-up:
+  Jenkins once. A copy that may be old (a job tree, a running build, History
+  rows, Environments) goes only to a read that asks for it (`kept=1`, the
+  page's paint reads): the agent tools, workflows and scripts read plainly
+  and get Jenkins' (or git's) answer now, so an agent never acts on "waiting
+  for input" or "last build green" from an old copy. Size and clean-up:
   Settings → Storage, "CI/CD saved answers".
 - **Phone and tablet.** The job list is the page on a phone (60 px, two-line
   rows); a job pushes its build with "‹ Jobs", and back returns to the same
@@ -134,9 +138,10 @@ search". Code: `crates/otto-jenkins/src/facts.rs` (the cache), `history.rs`
   and in "Search all jobs". Nothing else polls.
 - **History opens at once.** For a job Otto has read before (in this run or
   before a restart: the cache is in otto.db), History answers from the cache
-  without waiting on Jenkins; the refresh and missing stage ticks run behind
-  and the rows they bring slide in (`X-Otto-Refreshing: 1`, then the page asks
-  again with `fresh=1`) without moving the scroll position, the selection or
+  without waiting on Jenkins (the page reads with `kept=1`; a plain read, an
+  agent's, waits); the refresh and missing stage ticks run behind and the rows
+  they bring slide in (`X-Otto-Refreshing: 1`, then the page asks again with
+  `fresh=1`) without moving the scroll position, the selection or
   the filters. Only a job Otto never read waits, for one request.
 - **Whose rows.** Cached builds are served only while the controller keeps the
   address and Jenkins user that read them; another user starts the job over.

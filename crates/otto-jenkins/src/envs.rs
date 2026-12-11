@@ -16,8 +16,9 @@
 //! the tab opened, Refresh), never on a timer, and count network gits (each
 //! costs an SSH handshake): a table read is one or two whatever the number
 //! of environments, a compare reads the rows from the cache, the source
-//! card one or two. A request never waits for them once an answer is saved
-//! ([`answer`]): it gets that answer at once while the read runs behind.
+//! card one or two. A request that says `kept=1` ([`Reading::Kept`]) never
+//! waits for them once an answer is saved ([`answer`]): it gets that answer
+//! at once while the read runs behind. Any other request waits for the read.
 //! Writes need CI Edit and refuse an agent's credential.
 
 pub mod git;
@@ -44,6 +45,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 
+use crate::client::Reading;
 use crate::http::ApiResult;
 use crate::{controllers, JenkinsCtx};
 use futures_util::future::{join_all, BoxFuture, FutureExt, Shared};
@@ -1253,9 +1255,6 @@ pub struct EnvConfig {
 #[derive(Deserialize)]
 struct JobQ {
     job: String,
-    /// `1`: wait for (or join) the read instead of the saved answer.
-    #[serde(default)]
-    fresh: u8,
 }
 
 #[derive(Deserialize)]
@@ -1272,8 +1271,6 @@ struct SourcesQ {
     /// Comma-separated versions (or bare source commits) whose source commits
     /// the read fetches and names from the cache ([`sources`]).
     commits: Option<String>,
-    #[serde(default)]
-    fresh: u8,
 }
 
 /// GET …/env-config — ci:View
@@ -1413,7 +1410,8 @@ async fn get_environments(
 ) -> ApiResult<Json<Environments>> {
     let link = linked(&ctx.pool(), &id, &q.job).await?;
     let reader = Reader::new(ctx.data_dir());
-    Ok(Json(environments(&reader, q.job, link, q.fresh > 0).await?))
+    let wait = Reading::now() != Reading::Kept;
+    Ok(Json(environments(&reader, q.job, link, wait).await?))
 }
 
 /// GET …/environments/compare?job=&from=&to= — ci:View
@@ -1447,7 +1445,8 @@ async fn get_sources(
         .flat_map(|c| c.split(','))
         .take(MAX_SOURCE_REFS)
         .collect();
+    let wait = Reading::now() != Reading::Kept;
     Ok(Json(
-        sources(&reader, &repo, filter.trim(), path, &versions, q.fresh > 0).await?,
+        sources(&reader, &repo, filter.trim(), path, &versions, wait).await?,
     ))
 }
