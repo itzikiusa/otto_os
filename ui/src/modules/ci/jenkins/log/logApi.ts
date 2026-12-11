@@ -34,7 +34,8 @@ export function logApiAt(base: string, id: Record<string, string | number>) {
     `${base}/${route}?${qs({ ...id, ...o })}`;
   return {
     // Each outline call may continue the download for up to ≈ 2 s: the long lane.
-    outline: (signal?: AbortSignal) => api.long.get<JenkinsLogOutline>(url('outline'), signal),
+    // `kept`: a running build held in memory answers what it has now and reads Jenkins behind.
+    outline: (signal?: AbortSignal, kept = false) => api.long.get<JenkinsLogOutline>(url('outline', { kept: kept ? 1 : null }), signal),
     blocks: (stage: number, offset: number, limit: number, signal?: AbortSignal) =>
       api.get<JenkinsLogBlocks>(url('blocks', { stage, offset, limit }), signal),
     block: (block: number, force: boolean, signal?: AbortSignal) =>

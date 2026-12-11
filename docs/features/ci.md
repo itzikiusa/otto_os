@@ -103,7 +103,10 @@ instead of on the kept build.
   rows, Environments) goes only to a read that asks for it (`kept=1`, the
   page's paint reads): the agent tools, workflows and scripts read plainly
   and get Jenkins' (or git's) answer now, so an agent never acts on "waiting
-  for input" or "last build green" from an old copy. Size and clean-up:
+  for input" or "last build green" from an old copy. A running or paused
+  build's log shows what the daemon already holds when its page opens
+  (`kept=1` on the first outline read) while the due read from Jenkins runs
+  behind; the page's next poll shows the new lines. Size and clean-up:
   Settings → Storage, "CI/CD saved answers".
 - **Phone and tablet.** The job list is the page on a phone (60 px, two-line
   rows); a job pushes its build with "‹ Jobs", and back returns to the same

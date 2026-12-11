@@ -336,7 +336,7 @@ impl JenkinsClient {
                 }
                 if reading == Reading::Kept {
                     drop(self.flight(full, key, ttl, fetch));
-                    let _ = READ.try_with(|r| r.refreshing.store(true, Ordering::Relaxed));
+                    refreshing();
                     return Ok(Arc::new(k.body));
                 }
             }
@@ -853,6 +853,11 @@ impl Reading {
     pub fn now() -> Self {
         READ.try_with(|r| r.reading).unwrap_or_default()
     }
+}
+
+/// This route call answers a saved copy with a refresh behind it.
+pub(crate) fn refreshing() {
+    let _ = READ.try_with(|r| r.refreshing.store(true, Ordering::Relaxed));
 }
 
 /// Run one route call with `reading` ([`Reading`]). The flag is `true`

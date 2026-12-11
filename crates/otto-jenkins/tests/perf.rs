@@ -62,6 +62,8 @@ pub(crate) struct Stand {
     pub(crate) done: AtomicBool,
     /// Latency per request in ms instead of [`RTT`] (0 = [`RTT`]).
     pub(crate) rtt_ms: std::sync::atomic::AtomicU64,
+    /// Lines RUNNING's console has written past its usual text.
+    pub(crate) grown: AtomicUsize,
 }
 
 impl Stand {
@@ -70,7 +72,7 @@ impl Stand {
     }
 }
 
-fn log_of(n: u64, done: bool) -> String {
+fn log_of(n: u64, done: bool, grown: usize) -> String {
     let mut s = String::from("Started by user someone\n[Pipeline] Start of Pipeline\n[Pipeline] stage\n[Pipeline] { (Build)\n");
     for i in 0..200 {
         s.push_str(&format!("+ make step {i}\nok {i}\n"));
@@ -80,6 +82,9 @@ fn log_of(n: u64, done: bool) -> String {
         s.push_str("[Pipeline] stage\n[Pipeline] { (Approve)\n[Pipeline] input\nDeploy to prod?\nProceed or Abort\n");
     } else {
         s.push_str("[Pipeline] End of Pipeline\nFinished: SUCCESS\n");
+    }
+    if n == RUNNING && !done {
+        (0..grown).for_each(|i| s.push_str(&format!("grown line {i}\n")));
     }
     s
 }
@@ -102,7 +107,7 @@ fn ok(body: String) -> Response {
     ([("content-type", "application/json")], body).into_response()
 }
 
-fn answer(method: &str, path: &str, query: &str, done: bool) -> Response {
+fn answer(method: &str, path: &str, query: &str, done: bool, grown: usize) -> Response {
     let build_json = |n| build_json(n, done);
     let not_found = || (axum::http::StatusCode::NOT_FOUND, "").into_response();
     let job = |name: &str| {
@@ -198,7 +203,7 @@ fn answer(method: &str, path: &str, query: &str, done: bool) -> Response {
         }
         .to_string()),
         "logText/progressiveText" => {
-            let log = log_of(n, done);
+            let log = log_of(n, done, grown);
             let start: usize = query.trim_start_matches("start=").parse().unwrap_or(0);
             let more = if running { "true" } else { "false" };
             let body = if method == "HEAD" {
@@ -253,7 +258,13 @@ pub(crate) async fn stand(st: Arc<Stand>) -> u16 {
                     .lock()
                     .unwrap()
                     .push(format!("{method} {path}?{query}"));
-                answer(&method, &path, &query, st.done.load(Ordering::SeqCst))
+                answer(
+                    &method,
+                    &path,
+                    &query,
+                    st.done.load(Ordering::SeqCst),
+                    st.grown.load(Ordering::SeqCst),
+                )
             }
         },
     );
@@ -870,4 +881,37 @@ async fn only_a_kept_read_gets_a_copy_that_may_be_old() {
     let (_, reqs, refreshing, v) = read(&rig, &sealed).await;
     assert!(reqs == 0 && !refreshing, "a sealed build: {reqs} requests");
     assert_eq!(v["detail"]["building"], false, "{v}");
+}
+
+/// A running build's log, held in memory with its read due: the build
+/// page's first outline read (`kept=1`) answers what it has without asking
+/// Jenkins, which is read once behind it; a plain read waits for Jenkins as
+/// before, and the new line is in the next poll after the paint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_outline_answers_at_once_and_reads_jenkins_behind() {
+    let rig = rig().await;
+    let outline = format!("log/outline?job=team/app&number={RUNNING}");
+    let kept = format!("{outline}&kept=1");
+    let (_, reqs, _, first) = read(&rig, &outline).await;
+    assert_eq!(reqs, 1, "the first read waits for Jenkins");
+    // The console grew: the read is due (the last one brought new bytes).
+    rig.st.grown.store(1, Ordering::SeqCst);
+    let n0 = rig.st.count();
+    let (ms, reqs, refreshing, painted) = read(&rig, &kept).await;
+    assert!(
+        refreshing && reqs == 0 && ms < RTT.as_millis(),
+        "kept=1: {ms} ms, {reqs} requests"
+    );
+    assert_eq!(painted["lines"], first["lines"], "what it had");
+    tokio::time::sleep(RTT * 4).await;
+    assert_eq!(rig.st.count() - n0, 1, "one read behind");
+    // The next poll is plain: it waits for Jenkins as before, with the new line.
+    rig.st.grown.store(2, Ordering::SeqCst);
+    let (ms, reqs, refreshing, next) = read(&rig, &outline).await;
+    assert!(
+        !refreshing && reqs == 1 && ms >= RTT.as_millis(),
+        "plain: {ms} ms, {reqs} requests"
+    );
+    let lines = |v: &Value| v["lines"].as_u64().unwrap();
+    assert_eq!(lines(&next), lines(&first) + 2, "{next}");
 }

@@ -131,11 +131,11 @@ export class LogModel {
     this.poller = pollWhileVisible((signal) => this.tick(signal), { get ms() { return delay(); }, jitter: 0, signal: this.ac.signal, immediate: !this.outline && !this.priming });
   }
 
-  /** One outline read, no polling (`primeJenkinsLog`). */
+  /** One outline read, no polling (`primeJenkinsLog`): what the daemon has now (`kept=1`); the polls after it are plain. */
   prime(): void {
     if (this.outline || this.priming || this.poller) return;
     this.priming = true;
-    void this.tick(this.ac.signal).finally(() => (this.priming = false));
+    void this.tick(this.ac.signal, true).finally(() => (this.priming = false));
   }
 
   /** 1 s while the log grows; a quiet log is read less and less often (8 s at most, 60 s while the build waits for input). */
@@ -221,10 +221,10 @@ export class LogModel {
     this.filterAc?.abort();
   }
 
-  private async tick(signal: AbortSignal): Promise<boolean> {
+  private async tick(signal: AbortSignal, kept = false): Promise<boolean> {
     try {
       const prev = this.outline;
-      const next = await this.api.outline(signal);
+      const next = await this.api.outline(signal, kept);
       if (signal.aborted) return true;
       this.quiet = prev && prev.lines === next.lines && prev.fetched === next.fetched ? this.quiet + 1 : 0;
       this.outline = next;

@@ -8,7 +8,7 @@ import { loadSource } from './sourceHarness.ts';
 
 type Run = (s: AbortSignal) => Promise<unknown>;
 
-function logModel(outline: () => unknown) {
+function logModel(outline: (kept?: boolean) => unknown, prime = false) {
   const box: { run?: Run; opts?: { ms: number }; nows: unknown[] } = { nows: [] };
   const mod = loadSource(
     new URL('../src/modules/ci/jenkins/log/logModel.svelte.ts', import.meta.url),
@@ -28,7 +28,8 @@ function logModel(outline: () => unknown) {
     {},
     { relative: true },
   );
-  const model = new mod.LogModel({ key: 'k', api: { outline: async () => outline(), filter: async () => ({ blocks: [] }) } });
+  const model = new mod.LogModel({ key: 'k', api: { outline: async (_s: AbortSignal, kept?: boolean) => outline(kept), filter: async () => ({ blocks: [] }) } });
+  if (prime) model.prime();
   model.start();
   return { model, box, tick: () => box.run!(new AbortController().signal) };
 }
@@ -46,6 +47,15 @@ test('a log that stops growing is read less often, up to 8 s; it grows: every se
   lines += 5;
   await tick();
   assert.equal(box.opts!.ms, 1000, 'new lines: back to every second');
+});
+
+test('the build page\'s first outline read takes what the daemon has (kept); every poll after it is plain', async () => {
+  const kepts: unknown[] = [];
+  const { tick } = logModel((kept) => (kepts.push(kept), { lines: 7, fetched: 70, complete: false, more: true, stages: [] }), true);
+  await new Promise((r) => setTimeout(r, 0));
+  await tick();
+  await tick();
+  assert.deepEqual(kepts, [true, false, false]);
 });
 
 test('a build paused on an input step: its log at most once a minute; the answer reads it at once', async () => {
