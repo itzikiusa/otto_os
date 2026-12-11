@@ -25,6 +25,7 @@ pub mod http;
 pub mod inputs;
 pub mod joblog;
 pub mod jobs;
+pub mod kept;
 pub mod lsp;
 pub mod nodes;
 pub mod pins;
@@ -66,5 +67,6 @@ pub trait JenkinsCtx: Send + Sync + 'static {
 
 /// All `/jenkins/*` routes (handler-relative templates; nested under `/api/v1`).
 pub fn api_router(ctx: Arc<dyn JenkinsCtx>) -> Router {
+    kept::init(ctx.data_dir());
     http::api_router(ctx)
 }

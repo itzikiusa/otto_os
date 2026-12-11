@@ -283,17 +283,20 @@ impl JenkinsClient {
                 Some(h) => h,
                 None => http_client(guard_for(target))?,
             },
-            scope: format!("{base}\n{}\n{:x}", target.username, {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                target.token.hash(&mut h);
-                h.finish()
+            scope: format!("{base}\n{}\n{}", target.username, {
+                use sha2::Digest;
+                hex::encode(&sha2::Sha256::digest(target.token.as_bytes())[..8])
             })
             .into(),
             base,
             username: target.username.clone(),
             token: target.token.clone(),
         })
+    }
+
+    /// Whose answers these are (controller URL, user, a hash of the token).
+    pub fn scope(&self) -> &str {
+        &self.scope
     }
 
     /// [`Self::scope`]-prefixed key of `path` (a build's markers use it too).
