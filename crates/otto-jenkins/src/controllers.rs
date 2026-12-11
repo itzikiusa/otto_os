@@ -378,6 +378,12 @@ fn cached_token(controller: &JenkinsController) -> Option<String> {
         .map(|(_, _, tok)| tok.to_string_copy())
 }
 
+/// Forget the cached tokens and HTTP clients (a daemon restart does; tests).
+pub fn forget_memory() {
+    HTTP.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    TOKENS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
 fn forget_token(id: &Id) {
     TOKENS.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
 }

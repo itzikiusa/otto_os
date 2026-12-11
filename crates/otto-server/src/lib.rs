@@ -286,7 +286,8 @@ fn cors_layer() -> CorsLayer {
             header::HeaderName::from_static("traceparent"),
             header::HeaderName::from_static(telemetry::ROUTE_HEADER),
             header::HeaderName::from_static(otto_dbviewer::http::SERVER_VERSION_HEADER),
-            // Jenkins reads answered from the daemon's copy with a refresh behind.
+            // Jenkins reads answered from the daemon's saved copy (the UI
+            // asks again with `fresh=1`).
             header::HeaderName::from_static("x-otto-refreshing"),
         ])
         // Every call carries `Authorization`, so every call is preflighted.

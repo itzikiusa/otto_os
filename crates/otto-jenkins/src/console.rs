@@ -821,6 +821,7 @@ async fn build(
     let shown = audited_parameters(&kinds, &req.parameters);
     let params: Vec<(String, String)> = req.parameters.clone().into_iter().collect();
     let t = actions::trigger(&c, &req.job, &params).await?;
+    builds::forget_job(&c, &req.job);
     audit(
         ctx.as_ref(),
         &user,
@@ -890,6 +891,7 @@ async fn rebuild(
     let (ctl, c) = open(ctx.as_ref(), &id).await?;
     check_confirm(&ctl, &req.job, "rebuild", req.confirm_name.as_deref())?;
     let t = actions::rebuild(&c, &req.job, req.number).await?;
+    builds::forget_job(&c, &req.job);
     audit(
         ctx.as_ref(),
         &user,

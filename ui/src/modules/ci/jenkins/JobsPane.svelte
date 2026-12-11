@@ -148,7 +148,7 @@
         Queue {status.queueCount} · Agents {status.agentsOnline}/{status.agentsTotal} online{#if status.error} · stale{/if}
       {:else}
         Queue and agents unavailable
-      {/if}
+      {/if}{#if tree.refreshing}<span title="Showing what Otto read before while it asks Jenkins for the latest" data-testid="jk-refreshing"> · refreshing…</span>{/if}
     </button>
   {/snippet}
 </ListPane>

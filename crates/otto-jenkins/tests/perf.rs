@@ -60,6 +60,8 @@ pub(crate) struct Stand {
     pub(crate) connects: AtomicUsize,
     /// The running builds have finished.
     pub(crate) done: AtomicBool,
+    /// Latency per request in ms instead of [`RTT`] (0 = [`RTT`]).
+    pub(crate) rtt_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Stand {
@@ -105,7 +107,7 @@ fn answer(method: &str, path: &str, query: &str, done: bool) -> Response {
     let not_found = || (axum::http::StatusCode::NOT_FOUND, "").into_response();
     let job = |name: &str| {
         json!({"_class": "org.jenkinsci.plugins.workflow.job.WorkflowJob", "name": name,
-        "color": "blue_anime", "lastBuild": {"number": PAUSED, "building": true, "timestamp": 1, "duration": 0}})
+        "color": if done { "blue" } else { "blue_anime" }, "lastBuild": {"number": PAUSED, "building": !done, "timestamp": 1, "duration": 0}})
     };
     match path {
         "/api/json" => {
@@ -227,7 +229,13 @@ pub(crate) async fn stand(st: Arc<Stand>) -> u16 {
                     st.connects.fetch_add(1, Ordering::SeqCst);
                     tokio::time::sleep(CONNECT).await;
                 }
-                tokio::time::sleep(RTT).await;
+                let rtt = st.rtt_ms.load(Ordering::SeqCst);
+                tokio::time::sleep(if rtt == 0 {
+                    RTT
+                } else {
+                    Duration::from_millis(rtt)
+                })
+                .await;
                 let (method, path, query) = (
                     req.method().to_string(),
                     req.uri().path().to_string(),
@@ -537,4 +545,185 @@ async fn the_pins_tick_does_not_wait_for_jenkins() {
         .await
         .unwrap();
     assert_eq!(v[0]["last_build"]["number"], RUNNING, "{v}");
+}
+
+/// The reads a page sends, each once the daemon has read it before: from
+/// the saved copy (`otto_jenkins::kept`) at once, in this run and after a
+/// restart. Delays per request are the owner's measured route p50s.
+fn kept_routes() -> Vec<(&'static str, String, u64)> {
+    let b = |rest: &str| format!("build?job=team/app&number={FINISHED}{rest}");
+    vec![
+        ("jobs", "jobs".into(), 318),
+        ("job", "job?job=team/app".into(), 311),
+        ("status (strip)", "status?summary=true".into(), 98),
+        ("status (popover)", "status".into(), 98),
+        ("build header", b("&mode=header&tests=counts"), 99),
+        ("build stages", b("&mode=stages"), 99),
+        ("build tests", b("&mode=tests"), 99),
+        ("build changes", b("&mode=extras"), 99),
+        ("build full", b(""), 99),
+        (
+            "log outline",
+            format!("log/outline?job=team/app&number={FINISHED}"),
+            85,
+        ),
+        (
+            "input answered",
+            format!("input/answered?job=team/app&number={FINISHED}"),
+            114,
+        ),
+        ("pins", "/jenkins/pins?refresh=true".into(), 254),
+    ]
+}
+
+/// GET `route`: (ms, upstream requests until the answer, the
+/// `X-Otto-Refreshing` header was set, body).
+async fn read(rig: &Rig, route: &str) -> (u128, usize, bool, Value) {
+    let n0 = rig.st.count();
+    let t = Instant::now();
+    let r = rig.web.get(rig.url(route)).send().await.unwrap();
+    assert!(r.status().is_success(), "{route}: {}", r.status());
+    let refreshing = r.headers().get("x-otto-refreshing").is_some();
+    let v: Value = r.json().await.unwrap();
+    (t.elapsed().as_millis(), rig.st.count() - n0, refreshing, v)
+}
+
+/// Every read route, read once, answers in under 20 ms without asking
+/// Jenkins on the request path: again in this run (past the memo's TTL),
+/// and after a restart (all memory dropped). A finished build's reads ask
+/// Jenkins nothing at all, not even behind. `--nocapture` prints the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_read_before_answers_at_once_even_after_a_restart() {
+    let rig = rig().await;
+    // The page opens on the job first (its list says #FINISHED is finished).
+    read(&rig, "job?job=team/app").await;
+    let mut table = String::from(
+        "| route | delay ms | first read ms (reqs) | again ms (reqs) | after restart ms (reqs) |\n|---|---|---|---|---|\n",
+    );
+    let mut cold = Vec::new();
+    for (name, route, delay) in kept_routes() {
+        rig.st.rtt_ms.store(delay, Ordering::SeqCst);
+        cold.push((name, read(&rig, &route).await));
+    }
+    // Past every memo TTL (the job tree's is 5 s), refreshes landed.
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let mut again = Vec::new();
+    for (_, route, delay) in kept_routes() {
+        rig.st.rtt_ms.store(delay, Ordering::SeqCst);
+        again.push(read(&rig, &route).await);
+    }
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    otto_jenkins::forget_memory();
+    // A restart reads the token from the Keychain once (not Jenkins).
+    rig.keychain.reads.store(0, Ordering::SeqCst);
+    let n0 = rig.st.count();
+    let mut failed = Vec::new();
+    for (i, (name, route, delay)) in kept_routes().into_iter().enumerate() {
+        rig.st.rtt_ms.store(delay, Ordering::SeqCst);
+        let after = read(&rig, &route).await;
+        let (c, a) = (&cold[i].1, &again[i]);
+        table.push_str(&format!(
+            "| {name} | {delay} | {} ({}) | {} ({}) | {} ({}) |\n",
+            c.0, c.1, a.0, a.1, after.0, after.1
+        ));
+        // The first read after a restart also waits for the Keychain.
+        let budget = if i == 0 {
+            20 + KEYCHAIN.as_millis()
+        } else {
+            20
+        };
+        for (when, (ms, reqs, _, _)) in [("again", a), ("after restart", &after)] {
+            if *reqs != 0 || *ms >= budget {
+                failed.push(format!("{name} {when}: {ms} ms, {reqs} requests"));
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    eprintln!("{table}");
+    assert!(failed.is_empty(), "{failed:#?}\n{table}");
+    assert_eq!(rig.keychain.reads.load(Ordering::SeqCst), 1);
+    // Behind the answers only the changing reads (tree, list, status) were
+    // refreshed; nothing of the finished build was asked again.
+    let seen = rig.st.seen.lock().unwrap()[n0..].to_vec();
+    assert!(
+        seen.iter().all(|s| !s.contains(&format!("/{FINISHED}/"))),
+        "{seen:#?}"
+    );
+}
+
+/// `fresh=1` waits for Jenkins and returns what changed; the plain read
+/// answered the saved copy and said a refresh runs behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_waits_for_jenkins_and_returns_the_new_answer() {
+    let rig = rig().await;
+    let (_, _, _, v) = read(&rig, "jobs").await;
+    assert_eq!(v[0]["children"][0]["color"], "blue_anime", "{v}");
+    rig.st.done.store(true, Ordering::SeqCst);
+    otto_jenkins::forget_memory();
+    let (ms, reqs, refreshing, v) = read(&rig, "jobs").await;
+    assert!(
+        refreshing && reqs == 0 && ms < 20 + KEYCHAIN.as_millis(),
+        "{ms} ms {reqs}"
+    );
+    assert_eq!(v[0]["children"][0]["color"], "blue_anime", "the saved copy");
+    let (ms, _, refreshing, v) = read(&rig, "jobs?fresh=1").await;
+    assert!(!refreshing && ms >= RTT.as_millis(), "{ms} ms");
+    assert_eq!(v[0]["children"][0]["color"], "blue", "{v}");
+    // A running build's reads are never saved: they stay live.
+    let live = format!("build?job=team/app&number={PAUSED}&mode=live");
+    read(&rig, &live).await;
+    otto_jenkins::forget_memory();
+    let (_, reqs, refreshing, v) = read(&rig, &live).await;
+    assert!(reqs >= 1 && !refreshing);
+    assert_eq!(v["detail"]["building"], false, "{v}");
+}
+
+/// A saved answer is only served to the identity that read it: another
+/// user (another token) on the same controller URL asks Jenkins itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saved_answer_is_never_served_to_another_identity() {
+    let st = Arc::new(Stand::default());
+    let port = stand(st.clone()).await;
+    let (base, id, ctx) = otto_with(port, Arc::new(SlowSecrets::default())).await;
+    let other = otto_jenkins::controllers::create(
+        &ctx,
+        &"u1".to_string(),
+        otto_jenkins::CreateControllerReq {
+            name: "ci-other".into(),
+            url: format!("http://127.0.0.1:{port}/"),
+            username: "someone-else".into(),
+            token: "other-token".into(),
+            allow_private: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let web = reqwest::Client::new();
+    let get = |cid: String| {
+        let (web, base) = (web.clone(), base.clone());
+        async move {
+            let r = web
+                .get(format!("{base}/jenkins/controllers/{cid}/jobs"))
+                .send()
+                .await
+                .unwrap();
+            let refreshing = r.headers().get("x-otto-refreshing").is_some();
+            assert!(r.status().is_success());
+            refreshing
+        }
+    };
+    get(id.clone()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    otto_jenkins::forget_memory();
+    let n0 = st.count();
+    assert!(
+        !get(other.id.clone()).await,
+        "no saved copy for another identity"
+    );
+    assert_eq!(st.count() - n0, 1, "the other identity asked Jenkins");
+    otto_jenkins::forget_memory();
+    let n0 = st.count();
+    assert!(get(id).await, "the reader's own copy");
+    assert_eq!(st.count() - n0, 0);
 }

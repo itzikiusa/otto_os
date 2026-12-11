@@ -5,7 +5,7 @@
 //! (`{build}/wfapi/describe`, flat), else none — settled live on the harness.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,36 +66,57 @@ const FINISHED_MAX: usize = 50_000;
 
 /// Builds seen finished, and paused builds with when, by
 /// [`JenkinsClient::key`] of their path (so per controller and credential).
-static FINISHED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+static FINISHED: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Mutex::default);
 static PAUSED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
 
-/// A read of `number` saw it `building` or not. A finished build never
-/// changes: what is read of it from now on is kept ([`FOREVER`]), and what
-/// was kept while it ran is dropped.
-fn note_state(c: &JenkinsClient, job: &str, number: u64, building: bool) {
+/// A read of `number` saw it `building` or not (started at `started`). A
+/// finished build never changes: what is read of it from now on is kept
+/// ([`FOREVER`], and on disk for good: [`crate::kept::seal`]), and what was
+/// kept while it ran is dropped. The same number with another start time is
+/// another build (a recreated job): all of the old one goes.
+fn note_state(c: &JenkinsClient, job: &str, number: u64, building: bool, started: i64) {
     if building {
         return;
     }
-    let k = c.key(&build_path(job, number));
-    let new = {
+    let path = build_path(job, number);
+    let k = c.key(&path);
+    let before = {
         let mut f = FINISHED.lock().unwrap_or_else(|p| p.into_inner());
         if f.len() >= FINISHED_MAX {
             f.clear();
         }
-        f.insert(k.clone())
+        f.insert(k.clone(), started)
     };
-    if new {
+    if before != Some(started) {
         PAUSED.lock().unwrap_or_else(|p| p.into_inner()).remove(&k);
+        if before.is_some() {
+            crate::client::forget_under(&k);
+        }
         forget_changing(&k);
+        crate::kept::seal(c, &path, started);
     }
 }
 
 /// Forget what is kept of a running build (an abort or an input answered
 /// from Otto): its next read asks Jenkins.
 pub fn forget(c: &JenkinsClient, job: &str, number: u64) {
-    let k = c.key(&build_path(job, number));
+    let path = build_path(job, number);
+    let k = c.key(&path);
     PAUSED.lock().unwrap_or_else(|p| p.into_inner()).remove(&k);
     forget_changing(&k);
+    crate::kept::drop_group(c, &path);
+}
+
+/// Forget the saved copies of `job` itself (its build list): a build was
+/// started, so its next read waits for Jenkins.
+pub fn forget_job(c: &JenkinsClient, job: &str) {
+    crate::kept::drop_group(c, &job_path(job));
+}
+
+/// Forget what is held in memory (a daemon restart does; tests).
+pub fn forget_memory() {
+    FINISHED.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    PAUSED.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
 /// The build waits for input (a stage read in the last [`PAUSED_TTL`] said so).
@@ -107,14 +128,16 @@ pub fn is_paused(c: &JenkinsClient, job: &str, number: u64) -> bool {
 }
 
 /// How long a read of the build may be shared: [`FOREVER`] once it is seen
-/// finished, [`PAUSED_TTL`] while it waits for input, else [`LIVE_TTL`].
+/// finished (in this run, or sealed on disk before it), [`PAUSED_TTL`]
+/// while it waits for input, else [`LIVE_TTL`].
 pub fn ttl(c: &JenkinsClient, job: &str, number: u64) -> Duration {
-    let k = c.key(&build_path(job, number));
-    if FINISHED
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains(&k)
-    {
+    let path = build_path(job, number);
+    let k = c.key(&path);
+    let mut finished = FINISHED.lock().unwrap_or_else(|p| p.into_inner());
+    if finished.contains_key(&k) {
+        FOREVER
+    } else if let Some(started) = crate::kept::sealed(c, &path) {
+        finished.insert(k, started);
         FOREVER
     } else if is_paused(c, job, number) {
         PAUSED_TTL
@@ -146,7 +169,7 @@ pub async fn summary(c: &JenkinsClient, job: &str, number: u64) -> JResult<Build
         "api/json?tree=number,result,building,timestamp,duration",
     )
     .await?;
-    note_state(c, job, number, raw.building);
+    note_state(c, job, number, raw.building, raw.timestamp);
     Ok(raw.into())
 }
 
@@ -168,7 +191,7 @@ pub async fn list_builds(c: &JenkinsClient, job: &str, limit: usize) -> JResult<
         )
         .await?;
     for b in &raw.builds {
-        note_state(c, job, b.number, b.building);
+        note_state(c, job, b.number, b.building, b.timestamp);
     }
     Ok(raw.builds.into_iter().map(Into::into).collect())
 }
@@ -261,7 +284,13 @@ pub async fn build_detail(c: &JenkinsClient, job: &str, number: u64) -> JResult<
     )
     .await?;
     let detail = parse_detail(&v);
-    note_state(c, job, number, detail.summary.building);
+    note_state(
+        c,
+        job,
+        number,
+        detail.summary.building,
+        detail.summary.timestamp,
+    );
     Ok(detail)
 }
 
@@ -281,7 +310,13 @@ pub async fn build_header_detail(
     )
     .await?;
     let mut detail = parse_detail(&v);
-    note_state(c, job, number, detail.summary.building);
+    note_state(
+        c,
+        job,
+        number,
+        detail.summary.building,
+        detail.summary.timestamp,
+    );
     detail.extras_loaded = false;
     Ok(detail)
 }
@@ -296,7 +331,13 @@ pub async fn build_live_detail(c: &JenkinsClient, job: &str, number: u64) -> JRe
     )
     .await?;
     let mut detail = parse_detail(&v);
-    note_state(c, job, number, detail.summary.building);
+    note_state(
+        c,
+        job,
+        number,
+        detail.summary.building,
+        detail.summary.timestamp,
+    );
     detail.extras_loaded = false;
     Ok(detail)
 }

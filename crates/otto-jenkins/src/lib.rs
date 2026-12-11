@@ -68,5 +68,35 @@ pub trait JenkinsCtx: Send + Sync + 'static {
 /// All `/jenkins/*` routes (handler-relative templates; nested under `/api/v1`).
 pub fn api_router(ctx: Arc<dyn JenkinsCtx>) -> Router {
     kept::init(ctx.data_dir());
-    http::api_router(ctx)
+    http::api_router(ctx).layer(axum::middleware::from_fn(kept_reads))
+}
+
+/// Every route call reads through [`client::with_kept`]: `fresh=1` waits for
+/// Jenkins; an answer from a saved copy with a refresh behind it carries
+/// `X-Otto-Refreshing: 1` (the UI asks again with `fresh=1`).
+async fn kept_reads(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let fresh = req
+        .uri()
+        .query()
+        .is_some_and(|q| q.split('&').any(|p| p == "fresh=1"));
+    let (mut resp, refreshing) = client::with_kept(fresh, next.run(req)).await;
+    if refreshing {
+        resp.headers_mut().insert(
+            "x-otto-refreshing",
+            axum::http::HeaderValue::from_static("1"),
+        );
+    }
+    resp
+}
+
+/// Drop what the Jenkins reads hold in memory, as a daemon restart does (tests).
+#[doc(hidden)]
+pub fn forget_memory() {
+    client::forget_all();
+    builds::forget_memory();
+    controllers::forget_memory();
+    joblog::cache::forget_memory();
 }
