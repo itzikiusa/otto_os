@@ -294,7 +294,8 @@ async fn presets_and_links_drive_the_environments_tab() {
     assert_eq!(r.status(), 400);
 
     // With one, the source read names the commits asked for that its fetch
-    // brought (whose change a row deploys); unknown ones are left out.
+    // brought (whose change a row deploys); unknown ones are left out. The
+    // first read answers before that fetch: `fresh=1` waits for it.
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     g(&src, &["init", "-q", "-b", "release/2.1"]);
@@ -320,7 +321,7 @@ async fn presets_and_links_drive_the_environments_tab() {
     let short = &sha[..7];
     let s: Value = web
         .get(format!(
-            "{ctl}/environments/sources?job=shop/gateway&commits={short},abc1234"
+            "{ctl}/environments/sources?job=shop/gateway&commits={short},abc1234&fresh=1"
         ))
         .send()
         .await
