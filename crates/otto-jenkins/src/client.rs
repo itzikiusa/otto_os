@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -308,49 +309,81 @@ impl JenkinsClient {
     /// `fetch`, and a successful answer is reused for `ttl` (from when it
     /// was asked; [`Duration::ZERO`] = in-flight only, [`FOREVER`] = until
     /// evicted). A failure is never kept. Bounded by [`MEMO_MAX_BYTES`].
+    ///
+    /// Past that the saved copy ([`crate::kept`]) answers at once and a
+    /// refresh runs behind (none for an immutable copy: a finished build's),
+    /// unless the route call asked `fresh` ([`with_kept`]). Every answer
+    /// is saved for the next read, in this run or after a restart.
     pub async fn shared<F, Fut>(&self, key: &str, ttl: Duration, fetch: F) -> JResult<Arc<Vec<u8>>>
     where
         F: FnOnce(JenkinsClient) -> Fut,
         Fut: Future<Output = JResult<Vec<u8>>> + Send + 'static,
     {
-        let key = self.key(key);
-        let flight = {
-            let mut m = memo();
-            match m.slots.get(&key) {
-                Some(s) if s.flight.peek().is_none() || s.at.elapsed() < s.ttl => s.flight.clone(),
-                _ => {
-                    let fut = fetch(self.clone());
-                    let flight = async move { fut.await.map(Arc::new) }.boxed().shared();
-                    let at = Instant::now();
-                    m.slots.insert(
-                        key.clone(),
-                        Slot {
-                            flight: flight.clone(),
-                            at,
-                            ttl,
-                            bytes: 0,
-                        },
-                    );
-                    // Driven to its end even when every caller hung up (a
-                    // page navigated away): the answer is kept or, failed, dropped.
-                    let (k, f) = (key.clone(), flight.clone());
-                    tokio::spawn(async move {
-                        let res = f.await;
-                        let mut m = memo();
-                        if m.slots.get(&k).is_some_and(|s| s.at == at) {
-                            match res {
-                                Ok(body) => m.settle(&k, body.len()),
-                                Err(_) => {
-                                    m.slots.remove(&k);
-                                }
-                            }
+        let full = self.key(key);
+        let ready = memo()
+            .slots
+            .get(&full)
+            .filter(|s| s.at.elapsed() < s.ttl)
+            .and_then(|s| s.flight.peek().cloned());
+        if let Some(answer) = ready {
+            return answer;
+        }
+        if !READ.try_with(|r| r.fresh).unwrap_or(false) {
+            if let Some(k) = crate::kept::get(self, key).await {
+                if !k.immutable {
+                    drop(self.flight(full, key, ttl, fetch));
+                    let _ = READ.try_with(|r| r.refreshing.store(true, Ordering::Relaxed));
+                }
+                return Ok(Arc::new(k.body));
+            }
+        }
+        self.flight(full, key, ttl, fetch).await
+    }
+
+    /// The memo's flight of `full` (joined, or started and driven to its
+    /// end even when every caller hung up: kept and saved, or dropped).
+    fn flight<F, Fut>(&self, full: String, key: &str, ttl: Duration, fetch: F) -> Flight
+    where
+        F: FnOnce(JenkinsClient) -> Fut,
+        Fut: Future<Output = JResult<Vec<u8>>> + Send + 'static,
+    {
+        let mut m = memo();
+        if let Some(s) = m.slots.get(&full) {
+            if s.flight.peek().is_none() || s.at.elapsed() < s.ttl {
+                return s.flight.clone();
+            }
+        }
+        let fut = fetch(self.clone());
+        let flight = async move { fut.await.map(Arc::new) }.boxed().shared();
+        let at = Instant::now();
+        m.slots.insert(
+            full.clone(),
+            Slot {
+                flight: flight.clone(),
+                at,
+                ttl,
+                bytes: 0,
+            },
+        );
+        let (f, c, key) = (flight.clone(), self.clone(), key.to_string());
+        tokio::spawn(async move {
+            let res = f.await;
+            {
+                let mut m = memo();
+                if m.slots.get(&full).is_some_and(|s| s.at == at) {
+                    match &res {
+                        Ok(body) => m.settle(&full, body.len()),
+                        Err(_) => {
+                            m.slots.remove(&full);
                         }
-                    });
-                    flight
+                    }
                 }
             }
-        };
-        flight.await
+            if let Ok(body) = res {
+                crate::kept::put(&c, &key, &body, ttl == FOREVER).await;
+            }
+        });
+        flight
     }
 
     /// GET `path` through [`Self::shared`].
@@ -769,6 +802,42 @@ impl Memo {
             total -= self.slots.remove(&old).map_or(0, |s| s.bytes);
         }
     }
+}
+
+tokio::task_local! {
+    /// How one route call reads ([`with_kept`]).
+    static READ: Read;
+}
+
+struct Read {
+    fresh: bool,
+    refreshing: AtomicBool,
+}
+
+/// Run one route call: its shared reads answer from the saved copy unless
+/// `fresh` (then they wait for Jenkins, joining a refresh in flight). The
+/// flag is `true` when an answer was a saved copy with a refresh behind it
+/// (the route answers `X-Otto-Refreshing: 1`).
+pub async fn with_kept<F: Future>(fresh: bool, f: F) -> (F::Output, bool) {
+    let read = Read {
+        fresh,
+        refreshing: AtomicBool::new(false),
+    };
+    READ.scope(read, async {
+        let out = f.await;
+        (out, READ.with(|r| r.refreshing.load(Ordering::Relaxed)))
+    })
+    .await
+}
+
+/// Forget every answer held in memory (what a daemon restart does; tests).
+pub fn forget_all() {
+    memo().slots.clear();
+}
+
+/// Forget every answer held under `prefix` (a [`JenkinsClient::key`]).
+pub fn forget_under(prefix: &str) {
+    memo().slots.retain(|k, _| !k.starts_with(prefix));
 }
 
 /// Forget the answers kept under `prefix` (a [`JenkinsClient::key`]) that

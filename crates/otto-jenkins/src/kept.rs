@@ -9,9 +9,10 @@
 //!   it. The group is the job or build path the key starts with (what an
 //!   action drops at once, [`drop_group`]); the key is the read (a path, or
 //!   `path#kind`).
-//! - [`seal`] / [`sealed`]: a build seen finished. Its copies put from then on
-//!   are immutable (`put(.., true)`); a build number seen again with another
-//!   start time (a deleted and recreated job) drops the group.
+//! - [`seal`] / [`sealed`]: a build seen finished. A build's copies are only
+//!   kept immutable (`put(.., true)`, never refreshed; a running build stays
+//!   live); a build number seen again with another start time (a deleted and
+//!   recreated job) drops the group.
 //! - Bounded: [`CAP_BYTES`] (oldest first) and [`MAX_AGE`] (an older copy is
 //!   never served; [`prune`] removes it). Settings ▸ Storage measures and
 //!   cleans the folder (category `ci-kept`).
@@ -72,6 +73,15 @@ pub fn group_of(key: &str) -> &str {
     }
 }
 
+/// `group` is a build's path (ends in its number).
+fn is_build(group: &str) -> bool {
+    group
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn group_dir(c: &JenkinsClient, group: &str) -> Option<PathBuf> {
     Some(ROOT.get()?.join(hash(c.scope())).join(hash(group)))
 }
@@ -109,11 +119,12 @@ pub async fn get(c: &JenkinsClient, key: &str) -> Option<Kept> {
     })
 }
 
-/// Save `body` as `key`'s copy. A mutable copy of a sealed build is not
-/// saved (a read that started while it ran and landed after it finished).
+/// Save `body` as `key`'s copy. A build's copy is saved only immutable
+/// (the build was seen finished before the read started): a running build's
+/// reads stay live.
 pub async fn put(c: &JenkinsClient, key: &str, body: &[u8], immutable: bool) {
     let Some(path) = file(c, key) else { return };
-    if !immutable && sealed(c, group_of(key)).is_some() {
+    if !immutable && is_build(group_of(key)) {
         return;
     }
     let mut raw = format!("{} {key}\n", u8::from(immutable)).into_bytes();
@@ -201,5 +212,6 @@ mod tests {
         assert_eq!(group_of("job/a/api/json"), "job/a/");
         assert_eq!(group_of("queue/api/json"), "");
         assert_eq!(group_of("7/api/json"), "");
+        assert!(super::is_build("job/a/7/") && !super::is_build("job/a/") && !super::is_build(""));
     }
 }
