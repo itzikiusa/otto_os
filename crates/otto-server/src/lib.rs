@@ -286,6 +286,8 @@ fn cors_layer() -> CorsLayer {
             header::HeaderName::from_static("traceparent"),
             header::HeaderName::from_static(telemetry::ROUTE_HEADER),
             header::HeaderName::from_static(otto_dbviewer::http::SERVER_VERSION_HEADER),
+            // Jenkins reads answered from the daemon's copy with a refresh behind.
+            header::HeaderName::from_static("x-otto-refreshing"),
         ])
         // Every call carries `Authorization`, so every call is preflighted.
         // Without a max-age WebKit caches a preflight ~5 s (per URL), so a

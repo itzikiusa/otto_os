@@ -205,7 +205,7 @@ async fn a_finished_build_is_fetched_once_and_a_quiet_refresh_costs_one_request(
     assert!(take(&j).is_empty());
 
     // Forced, nothing new: lastBuild alone (it reads the running #70 whole).
-    get(format!("{h}&refresh=true&fresh=true")).await;
+    get(format!("{h}&refresh=true&fresh=1")).await;
     let seen = take(&j);
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(
@@ -220,7 +220,7 @@ async fn a_finished_build_is_fetched_once_and_a_quiet_refresh_costs_one_request(
         a.newest = 71;
         a.running = vec![71];
     }
-    let v = get(format!("{h}&refresh=true&fresh=true")).await;
+    let v = get(format!("{h}&refresh=true&fresh=1")).await;
     let seen = take(&j);
     assert_eq!(seen.len(), 2, "{seen:?}");
     assert!(seen[1].contains("{0,2}"), "{seen:?}");
@@ -233,9 +233,9 @@ async fn a_finished_build_is_fetched_once_and_a_quiet_refresh_costs_one_request(
         (Some("FAILURE"), Some(false))
     );
     jobs.lock().unwrap().get_mut("api").unwrap().running.clear();
-    get(format!("{h}&refresh=true&fresh=true")).await;
+    get(format!("{h}&refresh=true&fresh=1")).await;
     assert_eq!(take(&j).len(), 1, "lastBuild alone: it carries #71");
-    get(format!("{h}&refresh=true&fresh=true")).await;
+    get(format!("{h}&refresh=true&fresh=1")).await;
     assert_eq!(take(&j).len(), 1, "everything finished: one request");
 
     // Paging past the cache reads the older builds once, then Jenkins is out.
@@ -321,7 +321,7 @@ async fn history_opens_at_once_and_reads_only_what_is_new() {
     assert_eq!(lists(&take(&j)).len(), 1);
     assert_eq!(b.1["rows"].as_array().unwrap().len(), 50);
     assert!(b.2, "the stage ticks are read behind");
-    let v = get(format!("{tab}&fresh=true")).await;
+    let v = get(format!("{tab}&fresh=1")).await;
     assert_eq!(
         v["rows"][49]["stages"][0]["name"], "Build",
         "fresh waits for them"
@@ -335,7 +335,7 @@ async fn history_opens_at_once_and_reads_only_what_is_new() {
     assert_eq!(v["rows"][0]["number"], 60);
     let (ms, _, _) = timed(&tab).await;
     assert!(ms <= 20, "{ms} ms");
-    get(format!("{picker}&fresh=true")).await;
+    get(format!("{picker}&fresh=1")).await;
     let seen = lists(&take(&j));
     assert!(
         seen.len() == 1 && seen[0].contains("lastBuild["),
@@ -347,7 +347,7 @@ async fn history_opens_at_once_and_reads_only_what_is_new() {
     let (ms, v, behind) = timed(&picker).await;
     assert!(ms <= 20 && behind, "{ms} ms");
     assert_eq!(v["rows"][0]["number"], 60, "the kept rows at once");
-    let v = get(format!("{tab}&fresh=true")).await;
+    let v = get(format!("{tab}&fresh=1")).await;
     assert_eq!(v["rows"][0]["number"], 61);
     let seen = take(&j);
     assert_eq!(lists(&seen).len(), 1, "the probe carries #61: {seen:?}");
@@ -379,7 +379,7 @@ async fn history_opens_at_once_and_reads_only_what_is_new() {
         k0,
         "the request path read no token"
     );
-    get(format!("{picker}&fresh=true")).await;
+    get(format!("{picker}&fresh=1")).await;
     take(&j);
 
     // Another Jenkins user on the controller: the kept rows are not theirs.
@@ -508,10 +508,10 @@ async fn a_job_keeps_its_newest_builds_once_new_ones_arrive() {
     );
 
     // A refresh with nothing new keeps them; a new build drops all past the newest KEEP.
-    get(format!("{h}&refresh=true&fresh=true")).await;
+    get(format!("{h}&refresh=true&fresh=1")).await;
     assert_eq!(cached("api").await.0, (keep + 100) as i64);
     jobs.lock().unwrap().get_mut("api").unwrap().newest = newest + 1;
-    let v = get(format!("{h}&refresh=true&fresh=true")).await;
+    let v = get(format!("{h}&refresh=true&fresh=1")).await;
     assert_eq!(
         cached("api").await,
         (keep as i64, (newest + 2 - keep) as i64)
@@ -540,7 +540,7 @@ async fn stage_ticks_are_fetched_lazily_and_kept_for_finished_builds() {
     take(&j);
     let (_, _, behind) = timed(&format!("{h}&limit=3&stages=true")).await;
     assert!(behind, "read behind the answer");
-    let v = get(format!("{h}&limit=3&stages=true&fresh=true")).await;
+    let v = get(format!("{h}&limit=3&stages=true&fresh=1")).await;
     let seen = take(&j);
     // Rows #12, #11, #10 plus the failed #5 of the summary window.
     assert_eq!(
@@ -557,11 +557,11 @@ async fn stage_ticks_are_fetched_lazily_and_kept_for_finished_builds() {
         json!({"name": "Test", "failures": 2, "of_failures": 2})
     );
     // Again within a second: the running #12's stages are shared too.
-    get(format!("{h}&limit=3&stages=true&fresh=true")).await;
+    get(format!("{h}&limit=3&stages=true&fresh=1")).await;
     assert!(!take(&j).iter().any(|l| l.contains("stages/tree")));
     // Later: only the running #12 is asked.
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    get(format!("{h}&limit=3&stages=true&fresh=true")).await;
+    get(format!("{h}&limit=3&stages=true&fresh=1")).await;
     let seen = take(&j);
     assert_eq!(
         seen.iter().filter(|l| l.contains("stages/tree")).count(),

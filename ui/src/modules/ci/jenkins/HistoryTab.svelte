@@ -89,6 +89,16 @@
   // Kept scroll: restored once the rows are there, saved as it changes.
   let wrap = $state<HTMLElement | null>(null);
   let restored = false;
+  // Newer builds sliding in above keep the rows in view where they were.
+  let top = { key: '', n: 0 };
+  $effect(() => {
+    const first = rows[0]?.number ?? 0;
+    const k = key;
+    const list = untrack(() => wrap?.querySelector<HTMLElement>('.h-list'));
+    const added = top.key === k && top.n && first > top.n ? rows.findIndex((r) => r.number <= top.n) : 0;
+    top = { key: k, n: first };
+    if (list && added > 0 && list.scrollTop > 0) list.scrollTop += added * (phone ? 64 : 36);
+  });
   $effect(() => {
     if (restored || !wrap || rows.length === 0) return;
     restored = true;
@@ -147,7 +157,7 @@
         <button type="button" class:active={result === f.id} aria-pressed={result === f.id} onclick={() => { result = f.id; keep({ result: f.id }); }}>{f.label}</button>
       {/each}
     </div>
-    {#if data}<span class="count">{data.rows.length} of {data.total}{data.more_in_jenkins ? '+' : ''} builds</span>{/if}
+    {#if data}<span class="count">{data.rows.length} of {data.total}{data.more_in_jenkins ? '+' : ''} builds{store.tabRefreshing ? ' · checking for new builds' : ''}</span>{/if}
   </div>
   {#if data?.refresh_error}<p class="note">Jenkins did not answer; showing what Otto has. {data.refresh_error}</p>{/if}
 

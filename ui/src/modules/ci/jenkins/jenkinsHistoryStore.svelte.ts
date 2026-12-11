@@ -2,7 +2,9 @@
 // history and search"): the newest page, read once when the job is opened
 // (the build picker and the facts row read it), and the History tab's own
 // filtered, paged list with stage ticks. Kept per connection in page memory
-// (jenkinsPageMemory.ts), so a return paints it without a request.
+// (jenkinsPageMemory.ts), so a return paints it without a request. The daemon
+// answers from its own copy at once; when work runs behind it (new builds,
+// stage ticks) the store asks once more with `fresh` and swaps the answer in.
 import { jenkinsApi } from '../../../lib/api/jenkins';
 import { loadErrorText } from '../../../lib/loadError';
 import type { JenkinsBuildFacts, JenkinsHistory, JenkinsResultFilter } from '../../../lib/api/types';
@@ -42,6 +44,8 @@ export class JenkinsHistoryStore {
   tabLoading = $state(false);
   tabMore = $state(false);
   tabError = $state('');
+  /** The daemon is reading new builds / stage ticks behind the list shown. */
+  tabRefreshing = $state(false);
   /** When the History tab's list was last read (ms). */
   tabAt = 0;
   /** Every History list read, by query (the last KEEP): a return paints it at once. */
@@ -68,12 +72,16 @@ export class JenkinsHistoryStore {
     }
     if (refresh && kept && fresh(kept.at)) return;
     const my = ++this.seq;
-    try {
-      const r = await jenkinsApi.history(ctrlId, job, { refresh, limit: 30 });
-      if (my !== this.seq || !isCurrent() || this.job !== job) return;
+    const show = (r: JenkinsHistory): boolean => {
+      if (my !== this.seq || !isCurrent() || this.job !== job) return false;
       this.recent = r;
       keep(this.recents, job, { r, at: Date.now() });
       this.recentError = '';
+      return true;
+    };
+    try {
+      const first = await jenkinsApi.history(ctrlId, job, { refresh, limit: 30 });
+      if (show(first.r) && first.refreshing) show((await jenkinsApi.history(ctrlId, job, { limit: 30, fresh: true })).r);
     } catch (e) {
       if (my === this.seq && isCurrent()) this.recentError = loadErrorText(e);
     }
@@ -87,20 +95,30 @@ export class JenkinsHistoryStore {
     const my = ++this.tabSeq;
     if (more) this.tabMore = true;
     else this.tabLoading = true;
-    try {
-      const r = await jenkinsApi.history(ctrlId, job, { offset, limit: 50, q: search.trim() || undefined, result: RESULT[result], stages: true });
-      if (my !== this.tabSeq || !isCurrent()) return;
-      this.tab = more && this.tab ? { ...r, rows: [...this.tab.rows, ...r.rows] } : r;
+    const o = { offset, limit: 50, q: search.trim() || undefined, result: RESULT[result], stages: true };
+    const before = more && this.tab ? this.tab.rows : [];
+    const show = (r: JenkinsHistory, refreshing: boolean): boolean => {
+      if (my !== this.tabSeq || !isCurrent()) return false;
+      this.tab = more ? { ...r, rows: [...before, ...r.rows] } : r;
       this.tabKey = key;
       this.tabAt = Date.now();
       keep(this.tabs, key, { r: this.tab, at: this.tabAt });
       this.tabError = '';
+      this.tabLoading = this.tabMore = false;
+      this.tabRefreshing = refreshing;
+      return true;
+    };
+    try {
+      // The rows show at once; the same page again once the work behind them landed.
+      const first = await jenkinsApi.history(ctrlId, job, o);
+      if (show(first.r, first.refreshing) && first.refreshing) show((await jenkinsApi.history(ctrlId, job, { ...o, fresh: true })).r, false);
     } catch (e) {
       if (my === this.tabSeq && isCurrent()) this.tabError = loadErrorText(e);
     } finally {
       if (my === this.tabSeq) {
         this.tabLoading = false;
         this.tabMore = false;
+        this.tabRefreshing = false;
       }
     }
   }

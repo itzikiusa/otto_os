@@ -213,7 +213,8 @@ struct HistoryQ {
     q: Option<String>,
     refresh: Option<bool>,
     stages: Option<bool>,
-    fresh: Option<bool>,
+    /// `1`: wait for the work behind (the `X-Otto-Refreshing` contract).
+    fresh: Option<String>,
 }
 
 /// `GET …/history` (`JenkinsHistory`).
@@ -268,7 +269,7 @@ where
 /// GET …/history?job=&offset=&limit=&result=&q=&refresh=&stages=&fresh= —
 /// one job's builds from the cache, at once: a job the controller's identity
 /// has read is never waited on (the refresh and the missing stage ticks run
-/// behind, `X-Otto-Refreshing: 1`; `fresh=true` waits for them). Only a job
+/// behind, `X-Otto-Refreshing: 1`; `fresh=1` waits for them). Only a job
 /// it never read waits for its first page (one request), and a page past
 /// the cache for the older one.
 async fn history(
@@ -376,7 +377,7 @@ async fn history(
             }));
         }
     }
-    if q.fresh == Some(true) && !work.is_empty() {
+    if matches!(q.fresh.as_deref(), Some("1" | "true")) && !work.is_empty() {
         for w in &work {
             if let Err(e) = w.clone().await {
                 refresh_error = Some(e);
