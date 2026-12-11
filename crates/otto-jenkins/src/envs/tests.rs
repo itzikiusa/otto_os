@@ -1048,14 +1048,29 @@ async fn folders_per_environment_on_one_branch() {
     );
 }
 
+/// Commit `text` as `file` on the fixture's deploy `main` and push it.
+fn deploy_main(f: &Fixture, file: &str, text: &str) {
+    let work = f._tmp.path().join("deploy-work");
+    g(&work, &["checkout", "-q", "-f", "main"]);
+    commit(&work, file, text, "main");
+    let bare = f.deploy.trim_start_matches("ssh://localhost");
+    let bare = bare.trim_start_matches("file://");
+    g(&work, &["push", "-q", "-f", bare, "main"]);
+}
+
 #[tokio::test]
-async fn the_cache_holds_no_file_it_did_not_read() {
-    let f = fixture();
+async fn the_cache_holds_no_file_over_the_limit_and_fetches_nothing_more() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    // A rendered manifest beside the version files, over the 32 KB limit.
+    deploy_main(&f, "envs/rendered/all.yaml", &"x: 1\n".repeat(16 * 1024));
     let reader = Reader::new(&f.data);
-    let link = folders_link(&f);
-    let mut only_staging = link.clone();
+    let mut only_staging = folders_link(&f);
     only_staging.environments.truncate(1);
-    read_environments(&reader, &only_staging).await.unwrap();
+    let mut seen = 0;
+    let rows = read_environments(&reader, &only_staging).await.unwrap();
+    assert_eq!(rows[0].build, Some(12));
+    assert_eq!(net(&f.deploy, &mut seen), 1, "no second fetch");
     let dir = reader.repo_dir(&f.deploy);
     let blob = |p: &str| {
         let spec = format!("refs/otto/heads/main:{p}");
@@ -1070,9 +1085,32 @@ async fn the_cache_holds_no_file_it_did_not_read() {
     };
     assert!(blob("envs/staging/gateway/values.yml"));
     assert!(
-        !blob("envs/production/gateway/values.yml"),
-        "fetched a file nobody read"
+        !blob("envs/rendered/all.yaml"),
+        "fetched a file over the limit"
     );
+}
+
+#[tokio::test]
+async fn a_path_link_reads_in_one_network_git_and_a_big_file_in_two() {
+    let mut f = fixture();
+    over_ssh(&mut f);
+    let reader = Reader::new(&f.data);
+    let link = folders_link(&f);
+    let mut seen = 0;
+    let rows = read_environments(&reader, &link).await.unwrap();
+    assert_eq!((rows[0].build, rows[1].build), (Some(12), Some(11)));
+    assert_eq!(
+        net(&f.deploy, &mut seen),
+        1,
+        "first read ever, 100 commits deep"
+    );
+    // Staging's version file grows over the limit: right, in two.
+    let pad = format!("# {}\n", "x".repeat(40 * 1024));
+    let yml = format!("{pad}app:\n  service:\n    version: 1.0.7-77-abcdef7\n");
+    deploy_main(&f, "envs/staging/gateway/values.yml", &yml);
+    let rows = read_environments(&reader, &link).await.unwrap();
+    assert_eq!((rows[0].build, rows[1].build), (Some(77), Some(11)));
+    assert_eq!(net(&f.deploy, &mut seen), 2, "the heads, then the big file");
 }
 
 #[tokio::test]
@@ -1597,7 +1635,7 @@ async fn a_version_file_over_the_size_limit_comes_in_a_second_fetch() {
     let work = f._tmp.path().join("deploy-work");
     let branch = "eu/staging/shop/gateway";
     g(&work, &["checkout", "-q", "-f", branch]);
-    // 300 KB: over the 200k the head fetch brings along.
+    // 300 KB: over the 32k the head fetch brings along.
     let pad = format!("# {}\n", "x".repeat(300 * 1024));
     let yml = format!("{pad}app:\n  service:\n    version: 1.0.7-77-abcdef7\n");
     commit(&work, "values.yml", &yml, "big values");

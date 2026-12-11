@@ -109,20 +109,20 @@ stages the build page already follows) — never on a timer.
 Every network git costs a whole SSH handshake (about 2 s against a hosted
 remote; hosts refuse SSH connection sharing), so a read keeps them few: **one,
 first read or not, whatever the number of environments** (two when a version
-file is over 200 KB, or the environments have paths).
+file is over 32 KB).
 
 1. One `git fetch` of the environment branches (depth 1; 100 commits when an
    environment has a path, to find when its folder last changed) into a bare
    repository Otto owns: `<data dir>/jenkins/env-git/<hash of the URL>.git`. It
    learns the heads and brings what the cache lacks in one go; the refs it
    writes are the heads. The cache is a partial clone: commits and trees come
-   down, and at depth 1 the files up to 200 KB (`blob:limit=200k`) — a branch
-   per environment holds little more than its version file, so it arrives in
-   this same fetch. With paths (100 commits of history) no file contents come
-   (`blob:none`). A server without partial-clone support sends the whole
-   snapshot, which still works.
-2. Only for a version file that did not come along (over 200 KB, or with
-   paths): one fetch of those files by id, from the trees already there. If
+   down with the files up to 32 KB (`blob:limit=32k`), with paths too (100
+   commits of history: only files that changed in them add to it), so the
+   version files (a few KB) arrive in this same fetch while rendered
+   manifests and bundles stay out. A server without partial-clone support
+   sends the whole snapshot, which still works.
+2. Only for a version file that did not come along (over 32 KB): one fetch
+   of those files by id, from the trees already there. If
    the server refuses that, each file is fetched on its own when read.
 3. The head commit, last change and version file of each environment, read
    locally, all environments at once.
