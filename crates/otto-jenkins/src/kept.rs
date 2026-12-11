@@ -9,9 +9,10 @@
 //!   it. The group is the job or build path the key starts with (what an
 //!   action drops at once, [`drop_group`]); the key is the read (a path, or
 //!   `path#kind`).
-//! - [`seal`] / [`sealed`]: a build seen finished. A build's copies are only
-//!   kept immutable (`put(.., true)`, never refreshed; a running build stays
-//!   live); a build number seen again with another start time (a deleted and
+//! - [`seal`] / [`sealed`]: a build seen finished. From then on its copies are
+//!   immutable (`put(.., true)`, never refreshed); a running build's copies are
+//!   mutable (answered at once, refreshed behind, replaced by every live read).
+//!   A build number seen again with another start time (a deleted and
 //!   recreated job) drops the group.
 //! - Bounded: [`CAP_BYTES`] (oldest first) and [`MAX_AGE`] (an older copy is
 //!   never served; [`prune`] removes it). Settings ▸ Storage measures and
@@ -119,12 +120,14 @@ pub async fn get(c: &JenkinsClient, key: &str) -> Option<Kept> {
     })
 }
 
-/// Save `body` as `key`'s copy. A build's copy is saved only immutable
-/// (the build was seen finished before the read started): a running build's
-/// reads stay live.
+/// Save `body` as `key`'s copy. A running build's copy is mutable (served
+/// with a refresh behind it); once the build is sealed only immutable copies
+/// are saved (a read that started while it ran and landed after it finished
+/// is not).
 pub async fn put(c: &JenkinsClient, key: &str, body: &[u8], immutable: bool) {
     let Some(path) = file(c, key) else { return };
-    if !immutable && is_build(group_of(key)) {
+    let group = group_of(key);
+    if !immutable && is_build(group) && sealed(c, group).is_some() {
         return;
     }
     let mut raw = format!("{} {key}\n", u8::from(immutable)).into_bytes();

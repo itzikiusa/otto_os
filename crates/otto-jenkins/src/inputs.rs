@@ -752,7 +752,10 @@ pub async fn answer(
     if otto_core::auth::request_is_agent() {
         return Err(Error::Forbidden(crate::console::AGENT_REFUSED.into()));
     }
-    let steps = pending(c, ctl, &req.job, req.number).await?;
+    // Live, never a saved copy: the step acted on is the one Jenkins has now.
+    let steps = crate::client::with_kept(true, pending(c, ctl, &req.job, req.number))
+        .await
+        .0?;
     let step = step_or_err(steps, req.input_id.as_deref())?;
     let verb = if proceed { "approve" } else { "reject" };
     crate::console::check_confirm(ctl, &req.job, verb, req.confirm_name.as_deref()).map_err(
@@ -805,28 +808,43 @@ async fn open(ctx: &dyn JenkinsCtx, id: &Id) -> ApiResult<(JenkinsController, Je
     Ok((ctl, c))
 }
 
+/// The card's read: a saved copy answers at once (`X-Otto-Refreshing: 1`)
+/// while Jenkins is read behind; `fresh=1` (the dialog) waits for Jenkins. An
+/// answer never acts on it: [`answer`] reads the steps live itself.
 async fn pending_route(
     State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
     Query(q): Query<PendingQ>,
-) -> ApiResult<Json<PendingInputs>> {
+) -> ApiResult<axum::response::Response> {
+    use axum::response::IntoResponse;
     let (ctl, c) = open(ctx.as_ref(), &id).await?;
-    let (inputs, me) = tokio::join!(
-        pending(&c, &ctl, &q.job, q.number),
-        c.get_json::<Value>("me/api/json?tree=fullName"),
-    );
-    Ok(Json(PendingInputs {
-        inputs: inputs?,
-        as_user_name: me
-            .ok()
-            .map(|v| str_of(&v, "fullName"))
-            .filter(|n| !n.is_empty() && *n != ctl.username),
-        job: q.job,
-        number: q.number,
-        as_user: ctl.username.clone(),
-        environment: ctl.environment,
-        prod_pattern: ctl.prod_pattern.clone(),
-    }))
+    let key = format!("{}{}/#pending", job_path(&q.job), q.number);
+    let body = c
+        .shared(&key, std::time::Duration::ZERO, move |c| async move {
+            let (inputs, me) = tokio::join!(
+                pending(&c, &ctl, &q.job, q.number),
+                c.get_json::<Value>("me/api/json?tree=fullName"),
+            );
+            let out = PendingInputs {
+                inputs: inputs?,
+                as_user_name: me
+                    .ok()
+                    .map(|v| str_of(&v, "fullName"))
+                    .filter(|n| !n.is_empty() && *n != ctl.username),
+                job: q.job,
+                number: q.number,
+                as_user: ctl.username.clone(),
+                environment: ctl.environment,
+                prod_pattern: ctl.prod_pattern.clone(),
+            };
+            serde_json::to_vec(&out).map_err(|e| JenkinsError::Upstream(e.to_string()))
+        })
+        .await?;
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body.to_vec(),
+    )
+        .into_response())
 }
 
 async fn answered_route(
