@@ -6544,6 +6544,23 @@ Admin = the controller registry (person-only: an agent credential is refused,
 `RouteClass::Admin`). Controller writes are audited as
 `jenkins.controller_create` / `_update` / `_delete`.
 
+**Saved copies (`crates/otto-jenkins/src/kept.rs`).** Every read the daemon
+shares with other callers is also saved on disk (`<data_dir>/jenkins-kept`,
+by controller URL + user + a hash of the token: an answer is only ever served
+to the identity that read it; no token is stored). Once the in-memory copy has
+expired, a read that was answered before answers from the saved copy at once
+and the daemon asks Jenkins behind it (one request however many callers):
+such a response carries the header **`X-Otto-Refreshing: 1`** (exposed to the
+webview by CORS). The same read with **`fresh=1`** waits for Jenkins (joining
+the refresh in flight) and never answers a saved copy. A finished build's reads
+(header, stages, tests, changes, answered inputs) are saved once seen finished
+and never asked again (a build number seen with another start time, a
+recreated job, drops them); a running build's reads are never saved. Build /
+rebuild drop the job's saved build list; abort and an input answer drop the
+build's copies. Bounded at 256 MB and 14 days; Settings ▸ Storage category
+`ci-kept`. Applies to every `/jenkins/controllers/{id}/*` read below and
+`/jenkins/pins` (whose own answer comes from the build-facts table).
+
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
 | GET /jenkins/controllers | ci:View | — | `JenkinsController[]` (name-sorted) — `{ id, workspace_id?, name, url, username, has_token, environment: "dev"\|"staging"\|"prod", color?, allow_private, prod_pattern, created_by?, created_at, updated_at }`; never the token. `prod_pattern` (default `"prod"`; create / PATCH take `prod_pattern?`, `""` = only the `prod` tag counts): comma-separated words, case-insensitive; an input step whose message, id or stage name contains one is a production step |

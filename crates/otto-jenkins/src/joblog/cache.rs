@@ -548,6 +548,11 @@ pub fn clear(root: &Path) -> Cleared {
 /// Forget the builds kept in memory whose log file is gone (Settings →
 /// Storage removed it), so their next read starts over from Jenkins instead
 /// of failing on the missing file.
+/// Forget the builds held in memory (a daemon restart does; tests).
+pub fn forget_memory() {
+    live().clear();
+}
+
 #[allow(clippy::disallowed_methods)]
 pub fn forget_removed() {
     live().retain(|stem, _| with_ext(stem, ".log").exists());

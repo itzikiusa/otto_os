@@ -93,6 +93,14 @@ instead of on the kept build.
   which level was shown. Returning to the page paints the kept build from
   memory with no request first, then refreshes once after the frame. A kept
   build Jenkins no longer has opens the job's newest, with a one-line note.
+- **Saved answers.** The daemon keeps on disk what it read from Jenkins
+  (`crates/otto-jenkins/src/kept.rs`, per controller and token): a job tree,
+  job or status read seen before answers at once, also after a restart, and
+  the page swaps in Jenkins' answer when it lands (a quiet "Refreshing…" next
+  to the title meanwhile; open folders, selection and scroll stay). A finished
+  build's header, stages, tests, changes and answered inputs are read from
+  Jenkins once; a running build is always read live. Size and clean-up:
+  Settings → Storage, "CI/CD saved answers".
 - **Phone and tablet.** The job list is the page on a phone (60 px, two-line
   rows); a job pushes its build with "‹ Jobs", and back returns to the same
   scroll with the same groups open. The build's facts fold to status, build

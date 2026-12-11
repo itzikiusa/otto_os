@@ -26,7 +26,7 @@ the next refresh or clean-up:
 |---|---|
 | State database | Code reviews, Thread Flows, Run history, Self-improvement, Vault index, Memories, Activity trail, Audit & event logs, CI/CD build history, Other tables |
 | Usage data | Usage history, Kubernetes monitoring, Telemetry, Usage store files |
-| Files | Database snapshots, Caches, Logs, Toolchains & SDKs, Tools & binaries, Design assets, Provider accounts, Updates, CI/CD deploy repositories, CI/CD build logs, Other files |
+| Files | Database snapshots, Caches, Logs, Toolchains & SDKs, Tools & binaries, Design assets, Provider accounts, Updates, CI/CD deploy repositories, CI/CD build logs, CI/CD saved answers, Other files |
 
 Every table and folder is counted once. What no category claims lands in the
 group's "other" category, whose details list its largest pieces.
@@ -51,6 +51,7 @@ removes what the selection finds.
 | Logs | Log files not written to within the window. |
 | CI/CD deploy repositories | The Environments tab's git copy of a deploy repository not fetched into within the window (fetched again on the next read; a fetch in progress finishes first). |
 | CI/CD build logs | A Jenkins console (and its parsed outline) in `<data_dir>/jenkins-logs`, per controller folder, with no build fetched within the window (read from Jenkins again when next opened, also when it was held in memory). |
+| CI/CD saved answers | What the CI/CD pages read from Jenkins, kept so a page opened before shows at once (`<data_dir>/jenkins-kept`, one folder per controller identity, capped at 256 MB and 14 days): an identity with nothing read within the window (read from Jenkins again when next opened). |
 
 A ClickHouse partition goes only when its newest row is older than the window;
 a folder or file only when nothing inside it changed within the window. After
