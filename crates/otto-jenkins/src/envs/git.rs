@@ -2,11 +2,11 @@
 //! Every network git costs a whole SSH handshake (about 2 s on a hosted
 //! remote, and hosts refuse connection sharing), so the reads count them:
 //! one shallow `git fetch` of only the linked branches — it learns their
-//! heads and brings the commits, and at depth 1 their small files, the
-//! version files among them ([`deploy_filter`]) — into a bare cache Otto
+//! heads and brings the commits and their small files, the version files
+//! among them ([`DEPLOY_FILTER`]) — into a bare cache Otto
 //! owns (`<data_dir>/jenkins/env-git/<repo hash>.git`, no work tree), then,
-//! only when a version file did not come along (bigger than the limit, or a
-//! history read), one fetch of those, then local reads. The cache is a
+//! only when a version file did not come along (bigger than the limit),
+//! one fetch of those, then local reads. The cache is a
 //! partial clone of its `origin`: commits and trees but no other file
 //! contents, which is as narrow as git allows (a server without filter
 //! support sends everything, which still works). Release names come from
@@ -28,22 +28,12 @@ pub const CACHE_DIR: &str = "jenkins/env-git";
 /// Budget of one network git (`ls-remote`, `fetch`).
 pub const NET_TIMEOUT: Duration = Duration::from_secs(30);
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Blobs a deploy repository's depth-1 fetch brings along: a branch per
-/// environment holds little more than its version file, so the file rides
-/// in the fetch that learns the head (one network git, not two).
-pub const HEAD_BLOB_LIMIT: &str = "blob:limit=200k";
-
-/// The filter of a deploy repository's fetch at `depth`: the small files at
-/// depth 1 ([`HEAD_BLOB_LIMIT`]); none with history (a folder per
-/// environment on one branch, read 100 commits deep, would bring every
-/// small file of every commit), the version files then come in their own fetch.
-pub fn deploy_filter(depth: u32) -> &'static str {
-    if depth == 1 {
-        HEAD_BLOB_LIMIT
-    } else {
-        "blob:none"
-    }
-}
+/// The filter of a deploy repository's branch fetch, heads or 100 commits
+/// of history: the files up to 32 KB come along, so the version files (a
+/// few KB) ride in the fetch that learns the heads (one network git, not
+/// two), while rendered manifests and bundles stay out. A version file over
+/// it comes in a second fetch, as before.
+pub const DEPLOY_FILTER: &str = "blob:limit=32k";
 
 /// Commits a compare lists at most per direction.
 pub const MAX_COMMITS: usize = 100;
@@ -301,7 +291,7 @@ impl Reader {
         Ok(dir)
     }
 
-    /// One fetch of `branches` of `url` at `depth` ([`deploy_filter`]): it learns
+    /// One fetch of `branches` of `url` at `depth` ([`DEPLOY_FILTER`]): it learns
     /// their heads and brings what the cache lacks, so its refs
     /// ([`local_heads`]) are the heads. Fails as a whole, fetching nothing,
     /// when the remote lacks one of them ([`is_missing_ref`]).
@@ -314,7 +304,7 @@ impl Reader {
         let dir = self.repo_dir(url);
         let _w = writer(&dir).await;
         init(&dir, url).await?;
-        let filter = format!("--filter={}", deploy_filter(depth));
+        let filter = format!("--filter={DEPLOY_FILTER}");
         let depth = format!("--depth={depth}");
         let specs: Vec<String> = branches
             .iter()

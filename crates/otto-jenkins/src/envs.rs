@@ -582,9 +582,9 @@ pub const PATH_DEPTH: u32 = 100;
 /// (that fetch then fails as a whole) are the heads read with `ls-remote`
 /// and the others fetched, and a branch gone from the remote is dropped
 /// from the cache. Network gits, whatever the number of rows: one (the
-/// version files ride in it at depth 1, [`git::deploy_filter`]); two when a
-/// moved head's version file did not (over the size limit, or a link with
-/// paths), the second fetching those files.
+/// version files ride in it, [`git::DEPLOY_FILTER`]); two when a moved
+/// head's version file did not (over the size limit), the second fetching
+/// those files.
 pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<Vec<EnvRow>> {
     let url = &link.deploy_repo;
     let branches: std::collections::BTreeSet<&str> = link
@@ -610,8 +610,8 @@ pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<V
                 .iter()
                 .map(|(b, sha)| (format!("refs/heads/{b}"), sha.clone()))
                 .collect();
-            let filter = git::deploy_filter(depth);
-            reader.fetch(url, &refs, Some(depth), Some(filter)).await?
+            let filter = Some(git::DEPLOY_FILTER);
+            reader.fetch(url, &refs, Some(depth), filter).await?
         }
         Err(e) => return Err(e),
     };
