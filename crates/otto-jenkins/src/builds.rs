@@ -132,12 +132,17 @@ pub fn is_paused(c: &JenkinsClient, job: &str, number: u64) -> bool {
 /// while it waits for input, else [`LIVE_TTL`].
 pub fn ttl(c: &JenkinsClient, job: &str, number: u64) -> Duration {
     let path = build_path(job, number);
-    let k = c.key(&path);
-    let mut finished = FINISHED.lock().unwrap_or_else(|p| p.into_inner());
-    if finished.contains_key(&k) {
-        FOREVER
-    } else if let Some(started) = crate::kept::sealed(c, &path) {
-        finished.insert(k, started);
+    let known = match FINISHED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(c.key(&path))
+    {
+        std::collections::hash_map::Entry::Occupied(_) => true,
+        std::collections::hash_map::Entry::Vacant(v) => crate::kept::sealed(c, &path)
+            .map(|started| v.insert(started))
+            .is_some(),
+    };
+    if known {
         FOREVER
     } else if is_paused(c, job, number) {
         PAUSED_TTL

@@ -142,6 +142,7 @@ pub async fn put(c: &JenkinsClient, key: &str, body: &[u8], immutable: bool) {
 }
 
 /// Drop every copy of `group` (a job or build path) this identity saved.
+#[allow(clippy::disallowed_methods)] // one folder of a few small files
 pub fn drop_group(c: &JenkinsClient, group: &str) {
     if let Some(dir) = group_dir(c, group) {
         let _ = std::fs::remove_dir_all(dir);
@@ -189,6 +190,7 @@ pub fn prune() {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // run by `prune`, off the runtime
 fn walk(dir: &Path, out: &mut Vec<(PathBuf, SystemTime, u64)>) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(m) = e.metadata() else { continue };
