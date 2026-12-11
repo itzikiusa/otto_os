@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use otto_core::{Error, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The cache folder under the daemon's data dir.
@@ -52,6 +52,7 @@ pub(super) static REPOS: otto_core::keyed_lock::KeyedLocks<PathBuf> =
     otto_core::keyed_lock::KeyedLocks::new();
 
 /// Reads one repository through the cache under `root`.
+#[derive(Clone)]
 pub struct Reader {
     pub root: PathBuf,
     pub net_timeout: Duration,
@@ -59,7 +60,7 @@ pub struct Reader {
 
 /// A branch or tag of a remote (`git ls-remote`), with its commit
 /// (an annotated tag's peeled commit).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteRef {
     pub name: String,
     pub kind: RefKind,
@@ -70,7 +71,7 @@ pub struct RemoteRef {
     pub date: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefKind {
     Branch,
@@ -78,7 +79,7 @@ pub enum RefKind {
 }
 
 /// A commit as the Environments tab shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitInfo {
     pub sha: String,
     pub subject: String,
