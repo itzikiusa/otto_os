@@ -1,4 +1,8 @@
 import { test, expect, type Page } from '@playwright/test';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { apiCtx, seedWorkspace } from './seed';
 
 // Printed relative paths resolve against the session's folders IN ORDER and
 // open the first one that exists (lib/pathLinks). The session started in
@@ -6,6 +10,15 @@ import { test, expect, type Page } from '@playwright/test';
 // /work/b used to be joined onto /work/a and open a viewer for nothing.
 const FILES = new Set(['/work/b/src/only-in-b.ts']);
 const DIRS = new Set(['/work', '/work/a', '/work/b', '/work/b/marketing/videos/tour']);
+
+async function terminalOutput(page: Page, text: string) {
+  await page.routeWebSocket(/\/ws\/term\//, socket => {
+    socket.onMessage(message => {
+      const frame = JSON.parse(String(message));
+      if (frame.type === 'scrollback') socket.send(JSON.stringify({ type: 'scrollback', data: Buffer.from(text).toString('base64') }));
+    });
+  });
+}
 
 async function fixture(page: Page, text: string) {
   const statted: string[] = [];
@@ -31,19 +44,14 @@ async function fixture(page: Page, text: string) {
     }
     return route.fulfill({ json: [] });
   });
-  await page.routeWebSocket(/\/ws\/term\//, socket => {
-    socket.onMessage(message => {
-      const frame = JSON.parse(String(message));
-      if (frame.type === 'scrollback') socket.send(JSON.stringify({ type: 'scrollback', data: Buffer.from(text).toString('base64') }));
-    });
-  });
+  await terminalOutput(page, text);
   await page.goto('/e2e/fixtures/path-links.html');
   await expect(page.locator('.xterm-rows')).toContainText('Read');
   return statted;
 }
 
-/** Point at the first character of `text` in the terminal and click it. */
-async function clickText(page: Page, text: string, button: 'left' | 'right' = 'left') {
+/** Point at the first character of `text` in the terminal. */
+async function hoverText(page: Page, text: string) {
   const span = page.locator('.xterm-rows span').filter({ hasText: text }).first();
   let point = { x: NaN, y: NaN };
   // xterm replaces row spans during repaint: measure until the range is live.
@@ -72,8 +80,49 @@ async function clickText(page: Page, text: string, button: 'left' | 'right' = 'l
   // xterm resolves the link under the pointer on mouse move; wait until it is
   // underlined as a link before clicking (no fixed sleep).
   await expect(page.locator('.xterm-screen')).toHaveClass(/xterm-cursor-pointer/);
+  return point;
+}
+
+async function clickText(page: Page, text: string, button: 'left' | 'right' = 'left') {
+  const point = await hoverText(page, text);
   await page.mouse.click(point.x, point.y, { button });
 }
+
+test('Agents terminal resolves and opens an indented colored absolute report on first click', async ({ page }) => {
+  const { ctx, base } = await apiCtx();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'otto-e2e-report-')));
+  try {
+    const report = join(root, 'Users/developer/.claude/projects/-Users-developer-claude-ade/batch-20261210/reports/bench-final-0716.md');
+    mkdirSync(dirname(report), { recursive: true });
+    writeFileSync(report, 'Fixture report contents');
+    const wsId = await seedWorkspace(ctx, base);
+    const session = await ctx.post(`${base}/api/v1/workspaces/${wsId}/sessions`, {
+      data: { kind: 'agent', provider: 'shell', title: 'Report test', cwd: root, meta: { origin: 'e2e' } },
+    });
+    expect(session.ok()).toBe(true);
+    await page.addInitScript(id => {
+      localStorage.setItem('otto_workspace', id);
+      localStorage.setItem('otto_firstrun_dismissed', '1');
+      localStorage.setItem('otto.term.renderer', 'dom');
+    }, wsId);
+    await terminalOutput(page, `Read\r\n  \x1b[38;2;180;180;255m${report}\x1b[0m.\r\n`);
+    await page.goto('/#/agents');
+    await page.locator('[data-testid^="agents-row-"] .tr-main', { hasText: 'Report test' }).first().click();
+    await expect(page.locator('.xterm-rows')).toContainText('Read');
+    // Hover inside the name so a dropped root slash shows up in the request.
+    const [resolution, point] = await Promise.all([
+      page.waitForRequest('**/api/v1/fs/resolve'),
+      hoverText(page, report.slice(1, 11)),
+    ]);
+    expect(resolution.postDataJSON().candidates).toEqual([report]);
+    await expect(page.locator('.xterm')).toHaveAttribute('title', `${report} — right-click for more`);
+    await page.mouse.click(point.x, point.y);
+    await expect(page.getByText('Fixture report contents').first()).toBeVisible();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    await ctx.dispose();
+  }
+});
 
 test('a relative path opens from the folder that has it, not the session start folder', async ({ page }) => {
   const statted = await fixture(page, 'Read src/only-in-b.ts:4:2 now\r\n');

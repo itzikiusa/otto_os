@@ -146,7 +146,7 @@
   title={a ? `Diagnosing ${a.conn.name}` : 'Diagnose'}
   open={!!a && connDiagnose.shown}
   onclose={() => connDiagnose.close()}
-  maximized={connDiagnose.maximized}
+  bind:maximized={connDiagnose.maximized}
   footer={a?.phase === 'finished' ? diagFoot : undefined}
   testid="diagnose-aside"
 >

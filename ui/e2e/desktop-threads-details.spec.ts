@@ -153,7 +153,7 @@ test('the details card floats beside a Claude thread, heads the right panel, and
   expect((await panel.boundingBox())!.width).toBeGreaterThanOrEqual(480);
   expect((await panel.boundingBox())!.width).toBe(workerWidth);
   expect((await conv.boundingBox())!.width).toBeGreaterThanOrEqual(600);
-  await page.getByTestId('threads-toggle-inspector').click();
+  await page.getByTestId('open-side-panel').click();
   await expect(page.getByTestId('thread-details-card')).toBeVisible();
 
   // Commit over the thread: Git's changes panel in a sheet, everything staged,
@@ -190,15 +190,15 @@ test('the details card floats beside a Claude thread, heads the right panel, and
   // No room beside a reading column: the card does not float (it heads the panel).
   await page.setViewportSize({ width: 1300, height: 900 });
   await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
-  await page.getByTestId('threads-toggle-inspector').click();
+  await page.getByTestId('open-side-panel').click();
   await expect(page.getByTestId('threads-inspector').getByTestId('thread-details-card')).toBeVisible();
-  await page.getByTestId('threads-toggle-inspector').click();
+  await page.getByTestId('open-side-panel').click();
 
   // Phone: never floating; the details drawer heads with it; no sideways scroll.
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
-  await page.getByTestId('threads-toggle-inspector').click();
+  await page.getByTestId('open-side-panel').click();
   const drawerCard = page.getByTestId('thread-details-card');
   await expect(drawerCard).toBeVisible();
   await expectFullyInViewport(page, drawerCard, 'details card (phone drawer)');

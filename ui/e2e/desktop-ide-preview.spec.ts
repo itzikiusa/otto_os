@@ -15,6 +15,10 @@ test.describe.configure({ mode: 'serial' });
 
 async function openFile(page: Page, rel: string): Promise<void> {
   const tree = page.getByTestId('ide-project-tree');
+  const root = tree.getByTestId('ide-tree-root-node').getByRole('treeitem');
+  await expect(root).toBeVisible();
+  if ((await root.getAttribute('aria-expanded')) !== 'true') await root.click();
+  await expect(root).toHaveAttribute('aria-expanded', 'true');
   const parts = rel.split('/');
   for (let i = 0; i < parts.length - 1; i++) {
     const dir = treeFile(page, parts.slice(0, i + 1).join('/'));

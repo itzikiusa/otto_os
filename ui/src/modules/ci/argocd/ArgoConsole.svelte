@@ -49,10 +49,11 @@
     onselect: (id: string) => void;
     onmanage: () => void;
     switcher?: Snippet;
+    connectionNotice?: Snippet;
     /** Every CI connection to switch to (CiPage): the phone's ⋯ "Connection" submenu. */
     switchItems?: () => MenuItem[];
   }
-  let { connections, selected, onselect, onmanage, switcher, switchItems }: Props = $props();
+  let { connections, selected, onselect, onmanage, switcher, switchItems, connectionNotice }: Props = $props();
 
   const conn = $derived(connections.find((c) => c.id === selected) ?? connections[0]);
   const connId = $derived(conn.id);
@@ -302,7 +303,7 @@
       {/if}
     {/snippet}
   </PageHeader>
-
+  {@render connectionNotice?.()}
   <PageBody fill padded={false}>
     {#if apps.length === 0 && (appsLoading || appsError)}
       <LoadState variant="page" empty what="the applications on {conn.name}" loading={appsLoading} error={appsError} onretry={() => listPoller?.now()} />

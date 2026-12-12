@@ -85,7 +85,11 @@
       <LazyMount lazy={LoopDetailLazy} what="the goal loop" variant="page" props={{ id: selectedId, onback: back }} />
     {/key}
   {:else}
-    <PageHeader title="Older goal loops" subtitle="Goal Loops are now goals in Workflows. These are kept for reference." />
+    <PageHeader title="Older goal loops" subtitle="Read-only history. New goals run in Workflows.">
+      {#snippet actions()}
+        <button class="btn primary sm" onclick={() => router.go('workflows')}>Go to Workflows</button>
+      {/snippet}
+    </PageHeader>
     <PageBody>
     {#if !ws.currentId}
       <EmptyState variant="page" icon="refresh" title="No workspace" body="Older goal loops belong to a workspace." />
@@ -99,7 +103,7 @@
       onretry={() => ws.currentId && void loops.loadList(ws.currentId)}
     >
       {#snippet emptyView()}
-        <EmptyState variant="page" icon="target" title="No older goal loops" body="Goals now run in Workflows." actionLabel="Go to Workflows" onaction={() => router.go('workflows')} />
+        <EmptyState variant="page" icon="target" title="No older goal loops" body="This workspace has no saved goal history." />
       {/snippet}
       <ul class="cards">
         {#each list as l (l.id)}

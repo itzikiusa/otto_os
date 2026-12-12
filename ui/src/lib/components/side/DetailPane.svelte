@@ -28,6 +28,7 @@
   import { dialogReturnTarget } from '../../dialogFocus';
   import { viewport } from '../../stores/viewport.svelte';
   import { untrack } from 'svelte';
+  import { detailRoom } from './detailRoom.svelte';
   import { pageNav } from './pageNav.svelte';
   import type { DetailOpen } from './detailOpen.svelte';
   import { DETAIL_PANE, MIN_CONTENT, detailFit, fitPaneMax, loadPaneW, paneKey, paneStorage, type PaneLegacy, type PaneRange } from './paneKeys';
@@ -40,6 +41,8 @@
     /** Heading and accessible name ("Thread details"). */
     title: string;
     onclose?: () => void;
+    /** Omit when the page already has a persistent toggle above this column. */
+    inlineClose?: boolean;
     /** ⌥⌘B: open / close from the keyboard. */
     ontoggle?: () => void;
     module: string;
@@ -68,13 +71,14 @@
     control,
     title,
     onclose: oncloseProp,
+    inlineClose = true,
     ontoggle: ontoggleProp,
     module,
     pane = 'detail',
     range = DETAIL_PANE,
     legacy,
     minContent = MIN_CONTENT,
-    maximized = false,
+    maximized = $bindable(false),
     sheet = $bindable(false),
     views,
     action,
@@ -109,14 +113,24 @@
     rowW = row.clientWidth;
     return () => ro.disconnect();
   });
-  const fit = $derived(detailFit(rowW, width, range, minContent, maximized));
+  const open = $derived(openProp && (control?.open ?? true));
+  const room = detailRoom({
+    get min() { return range.min; },
+    get wanted() { return maximized ? Infinity : width; },
+    get keep() { return minContent; },
+  });
+  $effect.pre(() => {
+    const row = anchor?.parentElement;
+    if (open && row) return room.join(row);
+  });
+  const available = $derived(room.available(rowW));
+  const fit = $derived(detailFit(available, width, range, minContent, maximized));
   // A phone, or a phone on its side (navDrawer): always a sheet.
   $effect.pre(() => {
     sheet = viewport.navDrawer || fit.sheet;
     const s = sheet;
     untrack(() => control?.present(s));
   });
-  const open = $derived(openProp && (control?.open ?? true));
   const onclose = (): void => (control ? control.set(false) : oncloseProp?.());
   const ontoggle = $derived(ontoggleProp ?? (control ? () => control.toggle() : undefined));
 
@@ -173,9 +187,11 @@
     {#if menu}
       <button type="button" class="icon-btn" aria-haspopup="menu" aria-label="{title} actions" title="More" onclick={openMenu}><Icon name="more" size={16} /></button>
     {/if}
-    <button type="button" class="icon-btn" onclick={onclose} aria-label="Close {title}" title="Close {title}" aria-keyshortcuts="Escape" data-testid={testid ? `${testid}-close` : undefined}>
-      <Icon name="x" size={16} />
-    </button>
+    {#if sheet || inlineClose}
+      <button type="button" class="icon-btn" onclick={onclose} aria-label="Close {title}" title="Close {title}" aria-keyshortcuts="Escape" data-testid={testid ? `${testid}-close` : undefined}>
+        <Icon name="x" size={16} />
+      </button>
+    {/if}
   </div>
 {/snippet}
 
@@ -188,7 +204,11 @@
     </div>
   </Drawer>
 {:else if open}
-  <PaneDivider bind:width storageKey={paneKey(module, pane, 'w')} min={range.min} max={fitPaneMax(rowW, range, minContent)} defaultWidth={range.default} invert label="Resize {title}" />
+  <!-- A manual resize starts at the widened edge and exits Widen mode.
+       The saved width remains untouched until the user actually resizes. -->
+  <PaneDivider
+    bind:width={() => maximized ? fit.shown : width, (w) => { maximized = false; width = w; }}
+    storageKey={paneKey(module, pane, 'w')} min={range.min} max={fitPaneMax(available, range, minContent)} defaultWidth={range.default} invert label="Resize {title}" />
   <aside bind:this={column} class="detail-pane" data-preserve-focus style:inline-size="{fit.shown}px" aria-label={title} data-testid={testid}>
     {@render head()}
     <div class="dp-body">{@render children()}</div>

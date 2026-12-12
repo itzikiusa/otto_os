@@ -12,38 +12,39 @@
   import { sidePanelChrome } from '../../stores/sidePanelChrome.svelte';
 
   interface Props {
-    part: 'lead' | 'trail';
+    part: 'lead' | 'trail' | 'panel';
+    oncollapse?: () => void;
     /** The Navigator is a drawer here (a phone): ☰ opens it. */
     drawer?: boolean;
     back?: { label: string; onclick: () => void } | null;
     show?: { label: string; onclick: () => void } | null;
   }
-  let { part, drawer = false, back = null, show = null }: Props = $props();
+  let { part, oncollapse, drawer = false, back = null, show = null }: Props = $props();
   const touch = $derived(!viewport.isDesktop);
   // This header hosts the toggle: the status bar drops its duplicate.
   $effect(() => (part === 'trail' ? sidePanelChrome.claimHeaderToggle() : undefined));
   // The tabs' live badges, aggregated while the panel is closed.
-  const attention = $derived(ui.rightOpenNow ? null : (sidePanelChrome.badges?.attention ?? null));
+  const attention = $derived(ui.pagePanel || ui.sidePanelOpen ? null : (sidePanelChrome.badges?.attention ?? null));
 </script>
 
-{#if part === 'trail'}
+{#if part === 'panel' || (part === 'trail' && !sidePanelChrome.docked)}
   <button
     type="button"
     class="icon-btn hc-btn ph-side"
     class:desktop={!touch}
-    class:on={ui.rightOpenNow}
-    onclick={() => ui.toggleRight()}
-    title={ui.rightOpenNow ? `Hide ${SIDE_PANEL} (⌘J)` : `Show ${SIDE_PANEL} (⌘J)${attention ? ` · ${attention.text}` : ''}`}
+    class:on={ui.sidePanelOpen}
+    onclick={oncollapse ?? (() => ui.toggleRight())}
+    title={ui.sidePanelOpen ? `Hide ${SIDE_PANEL} (⌘J)` : `Show ${SIDE_PANEL} (⌘J)${attention ? ` · ${attention.text}` : ''}`}
     aria-label={SIDE_PANEL}
-    aria-expanded={ui.rightOpenNow}
-    aria-controls="side-panel-content"
+    aria-expanded={ui.sidePanelOpen}
+    aria-controls={ui.pagePanel?.id ?? 'side-panel-content'}
     aria-keyshortcuts="Meta+J"
     data-testid="open-side-panel"
   >
-    <Icon name="panel" size={touch ? 20 : 16} />
+    <Icon name={ui.sidePanelOpen ? 'panelOpen' : 'panel'} size={touch ? 20 : 16} />
     {#if attention}<span class="hc-dot tone-{attention.tone}" aria-hidden="true"></span>{/if}
   </button>
-{:else}
+{:else if part === 'lead'}
   {#if back}
     <PhoneBack label={back.label} onclick={back.onclick} />
   {:else if drawer}

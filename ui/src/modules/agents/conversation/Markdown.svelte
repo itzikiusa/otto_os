@@ -77,7 +77,7 @@
   import { resolvePath } from './format';
   import { activatePathLink, resolvePathLinksBatch, showPathLinkMenu, PATH_LINK_CTX, type PathLinkTarget } from '../../../lib/pathLinks/open';
   import Lightbox from '../../../lib/components/Lightbox.svelte';
-  import { CONV_CTX, type ConvContext } from './context';
+  import { CONV_CTX, conversationLinkOptions, type ConvContext } from './context';
   import { ui } from '../../../lib/stores/ui.svelte';
   import { agentEmojiFor } from '../../../lib/agentEmojiRender.svelte';
 
@@ -97,7 +97,7 @@
   // conversation view's session, or the Threads runtime thread hosting us.
   const linkHost = getContext<(() => PathLinkTarget) | undefined>(PATH_LINK_CTX);
   const linkTarget = (): PathLinkTarget => linkHost?.() ?? { sessionId: ctx?.sessionId, workspaceId: ctx?.workspaceId, cwd: ctx?.cwd };
-  const linkOpts = { openFile: ctx?.openPreview ? (path: string, line?: number) => ctx?.openPreview?.({ kind: 'file', path, line: line ?? null }) : undefined };
+  const linkOpts = conversationLinkOptions(ctx);
   const fileRef = (a: HTMLAnchorElement) => {
     const loc = a.dataset.anchor ? splitLocation(`x:${a.dataset.anchor}`) : null;
     return {
@@ -272,7 +272,7 @@
     onCopied: () => announce('Copied code'),
     openCode: ({ text, lang, file }) =>
       ctx?.openPreview?.({ kind: 'code', title: file ?? (lang ? `${lang} snippet` : 'Snippet'), text, lang, file }),
-    openFile: (path) => void activatePathLink({ path }, linkTarget(), linkOpts),
+    openFile: (path) => void activatePathLink({ path }, linkTarget(), linkOpts()),
   };
 
   /** Copy a path / link from a menu row. Through lib/clipboard so an origin
@@ -291,7 +291,7 @@
   /** A file reference, an issue chip or an external link — what it opens. */
   function activate(a: HTMLAnchorElement, alt: boolean): boolean {
     if (a.classList.contains('file-ref')) {
-      if (a.dataset.path) void activatePathLink(fileRef(a), linkTarget(), linkOpts);
+      if (a.dataset.path) void activatePathLink(fileRef(a), linkTarget(), linkOpts());
       return true;
     }
     if (a.classList.contains('ref-chip') && a.dataset.raw) {
@@ -340,7 +340,7 @@
     const a = e.target instanceof Element ? e.target.closest('a') : null;
     if (!a) return;
     if (a.classList.contains('file-ref')) {
-      showPathLinkMenu(e, fileRef(a), linkTarget(), linkOpts, a);
+      showPathLinkMenu(e, fileRef(a), linkTarget(), linkOpts(), a);
       return;
     }
     const href = a.getAttribute('href') ?? issueHref(a) ?? '';

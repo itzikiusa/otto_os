@@ -67,3 +67,29 @@ export const daemonSupervisor = {
   reinstall: (): Promise<string | null> =>
     inTauri() ? invoke<string>('daemon_install') : Promise.resolve(null),
 };
+
+/** Listen immediately and query the current state for a window opened after
+ * boot. A delayed initial snapshot must never overwrite a newer event or
+ * start a second bootstrap after the supervisor has reported success. */
+export function watchDaemon(
+  onReport: (report: DaemonReport) => void,
+  supervisor: Pick<typeof daemonSupervisor, 'onState' | 'status' | 'start'> = daemonSupervisor,
+): () => void {
+  let disposed = false;
+  let receivedEvent = false;
+  let stop = (): void => {};
+  void supervisor.onState(report => {
+    if (disposed) return;
+    receivedEvent = true;
+    onReport(report);
+  }).then(fn => {
+    if (disposed) fn();
+    else stop = fn;
+  }).catch(() => {});
+  void supervisor.status().then(async report => {
+    if (!report || disposed || receivedEvent) return;
+    onReport(report);
+    if (!report.healthy && !report.installed) await supervisor.start();
+  }).catch(() => {});
+  return () => { disposed = true; stop(); };
+}

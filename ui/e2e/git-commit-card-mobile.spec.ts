@@ -104,3 +104,38 @@ test('short phone viewport keeps Changes actions and a long history search reach
   await expect(last).toBeInViewport({ ratio: 0.95 });
   await expectNoHorizontalOverflow(page);
 });
+
+test('a short phone shows the code on the first tap and returns to the same file and draft', async ({ page }, info) => {
+  test.skip(!PHONES.includes(info.project.name), 'phone projects only');
+  const r = await seedCardRepo('e2e-code-' + info.project.name, 'first change\n' + 'edit\n'.repeat(80));
+  await page.setViewportSize({ width: 812, height: 380 });
+  await stubForge(page);
+  await openPage(page, 'git/' + r.id);
+  const summary = page.getByRole('textbox', { name: 'Commit summary' });
+  await summary.fill('Keep this draft');
+  const file = page.locator('.wp-name').filter({ hasText: 'app.txt' });
+  const primary = page.getByTestId('commit-card').locator('.wc-commit');
+  await expect(primary).toBeInViewport({ ratio: 0.99 });
+  await file.tap();
+  const diff = page.locator('.wp-diff');
+  const rows = diff.locator('.dl-code, td.code, .vrow .code');
+  await expect(rows.nth(4), 'show at least five rows before scrolling').toBeInViewport({ ratio: 0.95 });
+  await expectNoHorizontalOverflow(page);
+  await diff.getByRole('button', { name: /Close diff/ }).tap();
+  await expect(file).toBeFocused();
+  await file.press('Enter');
+  await expect(diff).toBeFocused();
+  const search = diff.getByRole('textbox', { name: 'Search files and diff content' });
+  await search.fill('edit');
+  await page.keyboard.press('Escape');
+  await expect(search).toHaveValue('');
+  await page.keyboard.press('Escape');
+  await expect(file).toBeFocused();
+  await file.tap();
+  await expect(rows.nth(4)).toBeInViewport({ ratio: 0.95 });
+  await page.goBack();
+  await expect(file).toBeFocused();
+  await expect(summary).toHaveValue('Keep this draft');
+  await expect(primary).toBeInViewport({ ratio: 0.99 });
+  await expectNoHorizontalOverflow(page);
+});

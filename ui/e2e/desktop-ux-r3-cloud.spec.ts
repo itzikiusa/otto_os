@@ -195,18 +195,55 @@ test('S3 pagination preserves rows and CSV and binary previews', async ({ page }
     return r.fulfill({ json: { binary, text: binary ? null : 'name,count\ncheckout,12\nbilling,8', content_type: binary ? 'application/octet-stream' : 'text/csv', truncated: false } });
   });
   await openPage(page, 'aws/ux-account/s3/review-artifacts');
+  await expect(page.getByText('review-artifacts', { exact: true })).toHaveCount(1);
+  await expect(page.getByRole('navigation', { name: 'Prefix' }).getByRole('button', { name: 'review-artifacts' })).toBeVisible();
   await page.getByRole('button', { name: 'Load more', exact: true }).click();
   await expect.poll(() => secondPage).toBe(true);
   await expect(page.getByRole('row').filter({ hasText: 'report.csv' })).toHaveCount(1);
   // One click opens the preview (a sheet beside the accounts pane at 1280).
   await page.getByRole('row').filter({ hasText: 'report.csv' }).click();
   await expect(page.getByRole('cell', { name: 'checkout', exact: true })).toBeVisible();
+  const csv = page.getByTestId('aws-s3-preview');
+  await expect(csv.locator('tbody tr')).toHaveCount(2);
+  await expect(csv.getByText('2 rows', { exact: true })).toBeVisible();
+  await expectFullyInViewport(page, csv.getByRole('button', { name: 'Close Object preview' }));
+  await page.screenshot({ path: test.info().outputPath('s3-report.png'), animations: 'disabled' });
+  await csv.getByRole('button', { name: 'Raw', exact: true }).click();
+  await expect(csv.locator('pre')).toContainText('name,count');
+  await expect(csv.getByText('2 rows', { exact: true })).toBeHidden();
   await page.getByRole('button', { name: 'Close Object preview' }).click();
   await page.getByRole('row').filter({ hasText: 'archive.bin' }).click();
   // Binary objects get no inline render — the note names the type and offers Download.
   const preview = page.getByTestId('aws-s3-preview');
   await expect(preview.getByText('No preview for this type (application/octet-stream).', { exact: true })).toBeVisible();
   await expect(preview.locator('.pv-note').getByRole('button', { name: 'Download', exact: true })).toBeVisible();
+});
+
+test('S3 CSV preview excludes the header and only announces a limit when more rows exist', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => localStorage.setItem('otto_scheme', 'dark'));
+  const counts = [0, 1, 200, 201];
+  await page.route('**/s3/buckets/review-artifacts/objects*', r => r.fulfill({ json: {
+    prefix: '', prefixes: [], is_truncated: false,
+    objects: counts.map(n => ({ key: `report-${n}.csv`, size: 2048, last_modified: '2026-09-25T12:00:00Z', storage_class: 'STANDARD' })),
+  } }));
+  await page.route('**/s3/buckets/review-artifacts/preview?*', r => {
+    const key = new URL(r.request().url()).searchParams.get('key')!;
+    const n = Number(key.match(/\d+/)?.[0]);
+    return r.fulfill({ json: { binary: false, text: 'id\n' + '1\n'.repeat(n), content_type: 'text/csv', truncated: false } });
+  });
+  await openPage(page, 'aws/ux-account/s3/review-artifacts');
+  const preview = page.getByTestId('aws-s3-preview');
+  for (const n of counts) {
+    await page.getByRole('row').filter({ hasText: `report-${n}.csv` }).click();
+    const label = n === 1 ? '1 row' : n > 200 ? 'First 200 rows' : `${n} rows`;
+    await expect(preview.getByText(label, { exact: true })).toBeVisible();
+    await expect(preview.locator('tbody tr')).toHaveCount(Math.min(n, 200));
+    await expectFullyInViewport(page, preview.getByRole('button', { name: 'Close Object preview' }));
+    if (n === 1) await page.screenshot({ path: test.info().outputPath('s3-phone.png'), animations: 'disabled' });
+    await expectNoHorizontalOverflow(page);
+    await preview.getByRole('button', { name: 'Close Object preview' }).click();
+  }
 });
 
 test('CloudWatch populated charts recover after refresh and select a new range', async ({ page }) => {

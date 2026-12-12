@@ -118,8 +118,8 @@
 
   function headerMenu(tab: 'runs' | 'list'): MenuItem[] {
     return [
-      ...(ws.currentId && !viewport.isPhone && !pinned.includes('new') ? [{ label: 'New workflow', icon: 'plus', action: () => { creating = 'new'; } }] : []),
-      ...(ws.currentId && !viewport.isPhone && !pinned.includes('templates') ? [{ label: 'Templates', icon: 'list', action: () => { creating = 'templates'; } }] : []),
+      ...(ws.currentId && !viewport.navDrawer && !pinned.includes('new') ? [{ label: 'New workflow', icon: 'plus', action: () => { creating = 'new'; } }] : []),
+      ...(ws.currentId && !viewport.navDrawer && !pinned.includes('templates') ? [{ label: 'Templates', icon: 'list', action: () => { creating = 'templates'; } }] : []),
       ...(ws.currentId && !pinned.includes('refresh') ? [{ label: 'Refresh', icon: 'refresh', action: () => refreshActiveView(tab) }] : []),
     ];
   }
@@ -230,7 +230,7 @@
 <div class="wf-root">
 {#if route.view === 'runs' || route.view === 'list'}
   {@const tab = route.view}
-  <PageHeader title="Workflows" class="wf-overview-header" tabsPlacement={viewport.isPhone ? 'below' : 'inline'} more={ws.currentId && (!pinned.includes('refresh') || (!viewport.isPhone && (!pinned.includes('new') || !pinned.includes('templates')))) ? () => headerMenu(tab) : undefined}>
+  <PageHeader title="Workflows" class="wf-overview-header" tabsPlacement={viewport.isPhone ? 'below' : 'inline'} more={ws.currentId && (!pinned.includes('refresh') || (!viewport.navDrawer && (!pinned.includes('new') || !pinned.includes('templates')))) ? () => headerMenu(tab) : undefined}>
     {#snippet tabs()}
       <div class="segmented" role="tablist" tabindex="-1" aria-label="Workflows view" onkeydown={(e) => onTabKey(e, { activate: 'click' })}>
         <button type="button" class="runs-tab" role="tab" data-testid="wf-tab-runs" tabindex={tab === 'runs' ? 0 : -1} aria-selected={tab === 'runs'} class:active={tab === 'runs'} onclick={() => router.go('workflows/runs')}>
@@ -245,13 +245,13 @@
       {#if ws.currentId && pinned.includes('refresh')}
         <button type="button" class="icon-btn" aria-label="Refresh" title="Refresh" data-icon="refresh" onclick={() => refreshActiveView(tab)}><Icon name="refresh" size={14} /></button>
       {/if}
-      {#if ws.currentId && !viewport.isPhone && pinned.includes('templates')}
+      {#if ws.currentId && !viewport.navDrawer && pinned.includes('templates')}
         <button type="button" class="btn small" data-icon="list" onclick={() => (creating = 'templates')}>Templates</button>
       {/if}
       {#if tab === 'runs' && workflows.length}
         <button type="button" class="btn primary" onclick={() => startRun()}><Icon name="play" size={12} /> Run…</button>
       {/if}
-      {#if ws.currentId && workflows.length && !viewport.isPhone && pinned.includes('new')}
+      {#if ws.currentId && workflows.length && !viewport.navDrawer && pinned.includes('new')}
         <button type="button" class="btn small" class:primary={tab === 'list'} data-icon="plus" onclick={() => (creating = 'new')}><Icon name="plus" size={12} /> New workflow</button>
       {/if}
     {/snippet}
@@ -270,10 +270,10 @@
       <div class="read-col"><LoadState what="workflows" variant="page" {error} onretry={() => void load()} /></div>
     {:else if tab === 'runs'}
       <RunsInbox workspaceId={ws.currentId} active={ws.activeWorkflowRuns} workflows={workflows} bind:workflowFilter={workflowsUi.runsFilter} refreshKey={runsRefreshTick}
-        onopen={(wf, run) => router.go(runRoutePath(wf, run))} menu={runMenu} onrun={() => startRun()} onnewworkflow={viewport.isPhone ? undefined : () => (creating = 'new')} />
+        onopen={(wf, run) => router.go(runRoutePath(wf, run))} menu={runMenu} onrun={() => startRun()} onnewworkflow={viewport.navDrawer ? undefined : () => (creating = 'new')} />
       <div class="read-col wf-older"><OlderLoopsLink workspaceId={ws.currentId} /></div>
     {:else}
-      <LazyMount lazy={WorkflowListLazy} what="workflows" props={{ workflows, loading, error, onretry: () => void load(), onopen: (wf: Workflow) => router.go(`workflows/${wf.id}`), onrun: (wf: Workflow) => startRun(wf), menu: workflowMenu, onnew: viewport.isPhone ? undefined : () => (creating = 'new') }} />
+      <LazyMount lazy={WorkflowListLazy} what="workflows" props={{ workflows, loading, error, onretry: () => void load(), onopen: (wf: Workflow) => router.go(`workflows/${wf.id}`), onrun: (wf: Workflow) => startRun(wf), menu: workflowMenu, onnew: viewport.navDrawer ? undefined : () => (creating = 'new') }} />
     {/if}
   </PageBody>
 {:else if route.view === 'run'}

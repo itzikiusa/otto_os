@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PaneIdentity from './PaneIdentity.svelte';
   import { rowMenu } from '../../lib/rowMenu'; import PanePhoneRow from './PanePhoneRow.svelte';
   import { focusOnMount } from '../../lib/focusOnMount';
   import { canAutoFocus } from '../../lib/dialogFocus';
@@ -613,43 +614,44 @@
       </button>
     {/if}
     <PanePhoneRow part="lead" /><!-- phone: ‹ Sessions (the session is pushed over #/agents) -->
-    <span class="pane-word {word.tone}" data-testid="pane-status" data-state={paneState.key} title={suspendNote ?? paneState.hint ?? paneState.label}>{word.word}</span>
-    {#if renaming}
-      <input dir="auto"
-        class="rename-input"
-        aria-label="Session name"
-        bind:value={draftTitle}
-        use:focusOnMount
-        onblur={commitRename}
-        onkeydown={(e) => {
-          if (e.key === 'Enter') void commitRename();
-          else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
-        }}
-        onmousedown={(e) => e.stopPropagation()}
-      />
-    {:else}
-      <button use:rowMenu
-        bind:this={titleBtnEl}
-        type="button"
-        class="pane-title"
-        class:draggable={gripOn}
-        draggable={gripOn ? 'true' : undefined}
-        title="{session?.title ?? sessionId}{nameFull && nameFull !== session?.title ? ` (${nameFull})` : ''} — double-click to rename, right-click for options"
-        ondragstart={gripOn ? onGripDragStart : undefined}
-        ondragend={gripOn ? onGripDragEnd : undefined}
-        ondblclick={startRename}
-        oncontextmenu={(e) => openPaneMenu(e)}
-        onkeydown={(e) => {
-          if (e.key === 'F2' || e.key === 'Enter') {
-            e.preventDefault();
-            startRename();
-          } else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
-            e.preventDefault();
-            openPaneMenu(e);
-          }
-        }}
-      >{session?.title ?? sessionId}</button>
-    {/if}
+    <PaneIdentity state={paneState} {word} hint={suspendNote}>
+      {#if renaming}
+        <input dir="auto"
+          class="rename-input"
+          aria-label="Session name"
+          bind:value={draftTitle}
+          use:focusOnMount
+          onblur={commitRename}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') void commitRename();
+            else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
+          }}
+          onmousedown={(e) => e.stopPropagation()}
+        />
+      {:else}
+        <button use:rowMenu
+          bind:this={titleBtnEl}
+          type="button"
+          class="pane-title"
+          class:draggable={gripOn}
+          draggable={gripOn ? 'true' : undefined}
+          title="{session?.title ?? sessionId}{nameFull && nameFull !== session?.title ? ` (${nameFull})` : ''} — double-click to rename, right-click for options"
+          ondragstart={gripOn ? onGripDragStart : undefined}
+          ondragend={gripOn ? onGripDragEnd : undefined}
+          ondblclick={startRename}
+          oncontextmenu={(e) => openPaneMenu(e)}
+          onkeydown={(e) => {
+            if (e.key === 'F2' || e.key === 'Enter') {
+              e.preventDefault();
+              startRename();
+            } else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+              e.preventDefault();
+              openPaneMenu(e);
+            }
+          }}
+        >{session?.title ?? sessionId}</button>
+      {/if}
+    </PaneIdentity>
     {#if summary && summary.total > 0}
       <span class="pane-tasks num"><Badge
         tone={summary.done === summary.total ? 'ok' : summary.in_progress != null ? 'accent' : 'neutral'}
@@ -879,9 +881,6 @@
   .pane:not(.current) .pane-title {
     color: color-mix(in srgb, var(--text) 82%, transparent);
   }
-  .pane:not(.current) .pane-word:not(.warning, .danger, .success) {
-    opacity: 0.75;
-  }
   .pane:not(.current) .pane-head > :is(.ui-ctl, .segmented, .pane-zoom, .pane-more, .pane-close) {
     opacity: 0.7;
     transition: opacity var(--dur-fast) ease-out;
@@ -927,33 +926,6 @@
   .grow {
     flex: 1 1 0;
     min-width: 0;
-  }
-  /* The status WORD (lib/statusWords.ts): calm, toned only when it needs you,
-     failed or finished unread — never a bare dot. */
-  .pane-word {
-    /* Whole; only a micro pane's calm word gives way to the title (M7, below). */
-    flex-shrink: 0;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-  .pane-word.warning,
-  .pane-word.danger,
-  .pane-word.success {
-    font-weight: 600;
-  }
-  .pane-word.warning {
-    color: var(--warning);
-  }
-  .pane-word.danger {
-    color: var(--danger);
-  }
-  .pane-word.success {
-    color: var(--success);
   }
   /* Folder or branch, dim after the title; it gives way first. */
   .pane-where {
@@ -1077,7 +1049,6 @@
     .pane-head {
       padding-inline: 6px 2px;
     }
-    .pane-head .pane-word:not(.warning, .danger, .success) { flex-shrink: 100; }
     .pane-head.grip-on {
       padding-inline-start: 14px;
     }

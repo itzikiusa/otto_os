@@ -817,7 +817,7 @@
     min-height: 0;
     overflow-y: auto;
     contain: paint;
-    padding-block: 2px 12px;
+    padding-block: 2px 12px; scroll-padding-block: 16px 20px;
     padding-inline: 8px;
   }
   .nav-scroll.fade-top { mask-image: linear-gradient(to bottom, transparent, var(--bg) 16px); }

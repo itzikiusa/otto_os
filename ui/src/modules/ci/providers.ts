@@ -27,7 +27,7 @@ export interface CiProvider {
   /** Person-facing name: the switcher's hint, the Add form's Provider field. */
   label: string;
   icon: IconName;
-  /** Its connections (the shell lists them all; a failure fails the page). */
+  /** Each provider owns its connection list and can fail independently. */
   list: () => Promise<CiConnection[]>;
   /** The connections dialog: props { connections, startAdding, onchange, onclose }. */
   dialog: Lazy;
@@ -48,6 +48,8 @@ export const ciProviders: readonly CiProvider[] = [
   { id: 'argocd', label: 'Argo CD', icon: 'helm', ...parts('argocd') },
   { id: 'github', label: 'GitHub Actions', icon: 'play', ...parts('github') },
 ];
+
+export const listConnections = () => load().then((m) => m.listConnections(ciProviders));
 
 /** Add connection asks which provider first (Jenkins, Argo CD or GitHub Actions). */
 export const chooseProvider = (): Promise<CiProvider | undefined> => load().then((m) => m.chooseKind(ciProviders));

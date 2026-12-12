@@ -186,20 +186,20 @@
     <span class="sb-item dim sb-clock" title={fullDate}>{clock}</span>
   </div>
   <!-- Only where no page header hosts the Side panel toggle (HeaderChrome). -->
-  {#if !viewport.isPhone && sidePanelChrome.headerToggles === 0}
+  {#if !viewport.isPhone && sidePanelChrome.headerToggles === 0 && !sidePanelChrome.docked}
     <button
       type="button"
       class="sb-item sb-btn sb-panel"
-      class:on={ui.rightOpenNow}
-      aria-expanded={ui.rightOpenNow}
-      aria-controls="side-panel-content"
+      class:on={ui.sidePanelOpen}
+      aria-expanded={ui.sidePanelOpen}
+      aria-controls={ui.pagePanel?.id ?? 'side-panel-content'}
       aria-keyshortcuts="Meta+J"
       aria-label="Side panel"
-      title={ui.rightOpenNow ? 'Hide Side panel (⌘J)' : 'Show Side panel (⌘J)'}
+      title={ui.sidePanelOpen ? 'Hide Side panel (⌘J)' : 'Show Side panel (⌘J)'}
       data-testid="statusbar-side-panel"
       onclick={() => ui.toggleRight()}
     >
-      <Icon name="panel" size={12} />
+      <Icon name={ui.sidePanelOpen ? 'panelOpen' : 'panel'} size={12} />
     </button>
   {/if}
 </footer>

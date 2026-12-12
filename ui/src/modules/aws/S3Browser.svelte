@@ -745,7 +745,7 @@
   {/if}
 {:else}
   <ViewToolbar
-    title={bucket}
+    title="Objects"
     bind:filter={objFilter}
     filterPlaceholder="Filter this folder…"
     loading={objLoading}
@@ -949,7 +949,7 @@
   .name :global(svg) { vertical-align: -2px; margin-inline-end: 6px; }
   .dim { color: var(--text-dim); }
   .crumbs { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; font-size: var(--fs-m); }
-  .crumb { border: 0; background: transparent; color: var(--accent-text); cursor: pointer; padding: 2px 4px; border-radius: var(--radius-s); font: inherit; font-size: var(--fs-m); display: inline-flex; align-items: center; }
+  .crumb { border: 0; background: transparent; color: var(--accent-text); cursor: pointer; padding: 2px 4px; border-radius: var(--radius-s); font: inherit; font-size: var(--fs-m); display: inline-flex; align-items: center; overflow-wrap: anywhere; }
   .crumb:hover { background: var(--hover); }
   .crumb.cur { color: var(--text); font-weight: 600; cursor: default; }
   .sep { color: var(--text-dim); }

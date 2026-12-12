@@ -1,10 +1,6 @@
 <script lang="ts">
-  // The Usage page's first screen (spec E): what is left on each plan, then
-  // what it cost in words — "This month ≈ $854 · on track for $1,120" — ONE
-  // chart (cost by default) and ONE "Where it went" table with a switch. The
-  // details card (budgets, system load, storage) floats beside the reading
-  // column when there is room and follows it otherwise. Otto's own telemetry
-  // is one visible click away at the bottom ("Diagnostics").
+  // The selected window owns the headline. The calendar month projection
+  // and subscription balances each follow their own time range.
   import type { Snippet } from 'svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -36,6 +32,8 @@
   }
 
   const summary = $derived(usage.summary);
+  const scope = $derived(summary?.scope === 'own' || !admin ? 'Your sessions only'
+    : usage.summaryOttoOnly ? 'Otto sessions only' : 'All sessions');
   const hasUsage = $derived(Boolean(summary && (summary.total_tokens > 0 || summary.total_events > 0 || summary.sessions.length > 0)));
   const outlook = $derived(summary ? monthOutlook(summary.daily, summary.days, new Date()) : null);
   const wsName = (id: string): string => ws.workspaces.find((w) => w.id === id)?.name ?? (id === SCRATCH_WORKSPACE_ID ? (ws.scratch?.name ?? 'Scratch') : id);
@@ -60,7 +58,7 @@
       <EmptyState
         icon="chart"
         title="No usage in this window"
-        body={admin && usage.ottoOnly
+        body={admin && usage.summaryOttoOnly
           ? 'Choose a longer window or turn off Otto sessions only in More actions.'
           : 'Choose a longer window. New agent activity will appear here.'}
       />
@@ -68,20 +66,22 @@
       <section class="spend" aria-label="Spend" data-testid="usage-spend">
         <div class="spend-head">
           <h3>Estimated cost</h3>
+          <span class="scope">{scope}</span>
           {#if usage.summaryAt}
             <span class="updated" data-testid="usage-refreshed" title={usage.autoRefresh ? 'Refreshes every minute while visible' : 'Automatic refresh is paused'}>
-              {usage.loading ? 'Refreshing…' : `Updated ${outageTime(new Date(usage.summaryAt).toISOString())}`}{usage.autoRefresh ? '' : ' · Paused'}
+              {#if usage.loading}
+                Refreshing…
+              {:else}
+                {usage.summaryError ? 'Last updated' : 'Updated'} {outageTime(new Date(usage.summaryAt).toISOString())}{usage.autoRefresh ? '' : ' · Paused'}
+              {/if}
             </span>
           {/if}
         </div>
+        <p class="headline">Last {summary.days} days ≈ <strong>{formatUsd(summary.total_cost_usd)}</strong> <span>about {paceText} a day</span></p>
         {#if outlook}
-          <p class="headline">This month ≈ <strong>{formatUsd(outlook.monthToDate)}</strong> · on track for <strong>{formatUsd(outlook.projected)}</strong></p>
-        {:else}
-          <p class="headline">Last {summary.days} days ≈ <strong>{formatUsd(summary.total_cost_usd)}</strong> · about {paceText} a day</p>
+          <p class="outlook">This month ≈ {formatUsd(outlook.monthToDate)} <span>· on track for {formatUsd(outlook.projected)}</span></p>
         {/if}
         <p class="sub">
-          <!-- Without an outlook the headline already is the window's cost. -->
-          {#if outlook}Last {summary.days} days ≈ {formatUsd(summary.total_cost_usd)} ·{/if}
           <span title={breakdownTitle(summaryParts(summary))}>{formatCount(summary.total_tokens)} tokens</span> ·
           {formatCount(summary.session_count)} {pluralNoun(summary.session_count, 'session', 'sessions')} ·
           {formatCount(summary.providers.length)} {pluralNoun(summary.providers.length, 'provider', 'providers')}
@@ -169,11 +169,10 @@
       padding-inline-start: var(--sp-7);
     }
   }
-  .spend { gap: var(--sp-3); }
+  .spend { gap: var(--sp-3); container-type: inline-size; }
   .spend-head {
     display: flex;
     flex-wrap: wrap;
-    justify-content: space-between;
     align-items: baseline;
     gap: var(--sp-3);
   }
@@ -183,7 +182,8 @@
     font-size: var(--fs-xl);
     font-weight: 600;
   }
-  .updated, .token-detail {
+  .updated { margin-inline-start: auto; }
+  .scope, .updated, .token-detail {
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
@@ -216,12 +216,18 @@
     font-weight: 500;
     font-variant-numeric: tabular-nums;
   }
+  .headline span, .outlook span { display: inline-block; }
+  .headline span { font-weight: 400; color: var(--text-dim); }
+  @container (max-width: 400px) {
+    .spend-head h3 { flex-basis: 100%; }
+  }
   .headline strong {
-    font-size: var(--fs-xl);
+    font-size: var(--fs-2xl);
     font-weight: 600;
+    margin-inline-end: var(--sp-2);
   }
   .sub {
-    font-size: var(--fs-m);
+    font-size: var(--fs-s);
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
   }

@@ -8,9 +8,8 @@ export const threadView = {
     { id: 'new-thread', label: 'New thread' },
     { id: 'needs-you', label: 'Only what needs you' },
     { id: 'select-mode', label: 'Select threads' },
-    { id: 'inspector', label: 'Thread details' },
   ],
-  defaultActions: ['new-thread', 'needs-you', 'select-mode', 'inspector'],
+  defaultActions: ['new-thread', 'needs-you', 'select-mode'],
   views: [
     { id: 'inbox', label: 'All Inbox' },
     { id: 'needs', label: 'Only Needs You' },

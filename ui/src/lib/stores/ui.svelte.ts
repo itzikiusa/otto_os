@@ -23,10 +23,7 @@ export type RightTab = 'git' | 'files' | 'notes' | 'activity' | 'outputs' | 'inf
 /** What the Side panel can show: a shell tab, or a tab a page contributes
  *  while it is mounted (`page:<name>`, stores/rightPanel.svelte.ts). */
 export type RightPanelTab = RightTab | `page:${string}`;
-/** Which browser the agent-mode right panel's Browser tab hosts: `v1` is the
- *  original per-session panel (native tabs + take-over picker), `v2` is the
- *  Browser module (reader/live tabs, persisted marks, ask bar) embedded in the
- *  panel. Transitional — the two are meant to converge on v2. */
+/** Browser tab host. v1 uses per-session native tabs, v2 embeds the Browser module. */
 export type BrowserPanelVersion = 'v1' | 'v2';
 
 /** Terminal font choice. 'Cousine' supplies Hebrew glyphs in every stack so RTL
@@ -87,12 +84,8 @@ const LS = {
 };
 
 export const RIGHT_MIN = 260;
-// Absolute safety cap; the real cap is viewport-aware (see clampRight) so the
-// panel can take most of the window for a proper in-app browser, while always
-// leaving room for the rail + a session pane.
+// The shell applies its measured layout limit without losing the saved width.
 export const RIGHT_MAX = 2000;
-/** Min width always reserved for the rail + left content when the panel widens. */
-const RIGHT_LEAVE = 360;
 export const RAIL_MIN = 190;
 export const RAIL_MAX = 420;
 
@@ -130,11 +123,7 @@ export function clientId(): string {
 }
 
 function clampRight(px: number): number {
-  // Viewport-aware upper bound: allow the panel to grow until only RIGHT_LEAVE
-  // px remain for the rail + left content, capped at the absolute RIGHT_MAX.
-  const vw = typeof window !== 'undefined' ? window.innerWidth : RIGHT_MAX;
-  const max = Math.max(RIGHT_MIN, Math.min(RIGHT_MAX, vw - RIGHT_LEAVE));
-  return Math.max(RIGHT_MIN, Math.min(max, Math.round(px)));
+  return Math.max(RIGHT_MIN, Math.min(RIGHT_MAX, Math.round(px)));
 }
 function clampRail(px: number): number {
   return Math.max(RAIL_MIN, Math.min(RAIL_MAX, Math.round(px)));
@@ -465,19 +454,14 @@ class UiStore {
     }
     lsSet(railKey(this.look), this.railExpanded ? '1' : '0');
   }
-  /** A page's own, NON-persisted view of the Side panel (the Vault showing
-   *  its Note details by default): wins over the saved open/tab until the
-   *  person acts on the panel or the page goes away, and is never written to
-   *  storage — visiting a page must not leave the panel open everywhere. */
+  /** Page-local view of the workspace panel. Never persist it across pages. */
   rightTransient: { open: boolean; tab: RightPanelTab } | null = $state(null);
   /** What the Side panel shows now: the page's transient view, else the saved state. */
   get rightOpenNow(): boolean {
     if (this.rightOverlayMode) return this.rightOverlayOpen;
     return this.rightTransient?.open ?? this.rightOpen;
   }
-  get rightTabNow(): RightPanelTab {
-    return this.rightTransient?.tab ?? this.rightTab;
-  }
+  get rightTabNow(): RightPanelTab { return this.rightTransient?.tab ?? this.rightTab; }
 
   /** Cold compact layouts stay closed. A live reader survives a resize. */
   resetDrawers(compact: boolean, resizing = false): void {
@@ -487,7 +471,13 @@ class UiStore {
     this.rightOverlayOpen = keepReader;
   }
 
-  toggleRight(): void { this.setRight(!this.rightOpenNow, this.rightTabNow); }
+  // The shared button and shortcut follow the current reader, even after close.
+  pagePanel = $state.raw<{ id: string; readonly open: boolean; toggle(): void } | null>(null);
+  get sidePanelOpen(): boolean { return this.rightOpenNow || !!this.pagePanel?.open; }
+  toggleRight(): void {
+    if (this.pagePanel && !this.rightOpenNow) this.pagePanel.toggle();
+    else this.setRight(!this.rightOpenNow, this.rightTabNow);
+  }
   openRight(tab: RightPanelTab): void { this.setRight(true, tab); }
 
   /** Set open + tab together (a rail click), persisting both. */
@@ -511,18 +501,10 @@ class UiStore {
 
   /** Width to restore to when un-expanding the right panel. */
   private rightRestore = 0;
-  /** True when the panel is (near) its viewport-max width. */
-  get rightWide(): boolean {
-    const vw = typeof window !== 'undefined' ? window.innerWidth : RIGHT_MAX;
-    return this.rightWidth >= clampRight(vw - RIGHT_LEAVE) - 20;
-  }
-  /** Toggle the right panel between its current width and a wide (viewport-max)
-   *  width — a one-click "give the in-app browser a proper-sized view". */
-  toggleRightWide(): void {
-    const vw = typeof window !== 'undefined' ? window.innerWidth : RIGHT_MAX;
-    const wide = clampRight(vw - RIGHT_LEAVE);
-    if (this.rightWidth >= wide - 20) {
-      this.setRightWidth(this.rightRestore || 360);
+  toggleRightWide(wide: number): void {
+    if (this.rightWidth >= wide) {
+      const restore = this.rightRestore || 360;
+      this.setRightWidth(restore < wide ? restore : RIGHT_MIN);
     } else {
       this.rightRestore = this.rightWidth;
       this.setRightWidth(wide);

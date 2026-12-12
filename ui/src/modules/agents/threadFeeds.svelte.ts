@@ -13,6 +13,17 @@ type Modules = [
 
 /** `settled`: the first list read has answered (either way) — the first-run coach waits for it. */
 export const threadFeeds = $state({ settled: false });
+// A pane and its inbox row must agree about what needs a reply. Keep
+// the feed lazy so a terminal-only page doesn't have to load Threads.
+let live = $state.raw<Modules[2]['inboxLive'] | null>(null);
+export function ensurePendingKinds(id: string): void {
+  live?.ensure(id);
+}
+
+export function pendingKinds(id: string): string[] {
+  return live?.kindsOf(id) ?? [];
+}
+
 let mods: Promise<Modules> | null = null;
 let listedFor: string | null | undefined;
 let settledFor: string | null | undefined;
@@ -25,7 +36,8 @@ export function startThreadFeeds(): Promise<Modules> {
     import('../threads/threadInbox.svelte'), // ui-guards: allow — see Modules
   ]).then((m) => {
     m[0].runtimeThreads.mount();
-    m[2].inboxLive.mount();
+    live = m[2].inboxLive;
+    live.mount();
     return m;
   }, (e) => {
     mods = null; // a failed chunk load is retried by the next caller

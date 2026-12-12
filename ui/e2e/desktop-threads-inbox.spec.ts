@@ -417,8 +417,8 @@ test('a naturally completed native subagent reopens with its result from the con
   await expect(pane.getByText('Found 2 open PRs')).toBeVisible();
   await page.getByTestId('threads-tab-close-subagent').click();
   await expect(pane).toBeHidden();
-  const toggle = page.getByTestId('threads-toggle-inspector');
-  if (await toggle.getAttribute('aria-pressed') !== 'true') await toggle.click();
+  const toggle = page.getByTestId('open-side-panel');
+  if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
   const inspector = page.getByTestId('threads-inspector');
   const details = inspector.getByTestId('thread-details-card');
   await details.getByTestId('details-previous').click();

@@ -20,6 +20,7 @@
     SETTINGS_GROUPS,
     availableSections,
     canOpenSection,
+    inDesktopApp,
     filterSections,
     findSection,
     groupLabel,
@@ -418,13 +419,14 @@
       {#if View && (!viewport.navDrawer || phoneOpen)}
         <LazyMount lazy={View} what={`${section?.label ?? 'these'} settings`} />
       {:else if !View && section}
+        {@const desktopRequired = section.desktopOnly && !inDesktopApp()}
         <PageHeader title={section.label} />
         <PageBody>
           <EmptyState
             variant="page"
-            icon="lock"
-            title={`You don’t have access to ${section.label}`}
-            body={gateHint(section)}
+            icon={desktopRequired ? 'download' : 'lock'}
+            title={desktopRequired ? 'Updates are available in the Mac app' : `You don’t have access to ${section.label}`}
+            body={desktopRequired ? 'Open Otto on the Mac you want to update and choose Settings → Updates.' : gateHint(section)}
             actionLabel="Open Appearance"
             onaction={() => goPage('appearance')}
           >

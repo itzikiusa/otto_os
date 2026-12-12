@@ -546,7 +546,7 @@
 <PageHeader tabsPlacement="start"
   title={headerTitle}
   crumbs={headerCrumbs}
-  subtitle={product.view === 'stories' && selectedStory ? undefined : 'Jira / Confluence stories — analyze, plan, test, publish back'}
+  subtitle={product.view === 'learnings' ? 'Review suggestions and manage team rules' : selectedStory ? undefined : 'Plan, review and publish stories'}
 >
   {#snippet badge()}
     {#if product.view === 'stories' && selectedStory}

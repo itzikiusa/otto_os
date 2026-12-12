@@ -501,12 +501,23 @@
     }
     if (!readOnly && running && isStopChord(e)) { e.preventDefault(); void stop(); }
   }
-  /** The dock's "Show": mount a bounded window around the request row, then scroll to it. */
+  /** Show a visible request in place. Unpin only when we have to move to it. */
   function jumpTo(requestId: string): void {
-    followRef?.releaseBottom();
+    const selector = `[data-testid="runtime-approval-${CSS.escape(requestId)}"]`;
+    const row = scroller?.querySelector<HTMLElement>(selector);
+    if (row && scroller) {
+      const view = scroller.getBoundingClientRect();
+      const rect = row.getBoundingClientRect();
+      if (rect.height > 0 && rect.top >= view.top && rect.bottom <= view.bottom) {
+        row.querySelector('button')?.focus({ preventScroll: true });
+        return;
+      }
+    }
     const idx = findApprovalRowIndex(rows, requestId);
+    if (idx < 0) return;
+    followRef?.releaseBottom();
     reading.center(idx);
-    void tick().then(() => scroller?.querySelector(`[data-testid="runtime-approval-${CSS.escape(requestId)}"]`)?.scrollIntoView({ block: 'center' }));
+    void tick().then(() => scroller?.querySelector(selector)?.scrollIntoView({ block: 'center' }));
   }
   function handleCompact(cmd: string): void {
     if (draft.text.trim()) {

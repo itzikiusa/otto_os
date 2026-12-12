@@ -1,7 +1,7 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { openPage } from './helpers';
+import { openPage, expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GitHub Actions on the CI/CD page against a stand-in daemon: every /gha/**
@@ -267,8 +267,8 @@ test('kept state: the run, the job, the tab and the open graph nodes survive a p
   await kept();
 });
 
-test('phone: the run page fits 390 px, the primary action is a 44 px target in reach', async ({ page }) => {
-  await standIn(page);
+test('phone: the run page fits 390 px with one reachable approval action', async ({ page }) => {
+  const w = await standIn(page);
   await page.setViewportSize({ width: 390, height: 844 });
   await openPage(page, 'ci');
   // A phone opens on the list (the waiting run leads it); one tap opens the run.
@@ -279,5 +279,40 @@ test('phone: the run page fits 390 px, the primary action is a 44 px target in r
   const review = page.getByTestId('jk-input-banner').getByRole('button', { name: 'Review approval…' });
   const box = await review.boundingBox();
   expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
+  // The log toolbar loads separately and used to add a second approval button.
+  await expect(page.getByTestId('jk-loglist')).toContainText('Error: Process completed with exit code 1.');
+  await expect(page.getByRole('button', { name: 'Review approval…', exact: true })).toHaveCount(1);
+  await expectFullyInViewport(page, review);
   await shot(page, 'mock-gha-phone');
+  await review.click();
+  await expect(page.getByTestId('gha-review')).toContainText('production');
+  await expect(page.getByTestId('gha-review-approve')).toBeDisabled();
+  await page.getByRole('button', { name: 'Later' }).click();
+  await expect(page.getByTestId('gha-review')).toHaveCount(0);
+  expect(w.posts).toEqual([]);
+});
+
+test('phone recovery of a higher-ranked CI provider keeps the open GitHub run', async ({ page }) => {
+  const w = await standIn(page);
+  await page.setViewportSize({ width: 375, height: 812 });
+  let offline = true;
+  await page.route('**/api/v1/jenkins/controllers', route => offline
+    ? route.fulfill({ status: 503, json: { message: 'Controller list offline' } })
+    : route.fulfill({ json: [{ id: 'c1', name: 'Recovered', environment: 'dev' }] }));
+  await page.route('**/api/v1/argocd/connections', route => route.fulfill({ json: [] }));
+  await openPage(page, 'ci');
+  const issue = page.getByTestId('load-error');
+  await expect(issue).toContainText('Jenkins');
+  await page.getByTestId('gha-waiting-row').click();
+  const run = page.getByTestId('gha-run');
+  await expect(run).toHaveAttribute('data-status', 'waiting');
+  await expectFullyInViewport(page, issue);
+  await expectNoHorizontalOverflow(page);
+  await shot(page, 'ci-partial-phone');
+  offline = false;
+  await issue.getByRole('button', { name: 'Retry' }).click();
+  await expect(issue).toHaveCount(0);
+  await expect(run).toHaveAttribute('data-status', 'waiting');
+  await expect(page.getByTestId('jenkins-console')).toHaveCount(0);
+  expect(w.posts).toEqual([]);
 });

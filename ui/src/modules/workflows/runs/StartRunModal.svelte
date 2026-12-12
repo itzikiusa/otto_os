@@ -278,7 +278,9 @@
       <label class="sr-field">
         <span class="sr-label">Workflow</span>
         <select value={pickedId} disabled={busy} data-testid="wf-start-workflow" onchange={(e) => {
-          if (e.currentTarget.value === '__goal') { onclose(); ongoal?.(); return; }
+          // The parent swaps dialogs. Closing first discards the picker props,
+          // including the handoff callback, before we can read them.
+          if (e.currentTarget.value === '__goal') { ongoal?.(); return; }
           pickedId = e.currentTarget.value;
           resetChoices();
         }}>

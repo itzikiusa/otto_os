@@ -93,7 +93,7 @@
     );
   });
   const unhealthy = $derived(servers.filter((s) => s.enabled && serverRuns(s) === 'governed' && s.health_status === 'unhealthy').length);
-  const count = $derived(serverQuery.trim() ? `${filteredServers.length} of ${servers.length}` : plural(servers.length, 'server'));
+  const count = $derived(loading || error ? '' : serverQuery.trim() ? `${filteredServers.length} of ${servers.length}` : plural(servers.length, 'server'));
 
   function bumpToolsRev(id: string): void {
     toolsRev = { ...toolsRev, [id]: (toolsRev[id] ?? 0) + 1 };

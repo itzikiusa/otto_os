@@ -97,13 +97,18 @@ test('two terminals and a thread tile together; the approval is answered in the 
   const dock = thread.getByTestId('runtime-attention');
   await expect(dock).toBeVisible({ timeout: 20_000 });
   await expect(dock).toHaveAttribute('data-kind', 'approval');
-  await expect(pane.getByTestId('pane-status')).toHaveText(/Needs you|Approval/);
+  const rowStatus = page.getByTestId(`agents-status-${threadId}`);
+  const paneStatus = pane.getByTestId('pane-status');
+  await expect(rowStatus).toHaveText('Approval');
+  await expect(paneStatus).toHaveText('Approval');
   // The tab strip says it in a word — no bare status dots on tabs.
   await expect(page.locator(`[data-tab-id="${threadId}"]`)).toContainText('Needs you');
   await expect(page.locator('.tabbar .dot')).toHaveCount(0);
   await shots(page, 'agents-thread-pane-approval');
   await dock.getByTestId('runtime-dock-accept').click();
   await expect(dock).toHaveCount(0, { timeout: 20_000 });
+  await expect(rowStatus).toHaveText('Idle');
+  await expect(paneStatus).toHaveText('Idle');
   await expectNoHorizontalOverflow(page);
 
   // A narrow tile still reads: the composer fits inside its pane.

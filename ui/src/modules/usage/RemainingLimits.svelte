@@ -43,7 +43,7 @@
 
 <section class="limits" aria-labelledby="usage-limits-title" data-testid="usage-remaining">
   <div class="limits-head">
-    <h3 id="usage-limits-title">Remaining</h3>
+    <h3 id="usage-limits-title">Remaining plan limits</h3>
 
     <button
       class="icon-btn refresh-btn"
@@ -79,7 +79,7 @@
               {#if !a.label.toLowerCase().includes(providerName(a.provider).toLowerCase())}
                 <span class="dim small">{providerName(a.provider)}</span>
               {/if}
-              {#if a.plan}<Badge tone="neutral" variant="outline" label={planLabel(a.plan)} />{/if}
+              {#if a.plan && planLabel(a.plan).toLowerCase() !== a.label.toLowerCase()}<Badge tone="neutral" variant="outline" label={planLabel(a.plan)} />{/if}
               <span class="acct-age small">
                 <!-- No reading: the line below says why, in words (never an "Unknown" pill). -->
                 {#if a.status !== 'unknown' && stale}
@@ -116,20 +116,18 @@
                   {@const reset = windowReset(w, now)}
                   {@const text = windowText(w, stale, a.taken_at, now)}
                   {@const left = reset ? null : w.left_percent}
-                  <div class="win" class:stale class:reset class:inactive={w.active === false} data-testid="limits-window-{w.id}">
+                  <div class="win" class:stale class:inactive={w.active === false} data-testid="limits-window-{w.id}">
                     <span class="win-name">{w.name}</span>
-                    <div
-                      class="bar {barTone(left)}"
-                      role={left === null ? 'img' : 'meter'}
-                      aria-valuemin={left === null ? undefined : 0}
-                      aria-valuemax={left === null ? undefined : 100}
-                      aria-valuenow={left ?? undefined}
-                      aria-valuetext={left === null ? undefined : text}
-                      aria-label={meterLabel(a, w, text)}
-                    >
-                      {#if left !== null}<div class="left" style:inline-size="{Math.max(0, Math.min(100, left))}%"></div>{/if}
-                    </div>
-                    <span class="win-text small num" class:dim={stale || reset}>{text}</span>
+                    {#if left === null}
+                      <!-- A blank meter looks like zero allowance. -->
+                      <span class="win-text dim" role="img" aria-label={meterLabel(a, w, text)}>{text}</span>
+                    {:else}
+                      <span class="win-text num" class:dim={stale || w.active === false}>{text}</span>
+                      <div class="bar {barTone(left)}" role="meter" aria-valuemin="0" aria-valuemax="100"
+                        aria-valuenow={left} aria-valuetext={text} aria-label={meterLabel(a, w, text)}>
+                        <div class="left" style:inline-size="{Math.max(0, Math.min(100, left))}%"></div>
+                      </div>
+                    {/if}
                   </div>
                 {/each}
               </div>
@@ -238,7 +236,7 @@
   }
   .win {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+    grid-template-columns: minmax(6em, 1fr) minmax(0, auto);
     align-items: baseline;
     gap: var(--sp-2) var(--sp-4);
     padding-block: var(--sp-3);
@@ -281,13 +279,11 @@
   .win.inactive .win-name {
     color: var(--text-dim);
   }
-  .win.reset .bar {
-    background: var(--surface-3);
-  }
   .limits { container-type: inline-size; }
-  @container (max-width: 300px) {
+  @container (max-width: 340px) {
     .win { grid-template-columns: minmax(0, 1fr); }
     .win-text { text-align: start; }
+    .bar { grid-row: auto; }
     .acct-age { margin-inline-start: 0; }
   }
 </style>

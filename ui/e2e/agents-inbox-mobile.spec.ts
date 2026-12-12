@@ -53,6 +53,32 @@ test('a long session title shrinks before the Back label does: "‹ Sessions" st
   expect(shown).toBeGreaterThanOrEqual(needed - 1);
 });
 
+test('changing terminal status leaves room for the session name and controls on phone and tablet', async ({ page }, info) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const sockets: { send(frame: string): void }[] = [];
+  await page.routeWebSocket('**/ws/events*', socket => { sockets.push(socket); });
+  await page.goto('/#/agents');
+  const row = page.locator(`.ai-row[data-workspace="${wsId}"] .tr-main`, { hasText: 'Rijkaard' });
+  await row.tap();
+  const title = page.locator('.pane-title');
+  await expect(title).toHaveText('Rijkaard');
+  const id = (await page.locator('[data-pane-key]').getAttribute('data-session'))!;
+  await expect.poll(() => sockets.length).toBeGreaterThan(0);
+  for (const socket of sockets) socket.send(JSON.stringify({ type: 'session_attention', session_id: id, workspace_id: wsId, reason: 'prompt_open' }));
+  const status = page.getByTestId('pane-status');
+  await expect(status).toHaveText('Needs you');
+  for (const [width, height] of [[320, 640], [834, 1194], [1194, 834]]) {
+    await page.setViewportSize({ width, height });
+    await expect(page.getByRole('button', { name: /^New session/ })).toHaveCount(width === 320 ? 0 : 1);
+    if (SHOTS) await page.screenshot({ path: `${SHOTS}/prompt-${info.project.name}-${width}.png`, scale: 'css' });
+    for (const el of [title, status]) {
+      await expectFullyInViewport(page, el);
+      await expect.poll(() => el.evaluate(n => n.scrollWidth - n.clientWidth)).toBeLessThanOrEqual(1);
+    }
+    await expectNoHorizontalOverflow(page);
+  }
+});
+
 test('the list is the page; a tap pushes the terminal; Back returns', async ({ page }, info) => {
   await page.goto('/#/agents');
   const row = page.locator(`.ai-row[data-workspace="${wsId}"] .tr-main`, { hasText: 'Gullit' });
@@ -137,7 +163,8 @@ test('workspace groups fit the phone list and fold on tap', async ({ page }) => 
   await expect(page.getByTestId('agents-inbox')).toBeVisible({ timeout: 20_000 });
   await page.getByTestId('agents-sort-toggle').tap();
   await page.getByRole('menuitemcheckbox', { name: 'All workspaces' }).tap();
-  const group = page.getByRole('region', { name, exact: true });
+  const group = page.getByRole('region', { name, exact: true })
+    .filter({ has: page.getByTestId(`agents-workspace-${other}`) });
   const fold = group.getByRole('button', { name: `${name} 1` });
   await expect(group.getByText('Other session', { exact: true })).toBeVisible();
   await expectFingerSized(fold);

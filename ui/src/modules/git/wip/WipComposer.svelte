@@ -174,9 +174,9 @@
   <div class="wc-actions">
     {#if !drafting && !draftError}
       <!-- The one way to get a drafted message: an agent turn, on request only. -->
-      <button type="button" class="wc-link draft-btn" data-testid="commit-card-draft" aria-disabled={draftOff ? 'true' : undefined}
+      <button type="button" class="wc-link draft-btn" aria-label="Draft with agent" data-testid="commit-card-draft" aria-disabled={draftOff ? 'true' : undefined}
         title={draftOff || 'An agent writes a draft message from the included changes — you edit it before committing'}
-        onclick={() => { if (!draftOff) ondraft(); }}><Icon name="sparkle" size={12} /> Draft with agent</button>
+        onclick={() => { if (!draftOff) ondraft(); }}><Icon name="sparkle" size={12} /><span>Draft<span class="wc-agent"> with agent</span></span></button>
     {/if}
     <div class="wc-commit-group">
       <button type="button" class="icon-btn wc-more" aria-haspopup="menu" aria-label="Commit options" title="Amend, sign, recent messages" onclick={(e) => void moreMenu(e)}>
@@ -392,7 +392,20 @@
     font-size: var(--fs-xs);
   }
   .wc-actions .draft-btn { margin-inline-end: auto; }
-  @media (max-width: 1024px) {
+  /* A second row of actions pushes Commit out of view on a phone on its
+     side. Keep its full label and the destination above it. */
+  @container wip (max-width: 490px) {
+    .wp-composer { padding: 6px 8px; max-block-size: max(52%, min(180px, 66%)); }
+    .wp-composer > * + * { margin-block-start: 4px; }
+    .wc-agent { display: none; }
+    .wc-actions, .wc-commit-group { gap: 4px; }
+    .wc-btn { padding-inline: 8px; }
+  }
+  @container wip (max-width: 380px) {
+    .draft-btn > span, .wc-commit :global(svg) { display: none; }
+    .draft-btn { justify-content: center; min-inline-size: 44px; }
+  }
+  @media (max-width: 1024px), (pointer: coarse) {
     .subject-input {
       font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */
       height: 44px;

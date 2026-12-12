@@ -15,6 +15,8 @@ export interface PrFilesFeed {
   key: string;
   /** The files the viewer shows (test files hidden when it hides them). */
   files: readonly FileDiff[];
+  /** Preserve the file finder’s place while filtering down to a short list. */
+  unfilteredCount?: number;
   viewed: ReadonlySet<string>;
   commentCounts: ReadonlyMap<string, number>;
   /** The file at the top of the diff's viewport (null = unknown). */
@@ -38,6 +40,9 @@ export const prFeedKey = (viewedKey: string): string => viewedKey.replace(/@[^@#
 
 class PrFilesBridge {
   feed = $state.raw<PrFilesFeed | null>(null);
+  /** The mounted Files panel owns this filter. The PR viewer applies it before
+   *  publishing its rows so the tree, diff, counts and navigation agree. */
+  commentedKey = $state<string | null>(null);
   #owner: object | null = null;
   #reveal = new Map<string, () => void>();
   #pendingJump: { key: string; path: string; line?: number | null; side?: 'old' | 'new' | null } | null = null;

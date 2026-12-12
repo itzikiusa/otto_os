@@ -1,9 +1,6 @@
 <script lang="ts">
-  // CI page shell (docs/features/ci.md): provider-neutral. It lists every
-  // provider's connections (providers.ts), owns which one is selected and the
-  // connection switcher, and renders that connection's provider console — the
-  // Jenkins console today — loaded as its own chunk, like each provider's
-  // Add / Edit dialog (bundle budget page:ci).
+  // CI page shell (docs/features/ci.md). Providers share one connection
+  // switcher. Each console and dialog loads as a separate chunk.
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -13,9 +10,8 @@
   import { loadErrorText } from '../../lib/loadError';
   import { recallSelection, rememberSelection } from '../../lib/lastSelection';
   import { winKey } from '../../lib/win';
-  import { toastError } from '../../lib/toastError';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { chooseProvider, ciProviders, pickEntry, type CiEntry, type CiProvider } from './providers';
+  import { chooseProvider, ciProviders, listConnections, pickEntry, type CiEntry, type CiProvider } from './providers';
 
   const consoles = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.console)]));
   const dialogs = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.dialog)]));
@@ -40,27 +36,28 @@
 
   // Prefetch the remembered provider console chunk in parallel with controller
   // resolution so first paint does not serialize list -> chunk -> console (A05).
-  const rememberedProvider =
-    recallSelection('ci.provider') ?? (initialSelectedId && ciProviders.length === 1 ? ciProviders[0].id : null);
+  const rememberedProvider = recallSelection('ci.provider');
   if (rememberedProvider) {
     consoles.get(rememberedProvider)?.prefetch();
   }
 
-  // Only the first load shows the page loader: a save in a connections
-  // dialog re-reads the list under the open console, which keeps its build.
+  // A retry must not switch the build under the reader or let an earlier
+  // dialog refresh overwrite a later save.
+  let request = 0;
   async function load(): Promise<void> {
-    loading = entries.length === 0;
+    const mine = ++request;
+    loading = true;
     try {
-      const lists = await Promise.all(ciProviders.map((p) => p.list()));
-      entries = ciProviders.flatMap((provider, i) => lists[i].map((connection) => ({ provider, connection })));
-      const picked = pickEntry(entries, selectedId);
-      if (picked) rememberSelection('ci.provider', picked.provider.id);
-      error = '';
+      const next = await listConnections();
+      if (mine !== request) return;
+      selectedId = sel?.connection.id ?? selectedId;
+      entries = next.entries;
+      error = next.error;
+      if (sel) rememberSelection('ci.provider', sel.provider.id);
     } catch (e) {
-      if (entries.length) toastError('Couldn’t reload the CI connections', e);
-      else error = loadErrorText(e);
+      if (mine === request) error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (mine === request) loading = false;
     }
   }
   void load();
@@ -72,8 +69,7 @@
     if (hit) rememberSelection('ci.provider', hit.provider.id);
   }
 
-  // Add connection asks which provider first (Jenkins or Argo CD), then opens
-  // that provider's form.
+  // Add connection asks which provider first, then opens its form.
   async function add(): Promise<void> {
     const provider = await chooseProvider();
     if (provider) dialog = { provider, adding: true };
@@ -109,6 +105,9 @@
 <div class="ci-page" data-testid="jenkins-page">
   {#if sel && Console?.component}
     <Console.component connections={mine(sel.provider)} selected={sel.connection.id} onselect={select} onmanage={manage} {switchItems}>
+      {#snippet connectionNotice()}
+        {#if error}<LoadState variant="compact" what="some CI connections" {loading} {error} empty onretry={load} />{/if}
+      {/snippet}
       {#snippet switcher()}
         <!-- An admin always gets the menu: its "Add connection…" is the one way to add the other provider's kind. -->
         {#if entries.length > 1 || canAdmin}
@@ -134,8 +133,8 @@
         {#if sel && EnvBadge.component}<EnvBadge.component env={sel.connection.environment} />{/if}
       {/snippet}
     </PageHeader>
-    {#if loading || error}
-      <LoadState variant="page" what="CI connections" {loading} {error} empty={entries.length === 0} onretry={() => void load()} />
+    {#if !sel && (loading || error)}
+      <LoadState variant="page" what="CI connections" {loading} {error} empty onretry={load} />
     {:else if !sel}
       {#if EmptyState.component}
         <EmptyState.component

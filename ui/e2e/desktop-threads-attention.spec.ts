@@ -87,6 +87,46 @@ async function onTop(page: Page, loc: import('@playwright/test').Locator): Promi
   }, { x: box.x + box.width / 2, y: box.y + box.height / 2 });
 }
 
+test('Show keeps a visible approval in place and follows the next reply', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { thread, composer } = await openThread(page, 'Approval in view');
+  await composer.fill('ask');
+  await composer.press('Enter');
+  const dock = thread.getByTestId('runtime-attention');
+  const marker = thread.getByTestId('runtime-approval-answer');
+  const timeline = thread.locator('.rt-scroll');
+  await expect(marker).toBeVisible({ timeout: 15_000 });
+  await expect(timeline).toHaveAttribute('data-at-bottom', '1');
+  expect(await timeline.evaluate(el => el.scrollHeight - el.clientHeight)).toBe(0);
+  const y = (await marker.boundingBox())!.y;
+  await dock.getByTestId('runtime-attention-jump').click();
+  await expect(marker).toBeFocused();
+  await expect(timeline).toHaveAttribute('data-at-bottom', '1');
+  expect((await marker.boundingBox())!.y).toBeCloseTo(y, 0);
+  await expect(thread.getByTestId('runtime-new-pill')).toHaveCount(0);
+  await dock.getByTestId('runtime-dock-accept').click();
+  await expect(dock).toHaveCount(0);
+  await expect(timeline).toHaveAttribute('data-at-bottom', '1');
+  await expect(thread.getByTestId('runtime-new-pill')).toHaveCount(0);
+});
+
+test('Show still reveals a request outside the visible conversation', async ({ page }) => {
+  const { thread, composer } = await openThread(page, 'Approval below the fold');
+  await composer.fill('Review the reconnect logic. '.repeat(220));
+  await composer.press('Enter');
+  await expect(thread.getByText(/echo: Review the reconnect/).first()).toBeVisible();
+  await composer.fill('ask');
+  await composer.press('Enter');
+  const marker = thread.getByTestId('runtime-approval-answer');
+  await expect(marker).toBeInViewport({ timeout: 15_000 });
+  const timeline = thread.locator('.rt-scroll');
+  await timeline.hover();
+  await page.mouse.wheel(0, -1800);
+  await expect(marker).not.toBeInViewport();
+  await thread.getByTestId('runtime-attention-jump').click();
+  await expect(marker).toBeInViewport({ ratio: 1 });
+});
+
 test('an approval docks above the composer and ⌘↵ answers it from an empty composer', async ({ page }) => {
   const { thread, composer } = await openThread(page, 'Approval dock');
   await composer.fill('ask');

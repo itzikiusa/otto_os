@@ -19,8 +19,8 @@ export interface PaneRange {
 }
 /** Rich rows (pull requests): one wider preset, same rules. */
 export const WIDE_LIST_PANE: PaneRange = { default: 420, min: 280, max: 720 };
-/** Every right-hand Detail pane. */
-export const DETAIL_PANE: PaneRange = { default: 380, min: 300, max: 560 };
+/** A detail pane can fill the row up to the page's minimum content width. */
+export const DETAIL_PANE: PaneRange = { default: 380, min: 300, max: Infinity };
 /** What the content beside a pane keeps before the pane yields (tablet clamp)
  *  or a Detail pane becomes a sheet over it. */
 export const MIN_CONTENT = 480;
@@ -103,7 +103,7 @@ export function savePaneHidden(s: PaneStorage | null, module: string, pane: stri
  *  the content less). The divider's max is this value, so dragging past it is
  *  impossible and aria-valuemax tells the truth. Unknown width → the range max. */
 export function fitPaneMax(rowW: number, range: PaneRange, minContent = MIN_CONTENT): number {
-  if (!(rowW > 0)) return range.max;
+  if (!(rowW > 0)) return Number.isFinite(range.max) ? range.max : range.default;
   return Math.max(range.min, Math.min(range.max, Math.floor(rowW - minContent)));
 }
 

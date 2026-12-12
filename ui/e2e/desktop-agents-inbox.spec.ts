@@ -170,7 +170,7 @@ test('a row opens its session; rename from the row menu; hide and show the list;
   await page.getByRole('button', { name: 'Rename' }).click();
   await expect(page.locator(`[data-testid="agents-row-${ids.Pirlo}"]`)).toContainText('Pirlo il Maestro');
 
-  // The pane header: "Sessions N · New session · ⋯"; ⋯ starts with Hide Sessions ⌘B.
+  // The pane header: "Sessions N · ⋯"; ⋯ starts with Hide Sessions ⌘B.
   const inbox = page.getByTestId('agents-inbox');
   await expect(inbox.locator('.side-pane-head .sph-title')).toHaveText('Sessions');
   await expect(inbox.locator('.side-pane-head .sph-count')).toHaveText('3');
@@ -415,7 +415,9 @@ test('the Side panel opens on the page’s Session tab (the details card); nothi
 test('Thread from the stage starts the chosen provider as a chat pane here (R2, A2)', async ({ page }) => {
   await page.goto('/#/agents');
   await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
-  await page.getByTestId('agents-inbox-new').click();
+  const create = page.getByRole('button', { name: /^New session/ });
+  await expect(create).toHaveCount(1);
+  await create.click();
   const dialog = page.getByRole('dialog', { name: 'New session' });
   await dialog.getByTestId('ns-kind').getByRole('radio', { name: 'Thread' }).click();
   await dialog.locator('.provider-card', { hasText: 'codex' }).locator('.card-main').click();
@@ -451,8 +453,10 @@ test('a thread waiting on an approval or an MCP card needs you, and "Only what n
     const p = await ctx.post(`${base}/api/v1/runtime-sessions/${asking}/prompt`, { data: { text: 'ask' } });
     expect(p.ok(), await p.text()).toBeTruthy();
     await page.goto('/#/agents');
-    await expect(page.getByTestId(`agents-status-${asking}`)).toHaveText(/Needs you|Approval/, { timeout: 30_000 });
-    await expect(page.getByTestId(`agents-status-${carded}`)).toHaveText(/Needs you|Approval/, { timeout: 20_000 });
+    await expect(page.getByTestId(`agents-status-${asking}`)).toHaveText('Approval');
+    await expect(page.getByTestId(`agents-status-${carded}`)).toHaveText('Approval');
+    await page.getByTestId(`agents-row-${carded}`).click();
+    await expect(page.getByTestId(`thread-pane-${carded}`).getByTestId('pane-status')).toHaveText('Approval');
     await page.getByTestId('agents-sort-toggle').click();
     await page.getByRole('menuitemcheckbox', { name: 'Only what needs you' }).click();
     await expect(page.getByTestId(`agents-row-${asking}`)).toBeVisible();
@@ -504,6 +508,19 @@ test('a live prompt stays visible on the selected agent and clears when dismisse
   await attention('prompt_closed');
   await expect(paneStatus).toHaveText('Idle');
   await expect(status).toHaveText('Idle');
+});
+
+test('a resumable session never says Idle in the list while its pane says Suspended', async ({ page }) => {
+  const id = ids.Pirlo;
+  const sockets: { send(frame: string): void }[] = [];
+  await page.routeWebSocket('**/ws/events*', socket => { sockets.push(socket); });
+  await page.goto(`/#/agents/${id}`);
+  const pane = page.getByTestId('pane-status');
+  await expect(pane).toHaveText('Idle');
+  await expect.poll(() => sockets.length).toBeGreaterThan(0);
+  for (const socket of sockets) socket.send(JSON.stringify({ type: 'session_status', session_id: id, workspace_id: wsId, status: 'reconnectable' }));
+  await expect(pane).toHaveText('Suspended');
+  await expect(page.getByTestId(`agents-status-${id}`)).toHaveText('Suspended');
 });
 
 test('a failed history read pauses until Retry, then shows the archived sessions', async ({ page }) => {

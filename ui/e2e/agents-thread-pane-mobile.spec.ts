@@ -72,6 +72,34 @@ test('a thread row pushes the full-height chat; Back returns to the list', async
   await expect(page.getByTestId('agents-inbox')).toBeVisible();
 });
 
+test('on a narrow phone an approval keeps the chat title and status readable without shifting the conversation', async ({ page }, info) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.goto('/#/agents');
+  await page.getByTestId(`agents-row-${threadId}`).tap();
+  const pane = page.getByTestId(`thread-pane-${threadId}`);
+  const composer = pane.getByTestId('runtime-composer');
+  await expect(composer).toBeVisible({ timeout: 30_000 });
+  const title = pane.locator('.tpane-title');
+  const status = pane.getByTestId('pane-status');
+  const head = pane.locator('.tpane-head');
+  const before = await head.boundingBox();
+  await composer.fill('ask');
+  await pane.getByTestId('runtime-send').tap();
+  const dock = pane.getByTestId('runtime-attention');
+  await expect(dock).toHaveAttribute('data-kind', 'approval');
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/approval-${info.project.name}.png`, scale: 'css' });
+  for (const label of [title, status]) {
+    await expectFullyInViewport(page, label);
+    await expect.poll(() => label.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  await expect(status).toHaveText('Approval');
+  await expectFullyInViewport(page, pane.getByTestId('open-side-panel'));
+  expect(await head.boundingBox()).toEqual(before);
+  await dock.getByTestId('runtime-dock-accept').tap();
+  await expect(status).toHaveText('Idle');
+  expect(await head.boundingBox()).toEqual(before);
+});
+
 // ‹ returns to the list without a new history entry: the system Back from
 // the list then leaves Agents instead of walking back into the session.
 test('‹ steps back to the list; the system Back then leaves Agents', async ({ page }) => {

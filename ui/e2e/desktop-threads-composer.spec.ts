@@ -459,7 +459,7 @@ test('context meter: codex reports its window (fake: 7 of 1000 → 1 %); the det
   // codex publishes no compact command: no Compact entry.
   await expect(page.getByRole('menuitem', { name: /Compact/ })).toHaveCount(0);
   await page.keyboard.press('Escape');
-  await page.getByTestId('threads-toggle-inspector').click();
+  await page.getByTestId('open-side-panel').click();
   await expect(page.getByTestId('thread-details-card').getByTestId('details-context')).toContainText('1 %');
 });
 

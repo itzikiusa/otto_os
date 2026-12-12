@@ -157,14 +157,14 @@ test('at 1280 both panels open leave the conversation about 600 px', async ({ pa
   await boot(page, [{ id: 'rt_wide', title: 'Long model thread', provider: 'claude', last_active_at: '2026-11-12T10:09:00Z' }]);
   await page.evaluate(() => { location.hash = '#/threads/rt_wide'; });
   await expect(page.getByTestId('runtime-thread-rt_wide')).toBeVisible({ timeout: 15_000 });
-  const toggle = page.getByTestId('threads-toggle-inspector');
-  if ((await toggle.getAttribute('aria-pressed')) !== 'true') await toggle.click();
+  const toggle = page.getByTestId('open-side-panel');
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
   await expect(page.getByTestId('threads-inspector')).toBeVisible();
   await expect(page.getByTestId('threads-sidebar')).toBeVisible();
   const center = await page.locator('.th-center-col').boundingBox();
   expect(center?.width ?? 0).toBeGreaterThanOrEqual(590);
   // The details toggle names what it holds (the panel glyph is the Side panel's).
-  await expect(page.getByTestId('threads-toggle-inspector')).toHaveAttribute('aria-label', 'Thread details');
+  await expect(page.getByTestId('open-side-panel')).toHaveAttribute('aria-label', 'Side panel');
   await expect(page.getByTestId('threads-surface-changes')).toContainText('Changes');
   await shot(page, 'both-panels-1280');
 });

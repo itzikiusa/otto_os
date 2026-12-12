@@ -312,12 +312,18 @@ Choose the side surface by what it owns. The shared components live in
   because of a filter keeps its pane and says "No proof packs match."
 - **Nothing selected** (after a delete, say): an `EmptyState` or a small summary
   of the collection. Never a bare "Select an item" line.
-- **Width is the user's, inside one range.** `LIST_PANE` = 280 · 220–420 for
-  every list pane (a pane may start elsewhere inside it: Settings 240); one
-  wider preset for rich rows (`wide`: pull requests, 420 · 280–720); Detail
-  pane 380 · 300–560. No fixed-width side panes. Widths and the hidden state
-  persist as `otto.pane.<module>.<pane>.{w,hidden}`; a page's old keys are
-  read once (`legacy`).
+- **Size panes to their work area.** A list starts at 280 px and allows
+  220–420 px. Rich rows such as pull requests use 420 px and allow 280–720 px.
+  A Detail pane starts at 380 px, needs at least 300 px and can expand until
+  the main content reaches its minimum (normally 480 px, 600 px in Threads).
+  Account for sibling panes and dividers. A pane that no longer fits opens
+  as a sheet. The workspace Side panel measures the primary row after the
+  navigator and any second document take their space.
+- **Resize from the visible edge.** Mouse, touch, keyboard and accessibility
+  values use the displayed width. Manual resizing leaves Widen mode. A
+  temporary clamp preserves the preferred width when the window grows again.
+  Store widths and visibility in `otto.pane.<module>.<pane>.{w,hidden}`.
+  Read old keys once with `legacy`.
 
 ### 4.2 Workbench/editor
 

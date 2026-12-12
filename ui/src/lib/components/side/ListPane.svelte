@@ -63,7 +63,8 @@
   const label = $derived(name ?? ld?.name ?? '');
   const canHide = $derived(!!ld?.canHide);
   // A phone showing the list as the page: PageHeader draws this header.
-  $effect(() => ld?.setHeader({ name: label, count, primary, menu, views }));
+  const shownCount = $derived(loading || error ? null : count);
+  $effect(() => ld?.setHeader({ name: label, count: shownCount, primary, menu, views }));
 
   function openMenu(e: MouseEvent): void {
     const items: MenuItem[] = [];
@@ -100,7 +101,7 @@
         <div class="sph-views">{@render views()}</div>
       {:else}
         <h2 class="sph-title">{label}</h2>
-        {#if count !== null}<span class="sph-count" aria-label="{count} items">{count}</span>{/if}
+        {#if shownCount !== null}<span class="sph-count" aria-label="{shownCount} items">{shownCount}</span>{/if}
         <span class="sph-grow"></span>
       {/if}
       {#if secondary}

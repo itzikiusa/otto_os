@@ -43,7 +43,7 @@
   import { router } from '../lib/router.svelte';
   import { navPending } from '../lib/navPending.svelte';
   import { startSnip } from '../lib/snip';
-  import { ui, isTauri } from '../lib/stores/ui.svelte';
+  import { ui, isTauri, RIGHT_MIN, RIGHT_MAX } from '../lib/stores/ui.svelte';
   import { SIDE_PANEL } from '../lib/rightTabs';
   import { rightPanel } from '../lib/stores/rightPanel.svelte';
   import { startWindowDrag, windowDrag } from '../lib/windowDrag';
@@ -67,7 +67,7 @@
   import SplitDivider from './SplitDivider.svelte';
   import { sidePane } from '../lib/stores/sidePane.svelte'; import { ideWindowTitle } from '../modules/ide/store/ideWindowTitle.svelte';
   import { startGuest, postToHost } from '../lib/embedGuest';
-  import { embeddedKeyTarget, paneKey, routeOf, clampShare } from '../lib/sidePane';
+  import { embeddedKeyTarget, paneKey, routeOf, clampShare, PANE_MIN_PX } from '../lib/sidePane';
   import { nativePane } from '../lib/nativePane';
   import { paneWindowAction, showPaneDisplays } from '../lib/nativePaneMenu';
   import { ctxMenu } from '../lib/contextmenu.svelte'; import { copyText } from '../lib/clipboard';
@@ -810,6 +810,11 @@
 
   // The split container's width: the pane only shows while two panes fit.
   let splitWidth = $state(0);
+  // The navigator and a second document both take space before the inspector.
+  let primaryWidth = $state(0);
+  const hasSide = $derived(!!sideMeta && (sidePane.showing || sidePane.retained));
+  const panelOverlay = $derived(compactShell || (primaryWidth > 0 && primaryWidth < PANE_MIN_PX + RIGHT_MIN));
+  const panelMax = $derived(Math.max(RIGHT_MIN, Math.min(RIGHT_MAX, primaryWidth - PANE_MIN_PX, hasSide ? Math.floor(primaryWidth * 0.6) : RIGHT_MAX)));
   $effect(() => {
     sidePane.width = splitWidth;
   });
@@ -1060,15 +1065,15 @@
     {#if showRightPanel}
       <button
         class="mtop-btn"
-        class:active={ui.rightOpenNow}
+        class:active={ui.sidePanelOpen}
         onclick={() => ui.toggleRight()}
-        title={ui.rightOpenNow ? `Hide ${SIDE_PANEL} (⌘J)` : `Show ${SIDE_PANEL} (⌘J)`}
+        title={ui.sidePanelOpen ? `Hide ${SIDE_PANEL} (⌘J)` : `Show ${SIDE_PANEL} (⌘J)`}
         aria-label={SIDE_PANEL}
-        aria-expanded={ui.rightOpenNow}
-        aria-keyshortcuts="Meta+J"
-        data-testid="open-side-panel"
+        aria-expanded={ui.sidePanelOpen}
+        aria-controls={ui.pagePanel?.id ?? 'side-panel-content'}
+        aria-keyshortcuts="Meta+J" data-testid="open-side-panel"
       >
-        <Icon name="panel" size={20} />
+        <Icon name={ui.sidePanelOpen ? 'panelOpen' : 'panel'} size={20} />
       </button>
     {/if}
   </header>
@@ -1103,13 +1108,12 @@
          Swap flips their places with CSS order only, so neither reloads. -->
     <div
       class="split"
-      class:has-side={!!sideMeta && (sidePane.showing || sidePane.retained)}
       class:swapped={sidePane.showing && sidePane.placement === 'leading'}
       bind:clientWidth={splitWidth}
       style:--side-share={sideShare}
     >
       <div class="primary-pane">
-        <div class="primary-row">
+        <div class="primary-row" bind:clientWidth={primaryWidth}>
           <div class="center" class:mcenter={compactShell} data-shell-center>
             {@render centerContent()}
             {#if !isPopout && !isEmbedded && viewport.isDesktop}
@@ -1124,8 +1128,10 @@
                closed so page content extends cleanly to the right edge. -->
           {#if showRightPanel}
             {@const RightPanel = loadedRightPanel()}
-            <Drawer bind:open={() => ui.rightOpenNow, (open) => ui.setRight(open, ui.rightTabNow)} inline={!compactShell} bare={!!RightPanel} side="right" label={SIDE_PANEL} width={viewport.isPhone ? '100vw' : 'min(92vw, 380px)'}>
-              {#if RightPanel}<RightPanel forceOpen={compactShell} />{:else if ui.rightOpenNow}<div class="rp-loading"><Skeleton rows={4} height={28} label="the {SIDE_PANEL}" /></div>{/if}
+            <Drawer bind:open={() => ui.rightOpenNow, (open) => ui.setRight(open, ui.rightTabNow)} inline={!panelOverlay} bare={!!RightPanel} side="right" label={SIDE_PANEL} width={viewport.isPhone ? '100vw' : 'min(92vw, 380px)'}>
+              {#if RightPanel}<RightPanel forceOpen={panelOverlay} maxWidth={panelMax} />{:else if ui.rightOpenNow}
+                <div class="rp-loading" style:inline-size={panelOverlay ? undefined : `${Math.min(ui.rightWidth, panelMax)}px`}><Skeleton rows={4} height={28} label="the {SIDE_PANEL}" /></div>
+              {/if}
             </Drawer>
           {/if}
         </div>
@@ -1288,12 +1294,6 @@
     min-width: 0;
     min-height: 0;
     display: flex;
-  }
-  /* A widened right panel never pushes the Agents pane out of its half.
-     A class, not `.split:has(.side-pane)`: WebKit re-checks a descendant
-     `:has()` on every mutation under `.split` — i.e. every page (r3-03-23). */
-  .split.has-side .primary-row :global(.rpanel) {
-    max-width: 60%;
   }
   /* Swap: the side pane moves to the leading edge — CSS order only, so
      neither document reloads. */

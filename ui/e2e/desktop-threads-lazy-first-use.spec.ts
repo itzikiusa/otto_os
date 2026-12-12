@@ -31,7 +31,7 @@ test('phone, 4× throttle: first model picker and first review note', async ({ b
   await page.keyboard.press('Escape');
   out.modelPickerAgainMs = await tapToVisible(page, () => model.tap(), '[data-testid^="model-picker-provider-"]');
   await page.keyboard.press('Escape');
-  await page.getByTestId('threads-toggle-inspector').tap();
+  await page.getByTestId('open-side-panel').tap();
   const changesTab = page.getByTestId('threads-tab-changes');
   if (await changesTab.isVisible()) await changesTab.tap();
   const line = page.getByTestId('inspector-changes-tab').getByRole('button', { name: 'Note on src/a.ts new line 9', exact: true });

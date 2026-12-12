@@ -626,8 +626,17 @@ result, as it does for any tool. Threads only (T3 Code #15907, #30257).
   setup**; the message is never lost. It runs before any provider starts, so
   it is the same for every agent.
 
-**The right panel** (`ThreadInspector`; the launcher's letters open each
-section):
+**The right panel** opens with the Side panel button or ⌘J. A filled right
+edge on the button means the panel is open. Follow a file link, close the
+panel and use the same button or shortcut to return to the file. The folder
+appears beside Files and the selected tab shows the filename. Use the folder
+button to browse nearby files.
+
+For the workspace tools shared with other pages, choose **⋯ → View → Workspace
+tools**. The Side panel button now controls those tools. Choose **⋯ → View →
+Thread panel** or follow another file link to switch back.
+
+When the thread panel has no tabs, press the letter beside a section to open it.
 
 - **Background tasks** (structured threads, hidden when there are none):
   the thread's commands and timers — running first with their elapsed

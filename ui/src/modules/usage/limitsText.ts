@@ -84,7 +84,7 @@ export function limitReachedShown(a: Pick<AccountLimits, 'limit_reached' | 'wind
 
 /** The percent line for one window. */
 export function windowText(w: WindowLimit, stale: boolean, takenAt: string | null, now: number): string {
-  if (windowReset(w, now)) return 'Reset since the last reading — no newer numbers yet';
+  if (windowReset(w, now)) return 'Reset since the last reading';
   if (w.left_percent === null) return 'Allowance not reported';
   const line = percentLine(w, stale, takenAt, now);
   return w.active === false ? `${line} · not in effect now` : line;

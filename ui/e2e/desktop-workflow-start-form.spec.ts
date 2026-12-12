@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { expectFullyInViewport } from './helpers';
 import { agentStep, chain, createWorkflow, settled, startRun, waitRun, wfApi, type WfApi } from './workflowsFixture';
-import { openRun } from './workflowsUi';
+import { openRun, openStartForm } from './workflowsUi';
 
 // The start form (ux.md §7, §16): fields from the Start step's `inputs`,
 // required validation, Run again pre-fills, the JSON escape round-trips, the
@@ -32,6 +32,30 @@ function withInputs() {
   g.nodes[0].params = { inputs };
   return g;
 }
+
+test('Run → A goal opens one editable goal and returns to the workflow picker on cancel', async ({ page }) => {
+  const id = await createWorkflow(api, 'E2E Goal handoff', withInputs());
+  const errors: string[] = [];
+  page.on('pageerror', e => errors.push(e.message));
+  const writes: string[] = [];
+  page.on('request', req => {
+    if (req.method() === 'POST' && /\/(goals|run)$/.test(new URL(req.url()).pathname)) writes.push(req.url());
+  });
+  await page.goto('/#/workflows');
+  const start = await openStartForm(page);
+  await start.getByTestId('wf-start-workflow').selectOption({ label: 'A goal…' });
+  await expect(page.getByTestId('wf-goal-form')).toBeVisible();
+  await expect(start).toHaveCount(0);
+  await expect(page.getByRole('dialog')).toHaveCount(1);
+  await expect(page.getByTestId('wf-goal-field-goal')).toBeEditable();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(page.getByTestId('wf-goal-form')).toHaveCount(0);
+  await openStartForm(page);
+  await start.getByTestId('wf-start-workflow').selectOption(id);
+  await expect(start.getByTestId('wf-start-field-pr')).toBeVisible();
+  expect(writes).toEqual([]);
+  expect(errors).toEqual([]);
+});
 
 test('fields come from inputs; a required one holds Run; JSON round-trips; Run opens the run', async ({ page }) => {
   const wf = await createWorkflow(api, 'E2E Start form', withInputs());

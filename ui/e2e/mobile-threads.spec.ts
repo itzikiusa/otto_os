@@ -126,7 +126,7 @@ test('a thread deep link from another workspace opens the thread at phone width'
   await expectFullyInViewport(page, sidebar, 'threads list page');
   await sidebar.getByTestId(`thread-row-${threadId}`).locator('.tr-main').click();
   await expect(sidebar).toBeHidden();
-  await page.getByTestId('threads-toggle-inspector').click();
+  await page.getByTestId('open-side-panel').click();
   await expectNoHorizontalOverflow(page);
   await page.getByRole('button', { name: 'Close Thread details', exact: true }).click();
   await expect(thread).toBeVisible();
@@ -445,7 +445,9 @@ test('a 60-turn conversation opens via tail_turns=12&compact=true on phone, lazi
   // server fail on main as well.
   await page.goto('/#/threads');
   await expect(page.getByTestId('threads-page')).toBeVisible({ timeout: 30_000 });
-  await page.evaluate(() => import(/* @vite-ignore */ '/src/modules/threads/runtime/RuntimeThread.svelte'));
+  if (process.env.OTTO_E2E_PREVIEW !== '1') {
+    await page.evaluate(() => import(/* @vite-ignore */ '/src/modules/threads/runtime/RuntimeThread.svelte'));
+  }
   const t0 = Date.now();
   await page.goto(`/#/threads/${threadId}`);
   const thread = page.getByTestId(`runtime-thread-${threadId}`);
@@ -468,14 +470,27 @@ test('a 60-turn conversation opens via tail_turns=12&compact=true on phone, lazi
   // Scroll into the top 240px auto-load threshold and capture `'Question number 49'`'s exact Y synchronously
   // right as `scrollTop = 40` is applied (before the async `before_turn_ordinal=49` fetch resolves), then verify
   // prepending turns 37..48 anchors the visible message within <= 4px with zero jump!
-  const beforeTop49 = await thread.locator('.rt-scroll').evaluate((el) => {
+  const prependTrace = await thread.locator('.rt-scroll').evaluateHandle((el) => {
     el.scrollTop = 40;
-    const q49 = Array.from(el.querySelectorAll('*')).find(
+    const q49 = Array.from(el.querySelectorAll('[data-rt-msg="u-49"] *')).find(
       (n) => n.childElementCount === 0 && n.textContent?.trim() === 'Question number 49',
     );
-    return q49 ? q49.getBoundingClientRect().top : NaN;
+    if (!q49) throw new Error('Question 49 was not mounted before loading earlier turns');
+    const tops: number[] = [];
+    let frame: number;
+    const sample = () => {
+      tops.push(q49.getBoundingClientRect().top);
+      frame = requestAnimationFrame(sample);
+    };
+    sample();
+    return async () => {
+      // Include layout of the newly visible rows after their estimates are replaced.
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+      cancelAnimationFrame(frame);
+      return tops;
+    };
   });
-  expect(Number.isFinite(beforeTop49)).toBe(true);
   await expect(thread.getByText('Answer for turn 45:', { exact: false })).toBeAttached({ timeout: 5_000 });
   expect(
     requestedUrls.some((u) => u.includes('before_turn_ordinal=49&limit_turns=12&max_lines=10000&compact=true')),
@@ -484,8 +499,10 @@ test('a 60-turn conversation opens via tail_turns=12&compact=true on phone, lazi
   await expect(loadOlderBtn).toContainText('Load earlier (36 turns)');
   const scrolledDelta = await thread.locator('.rt-scroll').evaluate((el) => el.scrollTop);
   expect(scrolledDelta, 'scrollTop anchored downward when prepending 12 older turns').toBeGreaterThan(240);
-  const afterTop49 = await thread.getByText('Question number 49', { exact: true }).evaluate((el) => el.getBoundingClientRect().top);
-  expect(Math.abs(afterTop49 - beforeTop49), 'visible message anchor Y preserved within 4px across loadOlder prepend').toBeLessThanOrEqual(4);
+  const tops = await prependTrace.evaluate(finish => finish());
+  tops.push(await thread.getByText('Question number 49', { exact: true }).evaluate(el => el.getBoundingClientRect().top));
+  const maxShift = Math.max(...tops.map(y => Math.abs(y - tops[0])));
+  expect(maxShift, 'Question 49 screen Y per frame during prepend: ' + tops.join(', ')).toBeLessThanOrEqual(4);
 
   // Optimistic send: even when POST /prompt takes 700ms over cellular, composer clears and bubble renders immediately!
   await page.route(`**/api/v1/runtime-sessions/${threadId}/prompt`, async (route) => {

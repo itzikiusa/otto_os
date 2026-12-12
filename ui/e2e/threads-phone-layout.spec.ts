@@ -154,7 +154,7 @@ test('phone: with the keyboard up the composer is on screen and the conversation
   await expect(page.locator('.mtopbar')).toHaveCount(0);
   const header = page.locator('[data-testid="threads-page"] > .page-header-bar');
   await expect(header).toHaveCount(1);
-  await expect(page.getByTestId('threads-toggle-inspector')).toHaveCount(1);
+  await expect(page.getByTestId('open-side-panel')).toHaveCount(1);
   await expectFullyInViewport(page, header.getByRole('button', { name: 'Back to Threads' }), 'back to the list');
   await expectFullyInViewport(page, header.getByRole('button', { name: 'Side panel', exact: true }), 'Side panel button');
   const closed = await timelineLines(thread);
@@ -272,11 +272,11 @@ test('iPad: the thread list is a column beside the conversation; Otto shows its 
   expect(tb.width, 'the conversation keeps a usable width').toBeGreaterThanOrEqual(480);
   // ONE header row on a tablet too: Threads' header, the Side panel last.
   await expect(page.locator('.mtopbar')).toHaveCount(0);
-  // (an iPad on its side is the desktop shell: the Side panel's own rail strip)
-  if (info.project.name === 'ipad-portrait') await expect(page.locator('[data-testid="threads-page"] > .page-header-bar').getByRole('button', { name: 'Side panel', exact: true })).toBeVisible();
-  else await expect(page.locator('.rstrip')).toBeVisible();
+  const toggle = page.locator('[data-testid="threads-page"] > .page-header-bar').getByRole('button', { name: 'Side panel', exact: true });
+  await expect(toggle).toBeVisible();
+  expect(await onTop(toggle)).toBe(true);
   if (info.project.name === 'ipad-portrait') await expect(page.locator('.msidebar.mfolded .rail')).toBeVisible();
-  await expect(page.getByTestId('threads-toggle-inspector')).toHaveCount(1);
+  await expect(page.getByTestId('open-side-panel')).toHaveCount(1);
   await expectNoHorizontalOverflow(page);
   await shot(page, 'side-by-side', ['light', 'dark']);
   // Other pages keep the same Rail: no page folds it for the person.
@@ -284,4 +284,35 @@ test('iPad: the thread list is a column beside the conversation; Otto shows its 
     await page.goto('/#/home');
     await expect(page.locator('.msidebar.mfolded')).toBeVisible({ timeout: 15_000 });
   }
+});
+
+test('a long approval folder can be read on touch without covering a decision', async ({ page }) => {
+  const folder = '/Users/developer/Library/Application Support/Projects/ביקורת/isolated-project';
+  await page.addInitScript(() => {
+    localStorage.setItem('otto_mock', '1');
+    localStorage.setItem('otto_workspace', 'wsp_otto');
+  });
+  await page.goto('/');
+  await page.waitForFunction(() => '__mockRuntime' in window);
+  await page.evaluate(cwd => {
+    const mock = (window as unknown as { __mockRuntime: {
+      seed: (row: Record<string, unknown>) => string;
+      approval: (id: string, command: string) => void;
+    } }).__mockRuntime;
+    const id = mock.seed({ id: 'rt_folder', provider: 'codex', cwd, title: 'Approval' });
+    mock.approval(id, 'npm run test');
+    location.hash = '#/threads/' + id;
+  }, folder);
+  const dock = page.getByTestId('runtime-attention');
+  const path = dock.getByTestId('approval-folder');
+  await expect(path).toHaveText('…/isolated-project');
+  await path.tap();
+  await expect(path).toHaveAttribute('aria-expanded', 'true');
+  const full = dock.getByTestId('approval-full-folder');
+  await expect(full).toHaveText(folder);
+  expect(await full.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  expect(await onTop(dock.getByTestId('runtime-dock-accept'))).toBe(true);
+  await path.tap();
+  await expect(full).toBeHidden();
+  await expectNoHorizontalOverflow(page);
 });

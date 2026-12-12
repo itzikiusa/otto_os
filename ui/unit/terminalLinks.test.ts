@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scanTerminalLinks, oscTerminalLink, terminalLinksForRow } from '../src/lib/components/terminalLinks.ts';
+import { scanTerminalLinks, oscTerminalLink, terminalLinksForRow, terminalLinkAt } from '../src/lib/components/terminalLinks.ts';
 import { joinRoot, candidatePaths } from '../src/lib/pathLinks/resolve.ts';
 
 test('relative paths, source basenames and locations from actual CLI output', () => {
@@ -38,19 +38,69 @@ test('OSC8 dispatch permits only HTTP(S) and local file targets', () => {
   assert.equal(oscTerminalLink('ui/src/App.svelte', true)?.path, 'ui/src/App.svelte');
 });
 
-function buffer(rows: { text: string; wrapped?: boolean; color?: number; bold?: boolean }[], cols: number) {
+function buffer(rows: { text: string; wrapped?: boolean; color?: number; unstyledPrefix?: number; bold?: boolean }[], cols: number) {
   return { length: rows.length, getLine(index: number) {
     const row = rows[index]; if (!row) return undefined;
     const cells: { getChars(): string; getWidth(): number; getFgColorMode?(): number; getFgColor?(): number; isBold?(): number }[] = [];
     for (const char of row.text) {
       const width = char === '界' || char === '😀' ? 2 : 1;
-      cells.push({ getChars: () => char, getWidth: () => width, getFgColorMode: () => row.color ? 1 : 0, getFgColor: () => row.color ?? 0, isBold: () => row.bold ? 1 : 0 });
+      const color = cells.length < (row.unstyledPrefix ?? 0) ? 0 : row.color;
+      cells.push({ getChars: () => char, getWidth: () => width, getFgColorMode: () => color ? 1 : 0, getFgColor: () => color ?? 0, isBold: () => row.bold ? 1 : 0 });
       if (width === 2) cells.push({ getChars: () => '', getWidth: () => 0 });
     }
     while (cells.length < cols) cells.push({ getChars: () => '', getWidth: () => 1 });
     return { isWrapped: row.wrapped ?? false, length: cols, getCell: (x: number) => cells[x] };
   }};
 }
+
+test('colored absolute report links keep the leading slash after plain indentation, including soft wraps', () => {
+  const path = '/Users/developer/.claude/projects/-Users-developer-claude-ade/batch-20261210/reports/bench-final-0716.md';
+  const text = `  ${path}.`;
+  for (const cols of [128, 64]) {
+    const rows = [
+      { text: text.slice(0, cols), color: 6, unstyledPrefix: 2 },
+      ...(text.length > cols ? [{ text: text.slice(cols), color: 6, wrapped: true }] : []),
+    ];
+    const b = buffer(rows, cols);
+    const end = 2 + path.length - (rows.length - 1) * cols;
+    for (let y = 1; y <= rows.length; y++) {
+      const hits = terminalLinksForRow(b, y, true);
+      assert.deepEqual(hits.map(h => h.path), [path]);
+      assert.deepEqual(hits[0].range, { start: { x: 3, y: 1 }, end: { x: end, y: rows.length } });
+    }
+    assert.equal(terminalLinkAt(b, 2, 1, true), undefined);
+    assert.equal(terminalLinkAt(b, 3, 1, true)?.path, path);
+    assert.equal(terminalLinkAt(b, end, rows.length, true)?.path, path);
+    assert.equal(terminalLinkAt(b, end + 1, rows.length, true), undefined);
+  }
+});
+
+test('changing color at a directory or basename never changes the destination', () => {
+  for (const path of ['/Users/developer/notes.md', 'src/lib/view.ts', 'https://example.org/path/file.md']) {
+    for (let split = 1; split < path.length; split++) {
+      const b = buffer([{ text: path, color: 6, unstyledPrefix: split }], 80);
+      const hits = terminalLinksForRow(b, 1, true);
+      assert.deepEqual(hits.map(h => h.text), [path], path + ' style change at ' + split);
+    }
+  }
+});
+
+test('after terminal reflow the same link has new hit cells even with cached text', () => {
+  const path = '/tmp/project/report.md';
+  const b = buffer([{ text: path }], 40);
+  assert.equal(terminalLinkAt(b, path.length, 1, true)?.path, path);
+  Object.assign(b, buffer([{ text: path.slice(0, 14) }, { text: path.slice(14), wrapped: true }], 14));
+  assert.deepEqual(terminalLinkAt(b, 1, 1, true)?.range.end, { x: path.length - 14, y: 2 });
+  assert.equal(terminalLinkAt(b, 1, 2, true)?.path, path);
+  Object.assign(b, buffer([{ text: path }], 40));
+  assert.deepEqual(terminalLinkAt(b, 1, 1, true)?.range.end, { x: path.length, y: 1 });
+});
+
+test('a color change after an opening quote keeps the root of a spaced path', () => {
+  const path = '/Users/developer/Application Support/report.md';
+  const b = buffer([{ text: `See "${path}"`, color: 6, unstyledPrefix: 5 }], 80);
+  assert.equal(terminalLinkAt(b, 6, 1, true)?.path, path);
+});
 
 test('wrapped logical paths map inclusive ranges across terminal rows', () => {
   const b = buffer([{ text: 'Read ui/src/' }, { text: 'App.ts:12', wrapped: true }], 12);

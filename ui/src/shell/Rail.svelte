@@ -419,6 +419,7 @@
     overflow-y: auto;
     scrollbar-width: none;
     padding-block: 4px;
+    scroll-padding-block: 14px 16px;
   }
   .rail-modules::-webkit-scrollbar { display: none; }
   .rail-modules.fade-top { mask-image: linear-gradient(to bottom, transparent, var(--bg) 14px); }

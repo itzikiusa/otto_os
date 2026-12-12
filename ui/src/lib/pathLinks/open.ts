@@ -54,8 +54,13 @@ export type PathLinkRef = {
 /** How the host shows a resolved FILE (the chat's in-place preview); the
  *  default is the side panel's Files viewer. */
 export interface PathLinkOpts {
+  openFileLabel?: string;
   openFile?: (path: string, line?: number, col?: number) => void;
 }
+
+// A paired editor can override where the conversation opens a file. Capture
+// its owner at activation, before the asynchronous path lookup starts.
+export const PATH_LINK_OPTS_CTX = Symbol('pathLinkOptions');
 
 /** `/fs/stat` as a resolver answer: `exists: false` or 404/400 = missing;
  *  403 (a folder only a session route may read), 409/502 (busy) or offline = no answer. */
@@ -303,7 +308,7 @@ export function pathLinkMenuItems(res: PathResolution, opts: PathLinkOpts, finde
   }
   const items: MenuItem[] = res.dir
     ? [{ label: 'Open in side panel', icon: 'folder', action: () => openFile.openDir(res.path) }]
-    : [{ label: opts.openFile ? 'Preview' : 'Open in side panel', icon: opts.openFile ? 'eye' : 'file', action: () => openResolved(res, opts) }];
+    : [{ label: opts.openFile ? opts.openFileLabel ?? 'Preview' : 'Open in side panel', icon: opts.openFile ? 'eye' : 'file', action: () => openResolved(res, opts) }];
   if (!res.dir && opts.openFile) items.push({ label: 'Reveal in side panel', icon: 'folder', action: () => openFile.open(res.path, res.line, res.col) });
   if (finder) items.push({ label: 'Show in Finder', icon: 'external', action: () => void revealInFinder(res.path) });
   items.push({ separator: true }, copy);

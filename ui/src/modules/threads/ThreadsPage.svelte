@@ -414,7 +414,6 @@
       else await ws.renameSession(id, next.trim());
     } catch (e) { toastError('Couldn’t rename thread', e); }
   }
-  const rightOpen = $derived(threads.inspectorVisible);
   const contextCwd = $derived(
     focused?.cwd ?? (showWelcomeStage ? threads.stageCwd : null) ?? ws.current?.root_path ?? null,
   );
@@ -478,8 +477,10 @@
       },
     );
     if (!compact && !pageNav.show && !isThreadActionPinned('new-thread')) items.push({ label: 'New thread', icon: 'plus', action: () => threads.startNewThread({ workspaceId: ws.currentId }) });
-    if (!isThreadActionPinned('inspector')) items.push({ label: 'Thread details', icon: 'info', checked: rightOpen, action: toggleRightBar });
     const view = items.find((item) => item.label === 'View')?.children ?? items;
+    view.push(ui.pagePanel
+      ? { label: 'Workspace tools', icon: 'panel', action: () => ui.openRight(ui.rightTabNow) }
+      : { label: 'Thread panel', icon: 'panel', action: () => threads.setInspectorOpen(true) });
     view.push({ separator: true }, { label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(menuBtn, customizeViewItems(threadView), { align: 'end' }) });
     return items;
   }
@@ -523,10 +524,6 @@
     listSettled && liveThreadIds.length === 0 && ws.archivedLoaded && Object.keys(runtimeThreads.byId).length === 0 && !ws.archivedSessions.some((s) => isThreadSession(s) || s.meta?.source === 'thread_flow'),
   );
 
-  function toggleRightBar(): void {
-    threads.toggleInspector();
-  }
-
   function pickLayout(mode: ThreadsLayoutMode): void {
     threads.setLayout(mode, liveThreadIds);
   }
@@ -559,21 +556,6 @@
     {#snippet actions()}
       {#if viewport.isDesktop && pageNav.show && isThreadActionPinned('new-thread')}
         <button type="button" class="btn primary sm" onclick={() => threads.startNewThread({ workspaceId: ws.currentId })}><Icon name="plus" size={14} />New thread</button>
-      {/if}
-      {#if isThreadActionPinned('inspector')}
-      <button
-        type="button"
-        class="icon-btn"
-        class:th-btn-on={rightOpen}
-        aria-pressed={rightOpen}
-        aria-label="Thread details"
-        title={rightOpen ? 'Hide thread details (⌥⌘B)' : 'Show thread details: files, changes, pull request, side chat (⌥⌘B)'}
-        data-icon="info" data-keep
-        data-testid="threads-toggle-inspector"
-        onclick={toggleRightBar}
-      >
-        <Icon name="info" size={14} />
-      </button>
       {/if}
     {/snippet}
   </PageHeader>
@@ -657,9 +639,6 @@
     height: 100%;
     min-width: 0;
     min-height: 0;
-  }
-  .th-btn-on {
-    background: var(--sel-fill);
   }
   .th-crumbs {
     display: flex;

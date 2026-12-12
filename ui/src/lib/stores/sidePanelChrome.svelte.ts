@@ -7,6 +7,8 @@ export type SidePanelAttention = { tone: 'error' | 'working' | 'warn' | 'subtle'
 class SidePanelChrome {
   /** Page headers currently hosting the toggle; the status bar keeps its own only while none does. */
   headerToggles = $state(0);
+  /** The inline panel hosts the same toggle at the outer edge once mounted. */
+  docked = $state(false);
   /** The tabs' live badges, registered by the shell (shell/sidePanelBadges). */
   badges = $state.raw<{ readonly attention: SidePanelAttention | null } | null>(null);
   claimHeaderToggle(): () => void {

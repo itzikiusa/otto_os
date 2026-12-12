@@ -284,32 +284,6 @@ function mappedRow(buffer: Buffer, y: number, keepPadding = false): MappedRow {
   return result;
 }
 
-/** Replace any `/` that sits on a cell-style boundary (e.g. styled inline code
- *  `Icon.svelte` + unstyled `/` + styled `VirtualList`) with `\x00` so the
- *  scanner splits tokens cleanly while preserving 1:1 character offsets. */
-function applyStyleBoundaries(text: string, styles: number[]): string {
-  let out = '';
-  let changed = false;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === '/' && i > 0 && i + 1 < text.length) {
-      // Never split URL scheme slashes (`://`).
-      const isUrlSlash =
-        (text[i - 1] === ':' && text[i + 1] === '/') ||
-        (i >= 2 && text[i - 2] === ':' && text[i - 1] === '/');
-      if (!isUrlSlash && (styles[i - 1] !== styles[i] || styles[i] !== styles[i + 1])) {
-        if (!changed) {
-          out = text.slice(0, i);
-          changed = true;
-        }
-        out += '\x00';
-        continue;
-      }
-    }
-    if (changed) out += text[i];
-  }
-  return changed ? out : text;
-}
-
 interface LogicalRow extends MappedRow {
   endY: number;
 }
@@ -438,24 +412,11 @@ function hardWrappedLinks(buffer: Buffer, row: number): TerminalBufferLink[] {
   );
 }
 
-// Per-buffer row parse cache keyed by logical text + style signature so mouse
-// hovers over the same terminal row avoid re-running all link regexes AND hard-wrap scans.
+// Cache character offsets only. ANSI colors have no bearing on a destination,
+// and a resize can move the same text to different cells in the same buffer.
 const ROW_CACHE_MAX = 128;
-const rowParseCache = new WeakMap<Buffer, Map<string, { sig: string; links: TerminalBufferLink[] }>>();
+const rowParseCache = new WeakMap<Buffer, Map<string, { text: string; links: TerminalLink[] }>>();
 const hardWrapCache = new WeakMap<Buffer, Map<number, { sig: string; links: TerminalBufferLink[] }>>();
-
-function styleSignature(styles: number[]): string {
-  let sig = '';
-  let prev = -999999999;
-  for (let i = 0; i < styles.length; i++) {
-    const s = styles[i];
-    if (s !== prev) {
-      sig += `${i}:${s};`;
-      prev = s;
-    }
-  }
-  return sig;
-}
 
 /** Build a fast raw-text signature of the surrounding physical lines [row-4..row+3]
  *  that `hardWrappedLinks` can inspect, so repeated hovers hit cache cleanly. */
@@ -469,7 +430,7 @@ function hardWrapWindowSig(buffer: Buffer, row: number): string {
       sig += '\x1e';
       continue;
     }
-    sig += line.isWrapped ? 'W:' : 'N:';
+    sig += (line.isWrapped ? 'W' : 'N') + line.length + ':';
     let last = line.length;
     while (last > 0 && !line.getCell(last - 1)?.getChars()) last--;
     for (let x = 0; x < last; x++) {
@@ -509,33 +470,28 @@ export function terminalLinksForRow(buffer: Buffer, row: number, allowFiles: boo
   if (first === null) return [];
   const mapped = mappedLogicalRow(buffer, first);
   if (!mapped) return [];
-  const { text, starts, ends, styles } = mapped;
+  const { text, starts, ends } = mapped;
   const hard = allowFiles ? cachedHardWrappedLinks(buffer, row) : [];
 
-  let bufCache = rowParseCache.get(buffer);
-  const cacheKey = `${row}:${allowFiles ? 1 : 0}`;
-  const sig = `${text}\0${styleSignature(styles)}`;
-  let ordinary: TerminalBufferLink[];
-  const cached = bufCache?.get(cacheKey);
-  if (cached && cached.sig === sig) {
-    ordinary = cached.links;
-  } else {
-    const scanText = applyStyleBoundaries(text, styles);
-    ordinary = scanTerminalLinks(scanText, allowFiles).flatMap((hit) => {
-      const start = starts[hit.start],
-        end = ends[hit.end - 1];
-      return start && end && start.y <= row && end.y >= row ? [{ ...hit, range: { start, end } }] : [];
-    });
-    if (!bufCache) {
-      bufCache = new Map();
-      rowParseCache.set(buffer, bufCache);
-    }
-    bufCache.set(cacheKey, { sig, links: ordinary });
-    if (bufCache.size > ROW_CACHE_MAX) {
-      const oldest = bufCache.keys().next().value;
-      if (oldest !== undefined) bufCache.delete(oldest);
+  let cache = rowParseCache.get(buffer);
+  if (!cache) {
+    cache = new Map();
+    rowParseCache.set(buffer, cache);
+  }
+  const key = `${first}:${allowFiles ? 1 : 0}`;
+  let parsed = cache.get(key);
+  if (parsed?.text !== text) {
+    parsed = { text, links: scanTerminalLinks(text, allowFiles) };
+    cache.set(key, parsed);
+    if (cache.size > ROW_CACHE_MAX) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
     }
   }
+  const ordinary = parsed.links.flatMap((hit) => {
+    const start = starts[hit.start], end = ends[hit.end - 1];
+    return start && end && start.y <= row && end.y >= row ? [{ ...hit, range: { start, end } }] : [];
+  });
 
   return [
     ...hard,

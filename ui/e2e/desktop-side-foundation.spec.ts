@@ -65,7 +65,7 @@ test('Threads list pane: header, Hide under ⋯, Show in the page header, ⌘B; 
   await expect(list).toBeVisible({ timeout: 30_000 });
   await expect(list.locator('.sph-title')).toHaveText('Threads');
   await expect(list.getByTestId('threads-new-btn')).toBeVisible();
-  await expect(page.locator('.rstrip'), 'the Side panel rail is on Threads too').toBeVisible();
+  await expect(page.getByTestId('open-side-panel'), 'the shared Side panel button is on Threads too').toBeVisible();
   await shot(page, 'desktop-threads');
 
   await list.getByRole('button', { name: 'Threads actions' }).click();
@@ -90,14 +90,15 @@ test('Threads list pane: header, Hide under ⋯, Show in the page header, ⌘B; 
   await page.keyboard.press('End');
   expect(await focusedTestid()).not.toBe(top);
 
-  // The thread details: a Detail pane (info glyph), inline at 1440.
-  await page.getByTestId('threads-toggle-inspector').click();
+  // The thread details: a Detail pane (Side panel button), inline at 1440.
+  await page.getByTestId('open-side-panel').click();
   const insp = page.locator('aside[data-testid="threads-inspector"]');
   await expect(insp).toBeVisible({ timeout: 15_000 });
-  await expect(insp.getByRole('button', { name: 'Close Thread details' })).toBeVisible();
+  await expect(insp.getByRole('button', { name: 'Close Thread details' })).toHaveCount(0);
+  await expect(page.getByTestId('open-side-panel')).toHaveAttribute('aria-expanded', 'true');
   await expect(insp.getByTestId('threads-surface-add')).toBeVisible();
   await shot(page, 'desktop-threads-details');
-  await insp.getByRole('button', { name: 'Close Thread details' }).click();
+  await page.getByTestId('open-side-panel').click();
   await expect(insp).toHaveCount(0);
 });
 

@@ -1,12 +1,8 @@
 <script lang="ts">
   import { announce } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
-  // The working-tree "changes" panel: shown in the graph's RIGHT detail pane
-  // when the WIP row is selected. Conflicts / Unstaged / Untracked / Staged
-  // sections (wip/WipSection.svelte: list or folder tree, stage checkboxes,
-  // discard, +/− counts), the selected file's working diff — BESIDE the list
-  // when the pane is wide, below it when narrow — and the commit composer
-  // (wip/WipComposer.svelte). Replaces the old separate "Changes" view.
+  // The working tree, shared by History, Threads and the Git side panel.
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { onDestroy, tick, untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import { api, isAbortError } from '../../lib/api/client';
@@ -792,7 +788,7 @@
   {/if}
 {/snippet}
 
-<div class="wip-panel" bind:this={panelEl}>
+<div class="wip-panel" class:reading={viewport.navDrawer && selectedPath !== null} bind:this={panelEl}>
   <div class="sr-only" role="status" aria-live="polite">{announcement}</div>
   <!-- The Changes badge counts the files and the Included header carries the
        +/− totals; the row holds only what it can do here (never a lone icon). -->
@@ -860,10 +856,7 @@
       {/if}
     </div>
 
-    <!-- Per-file diff: a SIBLING of the list scroller, never its tail (inside
-         the scroller it rendered below every row — off-screen on a big
-         changeset). Narrow: its own region under the list. Wide (container
-         query): the column beside the list and composer. -->
+    <!-- Sibling scroll regions keep the diff reachable on long changesets. -->
     {#if selectedPath !== null}
       {@const path = selectedPath}
       <LazyMount lazy={DiffPane} what="the diff" variant="panel">{#snippet children(Pane)}
@@ -906,11 +899,7 @@
     flex-shrink: 0;
     min-width: 0;
   }
-  .wp-count {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    white-space: nowrap;
-  }
+  .wp-count { font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; }
   .wp-totals {
     display: inline-flex;
     gap: 4px;
@@ -932,8 +921,12 @@
   .wp-close { flex-shrink: 0; }
   .grow { flex: 1; }
 
-  /* ── Layout: narrow = list / diff / composer stacked; wide = the diff in its
-     own column beside the list + composer (container query, not viewport). */
+  /* A phone cannot stack three scroll regions. Keep the files and draft
+     mounted behind the reader, preserving the list position on return. */
+  .reading { position: relative; }
+  .reading:has(:global(.wp-diff)) :is(.wp-head, .wp-scroll, :global(.wp-composer)) { visibility: hidden; }
+  .reading .wp-body.has-diff .wp-scroll { flex: 1; max-height: none; }
+  .reading .wp-body.has-diff :global(.wp-diff) { position: absolute; inset: 0; background: var(--surface); }
   .wp-body {
     flex: 1;
     min-height: 0;
@@ -1061,5 +1054,8 @@
   /* Touch: finger-height conflict rows. */
   @media (pointer: coarse) {
     .wp-crow { height: 36px; }
+    .wp-head { padding-block: 0; }
+    .wp-filter-box { block-size: 36px; }
+    .wp-view-btn, .wp-stage-all { min-block-size: 44px; }
   }
 </style>

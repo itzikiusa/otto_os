@@ -98,9 +98,9 @@ test('thread drafts, attachments and permissions stay with their owner; mobile c
   await alpha.getByTestId('runtime-images').getByRole('button', { name: 'Remove alpha.png' }).click();
   await alpha.getByTestId('runtime-composer').fill('');
 
-  const toggle = page.getByTestId('threads-toggle-inspector');
-  if (await toggle.getAttribute('aria-pressed') !== 'true') await toggle.click();
-  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  const toggle = page.getByTestId('open-side-panel');
+  if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
   for (const width of [1024, 390]) {
     await page.setViewportSize({ width, height: 844 });
     // The page switches to its compact layout (details as a drawer) a frame after the resize.
