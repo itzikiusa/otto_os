@@ -180,24 +180,25 @@ test('commit refusal keeps the draft, a later push refusal clears the locally co
 test('header and composer share a push preview, and push verifies the new HEAD after committing', async ({ page }, info) => {
   test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
   const repo = await seedCardRepo('e2e-card-preview');
-  const heads: string[] = [];
   await stubForge(page);
-  await page.route('**/api/v1/repos/*/push-target', async (route) => {
-    const response = await route.fetch();
-    heads.push((await response.json()).source_sha);
-    await route.fulfill({ response });
+  // Observe the real requests. Intercepting the post-push refresh races
+  // Playwright teardown when the remote already contains the new commit.
+  const target = `/api/v1/repos/${repo.id}/push-target`;
+  let requests = 0;
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === target) requests++;
   });
-  await openPage(page, 'git/' + repo.id);
+  const preview = () => page.waitForResponse((r) => new URL(r.url()).pathname === target);
+  const [initial] = await Promise.all([preview(), openPage(page, 'git/' + repo.id)]);
   await expectWipFirst(page);
-  await expect.poll(() => heads.length).toBeGreaterThan(0);
-  expect(heads).toHaveLength(1);
-  await page.locator('.wc-commit').click();
+  const original = execFileSync('git', ['-C', repo.dir, 'rev-parse', 'HEAD']).toString().trim();
+  expect((await initial.json()).source_sha).toBe(original);
+  expect(requests).toBe(1);
+  const [verified] = await Promise.all([preview(), page.locator('.wc-commit').click()]);
   await expect.poll(() => remoteSubject(repo)).toBe('feat: ship the commit card');
   const head = execFileSync('git', ['-C', repo.dir, 'rev-parse', 'HEAD']).toString().trim();
-  expect(heads.slice(1)).toContain(head);
-  // A successful push refreshes the remote tip in the preview. Drain that
-  // last route.fetch() before Playwright disposes the response context.
-  await page.unrouteAll({ behavior: 'wait' });
+  expect(head).not.toBe(original);
+  expect((await verified.json()).source_sha).toBe(head);
 });
 
 test('the optimistic file count cannot commit or draft against the previous index', async ({ page }, info) => {
