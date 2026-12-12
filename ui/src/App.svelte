@@ -4,7 +4,7 @@
   import Toasts from './lib/components/Toasts.svelte';
   import { toasts } from './lib/toast.svelte';
   import Announcer from './lib/components/Announcer.svelte';
-  import { announce, announceShown } from './lib/announce.svelte';
+  import { announceShown } from './lib/announce.svelte';
   // The tray / bar pages are their own chunks (below); the stores they share
   // with the main window stay in this boot chunk, so moving their UI out
   // shrinks first paint without reshuffling what the shell loads.
@@ -159,25 +159,6 @@
     };
   });
 
-  // The first ~15 s offline is a normal first launch ("starting…"); past that
-  // the daemon is probably not coming up on its own, so say so and point at
-  // the log instead of promising a start forever.
-  const OFFLINE_GIVE_UP_MS = 15_000;
-  let offlineLong = $state(false);
-  $effect(() => {
-    if (auth.phase !== 'offline') {
-      offlineLong = false;
-      return;
-    }
-    // The boot lines below are inserted with their text, which VoiceOver
-    // doesn't read: speak each edge through the announcer instead.
-    announce('Starting the Otto daemon…');
-    const t = setTimeout(() => {
-      offlineLong = true;
-      announce('Otto can’t reach the daemon on 127.0.0.1:7700. Check the daemon log, then retry.', { assertive: true });
-    }, OFFLINE_GIVE_UP_MS);
-    return () => clearTimeout(t);
-  });
   // A failed `/auth/capabilities` read is retried with backoff inside the
   // store; a (re)connected events socket — the daemon answers again, maybe a
   // restarted one — retries at once (error-handling-1-05).
@@ -192,12 +173,7 @@
   // after the boot event asks for the status (which carries the last
   // diagnosis); on a first run with nothing installed it starts the daemon
   // (single-flight in the shell).
-  let daemonMod = $state<typeof DaemonStateMod | null>(null);
-  let daemonModChunk: Promise<typeof DaemonStateMod> | null = null;
-  const loadDaemonState = () =>
-    (daemonModChunk ??= import('./modules/desktop/daemonState').then((m) => ((daemonMod = m), m)));
   let daemonReport = $state<DaemonStateMod.DaemonReport | null>(null);
-  const daemonDetail = $derived(daemonMod ? daemonMod.offlineDetail(daemonReport) : null);
   onMount(() => {
     const syncIdeGuest = () => {
       if (!getToken() && hasIdeCollabInviteHash()) ideCollabGuest = true;
@@ -209,28 +185,16 @@
     }
     let disposed = false;
     let stop: () => void = () => {};
-    const handleDaemonReport = (report: DaemonStateMod.DaemonReport, overwrite: boolean) => {
-      if (overwrite || !daemonReport) daemonReport = report;
+    const handleDaemonReport = (report: DaemonStateMod.DaemonReport) => {
+      daemonReport = report;
       if (report.healthy) {
         if (auth.phase === 'offline' || auth.phase === 'loading') void auth.boot(true, true);
         else if (auth.phase === 'ready') window.dispatchEvent(new Event('otto:daemon-ready'));
       }
     };
-    void loadDaemonState()
+    void import('./modules/desktop/daemonState')
       .then((m) => {
-        if (disposed) return;
-        void m.daemonSupervisor
-          .onState((report) => handleDaemonReport(report, true))
-          .then((fn) => (disposed ? fn() : (stop = fn)))
-          .catch(() => {});
-        void m.daemonSupervisor
-          .status()
-          .then(async (report) => {
-            if (!report || disposed) return;
-            handleDaemonReport(report, false);
-            if (!report.healthy && !report.installed) await m.daemonSupervisor.start();
-          })
-          .catch(() => {});
+        if (!disposed) stop = m.watchDaemon(handleDaemonReport);
       })
       .catch(() => {});
     return () => {
@@ -239,31 +203,6 @@
       stop();
     };
   });
-
-  // Restart replaces a live but wedged daemon (`launchctl kickstart -k`; a
-  // reinstall when the job isn't loaded) — the case quitting and reopening
-  // Otto never fixes. Reinstall is offered after a failed install. Either one
-  // then re-probes at once; the 2 s poll keeps running while offline.
-  let daemonAction = $state<'restart' | 'reinstall' | null>(null);
-  let daemonActionError = $state('');
-  async function runDaemonAction(kind: 'restart' | 'reinstall'): Promise<void> {
-    if (daemonAction) return;
-    daemonAction = kind;
-    daemonActionError = '';
-    try {
-      const m = await loadDaemonState();
-      if (kind === 'restart') await m.daemonSupervisor.restart();
-      else await m.daemonSupervisor.reinstall();
-      // The old diagnosis no longer applies; a new one arrives as an event.
-      daemonReport = null;
-      await auth.boot(true);
-    } catch (e) {
-      const detail = daemonMod ? daemonMod.supervisorErrorText(e) : String(e);
-      daemonActionError = `${kind === 'restart' ? 'Restart' : 'Reinstall'} failed: ${detail}`;
-    } finally {
-      daemonAction = null;
-    }
-  }
 
   // "Retry now" is inert while its own attempt is in flight (the 2 s poll
   // already dedupes inside auth.boot, but the button gave no feedback).
@@ -315,39 +254,24 @@
 {:else if auth.phase === 'offline'}
   <div class="boot">
     <div class="boot-mark">Otto</div>
-    {#if !isTauri}
-      <div class="boot-sub">Can’t reach Otto at <bdi dir="ltr">{daemonOrigin()}</bdi>.</div>
-      <div class="boot-hint">Check the connection to that computer. Otto keeps trying in the background.</div>
-    {:else if offlineLong}
-      <div class="boot-sub">Otto can’t reach the daemon at <bdi dir="ltr">{daemonOrigin()}</bdi>.</div>
-      <div class="boot-hint">
-        Check the daemon log at <span class="mono">~/Library/Logs/Otto/ottod.log.YYYY-MM-DD</span>, then retry. Otto keeps trying in the background.
-      </div>
-    {:else}
-      <div class="boot-sub">
-        Starting the Otto daemon — first launch can take a few seconds…
-      </div>
-    {/if}
-    {#if daemonDetail}
-      <div class="boot-hint mono">{daemonDetail}</div>
-    {/if}
-    {#if daemonActionError}
-      <div class="boot-hint boot-error" use:announceShown={{ text: daemonActionError, assertive: true }}>{daemonActionError}</div>
-    {/if}
-    <div class="boot-actions">
+    {#snippet retryButtons()}
       <button class="btn primary" onclick={retryNow} disabled={retrying}>{retrying ? 'Retrying…' : 'Retry now'}</button>
       <button class="btn" onclick={openRemote}>Connect to another Otto…</button>
-      {#if isTauri}
-        <button class="btn" onclick={() => void runDaemonAction('restart')} disabled={daemonAction !== null}>
-          {daemonAction === 'restart' ? 'Restarting…' : 'Restart daemon'}
-        </button>
-        {#if daemonMod?.installFailed(daemonReport)}
-          <button class="btn" onclick={() => void runDaemonAction('reinstall')} disabled={daemonAction !== null}>
-            {daemonAction === 'reinstall' ? 'Reinstalling…' : 'Reinstall daemon'}
-          </button>
-        {/if}
-      {/if}
-    </div>
+    {/snippet}
+    {#if isTauri}
+      {#await import('./modules/desktop/DaemonRecovery.svelte')}
+        <div class="boot-sub" aria-busy="true">Connecting to the Otto daemon…</div>
+      {:then recovery}
+        <recovery.default bind:daemonReport>{@render retryButtons()}</recovery.default>
+      {:catch}
+        <div class="boot-sub" use:announceShown={{ text: 'Couldn’t load daemon controls.', assertive: true }}>Couldn’t load daemon controls.</div>
+        <div class="boot-actions">{@render retryButtons()}</div>
+      {/await}
+    {:else}
+      <div class="boot-sub" use:announceShown={{ text: `Can’t reach Otto at ${daemonOrigin()}.`, assertive: true }}>Can’t reach Otto at <bdi dir="ltr">{daemonOrigin()}</bdi>.</div>
+      <div class="boot-hint">Check the connection to that computer. Otto keeps trying in the background.</div>
+      <div class="boot-actions">{@render retryButtons()}</div>
+    {/if}
   </div>
 {:else if auth.phase === 'onboarding'}
   {#await onboarding()}{@render chunkWait()}{:then m}<m.default />{:catch}{@render chunkError()}{/await}
@@ -413,9 +337,6 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
     overflow-wrap: anywhere;
-  }
-  .boot-error {
-    color: var(--danger);
   }
   .boot-actions {
     display: flex;

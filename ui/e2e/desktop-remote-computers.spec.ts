@@ -109,6 +109,10 @@ for (const state of ['offline', 'login']) {
     await page.addInitScript(() => localStorage.removeItem('otto_token'));
     await page.route('**/api/v1/meta', r => state === 'offline' ? r.abort() : r.fulfill({ json: { needs_onboarding: false, tools: [], version: 'fixture' } }));
     await page.goto('/#/home');
+    if (state === 'offline') {
+      await expect(page.getByTestId('announcer-assertive')).toContainText('Can’t reach Otto at');
+      await expect(page.getByRole('button', { name: 'Restart daemon' })).toHaveCount(0);
+    }
     const trigger = page.getByRole('button', { name: 'Connect to another Otto…' });
     await trigger.click();
     const dialog = page.getByRole('dialog', { name: 'Connect to another Otto' });
@@ -119,3 +123,36 @@ for (const state of ['offline', 'login']) {
     await expect(trigger).toBeFocused();
   });
 }
+
+test('desktop recovery keeps Retry available and reports failed supervisor actions', async ({ page }) => {
+  // No calls to an installed daemon. Simulate the Tauri IPC bridge and an
+  // unavailable local daemon, including its independent reconnect loop.
+  await page.route('**/api/**', r => r.abort());
+  await page.routeWebSocket(/.*/, socket => socket.close());
+  await page.addInitScript(() => {
+    let id = 0;
+    Object.assign(window, {
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+      __TAURI_INTERNALS__: {
+        metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+        transformCallback() { return ++id; },
+        unregisterCallback() {},
+        convertFileSrc: (p: string) => p,
+        async invoke(command: string) {
+          if (command === 'daemon_status') return { installed: true, healthy: false, detail: 'install failed during setup' };
+          if (command === 'daemon_restart') throw new Error('restart unavailable');
+          if (command === 'daemon_install') throw new Error('install unavailable');
+          return null;
+        },
+      },
+    });
+  });
+  await page.goto('/#/home');
+  await expect(page.getByText('install failed during setup', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Restart daemon' }).click();
+  await expect(page.getByText('Restart failed: restart unavailable', { exact: true }).first()).toBeVisible();
+  await page.getByRole('button', { name: 'Reinstall daemon' }).click();
+  await expect(page.getByText('Reinstall failed: install unavailable', { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Retry now' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Connect to another Otto…' })).toBeVisible();
+});

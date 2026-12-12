@@ -35,6 +35,9 @@ Proposed acceptance targets include a 100 ms p95 for local feedback, a 250 ms p9
 - [ ] Exercise each installed ACP provider through initial dispatch, effort selection, steering, queue fallback, wait, cancellation and reconnection. Check child completion against actual running jobs. Verify Slack bot grants and personal confirmation separately, with a test workspace and no production messages.
 - [ ] Verify remote Otto with a second Mac, TLS sign-in, account separation, disconnect and return. Test SSH file paths against the remote filesystem without interpreting them as local paths.
 
+- [x] Restore the production startup budget with the pinned Node version. Defer desktop recovery controls until the daemon is offline. Test simulated supervisor errors and announce the correct endpoint when a browser loses contact.
+- [x] Update the pinned diagram sanitizer to 3.5.1 after two dependency alerts. Recheck Mermaid previews, streaming diagrams and D2 notes.
+
 ## P1 · Remove recurring friction
 
 - [x] Preserve healthy CI/CD connections and open builds during partial errors. Remove the duplicate phone approval action. Replace misleading counts after failed reads in access groups, MCP and agent channels. Explain desktop-only Updates in a browser.

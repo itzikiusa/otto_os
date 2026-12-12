@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   daemonSupervisor,
+  watchDaemon,
   installFailed,
   offlineDetail,
   supervisorErrorText,
@@ -51,4 +52,35 @@ test('outside the Tauri shell every supervisor call is a no-op', async () => {
   assert.equal(await daemonSupervisor.reinstall(), null);
   const stop = await daemonSupervisor.onState(() => {});
   stop();
+});
+
+test('a delayed bootstrap snapshot cannot replace a healthy event or restart the daemon', async () => {
+  const events: DaemonReport[] = [];
+  let starts = 0;
+  let stops = 0;
+  const healthy = report({ healthy: true });
+  const stop = watchDaemon(r => events.push(r), {
+    async onState(cb) { cb(healthy); return () => { stops++; }; },
+    async status() { return report({ installed: false }); },
+    async start() { starts++; return null; },
+  });
+  await Promise.resolve();
+  assert.deepEqual(events, [healthy]);
+  assert.equal(starts, 0);
+  stop();
+  assert.equal(stops, 1);
+});
+
+test('a closed window ignores late supervisor setup and releases its listener', async () => {
+  let calls = 0;
+  let stops = 0;
+  const stop = watchDaemon(() => calls++, {
+    async onState() { return () => { stops++; }; },
+    async status() { return report({ installed: false }); },
+    async start() { calls++; return null; },
+  });
+  stop();
+  await Promise.resolve();
+  assert.equal(calls, 0);
+  assert.equal(stops, 1);
 });
