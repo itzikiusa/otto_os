@@ -653,6 +653,7 @@
       <RuntimeAttentionDock
         bind:this={dockEl}
         {sessionId}
+        cwd={session?.cwd}
         items={attention}
         requests={p.requests}
         {approvals}

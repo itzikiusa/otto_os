@@ -1,13 +1,7 @@
 <script lang="ts">
   // Global context menu overlay — mount once in App.svelte.
   //
-  // Positioning: a cursor menu (right-click) opens at the pointer; an anchored
-  // menu (ctxMenu.showAt / a button click) opens under its trigger, lined up
-  // with the trigger's start or end edge (mirrored in RTL), flips above only
-  // when it fits there, and is otherwise clamped into the window. The height
-  // cap is measured against window.innerHeight — never vh, which in the
-  // WKWebView resolves to the SCREEN height.
-  //
+  // Clamp anchored, cursor and nested menus inside the visual viewport.
   // Keyboard: focus moves to the first item on open (the search box in a
   // filterable menu); ↑/↓ Home/End move, Enter/Space activate, a letter jumps
   // to the next item starting with it, Esc/Tab close. Focus returns to the
@@ -245,15 +239,24 @@
     const viewport = window.visualViewport;
     viewport?.addEventListener('resize', onResize);
     viewport?.addEventListener('scroll', onResize);
+    // Menu rows and icons can finish loading after the initial placement.
+    const bounds = new ResizeObserver(() => {
+      if (ready && ctxMenu.open) {
+        place();
+        if (openSubIndex >= 0) onMenuScroll();
+      }
+    });
     // Defer one frame so the menu has rendered and can be measured.
     const raf = requestAnimationFrame(async () => {
       place();
+      if (menuEl) bounds.observe(menuEl);
       ready = true;
       await tick();
       if (ctxMenu.filter) searchEl?.focus({ preventScroll: true });
       else focusAt(0, menuEl, true);
     });
     return () => {
+      bounds.disconnect();
       cancelAnimationFrame(raf);
       cancelSubTimers();
       resetTypeAhead();
@@ -706,6 +709,9 @@
   .ctx-menu {
     position: fixed;
     z-index: var(--z-popover);
+    /* A fixed element with auto width shrinks against its last x coordinate.
+       Measure the same intrinsic width before and after the initial clamp. */
+    inline-size: max-content;
     min-inline-size: min(160px, var(--ctx-max-width));
     max-inline-size: min(260px, var(--ctx-max-width));
     /* Raised glass (tokens.css .glass-raised): tint, blur, --glass-border

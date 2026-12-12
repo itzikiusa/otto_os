@@ -158,6 +158,8 @@ test('phone: with the keyboard up the composer is on screen and the conversation
   await expectFullyInViewport(page, header.getByRole('button', { name: 'Back to Threads' }), 'back to the list');
   await expectFullyInViewport(page, header.getByRole('button', { name: 'Side panel', exact: true }), 'Side panel button');
   const closed = await timelineLines(thread);
+  await expect(thread.getByTestId('approval-folder')).toContainText(fixtureDir.split('/').at(-1)!);
+  await expectFullyInViewport(page, thread.getByTestId('runtime-dock-accept'), 'approval with folder');
   console.log(`[T-PHONE] ${info.project.name} keyboard closed: timeline ${Math.round(closed.height)} px`);
   await expectNoHorizontalOverflow(page);
   // The composer's foot is one row even at iPhone SE width (no pile of chips).
@@ -201,6 +203,31 @@ test('phone: with the keyboard up the composer is on screen and the conversation
   await composer.blur();
   await expect(page.locator('html[data-kb="open"]')).toHaveCount(0);
   await expect(page.locator('[data-testid="threads-page"] > .page-header-bar')).toBeVisible();
+});
+
+test('a long approval wraps beside Copy and keeps the decision reachable', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('otto_mock', '1');
+    localStorage.setItem('otto_workspace', 'wsp_otto');
+  });
+  await page.goto('/');
+  await page.waitForFunction(() => '__mockRuntime' in window);
+  await page.evaluate(() => {
+    const mock = (window as unknown as { __mockRuntime: {
+      seed: (row: Record<string, unknown>) => string;
+      approval: (id: string, command: string) => void;
+    } }).__mockRuntime;
+    const id = mock.seed({ id: 'rt_long', provider: 'codex', cwd: '/Users/dev/project', title: 'Approval' });
+    mock.approval(id, 'npm run test -- ' + 'lib/src/additionalComponents/verylongtestmodule/'.repeat(10));
+    location.hash = '#/threads/' + id;
+  });
+  const dock = page.getByTestId('runtime-attention');
+  await expect(dock.getByTestId('approval-folder')).toContainText('/Users/dev/project');
+  const copy = dock.getByRole('button', { name: 'Copy command' });
+  await expectFullyInViewport(page, copy, 'Copy command');
+  expect(await onTop(copy)).toBe(true);
+  expect(await onTop(dock.getByTestId('runtime-dock-accept'))).toBe(true);
+  await expectNoHorizontalOverflow(page);
 });
 
 test('phone: the ⋯ menu is an opaque surface over the conversation', async ({ page }, info) => {

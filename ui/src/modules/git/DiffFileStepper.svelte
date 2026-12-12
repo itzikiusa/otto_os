@@ -105,6 +105,7 @@
     font-size: var(--fs-s);
     cursor: pointer;
   }
+  .dfs-btn { flex: none; }
   .dfs-btn:disabled {
     opacity: var(--disabled-opacity);
     cursor: default;

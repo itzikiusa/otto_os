@@ -67,7 +67,7 @@ export function summarySentences(input: {
   servers: readonly ServerLike[] | null;
   tools: readonly ToolLike[] | null;
   rules: number | null;
-  approvalsOn: boolean;
+  approvalsOn: boolean | null;
   approvals: readonly ApprovalLike[] | null;
   now: number;
 }): Sentence[] {
@@ -94,7 +94,9 @@ export function summarySentences(input: {
       testid: 'mcp-sum-tools',
     });
   }
-  if (rules !== null) {
+  if (rules !== null && input.approvalsOn === null) {
+    out.push({ text: 'Approval policy unavailable.', link: 'Review tools', to: 'mcp/otto', testid: 'mcp-sum-rules' });
+  } else if (rules !== null) {
     out.push({
       text: !input.approvalsOn
         ? 'Default approvals are turned off. Sensitive actions and agent rules can still require confirmation.'

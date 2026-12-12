@@ -252,6 +252,9 @@
     color: var(--text-dim);
     font-size: var(--fs-xs);
   }
+  @media (pointer: coarse) {
+    .ls-compact button, .ls-stale button, .ls-retry { min-block-size: 44px; min-inline-size: 44px; }
+  }
   .ls-stale {
     /* Stays at the top of its scroller while the stale list scrolls under it. */
     position: sticky;

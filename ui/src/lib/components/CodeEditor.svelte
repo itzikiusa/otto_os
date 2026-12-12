@@ -1,23 +1,9 @@
 <script module lang="ts">
   import type * as CmIdeThemeType from './cm-ide-theme';
-  import type * as CmIdeHistType from './cm-ide-history';
-  import type * as CmEditorSmartType from './cm-editor-smart';
   export type { CursorChangeInfo } from './cm-editor-helpers';
 
-  let coreThemeMod: typeof CmIdeThemeType | null = null;
-  let coreHistMod: typeof CmIdeHistType | null = null;
-  let coreSmartMod: typeof CmEditorSmartType | null = null;
-  const coreReadyListeners = new Set<() => void>();
-  export function registerIdeEditorCore(
-    themeMod: typeof CmIdeThemeType,
-    histMod?: typeof CmIdeHistType | null,
-    smartMod?: typeof CmEditorSmartType | null,
-  ): void {
-    coreThemeMod = themeMod;
-    if (histMod) coreHistMod = histMod;
-    if (smartMod) coreSmartMod = smartMod;
-    for (const fn of [...coreReadyListeners]) try { fn(); } catch { /* ignore */ }
-  }
+  export { registerIdeEditorCore } from './cm-ide-loader';
+  let lspLoader: typeof import('./cm-editor-ondemand') | null = null;
 </script>
 
 <script lang="ts">
@@ -33,7 +19,7 @@
   import { indentOnInput, bracketMatching, foldKeymap, defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
   import { oneDark, oneDarkTheme } from '@codemirror/theme-one-dark';
   import { cmLangNow, cmLangPending, loadCmLang } from './cm-langs';
-  import { ensureIdeExtensionsMod, getLoadedIdeMod } from './cm-ide-loader';
+  import { coreHistMod, coreReadyListeners, coreSmartMod, coreThemeMod, ensureIdeExtensionsMod, getLoadedIdeMod } from './cm-ide-loader';
   import type { SqlDialectName } from '../sql-dialects';
   import { createChangeEmitter } from './changeEmitter';
   import type { IdeBreakpoint, IdeCollabPeer, IdeDiagnostic, IdeGutterItem, IdeInlineValue, IdePeerCursor } from '../api/types';
@@ -317,6 +303,7 @@
     if (!rootPath && !connId) return;
     const seq = ++lspAttachSeq;
     const m = await import('./cm-editor-ondemand');
+    lspLoader = m;
     if (view !== editorView || livePath !== filePath || seq !== lspAttachSeq) return;
     const curFolders = projectFolders;
     attachedLspPath = filePath;
@@ -481,7 +468,7 @@
   }
 
   let appliedSecurityKey = '', appliedCoverage: CoverageLines | null = null;
-  function createState(filePath: string, fileContent: string): EditorState {
+  function createState(filePath: string, fileContent: string, initialLsp: Extension = []): EditorState {
     appliedDialect = sqlDialect; appliedReadOnly = readOnly; appliedSecurityKey = securityFindingsKey(securityFindings); appliedCoverage = coverage;
     const hk = readOnly ? null : (historyKey?.(filePath) ?? null), limit = highlightLineLimit, doc = null;
     appliedPlain = limit > 0 && hasLongLineStr(fileContent, limit);
@@ -502,7 +489,7 @@
       wrapCompartment.of(wrapExt((appliedWrap = wrap || Boolean(ideMode && idePrefs?.wordWrap)))),
       placeholderEditorTheme, search({ top: false }),
       themeCompartment.of(themeExt(ui.resolvedScheme, appliedPlain)),
-      lspCompartment.of([]), selectionListener, changeListener, runMarkField,
+      lspCompartment.of(initialLsp), selectionListener, changeListener, runMarkField,
       ...(limit > 0 ? [plainWatcher.extension] : []),
       changeFlushHandlers, submitKeymap,
       ...(findOwner
@@ -602,7 +589,14 @@
     sel = null; skipDestroyPark = false; livePath = filePath; liveSavedContent = savedContent;
 
     const savedPos = gotoLine == null ? (coreSmartMod?.getIdeViewPosition(rootPath, filePath) ?? null) : null;
-    let initialState = createState(filePath, fileContent);
+    const initialLsp = ideMode && lsp && !completionSource && ideMod && lspLoader
+      ? lspLoader.initialCodeEditorLsp(ideMod, { filePath, rootPath, connId, projectFolders, ideMode, language, onLocationJump: handleLspJump, onDiagnostics })
+      : null;
+    if (initialLsp) {
+      attachedLspRoot = initialLsp.root;
+      attachedLspPath = filePath;
+    }
+    let initialState = createState(filePath, fileContent, initialLsp?.extensions);
     if (savedPos) {
       if (pendingScrollTop == null) pendingScrollTop = savedPos.scrollTop;
       initialState = applySavedSelectionIfDefault(initialState, savedPos);
@@ -612,7 +606,7 @@
     applyPendingScroll();
     ensureLang(filePath);
     mountIdeExtensions(view, filePath);
-    if (!completionSource && lsp) void attachLsp(view, filePath, rootPath, connId);
+    if (!completionSource && lsp && !initialLsp) void attachLsp(view, filePath, rootPath, connId);
     if (gotoLine != null) revealLine(gotoLine, gotoCol);
     else scrollToPausedLineIfNeeded(filePath);
     const built = view;

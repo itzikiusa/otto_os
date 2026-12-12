@@ -334,9 +334,15 @@
   .wfchip[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent-text); }
   .wfchip { max-inline-size: 180px; }
   .more { display: flex; justify-content: center; padding-block: var(--sp-4); }
+  @media (pointer: coarse) {
+    .tools button, .search { min-block-size: var(--hit-min); min-inline-size: var(--hit-min); }
+    /* Real touch targets replace the expanded hit areas that overlap adjacent rows. */
+    .tools button::after { content: none; }
+  }
   @media (max-width: 640px) {
     .runs-inbox { padding-inline: var(--sp-4); }
     .tools { justify-content: flex-start; padding-block-end: var(--sp-4); }
-    .search { flex: 1; inline-size: auto; block-size: 40px; }
+    .status-chips > button { padding-inline: var(--sp-3); }
+    .search { flex: 1 1 100%; inline-size: auto; block-size: 40px; }
   }
 </style>

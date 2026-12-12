@@ -303,6 +303,21 @@
     flex: 1;
     min-width: 0;
   }
+  /* Leave the status word its own column, even for a long unbroken name.
+     Only the thread title can wrap. Subagent rows stay one line. */
+  .tsr-wrap :global(.tr-row.compact:not(.child) .tr-l2) {
+    block-size: auto;
+    min-block-size: 18px;
+  }
+  .tsr-wrap :global(.tr-row.compact:not(.child) .tr-title) {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+  }
   .tr-branch {
     min-width: 0;
   }

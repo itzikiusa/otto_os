@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { componentFunctions } from './componentFunctions.ts';
 import { argsLine, pendingOf, recentDenials, summarySentences } from '../src/modules/mcp/mcpHome.ts';
 import { catalogRows, firstSentence, parseRuleFilter, toolState } from '../src/modules/mcp/toolCatalog.ts';
 
@@ -80,6 +81,28 @@ test('what is still loading is left out; rules and an approvals-off switch read 
 test('denials not loaded (yet, or failed) say nothing instead of "No calls were denied"', () => {
   const s = summarySentences({ servers: null, tools: null, rules: null, approvalsOn: true, approvals: null, now: Date.now() });
   assert.deepEqual(s.map((x) => x.testid), []);
+});
+
+test('missing approval policy never implies that every change asks first', () => {
+  for (const rules of [0, 3]) {
+    const rows = summarySentences({ servers: null, tools: null, rules, approvalsOn: null, approvals: [], now: NOW });
+    assert.equal(rows[0].text, 'Approval policy unavailable.');
+    assert.equal(rows[0].link, 'Review tools');
+    assert.equal(rows[1].testid, 'mcp-sum-denials');
+  }
+});
+
+test('a failed status refresh cannot reuse an old approval switch alongside new rules', async () => {
+  const home = componentFunctions(new URL('../src/modules/mcp/McpHome.svelte', import.meta.url), ['load'], {
+    loadGeneration: 0, ownError: null, status: { require_approval_dangerous: true }, rules: 3, denied: null,
+    mcpCpApi: { cpOttoServer: async () => { throw new Error('offline'); }, cpApprovals: async () => [] },
+    mcpCpExtraApi: { autoApproveRules: async () => ({ rules: [] }) },
+    loadErrorText: (e: Error) => e.message,
+  });
+  await home.load();
+  assert.equal(home.status, null);
+  assert.equal(home.rules, 0);
+  assert.equal(home.ownError, 'offline');
 });
 
 test('the catalog distinguishes a workspace rule, a global rule and Slack identities', () => {

@@ -2,7 +2,6 @@
 // the touch line-tap that opens a comment, keeping the composer above the
 // soft keyboard, and the stage/discard error toasts. Kept out of the
 // renderer so DiffViewer.svelte stays about the windowed row model.
-import { scrollBehavior } from '../../lib/motion';
 import { loadErrorText } from '../../lib/loadError';
 import { ApiError } from '../../lib/api/client';
 import { toasts } from '../../lib/toast.svelte';
@@ -46,9 +45,10 @@ export function lineTapRow(e: Event): Element | null {
 export function revealComposer(e: FocusEvent): void {
   const el = e.currentTarget as HTMLElement | null;
   if (!el) return;
-  const touch = matchMedia('(pointer: coarse)').matches;
   const box = el.closest('.composer') ?? el;
-  requestAnimationFrame(() => box.scrollIntoView({ block: 'nearest', behavior: touch ? scrollBehavior() : 'auto' }));
+  // A tap to start typing interrupts smooth scrolling before the bottom
+  // buttons reach the viewport. Reveal the complete form in one frame.
+  requestAnimationFrame(() => box.scrollIntoView({ block: 'nearest', behavior: 'instant' }));
 }
 
 /** The toast for a failed stage / unstage / discard of a hunk or lines. */

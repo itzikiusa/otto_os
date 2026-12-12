@@ -17,7 +17,7 @@
         {@const selected = ui.look.id === look.id}
         <button type="button" role="radio" aria-checked={selected} tabindex={selected ? 0 : -1}
           data-look-choice={look.id} onkeydown={radioKey} onclick={() => ui.setLook(look)}>
-          <span>{look.name}</span>
+          <span>{look.name}<span class="nav-style">{look.description.split(' · ')[0]}</span></span>
           {#if selected}<Icon name="check" size={14} />{/if}
         </button>
       {/each}
@@ -41,7 +41,7 @@
 <style>
   .looks { container-type: inline-size; margin-block-end: var(--sp-8); }
   h2 { margin: 0 0 var(--sp-5); font-size: var(--fs-xl); font-weight: 600; }
-  .chooser { display: grid; grid-template-columns: 144px minmax(0, 1fr); align-items: start; gap: var(--sp-6); }
+  .chooser { display: grid; grid-template-columns: 174px minmax(0, 1fr); align-items: start; gap: var(--sp-6); }
   .choices { display: grid; gap: var(--sp-1); }
   .choices button {
     display: flex; align-items: center; justify-content: space-between; gap: var(--sp-1);
@@ -49,6 +49,9 @@
     font-size: var(--fs-m); font-weight: 500; color: var(--text); cursor: pointer;
     border: none; background: transparent;
   }
+  .nav-style { display: block; font-size: var(--fs-s); font-weight: 400; color: var(--text-dim); }
+  .choices button { text-align: start; padding-block: var(--sp-2); min-inline-size: 0; }
+  .choices button > span { min-inline-size: 0; overflow-wrap: anywhere; }
   .choices button:hover { background: var(--hover); }
   .choices button[aria-checked="true"] { color: var(--accent-text); background: var(--accent-soft); }
   .choices button:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
@@ -63,7 +66,7 @@
   .hint-line { font-size: var(--fs-s); color: var(--text-dim); }
   @container (max-width: 560px) {
     .chooser { grid-template-columns: minmax(0, 1fr); gap: var(--sp-5); }
-    .choices { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
+    .choices { grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); }
     .choices button { padding-inline: 6px; }
   }
 </style>

@@ -27,7 +27,7 @@ test('PR header: every action is on screen and reachable', async ({ page }) => {
   await page.goto('/#/git/rep_otto/pr/51');
   await expect(page.locator('.prd-title')).toBeVisible({ timeout: 15_000 });
   const actions = page.locator('.prd-actions');
-  // One primary (the mock's CI fails: Fix checks), one secondary (Review ▾), ⋯ — finger-sized.
+  // One primary (the mock's CI fails: Open failed check), one secondary (Review ▾), ⋯ — finger-sized.
   for (const b of [actions.getByTestId('pr-primary'), actions.getByTestId('pr-review'), actions.getByRole('button', { name: 'More pull request actions' })]) {
     await expectFullyInViewport(page, b);
     expect((await b.boundingBox())!.height).toBeGreaterThanOrEqual(44);
@@ -43,7 +43,7 @@ test('PR header: every action is on screen and reachable', async ({ page }) => {
   // A phone: everything else on the PR screen takes a finger too (design review 2, H8) —
   // ‹ back, the agent, a tab's ✕, Conversation · Files, Edit, ⋯ and Post comment.
   if ((page.viewportSize()?.width ?? 0) <= 640) {
-    const chrome = await page.locator('.prw-icon:visible, .prw-tab-x:visible').all();
+    const chrome = await page.locator('.prw-pane-toggle:visible, .prw-tab-x:visible').all();
     expect(chrome.length).toBeGreaterThan(0);
     await expectFingerSized(
       ...chrome,
@@ -196,4 +196,21 @@ test('Code tab: a tap on a line opens its comment composer, clear of the toolbar
   await code.tap();
   await expect(box).toHaveValue('Can this come from config?');
   await expectNoHorizontalOverflow(page);
+});
+
+test('Files keeps adjacent basenames readable and tools reachable on touch', async ({ page }) => {
+  test.skip(page.viewportSize()!.width > 1024, 'desktop layout keeps separate file tools');
+  await openCode(page);
+  const names = page.locator('.dfile-name');
+  await expect(names.first()).toHaveText('vip-program.routes.ts');
+  await expect(names.nth(1)).toHaveText('vip-program.routes.spec.ts');
+  const clipped = await names.evaluateAll((els) => els.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.textContent));
+  expect(clipped).toEqual([]);
+  await expect(page.locator('.prd-stats-compact')).toHaveCount(0);
+  const first = page.locator('.dfile-headrow').first();
+  await first.getByRole('button', { name: /^File tools for/ }).tap();
+  const menu = page.locator('.ctx-menu');
+  await expectFullyInViewport(page, menu, 'file actions');
+  await expect(menu.getByRole('menuitem', { name: 'Copy path', exact: true })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Open in IDE', exact: true })).toBeVisible();
 });

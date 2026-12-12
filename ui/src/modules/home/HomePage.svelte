@@ -397,7 +397,7 @@
 {/if}
 
 <style>
-  /* The desktop: the ambient backdrop painted on a GPU-composited fixed layer
+  /* The desktop: the backdrop stays inside Home while its widgets scroll
      (instead of `background-attachment: fixed`, which repaints on every scroll
      frame in WebKit). "None" — or reduced transparency — leaves plain --bg. */
   .home {
@@ -411,7 +411,7 @@
   }
   .home::before {
     content: '';
-    position: fixed;
+    position: absolute;
     inset: 0;
     z-index: -1;
     pointer-events: none;

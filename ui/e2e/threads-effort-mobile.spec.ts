@@ -149,6 +149,12 @@ test('account settings and new thread share the chosen profile’s catalog', asy
   await expect(page.getByText('High · Persistent')).toHaveCount(0);
 
   await page.evaluate(() => { location.hash = '#/threads/new'; });
+  for (const id of ['new-thread-attach', 'picker-agent', 'new-thread-send-btn']) {
+    const target = page.getByTestId(id);
+    await expectFullyInViewport(page, target, id);
+    const rect = (await target.boundingBox())!;
+    expect(Math.min(rect.width, rect.height), id).toBeGreaterThanOrEqual(36);
+  }
   await page.getByTestId('picker-agent').tap();
   const picker = page.getByTestId('model-picker');
   await picker.getByTestId('model-picker-provider-codex').tap();

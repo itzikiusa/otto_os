@@ -590,8 +590,8 @@
     {/each}
     <CustomizeViewButton {...connectionView} />
     {#if !isEmpty}
-      <button class="btn small primary" disabled={!auth.isRoot} title={auth.isRoot ? 'New connection — database, SSH host, custom CLI or Kafka cluster' : ownerOnly} aria-haspopup="menu" onclick={newMenu}>
-        <Icon name="plus" size={12} /> New connection <Icon name="chevronDown" size={12} />
+      <button class="btn small primary" disabled={!auth.isRoot} aria-label="New connection" title={auth.isRoot ? 'New connection — database, SSH host, custom CLI or Kafka cluster' : ownerOnly} aria-haspopup="menu" onclick={newMenu}>
+        <Icon name="plus" size={12} /><span class="ph-action-label">New connection <Icon name="chevronDown" size={12} /></span>
       </button>
     {/if}
   {/snippet}

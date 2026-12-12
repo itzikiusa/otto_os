@@ -135,7 +135,7 @@
       {/snippet}
     </PageHeader>
     {#if loading || error}
-      <LoadState variant="page" what="CI connections" {loading} {error} onretry={() => void load()} />
+      <LoadState variant="page" what="CI connections" {loading} {error} empty={entries.length === 0} onretry={() => void load()} />
     {:else if !sel}
       {#if EmptyState.component}
         <EmptyState.component
@@ -147,10 +147,10 @@
           onaction={canAdmin ? () => void add() : undefined}
         />
       {:else}
-        <LoadState variant="page" what="CI/CD" loading={!EmptyState.error} error={EmptyState.error ?? ''} onretry={EmptyState.retry} />
+        <LoadState variant="page" what="CI/CD" empty loading={!EmptyState.error} error={EmptyState.error ?? ''} onretry={EmptyState.retry} />
       {/if}
     {:else}
-      <LoadState variant="page" what="the {sel.provider.label} console" loading={!Console?.error} error={Console?.error ?? ''} onretry={Console?.retry} />
+      <LoadState variant="page" what="the {sel.provider.label} console" empty loading={!Console?.error} error={Console?.error ?? ''} onretry={Console?.retry} />
     {/if}
   {/if}
 </div>

@@ -338,8 +338,12 @@ test('the chat Preview is a Detail pane: one action, ⋯, Esc closes, a sheet wi
   await expect(sheet).toHaveCount(0);
 });
 
-test('New session is a stage: tiles, Terminal | Chat, a first message, Start; the rest behind Options (A4)', async ({ page }) => {
+test('New session is a stage: tiles, Terminal | Thread, a first message, Start; the rest behind Options (A4)', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
+  await page.route('**/api/v1/meta', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), default_provider: 'claude' } });
+  });
   await page.goto('/#/agents');
   await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
   await page.keyboard.press('Meta+t');
@@ -348,11 +352,18 @@ test('New session is a stage: tiles, Terminal | Chat, a first message, Start; th
   // Tiles only for providers this machine can start; the rest behind one row.
   const tiles = dialog.locator('.provider-card .card-main');
   for (const t of await tiles.all()) await expect(t).toBeEnabled();
+  const badge = dialog.locator('.default-badge');
+  await expect(badge).toBeVisible();
+  expect(await badge.evaluate((el) => {
+    const card = el.closest('.provider-card')!.getBoundingClientRect();
+    const b = el.getBoundingClientRect();
+    return b.left >= card.left && b.right <= card.right && b.top >= card.top && b.bottom <= card.bottom;
+  }), 'default badge fits inside the provider card').toBe(true);
   // Sized to its content: no band of empty sheet above the footer.
   const optsBottom = (await dialog.getByTestId('ns-options').boundingBox())!;
   const footTop = (await dialog.locator('footer').boundingBox())!.y;
   expect(footTop - (optsBottom.y + optsBottom.height)).toBeLessThan(80);
-  // Defaults cost no rows: title, folder, workspace are behind Options.
+  // The working folder is visible. Editing controls stay behind Options.
   await expect(dialog.locator('#ns-title')).toHaveCount(0);
   await expect(dialog.getByRole('radio', { name: 'No workspace' })).toHaveCount(0);
   for (const s of ['light', 'dark'] as const) {
@@ -401,15 +412,15 @@ test('the Side panel opens on the page’s Session tab (the details card); nothi
   }
 });
 
-test('Chat from the stage starts the chosen provider as a chat pane here (R2, A2)', async ({ page }) => {
+test('Thread from the stage starts the chosen provider as a chat pane here (R2, A2)', async ({ page }) => {
   await page.goto('/#/agents');
   await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
   await page.getByTestId('agents-inbox-new').click();
   const dialog = page.getByRole('dialog', { name: 'New session' });
-  await dialog.getByTestId('ns-kind').getByRole('radio', { name: 'Chat' }).click();
+  await dialog.getByTestId('ns-kind').getByRole('radio', { name: 'Thread' }).click();
   await dialog.locator('.provider-card', { hasText: 'codex' }).locator('.card-main').click();
   await dialog.locator('#ns-prompt').fill('hello there');
-  await dialog.getByRole('button', { name: 'Start chat' }).click();
+  await dialog.getByRole('button', { name: 'Start thread' }).click();
   const pane = page.locator('[data-testid^="thread-pane-"]');
   await expect(pane).toBeVisible({ timeout: 20_000 });
   await expect(pane.getByText('echo: hello there')).toBeVisible({ timeout: 30_000 });

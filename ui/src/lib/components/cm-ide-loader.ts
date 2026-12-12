@@ -3,6 +3,9 @@
 // and `CodeEditor.svelte` consumes the already-resolved module synchronously on mount.
 
 import type * as CmIdeMod from './cm-ide-extensions';
+import type * as CmIdeThemeType from './cm-ide-theme';
+import type * as CmIdeHistType from './cm-ide-history';
+import type * as CmEditorSmartType from './cm-editor-smart';
 
 let cached: typeof CmIdeMod | null = null;
 let inflight: Promise<typeof CmIdeMod> | null = null;
@@ -23,4 +26,22 @@ export function ensureIdeExtensionsMod(): Promise<typeof CmIdeMod> {
       throw err;
     },
   ));
+}
+
+export let coreThemeMod: typeof CmIdeThemeType | null = null;
+export let coreHistMod: typeof CmIdeHistType | null = null;
+export let coreSmartMod: typeof CmEditorSmartType | null = null;
+export const coreReadyListeners = new Set<() => void>();
+export function registerIdeEditorCore(
+  themeMod: typeof CmIdeThemeType,
+  histMod?: typeof CmIdeHistType | null,
+  smartMod?: typeof CmEditorSmartType | null,
+): void {
+  // The IDE requests these imports on every visit. A warm editor already
+  // includes their theme and indentation in its first state.
+  if (coreThemeMod === themeMod && (!histMod || coreHistMod === histMod) && (!smartMod || coreSmartMod === smartMod)) return;
+  coreThemeMod = themeMod;
+  if (histMod) coreHistMod = histMod;
+  if (smartMod) coreSmartMod = smartMod;
+  for (const fn of [...coreReadyListeners]) try { fn(); } catch { /* ignore */ }
 }

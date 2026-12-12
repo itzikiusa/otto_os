@@ -14,6 +14,7 @@ import { ide, ideBasename, type IdeOpenTab } from '../ideStore.svelte';
 import { ideLayout } from '../shell/ideLayout.svelte';
 import { ideAgent } from '../store/ideAgentController.svelte';
 import { ideEditorChrome } from './ideEditorChrome.svelte';
+import { ideLspLangFor, ideLspServerName } from './ideStatusModel';
 import { normalizeEditorLf, type IdeReferenceLocation } from '../store/ideTypes';
 import {
   closeAllIdeTabs,
@@ -295,7 +296,9 @@ export async function runPerformIdeDive(
   }
   const where = target.symbol ? ` for ${target.symbol}` : ' at the cursor';
   if (target.languageServerState === 'unavailable') {
-    toasts.info(`No ${mode} found${where}`, 'The language server could not start. Check Plugins & Language Servers.');
+    const lang = ideLspLangFor(fromPath);
+    const server = lang ? ideLspServerName(lang) : 'The language server';
+    toasts.info(`No ${mode} found${where}`, `${server} is unavailable. Check Plugins & Language Servers.`);
     return;
   }
   if (lookupError !== undefined) {

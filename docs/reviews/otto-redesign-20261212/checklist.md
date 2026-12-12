@@ -126,3 +126,33 @@ Record new issues here as they surface.
 - [ ] Confirm the exact original Slack prompt from its audit entry. Personal actions keep one-time consent and provider prompts remain separate.
 - [ ] Eliminate every use of ClickHouse `FINAL` in token accounting. A simple additive view miscounted replays and corrections. The diagnostics views and three date lookups avoid it. See [the accounting experiment](telemetry.md).
 - [ ] Match the original ACP provider, version and terminal response to the specific field incident. Five fixture adapters passed. The original trace was unavailable.
+
+## Release review on desktop, phone and tablet
+
+The first inspection used 63 entry routes and Settings sections at seven sizes. No document extended past the viewport. Some controls still clipped inside their own containers. The focused checks below use WebKit and Chromium with disposable fixtures. Live services, hardware keyboards and physical devices need separate verification.
+
+### P1 · Lost controls and misleading state
+
+- [x] The Home background obscured desktop navigation. Keep the composited background inside Home.
+- [x] An unsent phone API request disappeared behind Collections, including when the list failed. Restore the draft on return and provide a resume action. Verified across nine device profiles.
+- [x] MCP asserted a policy it could not load. CI and Scheduled Tasks claimed cached results after a first failure. Distinguish unknown policy, initial errors and refresh failures. Pause excludes unavailable agents from both the confirmation and the operation.
+- [x] A first menu could appear offscreen under reduced motion. A 0.01 ms duration activated position transitions on otherwise static elements. Disable them and measure menus independently of the previous position. Verify first-open Connections, Workflows actions and Git account controls in nine profiles.
+- [x] Narrow Git headers lost the active tab and add button. Check eight repos at 1025 through 1440 px in both directions, plus the long-branch and stability cases.
+- [x] On phones, similar Git paths hid filenames and the diff started far below duplicated controls. Keep the basename and reduce the review header.
+- [x] The agent launcher hid its target and used Chat for two modes. Show the workspace and folder beside Start, identify a new Thread and keep the provider badge inside the card.
+- [x] IDE Tools could briefly cover the editor before styles loaded. Settings overflowed in portrait and landscape. Verify hidden panes and a reachable final setting with a pinned footer.
+
+### P2 · Fit, speed and discoverability
+
+- [x] Git filters protruded from 22 px controls, workflow filters were 20 px and Kubernetes pod names lost their distinguishing suffixes. Exercise the labels and targets on nine phone and tablet profiles.
+- [x] Search for Workspace layout or a named layout in Settings. Label each choice by navigation style.
+- [x] Show plan balances before local history setup on narrow screens. Increase the touch area for Retry and Home time windows.
+- [x] Defer the editor bundle until a project opens. Remove three redundant editor reconfigurations and six repeated stylesheet rules on a warm return. Open collapsed roots explicitly in tests.
+- [x] Correct the tray test lint, expanded-root assumptions and the pane test's premature measurement during an opening frame.
+- [ ] The ten looks share two navigation families. Compare three distinct task flows for focused reading, multi-agent triage and code review. Keep the layout chooser stationary while previewing, with consistent scheme previews.
+- [ ] Reduce repeated checkout details, distinguish failed collections from empty collections, and keep recovery actions close to missing folders and unavailable integrations.
+- [ ] Simplify the automation labels and make testing an unchecked connection easier to find. Keep offline guides above an unavailable video and use phone-specific IDE instructions.
+- [ ] Verify whether WebKit resize notifications on initial wide-tablet mounts correspond to visible movement on hardware. The geometry sweep alone cannot establish that.
+- [x] On small phones, New thread and Attach were too small, a long command could push Copy offscreen and a synthesized mouse movement interrupted long presses. Expand targets, wrap commands, preserve the working directory and track the initiating pointer. Let long titles use two lines.
+- [x] Announce All workspaces alongside the selected workspace. Name the unavailable language server in the IDE. Keep the Git comment composer in view when a tap interrupts scrolling.
+- [x] The combined production rerun passed 21 desktop cases and 54 phone and tablet cases, including first menus, effort levels, API drafts, filter labels and pod names.

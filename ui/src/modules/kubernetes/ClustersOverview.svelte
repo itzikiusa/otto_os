@@ -120,8 +120,8 @@
       <Icon name="refresh" size={14} />
     </button>
     {#if isAdmin && k8s.clusters.length > 0}
-      <button class="btn small primary" data-testid="k8s-add-cluster" onclick={() => { editing = null; wizardOpen = true; }}>
-        <Icon name="plus" size={12} /> Add cluster
+      <button class="btn small primary" aria-label="Add cluster" title="Add cluster" data-testid="k8s-add-cluster" onclick={() => { editing = null; wizardOpen = true; }}>
+        <Icon name="plus" size={12} /><span class="ph-action-label">Add cluster</span>
       </button>
     {/if}
   {/snippet}

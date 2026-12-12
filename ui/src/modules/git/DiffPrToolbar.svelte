@@ -278,8 +278,8 @@
     width: 200px;
   }
   .pt-match {
-    position: absolute;
-    inset-inline-end: 24px;
+    order: -1;
+    margin-inline-end: 6px;
     font-size: var(--fs-xs);
     color: var(--text-dim);
     pointer-events: none;
@@ -345,6 +345,7 @@
       white-space: normal;
       font-size: var(--fs-s);
     }
+    .pt-match { display: none; } /* The stats row already shows matches. */
     .pt-search-wrap {
       flex: 1;
       min-width: 120px;

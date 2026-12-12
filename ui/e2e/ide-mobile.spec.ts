@@ -46,7 +46,7 @@ async function getSeed(): Promise<Seed> {
       name: `IDE Mobile ${Date.now()}`,
       root_path: workspaceRoot,
     });
-    await daemonCall(c.ctx, c.base, c.token, 'POST', '/repos', { path: workspaceRoot, workspace_id: ws.id }).catch(() => undefined);
+    await daemonCall(c.ctx, c.base, c.token, 'POST', `/workspaces/${ws.id}/repos`, { path: workspaceRoot, name: 'otto-polyglot' });
     seed = { workspaceId: ws.id, workspaceRoot };
     return seed;
   } finally {
@@ -135,8 +135,16 @@ async function expectHeaderFits(page: Page, what: string): Promise<void> {
   await expectFullyInViewport(page, page.getByTestId('ide-run-btn').first(), `${what}: Run`);
 }
 
+async function expandProject(page: Page): Promise<void> {
+  const root = page.getByTestId('ide-tree-root-node').getByRole('treeitem');
+  await expect(root).toBeVisible({ timeout: 15_000 });
+  if ((await root.getAttribute('aria-expanded')) !== 'true') await root.click();
+  await expect(root).toHaveAttribute('aria-expanded', 'true');
+}
+
 async function openFileByTap(page: Page): Promise<void> {
   await showPane(page, 'files');
+  await expandProject(page);
   const tree = page.getByTestId('ide-project-tree');
   const dir = tree.locator('button.tree-item[title="app"], button.tree-item[title$="/app"]').first();
   await expect(dir).toBeVisible({ timeout: 15_000 });
@@ -155,7 +163,7 @@ test.describe('IDE on phones and tablets', () => {
   test.describe.configure({ mode: 'serial' });
 
   test('stacked phone layout: one ⋯, Run on screen, a tap opens the file, every pane reachable', async ({ page }, info) => {
-    test.skip(!['iphone-portrait', 'iphone-landscape', 'iphone-se', 'android-phone'].includes(info.project.name), 'phones');
+    test.skip(!['iphone-portrait', 'iphone-landscape', 'iphone-se', 'android-phone', 'android-phone-landscape'].includes(info.project.name), 'phones');
     test.setTimeout(150_000);
     const p = info.project.name;
     await bootIde(page);
@@ -218,15 +226,27 @@ test.describe('IDE on phones and tablets', () => {
     await menu.getByRole('menuitem', { name: /^Open settings/ }).click();
     const modal = page.getByTestId('ide-settings-modal');
     await expect(modal).toBeVisible();
+    await expectFullyInViewport(page, page.getByTestId('ide-settings-ok'), `${p}: Settings confirm`);
+    const sheetBody = page.getByRole('dialog', { name: 'Settings & Project Structure' }).locator('.sheet-body');
+    const overflow = await sheetBody.evaluate((el) => ({
+      horizontal: el.scrollWidth - el.clientWidth,
+      vertical: el.scrollHeight - el.clientHeight,
+    }));
+    expect(overflow, `${p}: only the selected settings section should scroll`).toEqual({ horizontal: 0, vertical: 0 });
     // The settings page gets most of the modal (narrow: all of it, the
     // category list is a screen of its own) — not a 100 px column.
     const right = await page.locator('.st-right').first().boundingBox();
     const whole = await modal.boundingBox();
     expect(right?.width ?? 0, `${p}: settings page width`).toBeGreaterThanOrEqual((whole?.width ?? 0) * 0.6);
     await shot(page, `${p}--12-modal-settings-sdks-dark`);
+    const lastSetting = modal.getByRole('switch', { name: 'Show symbol breadcrumbs' });
+    await lastSetting.scrollIntoViewIfNeeded();
+    await expect(lastSetting).toBeInViewport({ ratio: 1 });
+    await expectFullyInViewport(page, page.getByTestId('ide-settings-breadcrumb'), `${p}: Settings navigation`);
     if (await page.getByTestId('ide-settings-categories-btn').isVisible()) {
       await page.getByTestId('ide-settings-categories-btn').click();
       await expect(page.locator('.st-left')).toBeVisible();
+      await expectFullyInViewport(page, page.getByTestId('ide-settings-search'), `${p}: Settings filter`);
       await shot(page, `${p}--12b-modal-settings-list-dark`);
     }
     await page.keyboard.press('Escape');
@@ -238,6 +258,7 @@ test.describe('IDE on phones and tablets', () => {
     test.skip(info.project.name !== 'iphone-portrait', 'one phone is enough for colour');
     test.setTimeout(90_000);
     await bootIde(page, 'light');
+    await openFileByTap(page);
     for (const pane of PANES) {
       await showPane(page, pane);
       await expectPane(page, pane);
@@ -317,7 +338,7 @@ test.describe('IDE on phones and tablets', () => {
   });
 
   test('tablet: Run on screen, one ⋯, at most one side panel beside the editor', async ({ page }, info) => {
-    test.skip(!['ipad-portrait', 'ipad-landscape'].includes(info.project.name), 'tablets');
+    test.skip(!['ipad-portrait', 'ipad-landscape', 'android-tablet-portrait', 'android-tablet-landscape'].includes(info.project.name), 'tablets');
     test.setTimeout(120_000);
     const p = info.project.name;
     await bootIde(page);
@@ -332,6 +353,7 @@ test.describe('IDE on phones and tablets', () => {
       await expectPane(page, 'agent');
       await shot(page, `${p}--21-stack-agent`);
     } else {
+      await expandProject(page);
       await openPolyglotFile(page, 'app', 'main.go');
       await page.getByTestId('ide-toggle-agent').click();
       await expect(page.getByTestId('ide-agent-panel')).toBeVisible();
@@ -342,13 +364,18 @@ test.describe('IDE on phones and tablets', () => {
   });
 });
 
-test('IDE dock on a phone: the "More tabs" chevron stays on the tab row when the dock controls wrap', async ({ page }, info) => {
+test('IDE dock on a phone: tools stay hidden until opened, then the "More tabs" chevron stays on the tab row', async ({ page }, info) => {
   test.skip(info.project.name !== 'iphone-portrait', 'one narrow phone is enough');
   // A folded Galaxy Z Fold's 280 px cover screen: the four dock tabs overflow it even on a row of their own.
   await page.setViewportSize({ width: 280, height: 653 });
   await bootIde(page);
-  await idePane(page, 'tools');
   const dock = page.getByTestId('ide-bottom-dock');
+  // The editor can paint before the lazy dock's styles arrive. The dock must
+  // be hidden at the markup level too, or it can flash over the editor.
+  await expect(dock).toHaveJSProperty('hidden', true);
+  await expect(dock).toBeHidden();
+  await idePane(page, 'tools');
+  await expect(dock).toHaveJSProperty('hidden', false);
   const list = dock.getByTestId('ide-dock-tabs');
   await expect(list).toBeVisible({ timeout: 20_000 });
   const more = dock.getByTestId('tabs-more');
@@ -358,4 +385,9 @@ test('IDE dock on a phone: the "More tabs" chevron stays on the tab row when the
   const m = (await more.boundingBox())!;
   expect(m.y + m.height / 2, 'the chevron sits beside the tabs it scrolls').toBeGreaterThan(l.y);
   expect(m.y + m.height / 2, 'the chevron sits beside the tabs it scrolls').toBeLessThan(l.y + l.height);
+  await expectFullyInViewport(page, more, 'More tabs');
+  await expectFullyInViewport(page, dock.getByTestId('ide-dock-close-tools'), 'Back to the editor');
+  await dock.getByTestId('ide-dock-close-tools').click();
+  await expect(dock).toBeHidden();
+  await expectPane(page, 'editor');
 });

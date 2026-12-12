@@ -57,7 +57,7 @@ function fire(node: HTMLElement, x: number, y: number): void {
 
 let activeCount = 0;
 let timer: ReturnType<typeof setTimeout> | null = null;
-let start: { x: number; y: number } | null = null;
+let start: { x: number; y: number; pointerId: number } | null = null;
 let activeNode: HTMLElement | null = null;
 let nativeSeen = false;
 let swallowNode: HTMLElement | null = null;
@@ -89,7 +89,7 @@ function onDocPointerDown(e: PointerEvent): void {
   if (!host) return;
   activeNode = host;
   nativeSeen = false;
-  start = { x: e.clientX, y: e.clientY };
+  start = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
   timer = setTimeout(() => {
     timer = null;
     if (!start || !activeNode || nativeSeen) return;
@@ -103,7 +103,13 @@ function onDocPointerDown(e: PointerEvent): void {
 }
 
 function onDocPointerMove(e: PointerEvent): void {
-  if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > SLOP_PX) cancelPress();
+  // WebKit may deliver a mouse move from an earlier tap while the finger
+  // stays still. Only the pointer that started this hold can release it.
+  if (start && e.pointerId === start.pointerId && Math.hypot(e.clientX - start.x, e.clientY - start.y) > SLOP_PX) cancelPress();
+}
+
+function onDocPointerEnd(e: PointerEvent): void {
+  if (start?.pointerId === e.pointerId) cancelPress();
 }
 
 function onDocNativeMenu(e: Event): void {
@@ -129,8 +135,8 @@ function installDelegated(): void {
   document.addEventListener('keydown', onDocKeydown);
   document.addEventListener('pointerdown', onDocPointerDown);
   document.addEventListener('pointermove', onDocPointerMove);
-  document.addEventListener('pointerup', cancelPress);
-  document.addEventListener('pointercancel', cancelPress);
+  document.addEventListener('pointerup', onDocPointerEnd);
+  document.addEventListener('pointercancel', onDocPointerEnd);
   document.addEventListener('contextmenu', onDocNativeMenu, true);
   document.addEventListener('click', onDocClickCapture, true);
 }
@@ -140,8 +146,8 @@ function uninstallDelegated(): void {
   document.removeEventListener('keydown', onDocKeydown);
   document.removeEventListener('pointerdown', onDocPointerDown);
   document.removeEventListener('pointermove', onDocPointerMove);
-  document.removeEventListener('pointerup', cancelPress);
-  document.removeEventListener('pointercancel', cancelPress);
+  document.removeEventListener('pointerup', onDocPointerEnd);
+  document.removeEventListener('pointercancel', onDocPointerEnd);
   document.removeEventListener('contextmenu', onDocNativeMenu, true);
   document.removeEventListener('click', onDocClickCapture, true);
 }

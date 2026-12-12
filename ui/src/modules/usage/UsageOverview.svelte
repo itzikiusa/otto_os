@@ -44,7 +44,7 @@
 </script>
 
 <div class="ov-wrap">
-<div class="ov">
+<div class="ov" class:needsSetup={!!gate}>
   <div class="ov-summary">
     {#if gate}
       {@render gate()}
@@ -146,6 +146,11 @@
   .ov-main { gap: var(--sp-8); }
   .daily { min-block-size: 220px; }
   .ov-tools :global([data-testid="usage-details"]) { background: var(--surface); border: 1px solid var(--separator); box-shadow: none; }
+  /* Plan readings are independent of local history. Keep them reachable
+     while setup, loading and error states replace one another below. */
+  @container (width < 820px) {
+    .needsSetup .ov-side { grid-row: 1; }
+  }
   @container (min-width: 820px) {
     .ov {
       grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);

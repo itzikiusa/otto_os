@@ -763,6 +763,17 @@
   .nt-send .spinner {
     --spinner-size: 14px;
   }
+  @media (pointer: coarse) {
+    .nt-foot > :global(button) {
+      min-block-size: calc(var(--hit-min) + 8px);
+      min-inline-size: calc(var(--hit-min) + 8px);
+      justify-content: center;
+    }
+  }
+  @media (max-width: 640px), (pointer: coarse) {
+    .nt-foot { flex-wrap: wrap; }
+    .nt-send { margin-inline-start: auto; }
+  }
   @media (max-width: 1024px) {
     .nt-composer textarea {
       font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */
@@ -773,18 +784,7 @@
       padding: 10px 10px 8px;
       gap: 6px;
     }
-    .nt-foot {
-      flex-wrap: wrap;
-      gap: 6px;
-    }
-    .nt-target {
-      max-inline-size: 100%;
-    }
-    .nt-agent {
-      max-inline-size: 100%;
-    }
-    .nt-send {
-      margin-inline-start: auto;
-    }
+    .nt-foot { gap: 6px; }
+    .nt-target, .nt-agent { max-inline-size: 100%; }
   }
 </style>

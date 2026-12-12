@@ -54,12 +54,16 @@
   /** Denied requests (newest 200) — "N calls denied in the last 7 days". */
   let denied = $state<McpApproval[] | null>(null);
   let ownError = $state<string | null>(null);
+  let loadGeneration = 0;
   async function load(): Promise<void> {
+    const generation = ++loadGeneration;
     ownError = null;
     const [s, r, d] = await Promise.allSettled([mcpCpApi.cpOttoServer(), mcpCpExtraApi.autoApproveRules(), mcpCpApi.cpApprovals('denied')]);
-    if (s.status === 'fulfilled') status = s.value;
-    if (r.status === 'fulfilled') rules = r.value.rules.filter((x) => x.enabled).length;
-    if (d.status === 'fulfilled') denied = d.value;
+    if (generation !== loadGeneration) return;
+    // Never combine rules from this read with a stale approval switch.
+    status = s.status === 'fulfilled' ? s.value : null;
+    rules = r.status === 'fulfilled' ? r.value.rules.filter((x) => x.enabled).length : null;
+    denied = d.status === 'fulfilled' ? d.value : null;
     const failed = [s, r, d].find((x) => x.status === 'rejected') as PromiseRejectedResult | undefined;
     if (failed) ownError = loadErrorText(failed.reason);
   }
@@ -116,7 +120,7 @@
       servers: wsId && serversLoaded && !serversError ? servers : null,
       tools: status?.tools ?? null,
       rules,
-      approvalsOn: status?.require_approval_dangerous ?? true,
+      approvalsOn: status?.require_approval_dangerous ?? null,
       approvals: denied,
       now: Date.now(),
     }),

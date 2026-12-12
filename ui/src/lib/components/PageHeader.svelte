@@ -262,7 +262,7 @@
       const keep = visible.filter((k) => !canCollapse(k));
       let keepW = keep.reduce((s, k) => s + (widthOf.get(k) ?? 0), 0) + GAP * Math.max(0, keep.length - 1);
       // The ⋯ as drawn (44 px on touch), else its desktop width.
-      const moreW = moreEl?.offsetWidth || MORE_W;
+      const moreW = moreEl?.offsetWidth || (viewport.isPhone ? 44 : MORE_W);
       if (moreItems || keep.length < visible.length) keepW += moreW + (keep.length ? GAP : 0);
       // The natural title line (h1 + badges) can yield on crowded rows.
       let titleMin = 0;
@@ -741,6 +741,9 @@
   .page-header-bar.compact-top { background: var(--bg-sidebar); margin-block-start: calc(-1 * var(--safe-top)); padding-block-start: var(--safe-top); }
   .phone-top .ph-row { padding-inline: 2px; gap: 2px; }
   .phone-top .ph-title-block { max-width: none; flex: 1 1 auto; padding-inline-start: 4px; }
+  /* A zero basis splits the spare width with the title and clips the
+     last button even when all the actions fit. Size to the visible row. */
+  .phone-top .ph-actions-wrap { flex: 0 1 auto; }
   .ph-list-primary { min-inline-size: 38px; }
   .ph-views { display: flex; align-self: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .ph-views :global(.otabs) { border-block-end: 0; }
@@ -752,7 +755,9 @@
   @media (max-width: 640px) {
     .ph-row { padding-block: 0; padding-inline: 14px 10px; gap: 8px; }
     .ph-title-block { max-width: 60%; }
-    .ph-sub { display: none; }
+    /* The action retains its accessible name. Reserve the scarce space for
+       the page name and give repeated create actions a single plus target. */
+    .ph-actions :global(.ph-action-label), .ph-sub { display: none; }
     .ph-tabs-below { padding-block: 4px; padding-inline: 12px; }
   }
   /* Short touch screens still keep the shared row baseline. */

@@ -293,21 +293,23 @@
   <div class="focus-main">
     <!-- ── MY PULL REQUESTS ── -->
     <section class="fx-section">
-      <header class="fx-head">
+      <header class="row fx-head">
         <!-- "All open" lists every open PR across the registered repos, not just
              the user's — the heading says which one is showing. -->
-        <span class="fx-title">{prFilter === 'mine' && myHandles.size > 0 ? 'My pull requests' : 'Open pull requests'}</span>
+        <span class="section-title fx-title">{prFilter === 'mine' && myHandles.size > 0 ? 'My pull requests' : 'Open pull requests'}</span>
         <Badge tone="accent"><span class="num">{visiblePrRows.length}</span></Badge>
         <span class="grow"></span>
-        {#if myHandles.size > 0}
-          <div class="segmented" role="group" aria-label="Which pull requests">
-            <button aria-pressed={prFilter === 'all'} class:active={prFilter === 'all'} onclick={() => (prFilter = 'all')}>All open</button>
-            <button aria-pressed={prFilter === 'mine'} class:active={prFilter === 'mine'} onclick={() => (prFilter = 'mine')}>Opened by me</button>
-          </div>
-        {/if}
-        <button class="icon-btn" onclick={() => void loadPrs(true)} title="Refresh pull requests" aria-label="Refresh pull requests">
-          <Icon name="refresh" size={14} />
-        </button>
+        <div class="pr-controls">
+          {#if myHandles.size > 0}
+            <div class="segmented" role="group" aria-label="Which pull requests">
+              <button aria-pressed={prFilter === 'all'} class:active={prFilter === 'all'} onclick={() => (prFilter = 'all')}>All open</button>
+              <button aria-pressed={prFilter === 'mine'} class:active={prFilter === 'mine'} onclick={() => (prFilter = 'mine')}>Opened by me</button>
+            </div>
+          {/if}
+          <button class="icon-btn" onclick={() => void loadPrs(true)} title="Refresh pull requests" aria-label="Refresh pull requests">
+            <Icon name="refresh" size={14} />
+          </button>
+        </div>
       </header>
 
       {#if prsLoading}
@@ -366,8 +368,8 @@
 
     <!-- ── MY WORK (Jira) ── -->
     <section class="fx-section">
-      <header class="fx-head">
-        <span class="fx-title">My {tracker} work</span>
+      <header class="row fx-head">
+        <span class="section-title fx-title">My {tracker} work</span>
         {#if !workLoading && work.length > 0}<Badge tone="accent"><span class="num">{work.length}</span></Badge>{/if}
         <span class="grow"></span>
         {#if issueAccounts.length > 1}
@@ -387,7 +389,7 @@
       {#if accountsError}
         <LoadState variant="compact" what="issue-tracker accounts" error={accountsError} empty onretry={() => void loadAccounts()} />
       {:else if issueAccounts.length === 0 && !workLoading}
-        <div class="fx-empty dim fx-empty-row">
+        <div class="row fx-empty dim fx-empty-row">
           <span>Connect a Jira or Linear account to see the issues assigned to you here.</span>
           <button class="btn small" onclick={() => router.go('settings/jira')}><Icon name="ticket" size={12} /> Add account…</button>
         </div>
@@ -474,34 +476,26 @@
     display: flex;
     flex-direction: column;
   }
+  .fx-head, .fx-empty-row { flex-wrap: wrap; }
   .fx-head {
+    padding-block-end: var(--sp-3);
+    border-block-end: 1px solid var(--border);
+    margin-block-end: var(--sp-2);
+  }
+  .pr-controls {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding-bottom: 6px;
-    border-bottom: 1px solid var(--border);
-    margin-bottom: 4px;
+    gap: var(--sp-3);
+    white-space: nowrap;
   }
-  /* Same shape as the global .section-title micro-label. */
-  .fx-title {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--text-dim);
+  @media (pointer: coarse) {
+    .pr-controls button { min-block-size: var(--hit-min); min-inline-size: var(--hit-min); }
+    .pr-controls button::after { content: none; }
   }
-  .grow {
-    flex: 1;
-  }
+  .fx-title { margin: 0; }
   .fx-empty {
     padding: 14px 10px;
     font-size: var(--fs-s);
-  }
-  .fx-empty-row {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
   }
   .fx-empty-row > :global(svg) {
     color: var(--danger);

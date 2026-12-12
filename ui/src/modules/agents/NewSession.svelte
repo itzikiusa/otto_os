@@ -1,6 +1,4 @@
 <script lang="ts">
-  // ⌘T sheet: workspace (current / none), provider (from /meta.providers),
-  // title, cwd.
   import { onDestroy, tick } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { toastError } from '../../lib/toastError'; import { loadErrorText } from '../../lib/loadError';
@@ -14,6 +12,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import ContextPreview from './ContextPreview.svelte';
+  import SessionLaunchTarget from './SessionLaunchTarget.svelte';
   import DirList from './DirList.svelte';
   import { plural } from '../../lib/plural';
   import { startChatPane } from './chatPane';
@@ -40,10 +39,8 @@
   }
   let { onclose, initialScratch = false }: Props = $props();
 
-  // Workspace-less ("scratch") session: lives in the daemon's hidden scratch
-  // workspace instead of the current one, so it needs no workspace at all.
-  // Forced on when the user has no workspace to put the session in. The prop
-  // is an initial value only — the segmented control owns it from then on.
+  // No workspace uses the daemon’s hidden scratch workspace. The initial
+  // choice can be changed only when a regular workspace exists.
   // svelte-ignore state_referenced_locally
   let scratch = $state(initialScratch);
   const scratchMode = $derived(scratch || ws.current === null);
@@ -121,11 +118,16 @@
   interface PendingSpawn {
     provider: string;
     title: string;
+    workspace: string;
     cwd: string;
     run: () => Promise<{id: string}>;
   }
   // Only failures survive an attempt; callbacks capture the submitted request.
   let pendingSpawns = $state<PendingSpawn[]>([]);
+  // Retry replays the original request even if the form has since changed.
+  const retryTarget = $derived(kind === 'terminal' ? pendingSpawns[0] : undefined);
+  const launchWorkspace = $derived(retryTarget?.workspace ?? (scratchMode ? 'No workspace' : ws.current!.name));
+  const launchFolder = $derived((retryTarget?.cwd ?? cwd.trim()) || (scratchMode ? scratchHome : ws.current!.root_path));
   let batchFailures = $state<string[]>([]);
   let batchSuccesses = $state<string[]>([]);
   let preserveBatchSuccesses = $state(false);
@@ -377,20 +379,15 @@
   const supportsContext = $derived(providerFamily === 'claude' || providerFamily === 'codex');
   let showPreview = $state(false);
 
-  // The stage (A4): Terminal (here) or Chat (a structured thread in Threads),
-  // an optional first message, Start; the rest behind Options, each changed
-  // choice shown as a chip so a default never costs a row.
   let optionsOpen = $state(false);
   /** Always shown (disabled for a plain shell): switching tiles never resizes the sheet. */
   const noPrompt = $derived(kind === 'terminal' && !chosen.some((p) => p !== 'shell'));
   const optionChips = $derived(
     [
-      scratchMode && ws.current ? 'No workspace' : null,
       model ? `Model: ${model}` : null,
       kind === 'terminal' && Object.values(accountIds).some(Boolean) ? 'Account chosen' : null,
       kind === 'terminal' && networkProfileId ? 'Network profile' : null,
       title.trim() ? `Title: ${title.trim()}` : null,
-      cwd.trim() && cwd.trim() !== (scratchMode ? scratchHome : ws.current?.root_path) ? `Folder: ${cwd.trim()}` : null,
       kind === 'terminal' && extraDirs.length ? `+${plural(extraDirs.length, 'folder')}` : null,
       kind === 'terminal' && browser ? 'Browser tools' : null,
       kind === 'terminal' && mcpProfileIds.length ? 'MCP profile' : null,
@@ -412,9 +409,7 @@
 
   $effect(() => {
     if (provider === '' && providers.length > 0) {
-      // Preselect the configured default agent when it's still available;
-      // when none is set, prefer claude (the historical default, matching the
-      // channel bridge), then fall back to the first available provider.
+      // Prefer the configured agent, then the last used, then Claude if available.
       const available = providers.filter((p) => providerReadiness(p).available);
       const def = defaultProvider && available.includes(defaultProvider) ? defaultProvider : null;
       const last = prefs.provider && available.includes(prefs.provider) ? prefs.provider : null;
@@ -434,7 +429,7 @@
     if (busy || checkingCwd) return;
     if (kind === 'chat') {
       if (!provider || (typeof isRuntimeProvider === 'function' && !isRuntimeProvider(provider, auth.meta))) {
-        toasts.error('Choose a Chat provider', 'Pick an available agent that supports structured Chat.');
+        toasts.error('Choose a thread provider', 'Pick an available agent that supports Threads.');
         return;
       }
       if (!providerReadiness(provider).available) {
@@ -489,6 +484,7 @@
     if (home && (dir === '~' || dir.startsWith('~/'))) dir = home + dir.slice(1);
     const snapScratch = scratchMode;
     const snapWsId = ws.currentId;
+    const snapWorkspace = snapScratch ? 'No workspace' : (ws.current?.name ?? '');
     const snapModel = supportsModel && model.trim() !== '' ? model.trim() : null;
     const snapAccounts = { ...accountIds };
     const snapNet = networkProfileId;
@@ -523,7 +519,7 @@
       if (snapMcp.length && p !== 'shell') meta.mcp_profiles = [...snapMcp];
       const sessionTitle = base === '' ? null : spawns.length > 1 ? `${base} ${i + 1}` : base;
       const request = { provider: p, title: sessionTitle, cwd: dir === '' ? null : dir, model: snapModel };
-      return { provider: p, title: sessionTitle ?? p, cwd: dir, run: async () => {
+      return { provider: p, title: sessionTitle ?? p, workspace: snapWorkspace, cwd: dir, run: async () => {
         if (!options.scratch && ws.currentId !== snapWsId) throw new Error('Return to the original workspace to retry this session.');
         if (!providerReadiness(p).available) throw new Error(providerReadiness(p).message);
         return firstMessage !== '' && p !== 'shell'
@@ -602,15 +598,14 @@
 <svelte:window onkeydown={onGlobalKeydown} />
 
 <Modal title="New session" onclose={requestClose} dismissable={!busy}>
-  <!-- Terminal (the agent's own CLI, here) or Chat (a structured thread in Threads: ONE, so no batch counts). -->
   <div class="seg kind-seg" role="radiogroup" aria-label="Session kind" data-testid="ns-kind">
-    {#each [['terminal', 'Terminal'], ['chat', 'Chat']] as [k, label] (k)}
+    {#each [['terminal', 'Terminal'], ['chat', 'Thread']] as [k, label] (k)}
       <button type="button" class="seg-btn" class:active={kind === k} role="radio" aria-checked={kind === k} tabindex={kind === k ? 0 : -1} onkeydown={radioKey} onclick={() => switchKind(k as 'terminal' | 'chat')}>{label}</button>
     {/each}
   </div>
   <div class="field">
     <div id="ns-provider-label" class="provider-label">
-      Provider{#if kind === 'terminal'}{' '}<span class="dim">· use − / + on a card to start several at once</span>{/if}
+      Provider <span class="dim">· {kind === 'terminal' ? 'use − / + to start several sessions' : 'opens a new thread in Agents'}</span>
     </div>
     <div
       bind:this={gridEl}
@@ -634,8 +629,8 @@
           >
             <span class="provider-name">
               <ProviderIcon provider={p} size={14} />
-              {p}
-              {#if p === defaultProvider}<span class="default-badge">default</span>{/if}
+              <span>{p}</span>
+              {#if p === defaultProvider}<span class="default-badge">Default</span>{/if}
             </span>
             <span class="provider-desc">
               {providerSubtitle(p)}
@@ -692,8 +687,6 @@
       </span>
     </div>
 
-
-  <!-- Everything else keeps its default until asked for: Options (Terminal + Chat model/folder/title). -->
   <div class="opts-row">
     <button type="button" class="btn small ghost" aria-expanded={optionsOpen} data-testid="ns-options" onclick={() => { optionsOpen = !optionsOpen; if (!optionsOpen) showPreview = false; }}>
       <Icon name={optionsOpen ? 'chevronDown' : 'chevronRight'} size={12} /> Options
@@ -703,7 +696,6 @@
     {/if}
   </div>
   {#if optionsOpen}
-  <!-- Workspace: the current one, or none (a workspace-less session in the daemon's hidden scratch workspace); with no workspace only "No workspace", pre-selected. -->
   <div class="field">
     <div id="ns-ws-label" class="provider-label">Workspace</div>
     <div class="seg" role="radiogroup" aria-labelledby="ns-ws-label">
@@ -859,10 +851,14 @@
   </div>
 
   {#snippet footer()}
-    <button class="btn" disabled={busy} onclick={requestClose}>Cancel</button>
-    <button class="btn primary" disabled={busy || checkingCwd || (kind === 'chat' ? !provider : pendingSpawns.length === 0 && total === 0)} onclick={create}>
-      {checkingCwd ? 'Checking folder…' : busy ? (batchProgress ? `${batchProgress.done} of ${batchProgress.total} started…` : 'Starting…') : kind === 'chat' ? 'Start chat' : pendingSpawns.length ? `Retry ${pendingSpawns.length} failed` : total > 1 ? `Start ${total} sessions` : 'Start session'}
-    </button>
+    <SessionLaunchTarget workspace={launchWorkspace} folder={launchFolder} disabled={!!retryTarget || busy || checkingCwd}
+      onclick={() => { optionsOpen = true; void tick().then(() => cwdInputEl?.focus()); }} />
+    <div class="launch-actions">
+      <button class="btn" disabled={busy} onclick={requestClose}>Cancel</button>
+      <button class="btn primary" disabled={busy || checkingCwd || (kind === 'chat' ? !provider : pendingSpawns.length === 0 && total === 0)} onclick={create}>
+        {checkingCwd ? 'Checking folder…' : busy ? (batchProgress ? `${batchProgress.done} of ${batchProgress.total} started…` : 'Starting…') : kind === 'chat' ? 'Start thread' : pendingSpawns.length ? `Retry ${pendingSpawns.length} failed` : total > 1 ? `Start ${total} sessions` : 'Start session'}
+      </button>
+    </div>
   {/snippet}
 </Modal>
 
@@ -882,6 +878,7 @@
 {/if}
 
 <style>
+  .launch-actions { display: flex; align-items: center; gap: 8px; }
   .more-prov { align-self: flex-start; margin-block-start: var(--sp-2); }
   .kind-seg { margin-block-end: var(--sp-5); }
   .opts-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-block: var(--sp-2) var(--sp-4); }
@@ -893,26 +890,27 @@
   .seg-btn.active { background: var(--surface); color: var(--text); box-shadow: var(--glass-shadow); }
   .seg + .hint { display: block; margin-top: 6px; }
   .home-notice { display: block; margin-top: 4px; color: var(--text-dim); }
-  .provider-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; }
+  .provider-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(124px, 1fr)); gap: 8px; }
   .provider-grid:focus { outline: none; }
   .provider-card { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); transition: border-color var(--dur-fast) ease-out, background var(--dur-fast) ease-out; }
   .card-main { flex: 1; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 12px 6px; background: none; border: none; border-radius: var(--radius-m) var(--radius-m) 0 0; color: inherit; font: inherit; cursor: pointer; text-align: start; }
   .card-main:hover { background: color-mix(in srgb, var(--surface-2) 70%, var(--surface)); }
   .provider-card.selected { border-color: var(--accent); background: var(--accent-soft); }
   .provider-card.primary { box-shadow: 0 0 0 1px var(--accent) inset; }
-  .count-ctl { display: flex; align-items: center; justify-content: flex-end; gap: 2px; padding: 0 8px 6px; }
+  .count-ctl { display: flex; align-items: center; justify-content: flex-end; gap: 2px; padding: 0 6px 6px; }
   .cbtn { width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface); color: var(--text-dim); font: inherit; font-size: var(--fs-m); line-height: 1; cursor: pointer; }
   .cbtn:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
   .cbtn:disabled { opacity: var(--disabled-opacity); cursor: default; }
   @media (pointer: coarse), (max-width: 640px) {
     .cbtn { width: 44px; height: 44px; font-size: var(--fs-l); }
-    .kind-seg .seg-btn { min-block-size: 44px; }
+    .seg-btn { min-block-size: 44px; }
   }
   .count { min-width: 18px; text-align: center; font-size: var(--fs-s); font-weight: 600; font-variant-numeric: tabular-nums; }
   .count.zero { color: var(--text-dim); font-weight: 400; }
   .hint.batch { display: block; margin-top: 6px; }
-  .provider-name { font-size: var(--fs-m); font-weight: 600; display: flex; align-items: center; gap: 6px; }
-  .default-badge { font-size: var(--fs-xs); font-weight: 600; text-transform: uppercase; letter-spacing: .06em; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); }
+  .provider-name, .provider-desc { max-inline-size: 100%; overflow-wrap: anywhere; }
+  .provider-name { font-size: var(--fs-m); font-weight: 600; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  .default-badge { font-size: var(--fs-xs); font-weight: 500; padding: 1px 4px; border-radius: var(--radius-s); background: var(--accent-soft); color: var(--accent-text); }
   .provider-desc { font-size: var(--fs-xs); color: var(--text-dim); }
   .toggle-row { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; cursor: pointer; }
   .toggle-row input { margin-top: 2px; }

@@ -709,6 +709,9 @@
   .th-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable; padding-block: var(--sp-2) var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-5); }
   .th-list { display: flex; flex-direction: column; gap: 2px; }
   .th-search-clear { flex-shrink: 0; }
+  @media (pointer: coarse) {
+    .th-scroll [data-testid='threads-empty-new'] { min-block-size: calc(var(--hit-min) + 8px); }
+  }
   @media (max-width: 640px) {
     .th-list > :global(.tsr-wrap:not(:last-child)) { border-block-end: 1px solid var(--separator); }
   }

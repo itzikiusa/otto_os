@@ -1675,7 +1675,9 @@ html[dir='rtl'] {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     animation-delay: 0ms !important;
-    transition-duration: 0.01ms !important;
+    /* A positive duration enables transitions on otherwise static elements.
+       WebKit then paints popovers at stale coordinates for their first frame. */
+    transition-duration: 0ms !important;
     transition-delay: 0ms !important;
     scroll-behavior: auto !important;
   }

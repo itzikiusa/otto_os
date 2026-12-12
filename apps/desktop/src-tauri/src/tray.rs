@@ -549,7 +549,11 @@ mod tests {
         assert_eq!(&amber[i..i + 3], &AMBER);
         for g in [Glyph::Idle, Glyph::Running] {
             let template = render(g);
-            assert!(template.chunks_exact(4).all(|px| px[..3] == [0, 0, 0]));
+            assert!(template
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[..3] == [0, 0, 0]));
         }
     }
 

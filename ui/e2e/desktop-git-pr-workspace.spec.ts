@@ -39,7 +39,7 @@ test('a PR deep link opens in the workspace with header, stats and timeline', as
   await expect(page.locator('.prw-tabs')).toHaveCount(0);
   await expect(page.locator('.prd-head').getByTestId('pr-details-toggle')).toBeVisible();
   // One primary that follows state (the mock's CI fails), one secondary, ⋯ — Merge waits in ⋯.
-  await expect(page.getByTestId('pr-primary')).toHaveText('Fix checks');
+  await expect(page.getByTestId('pr-primary')).toHaveText('Open failed check');
   await expect(page.locator('.prd-actions').getByTestId('pr-review')).toHaveText(/Review/);
   await expect(page.locator('.prd-actions .btn')).toHaveCount(3);
   await expect(page.locator('.prd-actions').getByRole('button', { name: 'Merge', exact: true })).toHaveCount(0);

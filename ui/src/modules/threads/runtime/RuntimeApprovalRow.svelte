@@ -191,6 +191,7 @@
     align-items: flex-start;
     gap: 6px;
     min-inline-size: 0;
+    min-block-size: 24px;
   }
   .ra-copy {
     flex: none;
@@ -212,12 +213,17 @@
     overflow-wrap: anywhere;
   }
   .ra-docked .ra-detail {
-    flex: none;
-    /* The full arguments / preview, scrolling inside a capped block. */
+    /* Keep flex: 1 so even a long command wraps beside its copy button. */
+    align-self: stretch;
     max-block-size: calc(1.5em * 8);
   }
   /* Phone: approving is the thread's main action — full 44 px tap targets. */
   @media (pointer: coarse) {
+    .ra-detail-wrap { min-block-size: var(--hit-min); }
+    .ra-copy {
+      min-block-size: var(--hit-min);
+      min-inline-size: var(--hit-min);
+    }
     .ra-btn {
       min-block-size: calc(var(--hit-min) + 8px);
       padding-inline: 14px;

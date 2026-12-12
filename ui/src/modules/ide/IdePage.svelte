@@ -24,7 +24,6 @@
   import { idePreferences } from '../../lib/idePreferences.svelte';
   import { ideWorkspacePort } from '../../lib/ideWorkspacePort.svelte';
   import type { IdeCompareMode } from './history/ideComparisonLoader';
-  import IdeEditorArea from './IdeEditorArea.svelte';
   import { ideBreakpointsNav } from './debug/ideBreakpointsNav.svelte';
   import { ide, ideBasename } from './ideStore.svelte';
   import { isJenkinsProjectFile } from './jenkins/ideJenkinsModel';
@@ -49,6 +48,9 @@
   const loadShellMenus = () => import('./shell/ideShellMenus');
 
   const IdeSecurityPageLazy = lazyComponent(() => import('./security/IdeSecurityPage.svelte'));
+  // The empty IDE and project picker need no editor. Once a target opens,
+  // fetch the editor alongside its explorer and keep both mounted on resize.
+  const IdeEditorAreaLazy = lazyComponent(() => import('./IdeEditorArea.svelte'));
   const IdeProjectTreeLazy = lazyComponent(() => import('./IdeProjectTree.svelte'));
   const FolderPickerLazy = lazyComponent(() => import('../../lib/components/FolderPicker.svelte'));
   const agentPort = lazyModule(() => import('./agentDebug/ideAgentPort.svelte'));
@@ -657,7 +659,7 @@
           <LazyMount lazy={IdeProjectTreeLazy} what="project explorer" variant="panel" props={{ onOpenCompare: openCompareModal, footer: stack ? projectFooter : undefined }} />
         {/snippet}
         <div class="ide-center-col" class:tools-only={stack && pane === 'tools'}>
-          <IdeEditorArea />
+          <LazyMount lazy={IdeEditorAreaLazy} what="editor" variant="panel" />
           <LazyMount lazy={IdeBottomDockLazy} what="bottom tool dock" quiet props={{ stack, stackShowing: stack && pane === 'tools' }} />
           {#if !stack}<LazyMount lazy={IdeStatusStripLazy} what="status bar" quiet />{/if}
         </div>

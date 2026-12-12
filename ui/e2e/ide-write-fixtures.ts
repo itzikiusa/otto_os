@@ -116,6 +116,10 @@ export async function bootWriteIde(page: Page, scheme: 'dark' | 'light' = 'dark'
 
 /** Open a file from the project tree (desktop: double-click pins it). */
 export async function openTreeFile(page: Page, rel: string): Promise<void> {
+  const root = page.getByTestId('ide-tree-root-node').getByRole('treeitem');
+  await expect(root).toBeVisible({ timeout: 15_000 });
+  if ((await root.getAttribute('aria-expanded')) !== 'true') await root.click();
+  await expect(root).toHaveAttribute('aria-expanded', 'true');
   const parts = rel.split('/');
   const item = (r: string) => page.getByTestId('ide-project-tree').locator(`button.tree-item[title="${r}"], button.tree-item[title$="/${r}"]`).first();
   for (let i = 0; i < parts.length - 1; i++) {

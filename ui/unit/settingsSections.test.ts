@@ -191,3 +191,9 @@ test('every moved section names its new home in ⌘K', () => {
   for (const s of movedSections(root)) assert.ok(s.movedLabel, `${s.id} has no movedLabel`);
   assert.equal(movedSections(root).find((s) => s.id === 'mcp-servers')?.movedLabel, 'MCP servers (Control Plane)');
 });
+
+test('Appearance is searchable by the layout setting and individual looks', () => {
+  for (const query of ['workspace layout', 'Horizon', 'Prism']) {
+    assert.equal(filterSections(availableSections(root), query)[0]?.id, 'appearance');
+  }
+});

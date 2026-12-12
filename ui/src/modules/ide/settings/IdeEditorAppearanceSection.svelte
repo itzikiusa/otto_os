@@ -293,7 +293,8 @@
           class="input"
           type="search"
           dir="ltr"
-          placeholder="Search action or key (e.g. cmd shift p, F8, rename)…"
+          placeholder="Search by action or key"
+          title="Try cmd shift p, F8 or rename"
           bind:value={keymapQuery}
           onkeydown={(e) => { if (e.key === 'Escape' && keymapQuery) { e.preventDefault(); keymapQuery = ''; } }}
           data-testid="ide-keymap-search"

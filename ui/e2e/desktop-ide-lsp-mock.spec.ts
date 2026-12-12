@@ -159,15 +159,22 @@ test.beforeEach(async () => {
   await ctx.dispose();
 });
 
-async function openIde(page: Page): Promise<MockLsp> {
-  const lsp = new MockLsp();
+async function openScratches(page: Page): Promise<void> {
+  await page.goto('/#/ide?scratches=1');
+  await expect(page.getByTestId('ide-target-switcher')).toContainText('Scratches');
+  const root = page.getByTestId('ide-tree-root-node').getByRole('treeitem');
+  await expect(root).toBeVisible({ timeout: 15_000 });
+  if ((await root.getAttribute('aria-expanded')) !== 'true') await root.click();
+  await expect(root).toHaveAttribute('aria-expanded', 'true');
+}
+
+async function openIde(page: Page, lsp = new MockLsp()): Promise<MockLsp> {
   await lsp.install(page);
   await page.addInitScript((wsId) => {
     localStorage.setItem('otto_workspace', wsId as string);
     localStorage.setItem('otto_rail_expanded', '0');
   }, ws);
-  await page.goto('/#/ide?scratches=1');
-  await expect(page.getByTestId('ide-target-switcher')).toContainText('Scratches');
+  await openScratches(page);
   return lsp;
 }
 
@@ -234,8 +241,10 @@ test('switching tabs away and back leaves one set of lint marks', async ({ page 
 });
 
 test('diagnostics for a file no editor shows are listed under Problems', async ({ page }) => {
-  const lsp = await openIde(page);
+  // Scratches can open the first file before the tree has finished expanding.
+  const lsp = new MockLsp();
   lsp.ghosts.push({ uri: (open) => open.replace(/[^/]+$/, 'lsp-mock-ghost.ts'), message: 'ghost file error' });
+  await openIde(page, lsp);
   await openFile(page, lsp, 'lsp-mock-a.ts');
   await page.locator('button', { hasText: /^\s*Problems/ }).last().click();
   await expect(page.getByTestId('ide-problems-panel')).toContainText('ghost file error', { timeout: 10_000 });
@@ -275,11 +284,18 @@ test('⌥⏎ lists the server’s quick fix first, its refactors under Refactor,
 test('hovering a word asks the server for its definition while its quick fixes are still pending', async ({ page }) => {
   const lsp = await openIde(page);
   await openFile(page, lsp, 'lsp-mock-a.ts');
+  // Code actions are only requested on a line with a diagnostic.
+  await typeLineAfter(page, 'console.log(x)', 'console.log(x)', 'BAD();');
+  const mark = editor(page, 'console.log(x)').locator('.cm-lintRange-error');
+  await expect(mark).toHaveCount(1);
   lsp.heldCodeActions = [];
   const defsBefore = lsp.count('textDocument/definition');
-  await page.mouse.move(0, 0);
-  await editor(page, 'console.log(x)').locator('.cm-line', { hasText: 'console.log' }).hover({ position: { x: 14, y: 6 } });
-  await expect.poll(() => lsp.heldCodeActions!.length, { timeout: 10_000 }).toBeGreaterThan(0);
+  // A redraw cancels a pending CodeMirror hover. Re-enter the mark if needed.
+  await expect(async () => {
+    await page.mouse.move(0, 0);
+    await mark.hover({ position: { x: 8, y: 6 } });
+    await expect.poll(() => lsp.heldCodeActions!.length, { timeout: 1_000 }).toBeGreaterThan(0);
+  }).toPass({ timeout: 10_000 });
   // The hover's definition lookup is in flight before any code action is answered.
   await expect.poll(() => lsp.count('textDocument/definition'), { timeout: 5_000 }).toBeGreaterThan(defsBefore);
   for (const answer of lsp.heldCodeActions!.splice(0)) answer();
@@ -339,13 +355,15 @@ test('an unresolved Rust dependency explains the unavailable language server', a
   });
   expect(file.ok()).toBe(true);
   await ctx.dispose();
+  // Built-in servers dial the socket without an HTTP capabilities preflight.
+  await page.routeWebSocket(/\/ws\/lsp/, (socket) => socket.close({ code: 1011, reason: 'Server unavailable' }));
   await page.route('**/api/v1/lsp/capabilities', (route) => route.fulfill({
     json: { servers: [{ lang: 'rust', available: false, command: 'rust-analyzer', install_command: 'rustup component add rust-analyzer' }] },
   }));
   await page.route('**/api/v1/ide/lsp/definition', (route) =>
     route.fulfill({ json: { symbol: 'AtomicUsize', locations: [] } }));
   await page.addInitScript((id) => localStorage.setItem('otto_workspace', id), ws);
-  await page.goto('/#/ide?scratches=1');
+  await openScratches(page);
   await page.getByTestId('ide-project-tree').getByText(name, { exact: true }).dblclick();
   await editor(page, 'AtomicUsize').getByText('AtomicUsize', { exact: true }).click({ modifiers: ['Meta'] });
   await expect(page.getByText(/rust-analyzer is unavailable/i)).toBeVisible();
@@ -383,8 +401,9 @@ test('definition retries once when indexing finishes and opens the LocationLink'
 });
 
 test('a definition requested during startup continues after the handshake', async ({ page }) => {
-  const lsp = await openIde(page);
+  const lsp = new MockLsp();
   lsp.pauseInitialize = true;
+  await openIde(page, lsp);
   await page.route('**/api/v1/ide/lsp/definition', (route) =>
     route.fulfill({ json: { symbol: 'log', locations: [] } }));
   await page.getByTestId('ide-project-tree').getByText('lsp-mock-a.ts', { exact: true }).dblclick();
