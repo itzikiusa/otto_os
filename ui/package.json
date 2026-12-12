@@ -36,7 +36,7 @@
       "nanoid": "3.3.18",
       "mermaid": "$mermaid"
     },
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.1",
     "katex": "0.18.11",
     "@excalidraw/excalidraw": {
       "sass": "1.105.1"
