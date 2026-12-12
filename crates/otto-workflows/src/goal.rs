@@ -277,8 +277,8 @@ pub struct ReviewFixOpts {
     pub x: f64,
 }
 
-/// The one review→fix rule (goal.md §4.1): loop "iterate" { [fix] → review →
-/// check (rule "the review passes" + extra) → [fix] }. A passing check ends
+/// The review and fix loop (goal.md §4.1) can start with either step.
+/// Each review checks the result and any extra criteria. A passing check ends
 /// the loop, so `require_pass` is refused (DR-103).
 pub fn review_fix_loop(opts: ReviewFixOpts) -> Result<WorkflowNode, String> {
     if opts.review_params.get("require_pass").is_some() {

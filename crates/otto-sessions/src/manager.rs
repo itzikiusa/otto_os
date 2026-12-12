@@ -1725,8 +1725,8 @@ impl SessionManager {
 
     /// The `process_sandbox` policy for a NON-PTY process the daemon runs on a
     /// user's behalf as `provider` in `cwd` — today a scheduled `shell` task's
-    /// `/bin/sh -c`. Same decision and profile as a session spawn
-    /// ([`Self::apply_sandbox`]): `None` when the setting is off or excludes
+    /// `/bin/sh -c`. This uses the same decision and profile as a session
+    /// spawn. It returns `None` when the setting is off or excludes
     /// `provider`, or on a host without Seatbelt.
     pub async fn process_sandbox_policy(
         &self,

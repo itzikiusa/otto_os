@@ -6,8 +6,8 @@
 
 pub use otto_agent_run::agent_run::{FailReason, RunOutcome, WatchStatus};
 
-/// One managed, provider-aware role turn ([`crate::AutomationCtx::run_role_turn`]):
-/// a visible session that completes when it writes a validated `done_file`.
+/// A managed role turn runs in a visible session and completes when the
+/// provider writes a validated `done_file`.
 pub struct RoleTurn<'a> {
     pub workspace: &'a otto_core::domain::Workspace,
     pub user: &'a otto_core::domain::User,

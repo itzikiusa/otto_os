@@ -42,7 +42,7 @@ pub const EXIT_GRACE: Duration = Duration::from_secs(60);
 /// view has been closed" — tails never outlive the view that armed them.
 pub const IDLE_STOP: Duration = Duration::from_secs(2 * 60);
 /// `transcript_appended` payloads above this are first shrunk
-/// ([`trim_oversized`]); only a delta still above [`DELTA_MAX`] after that is
+/// by trimming tool results. Only a delta still above [`DELTA_MAX`] is
 /// sent with `turns: []` (the client then re-fetches the page).
 pub const EVENT_CAP: usize = 64 * 1024;
 /// A turn whose prose/inputs alone exceed [`EVENT_CAP`] still ships up to this

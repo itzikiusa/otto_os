@@ -11,9 +11,8 @@
 //! has as running; a single new build is the probe itself. A job refreshed
 //! in the last [`FRESH_FOR`] is not asked again.
 //!
-//! Rows are served only to the Jenkins identity that read them (the
-//! controller's address and user, [`MINE`]); another one's first read
-//! starts the job over.
+//! Only the Jenkins identity that fetched the rows can reuse them.
+//! A different controller address or user starts a fresh read.
 //! Refreshes run when a job is opened, for pinned jobs on the page's status
 //! tick (`pins.rs`) and in the "search all jobs" fill (`search.rs`).
 //! A refresh that wrote new builds keeps the job's newest [`KEEP`] builds.

@@ -752,7 +752,7 @@ pub enum CreditStep {
     Idle,
     /// Send these bytes as one binary frame (already counted as sent).
     Send(Bytes),
-    /// Replace the skipped output with one snapshot ([`resync_frame`]).
+    /// Replace the skipped output with one snapshot.
     Resync,
 }
 

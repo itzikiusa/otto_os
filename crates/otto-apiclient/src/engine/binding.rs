@@ -143,7 +143,7 @@ pub fn is_agent_credential(auth: &AuthContext) -> bool {
         || auth.mcp_session_id.is_some()
 }
 
-/// `url` is http(s) to this Mac: `localhost`, 127.0.0.0/8 or [::1].
+/// An HTTP(S) URL points to this Mac via `localhost`, `127.0.0.0/8` or `[::1]`.
 pub fn is_loopback_url(url: &str) -> bool {
     let Some(host) = reqwest::Url::parse(url)
         .ok()

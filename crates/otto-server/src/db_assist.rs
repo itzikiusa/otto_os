@@ -30,8 +30,8 @@
 //! it from the Agents list.
 //!
 //! Per-assist state (dir, key, session id, connection, workspace, provider, …)
-//! lives in an in-memory registry on [`ServerCtx::db_assist`] — ephemeral by
-//! design: a resume reuses the stored session id; a close discards everything.
+//! lives in [`crate::state::ServerCtxInner::db_assist`]. Resuming reuses
+//! the stored session id. Closing discards the entry.
 //!
 //! Routes (registered in `modules.rs`; the query tool is a PUBLIC route in
 //! `routes/mod.rs` — assist-key authed, not user-bearer, like `/ingest/*`):

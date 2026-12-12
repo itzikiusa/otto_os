@@ -12,10 +12,8 @@
 //! starting Claude turns (31 runs in 5 hours) after the owner had switched
 //! self-improvement off — `enabled` was never checked here.
 //!
-//! A fire with no new evidence since the last successful analysis (the
-//! common case: an idle blip with no new user turn) writes no run row at all
-//! ([`has_new_evidence`]); before, each one left a "no new evidence" row (108
-//! in one day).
+//! An idle notification with no new evidence since the last successful
+//! analysis leaves the run history unchanged.
 //!
 //! Best-effort throughout: all errors are logged, never propagated.
 

@@ -141,7 +141,7 @@ These are follow-up review entries, including coverage gaps and test fixes. Some
 135. **Work** · A routines outage repeated the warning and pushed New task below the fold. The 320 px case verifies one notice and an unobstructed action.
 136. **Work** · The offline workflow queue ignored search, workflow and status filters. Failed now excludes completed rows.
 
-## Final review · 48 entries
+## Final review · 49 entries
 
 1. **Connections** · A browser could silently add the lazy session strip’s height to a restored offset. The regression observed scrollTop 199 instead of 96. Disabling scroll anchoring only on the Connections page body retained 96 with the newly mounted strip.
 2. **Connections** · Reserving all of the healthy state for screen readers made the phone badge zero-width. A small check with an accessible Connected label now retains visible health and the query scope. The 320 and 390 tests require a visible badge.
@@ -191,3 +191,4 @@ These are follow-up review entries, including coverage gaps and test fixes. Some
 46. **Usage** · Grok, Antigravity and Muse transcript lookup used the provider slug as the CLI family. It now looks up the family and exact native ID and retains the configured name.
 47. **Providers** · An executable path containing spaces could lose its basename during family detection. The reader now recognizes a real path before parsing inline arguments.
 48. **Providers** · The custom provider changes took the registry builder over the function size limit. Session flag detection is now a separate helper. The original size check passed.
+49. **Documentation** · The full workspace documentation build found stale symbol references and misread loop notation and IPv6 literals as links. Corrected documentation comments in 13 source files.

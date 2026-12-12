@@ -5,8 +5,8 @@
 //! person-only there. Every action that sends something refuses an agent
 //! session's credential here ([`AGENT_REFUSED`]): an agent acts only through
 //! the governed `otto.gha_action`, replayed as the person once approved.
-//! Writes are audited as `gha.*`. The log routes are the Jenkins log
-//! engine's ([`otto_jenkins::joblog::routes::log_router`]) over [`crate::log`].
+//! Writes are audited as `gha.*`. The log handlers in
+//! [`otto_jenkins::joblog::routes`] use [`crate::log`] as their source.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
