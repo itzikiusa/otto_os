@@ -50,6 +50,6 @@ test('Usage attribution recovers after failure and fits long keys on phone', asy
   await expectNoHorizontalOverflow(page);
   const download = page.waitForEvent('download');
   await page.getByTestId('usage-export').click();
-  expect((await download).suggestedFilename()).toBe('otto-attribution-origin-30d.csv');
+  expect((await download).suggestedFilename()).toMatch(/^otto-attribution-origin-30d-otto-\d{4}-\d{2}-\d{2}\.csv$/);
   await page.screenshot({ path: '/tmp/otto-ux-screenshots/insights-r1-usage-phone-loaded.png' });
 });

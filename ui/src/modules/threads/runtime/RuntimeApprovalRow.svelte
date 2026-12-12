@@ -310,7 +310,11 @@
     font-size: var(--fs-xs);
     opacity: 0.7;
   }
-  @media (hover: none) {
+  @media (pointer: coarse), (max-width: 640px) {
+    .ra-docked .ra-actions { gap: 8px; }
+    .ra-docked .ra-btn { min-inline-size: 44px; min-block-size: 44px; height: auto; }
+  }
+  @media (hover: none), (pointer: coarse), (max-width: 640px) {
     .ra-kbd {
       display: none;
     }

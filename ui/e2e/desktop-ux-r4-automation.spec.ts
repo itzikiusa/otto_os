@@ -23,13 +23,23 @@ test('rooms: pending creation prevents duplicate Enter and preserves newer name'
     posts++; const response = await r.fetch(); await gate; await r.fulfill({ response });
   });
   await page.goto('/#/personal-agents/rooms');
-  const input = page.getByLabel('New channel name');
+  const add = page.getByRole('button', { name: 'Create a channel' });
+  const dialog = page.getByRole('dialog', { name: 'New channel' });
+  const input = dialog.getByRole('textbox');
+  await add.click();
   await input.fill('Review team'); await input.press('Enter');
-  await expect.poll(() => posts).toBe(1);
-  await input.fill('Release team'); await input.press('Enter');
-  try { await expect.poll(() => posts).toBe(1); } finally { release(); }
-  await expect(page.getByRole('button', { name: 'Review team 0 agents' })).toBeVisible();
+  try {
+    await expect.poll(() => posts).toBe(1);
+    await add.click();
+    await input.fill('Release team'); await input.press('Enter');
+    await expect(dialog).toContainText('The previous channel is still being created');
+    expect(posts).toBe(1);
+  } finally { release(); }
+  await expect(page.getByTestId('pa-channel-row')).toContainText('Review team');
   await expect(input).toHaveValue('Release team');
+  await input.press('Enter');
+  await expect(page.getByTestId('pa-channel-row')).toHaveCount(2);
+  expect(posts).toBe(2);
 });
 
 test('workflow editor: keyboard selects a step and saved input survives reload', async ({ page }) => {

@@ -2,7 +2,7 @@
 // Threads' start composer offers them (re-read each time it opens, so an
 // account added since shows up), a thread's model chip names the one it runs
 // on. An unavailable list keeps any previously selected ID intact.
-import { api } from '../api/client';
+import { api, authedResponse } from '../api/client';
 import type { ProviderAccount, ProviderAccountModels } from '../api/types';
 import { auth } from './auth.svelte';
 
@@ -34,32 +34,40 @@ export function accountModels(id: string): Promise<ProviderAccountModels> {
 /** One catalog per mounted view. The account and owner form the identity,
  *  so a late response after a switch cannot repopulate the current list. */
 export function accountCatalog(current: () => string | null | undefined) {
-  let rows = $state.raw<ProviderAccountModels | null>(null);
-  let failed = $state(false);
+  type Read = { id: string; owner: string | undefined; rows: ProviderAccountModels | null; modified: string | null; readAt: number };
+  let read = $state.raw<Read | null>(null);
   let revision = $state(0);
+  const selected = $derived(read && read.id === current() && read.owner === auth.me?.id ? read : null);
   $effect(() => {
     const id = current();
     const owner = auth.me?.id;
     void revision;
-    rows = null;
-    failed = false;
+    read = null;
     if (!id) return;
-    let active = true;
-    const owns = () => active && owner === auth.me?.id && id === current();
-    accountModels(id).then(
-      (models) => { if (owns()) rows = models; },
-      () => { if (owns()) failed = true; },
-    );
-    return () => { active = false; };
+    const request = new AbortController();
+    const owns = () => !request.signal.aborted && owner === auth.me?.id && id === current();
+    void authedResponse(`/auth/provider-accounts/${encodeURIComponent(id)}/models`, { signal: request.signal })
+      .then(async response => {
+        const rows: ProviderAccountModels = await response.json();
+        const header = response.headers.get('Last-Modified');
+        const modified = header && Number.isFinite(Date.parse(header)) ? header : null;
+        if (owns()) read = { id, owner, rows, modified, readAt: Date.now() };
+      })
+      .catch(() => {
+        if (owns()) read = { id, owner, rows: null, modified: null, readAt: Date.now() };
+      });
+    return () => request.abort();
   });
   const meta = $derived(current() && auth.meta ? {
-    ...auth.meta, provider_models: { ...auth.meta.provider_models, codex: rows ?? [] },
+    ...auth.meta, provider_models: { ...auth.meta.provider_models, codex: selected?.rows ?? [] },
   } : auth.meta);
   return {
     get meta() { return meta; },
-    get failed() { return failed; },
-    get rows() { return rows; },
-    get unavailable() { return !!current() && !rows?.length; },
+    get failed() { return selected?.rows === null; },
+    get rows() { return selected?.rows ?? null; },
+    get modified() { return selected?.modified; },
+    get readAt() { return selected?.readAt; },
+    get unavailable() { return !!current() && !selected?.rows?.length; },
     retry() { revision++; },
   };
 }

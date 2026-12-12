@@ -20,7 +20,7 @@
 
   let status = $state<SecretsStatus | null>(null);
   let loading = $state(true);
-  let loadError = $state('');
+  let { loadError = $bindable('') }: { loadError?: string } = $props();
   let securing = $state(false);
   let resetting = $state(false);
   let actionError = $state('');

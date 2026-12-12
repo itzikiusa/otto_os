@@ -17,7 +17,7 @@
   // list pane is hidden and only the report shows).
   import { insightsApi } from '../../lib/api/insights';
   import { toastError } from '../../lib/toastError';
-  import { onTabKey } from '../../lib/tabKeys';
+  import Tabs from '../../lib/components/Tabs.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
@@ -112,7 +112,7 @@
   let scheduleWarnDismissed = $state(false);
 
   function load(): Promise<void> {
-    return s.load(routeKey, true);
+    return s.load(routeKey, true, false);
   }
 
   function loadOlderReports(): Promise<void> {
@@ -450,30 +450,25 @@
 {/snippet}
 
 <div class="insights-page">
-  <PageHeader
-    title="Insights"
-    subtitle={tab === 'health'
-      ? 'What Otto can do right now — config, detected tools and stored accounts'
-      : 'Action-first reports on how you work with your agents'}
-  >
+  <PageHeader title="Insights">
     {#snippet tabs()}
       {#if !detailOnly}
-        <div class="segmented" role="tablist" tabindex="-1" aria-label="Insights view" onkeydown={onTabKey}>
-          <button role="tab" tabindex={tab === 'reports' ? 0 : -1} aria-selected={tab === 'reports'} class:active={tab === 'reports'} onclick={() => router.go('insights')}>Reports</button>
-          <button role="tab" tabindex={tab === 'health' ? 0 : -1} aria-selected={tab === 'health'} class:active={tab === 'health'} onclick={() => router.go('insights/health')}>Health</button>
-        </div>
+        <Tabs label="Insights view" tabs={[{ id: 'reports', label: 'Reports' }, { id: 'health', label: 'Health' }]}
+          value={tab} onchange={(id) => router.go(id === 'health' ? 'insights/health' : 'insights')} />
       {/if}
     {/snippet}
     {#snippet actions()}
+      {#if !detailOnly}
+        <button class="icon-btn" data-overflow="-1" data-icon="gear" data-label="Schedule settings" onclick={() => router.go('settings/insights')} aria-label="Schedule settings" title="Schedule settings">
+          <Icon name="gear" size={14} />
+        </button>
+      {/if}
       {#if tab === 'health'}
         <button class="btn small" data-icon="download" onclick={downloadBundle} disabled={bundleLoading} title="Download a redacted support bundle (secrets stripped)">
           <Icon name="download" size={12} />
           {bundleLoading ? 'Preparing…' : 'Download support bundle'}
         </button>
       {:else if !detailOnly}
-        <button class="icon-btn" data-overflow="-1" data-icon="gear" data-label="Schedule settings" onclick={() => router.go('settings/insights')} aria-label="Schedule settings" title="Schedule settings">
-          <Icon name="gear" size={14} />
-        </button>
         {#if canRun && (s.reports.length > 0 || s.loading) && !viewport.navDrawer}
           <button type="button" class="btn small ghost run-period" aria-haspopup="menu" disabled={s.loading || !!s.loadError || s.running || !!s.pollRunId} aria-label="Period to report on: {runLabel}" title="Period to report on" onclick={pickPeriod}>
             {runLabel}<Icon name="chevronDown" size={12} />
@@ -654,6 +649,9 @@
 </div>
 
 <style>
+  @media (max-width: 640px) {
+    .insights-page :global(.page-header-bar .otab) { min-block-size: 44px; }
+  }
   .insights-page {
     display: flex;
     flex-direction: column;

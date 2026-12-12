@@ -27,6 +27,7 @@ import {
 import {
   clearLiveLspDiagnostics,
   hasLiveLspDiagnosticsForFile,
+  hasReportedLspDiagnostics,
   markLiveLspDiagnostics,
 } from '../src/lib/components/cm-ide-drafts.ts';
 
@@ -353,4 +354,20 @@ test('inferGoImportPkgNames and analyzeGoImports handle /v2, .v3, go-foo suffixe
   assert.equal(hasLiveLspDiagnosticsForFile('/ws', 'repo-1/internal/svc.go'), true);
   clearLiveLspDiagnostics('/ws/repo-1');
   assert.equal(hasLiveLspDiagnosticsForFile('/ws', 'repo-1/internal/svc.go'), false);
+});
+
+test('a reconnected language server waits for a report before showing a clean document', () => {
+  const file = 'test.ts';
+  markLiveLspDiagnostics('/unit-root', file, false);
+  assert.equal(hasLiveLspDiagnosticsForFile('/unit-root', file), true);
+  assert.equal(hasReportedLspDiagnostics('/unit-root', file), false);
+  markLiveLspDiagnostics('/unit-root', '/unit-root/test.ts');
+  assert.equal(hasReportedLspDiagnostics('/unit-root', file), true);
+  clearLiveLspDiagnostics('/unit-root');
+  markLiveLspDiagnostics('/unit-root', file, false);
+  assert.equal(hasReportedLspDiagnostics('/unit-root', file), false);
+  markLiveLspDiagnostics('/unit-root', file);
+  assert.equal(hasReportedLspDiagnostics('/unit-root', file), true);
+  clearLiveLspDiagnostics('/unit-root', file);
+  assert.equal(hasReportedLspDiagnostics('/unit-root', file), false);
 });

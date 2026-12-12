@@ -104,6 +104,7 @@ class PersonalAgentsStore {
   private agentsWs = '';
   private agentsRequest = 0;
   private roomsWs = '';
+  private roomsRequest = 0;
 
   agent(id: string): PersonalAgent | undefined {
     return this.agents.find((a) => a.id === id);
@@ -386,21 +387,23 @@ class PersonalAgentsStore {
   // -- Rooms ----------------------------------------------------------------
 
   async loadRooms(workspaceId: string): Promise<void> {
+    const request = ++this.roomsRequest;
     if (this.roomsWs !== workspaceId) this.rooms = [];
     this.wsId = workspaceId;
     this.roomsWs = workspaceId;
     this.roomsError = null;
     try {
       const rooms = await personalAgentsApi.rooms(workspaceId);
-      if (this.roomsWs === workspaceId) this.rooms = rooms;
+      if (request === this.roomsRequest) this.rooms = rooms;
     } catch (e) {
-      if (this.roomsWs === workspaceId) this.roomsError = loadErrorText(e);
+      if (request === this.roomsRequest) this.roomsError = loadErrorText(e);
     }
   }
 
   async createRoom(workspaceId: string, name: string): Promise<string> {
     const room = await personalAgentsApi.createRoom(workspaceId, name);
-    await this.loadRooms(workspaceId);
+    // A late write must not switch the active list back to its originating workspace.
+    if (this.wsId === workspaceId && this.roomsWs === workspaceId) await this.loadRooms(workspaceId);
     return room.id;
   }
 

@@ -6,7 +6,8 @@
   import { ws } from '../stores/workspace.svelte';
   import LazyTerminal from './LazyTerminal.svelte';
   import { loadErrorText } from '../loadError';
-  let { provider, value = '', workspaceId, onchange }: {
+  let { provider, value = '', workspaceId, onchange, onchecked }: {
+    onchecked?: (id: string, signedIn: boolean) => void;
     provider: string; value?: string; workspaceId: string; onchange: (id: string) => void;
   } = $props();
   let accounts = $state<ProviderAccount[]>([]);
@@ -60,10 +61,13 @@
     finally { busy = false; }
   }
   async function check() {
-    busy = true; error = '';
+    busy = true; error = ''; status = '';
+    const selected = value;
     try {
-      const result = await api.get<{signed_in: boolean}>(`/auth/provider-accounts/${value}/status`);
+      const result = await api.get<{signed_in: boolean}>(`/auth/provider-accounts/${encodeURIComponent(selected)}/status`);
+      if (value !== selected) return;
       status = result.signed_in ? 'Signed in' : 'Sign-in required';
+      onchecked?.(selected, result.signed_in);
       announce(status);
     } catch (e) { error = loadErrorText(e); }
     finally { busy = false; }
@@ -76,7 +80,7 @@
   <div class="actions">
     <label>
       <span>{provider} account</span>
-      <select class="input" value={value} disabled={busy} onchange={(e) => { onchange(e.currentTarget.value); status = ''; loginSession = null; }}>
+      <select class="input" value={value} disabled={busy} onchange={(e) => { onchange(e.currentTarget.value); status = ''; error = ''; loginSession = null; }}>
         <option value="">Default CLI account</option>
         {#if value && !accounts.some((account) => account.id === value)}<option value={value}>Selected account</option>{/if}
         {#each accounts as account (account.id)}<option value={account.id}>{account.label}</option>{/each}

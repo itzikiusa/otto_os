@@ -18,6 +18,9 @@
   } = $props();
   let network = $state<SessionNetwork | null>(null);
   let error = $state('');
+  let lastGood = $state('');
+  let source = '';
+  let changeSeq = 0;
   let open = $state(untrack(() => defaultOpen));
   let busy = $state(false);
   let refresh = $state(0);
@@ -26,7 +29,17 @@
     connected: 'Connected', error: 'Error', stopped: 'Stopped', disabled: 'Direct',
   };
   $effect(() => {
-    const id = sessionId; void selectedProfileId; void refresh;
+    const id = sessionId;
+    const key = JSON.stringify([workspaceId, id, selectedProfileId]);
+    void refresh;
+    if (key !== source) {
+      source = key;
+      network = null;
+      lastGood = '';
+      error = '';
+      busy = false;
+      ++changeSeq;
+    }
     // lib/poll.ts: no timer wake-ups while the window is hidden (one catch-up
     // tick on return), no overlapping requests, failure backoff, and the
     // in-flight read is aborted when the pane unmounts. After the first read,
@@ -40,9 +53,12 @@
         // Background lane: a status poll never takes an interactive socket.
         const next = await api.bg.get<SessionNetwork>(`/sessions/${id}/network`, signal);
         if (signal.aborted) return;
-        network = next; error = '';
+        network = next;
+        lastGood = new Date().toLocaleTimeString();
+        error = '';
       } catch (e) {
         if (signal.aborted) return;
+        network = null;
         error = loadErrorText(e);
         return false;
       }
@@ -51,10 +67,11 @@
   });
   async function choose(id: string) {
     if (!onchange) return;
+    const seq = ++changeSeq;
     busy = true;
-    try { await onchange(id); refresh++; }
-    catch (e) { error = loadErrorText(e); }
-    finally { busy = false; }
+    try { await onchange(id); if (changeSeq === seq) refresh++; }
+    catch (e) { if (seq === changeSeq) error = loadErrorText(e); }
+    finally { if (seq === changeSeq) busy = false; }
   }
   // Spoken at the state edge through the shell's always-mounted announcer: a
   // live region inserted together with its text is not read (WebKit/VoiceOver).
@@ -76,7 +93,7 @@
   <summary aria-expanded={open}>
     <span class="chev" class:open aria-hidden="true"><Icon name="chevronRight" size={12} /></span>
     <span class="health-dot {healthDotClass}" aria-hidden="true"></span>
-    <span class="sum-text">Network: {network?.profile_name || (selectedProfileId ? 'selected profile' : 'none')} · {network ? (STATUS_LABEL[network.status] ?? network.status) : 'Checking…'}{#if network?.restart_required}{' · '}<span class="warn">Restart required</span>{/if}</span>
+    <span class="sum-text">Network: {network?.profile_name || (selectedProfileId ? 'selected profile' : 'none')} · {network ? (STATUS_LABEL[network.status] ?? network.status) : error ? 'Status unavailable' : 'Checking…'}{#if network?.restart_required}{' · '}<span class="warn">Restart required</span>{/if}</span>
   </summary>
   <div class="contents">
     {#if network?.status === 'connected'}<p>SSH forwards ready. Service health is not checked.</p>{/if}
@@ -103,7 +120,10 @@
         {#if endpoint.port_env}<div class="ep-line"><code>{endpoint.port_env}={endpoint.port}</code></div>{/if}
       </div>
     {/each}
-    {#if error}<p class="error">{error}</p>{/if}
+    {#if error}
+      <p class="error">{error}</p>
+      {#if !network && lastGood}<p>Last successful check at {lastGood}</p>{/if}
+    {/if}
     <button type="button" class="btn small" onclick={() => refresh++}>Refresh network status</button>
     {#if editable && onchange && open}
       <LazyMount

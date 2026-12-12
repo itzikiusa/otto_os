@@ -12,6 +12,7 @@ const KEY = 'otto_threads_chrome_v1';
 interface Persisted {
   surfaces?: ThreadsInspectorTab[];
   cardVisible?: boolean;
+  reading?: boolean;
   terminalOpen?: boolean;
   terminalIds?: string[];
   terminalSplit?: boolean;
@@ -52,6 +53,12 @@ class ThreadsChrome {
   get cardVisible(): boolean {
     return this.cardChoice ?? !['paper', 'focus', 'grid', 'index'].includes(ui.look.id);
   }
+  /** A narrower stage for the focused conversation, keeping the working panes mounted. */
+  reading = $state(false);
+  setReading(on: boolean): void {
+    this.reading = on;
+    this.save();
+  }
   /** Bottom terminal drawer under the stage. */
   terminalOpen = $state(false);
   terminalIds = $state<string[]>([]);
@@ -85,6 +92,7 @@ class ThreadsChrome {
 
   constructor() {
     const p = read();
+    this.reading = p.reading === true;
     if (Array.isArray(p.surfaces)) this.surfaces = p.surfaces.filter((s) => SURFACES.includes(s));
     if (typeof p.cardVisible === 'boolean') this.cardChoice = p.cardVisible;
     if (typeof p.terminalOpen === 'boolean') this.terminalOpen = p.terminalOpen;
@@ -117,6 +125,7 @@ class ThreadsChrome {
       const v: Persisted = {
         surfaces: this.surfaces,
         cardVisible: this.cardChoice,
+        reading: this.reading,
         terminalOpen: this.terminalOpen,
         terminalIds: this.terminalIds,
         terminalSplit: this.terminalSplit,

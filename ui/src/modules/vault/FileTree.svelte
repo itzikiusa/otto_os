@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { rowMenu } from '../../lib/rowMenu';
   import { ListSelection } from '../../lib/listSelection.svelte';
   import SelectionBar from '../../lib/components/side/SelectionBar.svelte';
@@ -415,6 +416,8 @@
   }
 
   const activePath = $derived(vault.centerMode === 'note' ? vault.notePath : vault.centerMode === 'file' ? vault.filePath : null);
+  // Keep virtual offsets in step with the actual touch targets, including iPad landscape.
+  const rowHeight = $derived(viewport.isDesktop && !navigator.maxTouchPoints ? 30 : 44);
 </script>
 
 {#snippet selHead()}
@@ -453,7 +456,7 @@
   <div class="file-items" role="tree" aria-label="Vault files" aria-multiselectable={selected.active}>
   <VirtualList
     items={flat}
-    estimateHeight={30}
+    estimateHeight={rowHeight}
     class="tree-list"
     pinnedIndex={tabIndex}
     scrollIndex={tabIndex}
@@ -467,6 +470,7 @@
         class:reserved={n.entry.reserved}
         class:drag-over={dragOver === n.entry.path}
         style:--side-depth={n.depth}
+        style:min-block-size={rowHeight + 'px'}
         role="treeitem"
         data-path={n.entry.path}
         aria-selected={selected.active && n.entry.kind !== 'dir' ? selected.has(n.entry.path) : undefined}

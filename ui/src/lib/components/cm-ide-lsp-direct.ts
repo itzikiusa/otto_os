@@ -5,7 +5,7 @@ import type { Extension } from '@codemirror/state';
 import { setDiagnostics, type Diagnostic } from '@codemirror/lint';
 import type { IdeDiagnostic } from '../api/types';
 import { fileUriToPath } from '../fileUri.ts';
-import { markLiveLspDiagnostics } from './cm-ide-drafts.ts';
+import { clearLiveLspDiagnostics, markLiveLspDiagnostics } from './cm-ide-drafts.ts';
 import {
   buildLspInitializationOptions,
   createIdeLspCompletionExtension,
@@ -95,6 +95,7 @@ export function createDirectLspExtension(
       socketAbort = new AbortController();
       const { signal } = socketAbort;
       const onDisconnect = () => {
+        clearLiveLspDiagnostics(rootPath, opts.filePath);
         ready = false;
         semLegend = null;
         rejectAllPending('LSP disconnected');
@@ -259,6 +260,7 @@ export function createDirectLspExtension(
     }
     destroy() {
       closed = true;
+      clearLiveLspDiagnostics(rootPath, opts.filePath);
       ready = false;
       semLegend = null;
       if (this.changeTimer) {

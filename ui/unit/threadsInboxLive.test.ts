@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
 
 function fixture() {
+  let row!: (id: string, seq: number, status: string) => void;
+  let mcp = false;
   const reads: ReturnType<typeof deferred<unknown>>[] = [];
   const { inboxLive } = loadSource(new URL('../src/modules/threads/threadInbox.svelte.ts', import.meta.url), {
     '../../lib/api/client': { api: { get: () => {
@@ -10,12 +12,13 @@ function fixture() {
       reads.push(read);
       return read.promise;
     } } },
+    './runtime/runtimeThreads.svelte': { runtimeThreads: { onSequence: (fn: typeof row) => { row = fn; return () => {}; } } },
     '../../lib/live': { onLive: () => () => {} },
-    './runtime/mcpAsksStore.svelte': { mcpAsks: { hold: () => () => {}, waiting: () => false } },
+    './runtime/mcpAsksStore.svelte': { mcpAsks: { hold: () => () => {}, waiting: () => mcp } },
   });
   const stop = inboxLive.mount();
   inboxLive.ensure('thread');
-  return { inboxLive, reads, stop };
+  return { inboxLive, reads, stop, row, setMcp: (flag: boolean) => { mcp = flag; } };
 }
 
 const pending = { id: 'q', status: 'pending', kind: 'question' };
@@ -47,4 +50,42 @@ test('a new inbox visit reads the current request and ignores the previous visit
   await Promise.all(reads.map(r => r.promise));
   assert.deepEqual([...inboxLive.kindsOf('thread')], ['permission']);
   leave();
+});
+
+test('reconnect clears a stale approval without hiding MCP or replacing a newer live question', async () => {
+  const { inboxLive, reads, stop, row, setMcp } = fixture();
+  reads[0].resolve(old);
+  await reads[0].promise;
+  setMcp(true);
+  row('thread', 11, 'idle');
+  assert.deepEqual([...inboxLive.kindsOf('thread')], ['permission']);
+  setMcp(false);
+  row('thread', 12, 'awaiting_permission');
+  row('thread', 12, 'awaiting_permission');
+  assert.equal(reads.length, 2);
+  inboxLive.fold({ session_id: 'thread', sequence: 13, type: 'runtime_request.updated', runtime_request: pending });
+  row('thread', 12, 'idle');
+  reads[1].resolve({ kind: 'snapshot', snapshot_sequence: 12, snapshot: { runtime_requests: [], turns: [] } });
+  await reads[1].promise;
+  assert.deepEqual([...inboxLive.kindsOf('thread')], ['question']);
+  inboxLive.fold({ session_id: 'thread', sequence: 14, type: 'turn.terminal' });
+  assert.deepEqual([...inboxLive.kindsOf('thread')], []);
+  stop();
+});
+
+test('a large wait list reads only mounted inbox rows, and a stale snapshot can be retried', async () => {
+  const { inboxLive, reads, stop, row } = fixture();
+  for (let i = 0; i < 200; i++) row('child-' + i, 12, 'awaiting_permission');
+  assert.equal(reads.length, 1);
+  reads[0].resolve(old);
+  await reads[0].promise;
+  row('thread', 12, 'awaiting_permission');
+  reads[1].resolve(old);
+  await reads[1].promise;
+  row('thread', 12, 'awaiting_permission');
+  assert.equal(reads.length, 3);
+  reads[2].resolve({ kind: 'snapshot', snapshot_sequence: 12, snapshot: {runtime_requests: [], turns: []} });
+  await reads[2].promise;
+  assert.deepEqual([...inboxLive.kindsOf('thread')], []);
+  stop();
 });

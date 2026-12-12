@@ -71,8 +71,14 @@ test('podContainers mirrors the daemon (init first, live state + restarts)', () 
     { name: 'side', image: 'envoy', ready: false, state: 'waiting:CrashLoopBackOff', restarts: 0, init: false },
   ]);
   assert.deepEqual(plain(podContainers({ spec: { containers: [{ name: 'x' }] } })), [
-    { name: 'x', image: '', ready: false, state: 'unknown', restarts: 0, init: false },
+    { name: 'x', image: '', ready: false, state: 'unknown', restarts: null, init: false },
   ]);
+  const partial = podContainers({
+    spec: { containers: [{ name: 'app' }, { name: 'proxy' }] },
+    status: { containerStatuses: [{ name: 'app', ready: true }, { name: 'proxy', restartCount: 0 }] },
+  });
+  assert.equal(partial[0].restarts, null, 'missing restart count remains unknown');
+  assert.equal(partial[1].restarts, 0, 'a measured zero is authoritative');
   assert.deepEqual(plain(podContainers(null)), []);
 });
 

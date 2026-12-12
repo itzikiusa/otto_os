@@ -37,6 +37,20 @@ function fixture() {
 const A = { id: 'A', name: 'a' };
 const B = { id: 'B', name: 'b' };
 
+test('a cached overview cannot restore a previous checkout after a fresh read', async () => {
+  const { git, find } = fixture();
+  git.allRepos = [A];
+  git.allReposLoaded = true;
+  git.openRepoTab('A');
+  const fresh = git.refreshStatus('A', { force: true });
+  find('/repos/A/status?fresh=true').resolve(status('new-checkout'));
+  await fresh;
+  find('/repos/A/overview').resolve({ status: status('previous-checkout') });
+  await flush();
+  assert.equal(git.statusById.A.branch, 'new-checkout');
+  assert.equal(git.primaryStatus.branch, 'new-checkout');
+});
+
 test('out-of-order selectPrimary keeps the latest repo\'s status', async () => {
   const { git, find } = fixture();
   void git.selectPrimary(A);

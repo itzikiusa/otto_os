@@ -22,7 +22,7 @@ for (const look of workspaceLooks) {
   if (look.id === 'atlas' || look.id === 'prism') continue; // use the shared native surfaces
   for (const mode of ['light', 'dark']) {
     test(`${look.name} ${mode} text remains readable on surfaces and selections`, () => {
-      const body = css.split(`[data-look="${look.id}"][data-scheme="${mode}"] {`)[1]?.split('}')[0];
+      const body = css.split(`[data-palette="${look.id}"][data-scheme="${mode}"] {`)[1]?.split('}')[0];
       assert.ok(body);
       const read = (name: string) => {
         const color = parseHex(body.split(`--${name}: `)[1].split(';')[0]);

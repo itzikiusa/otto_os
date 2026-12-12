@@ -76,7 +76,7 @@
     error: 'warning',
   };
   const icon = $derived(ICONS[item.type] ?? 'dot');
-  const running = $derived(item.status === 'running' || item.status === 'pending' || item.status === 'waiting');
+  const running = $derived(item.type !== 'approval_request' && (item.status === 'running' || item.status === 'pending' || item.status === 'waiting'));
   const failed = $derived(item.status === 'failed' || item.type === 'error');
   const stopped = $derived(item.status === 'cancelled' || item.status === 'interrupted');
   const label = $derived(rowLabel(item, cwd));
@@ -88,7 +88,7 @@
     return elapsed >= 1000 ? formatDuration(elapsed) : null;
   });
   // An error has no meaningful duration ("Provider error · 0ms" read as noise).
-  const took = $derived(item.type === 'error' ? null : (itemDuration(item) ?? liveElapsed));
+  const took = $derived(item.type === 'error' || item.type === 'approval_request' ? null : (itemDuration(item) ?? liveElapsed));
   function hasAtLeastNewlines(raw: string, minCount: number): boolean {
     let found = 0;
     for (let i = 0; i < raw.length; i++) {
@@ -179,7 +179,7 @@
           : item.type === 'web_search'
             ? (item.patterns?.length ?? 0) > 0
             : item.type === 'approval_request'
-              ? !!item.reason
+              ? !!(item.prompt || item.reason || cwd)
               : false,
   );
 
@@ -291,6 +291,7 @@
   {/if}
   {#if open && (hasDetail || item.detail_omitted)}
     <div class="rw-detail">
+      {#if note && cwd}<span class="rw-approval" dir="ltr">Thread folder · <bdi>{cwd}</bdi></span>{/if}
       {#if error}
         <pre class="rw-pre rw-failure" data-testid="runtime-item-error">{error}</pre>
       {/if}
@@ -358,8 +359,9 @@
             </li>
           {/each}
         </ul>
-      {:else if item.type === 'approval_request' && item.reason}
-        <p class="rw-note" dir="auto">{item.reason}</p>
+      {:else if item.type === 'approval_request'}
+        {#if item.prompt}<code class="rw-approval" dir="auto">{item.prompt}</code>{/if}
+        {#if item.reason}<p class="rw-approval" dir="auto">{item.reason}</p>{/if}
       {/if}
     </div>
   {/if}
@@ -445,6 +447,7 @@
     color: var(--danger);
     overflow-wrap: anywhere;
   }
+  .rw-approval { margin: 0; user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; }
   .rw-detail {
     display: flex;
     flex-direction: column;

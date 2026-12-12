@@ -21,7 +21,7 @@
   import { loadPtyConversationView, loadRuntimeThreadView } from '../../lib/runtimeThreadPort';
   import { toasts } from '../../lib/toast.svelte';
   import IdeAgentComposer from './agent/IdeAgentComposer.svelte';
-  import IdeContextBar, { showIdeContextMenu, showIdeSessionMenu } from './agent/IdeContextBar.svelte';
+  import IdeContextBar, { ideContextItems, showIdeSessionMenu } from './agent/IdeContextBar.svelte';
   import IdeProposalCard from './agent/IdeProposalCard.svelte';
   import {
     buildIdeAgentPrompt,
@@ -45,6 +45,7 @@
     { label: 'Write tests', prompt: 'Write tests for this file, following the project’s existing test style.' },
   ]);
   function useSuggestion(prompt: string): void {
+    if (ideAgent.composerText) return;
     ideAgent.composerText = prompt;
     requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('[data-testid="ide-agent-composer"]')?.focus());
   }
@@ -71,19 +72,46 @@
   // The runtime and PTY views each supply their own conversation context.
   // Keep file navigation scoped to this dock, independent of either preview.
   let sheet = $state(false);
+  let linkSeq = 0;
+  let linkError = $state<{ path: string; line?: number; col?: number; message: string } | null>(null);
+  $effect(() => {
+    void ideAgent.sessionId;
+    void ideAgent.panelOpen;
+    void ide.target.root;
+    linkSeq++;
+    linkError = null;
+  });
+
   async function openAgentFile(path: string, line?: number, col?: number): Promise<void> {
-    if (!ideAgent.resolveProjectCwd()) {
+    const root = ideAgent.resolveProjectCwd();
+    if (!root) {
       toasts.info('Open a local project to view this agent file');
       return;
     }
     const owner = ideAgent.sessionId;
     const file = ide.resolvePath(path);
+    const seq = ++linkSeq;
+    const previous = ide.activePath;
+    linkError = null;
+    const existing = ide.tabs.find(t => t.path === file);
+    // Load first. A delayed read must not steal the current tab from a later
+    // click, and a failed read must not strand the error behind the sheet.
+    if (!existing || existing.loading || existing.error || existing.deferred) {
+      await ide.openFile(file, { background: true });
+    }
+    if (seq !== linkSeq || owner !== ideAgent.sessionId || !ideAgent.panelOpen ||
+        root !== ideAgent.resolveProjectCwd() || previous !== ide.activePath) return;
+    const tab = ide.tabs.find(t => t.path === file);
+    if (!tab || tab.loading || tab.error) {
+      linkError = { path, line, col, message: tab?.error || 'File not ready' };
+      return;
+    }
+    const source = ide.cursorInfo;
     ideLayout.pane = 'editor';
     await ide.openFile(file, { line: line ?? 1, col, preview: false });
-    // The sheet obscures the editor. Keep it open on failure or if the user
-    // switched threads during the read. An inline agent always stays beside it.
-    const tab = ide.activeTab;
-    if (sheet && owner === ideAgent.sessionId && tab?.path === file && !tab.loading && !tab.error) closeAgentPanel();
+    if (seq !== linkSeq || owner !== ideAgent.sessionId || ide.activeTab?.path !== file) return;
+    if (line) ide.agentDestination = { file, line, previous, source };
+    if (sheet) closeAgentPanel();
   }
 
   setContext(PATH_LINK_OPTS_CTX, (): PathLinkOpts => {
@@ -180,7 +208,7 @@
      Inline beside the editor; a right sheet when there is no room, full
      width on a phone. -->
 <DetailPane
-  module="ide"
+  module="ide" shareEdge
   pane="agent"
   minContent={480}
   bind:sheet
@@ -224,6 +252,15 @@
   {/snippet}
 <div class="ia-panel" data-testid="ide-agent-panel">
 
+  {#if linkError}
+    {@const failure = linkError}
+    <LoadState variant="compact" empty what={ideBasename(failure.path)} error={failure.message}
+      onretry={() => void openAgentFile(failure.path, failure.line, failure.col)}>
+      {#snippet errorActions()}
+        <button type="button" class="icon-btn" title="Dismiss" aria-label="Dismiss file error" onclick={() => linkError = null}><Icon name="x" size={12} /></button>
+      {/snippet}
+    </LoadState>
+  {/if}
   {#if ideAgent.error}
     <div class="ia-error" use:announceShown={{ text: ideAgent.error, assertive: true }}>
       <Icon name="warning" size={13} />
@@ -302,6 +339,7 @@
             transformOutgoingText={wrapOutgoingWithIdeContext}
             transformRestoredQueuedText={restoreQueuedIdePrompt}
             onExternalContextConsumed={() => ideAgent.clearContexts()}
+            contextItems={ideContextItems}
             onopenpath={openAgentFile}
             formatAssistantText={formatAssistantMarkdown}
             hostCommands={{
@@ -331,17 +369,6 @@
               </div>
             {/snippet}
             {#snippet composerFootLeadSlot({ focusComposer })}
-              <button
-                type="button"
-                class="icon-btn"
-                aria-haspopup="menu"
-                aria-label="Attach IDE context"
-                title="Attach selection, file, diagnostic, or debug frame"
-                onclick={(e) => showIdeContextMenu(e.currentTarget, focusComposer)}
-                data-testid="ide-agent-add-context"
-              >
-                <Icon name="plus" size={13} />
-              </button>
               <button
                 type="button"
                 class="btn small ghost"
@@ -386,11 +413,14 @@
             title={ide.activePath ? `Ask about ${ideBasename(ide.activePath)}` : 'Ask about this project'}
             body="The agent sees the open file and your selection. It can explain, fix or change code; you review every edit before it’s kept."
           />
+          {#if !ideAgent.composerText}
           <div class="ia-quick-actions" role="group" aria-label="Suggested prompts" data-testid="ide-agent-suggestions">
             {#each agentSuggestions as s (s.label)}
               <button type="button" class="btn small" onclick={() => useSuggestion(s.prompt)}>{s.label}</button>
             {/each}
           </div>
+
+          {/if}
 
           {#if ideAgent.threads.length > 0}
             <div class="ia-recent" aria-label="Workspace threads">

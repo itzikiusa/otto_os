@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Announcer from '../../src/lib/components/Announcer.svelte';
   import ContextSoul from '../../src/modules/settings/ContextSoul.svelte';
   import { ws } from '../../src/lib/stores/workspace.svelte';
   import { auth } from '../../src/lib/stores/auth.svelte';
@@ -8,4 +9,5 @@
 </script>
 <button onclick={() => ws.currentId = 'one'}>Workspace one</button>
 <button onclick={() => ws.currentId = 'two'}>Workspace two</button>
+<Announcer />
 <ContextSoul />

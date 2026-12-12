@@ -8,7 +8,9 @@
 // `finish`, `queue`) for the Threads specs (e2e/*threads-groups*.spec.ts).
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { appLive } from '../live';
-import type { ProviderGoal, ProviderThread, QueuedPrompt, RuntimeCapabilities, RuntimeRequest, RuntimeSession, RuntimeSnapshot, TurnItem } from './types';
+import { shellRoutes } from '../events/routes/shell';
+import type { EventOf } from '../events/routes/types';
+import type { ProviderGoal, ProviderThread, QueuedPrompt, RuntimeCapabilities, RuntimeEventBody, RuntimeRequest, RuntimeSession, RuntimeSnapshot, TurnItem } from './types';
 
 type Out = { status?: number; json?: unknown } | undefined;
 type MockRoute = { method: string; re: RegExp; handle: (m: RegExpMatchArray, body: any, q: URLSearchParams) => Out };
@@ -62,8 +64,15 @@ function snapshot(sid: string): RuntimeSnapshot {
 }
 
 /** Deliver a runtime event the way the daemon's socket does. */
-function emit(sid: string, body: Record<string, unknown>): void {
-  appLive.dispatch({ type: 'agent_runtime_event', event: { session_id: sid, sequence: bump(sid), ts: now(), ...body } });
+function emit(sid: string, body: RuntimeEventBody): void {
+  const row = find(sid);
+  const ev: EventOf<'agent_runtime_event'> = {
+    type: 'agent_runtime_event', workspace_id: row?.workspace_id ?? 'wsp_otto', session_id: sid, owner_id: row?.created_by ?? 'usr_root',
+    event: { session_id: sid, sequence: bump(sid), ts: now(), ...body },
+  };
+  appLive.dispatch(ev);
+  // The real socket sends to live subscribers and then the shell's attention badges.
+  shellRoutes.agent_runtime_event?.(ev);
 }
 
 /** A request opened on `sid`: what the daemon publishes then — the request
@@ -123,7 +132,7 @@ Object.assign(log(), {
   /** A message waits in `sid`'s queue. */
   queue: (sid: string, text: string): void => {
     queued.set(sid, [...(queued.get(sid) ?? []), { id: `qp_${sid}_${seqs.get(sid) ?? 0}`, text, attachments: 0, created_at: now() }]);
-    emit(sid, { type: 'queue.updated', queued_prompts: queued.get(sid) });
+    emit(sid, { type: 'queue.updated', queued_prompts: queued.get(sid) ?? [] });
   },
 });
 
@@ -363,7 +372,7 @@ export const runtimeMockRoutes: MockRoute[] = [
     method: 'DELETE', re: /^\/runtime-sessions\/([^/]+)\/queue\/([^/]+)$/,
     handle: (m) => {
       queued.set(m[1], (queued.get(m[1]) ?? []).filter((q) => q.id !== m[2]));
-      emit(m[1], { type: 'queue.updated', queued_prompts: queued.get(m[1]) });
+      emit(m[1], { type: 'queue.updated', queued_prompts: queued.get(m[1]) ?? [] });
       return { status: 204 };
     },
   },

@@ -195,6 +195,9 @@ test('header and composer share a push preview, and push verifies the new HEAD a
   await expect.poll(() => remoteSubject(repo)).toBe('feat: ship the commit card');
   const head = execFileSync('git', ['-C', repo.dir, 'rev-parse', 'HEAD']).toString().trim();
   expect(heads.slice(1)).toContain(head);
+  // A successful push refreshes the remote tip in the preview. Drain that
+  // last route.fetch() before Playwright disposes the response context.
+  await page.unrouteAll({ behavior: 'wait' });
 });
 
 test('the optimistic file count cannot commit or draft against the previous index', async ({ page }, info) => {

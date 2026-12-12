@@ -26,12 +26,13 @@
   import { formatBytes, streamArtifactDownload } from './artifactDownload';
   import StageGraph from './StageGraph.svelte';
   import BuildLog from './BuildLog.svelte';
+  import FailureStageLog from './FailureStageLog.svelte';
   import { buildStem, logApi } from './log/logApi';
   import { logViewKey } from './log/logViewState.svelte';
   import InputBanner from './input/InputBanner.svelte';
   import InputCard from './input/InputCard.svelte';
   import { answeredText, type BuildInputs } from './input/buildInputs.svelte';
-  import { buildStatus, durationText } from './jenkinsModel';
+  import { buildStatus, checkoutGroups, durationText, stageLocations, stageStatus } from './jenkinsModel';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { getJenkinsViewState, setJenkinsViewState, type JenkinsBuildTab } from './jenkinsViewState';
@@ -114,6 +115,17 @@
   const st = $derived(inputs?.pending.length ? { key: 'waiting', label: 'Waiting for input', tone: 'warning' as const } : buildStatus(d));
   const elapsed = $derived(d.building ? Math.max(0, now() - d.timestamp) : d.duration_ms);
   const tests = $derived(view.tests);
+  const changes = $derived(checkoutGroups(d.changes));
+  const locations = $derived(stageLocations(view.stages.stages));
+  const selection = $derived(stage ? locations.get(stage.id)?.path ?? stage.name : 'Whole build');
+  let graphOpen = $state(false);
+  let expandedFailure = $state('');
+  function testLocation(blocks?: string[]) {
+    if (!graphView || !blocks?.length) return;
+    const matches = blocks.flatMap((id) => locations.get(id) ?? []).sort((a, b) => b.depth - a.depth);
+    if (matches[1]?.depth === matches[0]?.depth) return;
+    return matches[0];
+  }
   const InputDialog = lazyComponent(() => import('./input/InputDialog.svelte'));
   const extras = buildTabs.map((t) => ({ ...t, lazy: lazyComponent(t.load) }));
   // Ended "deploy…" stages, parallel branches too: the Environments tab reads git again when one ends.
@@ -126,7 +138,7 @@
     { id: 'log' as Tab, label: 'Log' },
     { id: 'tests' as Tab, label: 'Tests', count: tests ? (tests.failed ? `${tests.failed} failed` : tests.passed) : undefined },
     { id: 'artefacts' as Tab, label: 'Artefacts', count: d.artifacts.length || undefined },
-    { id: 'changes' as Tab, label: 'Changes', count: d.changes.length || undefined },
+    { id: 'changes' as Tab, label: 'Changes', count: changes.length || undefined },
     ...shownExtras.map((t) => ({ id: t.id, label: t.label })),
   ]);
   const version = $derived(versionText(facts ?? d));
@@ -302,7 +314,16 @@
     <p class="notice">This controller has neither Pipeline Graph View nor Stage View, so Otto shows the console only.</p>
   {:else if view.stages.stages.length > 0}
     <!-- A stage's own log is Graph View's: with Stage View only the boxes are not buttons. -->
-    <StageGraph stages={view.stages.stages} selected={stage?.id ?? null} onselect={graphView ? pickStage : undefined} />
+    {#if viewport.isPhone}
+      <button type="button" class="btn ghost graph-toggle" aria-expanded={graphOpen} onclick={() => (graphOpen = !graphOpen)}>
+        <Icon name={graphOpen ? 'chevronDown' : 'chevronRight'} size={14} />
+        <span class="grow">{selection}</span>
+        <span>{stage ? stageStatus(stage.status).label : 'Stages'}</span>
+      </button>
+    {/if}
+    {#if !viewport.isPhone || graphOpen}
+      <StageGraph stages={view.stages.stages} selected={stage?.id ?? null} onselect={graphView ? pickStage : undefined} />
+    {/if}
   {/if}
 
   <div class="tabs-row">
@@ -329,7 +350,7 @@
             <p class="none">This build recorded no test results.</p>
           {/if}
         {:else}
-          <p class="sum">{tests.passed} passed · {tests.failed} failed · {tests.skipped} skipped</p>
+          <p class="sum">All stages · {tests.passed} passed · {tests.failed} failed · {tests.skipped} skipped</p>
           {#if testsLoading && tests.failures.length === 0}
             <div class="part-error">
               <LoadState variant="compact" what="failed test details" loading empty rows={3} />
@@ -337,7 +358,18 @@
           {:else}
             <!-- By index: the same case fails in several parallel or matrix branches. -->
             {#each tests.failures as f, i (i)}
+              {@const source = testLocation(f.enclosing_blocks)}
               <div class="fail">
+                {#if source}
+                  {@const key = JSON.stringify([controller, job, d.number, i, source.stage.id])}
+                  {@const open = key === expandedFailure}
+                  <button type="button" class="btn small link stage-source" aria-expanded={open} onclick={() => expandedFailure = open ? '' : key}>
+                    {source.path} · {open ? 'Hide log' : 'View log'}
+                  </button>
+                  {#if open}
+                    <FailureStageLog {controller} {job} number={d.number} node={source.stage.id} />
+                  {/if}
+                {/if}
                 <div class="fail-name"><Icon name="x" size={12} /> <span class="mono">{f.class_name}.{f.name}</span></div>
                 {#if f.error}<pre class="mono">{f.error}</pre>{/if}
               </div>
@@ -411,9 +443,26 @@
           <p class="none">No changes since the previous build.</p>
         {:else}
           <ul class="list">
-            <!-- By index: a build that checks the same repository out twice lists a commit twice. -->
-            {#each d.changes as c, i (i)}
-              <li><button type="button" class="btn link small mono sha" onclick={() => void copyWithToast(c.commit, 'commit SHA')} title="Copy commit SHA {c.commit}">{c.commit.slice(0, 8)}</button><span class="grow" dir="auto">{c.message}</span><span class="meta">{c.author}</span></li>
+            {#each changes as group, i (i)}
+              {@const first = group[0]}
+              <li>
+                <button type="button" class="btn link small mono sha" onclick={() => void copyWithToast(first.commit, 'commit SHA')} title="Copy commit SHA {first.commit}">{first.commit.slice(0, 8)}</button>
+                <div class="change-body">
+                  <span dir="auto">{first.message}</span>
+                  <div class="meta">
+                    {first.author}{first.repository_group ? ` · Repository ${first.repository_group}` : ''}
+                    {#if group.length === 1 && first.checkout} · Checkout {first.checkout}{/if}
+                  </div>
+                  {#if group.length > 1}
+                    <details>
+                      <summary>{group.length} checkouts</summary>
+                      {#each group as c, index (index)}
+                        <div>Checkout {c.checkout ?? index + 1} · {c.author} · <bdi>{c.message}</bdi></div>
+                      {/each}
+                    </details>
+                  {/if}
+                </div>
+              </li>
             {/each}
           </ul>
         {/if}
@@ -486,6 +535,24 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
+  .graph-toggle {
+    align-self: stretch;
+    justify-content: flex-start;
+    min-inline-size: 0;
+    min-block-size: 40px;
+    margin-inline: 8px;
+    text-align: start;
+  }
+  .change-body {
+    display: grid;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+    gap: 2px;
+  }
+  .change-body summary { cursor: pointer; color: var(--accent-text); }
+  .graph-toggle .grow, .stage-source, .fail-name { overflow-wrap: anywhere; white-space: normal; }
+  .stage-source { block-size: auto; min-block-size: 32px; text-align: start; }
+  .fail pre { overflow-wrap: anywhere; }
   .part-error {
     padding: 4px 16px;
   }

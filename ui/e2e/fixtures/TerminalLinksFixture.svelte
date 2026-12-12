@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { tick } from 'svelte';
+  import { ui } from '../../src/lib/stores/ui.svelte';
   import Terminal from '../../src/lib/components/Terminal.svelte';
   import FileTree from '../../src/modules/panels/FileTree.svelte';
   import { ws } from '../../src/lib/stores/workspace.svelte';
@@ -16,6 +18,9 @@
   let termRef = $state<Terminal | null>(null);
 </script>
 <div class="toolbar">
+  {#if keepAlive}
+    <button onclick={async () => { ui.termZoomOut(); ui.termZoomOut(); await tick(); ui.termZoomReset(); }}>Zoom round trip</button>
+  {/if}
   <button onclick={() => openFile.open('/outside/Application Support/report.ts', 2, 3)}>External file</button>
   <button onclick={() => openFile.open('/slow/first.ts')}>Slow file</button>
   <button onclick={() => openFile.open('/fast/latest.ts')}>Latest file</button>

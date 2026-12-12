@@ -134,3 +134,33 @@ test('the New design sheet finds a story by typing', async ({ page }) => {
   await menu.getByRole('menuitemcheckbox', { name: new RegExp(STORY_TITLE) }).click();
   await expect(sheet.getByTestId('design-new-story')).toContainText(STORY_TITLE);
 });
+
+test('search explains body matches and restores the filtered library on clear or Escape', async ({ page }) => {
+  const { ctx, base } = await apiCtx();
+  try {
+    for (const noun of ['receipt', 'draft']) await frame(ctx, base, 'Untitled', {
+      content: `<!doctype html><html><body>Recover a ${noun} from backuplocker</body></html>`,
+    });
+  } finally {
+    await ctx.dispose();
+  }
+  await openLobby(page);
+  const search = page.getByTestId('design-search');
+  const status = page.getByTestId('design-filter-status');
+  await status.click();
+  await page.getByRole('menuitemcheckbox', { name: 'Draft', exact: true }).click();
+  await expect(status).toContainText('Draft');
+  const pane = page.locator('.page-body').filter({ has: page.getByTestId('design-lobby') });
+  await expect(page.getByTestId('design-grid').getByTestId('design-artifact-card')).toHaveCount(60);
+  for (const clear of ['button', 'Escape']) {
+    await pane.evaluate(el => { el.scrollTop = 670; });
+    await search.fill('backuplocker');
+    await expect(page.locator('.match .excerpt').filter({ hasText: /backuplocker/i })).toHaveCount(2);
+    if (clear === 'button') await page.getByTestId('design-search-clear').click();
+    else await search.press('Escape');
+    await expect(search).toHaveValue('');
+    await expect(search).toBeFocused();
+    await expect(status).toContainText('Draft');
+    await expect.poll(() => pane.evaluate(el => el.scrollTop)).toBe(670);
+  }
+});

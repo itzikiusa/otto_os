@@ -20,6 +20,7 @@ export interface PreflightFinding {
 }
 
 export interface PushPreflightReq {
+  expected_target?: import('../../lib/api/types').PushTarget;
   remote?: string;
   branch?: string;
   force?: boolean;

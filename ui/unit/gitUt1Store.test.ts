@@ -55,6 +55,19 @@ test('G-075: selecting repo B never shows repo A\'s status while B\'s read is pe
   assert.ok(calls.some((c) => c.url === '/repos/B/status'));
 });
 
+test('a Changes refresh finishing after switching repos updates only its original repo', async () => {
+  const { git, calls } = fixture();
+  void git.selectPrimary({ id: 'A', name: 'a' });
+  const refresh = git.refreshStatus('A', { force: true });
+  git.setStatus('B', st('current'));
+  void git.selectPrimary({ id: 'B', name: 'b' });
+  calls.find(c => c.url === '/repos/A/status?fresh=true')!.result.resolve(st('refreshed'));
+  await refresh;
+  assert.equal(git.primaryStatus.branch, 'current');
+  assert.equal(git.statusById.A.branch, 'refreshed');
+  assert.deepEqual({ ...git.liveRev }, { A: 1 });
+});
+
 test('G-067: a status read that started before a stage response cannot overwrite it', async () => {
   const { git, calls } = fixture();
   git.setStatus('A', st('main', [{ path: 'f', kind: 'modified', staged: false }]));

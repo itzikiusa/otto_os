@@ -22,6 +22,7 @@
   import Icon, { type IconName } from '../Icon.svelte';
   import LoadState from '../LoadState.svelte';
   import { ctxMenu, type MenuItem } from '../../contextmenu.svelte';
+  import { pullToRefresh, type RefreshList } from '../../pullToRefresh';
   import { listNav } from './listNav';
   import { LIST_HOST, type ListDetailCtx } from './context';
 
@@ -47,6 +48,7 @@
     loading?: boolean;
     error?: string | null;
     onretry?: () => void;
+    onrefresh?: RefreshList;
     /** false: no header row — the page header across the page names the pane
      *  and carries its ⋯ (Settings on desktop, design.md §7.16). */
     head?: boolean;
@@ -57,7 +59,7 @@
     testid?: string;
     children: Snippet;
   }
-  let { name, count = null, primary, secondary, menu, views, selection, searchRow, filterRow, footer, loading = false, error = null, onretry, head = true, as = 'aside', rows, testid, children }: Props = $props();
+  let { name, count = null, primary, secondary, menu, views, selection, searchRow, filterRow, footer, loading = false, error = null, onretry, onrefresh, head = true, as = 'aside', rows, testid, children }: Props = $props();
 
   const ld = getContext<ListDetailCtx | null | undefined>(LIST_HOST);
   const label = $derived(name ?? ld?.name ?? '');
@@ -131,7 +133,7 @@
   {/if}
   {#if searchRow}<div class="side-pane-search">{@render searchRow()}</div>{/if}
   {#if filterRow}<div class="side-pane-filters">{@render filterRow()}</div>{/if}
-  <div class="side-pane-body" use:listNav={{ rows }}>
+  <div class="side-pane-body" use:listNav={{ rows }} use:pullToRefresh={onrefresh}>
     {#if loading || error}
       <LoadState what={label.toLowerCase()} {loading} {error} {onretry} empty variant="compact" rows={6} />
     {:else}

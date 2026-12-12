@@ -1,3 +1,8 @@
+<script lang="ts" module>
+  // Kept only in memory. Visiting another creation path must not abandon a brief.
+  const briefs = new Map<string, { idea: string; projectId: string }>();
+</script>
+
 <script lang="ts">
   // Smart mode, the default front door: ONE box — say what you want — and
   // "Make it". The app plans the people, things, voices and sounds (a
@@ -38,7 +43,9 @@
   }
   let { project = null }: Props = $props();
   let projects = $state<ProjectChoice[]>([]);
-  let projectId = $state(untrack(() => project ?? ''));
+  const scope = untrack(() => JSON.stringify([auth.me?.id, ws.currentId, project]));
+  const initial = briefs.get(scope);
+  let projectId = $state(initial?.projectId ?? untrack(() => project ?? ''));
   const projectName = $derived(projects.find((x) => x.id === projectId)?.name ?? null);
   $effect(() => {
     void listCreations()
@@ -46,7 +53,39 @@
       .catch(() => undefined);
   });
 
-  let idea = $state('');
+  let idea = $state(initial?.idea ?? '');
+  let field = $state<HTMLTextAreaElement>()!;
+  let undo = $state<{ text: string; start: number; end: number } | null>(null);
+  $effect(() => {
+    if (idea || projectId) briefs.set(scope, { idea, projectId });
+    else briefs.delete(scope);
+  });
+
+  function insertExample(text: string): void {
+    const start = field.selectionStart;
+    const end = field.selectionEnd;
+    if (idea.length - (end - start) + text.length > field.maxLength) {
+      toasts.warn('This example won’t fit. Shorten the brief first.');
+      return;
+    }
+    const previous = { text: idea, start, end };
+    field.focus();
+    // Use the browser's undo stack where supported. The explicit Undo also
+    // works on touch devices and in webviews without insertText support.
+    if (!document.execCommand('insertText', false, text)) {
+      field.setRangeText(text, start, end, 'end');
+      idea = field.value;
+    }
+    undo = previous;
+  }
+
+  function undoExample(): void {
+    if (!undo) return;
+    idea = field.value = undo.text;
+    field.focus();
+    field.setSelectionRange(undo.start, undo.end);
+    undo = null;
+  }
   let starting = $state(false);
   let pictureFor = $state(false);
   let fileEl = $state<HTMLInputElement | null>(null);
@@ -89,6 +128,7 @@
     starting = true;
     try {
       const p = await createProduction(productionBody(wsId, text, pick ? { ...pick, effort } : null, projectId || null));
+      briefs.delete(scope);
       createStore.watchProduction(p);
       router.go(createHref('p', p.id));
     } catch (e) {
@@ -130,7 +170,7 @@
   <button type="button" class="cr-quiet" onclick={() => ((pictureFor = false), (createStore.picture = null))}>Use words instead</button>
 {:else}
   <h1 class="cr-h1">What do you want to make?</h1>
-  <p class="cr-sub" data-testid="create-project-sub">{projectName ? `The people, things and place of “${projectName}” are used again where they fit.` : 'Tell me in your own words.'}</p>
+  <p class="cr-sub" data-testid="create-project-sub">{projectName ? `The people, things and place of “${projectName}” are used again where they fit.` : 'Describe a scene. Review the plan before generating its assets.'}</p>
   <div class="cr-card">
     {#if projects.length}
       <label class="sh-project">
@@ -142,14 +182,15 @@
       </label>
     {/if}
     <label class="sh-sr" for="create-idea">Describe what you want</label>
-    <textarea id="create-idea" class="cr-field" dir="auto" maxlength="4000" placeholder="Describe what you want…" bind:value={idea} data-testid="create-idea"></textarea>
+    <textarea id="create-idea" class="cr-field" dir="auto" maxlength="4000" placeholder="Describe what you want…" bind:this={field} disabled={starting} oninput={() => (undo = null)} bind:value={idea} data-testid="create-idea"></textarea>
     <div class="cr-chips" aria-label="Ideas to try">
       {#each SMART_EXAMPLES as ex (ex.label)}
-        <button type="button" class="cr-chip" onclick={() => (idea = ex.text)}>{ex.label}</button>
+        <button type="button" class="cr-chip" disabled={starting} title="Insert example at cursor" onclick={() => insertExample(ex.text)}>{ex.label}</button>
       {/each}
     </div>
+    {#if undo}<button type="button" disabled={starting} class="sh-link" onclick={undoExample}>Undo example</button>{/if}
     <div class="sh-foot">
-      <button type="button" class="sh-link" onclick={() => fileEl?.click()}><Icon name="image" size={16} /> Use a picture</button>
+      <button type="button" class="sh-link" onclick={() => fileEl?.click()}><Icon name="image" size={16} /> Model a picture in 3D</button>
       <button
         bind:this={agentEl}
         type="button"
@@ -171,6 +212,7 @@
     <button type="button" class="cr-primary" disabled={!idea.trim() || starting} onclick={() => void makeIt()} data-testid="create-make">
       {starting ? 'Starting…' : 'Make it'}
     </button>
+    {#if projectName}<p class="sh-turn">Review the plan before generating assets.</p>{/if}
     {#if busyNow}<p class="sh-turn" data-testid="create-takes-turn">Something else is being made. You can start this one now: it takes its turn.</p>{/if}
   </div>
   <!-- Below the box: on a phone, creations in progress never push "Make it" off the screen. -->

@@ -32,7 +32,7 @@ function setup(opts: { primary?: boolean; readOnly?: boolean; visible?: boolean 
 test('an un-owned differing grid is claimed with this pane’s grid', () => {
   const t = setup();
   t.g.onFrame({ type: 'grid', cols: 80, rows: 24, owner: 'none' });
-  assert.deepEqual(JSON.parse(JSON.stringify(t.sent)), [{ type: 'claim', cols: 120, rows: 40 }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(t.sent)), [{ type: 'claim' }, { type: 'resize', cols: 120, rows: 40 }]);
   assert.deepEqual(JSON.parse(JSON.stringify(t.recorded)), [{ cols: 120, rows: 40 }]);
 });
 
@@ -63,9 +63,24 @@ test('read-only and non-primary viewers never claim; reset forgets the feed', ()
   assert.equal(t.foreign, null);
 });
 
-test('window back: the primary pane re-takes a grid another viewer changed', () => {
+test('window back while another viewer owns the PTY stays passive', () => {
   const t = setup();
   t.g.onFrame({ type: 'grid', cols: 80, rows: 24, owner: 'other' });
   t.g.onWindowBack();
+  assert.deepEqual(t.sent, []);
+  assert.ok(t.foreign);
+  t.g.claim();
   assert.deepEqual(JSON.parse(JSON.stringify(t.sent)), [{ type: 'claim', cols: 120, rows: 40 }]);
+});
+
+test('owner acknowledgement without the requested dimensions keeps the warning and repairs once', () => {
+  const t = setup();
+  t.g.onFrame({ type: 'grid', cols: 60, rows: 15, owner: 'other' });
+  t.g.onFrame({ type: 'grid', cols: 60, rows: 15, owner: 'self' });
+  assert.ok(t.foreign);
+  assert.deepEqual(JSON.parse(JSON.stringify(t.sent)), [{ type: 'resize', cols: 120, rows: 40 }]);
+  assert.equal(t.rebuilds, 0);
+  t.g.onFrame({ type: 'grid', cols: 120, rows: 40, owner: 'self' });
+  assert.equal(t.rebuilds, 1);
+  assert.equal(t.foreign, null);
 });

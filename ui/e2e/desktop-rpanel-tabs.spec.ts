@@ -252,6 +252,7 @@ test('API tab (narrow): full URL preview, params rows keep × on the row, light 
   const panel = page.locator('.rpanel');
   expect((await panel.boundingBox())!.width).toBeCloseTo(300, 0);
   await panel.getByRole('textbox', { name: 'Request URL' }).fill('https://api.example.invalid/games/attribute/get/1.0/list');
+  await expect(panel.locator('.picker-label')).toHaveText('/games/attribute/get/1.0/list');
   const params: [string, string][] = [['type', 'FEATURE'], ['page', '0'], ['size', '100'], ['sort', 'name'], ['order', 'asc'], ['q', 'a b&c']];
   for (const [k, v] of params) {
     await panel.getByRole('button', { name: /Add param/ }).click();
@@ -333,4 +334,109 @@ test('pop-out windows keep the Side panel', async ({ page }) => {
   await pick(page, 'Notes');
   await expect(page.getByRole('textbox', { name: 'Workspace notes' })).toBeVisible();
   await expectNoHorizontalOverflow(page);
+});
+
+test('touch, pen, mouse and keyboard resize from the same edge and cancellation restores focus', async ({ page }) => {
+  await page.setViewportSize({ width: 1366, height: 920 });
+  await openPage(page, 'home');
+  await toggle(page).click();
+  await pick(page, 'Notes');
+  const grip = page.getByRole('separator', { name: 'Resize the Side panel' });
+  const notes = page.getByRole('textbox', { name: 'Workspace notes' });
+  await expect(notes).toBeVisible();
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+  for (const input of ['touch', 'pen', 'mouse', 'cancel'] as const) {
+    await grip.press('Enter');
+    await expect(grip).toHaveAttribute('aria-valuenow', '440');
+    await notes.focus();
+    const box = (await grip.boundingBox())!;
+    const x = box.x + box.width / 2, y = box.y + 90;
+    if (input === 'touch' || input === 'cancel') {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x - 120, y }] });
+      await expect(grip).toHaveAttribute('aria-valuenow', '560');
+      await cdp.send('Input.dispatchTouchEvent', { type: input === 'touch' ? 'touchEnd' : 'touchCancel', touchPoints: [] });
+    } else {
+      const args = { pointerType: input, button: 'left' as const, y };
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...args, x, buttons: 1 });
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...args, x: x - 120, buttons: 1 });
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...args, x: x - 120 });
+    }
+    await expect(grip).toHaveAttribute('aria-valuenow', input === 'cancel' ? '440' : '560');
+    await expect(notes).toBeFocused();
+  }
+  await grip.press('ArrowLeft');
+  await expect(grip).toHaveAttribute('aria-valuenow', '456');
+});
+
+test('review and activity recover separate widths when reopened, with no reflow on tab switch', async ({ page }) => {
+  await page.setViewportSize({ width: 1700, height: 900 });
+  await openPage(page, 'agents');
+  await page.getByRole('button', { name: /E2E Shell/ }).first().click();
+  await toggle(page).click();
+  const grip = page.getByRole('separator', { name: 'Resize the Side panel' });
+  const width = (value: number) => expect(grip).toHaveAttribute('aria-valuenow', String(value));
+  const drag = async (to: number) => {
+    const box = (await grip.boundingBox())!;
+    const from = Number(await grip.getAttribute('aria-valuenow'));
+    const x = box.x + box.width / 2, y = box.y + 100;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + from - to, y);
+    await page.mouse.up();
+    await width(to);
+  };
+  await width(300);
+  await drag(720);
+  await pick(page, 'Activity');
+  await width(720);
+  await drag(360);
+  await page.getByTestId('rpanel-tab-git').click();
+  await width(360);
+  await toggle(page).click();
+  await toggle(page).click();
+  await width(720);
+  await page.setViewportSize({ width: 834, height: 1100 });
+  await expect(page.getByRole('dialog', { name: 'Side panel' })).toBeVisible();
+  await page.setViewportSize({ width: 1700, height: 900 });
+  await width(720);
+  await page.getByTestId('rpanel-tab-activity').click();
+  await width(720);
+  await toggle(page).click();
+  await toggle(page).click();
+  await width(360);
+});
+
+test.describe('drawer focus', () => {
+  test.use({ hasTouch: true, viewport: { width: 834, height: 1080 } });
+  test('Escape, Back and outside taps return focus one layer at a time', async ({ page }) => {
+    await openPage(page, 'home');
+    const selector = page.getByTestId('rpanel-add-tab');
+    const menu = page.locator('.ctx-menu');
+    const position = () => page.evaluate(() => [scrollX, scrollY]);
+    const before = await position();
+    for (const close of ['Escape', 'Back', 'outside']) {
+      await toggle(page).tap();
+      await selector.tap();
+      await expect(menu).toBeVisible();
+      const dismiss = async (backdrop: string) => {
+        if (close === 'Escape') await page.keyboard.press('Escape');
+        else if (close === 'Back') await page.evaluate(() => history.back());
+        else await page.locator(backdrop).tap({ position: { x: 10, y: 100 } });
+      };
+      await dismiss('.ctx-backdrop');
+      await expect(menu).not.toBeVisible();
+      await expect(selector).toBeFocused();
+      await dismiss('.drawer-backdrop');
+      await expect(selector).not.toBeVisible();
+      await expect(toggle(page)).toBeFocused();
+      expect(await position()).toEqual(before);
+    }
+    await toggle(page).tap();
+    await page.getByTestId('rpanel-more').tap();
+    await page.getByRole('menuitem', { name: 'Open Git full page' }).tap();
+    await expect(page).toHaveURL(/#\/git/);
+    await expect(page.locator('[data-shell-center] h1').first()).toBeFocused();
+  });
 });

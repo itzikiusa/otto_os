@@ -2,15 +2,19 @@
   import { onDestroy, tick } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { toastError } from '../../lib/toastError'; import { loadErrorText } from '../../lib/loadError';
+  import { formatEffortShort, formatModelLabel, type EffortLevel } from '../../lib/providerModels';
+  import { runtimeBaselineCaps } from '../../lib/providerRegistry';
+  import { providerAccounts } from '../../lib/stores/providerAccounts.svelte';
   import ModelPicker from '../../lib/components/ModelPicker.svelte';
   import AccountPicker from '../../lib/components/AccountPicker.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import FolderPicker from '../../lib/components/LazyFolderPicker.svelte';
 
+  const ThreadPicker = lazyComponent(() => import('../../lib/components/ModelPickerPopover.svelte'));
   const NetworkProfilePickerLazy = lazyComponent(() => import('../connections/NetworkProfilePicker.svelte'));
   import Icon from '../../lib/components/Icon.svelte';
-  import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
+  import SessionProviderGrid from './SessionProviderGrid.svelte';
   import ContextPreview from './ContextPreview.svelte';
   import SessionLaunchTarget from './SessionLaunchTarget.svelte';
   import DirList from './DirList.svelte';
@@ -25,7 +29,8 @@
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
-  import { allProviders, inferProviderFamily, isRuntimeProvider, providerReadiness, providerSubtitle } from '../../lib/providers';
+  import { isTouchFirst } from '../../lib/enterSends';
+  import { allProviders, inferProviderFamily, isRuntimeProvider, providerReadiness } from '../../lib/providers';
 
   /** Per-provider ceiling on one batch — a typo in the stepper shouldn't be able
    *  to fork 200 agent processes at once. */
@@ -96,6 +101,17 @@
   // Model pinned for THIS session only ('' = provider default). Reset on
   // provider switch — model ids are provider-specific.
   let model = $state('');
+  let effort = $state<EffortLevel | null>(null);
+  let modelAnchor = $state<HTMLButtonElement>();
+  let pickingModel = $state(false);
+  let savedChat: { provider: string; model: string; effort: EffortLevel | null; accounts: Record<string, string> } | null = null;
+  let savedTerminalAccounts: Record<string, string> = {};
+  const chatEfforts = $derived(kind === 'chat' ? runtimeBaselineCaps(provider, auth.meta)?.efforts ?? [] : []);
+  const chatModelLabel = $derived.by(() => {
+    const name = model ? formatModelLabel(provider, model, auth.meta) : 'Model';
+    return chatEfforts.length ? `${name} · ${effort ? formatEffortShort(effort) : 'Default effort'}` : name;
+  });
+  const unavailableChat = $derived(kind === 'chat' && !!provider && (!allP.includes(provider) || !providerReadiness(provider).available));
   let accountIds = $state<Record<string, string>>({});
   let networkProfileId = $state('');
   const networkWorkspace = $derived(scratchMode ? SCRATCH_WORKSPACE_ID : ws.current!.id);
@@ -124,9 +140,22 @@
   }
   // Only failures survive an attempt; callbacks capture the submitted request.
   let pendingSpawns = $state<PendingSpawn[]>([]);
-  // Retry replays the original request even if the form has since changed.
   const retryTarget = $derived(kind === 'terminal' ? pendingSpawns[0] : undefined);
   const launchWorkspace = $derived(retryTarget?.workspace ?? (scratchMode ? 'No workspace' : ws.current!.name));
+  const activeFolder = $derived.by(() => {
+    const active = ws.activeSession;
+    const root = ws.current?.root_path.replace(/\/+$/, '');
+    return !scratchMode && active && active.workspace_id === ws.current?.id && active.cwd?.startsWith(root + '/')
+      ? active.cwd : null;
+  });
+  const destination = $derived.by(() => {
+    if (retryTarget) return retryTarget.provider;
+    if (total > 1) return batchSummary;
+    const account = accountIds[provider];
+    const login = account ? providerAccounts().find((a) => a.id === account)?.label ?? 'Named account'
+      : provider === 'codex' || provider === 'claude' ? 'Default login' : '';
+    return [provider, login].filter(Boolean).join(' · ');
+  });
   const launchFolder = $derived((retryTarget?.cwd ?? cwd.trim()) || (scratchMode ? scratchHome : ws.current!.root_path));
   let batchFailures = $state<string[]>([]);
   let batchSuccesses = $state<string[]>([]);
@@ -149,11 +178,23 @@
       savedTerminalCounts = { ...counts };
       savedTerminalProvider = provider;
       savedTerminalModel = model;
+      savedTerminalAccounts = { ...accountIds };
       const chatCandidates: string[] = allProviders().filter((p) => p !== 'shell' && isRuntimeProvider(p, auth.meta));
       const valid = provider && chatCandidates.includes(provider) && providerReadiness(provider).available ? provider : pickDefaultFrom(chatCandidates);
-      if (valid !== provider) selectPrimary(valid);
-      counts = valid ? { [valid]: 1 } : {};
+      // A draft addressed to an unavailable provider needs a new explicit
+      // choice. Never hand the message to the workspace default on return.
+      selectPrimary(savedChat?.provider ?? valid);
+      if (savedChat) {
+        model = savedChat.model;
+        effort = savedChat.effort;
+        accountIds = savedChat.accounts;
+      }
+      counts = provider ? { [provider]: 1 } : {};
     } else {
+      savedChat = { provider, model, effort, accounts: { ...accountIds } };
+      accountIds = savedTerminalAccounts;
+      effort = null;
+      pickingModel = false;
       if (savedTerminalProvider) selectPrimary(savedTerminalProvider);
       model = savedTerminalModel;
       if (savedTerminalCounts) { counts = { ...savedTerminalCounts }; savedTerminalCounts = null; }
@@ -239,7 +280,7 @@
 
   /** Switch the primary provider without touching the batch counts. */
   function selectPrimary(p: string): void {
-    if (p !== provider) model = '';
+    if (p !== provider) { model = ''; effort = null; }
     provider = p;
   }
 
@@ -270,25 +311,24 @@
   let cardEls = $state<HTMLButtonElement[]>([]);
   let gridEl = $state<HTMLDivElement | null>(null);
 
-  // On open, pull keyboard focus into the selected card. Without this, focus
-  // stays wherever it was before ⌘T — usually the xterm textarea, so arrows
-  // (and everything else) kept going to the terminal instead of this sheet.
+  // Move focus from the terminal into the first available card on open.
   let didAutofocus = false;
   $effect(() => {
     if (didAutofocus || provider === '') return;
     didAutofocus = true;
-    queueMicrotask(() => cardEls[providers.indexOf(provider)]?.focus());
+    queueMicrotask(() => gridEl?.querySelector<HTMLButtonElement>('[role="radio"][tabindex="0"]')?.focus());
   });
 
   // Sheet-level keys: ⌘/Ctrl+Enter starts the session from anywhere in the
   // modal (unless a nested surface like FolderPicker or ContextPreview owns focus).
   let previewBoxEl = $state<HTMLDivElement | null>(null);
   function onGlobalKeydown(e: KeyboardEvent): void {
-    if (browsing !== null) return;
+    if (e.defaultPrevented || e.isComposing || confirmer.open || browsing !== null || pickingModel) return;
     const t = e.target as HTMLElement | null;
     if (optionsOpen && showPreview && previewBoxEl && t && previewBoxEl.contains(t)) return;
+    if (t?.contains(gridEl) && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) return providerKeys(e, provider);
     // ⌘↩ anywhere; ↩ on a provider tile (not its − / +: that steps the count), in the first message (⇧↩ = new line) or the title.
-    const plainEnter = e.key === 'Enter' && !e.shiftKey && !e.isComposing && !!t && (t.id === 'ns-prompt' || t.id === 'ns-title' || (!!gridEl?.contains(t) && t.getAttribute('role') === 'radio'));
+    const plainEnter = e.key === 'Enter' && !e.shiftKey && !!t && (((t.id === 'ns-prompt' || t.id === 'ns-title') && !isTouchFirst()) || (!!gridEl?.contains(t) && t.getAttribute('role') === 'radio'));
     if (((e.metaKey || e.ctrlKey) && e.key === 'Enter') || plainEnter) {
       e.preventDefault();
       if (!busy && !checkingCwd && (total > 0 || kind === 'chat')) void create();
@@ -384,7 +424,7 @@
   const noPrompt = $derived(kind === 'terminal' && !chosen.some((p) => p !== 'shell'));
   const optionChips = $derived(
     [
-      model ? `Model: ${model}` : null,
+      kind === 'terminal' && model ? `Model: ${model}` : null,
       kind === 'terminal' && Object.values(accountIds).some(Boolean) ? 'Account chosen' : null,
       kind === 'terminal' && networkProfileId ? 'Network profile' : null,
       title.trim() ? `Title: ${title.trim()}` : null,
@@ -394,7 +434,7 @@
     ].filter((c): c is string => c !== null),
   );
   /** Chat: a structured thread, opened as a chat pane here beside the terminals (chatPane.ts). */
-  async function startChat(snap?: { workspaceId: string; provider: string; cwd: string; home?: string; title: string; model: string; prompt: string }): Promise<void> {
+  async function startChat(snap?: { workspaceId: string; provider: string; cwd: string; home?: string; title: string; model: string; prompt: string; effort?: string; accountId?: string }): Promise<void> {
     busy = true;
     const args = snap ?? { workspaceId: scratchMode ? SCRATCH_WORKSPACE_ID : (ws.currentId ?? SCRATCH_WORKSPACE_ID), provider, cwd: cwd.trim(), home: ws.scratch?.root_path, title: title.trim(), model, prompt: prompt.trim() };
     const ok = await startChatPane({ ...args, meta: auth.meta });
@@ -428,7 +468,7 @@
   async function create(): Promise<void> {
     if (busy || checkingCwd) return;
     if (kind === 'chat') {
-      if (!provider || (typeof isRuntimeProvider === 'function' && !isRuntimeProvider(provider, auth.meta))) {
+      if (!provider || unavailableChat || (typeof isRuntimeProvider === 'function' && !isRuntimeProvider(provider, auth.meta))) {
         toasts.error('Choose a thread provider', 'Pick an available agent that supports Threads.');
         return;
       }
@@ -445,6 +485,8 @@
         workspaceId: scratchMode ? SCRATCH_WORKSPACE_ID : (ws.currentId ?? SCRATCH_WORKSPACE_ID),
         provider,
         cwd: rawChatDir,
+        effort: effort ?? undefined,
+        accountId: accountIds[provider] || undefined,
         home: chatHome,
         title: title.trim(),
         model,
@@ -468,6 +510,10 @@
         }
       }
       if ((typeof modalOpen === 'boolean' && !modalOpen) || (typeof submitSeq === 'number' && seq !== submitSeq)) return;
+      if (unavailableChat || provider !== chatSnap.provider || kind !== 'chat') {
+        toasts.error('Choose a thread provider', 'Check the destination before starting.');
+        return;
+      }
       return void startChat(chatSnap);
     }
     if (pendingSpawns.length) { await retryFailed(); return; }
@@ -576,6 +622,7 @@
    *  vanish on a stray key — ask first when something was entered. */
   async function requestClose(): Promise<boolean> {
     if (typeof busy !== 'undefined' && busy) return false;
+    if (typeof checkingCwd !== 'undefined' && checkingCwd) submitSeq++; // cancel even while discard confirmation is open
     const cwdEdited = typeof initialCwd === 'string' && initialCwd !== '' && cwd.trim() !== '' && cwd.trim() !== initialCwd;
     const extraDraftEdited = typeof kind === 'string' && kind === 'terminal' && typeof dirDraft === 'string' && dirDraft.trim() !== '';
     const edited = prompt.trim() !== '' || title.trim() !== '' || extraDirs.length > 0 || ((cwdEdited || extraDraftEdited) && typeof confirmer !== 'undefined');
@@ -598,6 +645,7 @@
 <svelte:window onkeydown={onGlobalKeydown} />
 
 <Modal title="New session" onclose={requestClose} dismissable={!busy}>
+  <div inert={checkingCwd || busy}>
   <div class="seg kind-seg" role="radiogroup" aria-label="Session kind" data-testid="ns-kind">
     {#each [['terminal', 'Terminal'], ['chat', 'Thread']] as [k, label] (k)}
       <button type="button" class="seg-btn" class:active={kind === k} role="radio" aria-checked={kind === k} tabindex={kind === k ? 0 : -1} onkeydown={radioKey} onclick={() => switchKind(k as 'terminal' | 'chat')}>{label}</button>
@@ -607,62 +655,9 @@
     <div id="ns-provider-label" class="provider-label">
       Provider <span class="dim">· {kind === 'terminal' ? 'use − / + to start several sessions' : 'opens a new thread in Agents'}</span>
     </div>
-    <div
-      bind:this={gridEl}
-      class="provider-grid"
-      role="radiogroup"
-      tabindex="-1"
-      aria-labelledby="ns-provider-label"
-      onkeydown={onProviderKeydown}
-    >
-      {#each providers as p, i (p)}
-        <div class="provider-card" role="none" class:selected={countOf(p) > 0} class:primary={provider === p}>
-          <button
-            bind:this={cardEls[i]}
-            class="card-main"
-            role="radio"
-            aria-checked={provider === p}
-            disabled={!providerReadiness(p).available}
-            title={providerReadiness(p).message}
-            tabindex={provider === p ? 0 : -1}
-            onclick={() => selectProvider(p)}
-          >
-            <span class="provider-name">
-              <ProviderIcon provider={p} size={14} />
-              <span>{p}</span>
-              {#if p === defaultProvider}<span class="default-badge">Default</span>{/if}
-            </span>
-            <span class="provider-desc">
-              {providerSubtitle(p)}
-            </span>
-          </button>
-          <div class="count-ctl" role="group" id={`ns-steppers-${i}`} aria-label={`${p} sessions`} style:display={kind === 'chat' ? 'none' : null}>
-            <button
-              type="button"
-              class="cbtn"
-              disabled={countOf(p) === 0}
-              aria-label={`One less ${p} session`}
-              title={`One less ${p} session`}
-              onclick={() => bump(p, -1)}
-            ><Icon name="minus" size={12} /></button>
-            <span class="count" class:zero={countOf(p) === 0} aria-hidden="true">{countOf(p)}</span>
-            <button
-              type="button"
-              class="cbtn"
-              disabled={countOf(p) >= MAX_PER_PROVIDER || !providerReadiness(p).available}
-              aria-label={`One more ${p} session`}
-              title={`One more ${p} session`}
-              onclick={() => bump(p, 1)}
-            ><Icon name="plus" size={12} /></button>
-          </div>
-        </div>
-      {/each}
-    </div>
-    <!-- The radiogroup must own radios only (VoiceOver listed the ± buttons
-         among the choices: "radio group, 12 items"). Each card's stepper stays
-         in the card visually but is reparented here in the accessibility tree,
-         a sibling group outside the radiogroup. -->
-    <div role="group" aria-label="Sessions per provider" aria-owns={providers.map((_, i) => `ns-steppers-${i}`).join(' ')}></div>
+    <SessionProviderGrid {providers} {provider} {defaultProvider} {kind} maxCount={MAX_PER_PROVIDER}
+      {countOf} {bump} {selectProvider} {onProviderKeydown} bind:gridEl bind:cardEls />
+    <span role="status">{#if unavailableChat}{provider} is unavailable. Choose a different provider to start this thread.{/if}</span>
     {#if hiddenCount > 0}<button type="button" class="btn small ghost more-prov" aria-expanded={moreOpen} data-testid="ns-more-providers" onclick={() => (moreOpen = !moreOpen)}>{moreOpen ? 'Fewer providers' : `More providers (${hiddenCount})`} <Icon name={moreOpen ? 'chevronDown' : 'chevronRight'} size={12} /></button>{/if}
     {#if total > 1}
       <span class="hint batch">Starting {total} sessions — {batchSummary}</span>
@@ -683,7 +678,7 @@
         placeholder={noPrompt ? 'A plain shell takes no first message.' : 'What should the agent start on? Sent once it is ready.'}
       ></textarea>
       <span class="hint">
-        {total > 1 ? 'Sent to every agent in this batch. ' : ''}{viewport.isPhone ? '' : '⏎ starts · ⇧⏎ new line · ⌘↩ from anywhere.'}
+        {total > 1 ? 'Sent to every agent in this batch. ' : ''}{viewport.isPhone || isTouchFirst() ? '' : '⏎ starts · ⇧⏎ new line · ⌘↩ from anywhere.'}
       </span>
     </div>
 
@@ -691,6 +686,22 @@
     <button type="button" class="btn small ghost" aria-expanded={optionsOpen} data-testid="ns-options" onclick={() => { optionsOpen = !optionsOpen; if (!optionsOpen) showPreview = false; }}>
       <Icon name={optionsOpen ? 'chevronDown' : 'chevronRight'} size={12} /> Options
     </button>
+    {#if kind === 'chat' && provider}
+      <button type="button" class="btn small ghost ns-model" data-testid="ns-model" bind:this={modelAnchor}
+        aria-haspopup="dialog" aria-expanded={pickingModel} title={chatEfforts.length ? 'Model and effort' : 'Model'}
+        disabled={busy || checkingCwd || unavailableChat}
+        onpointerenter={() => ThreadPicker.prefetch()}
+        onclick={() => { if (ThreadPicker.error) ThreadPicker.retry(); pickingModel = true; }}>
+        <span class="ellipsis">{chatModelLabel}</span>
+        <Icon name="chevronDown" size={12} />
+      </button>
+    {/if}
+    {#if activeFolder && !retryTarget && launchFolder !== activeFolder}
+      <button type="button" class="btn small ghost ns-folder" disabled={busy || checkingCwd}
+        data-testid="ns-active-folder" title={activeFolder} onclick={() => { cwd = activeFolder!; cwdError = ''; }}>
+        <Icon name="folder" size={12} /><span class="ellipsis">Use {activeFolder.split('/').at(-1)}</span>
+      </button>
+    {/if}
     {#if !optionsOpen}
       {#each optionChips as chip (chip)}<span class="opt-chip">{chip}</span>{/each}
     {/if}
@@ -729,14 +740,12 @@
     {/if}
   </div>
 
-  {#if kind === 'terminal'}
     {#each chosen.filter((p) => p === 'claude' || p === 'codex') as accountProvider (accountProvider)}
       <AccountPicker provider={accountProvider} value={accountIds[accountProvider] || ''}
         workspaceId={scratchMode ? SCRATCH_WORKSPACE_ID : ws.current!.id}
-        onchange={(id) => (accountIds[accountProvider] = id)} />
+        onchange={(id) => { accountIds[accountProvider] = id; if (kind === 'chat') { model = ''; effort = null; } }} />
     {/each}
-  {/if}
-  {#if supportsModel}
+  {#if kind === 'terminal' && supportsModel}
     <ModelPicker {provider} value={model} onchange={(m) => (model = m)} />
   {/if}
 
@@ -850,17 +859,24 @@
     {/if}
   </div>
 
+  </div>
   {#snippet footer()}
-    <SessionLaunchTarget workspace={launchWorkspace} folder={launchFolder} disabled={!!retryTarget || busy || checkingCwd}
+    <SessionLaunchTarget workspace={launchWorkspace} {destination} folder={launchFolder} disabled={!!retryTarget || busy || checkingCwd}
       onclick={() => { optionsOpen = true; void tick().then(() => cwdInputEl?.focus()); }} />
     <div class="launch-actions">
       <button class="btn" disabled={busy} onclick={requestClose}>Cancel</button>
-      <button class="btn primary" disabled={busy || checkingCwd || (kind === 'chat' ? !provider : pendingSpawns.length === 0 && total === 0)} onclick={create}>
+      <button class="btn primary" disabled={busy || checkingCwd || (kind === 'chat' ? !provider || unavailableChat : pendingSpawns.length === 0 && total === 0)} onclick={create}>
         {checkingCwd ? 'Checking folder…' : busy ? (batchProgress ? `${batchProgress.done} of ${batchProgress.total} started…` : 'Starting…') : kind === 'chat' ? 'Start thread' : pendingSpawns.length ? `Retry ${pendingSpawns.length} failed` : total > 1 ? `Start ${total} sessions` : 'Start session'}
       </button>
     </div>
   {/snippet}
 </Modal>
+
+{#if pickingModel && modelAnchor && ThreadPicker.component}
+  <ThreadPicker.component anchor={modelAnchor} providers={[provider]} {provider} model={model || null} {effort}
+    accountId={accountIds[provider] || undefined} effortLevels={chatEfforts}
+    mode="full" onmodel={(m) => (model = m ?? '')} oneffort={(e) => (effort = e)} onclose={() => (pickingModel = false)} />
+{/if}
 
 {#if browsing}
   <FolderPicker
@@ -878,6 +894,7 @@
 {/if}
 
 <style>
+  .ns-model, .ns-folder { min-inline-size: 0; max-inline-size: 100%; }
   .launch-actions { display: flex; align-items: center; gap: 8px; }
   .more-prov { align-self: flex-start; margin-block-start: var(--sp-2); }
   .kind-seg { margin-block-end: var(--sp-5); }
@@ -890,28 +907,10 @@
   .seg-btn.active { background: var(--surface); color: var(--text); box-shadow: var(--glass-shadow); }
   .seg + .hint { display: block; margin-top: 6px; }
   .home-notice { display: block; margin-top: 4px; color: var(--text-dim); }
-  .provider-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(124px, 1fr)); gap: 8px; }
-  .provider-grid:focus { outline: none; }
-  .provider-card { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); transition: border-color var(--dur-fast) ease-out, background var(--dur-fast) ease-out; }
-  .card-main { flex: 1; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 12px 6px; background: none; border: none; border-radius: var(--radius-m) var(--radius-m) 0 0; color: inherit; font: inherit; cursor: pointer; text-align: start; }
-  .card-main:hover { background: color-mix(in srgb, var(--surface-2) 70%, var(--surface)); }
-  .provider-card.selected { border-color: var(--accent); background: var(--accent-soft); }
-  .provider-card.primary { box-shadow: 0 0 0 1px var(--accent) inset; }
-  .count-ctl { display: flex; align-items: center; justify-content: flex-end; gap: 2px; padding: 0 6px 6px; }
-  .cbtn { width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface); color: var(--text-dim); font: inherit; font-size: var(--fs-m); line-height: 1; cursor: pointer; }
-  .cbtn:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
-  .cbtn:disabled { opacity: var(--disabled-opacity); cursor: default; }
   @media (pointer: coarse), (max-width: 640px) {
-    .cbtn { width: 44px; height: 44px; font-size: var(--fs-l); }
     .seg-btn { min-block-size: 44px; }
   }
-  .count { min-width: 18px; text-align: center; font-size: var(--fs-s); font-weight: 600; font-variant-numeric: tabular-nums; }
-  .count.zero { color: var(--text-dim); font-weight: 400; }
   .hint.batch { display: block; margin-top: 6px; }
-  .provider-name, .provider-desc { max-inline-size: 100%; overflow-wrap: anywhere; }
-  .provider-name { font-size: var(--fs-m); font-weight: 600; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-  .default-badge { font-size: var(--fs-xs); font-weight: 500; padding: 1px 4px; border-radius: var(--radius-s); background: var(--accent-soft); color: var(--accent-text); }
-  .provider-desc { font-size: var(--fs-xs); color: var(--text-dim); }
   .toggle-row { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; cursor: pointer; }
   .toggle-row input { margin-top: 2px; }
   .toggle-text { display: flex; flex-direction: column; gap: 1px; }

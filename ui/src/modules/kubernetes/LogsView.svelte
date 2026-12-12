@@ -5,6 +5,7 @@
   // download. Lines are windowed with `VirtualList` and capped so a chatty
   // pod can't grow the DOM or memory without bound.
   import { untrack, tick } from 'svelte';
+  import { plural } from '../../lib/plural';
   import { announce, announceShown } from '../../lib/announce.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
   import WrappedLogList from './WrappedLogList.svelte';
@@ -17,8 +18,7 @@
   import { followLogs } from '../../lib/api/k8s';
   import { k8s } from '../../lib/stores/k8s.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import type { K8sContainer } from '../../lib/api/types';
-  import { clusterLabel, safeName } from './k8s-util';
+  import { clusterLabel, safeName, type PodContainer } from './k8s-util';
   import { buildK8sLogsPacket } from './podHttp';
   import { clusterContext, kubectlLogsCmd } from './cliSnippet';
   import {
@@ -40,7 +40,8 @@
     selector?: string;
     /** Display name for downloads in workload mode. */
     title?: string;
-    containers: K8sContainer[];
+    containers: PodContainer[];
+    podRestarts?: number | null;
     /** One-shot initial container + previous-instance seed (e.g. from a crash callout). */
     initialContainer?: string;
     initialPrevious?: boolean;
@@ -49,7 +50,7 @@
     /** Workload mode: jump to one pod's own drawer (Logs tab). */
     onopenpod?: (pod: string) => void;
   }
-  let { clusterId, ns, pod = '', selector = '', title = '', containers, initialContainer = '', initialPrevious = false, instanceNote = '', onopenpod }: Props = $props();
+  let { clusterId, ns, pod = '', selector = '', title = '', containers, podRestarts, initialContainer = '', initialPrevious = false, instanceNote = '', onopenpod }: Props = $props();
 
   const multi = $derived(!pod && !!selector);
   /** Stable color per pod so interleaved lines are scannable. */
@@ -187,7 +188,7 @@
         ns,
         multi ? { selector } : { pod },
         { container: container || undefined, tail, since: since || undefined, previous, follow: wasFollow, timestamps },
-        ingest,
+        (text) => { if (!ac.signal.aborted) ingest(text); },
         ac.signal,
       );
       // Superseded while awaiting: `ring` now belongs to the new stream.
@@ -268,7 +269,19 @@
       ver++;
     });
   });
-  const matchCount = $derived((void ver, q ? shown.length : 0));
+  const shownCount = $derived((void ver, shown.length));
+  const matchCount = $derived(q ? shownCount : 0);
+  const restartLabel = $derived.by(() => {
+    if (multi) return '';
+    const count = containers.find((c) => c.name === container)?.restarts;
+    if (count != null) return plural(count, 'restart');
+    return podRestarts == null ? 'Restarts unknown' : plural(podRestarts, 'pod restart');
+  });
+  const filtering = $derived(search.trim().toLowerCase() !== q);
+  function clearFilters() {
+    search = searchQ = podFilter = '';
+    searchEl?.focus();
+  }
 
   // Stick to the bottom while following (unless the user scrolled up).
   $effect(() => {
@@ -311,6 +324,7 @@
   }
 
   function download(): void {
+    if (!shownCount || filtering) return;
     const base = pod || title || 'workload';
     downloadText(shown.map((l) => l.raw).join('\n') + '\n', `${safeName(base)}${podFilter ? '-' + safeName(podFilter) : ''}${container ? '-' + safeName(container) : ''}.log`);
   }
@@ -370,6 +384,12 @@
         {#each containers as c (c.name)}<option value={c.name}>{c.init ? `init: ${c.name}` : c.name}</option>{/each}
       </select>
     {/if}
+    <div class="instance">
+      <span>{previous ? 'Previous instance' : 'Current instance'}{restartLabel ? ` · ${restartLabel}` : ''}</span>
+      <button type="button" class="pill-toggle" class:on={previous} onclick={() => (previous = !previous)} title={previous ? 'View current logs' : 'View previous logs'}>
+        {previous ? 'View current logs' : 'Previous'}
+      </button>
+    </div>
     <select class="input log-select" bind:value={tail} aria-label="Tail lines" title="Tail">
       {#each TAILS as t (t)}<option value={t}>tail {t}</option>{/each}
     </select>
@@ -382,9 +402,7 @@
     <button class="pill-toggle" class:on={timestamps} onclick={() => (timestamps = !timestamps)} aria-pressed={timestamps}>
       <Icon name="clock" size={12} /> Timestamps
     </button>
-    <button class="pill-toggle" class:on={previous} onclick={() => (previous = !previous)} aria-pressed={previous} title="Logs of the previous (crashed) container instance">
-      Previous
-    </button>
+
     <button class="pill-toggle" class:on={wrapLines} onclick={() => (wrapLines = !wrapLines)} aria-pressed={wrapLines} title="Wrap long log lines">
       Wrap
     </button>
@@ -395,12 +413,12 @@
       {#if q}<span class="count mono num">{matchCount}</span>{/if}
     </div>
     {#if ws.current}
-      <button class="icon-btn" onclick={sendLogsToAgent} title="Send visible logs to a running agent (scrubbed & capped preview)" aria-label="Send logs to agent" disabled={!shown.length}><Icon name="send" size={13} /></button>
+      <button class="icon-btn" onclick={sendLogsToAgent} title="Send visible logs to a running agent (scrubbed & capped preview)" aria-label="Send logs to agent" disabled={!shownCount || filtering}><Icon name="send" size={13} /></button>
     {/if}
     <button class="icon-btn" onclick={copyKubectlLogs} title="Copy as kubectl logs" aria-label="Copy as kubectl logs" data-testid="k8s-logs-copy-kubectl"><Icon name="terminal" size={13} /></button>
-    <button class="icon-btn" onclick={() => void copyWithToast(shown.map((l) => l.raw).join('\n'), 'logs')} title="Copy logs" aria-label="Copy logs" disabled={!shown.length}><Icon name="copy" size={13} /></button>
+    <button class="icon-btn" onclick={() => void copyWithToast(shown.map((l) => l.raw).join('\n'), 'logs')} title="Copy logs" aria-label="Copy logs" disabled={!shownCount || filtering}><Icon name="copy" size={13} /></button>
     <button class="icon-btn" onclick={() => void start()} title="Refresh logs" aria-label="Refresh logs"><Icon name="refresh" size={13} /></button>
-    <button class="icon-btn" onclick={download} title="Download" aria-label="Download logs" disabled={!lineCount}><Icon name="arrowDown" size={13} /></button>
+    <button class="icon-btn" onclick={download} title={`Download ${plural(shownCount, 'line')}`} aria-label="Download logs" aria-describedby="log-export-count" disabled={!shownCount || filtering}><Icon name="arrowDown" size={13} /></button>
   </div>
 
   {#if instanceNote}
@@ -424,6 +442,8 @@
   <div class="logs-body" dir="ltr" bind:this={wrapEl} onscrollcapture={onScroll}>
     {#if !lineCount && !error}
       <div class="dim pad">{streaming ? 'Waiting for output…' : 'No log lines.'}</div>
+    {:else if lineCount && !shownCount}
+      <div class="pad dim">No matching lines. <button type="button" class="btn small" onclick={clearFilters}>Clear search</button></div>
     {:else if wrapLines}
       <WrappedLogList
         items={shown}
@@ -440,7 +460,8 @@
   </div>
 
   <div class="logs-foot">
-    <span class="dim">{lineCount}{lineCount >= MAX_LINES || omittedLines > 0 ? '+' : ''} lines{multi && pods.length ? ` · ${pods.length} pods` : ''}{podFilter ? ` · ${(void ver, shown.length)} from ${podFilter}` : ''}{q ? ` · ${matchCount} match` : ''}</span>
+    <span class="sr-only" id="log-export-count">{plural(shownCount, 'line')} available for download</span>
+    <span class="dim">{lineCount}{lineCount >= MAX_LINES || omittedLines > 0 ? '+' : ''} {lineCount === 1 ? 'line' : 'lines'}{multi && pods.length ? ` · ${pods.length} pods` : ''}{podFilter ? ` · ${(void ver, shown.length)} from ${podFilter}` : ''}{q ? ` · ${matchCount} match` : ''}</span>
     {#if streaming && follow}<span class="live"><span class="live-dot"></span> live</span>{/if}
     {#if streamDisconnected && follow && !streaming && !error}
       <span class="disc" use:announceShown={'Log stream disconnected'}>Stream disconnected</span>
@@ -471,6 +492,13 @@
     min-height: 0;
     overflow: hidden;
   }
+  .instance {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-s);
+    flex-wrap: wrap;
+  }
   .logs-bar {
     display: flex;
     align-items: center;
@@ -478,6 +506,8 @@
     padding: 6px 10px;
     border-block-end: 1px solid var(--separator);
     flex-wrap: wrap;
+    max-block-size: 45%;
+    overflow-y: auto;
     flex-shrink: 0;
   }
   .logs-bar :global(.pill-toggle.on) { background: var(--sel-fill); border-color: var(--sel-edge); color: var(--text); }

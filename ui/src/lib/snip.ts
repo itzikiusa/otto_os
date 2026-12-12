@@ -64,8 +64,11 @@ let capturing = false;
 
 /** Trigger the capture flow. Re-entrancy-guarded client-side (the daemon also
  *  409s a concurrent capture — e.g. one started from another window). */
-export async function startSnip(): Promise<void> {
-  if (capturing) return;
+export async function startSnip(onFailure?: (message: string) => void): Promise<void> {
+  if (capturing) {
+    onFailure?.('already in progress');
+    return;
+  }
   capturing = true;
   try {
     const resp = await snipApi.capture();
@@ -73,7 +76,8 @@ export async function startSnip(): Promise<void> {
     await openSnipEditor(resp.snip.id);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    if (msg.includes('already in progress')) {
+    if (onFailure) onFailure(msg);
+    else if (msg.includes('already in progress')) {
       toasts.warn('A screen capture is already in progress');
     } else {
       toasts.error('Couldn’t capture the screen', msg);

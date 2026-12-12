@@ -54,6 +54,7 @@ export function turnUsageBreakdown(u: TurnTokenUsage, provider?: string): { labe
   return [
     { label: 'Input', value: count(inputKnown ? u.input_tokens : undefined) },
     { label: 'Of which cached', value: count(u.cached_input_tokens) },
+    ...(u.cache_write_tokens == null ? [] : [{ label: 'Of which written to cache', value: count(u.cache_write_tokens) }]),
     { label: 'Output', value: count(outputKnown ? turnOutput(u, provider) : undefined) },
     { label: 'Of which reasoning', value: count(u.reasoning_tokens) },
   ];

@@ -1,14 +1,15 @@
 <script lang="ts">
-  // The Usage page's one chart: spend per day (cost by default, tokens one tap
+  // The Usage page's one chart: activity per day (tokens by default, cost one tap
   // away). Hand-rolled SVG, no dependencies: labelled y ticks, thinned day
   // ticks, one keyboard-reachable hit target per bar (arrows / Home / End move,
   // chartKeys.ts) and a Day picker that says the selected day in words — the
   // same details on a phone, where there is no hover.
+  import Icon from '../../lib/components/Icon.svelte';
   import { formatCount, formatUsd } from '../../lib/metric-format';
   import type { DailyUsage } from '../../lib/api/usage.svelte';
   import { handleBarChartKey } from './chartKeys';
   import { calendarDayRange } from './calendarDays';
-  import { breakdownTitle, shortDay, tokenSegs } from './tokenParts';
+  import { shortDay, tokenSegs } from './tokenParts';
   import { usageUi } from './usageUiState.svelte';
 
   let { daily, days }: { daily: DailyUsage[]; days: number } = $props();
@@ -37,6 +38,7 @@
 
   const cost = $derived(usageUi.chartMetric === 'cost');
   const fmt = (v: number): string => (cost ? formatUsd(v) : formatCount(v));
+  const tickText = (n: number): string => cost && n >= 1000 ? '$' + formatCount(n) : fmt(n);
   const peak = $derived.by(() => {
     let max = 0;
     for (let i = 0; i < daily.length; i++) {
@@ -49,18 +51,18 @@
     calendarDaily.find((d) => d.day === usageUi.selectedDailyKey) ?? daily.at(-1) ?? calendarDaily.at(-1),
   );
   const dayKeys = $derived(calendarDaily.map((d) => d.day));
-  const TOKEN_LEGEND = [
-    { label: 'Input', color: 'var(--cat-1)' },
-    { label: 'Cache write', color: 'var(--cat-2)' },
-    { label: 'Cache read', color: 'var(--cat-3)' },
-    { label: 'Output', color: 'var(--cat-4)' },
-  ] as const;
+  const selectedIndex = $derived(dayKeys.indexOf(selected?.day ?? ''));
+  const peakDay = $derived(calendarDaily.find(d => (cost ? d.cost_usd : d.total_tokens) === peak));
+  function step(offset: number): void {
+    const target = dayKeys[selectedIndex + offset];
+    if (target) usageUi.selectedDailyKey = target;
+  }
 
   let width = $state(500);
-  const SVG_W = $derived(Math.max(240, width || 500));
-  const SVG_H = 120;
-  const AXIS_L = 52;
-  const AXIS_B = 22;
+  const SVG_W = $derived(Math.max(1, width || 500));
+  const SVG_H = 168;
+  const AXIS_L = 60;
+  const AXIS_B = 26;
   const plotH = SVG_H - AXIS_B;
   // Four ticks from 0 to a "nice" ceiling (never below one unit, so a
   // near-empty window cannot repeat a label).
@@ -73,9 +75,9 @@
   const yMax = $derived(yTicks[3] || 1);
   // Keep day labels at least 52 px apart.
   function showX(i: number, n: number): boolean {
-    return i % Math.max(1, Math.ceil((52 * n) / Math.max(1, SVG_W - AXIS_L))) === 0;
+    return i % Math.max(1, Math.ceil((64 * n) / Math.max(1, SVG_W - AXIS_L))) === 0;
   }
-  const dayText = (d: DailyUsage): string => `${shortDay(d.day)} · ≈ ${formatUsd(d.cost_usd)} · ${d.total_tokens.toLocaleString()} tokens`;
+  const dayText = (d: DailyUsage): string => `${shortDay(d.day)} · ${d.total_tokens.toLocaleString()} tokens${cost ? ' · ≈ ' + formatUsd(d.cost_usd) : ''}`;
 
   interface DailyBar {
     d: DailyUsage;
@@ -88,7 +90,8 @@
     shortLabel: string;
   }
 
-  const barW = $derived(Math.max(2, Math.min(40, ((SVG_W - AXIS_L) / Math.max(1, calendarDaily.length)) * 0.7)));
+  const lane = $derived((SVG_W - AXIS_L) / Math.max(1, calendarDaily.length));
+  const barW = $derived(Math.min(44, lane * 0.78));
   const bars = $derived.by((): DailyBar[] => {
     const n = calendarDaily.length;
     if (n === 0) return [];
@@ -121,39 +124,33 @@
         segs,
         ariaLabel,
         tooltip: `${ariaLabel} · ${breakdown}`,
-        showX: showX(i, n),
+        showX: showX(i, n) && cx <= SVG_W - 24,
         shortLabel: shortDay(d.day),
       };
     }
     return out;
   });
-  const selectedBreakdown = $derived(selected ? breakdownTitle(selected) : '');
+
 </script>
 
 <section class="chart" aria-labelledby="usage-chart-title">
   <div class="chart-head">
     <h3 id="usage-chart-title">{cost ? 'Cost per day' : 'Tokens per day'}</h3>
-    <div class="segmented" role="group" aria-label="Chart shows">
-      <button aria-pressed={cost} onclick={() => (usageUi.chartMetric = 'cost')}>Cost</button>
-      <button aria-pressed={!cost} onclick={() => (usageUi.chartMetric = 'tokens')}>Tokens</button>
-    </div>
+    {#if peakDay && peak > 0}
+      <button class="peak" onclick={() => (usageUi.selectedDailyKey = peakDay!.day)} title="Inspect the busiest day">
+        Peak · {shortDay(peakDay.day)} · {fmt(peak)}
+      </button>
+    {/if}
   </div>
   {#if daily.length === 0 || peak === 0}
     <p class="dim small" data-testid="daily-cost-empty">Nothing recorded in this window.</p>
   {:else}
-    {#if !cost}
-      <div class="legend" aria-label="Token breakdown colors">
-        {#each TOKEN_LEGEND as item (item.label)}
-          <span class="lg"><i style="background: {item.color}"></i>{item.label}</span>
-        {/each}
-      </div>
-    {/if}
     <div class="usage-chart" bind:clientWidth={width}>
-      <svg class="daily-svg" viewBox="0 0 {SVG_W} {SVG_H}" role="group" aria-label="{cost ? 'Cost' : 'Tokens'} per day over the last {days} days, peak {fmt(peak)}">
+      <svg class="daily-svg" viewBox="0 0 {SVG_W} {SVG_H}" direction="ltr" role="group" aria-label="{cost ? 'Cost' : 'Tokens'} per day over the last {days} days, peak {fmt(peak)}">
         {#each yTicks as tick (tick)}
           {@const y = plotH - (tick / yMax) * plotH}
           <line class="grid-line" x1={AXIS_L} y1={y} x2={SVG_W} y2={y} />
-          <text class="axis-label y-label" x={AXIS_L - 4} y={y + 4} text-anchor="end">{fmt(tick)}</text>
+          <text class="axis-label y-label" x={AXIS_L - 4} y={y + 2} text-anchor="end">{tickText(tick)}</text>
         {/each}
         {#each bars as b, i (b.d.day)}
           {#if cost}
@@ -172,7 +169,7 @@
             onclick={() => (usageUi.selectedDailyKey = b.d.day)}
             onfocus={() => (usageUi.selectedDailyKey = b.d.day)}
             onkeydown={(event) => handleBarChartKey(event, dayKeys, i, 'data-daily-bar', (k) => (usageUi.selectedDailyKey = k))}
-            x={b.cx - barW / 2} y={0} width={barW} height={plotH}>
+            x={b.cx - lane / 2} y={0} width={lane} height={plotH}>
             <title>{b.tooltip}</title>
           </rect>
           {#if b.showX}<text class="axis-label" x={b.cx} y={SVG_H - 4} text-anchor="middle">{b.shortLabel}</text>{/if}
@@ -182,10 +179,19 @@
     </div>
     {#if selected}
       <div class="usage-chart-details" data-testid="usage-daily-details">
-        <label>Day <select class="input" aria-label="Chart day" value={selected.day} onchange={(event) => (usageUi.selectedDailyKey = event.currentTarget.value)}>
-          {#each calendarDaily as d (d.day)}<option value={d.day}>{d.day}</option>{/each}
-        </select></label>
-        <p role="status">{selected.day} · ≈ {formatUsd(selected.cost_usd)} · {selected.total_tokens.toLocaleString()} tokens · {selectedBreakdown}</p>
+        <div class="picker">
+          <button class="icon-btn step-day" title="Previous day" aria-label="Previous day" disabled={selectedIndex <= 0} onclick={() => step(-1)}><Icon name="chevronLeft" size={14} /></button>
+          <select class="input" aria-label="Chart day" value={selected.day} onchange={(event) => (usageUi.selectedDailyKey = event.currentTarget.value)}>
+            {#each calendarDaily as d (d.day)}<option value={d.day}>{d.day}</option>{/each}
+          </select>
+          <button class="icon-btn step-day" title="Next day" aria-label="Next day" disabled={selectedIndex >= dayKeys.length - 1} onclick={() => step(1)}><Icon name="chevronRight" size={14} /></button>
+        </div>
+        <p role="status"><span class="sr-only">{selected.day} · </span>{selected.total_tokens.toLocaleString()} tokens{#if cost} · ≈ {formatUsd(selected.cost_usd)}{/if}</p>
+        <div class="legend">
+          {#each tokenSegs(selected) as segment (segment.label)}
+            <span class="lg" title={segment.v.toLocaleString()}><i style:background={segment.color}></i>{segment.label} <b>{formatCount(segment.v)}</b></span>
+          {/each}
+        </div>
       </div>
     {/if}
   {/if}
@@ -195,7 +201,7 @@
   .chart {
     display: flex;
     flex-direction: column;
-    gap: var(--sp-4);
+    gap: var(--sp-5);
     min-inline-size: 0;
   }
   .chart-head {
@@ -217,7 +223,7 @@
     display: flex;
     flex-wrap: wrap;
     gap: 4px 12px;
-    font-size: var(--fs-xs);
+    font-size: var(--fs-s);
     color: var(--text-dim);
   }
   .lg {
@@ -234,7 +240,7 @@
   }
   .daily-svg {
     inline-size: 100%;
-    block-size: 130px;
+    block-size: 168px;
     display: block;
     overflow: visible;
   }
@@ -252,7 +258,7 @@
   }
   .axis-label {
     fill: var(--text-dim);
-    font-size: var(--fs-xs);
+    font-size: var(--fs-s);
     font-variant-numeric: tabular-nums;
   }
   .y-label {
@@ -265,6 +271,7 @@
   .bar-hit:hover,
   .bar-hit:focus-visible,
   .bar-hit[aria-pressed='true'] {
+    fill: var(--accent-soft);
     stroke: var(--accent-text);
     stroke-width: 1;
     outline: none;
@@ -274,18 +281,17 @@
     overflow-wrap: anywhere;
     color: var(--text-dim);
   }
-  .usage-chart-details label {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--sp-4);
-  }
-  .usage-chart-details select {
-    max-inline-size: 100%;
-  }
-  .usage-chart-details p {
-    margin-block: var(--sp-3) 0;
-    line-height: 1.5;
+  .usage-chart-details { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+  .picker { display: flex; align-items: center; gap: var(--sp-1); max-inline-size: 100%; }
+  .picker .step-day { font-size: var(--fs-xl); }
+  .picker select { max-inline-size: 100%; min-inline-size: 0; }
+  .usage-chart-details p { margin: 0; font-weight: 500; color: var(--text); }
+  .peak { background: var(--accent-soft); border-radius: var(--radius-s); border: 0; color: var(--accent-text); font-size: var(--fs-s); cursor: pointer; padding: var(--sp-2); }
+  .legend { inline-size: 100%; justify-content: space-between; }
+  .lg b { font-weight: 500; color: var(--text); }
+  @container (max-width: 540px) {
+    .legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .lg b { margin-inline-start: auto; }
   }
   .dim {
     color: var(--text-dim);
@@ -296,8 +302,9 @@
   }
   @media (pointer: coarse) {
     .usage-chart-details select,
-    .segmented > button {
+    .peak, .picker .step-day {
       min-block-size: 44px;
+      min-inline-size: 44px;
     }
   }
 </style>

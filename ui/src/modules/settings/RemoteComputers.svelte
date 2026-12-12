@@ -16,7 +16,7 @@
   import { phoneDevice } from '../../lib/stores/phoneDevice.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { sectionLabel } from './sections';
-  import { parseRemote, savedRemotes, tailnetMacs } from './remoteComputer';
+  import { parseRemote, remoteLabels, remoteSuggestion, savedRemotes, tailnetMacs } from './remoteComputer';
   import SectionIntro from './SectionIntro.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
 
@@ -27,6 +27,8 @@
   const key = $derived(!onclose && auth.me && !auth.isImpersonating ? `otto.remoteComputers:${current}:${auth.me.id}` : null);
   let address = $state('');
   const target = $derived(parseRemote(address, current));
+  const suggestion = $derived(remoteSuggestion(address, current));
+  let labels = $state<Record<string, string>>({});
   let error = $state('');
   let field: HTMLInputElement;
   let saved = $state<string[]>([]);
@@ -37,7 +39,11 @@
 
   $effect(() => {
     const owner = key;
-    const refresh = () => { saved = savedRemotes(owner && lsGet(owner), current); };
+    const refresh = () => {
+      const origins = savedRemotes(owner && lsGet(owner), current);
+      saved = origins;
+      labels = remoteLabels(owner && lsGet(owner + '.labels'), origins);
+    };
     refresh();
     address = '';
     error = '';
@@ -46,7 +52,7 @@
     loadError = emptyText = '';
     if (!owner) return;
     function changed(e: StorageEvent): void {
-      if (e.key === owner || e.key === null) refresh();
+      if (e.key === owner || e.key === owner + '.labels' || e.key === null) refresh();
     }
     window.addEventListener('storage', changed);
     return () => window.removeEventListener('storage', changed);
@@ -64,9 +70,11 @@
       if (owner !== key) return;
       peers = tailnetMacs(status, current);
       loadError = status.error ?? '';
-      emptyText = !status.installed || !status.logged_in
-        ? 'Sign in to Tailscale on this Mac, or enter an HTTPS address above.'
-        : 'No other online Macs with a Tailscale name.';
+      emptyText = !status.installed
+        ? 'Tailscale isn’t installed on the Mac running Otto. Install it there or enter an HTTPS address above.'
+        : !status.logged_in
+          ? 'Sign in to Tailscale on the Mac running Otto, or enter an HTTPS address above.'
+          : 'No other online Macs with a Tailscale name.';
     } catch (e) {
       if (owner === key) loadError = loadErrorText(e);
     } finally {
@@ -79,6 +87,26 @@
     lsSet(owner, value);
     if (lsGet(owner) === value) saved = entries;
     else toasts.error('Couldn’t update saved computers', 'Allow storage on this device and try again.');
+  }
+
+  function saveLabels(owner: string, entries: Record<string, string>): void {
+    const name = owner + '.labels';
+    const value = JSON.stringify(entries);
+    lsSet(name, value);
+    if (lsGet(name) === value) labels = entries;
+    else toasts.error('Couldn’t save computer names', 'Allow storage on this device and try again.');
+  }
+
+  async function rename(origin: string): Promise<void> {
+    const owner = key;
+    if (!owner) return;
+    const name = await confirmer.promptText(origin, {
+      title: 'Name this computer on this device', confirmLabel: 'Save', allowEmpty: true,
+      initial: labels[origin] ?? '', placeholder: 'Leave blank to use the address',
+      validate: (s) => s.length > 64 ? 'Use up to 64 characters.' : null,
+    });
+    if (name == null || key !== owner || !saved.includes(origin)) return;
+    saveLabels(owner, { ...labels, [origin]: name.trim() });
   }
 
   async function connect(raw: string): Promise<void> {
@@ -96,7 +124,7 @@
     }
     const owner = key;
     const { value, remember } = await confirmer.choose(
-      `Open ${origin} in your browser?\n\nCheck the address before signing in. This window stays open and keeps its own Otto session.`,
+      `Open ${origin} in a new browser tab?\n\nSign in separately there. This window stays connected to ${current}.`,
       {
         title: 'Connect to another Otto?',
         options: [{ label: 'Open in browser', value: 'open', kind: 'primary' }],
@@ -116,6 +144,7 @@
       title: 'Forget computer?', confirmLabel: 'Forget',
     })) || owner !== key) return;
     store(owner, saved.filter((item) => item !== origin));
+    if (!saved.includes(origin)) saveLabels(owner, remoteLabels(JSON.stringify(labels), saved));
     await tick();
     field.focus();
   }
@@ -129,8 +158,15 @@
         autocapitalize="off" spellcheck="false" placeholder="https://studio.example.com"
         bind:this={field} bind:value={address} oninput={() => (error = '')}
         aria-invalid={!!error} aria-describedby={error ? 'remote-error' : 'remote-help'} />
-      <button class="btn primary" type="submit" disabled={!address.trim()}>{onclose ? 'Open in browser' : 'Connect…'}</button>
+      <button class="btn primary" type="submit" disabled={!address.trim()}>{onclose ? 'Open in browser' : 'Review address…'}</button>
     </div>
+    {#if suggestion}
+      <button class="btn suggestion" type="button" onclick={() => {
+        address = suggestion ?? address;
+        error = '';
+        field.focus();
+      }}>Use <bdi dir="ltr">{suggestion}</bdi></button>
+    {/if}
     {#if error}
       <p class="problem" id="remote-error" use:announceShown={{ text: error, assertive: true }}>{error}</p>
     {/if}
@@ -163,14 +199,13 @@
             <summary>Find a Mac on Tailscale</summary>
             <LoadState what="Tailscale devices" variant="compact" {loading} error={loadError} empty={!peers.length} onretry={loadPeers}>
               {#snippet emptyView()}<p>{emptyText}</p>{/snippet}
-              <p>Choose an online Mac to fill the address. Check that it runs Otto before signing in.</p>
-              <select class="input" dir="ltr" aria-label="Online Macs" onchange={(event) => {
+              <p>Online in Tailscale. You’ll still need Otto running on that Mac and a separate sign-in.</p>
+              <select class="input" dir="ltr" aria-label="Online Macs" value={peers.includes(address) ? address : ''} onchange={(event) => {
                 address = event.currentTarget.value;
                 error = '';
-                event.currentTarget.selectedIndex = 0;
                 field.focus();
               }}>
-                <option value="" disabled selected>Choose a Mac…</option>
+                <option value="" disabled>Choose a Mac…</option>
                 {#each peers as peer (peer)}
                   <option value={peer}>{peer}</option>
                 {/each}
@@ -186,8 +221,9 @@
           <div class="computer" role="listitem">
             <button class="open" onclick={() => void connect(origin)}>
               <Icon name="external" size={14} />
-              <bdi dir="ltr">{origin}</bdi>
+              <span>{#if labels[origin]}<strong>{labels[origin]}</strong>{/if}<bdi dir="ltr">{origin}</bdi></span>
             </button>
+            <button class="btn" aria-label="Rename {origin}" onclick={() => void rename(origin)}>Name</button>
             <button class="icon-btn" title="Forget {origin}" aria-label="Forget {origin}" onclick={() => void forget(origin)}>
               <Icon name="x" size={14} />
             </button>
@@ -250,6 +286,20 @@
     color: var(--accent-text);
     cursor: pointer;
     font: inherit;
+  }
+  .open span, .suggestion {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .open strong { display: block; color: var(--text); }
+  .suggestion { block-size: auto; flex-wrap: wrap; }
+  @media (max-width: 640px) {
+    .connect { flex-direction: column; align-items: stretch; }
+    .connect input { flex: none; }
+    .connect :is(input, button), select, summary, .computer button { min-block-size: 44px; }
+    .computer { flex-wrap: wrap; }
+    .open { flex-basis: 100%; }
   }
   .open:hover bdi {
     text-decoration: underline;

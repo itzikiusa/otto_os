@@ -4,6 +4,7 @@
   // cost + tokens per group. Loads only while this view is open; the page's
   // one Export saves the rows shown (handed out through `onrows`).
   import { api } from '../../lib/api/client';
+  import { usageUi } from './usageUiState.svelte';
   import { usage } from '../../lib/api/usage.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -12,7 +13,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { copyAsJson } from '../../lib/components/exporters';
   import { scrollFocus } from './scrollFocus';
-  import type { AttributionRow, AttributionDim } from './types';
+  import type { AttributionQuery, AttributionRow, AttributionDim } from './types';
   import { DIM_LABELS } from './types';
   import { formatCount, formatUsd } from '../../lib/metric-format';
 
@@ -23,7 +24,7 @@
   const partialRetention = $derived(rawRetentionDays !== null && rawRetentionDays > 0 && days > rawRetentionDays);
   let selectedDim: AttributionDim = $state('origin');
   let rows: AttributionRow[] = $state([]);
-  $effect(() => onrows?.(rows, selectedDim));
+
 
   const DIMS: AttributionDim[] = [
     'origin',
@@ -46,6 +47,8 @@
   /** Last load failure — shown inline with Retry (an empty table would read
    *  as "nothing attributed", which is not what happened). */
   let error = $state('');
+  // Suppress the previous CSV while the table is refreshing.
+  $effect(() => onrows?.(loading || error ? [] : rows, selectedDim));
   let copiedRow: string | null = $state(null);
 
   // Request token: switching dimension/window while a query is in flight must
@@ -58,7 +61,8 @@
 
   async function load(): Promise<void> {
     const mine = ++seq;
-    const key = `${selectedDim}:${days}`;
+    const query: AttributionQuery = { by: selectedDim, days, otto_only: usage.summaryOttoOnly };
+    const key = `${query.by}:${query.days}:${query.otto_only}`;
     if (key !== rowsKey) {
       rows = [];
       rowsKey = key;
@@ -66,7 +70,8 @@
     loading = true;
     try {
       const next = await api.get<AttributionRow[]>(
-        `/usage/attribution?by=${selectedDim}&days=${days}`,
+        `/usage/attribution?by=${query.by}&days=${query.days}&otto_only=${query.otto_only}`,
+        undefined, { noDedupe: true },
       );
       if (mine === seq) {
         rows = next;
@@ -81,18 +86,21 @@
     }
   }
 
-  // Reload whenever dim or window changes.
+  // Re-read on every accepted summary, even at the same range and scope.
   $effect(() => {
     void load();
     // eslint-disable-next-line @typescript-eslint/no-unused-expressions
-    selectedDim; days;
+    usage.summaryRevision;
   });
 
   const totalCost = $derived(rows.reduce((s, r) => s + r.cost_usd, 0));
   const totalTokens = $derived(rows.reduce((s, r) => s + r.tokens, 0));
 
-  function pct(cost: number): number {
-    return totalCost > 0 ? (cost / totalCost) * 100 : 0;
+  const estimate = $derived(usageUi.chartMetric === 'cost');
+  const sorted = $derived(estimate ? rows : [...rows].sort((a,b) => b.tokens - a.tokens));
+  function pct(row: AttributionRow): number {
+    const total = estimate ? totalCost : totalTokens;
+    return total > 0 ? ((estimate ? row.cost_usd : row.tokens) / total) * 100 : 0;
   }
 
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -121,7 +129,7 @@
   }
 </script>
 
-<section class="attribution-panel" aria-label="Cost by work item">
+<section class="attribution-panel" aria-label="Usage by work item">
   <div class="attr-header">
     <div class="attr-controls">
       <label class="dim-label" for="attr-dim-select">Group by</label>
@@ -154,13 +162,13 @@
         body={ATTRIBUTION_EMPTY_BODY}
       />
     {/snippet}
-    <div class="attr-table-wrap" use:scrollFocus role="region" aria-label="Cost by {DIM_LABELS[selectedDim].toLowerCase()} table">
-      <table class="attr-table" aria-label="Cost by {DIM_LABELS[selectedDim].toLowerCase()}">
+    <div class="attr-table-wrap" use:scrollFocus role="region" aria-label="Usage by {DIM_LABELS[selectedDim].toLowerCase()} table">
+      <table class="attr-table" aria-label="Usage by {DIM_LABELS[selectedDim].toLowerCase()}">
         <thead>
           <tr>
             <th scope="col" class="col-key">{DIM_LABELS[selectedDim]}</th>
-            <th scope="col" class="col-bar"><span class="sr-only">Share of cost</span></th>
-            <th scope="col" class="col-cost">Cost</th>
+            <th scope="col" class="col-bar"><span class="sr-only">Share of usage</span></th>
+            {#if estimate}<th scope="col" class="col-cost">Est. cost</th>{/if}
             <th scope="col" class="col-pct">Share</th>
             <th scope="col" class="col-tokens">Tokens</th>
             <th scope="col" class="col-sessions">Sessions</th>
@@ -168,16 +176,16 @@
           </tr>
         </thead>
         <tbody>
-          {#each rows as r (r.key)}
+          {#each sorted as r (r.key)}
             <tr class="attr-row">
               <td class="col-key"><span class="attr-key" title={r.key}>{r.key}</span></td>
               <td class="col-bar">
                 <div class="bar-track">
-                  <div class="bar-fill" style="width: {pct(r.cost_usd).toFixed(1)}%"></div>
+                  <div class="bar-fill" style="width: {pct(r).toFixed(1)}%"></div>
                 </div>
               </td>
-              <td class="col-cost">{formatUsd(r.cost_usd)}</td>
-              <td class="col-pct dim-pct">{pct(r.cost_usd).toFixed(1)}%</td>
+              {#if estimate}<td class="col-cost">{formatUsd(r.cost_usd)}</td>{/if}
+              <td class="col-pct dim-pct">{pct(r).toFixed(1)}%</td>
               <td class="col-tokens" title="{r.tokens.toLocaleString()} tokens">{formatCount(r.tokens)}</td>
               <td class="col-sessions">{r.sessions}</td>
               <td class="col-copy">
@@ -197,7 +205,7 @@
           <tr class="attr-total">
             <td class="col-key">Total</td>
             <td class="col-bar"></td>
-            <td class="col-cost">{formatUsd(totalCost)}</td>
+            {#if estimate}<td class="col-cost">{formatUsd(totalCost)}</td>{/if}
             <td class="col-pct">100%</td>
             <td class="col-tokens">{formatCount(totalTokens)}</td>
             <td class="col-sessions"></td>

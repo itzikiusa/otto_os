@@ -17,7 +17,7 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { awsApi, awsS3Upload, isLoginRequired, saveBlob } from '../../lib/api/aws';
   import { api, ApiError, isAbortError } from '../../lib/api/client';
-  import { confirmer } from '../../lib/confirm.svelte';
+  import { presign } from './s3Presign';
   import { confirmProd } from '../../lib/confirmProd';
   import S3Preview from './S3Preview.svelte';
   import S3TransferBars from './S3TransferBars.svelte';
@@ -65,7 +65,6 @@
    *  actions are disabled for the rest of this view. */
   let writeDenied = $state('');
   let deleteDenied = $state('');
-  const isProd = $derived(account.environment === 'prod');
 
   function goTo(b: string, p: string): void {
     router.go(s3Route(account.id, b, p));
@@ -327,6 +326,7 @@
       pagesLoaded = 0;
       objError = '';
       moreError = '';
+      pickDirFor = null;
       writeDenied = '';
       deleteDenied = '';
       preview = null;
@@ -347,7 +347,7 @@
     if (!p) return [];
     return [
       { label: 'Copy S3 URI', icon: 'copy', action: () => void copy(`s3://${p.bucket}/${p.obj.key}`, 'S3 URI') },
-      { label: 'Copy presigned link', icon: 'link', disabled: !canRead, action: () => void presign(p.obj) },
+      { label: 'Copy presigned link', icon: 'link', disabled: !canRead, action: () => void presign(account.id, p.bucket, p.obj.key) },
     ];
   }
   let preview = $state<{ scope: string; bucket: string; obj: S3Object; data: S3PreviewResp | null; loading: boolean; error: string } | null>(null);
@@ -497,43 +497,31 @@
   }
 
   // ── writes + presign (A-4) ──
-  function writeError(e: unknown, what: 'upload' | 'delete'): string {
-    const msg = providerErrorText(e);
-    if (e instanceof ApiError && e.status === 403) {
-      const reason = `You don’t have ${what === 'upload' ? 'upload (s3_write)' : 'delete (s3_delete)'} access to ${bucket} — ask an admin for aws_s3:Edit on this account. (${msg})`;
-      if (what === 'upload') writeDenied = reason;
-      else deleteDenied = reason;
-      return reason;
-    }
-    return awsErrorText(msg);
+  // Capture the destination before awaiting a file transfer or confirmation.
+  function writeTarget() {
+    return { name: account.name, env: account.environment, bucket, scope: scopeKey };
   }
 
-  const PRESIGN_CHOICES = [
-    { label: 'Copy link · 1 hour', value: '3600', kind: 'primary' as const },
-    { label: 'Copy link · 12 hours', value: '43200' },
-    { label: 'Copy link · 24 hours', value: '86400' },
-    { label: 'Copy link · 7 days', value: '604800' },
-  ];
-
-  async function presign(o: S3Object): Promise<void> {
-    const { value } = await confirmer.choose(
-      `Create a presigned download link for s3://${bucket}/${o.key}? Anyone holding the link can download the object until it expires. The link is recorded in the audit log.`,
-      { title: 'Copy presigned link', options: PRESIGN_CHOICES },
-    );
-    if (!value) return;
-    try {
-      const r = await awsApi.s3Presign(account.id, bucket, o.key, Number(value));
-      try { await copyTextOrThrow(r.url); toasts.success('Presigned link copied', `Expires ${fmtDate(r.expires_at)}`); }
-      catch { toasts.warn('Presigned link created — couldn’t copy', `Select the URL and copy it manually: ${r.url}`); }
-      if (r.warning) toasts.warn('Link may expire early', r.warning);
-    } catch (e) { toasts.error('Couldn’t create the link', awsErrorText(loadErrorText(e))); }
+  function writeError(e: unknown, what: 'upload' | 'delete', target: ReturnType<typeof writeTarget>): string {
+    const msg = providerErrorText(e);
+    if (e instanceof ApiError && e.status === 403) {
+      const reason = `You don’t have ${what === 'upload' ? 'upload (s3_write)' : 'delete (s3_delete)'} access to ${target.bucket} on ${target.name} (${target.env}) — ask an admin for aws_s3:Edit on this account. (${msg})`;
+      if (scopeKey === target.scope) {
+        if (what === 'upload') writeDenied = reason;
+        else deleteDenied = reason;
+      }
+      return reason;
+    }
+    return `${target.name} · ${target.bucket} — ${awsErrorText(msg)}`;
   }
 
   async function deleteObject(o: S3Object): Promise<void> {
     const acctId = account.id;
     const bkt = bucket;
     const sc = scopeKey;
+    const target = writeTarget();
     const where = `s3://${bkt}/${o.key}`;
+    const isProd = target.env === 'prod';
     // Prod asks the user to type the object key (and the server re-checks it).
     const ok = await confirmProd({
       env: account.environment,
@@ -555,7 +543,7 @@
       }
       toasts.success('Deleted', where);
     } catch (e) {
-      toasts.error('Couldn’t delete', writeError(e, 'delete'));
+      toasts.error('Couldn’t delete', writeError(e, 'delete', target));
     }
   }
 
@@ -576,13 +564,14 @@
     const bkt = bucket;
     const pfx = prefix;
     const sc = scopeKey;
+    const target = writeTarget();
     const dest = `s3://${bkt}/${pfx}`;
     const what = files.length === 1 ? files[0].name : `${files.length} files`;
-    if (isProd) {
+    if (target.env === 'prod') {
       const ok = await confirmProd({
-        env: account.environment,
+        env: target.env,
         verb: 'Upload',
-        where: `${dest} · ${account.name}`,
+        where: `${dest} · ${target.name}`,
         what,
       });
       if (!ok) return;
@@ -598,10 +587,10 @@
         } catch (e) {
           if (e instanceof ApiError && e.status === 409) {
             const replace = await confirmProd({
-              env: account.environment,
+              env: target.env,
               verb: 'Replace',
-              title: isProd ? 'Replace existing object on production?' : 'Replace existing object?',
-              where: `s3://${bkt}/${key} · ${account.name}`,
+              title: (target.env === 'prod') ? 'Replace existing object on production?' : 'Replace existing object?',
+              where: `s3://${bkt}/${key} · ${target.name} (${target.env})`,
               what: `Already exists — replace it with the file you picked (${fmtBytes(f.size)}).`,
               danger: true,
             });
@@ -610,11 +599,11 @@
               await awsS3Upload(acctId, bkt, key, f, { overwrite: true });
               okCount++;
             } catch (e2) {
-              toasts.error(`Couldn’t upload ${f.name}`, writeError(e2, 'upload'));
+              toasts.error(`Couldn’t upload ${f.name}`, writeError(e2, 'upload', target));
               if (e2 instanceof ApiError && e2.status === 403) break;
             }
           } else {
-            toasts.error(`Couldn’t upload ${f.name}`, writeError(e, 'upload'));
+            toasts.error(`Couldn’t upload ${f.name}`, writeError(e, 'upload', target));
             if (e instanceof ApiError && e.status === 403) break;
           }
         }
@@ -664,7 +653,7 @@
       { separator: true },
       { label: 'Copy key', icon: 'copy', action: () => void copy(r.key, 'key') },
       { label: 'Copy S3 URI', icon: 'copy', action: () => void copy(`s3://${bucket}/${r.key}`, 'S3 URI') },
-      { label: 'Copy presigned link…', disabled: !canRead, icon: 'link', action: () => void presign(r.obj) },
+      { label: 'Copy presigned link…', disabled: !canRead, icon: 'link', action: () => void presign(account.id, bucket, r.obj.key) },
       { separator: true },
       {
         label: 'Delete…',
@@ -914,7 +903,12 @@
 
 {#snippet previewBody()}
   {#if preview}
+    {@const region = buckets?.find((b) => b.name === preview?.bucket)?.region}
     <div class="pv-head">
+      <details class="pv-source">
+        <summary>{account.name} · {preview.bucket}{region ? ` · ${region}` : ''}</summary>
+        <code dir="ltr">{preview.obj.key}</code>
+      </details>
       <strong class="mono" title={preview.obj.key}>{leaf(preview.obj.key)}</strong>
       <span class="dim">{fmtBytes(preview.obj.size)} · {fmtDate(preview.obj.last_modified)}</span>
     </div>
@@ -957,7 +951,11 @@
   .split { flex: 1; min-height: 0; display: flex; position: relative; }
   .split > .tbl-wrap { flex: 1; min-width: 0; }
   .pv-head { display: flex; flex-direction: column; gap: 4px; padding: 10px 16px 4px; font-size: var(--fs-m); }
-  .pv-head strong { word-break: break-all; }
+  .pv-head { max-block-size: 40%; overflow-y: auto; flex-shrink: 0; }
+  .pv-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pv-source { overflow-wrap: anywhere; font-size: var(--fs-s); }
+  .pv-source summary { cursor: pointer; color: var(--text-dim); padding-block: 4px; }
+  @media (max-width: 640px) { .pv-source summary { min-block-size: 36px; } }
   .pv-wrap { display: flex; flex-direction: column; gap: 8px; padding: 4px 16px 12px; }
   .split.drag-over .tbl-wrap { outline: 2px dashed var(--accent-text); outline-offset: -4px; }
   .s3-drop { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; pointer-events: none; background: var(--accent-faint); color: var(--accent-text); font-size: var(--fs-m); font-weight: 600; }

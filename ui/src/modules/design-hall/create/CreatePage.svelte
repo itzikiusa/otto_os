@@ -69,7 +69,7 @@
       {:else if !canMake}
         <EmptyState variant="page" icon="lock" title="You can look, but not make things here" body="Ask a workspace admin to let you edit designs." />
       {:else if route.view === 'home'}
-        {#key route.project}<SmartHome project={route.project ?? null} />{/key}
+        {#key JSON.stringify([wsId, route.project])}<SmartHome project={route.project ?? null} />{/key}
       {:else if route.view === 'production'}
         {#key route.id}<ProductionView id={route.id} peek={!!route.scene} />{/key}
       {:else if route.view === 'kinds'}

@@ -32,3 +32,5 @@ export const UpdateHostChunk = lazyComponent(() => import('./UpdateHost.svelte')
 export const FloatingBarChunk = lazyComponent(() => import('../lib/components/FloatingBar.svelte'));
 export const FindInPageChunk = lazyComponent(() => import('../lib/components/FindInPage.svelte'));
 export const SidePaneChunk = lazyComponent(() => import('./SidePane.svelte'));
+
+export const ContextMenuChunk = lazyComponent(() => import('../lib/components/ContextMenu.svelte'));

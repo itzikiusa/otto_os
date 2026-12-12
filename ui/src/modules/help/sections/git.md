@@ -41,7 +41,9 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 - Stage, unstage or discard a file, a whole folder, or a whole section.
 - Stage, unstage or discard a single hunk. Select lines in the gutter (shift-click for a range) to stage only those lines.
 - Every discard asks first. Discarding a hunk keeps a backup in Recovery for 30 days.
-- Commit with **Amend** and **Sign** options. **Draft** writes the message from your staged changes, and **Watch agent** shows the drafting session live.
+- Commit with **Amend** and **Sign** options. **Draft with agent** streams the message into the editor. Each branch keeps its own draft.
+- Choose **Commit options → Review files first** to review one diff at a time. Finish review to return to the commit editor.
+- The shortcut hint shows whether ⌘ Enter or Ctrl Enter will also push. If the reviewed commit or destination changed, review the updated target before retrying.
 - Toolbar: **Fetch**, **Pull** (choose fast-forward only, merge or rebase), **Push** (sets the upstream for a new branch), **Stash**, **Pop stash** and create a branch.
 - When a dirty working tree blocks a pull or a branch switch, Otto offers to stash, retry and restore your changes.
 

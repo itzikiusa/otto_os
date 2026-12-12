@@ -64,3 +64,41 @@ export function formToProvider(f: ProviderFormValues, prev?: ProviderDef): Provi
   }
   return def;
 }
+
+/** Preview the saved templates without asking the daemon to start, look up or
+ * probe a program. Tokenize before expanding so spaces in values stay intact. */
+export function previewProvider(
+  form: ProviderFormValues, name: string, cwd: string, model: string, previous?: ProviderDef,
+): { launch: string[]; resume?: string[] } {
+  const def = formToProvider(form, previous);
+  if (!def.cmd) return { launch: [] };
+  const sid = '00000000-0000-4000-8000-000000000001';
+  const expand = (s: string) => s.replaceAll('{sid}', sid).replaceAll('{cwd}', () => cwd);
+  // Treat a path as one executable. A quoted path can carry inline arguments.
+  const words = /^(?:\/|~\/)/.test(def.cmd) && !/\s-/.test(def.cmd) ? [def.cmd] : splitArgs(def.cmd);
+  while (words.length > 1 && (words[0] === 'env' || /^[A-Za-z_]\w*=/.test(words[0]))) words.shift();
+  const [cmd, ...inline] = words;
+  if (!cmd) return { launch: [] };
+  const families = ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi', 'muse'];
+  const family = def.model_family || [cmd.split('/').pop() ?? '', name].map(v => v.toLowerCase()).flatMap(
+    value => families.filter(f => value.split(/[^a-z0-9]+/).includes(f) || (f.length > 2 && value.startsWith(f) && (value.endsWith('work') || /^[^a-z]/.test(value.slice(f.length))))),
+  )[0];
+  const modelArgs = model.trim() ? (def.model_args ?? (family ? ['--model', '{model}'] : []))
+    .map(s => s.replaceAll('{model}', () => model.trim())) : [];
+  const args = [...inline, ...(def.args ?? [])];
+  const hasSession = args.some(s => /^--(?:session-id|resume|conversation)(?:=|$)/.test(s));
+  const launch = [...args];
+  if (!hasSession && (family === 'claude' || family === 'pi')) launch.push('--session-id', '{sid}');
+  let resume = def.resume_args ? [...inline, ...def.resume_args] : undefined;
+  if (!resume) {
+    const hasId = args.some(s => s.includes('{sid}'));
+    if (family === 'claude') {
+      if (!hasSession) resume = [...args, '--resume', '{sid}'];
+      else if (hasId) resume = args.map(s => s.replace(/^--session-id(?==|$)/, '--resume'));
+    } else if (family === 'pi' && (!hasSession || hasId)) resume = launch;
+    else if (family === 'codex' && !hasId) resume = ['resume', ...args, '{sid}'];
+    else if (family === 'agy' && !hasSession && !hasId) resume = ['--conversation', '{sid}', ...args];
+  }
+  const line = (argv: string[]) => [expand(cmd), ...argv.map(expand), ...modelArgs];
+  return { launch: line(launch), ...(resume ? { resume: line(resume) } : {}) };
+}

@@ -22,6 +22,8 @@
   import Badge from '../../lib/components/Badge.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { providerCatalog } from './providerCatalog.svelte';
+  import { harnessLabel } from '../../lib/providers';
   import { plural } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
   import { formToProvider, joinArgs, providerToForm, type ProviderDef } from './providerForm';
@@ -82,54 +84,10 @@
   let skipPermissions = $state(true);
   let savingSkip = $state(false);
 
-  // Dynamic model catalog: per-provider counts + freshness from
-  // GET /providers/models; Refresh re-runs the daemon's source chain
-  // (CLI probe / docs scrape / models.dev). Loaded independently of the
-  // settings blob so a catalog hiccup never blocks this page.
-  interface CatalogEntry {
-    models: { id: string; label: string; source: string }[];
-    fetched_at: string | null;
-    stale: boolean;
-    last_error?: string;
-  }
-  let catalog: Record<string, CatalogEntry> = $state({});
-  let refreshingModels: string | null = $state(null); // provider slug, or '*' for all
-
-  let catalogError = $state<string | null>(null);
-  let catalogLoading = $state(false);
-  async function loadCatalog(): Promise<void> {
-    catalogLoading = true;
-    catalogError = null;
-    try {
-      const r = await api.get<{ providers: Record<string, CatalogEntry> }>('/providers/models');
-      catalog = r.providers;
-    } catch (e) {
-      // Non-fatal for the page, but an unread catalog must not read as "none yet".
-      catalogError = loadErrorText(e);
-    } finally {
-      catalogLoading = false;
-    }
-  }
-
-  async function refreshModels(provider?: string): Promise<void> {
-    refreshingModels = provider ?? '*';
-    try {
-      const r = await api.post<{ providers: Record<string, CatalogEntry> }>(
-        '/providers/models/refresh',
-        provider ? { provider } : {},
-      );
-      catalog = r.providers;
-      toasts.info('Model catalog refreshed');
-    } catch (e) {
-      toastError('Couldn’t refresh the model catalog', e);
-    } finally {
-      refreshingModels = null;
-    }
-  }
-
-  $effect(() => {
-    void loadCatalog();
-  });
+  const catalogState = providerCatalog();
+  const { loadCatalog, refreshModels } = catalogState;
+  const { catalog, refreshingModels, catalogError, catalogLoading, refreshErrors } = $derived(catalogState);
+  const selected = $derived(defaultProvider || 'claude');
 
   // Providers offered in the default-agent picker: the live registry from
   // /meta (built-ins + custom overrides), falling back to the built-in names.
@@ -426,6 +384,28 @@
   }
 </script>
 
+{#snippet catalogHealth(provider: string)}
+  {@const entry = catalog[provider]}
+  {@const error = refreshErrors[provider] || entry?.last_error}
+  {#if catalogLoading}
+    <span class="hint">Reading model catalog…</span>
+  {:else if catalogError}
+    <LoadState what="the model catalog" variant="compact" loading={false} error={catalogError} empty onretry={loadCatalog} />
+  {:else if entry || error}
+    <div class="catalog-status" data-testid={`catalog-${provider}`}>
+      <span>
+        {harnessLabel(provider)} · {plural(entry?.models.length ?? 0, 'model')} · {entry?.fetched_at ? `Updated ${rel(entry.fetched_at)}` : 'Never refreshed'}
+        {#if entry?.stale || error}<span class="field-err"> · Stale{error ? ` · ${error}` : ''}</span>{/if}
+      </span>
+      <button type="button" class="btn small" disabled={refreshingModels !== null || catalogLoading} onclick={() => refreshModels(provider)}>
+        {refreshingModels === provider ? 'Refreshing…' : entry?.stale || error ? 'Refresh this catalog' : 'Refresh models'}
+      </button>
+    </div>
+  {:else}
+    <span class="hint">No managed catalog for this provider.</span>
+  {/if}
+{/snippet}
+
 <div class="settings-section">
   <PageHeader title={sectionLabel('providers')} subtitle="Agent CLIs Otto can spawn as sessions">
     {#snippet actions()}
@@ -474,7 +454,7 @@
             <option value={defaultProvider}>{defaultProvider} (unavailable)</option>
           {/if}
         </select>
-        <span class="hint">Used unless a session, workflow or channel picks another agent.</span>
+        {@render catalogHealth(selected)}
       </div>
       <div class="field">
         <label for="prov-draft">PR &amp; commit draft model</label>
@@ -621,27 +601,30 @@
           class="btn small"
           data-icon="refresh"
           onclick={() => refreshModels()}
-          disabled={refreshingModels !== null}
+          disabled={refreshingModels !== null || catalogLoading}
         >
           <Icon name="refresh" size={12} /> {refreshingModels === '*' ? 'Refreshing…' : 'Refresh all'}
         </button>
       {/snippet}
+      {#if catalogError && Object.keys(catalog).length}
+        <LoadState what="the model catalog" variant="compact" loading={false} error={catalogError} empty onretry={loadCatalog} />
+      {/if}
       {#each Object.entries(catalog).sort() as [prov, cat] (prov)}
         <div class="item">
           <span class="mono name">{prov}</span>
           <span class="dim sm">{plural(cat.models.length, 'model')}</span>
-          {#if cat.stale}<Badge tone="warn" label="Stale" title={cat.last_error ?? 'The last refresh failed; showing the last good list'} />{/if}
+          {#if cat.stale || cat.last_error || refreshErrors[prov]}<Badge tone="warn" label="Stale" title={cat.last_error ?? 'The last refresh failed; showing the last good list'} />{/if}
           <span class="grow"></span>
           <span
             class="dim sm meta"
             title={cat.fetched_at ? `Fetched ${new Date(cat.fetched_at).toLocaleString()}${cat.last_error ? ` · ${cat.last_error}` : ''}` : cat.last_error}
           >
-            {cat.fetched_at ? `Fetched ${rel(cat.fetched_at)}` : 'Never fetched'}{#if cat.last_error}&nbsp;· {cat.last_error}{/if}
+            {cat.fetched_at ? `Fetched ${rel(cat.fetched_at)}` : 'Never fetched'}{#if refreshErrors[prov] || cat.last_error}&nbsp;· {refreshErrors[prov] || cat.last_error}{/if}
           </span>
           <button
             class="btn small ghost"
             onclick={() => refreshModels(prov)}
-            disabled={refreshingModels !== null}
+            disabled={refreshingModels !== null || catalogLoading}
             aria-label={`Refresh ${prov} models`}
           >
             {refreshingModels === prov ? 'Refreshing…' : 'Refresh'}
@@ -667,6 +650,7 @@
 
 {#if formOpen}
   <CustomProviderModal
+    previous={editing ? custom[editing] : undefined}
     {editing}
     bind:name
     bind:cmd
@@ -722,6 +706,15 @@
     margin: 0;
     font-size: var(--fs-s);
     color: var(--danger);
+  }
+  .catalog-status {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    flex-wrap: wrap;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
   }
   .item {
     display: flex;

@@ -76,8 +76,9 @@ function buildView(w: World, full: string, n: number): unknown {
   if (full === 'team/app') {
     return {
       detail: detail(sum(7, 'FAILURE'), { changes: [
-        { commit: 'abc1234def', message: 'Fix the divide', author: 'Dana' },
-        { commit: 'abc1234def', message: 'Fix the divide', author: 'Dana' },
+        { commit: 'abc1234def'.repeat(4), message: 'Fix the divide', author: 'Dana', checkout: 1, repository_group: 1 },
+        { commit: 'abc1234def'.repeat(4), message: 'Fix the divide', author: 'Dana', checkout: 2, repository_group: 1 },
+        { commit: 'abc1234def'.repeat(4), message: 'Fix the divide', author: 'Dana', checkout: 3, repository_group: 2 },
       ] }),
       stages: { source: 'graph_view', stages: [
         stage('1', 'Checkout', 'success'),
@@ -87,8 +88,8 @@ function buildView(w: World, full: string, n: number): unknown {
         ]),
       ] },
       tests: { passed: 10, failed: 2, skipped: 0, failures: [
-        { class_name: 'app.Math', name: 'divides', status: 'FAILED', error: 'expected 2 but was 3 (linux)' },
-        { class_name: 'app.Math', name: 'divides', status: 'FAILED', error: 'expected 2 but was 3 (mac)' },
+        { class_name: 'app.Math', name: 'divides', status: 'FAILED', enclosing_blocks: ['4','3','2'], error: 'expected 2 but was 3 (linux)' },
+        { class_name: 'app.Math', name: 'divides', status: 'FAILED', enclosing_blocks: ['6','5','2'], error: 'expected 2 but was 3 (mac)' },
       ] },
     };
   }
@@ -200,6 +201,9 @@ async function standIn(page: Page): Promise<World> {
     }
     if (rest === 'build') return route.fulfill({ json: { queue_id: 9 } });
     if (rest.startsWith('queue/')) return route.fulfill({ json: { id: 9, task: 'x', blocked: false, stuck: false, in_queue_since: NOW, cancelled: false, build_number: 3 } });
+    if (rest === 'stage-log') return route.fulfill({ json: {
+      text: qp('node') === '6' ? 'macOS test output' : 'Linux test output', dropped_lines: 0,
+    } });
     if (rest.startsWith('log/')) {
       w.logReads.push(rest);
       const v = logRoute(rest, qp, c);
@@ -245,9 +249,41 @@ test('a matrix build: duplicate test cases and commits render, the nested failin
   await expect(page.getByTestId('jk-tests').locator('.fail')).toHaveCount(2);
   await expect(page.getByTestId('jk-tests')).toContainText('(linux)');
   await expect(page.getByTestId('jk-tests')).toContainText('(mac)');
+  await expect(page.getByTestId('jk-tests')).toContainText('All stages');
+  await expect(page.getByTestId('jk-tests').getByRole('button', { name: /OS=mac.*View log/ })).toBeVisible();
   await shot(page, 'mock-matrix-tests');
+  const tests = page.getByTestId('jk-tests');
+  await tests.getByRole('button', { name: /OS=mac.*View log/ }).click();
+  await expect(tests).toContainText('macOS test output');
+  await tests.getByRole('button', { name: /OS=linux.*View log/ }).click();
+  await expect(tests).toContainText('Linux test output');
+  await expect(tests).not.toContainText('macOS test output');
   await page.getByRole('tab', { name: /Changes/ }).click();
-  await expect(page.getByTestId('jk-changes').locator('li')).toHaveCount(2);
+  const changes = page.getByTestId('jk-changes');
+  await expect(changes.locator('li')).toHaveCount(2);
+  await changes.getByText('2 checkouts').click();
+  await expect(changes.getByText(/Checkout 2 · Dana/)).toBeVisible();
+  await expect(changes.getByText(/Repository 2/)).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole('heading', { level: 1, name: 'Jobs' })).toBeVisible();
+  await page.getByTestId('jk-job-team/app').click();
+  await page.getByRole('tab', { name: /Changes/ }).click();
+  if (await changes.locator('details').getAttribute('open') === null) await changes.getByText('2 checkouts').click();
+  const toggle = page.locator('.graph-toggle');
+  await expect(toggle).toContainText(/Matrix.*OS=linux.*Build.*Failed/);
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await toggle.click();
+  await expect(page.locator('[data-testid="jk-stage"][aria-pressed="true"]')).toHaveAttribute('data-status', 'failed');
+  await page.locator('.graph-toggle').click();
+  await expect(changes.getByText(/Checkout 2 · Dana/)).toBeVisible();
+  await page.getByRole('tab', { name: 'Log', exact: true }).click();
+  const log = page.getByTestId('jk-loglist');
+  await expect(log).toContainText('ERROR: script returned exit code 2');
+  const position = await log.evaluate(el => el.scrollTop);
+  await toggle.click();
+  await expect(log).toContainText('ERROR: script returned exit code 2');
+  await toggle.click();
+  await expect.poll(() => log.evaluate(el => el.scrollTop)).toBe(position);
   // Opening a build never asks Jenkins' Replay page (the dialog does).
   expect(w.calls.filter((c) => c.includes('replay/preview'))).toEqual([]);
 });

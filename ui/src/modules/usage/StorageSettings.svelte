@@ -14,6 +14,8 @@
   // svelte-ignore state_referenced_locally
   let retention = $state(status.retention_days);
   // svelte-ignore state_referenced_locally
+  let retainTitles = $state(status.retain_session_titles !== false);
+  // svelte-ignore state_referenced_locally
   let interval = $state(status.metrics_interval_secs);
   // svelte-ignore state_referenced_locally
   let chPath = $state(status.binary ?? '');
@@ -26,7 +28,10 @@
   );
 
   async function save(): Promise<void> {
-    if (await usage.saveConfig({ enabled: true, retention_days: retention, metrics_interval_secs: interval, clickhouse_path: chPath.trim() })) onclose();
+    if (await usage.saveConfig({
+      enabled: true, retention_days: retention, retain_session_titles: retainTitles,
+      metrics_interval_secs: interval, clickhouse_path: chPath.trim(),
+    })) onclose();
   }
 </script>
 
@@ -39,6 +44,11 @@
     <label for="cfg-path">ClickHouse binary</label>
     <PathField bind:value={chPath} files><input dir="ltr" id="cfg-path" class="input mono" bind:value={chPath} spellcheck="false" /></PathField>
   </div>
+  <label class="keep-titles">
+    <input type="checkbox" bind:checked={retainTitles} aria-describedby="title-policy" />
+    Keep titles in Usage after deleting sessions
+  </label>
+  <p class="hint" id="title-policy">Titles can include part of the first message. Turning this off hides past titles and stops saving new ones.</p>
   {#if storageError}<p class="budget-error" use:announceShown={{ text: storageError, assertive: true }}>{storageError}</p>{/if}
   <div class="cfg-actions">
     <button class="btn" disabled={usage.installing} onclick={() => usage.install()}>{usage.installing ? 'Updating…' : 'Update ClickHouse'}</button>
@@ -68,11 +78,21 @@
   }
   .cfg-actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
     max-width: 640px;
     margin-top: 14px;
   }
+  .keep-titles {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    margin-block-start: var(--sp-4);
+    min-block-size: 44px;
+    cursor: pointer;
+  }
+  .hint { margin: 0; color: var(--text-dim); font-size: var(--fs-s); }
   .engine-meta {
     display: flex;
     flex-wrap: wrap;

@@ -252,7 +252,7 @@
     color: var(--text-dim);
     font-size: var(--fs-xs);
   }
-  @media (pointer: coarse) {
+  @media (max-width: 640px), (pointer: coarse) {
     .ls-compact button, .ls-stale button, .ls-retry { min-block-size: 44px; min-inline-size: 44px; }
   }
   .ls-stale {

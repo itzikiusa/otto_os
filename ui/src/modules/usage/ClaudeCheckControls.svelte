@@ -21,10 +21,11 @@
     /** The row's check state (the parent renders this only when it is known). */
     check: ClaudeCheck;
     now: number;
+    lastReadAt: number;
     /** The refreshed page answer after a change. */
     onresp: (resp: LimitsResp) => void;
   }
-  let { row, check, now, onresp }: Props = $props();
+  let { row, check, now, lastReadAt, onresp }: Props = $props();
 
   let busy = $state(false);
   // A sign-out removes the row. A check from the old user must not repopulate
@@ -64,12 +65,12 @@
     if (!closed && next) await run();
   }
 
-  // Re-evaluated whenever `now` moves (the parent's poll, which pauses while
+  // Re-evaluated whenever `lastReadAt` moves (the parent's poll, which pauses while
   // the tab is hidden) or the check state changes.
   $effect(() => {
     const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-    if (autoCheckDue(check, now, lastAutoAt, hidden)) {
-      lastAutoAt = now;
+    if (autoCheckDue(check, lastReadAt, lastAutoAt, hidden)) {
+      lastAutoAt = lastReadAt;
       void run();
     }
   });

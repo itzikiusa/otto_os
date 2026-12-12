@@ -16,6 +16,7 @@
   import type { ApprovalDecision } from '../../../lib/api/types';
   import { toastError } from '../../../lib/toastError';
   import { threads } from '../threadsStore.svelte';
+  import { waitingChildViews } from './childThreads';
   import { councilOf } from './council';
   import { mcpAsks } from './mcpAsks.svelte';
   import RuntimeApprovalRow from './RuntimeApprovalRow.svelte';
@@ -61,12 +62,12 @@
       .join(','),
   );
   const waiting = $derived(waitingIds ? waitingIds.split(',').flatMap((id) => runtimeThreads.get(id) ?? []) : []);
-  // Load (and follow) only the subagents that wait on the person.
+  const updateChildren = waitingChildViews((id) => runtimeViews.open(id));
   $effect(() => {
     const ids = waitingIds ? waitingIds.split(',') : [];
-    const closers = untrack(() => ids.map((id) => runtimeViews.open(id)));
-    return () => closers.forEach((c) => c?.());
+    untrack(() => updateChildren(ids));
   });
+  $effect(() => () => updateChildren([]));
   /** This thread's agent is done with its turn: a question it did not answer is the person's now. */
   const escalated = $derived(runtimeThreads.get(sessionId)?.status !== 'working');
   const items = $derived(

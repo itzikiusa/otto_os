@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext } from '@playwright/test';
+import { test, expect, webkit, devices, type APIRequestContext, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 
 // Grid feed (docs/contracts/ws.md "Grid feed"): when ANOTHER viewer (a remote
@@ -7,7 +7,8 @@ import { apiCtx, seedWorkspace } from './seed';
 // leaves. Before the feed, the pane kept painting the other grid's output
 // (stale bottom rows, broken TUI frames) until the session was restarted.
 //
-// The "other window" is a raw /ws/term socket from the test process.
+// Raw /ws/term probes cover protocol edge cases. The paired test below
+// also drives two independent renderers against the same disposable shell.
 // Desktop-browser project only.
 
 let ctx: APIRequestContext;
@@ -124,4 +125,159 @@ test('a viewer that merely (re)connects never takes the size from the pane in us
   }
   await expect(page.locator('.term-overlay[data-foreign-grid]')).toHaveCount(0);
   await expect.poll(cols).toBe(paneCols);
+});
+
+type PairedWindow = Window & { __ottoTermProbe: Array<{
+  disposed: boolean;
+  text(): string;
+  history(): string;
+  grid(): { cols: number; rows: number; x: number; y: number };
+  selected(): string;
+  selectLine(text: string): void;
+}> };
+
+async function screen(page: Page) {
+  return page.evaluate(() => {
+    const t = (window as unknown as PairedWindow).__ottoTermProbe.find((p) => !p.disposed)!;
+    return { text: t.text(), history: t.history(), grid: t.grid(), selected: t.selected() };
+  });
+}
+
+test('desktop and phone keep the same screen, history and cursor while keyboard control moves', async ({ page, baseURL }, info) => {
+  test.setTimeout(90_000);
+  const wsId = await seedWorkspace(ctx, base);
+  const r = await ctx.post(`${base}/api/v1/workspaces/${wsId}/sessions`, {
+    data: { kind: 'agent', provider: 'shell', title: 'Two screens', cwd: '/tmp', meta: { origin: 'e2e' } },
+  });
+  expect(r.ok(), await r.text()).toBeTruthy();
+  const { id } = await r.json() as { id: string };
+  const browser = await webkit.launch();
+  try {
+    const phone = await browser.newPage({ ...devices['iPhone 13'], baseURL, storageState: info.project.use.storageState });
+    const sizes: number[] = [];
+    phone.on('websocket', (socket) => {
+      if (!socket.url().includes('/ws/term/')) return;
+      socket.on('framesent', ({ payload }) => {
+        if (typeof payload !== 'string') return;
+        const f = JSON.parse(payload);
+        if (f.type === 'resize') sizes.push(f.rows);
+      });
+    });
+    const open = async (p: Page) => {
+      await p.addInitScript((w) => {
+        localStorage.setItem('otto_workspace', w);
+        (window as unknown as PairedWindow).__ottoTermProbe = [];
+      }, wsId);
+      await p.goto('/#/agents/' + id);
+      await expect(p.locator('.term-host')).toBeVisible();
+      await expect.poll(async () => (await screen(p)).text.trim()).not.toBe('');
+    };
+    const type = async (p: Page, command: string) => {
+      await p.keyboard.type(command);
+      await p.keyboard.press('Enter');
+    };
+    const sameGrid = async () => {
+      const grid = (await screen(page)).grid;
+      await expect.poll(async () => (await screen(phone)).grid).toEqual(grid);
+    };
+    await open(page);
+    await page.locator('.term-host').click();
+    await type(page, "printf 'FULL\\n'; stty size");
+    const wide = (await screen(page)).grid;
+    await expect.poll(async () => (await screen(page)).text).toContain(`FULL\n${wide.rows} ${wide.cols}`);
+    await open(phone);
+    const remote = phone.locator('[data-foreign-grid]');
+    await expect(remote).toHaveAttribute('data-foreign-grid', `${wide.cols}x${wide.rows}`);
+    await sameGrid();
+    await expect.poll(async () => phone.evaluate(() => {
+      const strip = document.querySelector('[data-foreign-grid]')!.getBoundingClientRect();
+      const canvas = document.querySelector('.term-host .xterm-screen')!.getBoundingClientRect();
+      return strip.bottom <= canvas.top && canvas.right <= innerWidth;
+    })).toBe(true);
+    // Reading and writing a private draft leave the sender and grid untouched.
+    await phone.getByRole('button', { name: 'Read transcript' }).tap();
+    await expect(phone.getByRole('region', { name: 'Terminal output' })).toContainText('FULL');
+    await phone.getByText('Switch to terminal').tap();
+    await phone.getByRole('button', { name: 'Draft', exact: true }).tap();
+    const draft = phone.getByRole('textbox', { name: 'Terminal draft' });
+    await draft.fill("printf 'PHONE\\n'; stty size");
+    const portrait = phone.viewportSize()!;
+    await phone.setViewportSize({ width: portrait.height, height: portrait.width });
+    await expect(draft).toHaveValue("printf 'PHONE\\n'; stty size");
+    await phone.setViewportSize(portrait);
+    await phone.evaluate(() => { window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange')); });
+    await expect(draft).toHaveValue("printf 'PHONE\\n'; stty size");
+    expect((await screen(page)).history).not.toContain('PHONE');
+    expect((await screen(page)).grid).toMatchObject({ cols: wide.cols, rows: wide.rows });
+    await phone.getByText('Take over and send').tap();
+    await expect(page.locator('[data-foreign-grid]')).toBeVisible();
+    await expect(remote).toHaveCount(0);
+    const small = (await screen(phone)).grid;
+    expect(small.cols).toBeLessThan(wide.cols);
+    for (const p of [page, phone]) {
+      await expect.poll(async () => (await screen(p)).text).toContain(`PHONE\n${small.rows} ${small.cols}`);
+    }
+    // Mobile WebKit does not provide a native keyboard in headless runs.
+    // Animate its usable space and verify the PTY sees only the settled grid.
+    await phone.locator('.term-host').tap();
+    await phone.keyboard.type("echo keyboard-draft-0123456789012345678901234567890");
+    const start = sizes.length;
+    for (let cycle = 0; cycle < 5; cycle++) {
+      for (const opening of [true, false]) {
+        await phone.evaluate(async (show) => {
+          const host = document.querySelector<HTMLElement>('.term-host')!;
+          for (let i = 1; i <= 5; i++) {
+            host.style.bottom = (4 + (show ? i : 5 - i) * 22) + 'px';
+            await new Promise<void>((done) => requestAnimationFrame(() => done()));
+          }
+        }, opening);
+        await expect.poll(async () => (await screen(phone)).grid.rows < small.rows).toBe(opening);
+      }
+    }
+    expect(sizes.slice(start)).toHaveLength(10);
+    await phone.keyboard.press('Enter');
+    await expect.poll(async () => (await screen(phone)).history).toContain('keyboard-draft-0123456789012345678901234567890');
+    await page.evaluate(() => { window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange')); });
+    await expect(page.locator('[data-foreign-grid]')).toBeVisible();
+    // No click or refocus on the desktop. A user key is the takeover.
+    await type(page, "printf 'DESKTOP\\n'; stty size");
+    await expect(remote).toHaveAttribute('data-foreign-grid', `${wide.cols}x${wide.rows}`);
+    for (const p of [page, phone]) {
+      await expect.poll(async () => (await screen(p)).text).toContain(`DESKTOP\n${wide.rows} ${wide.cols}`);
+    }
+    await type(page, "i=0; while [ \"$i\" -lt 90 ]; do i=$((i+1)); printf 'line-%03d\\n' \"$i\"; done");
+    for (const p of [page, phone]) {
+      await expect.poll(async () => (await screen(p)).text).toContain('line-090');
+      const rows = (await screen(p)).history.split('\n').filter((line) => /^line-\d{3}$/.test(line));
+      expect(rows).toEqual(Array.from({ length: 90 }, (_, i) => 'line-' + String(i + 1).padStart(3, '0')));
+    }
+    await sameGrid();
+    await phone.reload();
+    await expect(remote).toBeVisible();
+    await expect.poll(async () => (await screen(phone)).history).toContain('line-089\nline-090');
+    // Check a passive reader's actual selection through automatic handoff.
+    await phone.evaluate(() => {
+      const t = (window as unknown as PairedWindow).__ottoTermProbe.find((p) => !p.disposed)!;
+      t.selectLine('line-020');
+    });
+    await expect.poll(async () => (await screen(phone)).selected).toBe('line-020');
+    await page.close();
+    await expect(remote).toHaveCount(0);
+    await expect.poll(async () => (await screen(phone)).grid.cols).toBe(small.cols);
+    await expect.poll(async () => (await screen(phone)).selected).toBe('line-020');
+    await expect.poll(async () => (await screen(phone)).text.split('\n')[0]).toBe('line-020');
+    // Our plain fixture shell has no integration. Emit the same OSC 133
+    // boundaries an integrated shell would send around a long build log.
+    const previous = phone.getByRole('button', { name: 'Previous command' });
+    await expect(previous).toHaveCount(0);
+    await phone.locator('.term-host').tap();
+    await type(phone, "printf '\\033]133;A\\007build-start\\n'; i=0; while [ \"$i\" -lt 500 ]; do i=$((i+1)); echo row-$i; done; printf '\\033]133;D;0\\007build-succeeded\\n'");
+    await expect.poll(async () => (await screen(phone)).text).toContain('row-500\nbuild-succeeded');
+    await previous.tap();
+    await expect.poll(async () => (await screen(phone)).text).toContain('build-start\nrow-1');
+    await phone.getByRole('button', { name: 'Next result' }).tap();
+    await expect.poll(async () => (await screen(phone)).text).toContain('row-500\nbuild-succeeded');
+  } finally {
+    await browser.close();
+  }
 });

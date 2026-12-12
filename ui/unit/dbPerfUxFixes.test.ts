@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildAllHistoryPath } from '../src/modules/database/history-all.ts';
-import { buildCloseConnPrompt } from '../src/modules/database/conn-close-prompt.ts';
+import { buildCloseConnPrompt } from '../src/lib/database/conn-close-prompt.ts';
 import { closedTabCount, discardConfirmPrompt, moveTab, popClosedTab, pushClosedTabs } from '../src/modules/database/queryTabClose.ts';
 import { reconcileReviewDrafts } from '../src/modules/database/review-reconcile.ts';
 import { partitionSelectedForDelete } from '../src/modules/database/delete-guard-pure.ts';

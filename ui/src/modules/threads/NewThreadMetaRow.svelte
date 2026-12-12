@@ -1,12 +1,11 @@
 <script lang="ts">
-  // Bottom checkout / split / branch / access-mode strip beneath the composer
+  // One destination row for the folder, checkout and branch above the composer
   // in `NewThreadStage.svelte`.
   import type { Repo } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
   import type { InteractionMode } from '../../lib/providerModels';
   import { openBranchMenu, openCheckoutMenu } from './threadGitMenus';
   import { modeLabel } from './threadPickerMenus';
-  import { projectNameFromCwd } from './threadsHelpers';
   import { threads } from './threadsStore.svelte';
 
   interface Props {
@@ -58,13 +57,13 @@
   }: Props = $props();
 </script>
 
-<div class="nt-meta">
+<div class="nt-meta" role="group" aria-label="Thread destination">
   <button
     type="button"
     class="nt-meta-btn"
     aria-haspopup="menu"
     title={isHome ? `Your home folder (${cleanCwd}), not a project. Choose a folder` : `Switch folder or workspace (${cleanCwd || 'Choose a folder'})`}
-    data-testid="new-thread-folder"
+    data-testid="new-thread-project"
     onclick={(e) => onOpenProjectMenu(e.currentTarget)}
   >
     <Icon name={isHome ? 'home' : 'folder'} size={13} />
@@ -91,7 +90,7 @@
         <span class="nt-meta-hint mono ellipsis" dir="ltr">{newWorktree.branch ?? (newWorktree.base ? `from ${newWorktree.base}` : '')}</span>
       {:else}
         <Icon name="worktree" size={13} />
-        <span class="ellipsis">{onWorktree && !cleanCwd.startsWith(repo.path) ? projectNameFromCwd(cleanCwd) : 'Current checkout'}</span>
+        <span class="ellipsis">{onWorktree ? 'Existing worktree' : 'Current checkout'}</span>
       {/if}
     </button>
   {/if}
@@ -177,7 +176,7 @@
     align-items: center;
     gap: 6px;
     min-inline-size: 0;
-    max-inline-size: 240px;
+    max-inline-size: min(100%, 240px);
     block-size: 26px;
     padding-inline: 6px;
     border: 0;
@@ -188,7 +187,7 @@
     font-size: var(--fs-s);
     cursor: pointer;
   }
-  @media (pointer: coarse) {
+  @media (pointer: coarse), (max-width: 640px), (max-height: 420px) {
     .nt-meta-btn {
       block-size: 44px;
     }

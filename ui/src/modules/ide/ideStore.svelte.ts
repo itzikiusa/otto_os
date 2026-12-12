@@ -78,6 +78,7 @@ class IdeStore {
   navHistory = $state<IdeNavLocation[]>([]);
   navIndex = $state(-1);
   cursorInfo = $state<{ line: number; col: number; cursors: number; selections: { anchor: number; head: number }[] }>({ line: 1, col: 1, cursors: 1, selections: [] });
+  agentDestination = $state<{ file: string; line: number; previous: string | null; source: { line: number; col: number } } | null>(null);
   jumpRequest = $state<{ path: string; line: number; col: number; seq: number } | null>(null);
 
   gutterByPath = $state.raw<Record<string, IdeGutterItem[]>>({});
@@ -267,6 +268,7 @@ class IdeStore {
     const prev = this._activePath;
     this.bufPerf.flushAll(this);
     this._activePath = next;
+    this.agentDestination = null;
     if (next) {
       const focused = this.tabs.find((t) => t.path === next);
       if (focused) focused.lastAccessedAt = nextTabAccessStamp();
@@ -364,7 +366,7 @@ class IdeStore {
 
   clearTarget(): void { this.resetTargetState({ kind: 'local', workspace_id: null, root: '', connection_id: null, connection_name: null }); }
   confirmDiscardUnsaved(): Promise<boolean> { return confirmDiscardOnSwitch(this, this.bufPerf, () => this.flushAutoSave(), (p) => this.saveFile(p)); }
-  private resetTargetState(next: IdeTargetSpec, overrideAdditionalRoots?: string[]): void { this.disposeStreams(); resetTargetLifecycleState(this, next, () => { this._activePath = null; }, overrideAdditionalRoots); }
+  private resetTargetState(next: IdeTargetSpec, overrideAdditionalRoots?: string[]): void { this.disposeStreams(); resetTargetLifecycleState(this, next, () => { this._activePath = null; this.agentDestination = null; }, overrideAdditionalRoots); }
   private persistBuildToolPrefs(): void { saveBuildToolPrefsLocal(this.target.root, { open: this.buildToolOpen, mavenProfiles: this.activeMavenProfiles, springProfiles: this.activeSpringProfiles, skipTests: this.buildSkipTests, offline: this.buildOffline }); }
   toggleBuildTool(open?: boolean): void { this.buildToolOpen = open ?? !this.buildToolOpen; this.persistBuildToolPrefs(); }
   toggleMavenProfile(id: string): void { this.activeMavenProfiles = this.activeMavenProfiles.includes(id) ? this.activeMavenProfiles.filter((x) => x !== id) : [...this.activeMavenProfiles, id]; this.persistBuildToolPrefs(); }

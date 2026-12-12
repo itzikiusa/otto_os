@@ -1,7 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
-  import { loadErrorText } from '../../lib/loadError';
   import { pollWhileVisible } from '../../lib/poll';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
@@ -17,18 +16,6 @@
   import type { BrowserCredential, BrowserInspectedElement, SimDevice } from '../../lib/api/types';
   import TabStrip from './TabStrip.svelte';
   import Modal from '../../lib/components/Modal.svelte';
-  let showCredentials = $state(false);
-  let credentialsPanel = $state<Promise<typeof import('./CredentialsPanel.svelte')> | null>(null);
-  function openCredentials(): void {
-    credentialsPanel = import('./CredentialsPanel.svelte');
-    showCredentials = true;
-  }
-  let showSimulators = $state(false);
-  let simulatorsPanel = $state<Promise<typeof import('./simulators/SimulatorPanel.svelte')> | null>(null);
-  function openSimulators(): void {
-    simulatorsPanel = import('./simulators/SimulatorPanel.svelte');
-    showSimulators = true;
-  }
   import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
   import { browserView, opensNewTabLive } from './browserView';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -37,7 +24,6 @@
   import BrowserMenu from './BrowserMenu.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import ReaderView from './ReaderView.svelte';
-  import NotesRail from './NotesRail.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import AskBar from './AskBar.svelte';
@@ -45,6 +31,9 @@
   import type LiveBrowserStageView from './live/LiveBrowserStage.svelte';
   import type { LiveViewState } from './live/protocol';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const CredentialsPanel = lazyComponent(() => import('./CredentialsPanel.svelte'));
+  const SimulatorPanel = lazyComponent(() => import('./simulators/SimulatorPanel.svelte'));
+  const NotesRail = lazyComponent(() => import('./NotesRail.svelte'));
   const AgentDockChunk = lazyComponent(() => import('./AgentDock.svelte'));
   const BrowserSummaryChunk = lazyComponent(() => import('./BrowserSummary.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -77,6 +66,10 @@
   let urlInput = $state('');
   let vaultSaving = $state(false);
   let urlFocused = $state(false);
+  let showCredentials = $state(false);
+  let showSimulators = $state(false);
+  function openCredentials(): void { showCredentials = true; }
+  function openSimulators(): void { showSimulators = true; }
   let emulation = $state<DeviceEmulationState>({ ...DEFAULT_EMULATION_STATE });
   let inspectorOpen = $state(false);
   let mirroredSim = $state<SimDevice | null>(null);
@@ -203,7 +196,6 @@
     void browser.loadAnnotations(url);
   });
 
-  // Detail pane: Marks (auto when it fits inline) and the Agent (remembered; first while open).
   let marksRailOverride = $state<boolean | null>(null);
   let marksSheet = $state(false);
   let lastMarksTabId = $state<string | null>(null);
@@ -214,9 +206,8 @@
       marksRailOverride = null;
     }
   });
-  const canShowMarksRail = $derived(
-    !!activeLive || (!!activeRemote && browserLive.ready) || !!browser.page,
-  );
+  const canShowMarksRail = $derived(!!activeLive || (!!activeRemote && browserLive.ready) || !!browser.page);
+  const yielded = $derived(!embedded && ui.rightOpenNow && (marksSheet || ui.rightOverlayMode));
   const showMarksRail = $derived(
     canShowMarksRail && (marksRailOverride ?? (browser.annotations.length > 0 && !marksSheet)),
   );
@@ -225,10 +216,11 @@
   const agentShown = $derived(!embedded && ui.browserAgentOpen && (!marksSheet || agentPicked));
   const view = $derived(agentShown && (paneView === 'agent' || !showMarksRail) ? 'agent' : 'marks');
   function showView(v: 'marks' | 'agent', on = true): void {
+    if (on && yielded) ui.setRight(false, ui.rightTabNow);
     if (v === 'marks') marksRailOverride = on; else ui.setBrowserAgentOpen((agentPicked = on));
     paneView = v;
   }
-  const toggleView = (v: 'marks' | 'agent') => showView(v, !(view === v && (v === 'marks' ? showMarksRail : agentShown)));
+  const toggleView = (v: 'marks' | 'agent') => showView(v, yielded || !(view === v && (v === 'marks' ? showMarksRail : agentShown)));
   function closePane(): void {
     marksRailOverride = false; if (!embedded) ui.setBrowserAgentOpen(false);
     urlBar?.focusMarksToggle();
@@ -731,8 +723,8 @@
       inspectorOpen,
       mirroredSim,
       canShowMarksRail,
-      showMarksRail: showMarksRail && view === 'marks',
-      showAgent: agentShown && view === 'agent',
+      showMarksRail: !yielded && showMarksRail && view === 'marks',
+      showAgent: !yielded && agentShown && view === 'agent',
       readerCanBack,
       readerCanForward,
       readerMark: readerView?.markState(),
@@ -818,14 +810,21 @@
       <LazyMount lazy={SimulatorView} what="the simulator view" variant="panel" props={{ device: mirroredSim, currentUrl: browser.activeTab?.url ?? '', split: simSplit, ontogglesplit: () => (simSplit = !simSplit), ondevicechange: (d: SimDevice) => (mirroredSim = d), onclose: () => (mirroredSim = null) }} />
     {/if}
     {#if canShowMarksRail || !embedded}
-      <DetailPane module="browser" pane="detail" title={view === 'agent' ? 'Agent' : 'Marks'} open={showMarksRail || agentShown} bind:sheet={marksSheet}
-        onclose={closePane} ontoggle={() => (showMarksRail || agentShown ? closePane() : showView(embedded ? 'marks' : 'agent'))} testid="browser-pane">
+      <DetailPane module="browser" pane="detail" shareEdge={!embedded} title={view === 'agent' ? 'Agent' : 'Marks'} open={showMarksRail || agentShown} bind:sheet={marksSheet}
+        onclose={closePane} ontoggle={() => (!yielded && (showMarksRail || agentShown) ? closePane() : showView(embedded ? 'marks' : 'agent'))} testid="browser-pane">
         {#snippet views()}
           <Tabs label="Marks or agent" value={view} onchange={(v) => showView(v)} idBase={detailTabsId}
             tabs={[...(canShowMarksRail ? [{ id: 'marks' as const, label: 'Marks', count: browser.annotations.length }] : []), ...(embedded ? [] : [{ id: 'agent' as const, label: 'Agent' }])]} />
         {/snippet}
-        <div class="pane-view" role="tabpanel" id="{detailTabsId}-panel-marks" aria-labelledby={canShowMarksRail ? `${detailTabsId}-tab-marks` : undefined} hidden={view !== 'marks'}><NotesRail annotations={browser.annotations} liveMode={!!activeLive || !!activeRemote} remote={!!activeRemote}
-          onfocusmark={!activeLive && !activeRemote && browser.page ? (sel) => readerView?.scrollToMark(sel) : undefined} /></div>
+        <div class="pane-view" role="tabpanel" id="{detailTabsId}-panel-marks" aria-labelledby={canShowMarksRail ? `${detailTabsId}-tab-marks` : undefined} hidden={view !== 'marks'}
+          onfocusin={() => (marksRailOverride = true)}>
+          {#if showMarksRail}
+            <LazyMount lazy={NotesRail} what="page marks" variant="panel" props={{
+              annotations: browser.annotations, liveMode: !!activeLive || !!activeRemote, remote: !!activeRemote,
+              onfocusmark: !activeLive && !activeRemote && browser.page ? (sel: string) => readerView?.scrollToMark(sel) : undefined,
+            }} />
+          {/if}
+        </div>
         {#if !embedded && view === 'agent'}<div class="pane-view" role="tabpanel" id="{detailTabsId}-panel-agent" aria-labelledby="{detailTabsId}-tab-agent"><LazyMount lazy={AgentDockChunk} what="browser agent" quiet /></div>{/if}
       </DetailPane>
     {/if}
@@ -835,30 +834,14 @@
 
 {#if showCredentials && ws.currentId}
   <Modal title="Site credentials" width={640} onclose={() => { showCredentials = false; const id = ws.currentId; if (id) void browserApi.listCredentials(id).then(c => { if (ws.currentId === id) credentials = c; }).catch(() => {}); }}>
-    {#await credentialsPanel}
-      <LoadState what="site credentials" loading />
-    {:then panel}
-      {#if panel}<panel.default workspaceId={ws.currentId} />{/if}
-    {:catch error}
-      <LoadState what="site credentials" error={loadErrorText(error)} onretry={openCredentials} />
-    {/await}
+    <LazyMount lazy={CredentialsPanel} what="site credentials" variant="panel" props={{ workspaceId: ws.currentId }} />
   </Modal>
 {/if}
 
 {#if showSimulators}
   <Modal title="iOS Simulators & Android Emulators" width={680} onclose={() => (showSimulators = false)}>
-    {#await simulatorsPanel}
-      <LoadState what="simulators" loading />
-    {:then panel}
-      {#if panel}
-        <panel.default
-          currentUrl={browser.activeTab?.url ?? ''}
-          onmirror={mirrorSimulator}
-        />
-      {/if}
-    {:catch error}
-      <LoadState what="simulators" error={loadErrorText(error)} onretry={openSimulators} />
-    {/await}
+    <LazyMount lazy={SimulatorPanel} what="simulators" variant="panel"
+      props={{ currentUrl: browser.activeTab?.url ?? '', onmirror: mirrorSimulator }} />
   </Modal>
 {/if}
 <style>

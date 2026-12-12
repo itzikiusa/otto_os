@@ -43,7 +43,7 @@
   // page, <EmptyState variant="page">. One primary action per page: while a
   // page's list is empty, the EmptyState owns the "New …" CTA and the header
   // omits it.
-  import { getContext, onMount, tick } from 'svelte';
+  import { getContext, tick } from 'svelte';
   import Icon, { type IconName } from './Icon.svelte';
   import { ui, isTauri } from '../stores/ui.svelte';
   import { viewport } from '../stores/viewport.svelte';
@@ -380,15 +380,19 @@
     });
   }
 
-  onMount(() => {
+  // Settings moves this header between its host and the section itself
+  // at the drawer breakpoint. Observe the current nodes after each move.
+  $effect(() => {
+    if (!rootEl || !wrapEl || !actionsEl) return;
+    gate.invalidate();
     schedule();
     const ro = new ResizeObserver((entries) => {
       gate.observe(entries);
       schedule();
     });
-    if (rootEl) ro.observe(rootEl);
-    if (wrapEl) ro.observe(wrapEl);
-    const row = wrapEl?.parentElement;
+    ro.observe(rootEl);
+    ro.observe(wrapEl);
+    const row = wrapEl.parentElement;
     if (row) ro.observe(row);
     // Buttons appear/disappear/relabel with page state — re-fit on any change
     // inside the actions (our own data-ph-hidden writes are attributes, which
@@ -396,7 +400,7 @@
     // action's signature as it was is dropped by the gate in measure().
     const mo = new MutationObserver(schedule);
     // (A class flip resizes too: Git's verbs turn labels into icons by class.)
-    if (actionsEl) mo.observe(actionsEl, { childList: true, subtree: true, characterData: true, attributeFilter: ['class'] });
+    mo.observe(actionsEl, { childList: true, subtree: true, characterData: true, attributeFilter: ['class'] });
     // A retitled page (another item selected) changes the title's minimum.
     const line = titleEl?.parentElement;
     if (line) mo.observe(line, { childList: true, subtree: true, characterData: true });
@@ -404,6 +408,7 @@
       ro.disconnect();
       mo.disconnect();
       if (raf) cancelAnimationFrame(raf);
+      raf = 0;
     };
   });
 

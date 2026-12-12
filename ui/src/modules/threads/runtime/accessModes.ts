@@ -44,6 +44,7 @@ export function accessMenu(mode: RuntimeAccessMode, agent: string, cwd: string, 
     icon: ACCESS[m].icon,
     checked: m === mode,
     title: ACCESS[m].description,
+    hint: m === 'full-access' ? 'No prompts' : m === 'auto-accept-edits' ? 'Ask to run' : 'Ask first',
     action: () => void confirmAccess(m, agent, cwd).then((ok) => ok && onpick(m)),
   }));
 }

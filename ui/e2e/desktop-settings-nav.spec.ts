@@ -111,5 +111,5 @@ test('a browser Updates link explains where to go without blaming account permis
   const message = page.getByTestId('page-empty');
   await expect(message).toContainText('Updates are available in the Mac app');
   await expect(message).not.toContainText('don’t have access');
-  await expect(message.getByRole('button', { name: 'Open Appearance' })).toBeVisible();
+  await expect(message.getByRole('button', { name: 'Copy Mac instructions' })).toBeVisible();
 });

@@ -6,10 +6,11 @@
 import type { BrokerCluster, Connection, ConnectionSection, Id } from '../../lib/api/types';
 import type { ConnCheck } from '../../lib/stores/connectionList.svelte';
 import { resourceWord, type StatusWord } from '../../lib/statusWords.ts';
+import { hostOf } from '../../lib/database/connectionTarget.ts';
 import { KIND_LABEL } from '../../lib/database/kindLabel.ts';
 import { fuzzyMatch } from '../../lib/commandSearch.ts';
 
-export { KIND_LABEL };
+export { KIND_LABEL, hostOf };
 
 export type RowKind = Connection['kind'] | 'kafka';
 
@@ -29,24 +30,6 @@ export interface ListItem {
   lastOpened: string | null;
   conn?: Connection;
   cluster?: BrokerCluster;
-}
-
-function str(v: unknown): string {
-  return v == null ? '' : String(v);
-}
-
-/** Where a profile points, in one short phrase. A database behind an SSH
- *  tunnel reads "bastion → db-host". */
-export function hostOf(c: Connection): string {
-  const p = (c.params ?? {}) as Record<string, unknown>;
-  let host = str(p.host || p.uri || p.url || p.conn_string || p.path);
-  // A URI may carry credentials; show only where it points.
-  host = host.replace(/^[a-z+]+:\/\/(?:[^@/]*@)?/i, '').replace(/[/?].*$/, '');
-  const port = p.port != null && p.port !== '' ? `:${str(p.port)}` : '';
-  const target = host ? `${host}${host.includes(':') ? '' : port}` : '';
-  const ssh = (p.ssh ?? null) as Record<string, unknown> | null;
-  const via = str(ssh?.host || p.jump);
-  return via && target ? `${via} → ${target}` : target || via;
 }
 
 export function fromConnection(c: Connection): ListItem {

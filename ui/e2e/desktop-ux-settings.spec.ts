@@ -20,7 +20,8 @@ test('MCP arrow keys move focus together with the selected tab', async ({ page }
   await expect(profiles).toHaveAttribute('aria-selected', 'true');
   await expect(profiles).toBeFocused();
   await page.keyboard.press('End');
-  await expect(page.getByRole('tab', { name: /Activity/ })).toBeFocused();
+  // Activity is a legacy deep link. Audit is the last visible tab on the default route.
+  await expect(page.getByRole('tab', { name: 'Audit', exact: true })).toBeFocused();
   await page.keyboard.press('Home');
   await expect(overview).toBeFocused();
 });
@@ -63,7 +64,12 @@ test('holding Enter creates just one personal access token', async ({ page }) =>
   const label = page.getByLabel('Label (optional)');
   await label.fill('Audit token');
   await label.press('Enter');
-  await expect(page.getByRole('button', { name: 'Creating…' })).toBeDisabled();
+  const review = page.getByRole('dialog', { name: 'Review token access' });
+  await expect(review).toContainText('10 years');
+  expect(posts).toBe(0);
+  await review.getByRole('button', { name: 'Create token' }).click();
+  await expect(page.getByRole('button', { name: 'Pending…' })).toBeDisabled();
+  await expect.poll(() => posts).toBe(1);
   await label.press('Enter');
   await label.press('Enter');
   try { expect(posts).toBe(1); } finally { release(); }
@@ -78,6 +84,7 @@ test('Plugins load failure recovers with Retry on a phone', async ({ page }) => 
   await page.goto('/#/settings/plugins');
   const error = page.getByTestId('load-error');
   await expect(error).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Refresh plugins' })).toHaveCount(0);
   fail = false;
   await error.getByRole('button', { name: 'Retry' }).click();
   await expect(page.getByText('No plugins installed', { exact: true })).toBeVisible();

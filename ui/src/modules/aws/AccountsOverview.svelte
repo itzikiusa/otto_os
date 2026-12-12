@@ -96,11 +96,11 @@
 </script>
 
 <div class="ov">
-  {#if (aws.accountsLoading && !aws.accountsLoaded) || (aws.accountsError && aws.accounts.length === 0)}
+  {#if !aws.accountsLoaded || (aws.accountsError && aws.accounts.length === 0)}
     <LoadState
       variant="page"
       what="accounts"
-      loading={aws.accountsLoading}
+      loading={!aws.accountsLoaded || aws.accountsLoading}
       error={aws.accountsError ? awsErrorText(aws.accountsError) : null}
       empty
       rows={3}
@@ -142,7 +142,7 @@
         {@const p = aws.perms(a.id)}
         {@const loadingP = aws.permLoading[a.id] === true}
         <article use:rowMenu
-          class="card"
+          class="aws-card"
           class:prod={a.environment === 'prod'}
           data-testid="aws-account-card"
           oncontextmenu={(e) => menu(e, a)}
@@ -215,7 +215,7 @@
             </div>
           {/if}
           <div class="card-foot">
-            <button class="link" onclick={() => router.go(`aws/${a.id}/s3`)}>Open</button>
+            <button class="link" onclick={() => router.go(`aws/${a.id}`)}>Open</button>
             {#if resourceAccess.can('aws_account', a.id, 'configure', 'aws', 'admin')}
               <button class="link" onclick={() => onedit(a)}><Icon name="gear" size={12} /> Edit</button>
             {/if}
@@ -259,11 +259,11 @@
   }
   .cards {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
     gap: 12px;
     padding: 18px 20px 40px;
   }
-  .card {
+  .aws-card {
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -273,7 +273,7 @@
     background: var(--surface);
     min-width: 0;
   }
-  .card.prod {
+  .aws-card.prod {
     border-color: color-mix(in srgb, var(--status-exited) 45%, transparent);
   }
   .card-top {
@@ -384,6 +384,15 @@
     font-size: var(--fs-m);
     cursor: pointer;
     padding: 0;
+  }
+  @media (max-width: 1024px), (any-pointer: coarse) {
+    .aws-card :is(.perm, .chip-refresh, .more, .link), .ov-filter input {
+      min-block-size: var(--hit-min);
+      min-inline-size: var(--hit-min);
+    }
+    .aws-card .link {
+      padding-inline: 8px;
+    }
   }
   @media (max-width: 640px) {
     .cards {

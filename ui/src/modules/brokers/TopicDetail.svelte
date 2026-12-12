@@ -20,7 +20,7 @@
   import { pollWhileVisible } from '../../lib/poll';
   import { adaptiveCadence } from '../../lib/pollBackoff';
   import { TableWindow } from '../../lib/tableWindow.svelte';
-  import { copyAsJson, downloadJson, exportCsv } from '../../lib/components/exporters';
+  import { copySelectedAsJson, exportPeek } from './messageExport';
   import type { BrokerCluster, ConsumeReq, ConsumeResp, KafkaMessage, MessageHeader,
     ProduceReq, StartPosition, TopicDetail, ValueFormat } from '../../lib/api/types';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -38,14 +38,12 @@
     formatHexDump,
     getProduceJsonState,
     isScopedProduceShortcut,
-    mergeHydratedExportMessages,
     parseSelectedJson,
     produceDraftMatches,
     tailCoversSelection,
-    truncatedExportCoords,
     validateConsumeInputs,
   } from './topicDetailHelpers';
-  import type { BrokersConsumeReq, BrokersConsumeResp, TopicJumpTarget } from './types';
+  import type { BrokersConsumeResp, TopicJumpTarget } from './types';
 
   const ContextPacketDialogLazy = lazyComponent(() => import('../../lib/components/ContextPacketDialog.svelte'));
 
@@ -55,12 +53,13 @@
   interface Props {
     cluster: BrokerCluster;
     topic: string;
+    onback: () => void;
     ondeleted: () => void;
     onreplayfrom?: (prefill: ReplayPrefill) => void;
     /** Cross-tab jump from Consumer Groups to a specific partition & offset. */
     jumpTarget?: TopicJumpTarget | null;
   }
-  let { cluster, topic, ondeleted, onreplayfrom, jumpTarget = null }: Props = $props();
+  let { cluster, topic, onback, ondeleted, onreplayfrom, jumpTarget = null }: Props = $props();
 
   const guarded = $derived(cluster.read_only || cluster.environment === 'prod');
 
@@ -203,6 +202,56 @@
   let fullCtl: AbortController | null = null;
   const consumeUrl = () => `/brokers/clusters/${cluster.id}/topics/${encodeURIComponent(topic)}/consume`;
 
+  // A mask switch is a new read boundary, even on the same topic. Stop the
+  // previous peek, live read, full-value lookup and any export hydration.
+  let reads = new AbortController();
+  function changeMask(mask: boolean) {
+    reads.abort();
+    reads = new AbortController();
+    maskPayloads = mask;
+    consuming = exporting = false;
+    clearMessages();
+    openingPeek = consume();
+  }
+
+  function clearMessages() {
+    fullCtl?.abort();
+    fullLoading = false;
+    fullErr = null;
+    result = selected = lastMsg = null;
+    peekError = failedPeekArgs = lastReq = null;
+    sendToAgentOpen = false;
+    pausedBuffer = [];
+    pausedPartitions = [];
+    tailError = tailLastSuccess = null;
+    tailAdded = 0;
+    tailOffsets = new Map();
+    tailSeededPartition = null;
+  }
+
+  async function readMessages(req: ConsumeReq, signal: AbortSignal) {
+    const response = await api.post<ConsumeResp>(consumeUrl(), req, signal);
+    signal.throwIfAborted();
+    if (req.mask && !response.masked) throw new Error('The server did not confirm masking. No messages were loaded.');
+    return response;
+  }
+
+  async function closeMessage() {
+    const index = selectedIdx;
+    const key = selKey;
+    selected = null;
+    fullCtl?.abort();
+    await tick();
+    if (msgListEl && index >= 0 && (index < win.start || index >= win.end)) {
+      msgListEl.scrollTop = Math.max(0, index * tw.rowH - tw.viewH / 2);
+      tw.scrollTop = msgListEl.scrollTop;
+      await tick();
+    }
+    const trigger = msgListEl?.querySelector<HTMLButtonElement>(`[data-message-key="${key}"] .message-open`);
+    trigger?.focus({ preventScroll: true });
+    trigger?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
   /** Open a message; fetch its full value when the list only holds a preview. */
   function messageMenu(m: KafkaMessage): MenuItem[] {
     const items: MenuItem[] = [];
@@ -214,21 +263,22 @@
       });
     }
     items.push({ label: 'Copy as kcat', icon: 'terminal', action: () => copyKcat(m) });
-    items.push({
-      label: 'Edit & Produce copy…',
-      icon: 'edit',
-      disabled: cluster.read_only || !!m.value?.truncated,
-      title: cluster.read_only ? 'Read-only cluster — producing messages is disabled' : m.value?.truncated ? 'Waiting for the full message value' : 'Copy into the Produce tab to edit before sending',
-      action: () => void editAndProduceCopy(m),
-    });
-    if (onreplayfrom) {
+    if (!cluster.read_only) {
       items.push({
-        label: 'Replay to topic…',
-        icon: 'send',
-        disabled: cluster.read_only,
-        title: cluster.read_only ? 'Read-only cluster — replaying messages is disabled' : 'Open the Replay tab for this partition and offset',
-        action: () => replayFromMessage(m),
+        label: 'Edit & Produce copy…',
+        icon: 'edit',
+        disabled: !!m.value?.truncated,
+        title: m.value?.truncated ? 'Waiting for the full message value' : 'Copy into the Produce tab to edit before sending',
+        action: () => void editAndProduceCopy(m),
       });
+      if (onreplayfrom) {
+        items.push({
+          label: 'Replay to topic…',
+          icon: 'send',
+          title: 'Open the Replay tab for this partition and offset',
+          action: () => replayFromMessage(m),
+        });
+      }
     }
     if (ws.current) items.push({ label: 'Send to agent…', icon: 'send', disabled: !!m.value?.truncated, title: 'Send message to a running agent (redacted preview)', action: () => (sendToAgentOpen = true) });
     return items;
@@ -262,9 +312,8 @@
   }
 
   /** One message at (partition, offset), decoded in full with the peek's options. */
-  async function fetchFull(m: KafkaMessage, signal?: AbortSignal): Promise<KafkaMessage | null> {
-    const r = await api.post<ConsumeResp>(
-      consumeUrl(),
+  async function fetchFull(m: KafkaMessage, signal: AbortSignal): Promise<KafkaMessage | null> {
+    const r = await readMessages(
       {
         partition: m.partition,
         start: { type: 'offset', offset: m.offset },
@@ -484,6 +533,7 @@
         return result;
       },
       showProduce(o) {
+        if (cluster.read_only) return;
         tab = 'produce';
         pKey = o.key ?? '';
         pKeyMode = o.key != null ? (o.key === '' ? 'empty' : 'value') : 'absent';
@@ -523,21 +573,12 @@
   let lastAppliedJumpSeq = 0;
   $effect(() => {
     void topic; // re-run when topic changes
-    result = null;
-    peekError = null;
-    failedPeekArgs = null;
-    selected = null;
-    fullCtl?.abort();
-    lastReq = null;
+    if (reads.signal.aborted) reads = new AbortController();
+    consuming = exporting = false;
+    clearMessages();
     tab = 'messages';
     autoPoll = false;
     tailPaused = false;
-    pausedBuffer = [];
-    pausedPartitions = [];
-    tailError = null;
-    tailLastSuccess = null;
-    tailOffsets = new Map();
-    tailSeededPartition = null;
     const jt = untrack(() => jumpTarget);
     if (jt && jt.topic === topic && jt.seq !== lastAppliedJumpSeq) {
       lastAppliedJumpSeq = jt.seq;
@@ -547,6 +588,7 @@
     }
     loadDetail();
     openingPeek = untrack(() => consume()); // open on the newest messages
+    return () => { reads.abort(); fullCtl?.abort(); };
   });
 
   // Handle subsequent jump targets arriving while the same topic is already open.
@@ -673,13 +715,15 @@
    * preserving the applied key/value filters.
    */
   async function consumeWithTail(incremental: boolean) {
-    const owner = consumeUrl();
+    const { signal } = reads;
+    const scope = consumeUrl();
+    const active = () => !signal.aborted && scope === consumeUrl();
     const covered = tailCoversSelection(partition, tailOffsets, tailSeededPartition, detail?.partitions);
 
     if (!incremental || tailOffsets.size === 0) {
       // Seed pass: normal peek, then seed offsets from what comes back (including high watermarks so filtered empty seeds still establish cursors).
       await consume();
-      if (owner === consumeUrl() && result && !tailError) {
+      if (active() && result && !tailError) {
         tailSeededPartition = partition;
         updateTailOffsets(result.messages, result.partitions, !result.truncated && !result.scan_capped && !result.next_offsets?.length);
       }
@@ -711,14 +755,14 @@
       };
       let r: BrokersConsumeResp;
       try {
-        r = await api.post<BrokersConsumeResp>(owner, req);
+        r = await readMessages(req, signal);
       } catch (e) {
-        if (owner !== consumeUrl()) return;
+        if (!active()) return;
         tailError = loadErrorText(e);
         tailAdded = 0;
         return; // Preserve the last good buffer; polling retries automatically.
       }
-      if (owner !== consumeUrl()) return;
+      if (!active()) return;
       tailError = null;
       tailLastSuccess = Date.now();
       // Advance cursors even when filters match 0 rows so non-matching messages aren't re-scanned.
@@ -741,13 +785,13 @@
         }
       }
     } finally {
-      consuming = false;
+      if (active()) consuming = false;
     }
   }
 
   async function consume(preview = true, startOffsets?: { partition: number; offset: number }[]) {
     if (consuming || consumeError) return;
-    const owner = consumeUrl();
+    const { signal } = reads;
     const req: ConsumeReq = {
       partition: partition === '' ? null : Number(partition),
       start: buildStart(),
@@ -767,8 +811,8 @@
     const prev = selected;
     tailAdded = 0;
     try {
-      const next = await api.post<BrokersConsumeResp>(owner, req);
-      if (owner !== consumeUrl()) return;
+      const next = await readMessages(req, signal);
+      if (signal.aborted) return;
       fullCtl?.abort();
       result = next;
       peekError = null;
@@ -792,7 +836,7 @@
       // An empty range renders inline ("No messages in the selected range.");
       // no toast for what is already on screen.
     } catch (e) {
-      if (owner !== consumeUrl()) return;
+      if (signal.aborted) return;
       // Keep the previously inspected message and rows visible (labeled stale) with Retry.
       const msg = loadErrorText(e);
       if (autoPoll) tailError = msg;
@@ -801,7 +845,7 @@
         failedPeekArgs = { preview, startOffsets };
       }
     } finally {
-      consuming = false;
+      if (!signal.aborted) consuming = false;
     }
   }
   function retryFailedPeek() {
@@ -971,70 +1015,15 @@
 
   let exporting = $state(false);
   async function exportMessages(fmt: 'json' | 'csv') {
-    if (!result || exporting) return;
-    const snapshot = result.messages;
-    const coords = truncatedExportCoords(snapshot);
-    const decodeFmt = lastReq?.decode ?? decode;
-    const wasMasked = !!result.masked;
-    let messages = snapshot;
-    // Hydrate ONLY the exact displayed (partition, offset) pairs whose previews
-    // were cut at 2 KiB so latest-offset drift or live-tail appends never swap rows.
-    if (coords.length > 0) {
-      exporting = true;
-      try {
-        const req: BrokersConsumeReq = {
-          exact_offsets: coords,
-          limit: coords.length,
-          decode: decodeFmt,
-          preview: false,
-          ...(wasMasked ? { mask: true } : {}),
-        };
-        const resp = await api.post<BrokersConsumeResp>(consumeUrl(), req);
-        const merged = mergeHydratedExportMessages(snapshot, resp.messages);
-        messages = merged.messages;
-        if (merged.missingTruncated > 0 || resp.truncated) {
-          toasts.warn(
-            'Export partially truncated',
-            `${merged.missingTruncated || 'Some'} truncated message(s) exceeded the 16 MiB budget or rotated out of retention.`,
-          );
-        }
-      } catch (e) {
-        toastError("Couldn’t export the messages", e);
-        return;
-      } finally {
-        exporting = false;
-      }
-    }
-    const rows = messages.map((m) => ({
-      partition: m.partition,
-      offset: m.offset,
-      timestamp_ms: m.timestamp_ms,
-      key: m.key?.text ?? null,
-      value: m.value?.text ?? null,
-      size_bytes: m.size_bytes,
-      headers: m.headers.length ? JSON.stringify(m.headers) : null,
-    }));
-    if (fmt === 'json') {
-      downloadJson(rows, `${topic}-peek.json`);
-    } else {
-      exportCsv(rows, `${topic}-peek.csv`);
-    }
-  }
-
-  async function copySelectedAsJson() {
-    if (!selected || selected.value?.truncated) return;
+    if (!result || !result.messages.length || exporting) return;
+    const { signal } = reads;
+    exporting = true;
     try {
-      await copyAsJson({
-        partition: selected.partition,
-        offset: selected.offset,
-        timestamp_ms: selected.timestamp_ms,
-        key: selected.key,
-        value: selected.value,
-        headers: selected.headers,
-      });
-      toasts.success('Copied to clipboard');
-    } catch {
-      toasts.error('Couldn’t copy', 'The browser blocked the clipboard write. Select the message text and copy it manually.');
+      await exportPeek(fmt, topic, result, lastReq?.decode ?? decode, readMessages, signal);
+    } catch (e) {
+      if (!signal.aborted) toastError('Couldn’t export the messages', e);
+    } finally {
+      if (!signal.aborted) exporting = false;
     }
   }
 
@@ -1054,17 +1043,19 @@
 
   async function editAndProduceCopy(msg: KafkaMessage) {
     if (cluster.read_only) return;
+    const { signal } = reads;
     let src = msg;
     if (src.value?.truncated) {
       try {
-        const full = await fetchFull(src);
+        const full = await fetchFull(src, signal);
+        if (signal.aborted) return;
         if (!full) {
           toasts.warn('Message unavailable', 'This message is no longer available (retention or compaction).');
           return;
         }
         src = full;
       } catch (e) {
-        toastError('Couldn’t load the full message', e);
+        if (!signal.aborted) toastError('Couldn’t load the full message', e);
         return;
       }
     }
@@ -1095,19 +1086,22 @@
   }
 
   function openMessageMenu(e: MouseEvent, m: KafkaMessage) {
+    if (cluster.read_only) {
+      ctxMenu.show(e, [{ label: 'Copy as kcat', icon: 'terminal', action: () => copyKcat(m) }]);
+      return;
+    }
     ctxMenu.show(e, [
       {
         label: 'Edit & Produce copy…',
         icon: 'edit',
-        disabled: cluster.read_only,
-        title: cluster.read_only ? 'Read-only cluster — producing messages is disabled' : 'Copy into the Produce tab to edit before sending',
+        title: 'Copy into the Produce tab to edit before sending',
         action: () => void editAndProduceCopy(m),
       },
       {
         label: 'Replay to topic…',
         icon: 'send',
-        disabled: cluster.read_only || !onreplayfrom,
-        title: cluster.read_only ? 'Read-only cluster — replaying messages is disabled' : 'Open the Replay tab for this partition and offset',
+        disabled: !onreplayfrom,
+        title: 'Open the Replay tab for this partition and offset',
         action: () => replayFromMessage(m),
       },
       { separator: true },
@@ -1126,6 +1120,26 @@
   const tailNeedsPeek = $derived(autoPoll && !tailError && !tailPaused && tailOffsets.size > 0 && !tailCovered);
   $effect(() => { if (tailActive) announce('Live tail active — appending new messages.'); });
   $effect(() => { if (selected?.value?.truncated && fullErr) announce(`${fullErr} Showing the first 2 KiB.`, { assertive: true }); });
+  const decodeChoices: [ValueFormat, string][] = [
+    ['auto', 'Auto'], ['json', 'JSON'], ['utf8', 'UTF-8'], ['protobuf', 'Protobuf'],
+    ['avro', 'Avro'], ['hex', 'Hex'], ['base64', 'Base64'],
+  ];
+  function readOptions(e: MouseEvent) {
+    ctxMenu.show(e, [
+      { label: 'Decode value as', children: decodeChoices.map(([value, label]) => ({
+        label, checked: decode === value, action: () => { decode = value; },
+      })) },
+      { label: 'Timestamp format', children: (['local', 'utc', 'epoch'] as const).map((value, i) => ({
+        label: ['Local', 'UTC', 'Epoch'][i], checked: tsMode === value, action: () => { tsMode = value; },
+      })) },
+      { separator: true },
+      { label: 'Copy as kcat', icon: 'terminal', action: () => copyKcat() },
+      { label: 'Export all as JSON', icon: 'download', disabled: exporting || !messages.length, action: () => void exportMessages('json') },
+      { label: 'Export all as CSV', icon: 'download', disabled: exporting || !messages.length, action: () => void exportMessages('csv') },
+      ...(cluster.read_only ? [{ separator: true }, { label: 'Read-only cluster · writes disabled', disabled: true }] : []),
+    ]);
+  }
+
   function onWindowKeydown(e: KeyboardEvent) {
     if (e.defaultPrevented || e.isComposing) return;
     if (tab === 'messages' && selected) {
@@ -1146,7 +1160,7 @@
 <div class="td">
   <header>
     <div class="title">
-      <Icon name="box" size={14} />
+      <button type="button" class="btn small ghost" onclick={onback} aria-label="Back to topics" title="Back to topics"><Icon name="chevronLeft" size={13} /> Topics</button>
       <span class="name" title={topic}>{topic}</span>
       <button
         type="button"
@@ -1170,14 +1184,14 @@
       >
         <Icon name="refresh" size={13} />
       </button>
-      <button type="button" class="btn small danger" onclick={deleteTopic} disabled={cluster.read_only} title={cluster.read_only ? 'Read-only cluster — deleting topics is disabled' : undefined}>Delete topic</button>
+      {#if !cluster.read_only}<button type="button" class="btn small danger" onclick={deleteTopic}>Delete topic</button>{/if}
     </div>
   </header>
 
   <!-- The topic's main view switch: a real tablist (S19-302), so VoiceOver
        says which view is open; arrow keys / RTL come from <Tabs>. -->
   <div class="subtabs">
-    <Tabs label="Topic view" idBase="topic" tabs={TOPIC_TABS} value={tab} onchange={(id) => (tab = id)} />
+    <Tabs label="Topic view" idBase="topic" tabs={cluster.read_only ? TOPIC_TABS.filter((t) => t.id !== 'produce') : TOPIC_TABS} value={tab} onchange={(id) => (tab = id)} />
   </div>
 
   {#if detailErr}
@@ -1211,15 +1225,6 @@
         {/each}
       </select>
       <input class="sm" type="number" bind:value={limit} min="1" max="5000" title="Max messages" aria-label="Max messages" onkeydown={onConsumeInputKeydown} />
-      <select bind:value={decode} title="Decode value as" aria-label="Decode value as">
-        <option value="auto">Auto</option>
-        <option value="json">JSON</option>
-        <option value="utf8">UTF-8</option>
-        <option value="protobuf">Protobuf</option>
-        <option value="avro">Avro</option>
-        <option value="hex">Hex</option>
-        <option value="base64">Base64</option>
-      </select>
       <div class="filter-group">
         <input dir="ltr" class="grow" bind:value={keyFilter} placeholder="filter key…" aria-label="Filter by key" title="Server-side key filter (case-insensitive substring). Press Enter to peek." onkeydown={onConsumeInputKeydown} />
         {#if keyFilter.trim() || valueFilter.trim()}
@@ -1229,11 +1234,6 @@
         {/if}
       </div>
       <input dir="ltr" class="grow" bind:value={valueFilter} placeholder="filter value…" aria-label="Filter by value" title="Server-side value filter. Press Enter to peek." onkeydown={onConsumeInputKeydown} />
-      <div class="seg" role="group" aria-label="Timestamp format">
-        <button type="button" class="seg-btn" class:active={tsMode === 'local'} aria-pressed={tsMode === 'local'} onclick={() => (tsMode = 'local')}>Local</button>
-        <button type="button" class="seg-btn" class:active={tsMode === 'utc'} aria-pressed={tsMode === 'utc'} onclick={() => (tsMode = 'utc')}>UTC</button>
-        <button type="button" class="seg-btn" class:active={tsMode === 'epoch'} aria-pressed={tsMode === 'epoch'} onclick={() => (tsMode = 'epoch')}>Epoch</button>
-      </div>
       <label class="auto" class:on={autoPoll} title="Append new messages every 3 s, backing off to 15 s while none arrive (incremental, capped at {TAIL_CAP})">
         <input type="checkbox" bind:checked={autoPoll} disabled={!!consumeError && !autoPoll} /> Live
       </label>
@@ -1258,23 +1258,13 @@
         class:on={maskPayloads}
         title="Mask PII/prod — server redacts sensitive values (emails, tokens, keys) before returning messages"
       >
-        <input type="checkbox" bind:checked={maskPayloads} />
+        <input type="checkbox" checked={maskPayloads} onchange={(e) => changeMask(e.currentTarget.checked)} />
         <Icon name="lock" size={12} /> Mask
       </label>
       <button type="button" class="btn primary small" onclick={() => consume()} disabled={consuming || !!consumeError}>
         {consuming ? 'Reading…' : 'Peek'}
       </button>
-      <button type="button" class="btn small" onclick={() => copyKcat()} title="Copy kcat consume command for this topic">
-        <Icon name="terminal" size={12} /> Copy as kcat
-      </button>
-      {#if result && result.messages.length > 0}
-        <button type="button" class="btn small" onclick={() => exportMessages('json')} disabled={exporting} title="Export all as JSON">
-          <Icon name="download" size={12} /> JSON
-        </button>
-        <button type="button" class="btn small" onclick={() => exportMessages('csv')} disabled={exporting} title="Export all as CSV">
-          <Icon name="download" size={12} /> CSV
-        </button>
-      {/if}
+      <button type="button" class="icon-btn" onclick={readOptions} aria-haspopup="menu" title="Decode and export messages" aria-label="Decode and export messages"><Icon name="more" size={14} /></button>
     </div>
 
     {#if consumeError}<p class="field-err pad-err">{consumeError}</p>{/if}
@@ -1376,8 +1366,8 @@
         pane="message"
         title={selected ? `P${selected.partition} · offset ${selected.offset}` : 'Message'}
         open={!!selected}
-        onclose={() => (selected = null)}
-        ontoggle={() => (selected = selected ? null : lastMsg)}
+        onclose={closeMessage}
+        ontoggle={() => selected ? void closeMessage() : lastMsg && selectMessage(lastMsg)}
         bind:sheet={msgSheet}
         minContent={320}
         menu={selected ? () => (selected ? messageMenu(selected) : []) : undefined}
@@ -1409,13 +1399,14 @@
               </button>
             </div>
           {/if}
-          <button type="button" class="icon-btn" onclick={copySelectedAsJson} disabled={!!selected?.value?.truncated} aria-label="Copy message as JSON" title="Copy message as JSON">
+          <button type="button" class="icon-btn" onclick={() => void copySelectedAsJson(selected)} disabled={!!selected?.value?.truncated} aria-label="Copy message as JSON" title="Copy message as JSON">
             <Icon name="copy" size={14} />
           </button>
         {/snippet}
         {#if selected}
           {@const msg = selected}
           <div class="msg-detail">
+            {#if msgSheet}<div class="msg-source"><bdi>{cluster.name}</bdi> / <bdi>{topic}</bdi></div>{/if}
             <div class="md-head">
               {#if msg.timestamp_ms !== null}
                 <button
@@ -1636,11 +1627,13 @@
       </div>
     {/if}
   {:else if tab === 'config'}
+    {#if !cluster.read_only}
     <div class="cfg-set">
       <input dir="ltr" class="grow" bind:value={cfgName} placeholder="retention.ms" aria-label="Config name" />
       <input dir="ltr" class="grow" bind:value={cfgValue} placeholder="604800000" aria-label="Config value" />
       <button type="button" class="btn small" onclick={setConfig} disabled={cluster.read_only || cfgSaving || !cfgName.trim()} title={cluster.read_only ? 'Read-only cluster — config changes are disabled' : cfgName.trim() ? `Set ${cfgName.trim()}` : 'Enter a config name first'}>{cfgSaving ? 'Setting…' : 'Set'}</button>
     </div>
+    {/if}
     <div class="cfg-filter">
       <input
         dir="ltr"
@@ -1881,7 +1874,7 @@
 {/if}
 
 <style>
-  .td { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+  .td { container-type: inline-size; display: flex; flex-direction: column; height: 100%; min-height: 0; }
   header {
     display: flex;
     align-items: center;
@@ -1897,7 +1890,10 @@
     /* Long topic names truncate instead of shoving actions off-screen. */
     min-width: 0;
   }
-  header .title > :global(svg), header .title > .muted { flex: none; white-space: nowrap; }
+  header .title > button, header .title > .muted { flex: none; white-space: nowrap; }
+  @container (max-width: 500px) {
+    header .title > .muted { display: none; }
+  }
   header .name {
     font-weight: 600;
     font-family: var(--font-mono);
@@ -1912,6 +1908,7 @@
     gap: 6px;
     flex: none;
   }
+  .msg-source { overflow-wrap: anywhere; color: var(--text-dim); font-size: var(--fs-s); }
   .subtabs { padding: 0 12px; border-bottom: 1px solid var(--border); }
   .tpanel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
   .consume-bar {

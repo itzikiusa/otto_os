@@ -313,7 +313,9 @@ test('approval outcome: withdrawn by the agent, interrupt, closed, declined; app
   assert.equal(approvalOutcome(narrow(ask('a', 1, 'f')), req, 'Codex'), 'Withdrawn by Codex');
   const done = narrow(ask('a', 1, 'f', { status: 'completed' } as Partial<TurnItem>));
   assert.equal(approvalOutcome(done, { ...req, status: 'resolved', decision: 'decline', cancel_reason: undefined }, 'Claude'), 'Denied');
-  assert.equal(approvalOutcome(done, { ...req, status: 'resolved', decision: 'accept', cancel_reason: undefined }, 'Claude'), null);
+  assert.equal(approvalOutcome(done, { ...req, status: 'resolved', decision: 'accept', cancel_reason: undefined }, 'Claude'), 'Allowed once');
+  assert.equal(approvalOutcome(done, { ...req, status: 'resolved', decision: 'accept_for_session', cancel_reason: undefined }, 'Claude'), 'Allowed for this thread');
+  assert.equal(approvalOutcome(done, { ...req, status: 'resolved', decision: 'cancel', cancel_reason: undefined }, 'Claude'), 'Denied and stopped');
 });
 
 test('a failed tool exposes its error text', () => {

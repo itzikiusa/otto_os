@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { workspaceLooks, isTopNavigation } from '../src/lib/workspaceLooks';
 import { expectNoHorizontalOverflow } from './helpers';
@@ -93,13 +94,45 @@ test('layout is keyboard selectable and persists without changing the base theme
   await choice.first().focus();
   await choice.first().press('ArrowDown');
   await expect(choice.nth(1)).toBeFocused();
+  await expect(page.locator('html')).toHaveAttribute('data-look', 'atlas');
+  const apply = page.getByRole('button', { name: 'Apply layout' });
+  await apply.click();
   await expect(page.locator('.shell-main.top-nav')).toBeVisible();
+  await page.getByRole('button', { name: 'Undo', exact: true }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-look', 'atlas');
+  await choice.nth(1).click();
+  await apply.click();
   await page.reload();
   await expect(choice.nth(1)).toHaveAttribute('aria-checked', 'true');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'native');
   await page.getByRole('group', { name: 'Preview page' }).getByText('Git').click();
-  await expect(page.locator('.looks img')).toHaveAttribute('src', '/looks/horizon-git.webp');
-  await expect.poll(() => page.locator('.looks img').evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(1200);
+  await page.getByRole('group', { name: 'Preview scheme' }).getByText('Light').click();
+  const img = page.locator('.looks img');
+  for (const look of workspaceLooks) {
+    await page.locator(`[data-look-choice="${look.id}"]`).click();
+    await expect(img).toHaveAttribute('src', `/looks/${look.id}-git-desktop-light.webp`);
+    await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(1200);
+    await expect(page.locator('html')).toHaveAttribute('data-look', 'horizon');
+  }
+  await choice.nth(1).click();
+  await page.getByRole('button', { name: 'Enlarge Git preview' }).click();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('dialog')).toContainText('Paper');
+  await page.keyboard.press('Escape');
+  await expect(choice.nth(2)).toBeFocused();
+  await choice.nth(1).click();
+  const before = await page.locator('.looks').boundingBox();
+  await page.getByLabel('Layout palette').selectOption('paper');
+  await apply.click();
+  await expect(page.locator('html')).toHaveAttribute('data-palette', 'paper');
+  expect(await page.locator('.looks').boundingBox()).toEqual(before);
+  await page.getByLabel('Corner style').selectOption('soft');
+  await apply.click();
+  await expect(page.locator('html')).toHaveAttribute('data-corners', 'soft');
+  await page.getByRole('group', { name: 'Preview device' }).getByText('Phone').click();
+  await page.getByRole('group', { name: 'Preview scheme' }).getByText('Dark').click();
+  await expect(img).toHaveAttribute('src', '/looks/horizon-git-phone-dark.webp');
+  await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(390);
   await choice.last().click();
   await page.setViewportSize({ width: 390, height: 750 });
   await expect(page.locator('.shell-main.top-nav')).toHaveCount(0);
@@ -126,40 +159,53 @@ for (const example of ['threads', 'files', 'git', 'usage']) {
     if (example === 'usage') {
       await page.goto('/#/usage');
       await expect(page.getByTestId('usage-where')).toBeVisible();
+      await expect(page.locator('#usage-chart-title')).toBeVisible();
     }
     if (directory && (example === 'threads' || example === 'git')) {
-      // Dismiss the fixture-mode notice before generating in-app previews.
       const notice = page.locator('.toast').filter({ hasText: 'Mock mode' });
       if (await notice.isVisible()) await notice.getByLabel('Dismiss', { exact: true }).click();
-      else if (await page.evaluate(() => performance.now() < 2500)) {
-        await notice.getByLabel('Dismiss', { exact: true }).click();
-      }
       await expect(notice).toHaveCount(0);
     }
-    for (const [index, look] of workspaceLooks.entries()) {
-      await page.emulateMedia({ colorScheme: index % 2 ? 'dark' : 'light', reducedMotion: 'reduce' });
-      await page.evaluate((id) => {
-        const key = 'otto_workspace_look';
-        localStorage.setItem(key, id);
-        window.dispatchEvent(new StorageEvent('storage', { key, newValue: id, storageArea: localStorage }));
-      }, look.id);
-      await expect(page.locator('html')).toHaveAttribute('data-look', look.id);
-      await expect(page.locator('.shell-main.top-nav')).toHaveCount(isTopNavigation(look) ? 1 : 0);
-      await expectNoHorizontalOverflow(page);
-      if (example === 'files') {
-        await expect(page.getByTestId('inspector-files-tab').locator('.cm-content')).toContainText('enqueue');
-        await expect(page.getByTestId('threads-inspector')).toHaveCSS('width', '520px');
-      }
-      const center = page.locator('[data-shell-center]');
-      await expect(center).toBeVisible();
-      expect((await center.boundingBox())!.height).toBeGreaterThan(700);
-      await expect(page.locator('nav[aria-label="Modules"],nav[aria-label="Navigator"]').first()).toBeVisible();
-      if (directory) {
-        await page.mouse.move(0, 0);
-        await page.evaluate(() => document.fonts.ready.then(() => undefined));
-        await page.screenshot({ path: join(directory, `${look.id}-${example}.png`), animations: 'disabled' });
+    const desktop = page.viewportSize()!;
+    for (const phone of [false, true]) {
+      await page.setViewportSize(phone ? { width: 390, height: 844 } : desktop);
+      for (const scheme of ['light', 'dark'] as const) {
+        await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
+        await expect(page.locator('html')).toHaveAttribute('data-scheme', scheme);
+        for (const look of workspaceLooks) {
+          await page.evaluate((id) => {
+            const key = 'otto_workspace_look';
+            localStorage.setItem(key, id);
+            window.dispatchEvent(new StorageEvent('storage', { key, newValue: id, storageArea: localStorage }));
+          }, look.id);
+          await expect(page.locator('html')).toHaveAttribute('data-look', look.id);
+          await expect(page.locator('html')).toHaveAttribute('data-palette', look.id);
+          await expect(page.locator('.shell-main.top-nav')).toHaveCount(!phone && isTopNavigation(look) ? 1 : 0);
+          await expectNoHorizontalOverflow(page);
+          if (example === 'files') {
+            await expect(page.getByTestId('inspector-files-tab').locator('.cm-content')).toContainText('enqueue');
+            if (!phone) await expect(page.getByTestId('threads-inspector')).toHaveCSS('width', '520px');
+          }
+          const center = page.locator('[data-shell-center]');
+          await expect(center).toBeVisible();
+          expect((await center.boundingBox())!.height).toBeGreaterThan(700);
+          if (!phone) await expect(page.locator('nav[aria-label="Modules"],nav[aria-label="Navigator"]').first()).toBeVisible();
+          if (directory) {
+            await page.mouse.move(0, 0);
+            // Mock event reconnects can enqueue another notice during a long capture.
+            await expect(page.locator('.toast')).toHaveCount(0);
+            await page.evaluate(async () => {
+              await document.fonts.ready;
+              await new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+            });
+            const file = join(directory, `${look.id}-${example}-${phone ? 'phone' : 'desktop'}-${scheme}`);
+            await page.screenshot({ path: file + '.png', animations: 'disabled' });
+            execFileSync('cwebp', ['-quiet', '-q', '86', '-resize', phone ? '390' : '1200', '0', file + '.png', '-o', file + '.webp']);
+          }
+        }
       }
     }
+    await page.setViewportSize(desktop);
     if (example === 'threads') {
       await page.evaluate(() => { location.hash = '#/settings/appearance'; });
       await expect(page.locator('[data-look-choice="studio"]')).toHaveAttribute('aria-checked', 'true');

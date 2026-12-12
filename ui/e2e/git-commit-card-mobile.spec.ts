@@ -1,3 +1,6 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test, expect } from '@playwright/test';
 import { expectFullyInViewport, expectNoHorizontalOverflow, openPage } from './helpers';
 import { expectWipFirst, remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
@@ -108,11 +111,13 @@ test('short phone viewport keeps Changes actions and a long history search reach
 test('a short phone shows the code on the first tap and returns to the same file and draft', async ({ page }, info) => {
   test.skip(!PHONES.includes(info.project.name), 'phone projects only');
   const r = await seedCardRepo('e2e-code-' + info.project.name, 'first change\n' + 'edit\n'.repeat(80));
+  for (let i = 0; i < 8; i++) writeFileSync(join(r.dir, 'extra' + i + '.txt'), 'more');
   await page.setViewportSize({ width: 812, height: 380 });
   await stubForge(page);
   await openPage(page, 'git/' + r.id);
   const summary = page.getByRole('textbox', { name: 'Commit summary' });
   await summary.fill('Keep this draft');
+  await summary.evaluate((el: HTMLInputElement) => el.setSelectionRange(4, 4));
   const file = page.locator('.wp-name').filter({ hasText: 'app.txt' });
   const primary = page.getByTestId('commit-card').locator('.wc-commit');
   await expect(primary).toBeInViewport({ ratio: 0.99 });
@@ -135,7 +140,108 @@ test('a short phone shows the code on the first tap and returns to the same file
   await expect(rows.nth(4)).toBeInViewport({ ratio: 0.95 });
   await page.goBack();
   await expect(file).toBeFocused();
+  const edit = page.locator('.wc-resume');
+  await expect(edit).toContainText('Keep this draft');
+  await expect(page.locator('.wp-name').nth(2)).toBeInViewport({ ratio: 0.99 });
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/git-return-files-${info.project.name}.png`, scale: 'css' });
+  await edit.tap();
+  await expect(summary).toBeFocused();
+  await expect.poll(() => summary.evaluate((el: HTMLInputElement) => el.selectionStart)).toBe(4);
+  await page.setViewportSize({ width: 380, height: 812 });
   await expect(summary).toHaveValue('Keep this draft');
   await expect(primary).toBeInViewport({ ratio: 0.99 });
   await expectNoHorizontalOverflow(page);
+});
+
+test('landscape Changes opens with complete rows, with a return from writing the message', async ({ page }, info) => {
+  test.skip(!PHONES.includes(info.project.name), 'phone projects only');
+  await page.setViewportSize({ width: 667, height: 320 });
+  await page.addInitScript(() => localStorage.setItem('otto_mock', '1'));
+  await page.goto('/#/git/rep_otto');
+  const row = page.locator('.wp-name').first();
+  const edit = page.locator('.wc-resume');
+  await expect(page.locator('.wp-stage-all')).toBeVisible();
+  await expect(page.locator('.wp-view-btn')).toBeVisible();
+  await expect(row).toBeInViewport({ ratio: 0.99 });
+  await expect(page.locator('.wp-name').nth(1)).toBeInViewport({ ratio: 0.99 });
+  await expect(edit).toBeInViewport({ ratio: 0.99 });
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/git-667-list-${info.project.name}.png`, scale: 'css' });
+  await edit.tap();
+  const summary = page.getByRole('textbox', { name: 'Commit summary' });
+  await expect(summary).toBeFocused();
+  await summary.fill('Keep my message');
+  await expect(page.locator('.wc-commit')).toBeInViewport({ ratio: 0.99 });
+  await expectNoHorizontalOverflow(page);
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/git-667-edit-${info.project.name}.png`, scale: 'css' });
+  await page.getByRole('button', { name: 'Back to files', exact: true }).tap();
+  await expect(row).toBeInViewport({ ratio: 0.99 });
+  await expect(edit).toContainText('Keep my message');
+  await row.tap();
+  await expect(page.locator('.wp-diff')).toBeVisible();
+  await page.getByRole('button', { name: /Close diff/ }).tap();
+  await expect(row).toBeFocused();
+  await edit.tap();
+  await expect(summary).toHaveValue('Keep my message');
+});
+
+test('nested staging targets own all four corners at 320px', async ({ page }, info) => {
+  test.skip(!PHONES.includes(info.project.name), 'phone projects only');
+  const r = await seedCardRepo('e2e-checkbox-' + info.project.name);
+  mkdirSync(join(r.dir, 'a', 'b', 'c'), { recursive: true });
+  for (const dir of ['a', 'a/b', 'a/b/c']) writeFileSync(join(r.dir, dir, 'edit.txt'), 'edit');
+  await page.setViewportSize({ width: 320, height: 568 });
+  await stubForge(page);
+  await openPage(page, 'git/' + r.id);
+  for (const [path, count] of [['folder a', 3], ['folder a/b', 2], ['folder a/b/c', 1], ['a/b/c/edit.txt', 1]] as const) {
+    const box = page.locator('.wp-check').and(page.getByRole('checkbox', { name: new RegExp(path + '$') })).first();
+    for (const [x, y] of [[3, 3], [40, 40], [40, 3], [3, 40]]) {
+      await expect(box).toBeEnabled();
+      const rect = (await box.boundingBox())!;
+      expect(Math.min(rect.width, rect.height)).toBeGreaterThanOrEqual(44);
+      const before = await box.isChecked();
+      await box.tap({ position: { x, y } });
+      await expect(page.locator('.wp-diff')).toHaveCount(0);
+      await expect(page.getByTestId('commit-card-included')).toHaveText(before ? `${5 - count} of 5 included` : 'all files included');
+      await expect(box).toBeChecked({ checked: !before });
+      await expect(box).toBeEnabled();
+    }
+  }
+});
+
+test('review-first layout stages two hunks and returns to the third file across rotation', async ({ page }, info) => {
+  test.skip(!PHONES.includes(info.project.name), 'phone projects only');
+  const r = await seedCardRepo('e2e-review-' + info.project.name);
+  const names = ['app.txt', 'notes.txt', 'third.txt'];
+  for (const name of names) writeFileSync(join(r.dir, name), 'before\n');
+  execFileSync('git', ['-C', r.dir, 'add', '.']);
+  execFileSync('git', ['-C', r.dir, 'commit', '-qm', 'three files']);
+  for (const name of names) writeFileSync(join(r.dir, name), 'after ' + name + '\n');
+  await stubForge(page);
+  await openPage(page, 'git/' + r.id);
+  await page.getByRole('button', { name: 'Commit options' }).tap();
+  await page.getByText('Review files first', { exact: true }).tap();
+  const remaining = page.locator('.review-bar span');
+  await expect(page.getByTestId('commit-card')).toBeHidden();
+  await expect(remaining).toHaveText('3 remaining');
+  for (const [i, name] of names.entries()) {
+    const header = page.locator('.wp-diff .dfile-head');
+    await expect(header).toContainText(name);
+    if (i === 2) break;
+    const stage = page.locator('.hunk-header').getByRole('button', { name: 'Stage hunk' });
+    await expect(stage).toBeInViewport();
+    expect((await stage.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await stage.tap();
+    await expect(remaining).toHaveText((2 - i) + ' remaining');
+    await page.getByRole('button', { name: 'Next unstaged file' }).tap();
+  }
+  await page.setViewportSize({ width: 812, height: 380 });
+  await expect(page.locator('.wp-diff .dfile-head')).toContainText('third.txt');
+  await expect(remaining).toHaveText('1 remaining');
+  await expect(page.locator('.wp-diff .hunk-header')).toBeInViewport();
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/git-review-first-${info.project.name}.png`, scale: 'css' });
+  await page.getByRole('button', { name: /Close diff/ }).tap();
+  await expect(page.locator('.wp-name').filter({ hasText: 'third.txt' })).toBeVisible();
+  await page.getByRole('button', { name: 'Finish review and edit commit message' }).tap();
+  await expect(page.getByTestId('commit-card-included')).toHaveText('2 of 3 included');
+  expect(execFileSync('git', ['-C', r.dir, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim().split('\n')).toEqual(names.slice(0, 2));
 });

@@ -4,6 +4,7 @@
   // character voice presets for game NPCs/narrator, dialogue script batch
   // synthesis, interactive waveform player, clip history, and 1-click export to workspace.
   import { onDestroy, untrack } from 'svelte';
+  import { voiceDraft } from './voiceDraft';
   import { announceShown } from '../../../lib/announce.svelte';
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -27,6 +28,7 @@
   import TtsFields from './TtsFields.svelte';
   import TtsBatchFeedback from './TtsBatchFeedback.svelte';
   import TtsVoicesSidebar from './TtsVoicesSidebar.svelte';
+  import TtsVoicePreview from './TtsVoicePreview.svelte';
   import WaveformPlayer from './WaveformPlayer.svelte';
   import {
     formatAudioBytes,
@@ -44,8 +46,8 @@
     MAX_CLIPS,
     TtsAudioCache,
     executeBatchSynthesis,
-    getActiveProviderIssue,
-    getBatchProviderIssues,
+    voiceReadiness,
+    resolveSpeakers,
     type DialogueLine,
     type FailedBatchLine,
   } from './ttsStudioHelpers';
@@ -64,15 +66,15 @@
   let manageOpen = $state(false);
   let exportClip = $state<TtsClip | null>(null);
 
-  // Synthesis controls
-  let providerId = $state<string>('macos-say');
-  let voiceId = $state<string>('Samantha');
-  let speed = $state<number>(1.0);
-  let format = $state<TtsFormat>('wav');
-  let title = $state('');
-  let characterName = $state('');
-  let scriptText = $state('');
-  let batchMode = $state(false);
+  const { initial, remember } = untrack(() => voiceDraft(JSON.stringify([auth.realUser?.id, auth.me?.id, ws.currentId])));
+  let providerId = $state<string>(initial?.providerId ?? 'macos-say');
+  let voiceId = $state<string>(initial?.voiceId ?? 'Samantha');
+  let speed = $state<number>(initial?.speed ?? 1.0);
+  let format = $state<TtsFormat>(initial?.format ?? 'wav');
+  let title = $state(initial?.title ?? '');
+  let characterName = $state(initial?.characterName ?? '');
+  let scriptText = $state(initial?.scriptText ?? '');
+  let batchMode = $state(initial?.batchMode ?? false);
   let generating = $state(false);
   let batchProgress = $state<{ done: number; total: number } | null>(null);
   let batchStopping = $state(false);
@@ -83,7 +85,7 @@
   let presets = $state<CharacterVoicePreset[]>([]);
   // A phone shows the editor first; "‹ Voices" goes to the presets and clips.
   let phoneOpen = $state(true);
-  let activePresetId = $state<string | null>(null);
+  let activePresetId = $state<string | null>(initial?.activePresetId ?? null);
 
   // Active clip audio playback (LRU blob URL cache + resolved clip ID binding — Codex UX #97)
   const audioCache = new TtsAudioCache();
@@ -104,20 +106,16 @@
   let loadSeq = 0;
   let voiceSeq = 0;
 
-  const activeProvider = $derived(providers.find((p) => p.id === providerId) ?? providers[0] ?? null);
+  const activeProvider = $derived(providers.find((p) => p.id === providerId) ?? null);
   const supportedFormats = $derived<TtsFormat[]>(activeProvider?.supported_formats?.length ? activeProvider.supported_formats : ['wav', 'm4a', 'aiff']);
   const selectedClip = $derived(clips.find((c) => c.id === selectedClipId) ?? null);
   const resolvedAudioUrl = $derived(selectedClip && loadedClipId === selectedClip.id ? activeAudioUrl : null);
   const resolvedAudioBlob = $derived(selectedClip && loadedClipId === selectedClip.id ? activeAudioBlob : null);
   const parsedLines = $derived(batchMode ? parseDialogueScript(scriptText) : []);
 
-  // Codex UX #100: validate active & preset provider readiness.
-  const providerById = $derived(new Map(providers.map((p) => [p.id, p])));
-  const activeProviderIssue = $derived(getActiveProviderIssue(activeProvider, providers.length));
-  const batchProviderIssues = $derived(
-    batchMode ? getBatchProviderIssues(parsedLines, presets, providerId, providerById) : [],
-  );
-  const blockingProviderIssue = $derived(batchMode ? (batchProviderIssues[0] ?? null) : activeProviderIssue);
+  const { providerById, activeProviderIssue, missing, selectedPreset, missingSpeaker, voiceIssue, blockingProviderIssue } =
+    $derived(voiceReadiness(providers, activeProvider, providerId, voices, voiceId, loadingVoices, presets, activePresetId, parsedLines, batchMode));
+  const canPreview = $derived(canEdit && !generating && !loadingVoices && !!voiceId && !activeProviderIssue);
 
   function clearActiveAudio(): void {
     loadedClipId = null;
@@ -134,12 +132,15 @@
 
   // A load still in flight answers a page that is gone: drop it (no blob URL to leak, no toast).
   onDestroy(() => {
+    remember({ providerId, voiceId: pendingPresetVoice ?? voiceId, speed, format, title, characterName, scriptText, batchMode, activePresetId });
     loadSeq++;
+    voiceSeq++;
     audioSeq++;
+    audioAbort?.abort();
     clearAudioCache();
   });
 
-  let pendingPresetVoice: string | null = null;
+  let pendingPresetVoice: string | null = initial?.voiceId ?? null;
 
   async function loadAll(targetWsId: string | null = wsId): Promise<void> {
     const my = ++loadSeq;
@@ -152,7 +153,9 @@
       providers = ps;
       if (!ps.some((p) => p.id === providerId)) {
         const ready = ps.find((p) => p.enabled && p.ready) ?? ps[0];
-        if (ready) providerId = ready.id;
+        // Never silently route a resumed script to a different provider.
+        if (initial || scriptText) { providerId = ''; voiceId = ''; pendingPresetVoice = null; }
+        else if (ready) providerId = ready.id;
       }
       if (targetWsId) {
         clipLimit = CLIP_PAGE;
@@ -192,16 +195,19 @@
   }
 
   async function loadVoices(pid: string): Promise<void> {
-    if (!pid) { voices = []; voiceId = ''; loadingVoices = false; return; }
-    const my = ++voiceSeq, preferredVoice = pendingPresetVoice;
-    pendingPresetVoice = null;
-    loadingVoices = true; voicesError = null; voices = []; voiceId = '';
+    const my = ++voiceSeq;
+    voicesError = null; voices = []; voiceId = '';
+    if (!pid || activeProviderIssue) { loadingVoices = false; pendingPresetVoice = null; return; }
+    loadingVoices = true;
     try {
       const list = uniqueVoices(await mapi.listTtsVoices(pid));
       if (my !== voiceSeq) return;
       voices = list;
-      if (list.length > 0) {
-        voiceId = resolveVoiceId(list, preferredVoice) ?? resolveVoiceId(list, activeProvider?.default_voice) ?? list[0].id;
+      const preferredVoice = pendingPresetVoice;
+      pendingPresetVoice = null;
+      if (!list.length) voiceId = preferredVoice ?? activeProvider?.default_voice ?? '';
+      else {
+        voiceId = preferredVoice !== null ? resolveVoiceId(list, preferredVoice) ?? '' : resolveVoiceId(list, activeProvider?.default_voice) ?? list[0].id;
       }
     } catch (e) {
       if (my !== voiceSeq) return;
@@ -297,24 +303,25 @@
     characterName = p.name;
     const pr = providerById.get(p.provider_id);
     if (pr) {
-      if (providerId !== p.provider_id) {
+      if (providerId !== p.provider_id || loadingVoices) {
         pendingPresetVoice = p.voice_id;
         providerId = p.provider_id;
       } else {
-        voiceId = resolveVoiceId(voices, p.voice_id) ?? p.voice_id;
+        voiceId = voices.length ? resolveVoiceId(voices, p.voice_id) ?? '' : p.voice_id;
       }
       if (!pr.enabled || !pr.ready) {
         toasts.warn(`Preset provider “${pr.name}” isn’t ready`, pr.status_detail || 'Configure or enable it in Providers before generating.');
       }
     } else {
       toasts.warn('Preset provider not found', `“${p.provider_id}” is no longer configured — using ${activeProvider?.name ?? providerId}.`);
-      voiceId = resolveVoiceId(voices, p.voice_id) ?? p.voice_id;
+      voiceId = resolveVoiceId(voices, p.voice_id) ?? '';
     }
     speed = p.speed;
     format = p.format;
   }
 
   async function saveCurrentAsPreset(): Promise<void> {
+    if (!voiceId || activeProviderIssue) { toasts.warn('Choose an available voice first'); return; }
     const name = await confirmer.promptText('Name this game character or narrator preset.', {
       title: 'Save character preset',
       confirmLabel: 'Save preset',
@@ -350,10 +357,18 @@
   async function runBatchLines(ws: string, lines: DialogueLine[]): Promise<void> {
     batchStopRequested = false;
     batchStopping = false;
+    let resolved;
+    try {
+      resolved = await resolveSpeakers(lines, presets, providerId, voices);
+    } catch (e) {
+      if (wsId === ws) toastError('Couldn’t verify the dialogue voices', e);
+      return;
+    }
+    if (wsId !== ws) return;
     const { okCount, failed, remaining, stopped, last } = await executeBatchSynthesis({
       workspaceId: ws,
       lines,
-      presets,
+      presets: resolved,
       providerId,
       voiceId,
       speed,
@@ -382,27 +397,12 @@
     }
   }
 
-  async function retryFailedBatchLines(): Promise<void> {
+  async function resumeBatch(lines: DialogueLine[]): Promise<void> {
     const ws = wsId;
-    if (!ws || generating || failedBatchLines.length === 0) return;
-    const toRetry = failedBatchLines.map((f) => f.line);
+    if (!ws || generating || !lines.length) return;
     generating = true;
     try {
-      await runBatchLines(ws, toRetry);
-    } finally {
-      generating = false;
-      batchProgress = null;
-    }
-  }
-
-  async function resumeStoppedBatchLines(): Promise<void> {
-    const ws = wsId;
-    if (!ws || generating || stoppedBatchLines.length === 0) return;
-    const toResume = [...stoppedBatchLines];
-    stoppedBatchLines = [];
-    generating = true;
-    try {
-      await runBatchLines(ws, toResume);
+      await runBatchLines(ws, lines);
     } finally {
       generating = false;
       batchProgress = null;
@@ -494,13 +494,6 @@
     return () => clearTimeout(t);
   });
 
-  onDestroy(() => {
-    audioSeq++;
-    audioAbort?.abort();
-    audioAbort = null;
-    clearAudioCache();
-  });
-
   function downloadSelected(): void {
     if (!selectedClip || !resolvedAudioBlob) return;
     const stem = slugifyClipName(selectedClip.title);
@@ -526,6 +519,7 @@
         {#snippet list()}
           <TtsVoicesSidebar
             {presets}
+            {missing}
             {activePresetId}
             {clips}
             {selectedClipId}
@@ -560,7 +554,11 @@
             <div class="tts-warn" use:announceShown={blockingProviderIssue} data-testid="tts-provider-issue">
               <Icon name="warning" size={13} />
               <span>{blockingProviderIssue}</span>
-              <button type="button" class="btn small ghost" onclick={() => (manageOpen = true)}>Manage providers…</button>
+              {#if missingSpeaker && !voiceIssue && voiceId && selectedPreset?.id === missingSpeaker.id}
+                <button type="button" class="btn small" onclick={saveCurrentAsPreset}>Save replacement…</button>
+              {:else if !voiceIssue && !missingSpeaker}
+                <button type="button" class="btn small ghost" onclick={() => (manageOpen = true)}>Manage providers…</button>
+              {/if}
             </div>
           {/if}
 
@@ -592,9 +590,14 @@
                 {:else if batchMode}
                   {plural(parsedLines.length, 'dialogue line')} ready · matches Character Presets automatically
                 {:else}
-                  {scriptText.length.toLocaleString()} / 10,000 chars
+                  {activeProvider && !blockingProviderIssue && !loadingVoices && voiceId ? activeProvider.name + ' ready · ' : ''}{scriptText.length.toLocaleString()} / 10,000 chars
                 {/if}
               </span>
+              {#if !batchMode && activeProvider && wsId && canPreview}
+                {#key JSON.stringify([wsId, providerId, voiceId, speed, format])}
+                  <TtsVoicePreview workspace={wsId} provider={activeProvider} voice={voiceId} {speed} {format} />
+                {/key}
+              {/if}
               {#if batchProgress}
                 <button
                   type="button"
@@ -622,8 +625,8 @@
               failedLines={failedBatchLines}
               {batchSummary}
               {generating}
-              onResume={() => void resumeStoppedBatchLines()}
-              onRetryFailed={() => void retryFailedBatchLines()}
+              onResume={() => void resumeBatch(stoppedBatchLines)}
+              onRetryFailed={() => void resumeBatch(failedBatchLines.map(f => f.line))}
             />
           </div>
 

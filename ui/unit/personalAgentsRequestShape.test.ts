@@ -5,7 +5,7 @@
 // events refetch only while a view watches.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadSource } from './sourceHarness.ts';
+import { deferred, loadSource } from './sourceHarness.ts';
 
 const base = { '../loadError': { loadErrorText: String }, '../lazyModule': { announceModule() {} }, './agentRunsWorking.svelte': { agentRunsWorking: { set() {} } } };
 const tick = () => new Promise((r) => setImmediate(r));
@@ -13,6 +13,34 @@ const tick = () => new Promise((r) => setImmediate(r));
 function agentsStore(api: Record<string, unknown>) {
   return loadSource(new URL('../src/lib/stores/personalAgents.svelte.ts', import.meta.url), { ...base, '../api/personalAgents': { personalAgentsApi: api } }).personalAgents;
 }
+
+test('late channel creates cannot repopulate the previous workspace', async () => {
+  const result = deferred<{ id: string }>();
+  const reads: string[] = [];
+  const store = agentsStore({
+    createRoom: () => result.promise,
+    rooms: async (id: string) => { reads.push(id); return [{ room: { id } }]; },
+  });
+  await store.loadRooms('A');
+  const create = store.createRoom('A', 'Review');
+  await store.loadRooms('B');
+  result.resolve({ id: 'late' });
+  assert.equal(await create, 'late');
+  assert.deepEqual(reads, ['A', 'B']);
+  assert.equal(store.rooms[0].room.id, 'B');
+});
+
+test('channel retry wins over a stale in-flight failure in the same workspace', async () => {
+  const held = deferred<unknown[]>();
+  let reads = 0;
+  const store = agentsStore({ rooms: async () => ++reads === 1 ? held.promise : [{ room: { id: 'new' } }] });
+  const initial = store.loadRooms('A');
+  await store.loadRooms('A');
+  held.reject(new Error('Late failure'));
+  await initial;
+  assert.equal(store.roomsError, null);
+  assert.equal(store.rooms[0].room.id, 'new');
+});
 
 test('loadAgents fans out only for agents not cached or marked stale', async () => {
   const calls: string[] = [];

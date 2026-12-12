@@ -11,6 +11,10 @@
   p { margin:12px 0 18px; }
   nav { display:flex; flex-wrap:wrap; padding:10px 0; gap:4px; position:sticky; top:0; background:inherit; }
   body { background:inherit; }
+  nav div { display:flex; flex-wrap:wrap; gap:4px; }
+  nav div + div { margin-inline-start:auto; }
+  main.phone { grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr)); }
+  main.phone figure { max-width:390px; margin-inline:auto; }
   button { font:inherit; border:0; border-radius:9px; padding:10px clamp(6px,2vw,24px); cursor:pointer; background:none; }
   button:hover { background:light-dark(#e3e4e6,#32363a); }
   button[aria-pressed=true] { background:light-dark(#222328,#f0f1f1); color:light-dark(white,#191919); }
@@ -23,13 +27,21 @@
 <header>
 <h1>Ten ways to work in Otto</h1>
 <p>Choose a page to compare all ten layouts. Open any preview at full size. These are captures of Otto with sample conversations, repositories and account data.</p>
-<p>In Otto, choose <strong>Settings → Appearance → Workspace layout</strong> or search for a layout by name with ⌘K. Each works in light and dark.</p>
+<p>In Otto, choose <strong>Settings → Appearance → Workspace layout</strong> or search for a layout by name with ⌘K. Preview the layout, then choose Apply layout. Phone previews use the same navigation drawer. Colors and conversation styling vary.</p>
 </header>
 <nav aria-label="Compare a page">
+  <div role="group" aria-label="Page">
   <button aria-pressed="true">Threads</button>
   <button aria-pressed="false">Files</button>
   <button aria-pressed="false">Git</button>
   <button aria-pressed="false">Usage</button>
+  </div>
+  <div role="group" aria-label="Device">
+    <button aria-pressed="true">Desktop</button><button aria-pressed="false">Phone</button>
+  </div>
+  <div role="group" aria-label="Scheme">
+    <button aria-pressed="true">Light</button><button aria-pressed="false">Dark</button>
+  </div>
 </nav>
 <main></main>
 <script>
@@ -47,17 +59,20 @@
   ];
   const buttons = document.querySelectorAll('button');
   function show(button) {
-    for (const other of buttons) other.setAttribute('aria-pressed', String(button === other));
+    for (const other of button.parentElement.children) other.setAttribute('aria-pressed', String(button === other));
+    const [page, device, scheme] = [...document.querySelectorAll('button[aria-pressed=true]')].map(el => el.textContent);
+    const phone = device === 'Phone';
+    document.querySelector('main').classList.toggle('phone', phone);
     document.querySelector('main').replaceChildren(...layouts.map(([name, note]) => {
       const figure = document.createElement('figure');
       const link = document.createElement('a');
-      const shot = new Image(1200,750);
-      shot.alt = name + ' layout in ' + button.textContent;
-      shot.src = link.href = '../../../ui/public/looks/' + name.toLowerCase() + '-' + button.textContent.toLowerCase() + '.webp';
+      const shot = phone ? new Image(390,844) : new Image(1200,750);
+      shot.alt = [name, page, device, scheme].join(' · ');
+      shot.src = link.href = '../../../ui/public/looks/' + [name, page, device, scheme].join('-').toLowerCase() + '.webp';
       const caption = document.createElement('figcaption');
       const heading = document.createElement('b');
       heading.textContent = name;
-      caption.append(heading, note);
+      caption.append(heading, phone ? 'Phone drawer and full-screen views' : note);
       link.append(shot);
       figure.append(link, caption);
       return figure;

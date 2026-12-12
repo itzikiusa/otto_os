@@ -5,6 +5,7 @@
   import { onDestroy, untrack } from 'svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
+  import { settingsReturn } from '../../lib/stores/settingsReturn.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { skillsLabState } from '../../lib/stores/skillsLabState.svelte';
@@ -235,11 +236,23 @@
   // opens it, and `#/skills-eval/evaluator/defaults` — where the old Settings
   // route forwards — opens it on arrival.
   let defaultsOpen = $state(false);
+  let fromSettings = false;
+  function closeDefaults(): void {
+    defaultsOpen = false;
+    if (fromSettings) {
+      fromSettings = false;
+      settingsReturn.restoreFocus = 'skill-eval';
+      router.replace('settings/' + settingsReturn.lastPage);
+    } else {
+      requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('[data-shell-center] .ph-more')?.focus({ preventScroll: true }));
+    }
+  }
   export function openDefaults(): void {
     defaultsOpen = true;
   }
   $effect(() => {
     if (router.parts[2] !== 'defaults') return;
+    fromSettings = true;
     defaultsOpen = true;
     router.replace('skills-eval/evaluator');
   });
@@ -609,8 +622,8 @@
     lazy={EvalDefaultsSheetLazy}
     what="evaluator defaults"
     quiet
-    props={{ onclose: () => (defaultsOpen = false) }}
-    onerror={() => (defaultsOpen = false)}
+    props={{ onclose: closeDefaults }}
+    onerror={closeDefaults}
   />
 {/if}
 

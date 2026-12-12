@@ -193,7 +193,9 @@
   {:else if route.view === 'brand'}
     <LazyMount lazy={BrandKitLazy} what="the brand kit" />
   {:else if route.view === 'tts'}
-    <LazyMount lazy={TtsStudioPage} what="Voice Studio" />
+    {#key JSON.stringify([auth.realUser?.id, auth.me?.id, ws.currentId])}
+      <LazyMount lazy={TtsStudioPage} what="Voice Studio" />
+    {/key}
   {:else if route.view === 'learned'}
     <LazyMount lazy={LearnedLazy} what="the team rules" props={{ tab: route.tab }} />
   {/if}

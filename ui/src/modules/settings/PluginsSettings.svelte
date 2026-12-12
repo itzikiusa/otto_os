@@ -10,6 +10,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { api } from '../../lib/api/client';
+  import type { PluginInstallPreview, PluginInstallRequest } from '../../lib/api/types';
   import { toasts } from '../../lib/toast.svelte';
   import { plugins, type PluginRecord } from '../../lib/stores/plugins.svelte';
   import Icon, { asIcon } from '../../lib/components/Icon.svelte';
@@ -135,16 +136,37 @@
   async function install(): Promise<void> {
     const src = source.trim();
     if (!src || busy) return;
-    busy = 'install';
+    busy = 'preview';
     installError = '';
     try {
-      await api.post('/plugin-admin/install', { source: src });
+      const review = await api.post<PluginInstallPreview>('/plugin-admin/preview', { source: src });
+      if (!alive || src !== source.trim()) return;
+      const m = review.manifest;
+      const replacing = review.installed_version !== null;
+      const access = m.capabilities?.join(', ') ?? 'No capability limit declared';
+      const details = [
+        m.name + ' · ' + m.slug + ' · ' + (m.version || 'Unversioned'),
+        src,
+        replacing ? 'Replaces ' + (review.installed_version || 'an unversioned install') +
+          (review.enabled ? ' and stops its running helper.' : '.') : 'No existing installation.',
+        'Requested access — ' + (access || 'No host capabilities'),
+        m.agent_tools ? 'Requests agent tools.' : 'Agent tools are off.',
+        'Installed disabled. Enabling runs code as you and makes the page available to users with access. Only install sources you trust.',
+      ];
+      if (!(await confirmer.ask(details.join('\n\n'), {
+        title: replacing ? 'Replace plugin?' : 'Install plugin?',
+        confirmLabel: replacing ? 'Replace' : 'Install', danger: replacing,
+      })) || !alive || src !== source.trim()) return;
+      busy = 'install';
+      await api.post('/plugin-admin/install', { source: src, expected_preview: review.preview_id } satisfies PluginInstallRequest);
       // UX #141: only clear the input if the user hasn't typed a new source meanwhile.
       if (source.trim() === src) source = '';
       toasts.success('Plugin installed', 'Enable it to start its helper process.');
       await Promise.all([load(), plugins.load()]);
     } catch (e) {
-      installError = `Couldn’t install from “${src}”. ${errText(e)}`;
+      if (source.trim() === src) installError = busy === 'preview'
+        ? `Couldn’t verify the plugin or check for a previous installation. ${errText(e)}`
+        : `Couldn’t install from “${src}”. ${errText(e)}`;
     } finally {
       busy = null;
     }
@@ -201,15 +223,17 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('plugins')} subtitle="Helper processes installed at runtime, no rebuild">
     {#snippet actions()}
-      <button
-        class="icon-btn"
-        onclick={() => void load()}
-        disabled={loading}
-        aria-label="Refresh plugins"
-        title="Refresh plugin health and status"
-      >
-        <Icon name="refresh" size={14} />
-      </button>
+      {#if !loadError}
+        <button
+          class="icon-btn"
+          onclick={() => void load()}
+          disabled={loading}
+          aria-label="Refresh plugins"
+          title="Refresh plugin health and status"
+        >
+          <Icon name="refresh" size={14} />
+        </button>
+      {/if}
     {/snippet}
   </PageHeader>
   <PageBody width="readable">
@@ -240,7 +264,7 @@
       disabled={busy !== null || !source.trim()}
       title={source.trim() ? 'Install this plugin' : 'Enter a local path or a git URL first'}
     >
-      {busy === 'install' ? 'Installing…' : 'Install'}
+      {busy === 'preview' ? 'Checking…' : busy === 'install' ? 'Installing…' : 'Review plugin…'}
     </button>
   </div>
   {#if installError}<p class="field-err" id="plugin-install-err" use:announceShown={{ text: installError, assertive: true }}>{installError}</p>{/if}

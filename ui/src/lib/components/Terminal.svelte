@@ -182,9 +182,12 @@
             termPark.enforceBudget(key);
           }
           break;
-        case 'snapshot':
+        case 'snapshot': {
+          const g = f.grid ?? e.grid;
+          if (g?.cols && g.rows) e.term.resize(g.cols, g.rows);
           applySnapshot(snapTarget, f.epoch, f.bytes);
           break;
+        }
         case 'credit':
           e.flow.granted(f.window);
           break;
@@ -204,7 +207,10 @@
           e.grid = g;
           // Another viewer sized the PTY while we were parked: what we parse
           // from now on is laid out for its grid, not ours.
-          if (g.cols > 0 && g.owner !== 'self' && (g.cols !== e.term.cols || g.rows !== e.term.rows)) e.gridDirty = true;
+          if (g.cols && g.rows && (g.cols !== e.term.cols || g.rows !== e.term.rows)) {
+            e.gridDirty = true;
+            e.term.resize(g.cols, g.rows);
+          }
           break;
         }
       }
@@ -217,6 +223,7 @@
   // xterm.js terminal bound to WS /ws/term/{id} per docs/contracts/ws.md.
   // Binary frames → term.write; JSON control frames for status/exit/scrollback.
   import { untrack } from 'svelte';
+  import TermScreenControls from './TermScreenControls.svelte';
   import { exitState } from '../status';
   import { Terminal } from '@xterm/xterm';
   // ILinkProvider isn't exported from the ambient module, so derive its shape
@@ -237,6 +244,9 @@
   import { textToBase64, bytesToBase64 } from '../b64';
   import { endedLine, inputFrames, toPngBlob, toPngBytes } from './termRoom';
   import type { TermFrame } from './termProtocol';
+  import type { WsTermInputFrame, WsTermGridFrame, WsTermSnapshotGrid } from '../api/types';
+  import { captureReading, commandMarks, readingProbe } from './terminalReading';
+  import { MIN_FIT_COLS, measureTerminalGrid, fitTerminalScreen, type FitGrid } from './terminalLayout';
   import { terminalTheme } from '../termtheme';
   import { ui } from '../stores/ui.svelte';
   import { canAutoFocus } from '../dialogFocus';
@@ -255,7 +265,8 @@
   import { registerSelectAll } from '../selectall';
   import TermKeysBar from './TermKeysBar.svelte';
   import Icon from './Icon.svelte';
-  import { terminalReply } from './terminalInput'; import { guardSelection } from './termSelection';
+  import { terminalReply } from './terminalInput';
+  import { guardSelection } from './termSelection';
   import { attachTermWheel, syncViewportScroll } from './termWheel';
   import { plural } from '../plural';
 
@@ -305,7 +316,7 @@
   // keeps the shared 11px readable-content floor, including dense split panes.
   const PHONE_MIN_FONT = 15;
   const effFontSize = $derived(
-    viewport.isPhone ? Math.max(PHONE_MIN_FONT, PHONE_MIN_FONT + ui.termFontSize - 13) : Math.max(ui.termFontSize, 11),
+    viewport.navDrawer ? Math.max(PHONE_MIN_FONT, PHONE_MIN_FONT + ui.termFontSize - 13) : Math.max(ui.termFontSize, 11),
   );
 
   let container: HTMLDivElement;
@@ -535,11 +546,14 @@
   }
 
   // ── Phone-only touch/keyboard state (Tasks 5.1–5.3) ────────────────────────
-  // All of these are only read when viewport.isPhone; desktop code paths are
+  // All of these are only read when viewport.navDrawer; desktop code paths are
   // entirely unaffected — no gating changes are needed in the existing handlers.
 
   /** Whether the on-screen key accessory bar is shown on phone. */
   let keybarVisible = $state(false);
+  let phoneView = $state<'terminal' | 'read' | 'draft'>('terminal');
+  let hasMarks = $state(false);
+  let commands: ReturnType<typeof commandMarks> | undefined;
 
   const touchGesture = createTerminalTouch(() => term, () => readOnly, (col, row) => { const hit = term && terminalLinkAt(term.buffer.active, col, row, localFileContext().allowed); if (hit) activateLink(new MouseEvent('click'), hit); return !!hit; });
 
@@ -623,8 +637,30 @@
   let findResultsEl: HTMLDivElement | null = $state(null);
 
   function sendJson(obj: unknown): void {
+    if ((obj as { type?: string } | null)?.type === 'input') obj = inputAtGrid(obj as WsTermInputFrame);
     const frame = transformFrame ? transformFrame(obj) : obj;
     if (frame !== null && sock && sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify(frame));
+  }
+
+  // A phone and a laptop can BOTH retain focus. Send the intended local
+  // dimensions on real input even without a focus event. A daemon predating
+  // snapshot geometry needs a sized claim before the first such keystroke.
+  let inputGridSupported = false;
+  function prepareTakeover(): void {
+    // A draft can be submitted immediately after rotating the phone, before
+    // the deferred resize settles. Sample only at the handoff, never on
+    // ordinary keystrokes while the keyboard is animating.
+    if (gridSync.owner !== 'self' && safeFit(false) && measuredGrid) preferredGrid = measuredGrid;
+  }
+  function inputAtGrid(frame: WsTermInputFrame): WsTermInputFrame {
+    if (frame.user !== false && !readOnly && !socketFactory && claimOnAttach) {
+      prepareTakeover();
+      const grid = preferredGrid ?? measuredGrid;
+      if (!grid) return frame;
+      if (!inputGridSupported && (gridSync.owner !== 'self' || gridSync.differs())) gridSync.claim();
+      return { ...frame, cols: grid.cols, rows: grid.rows };
+    }
+    return frame;
   }
 
   // Flow control & write queue (SA-02 / A3; termFlow.ts). Microtask pump
@@ -657,6 +693,13 @@
 
   // Touch input is independent of width (including landscape and tablets).
   function onTouchPointerDown(e: PointerEvent): void {
+    // A small remote screen occupies only part of a wide host. The unused
+    // space remains a keyboard focus target without claiming the terminal.
+    if (e.pointerType === 'mouse' && e.button === 0 && e.target === container && !readOnly) {
+      e.preventDefault();
+      term?.focus();
+      return;
+    }
     if (e.pointerType !== 'touch' || !e.isPrimary) return;
     touchGesture.start(e);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -699,8 +742,7 @@
         throw new Error('The original terminal is no longer available. Paste the image again in the intended session.');
       }
       const input = { type: 'input', data: textToBase64(`\x1b[200~${snip.path}\x1b[201~`) };
-      const frame = targetTransform ? targetTransform(input) : input;
-      if (frame !== null) targetSocket.send(JSON.stringify(frame));
+      sendJson(input);
     } catch (e) {
       toastError('Couldn’t paste image', e);
     }
@@ -739,6 +781,7 @@
     // The new socket's first `grid` frame describes the PTY afresh, and the
     // snapshot it requests on open rebuilds the screen anyway.
     gridSync.reset();
+    inputGridSupported = false;
     // The snapshot this socket requests on open rebuilds the screen anyway.
     localReflowed = false;
     compactDeferred = false;
@@ -800,11 +843,24 @@
     reset: () => term?.reset(),
     // Snapshot is a full-screen paint already; still force a clean redraw so
     // nothing from the previous process lingers.
-    paint: (bytes) => paintPtyBytes(bytes, /* alwaysRedraw */ true),
+    paint: (bytes) => {
+      const t = term;
+      const restore = reading;
+      paintPtyBytes(bytes, true, 0, () => {
+        if (t !== term || reading !== restore || !restore) return;
+        reading = null;
+        restoringSelection = true;
+        try { restore(); syncViewportScroll(t); } finally { restoringSelection = false; }
+      });
+    },
   };
   /** Rebuild from a snapshot (the rule lives in termProtocol.applySnapshot:
    *  always reset + rebuild, in-order RIS while output is still queued). */
-  function onSnapshot(epoch: number | null, snap: Uint8Array | null): void {
+  function onSnapshot(epoch: number | null, snap: Uint8Array | null, captured?: WsTermSnapshotGrid): void {
+    inputGridSupported ||= !!captured;
+    const grid = captured ?? gridSync.pty;
+    if (snap?.length && grid?.cols && grid.rows) displayGrid(grid);
+    if (snap?.length && term) reading ??= captureReading(term);
     applySnapshot(snapTarget, epoch, snap);
   }
 
@@ -822,7 +878,7 @@
         break;
       case 'snapshot':
         // Not live output — never credited, never painted as a PTY burst.
-        onSnapshot(f.epoch, f.bytes);
+        onSnapshot(f.epoch, f.bytes, f.grid);
         break;
       case 'credit':
         flow.granted(f.window);
@@ -860,7 +916,7 @@
         term?.write(`\r\n\x1b[31m[otto] ${f.code}: ${f.message}\x1b[0m\r\n`);
         break;
       case 'grid':
-        gridSync.onFrame(f);
+        receiveGrid(f);
         break;
       case 'probe_ack':
         probes?.ack(typeof f.id === 'number' ? f.id : -1, performance.now());
@@ -991,7 +1047,7 @@
   /** TUI panes resize only once the grid is confirmed (termGridSync.ts
    *  `shouldDeferLocalResize`). */
   function deferLocalResize(): boolean {
-    return shouldDeferLocalResize({ preferDom, connected, phone: viewport.isPhone });
+    return shouldDeferLocalResize({ preferDom, connected, phone: viewport.navDrawer });
   }
 
   function cancelResizeTimer(): void {
@@ -1022,6 +1078,11 @@
       const force = resizeForcePending;
       resizeForcePending = false;
       if (defer && measured) applyGrid(measured, 'confirmed');
+      if (mirroring()) {
+        // A local refit only adjusts how the foreign canvas fits here.
+        gridSync.settle();
+        return;
+      }
       const sentChanged = term.cols !== lastCols || term.rows !== lastRows;
       const prev = { cols: lastCols, rows: lastRows };
       const next = { cols: term.cols, rows: term.rows };
@@ -1164,7 +1225,7 @@
    *  pane offers a one-click take-over). */
   let foreignGrid = $state<{ cols: number; rows: number } | null>(null);
   const gridSync = new TermGridSync({
-    term: () => term,
+    term: () => preferredGrid ?? measuredGrid ?? term,
     readOnly: () => readOnly,
     primary: () => claimOnAttach,
     connected: () => connected,
@@ -1184,10 +1245,11 @@
     // Reflect the live grid on the host element — handy for debugging stale
     // grids (shows up as a too-small data-cols) and asserted by the resize E2E.
     container?.setAttribute('data-cols', String(term.cols));
+    container?.setAttribute('data-rows', String(term.rows));
     const step = resizeSendStep({
       force,
       timerPending: resizeSendTimer !== null,
-      grid: !force && deferLocalResize() && measuredGrid ? measuredGrid : term,
+      grid: !force && deferLocalResize() && measuredGrid ? measuredGrid : preferredGrid ?? term,
       last: { cols: lastCols, rows: lastRows },
       localReflowed,
     });
@@ -1215,7 +1277,7 @@
     for (const t of verifyTimers) clearTimeout(t);
     verifyTimers = [200, 650].map((ms) => setTimeout(() => {
       if (!term || !connected || !container) return;
-      if (measuredGrid && container.clientWidth === lastFitBoxW && container.clientHeight === lastFitBoxH && (term.options.fontSize ?? effFontSize) === lastFitFont && ui.termFontSize === lastFitZoom && viewport.isPhone === lastFitPhone) return;
+      if (measuredGrid && container.clientWidth === lastFitBoxW && container.clientHeight === lastFitBoxH && (term.options.fontSize ?? effFontSize) === lastFitFont && ui.termFontSize === lastFitZoom && viewport.navDrawer === lastFitPhone) return;
       if (safeFit(!deferLocalResize())) sendResize();
     }, ms));
   }
@@ -1227,38 +1289,61 @@
   // its scrollback to → garbled wrapping / broken scroll until the next re-fit.
   // Skipping the fit when 0×0 (or when proposeDimensions() can't measure)
   // guarantees we only ever push a correct grid to xterm and the backend.
-  /** A measured grid plus what applying it needs (see applyGrid). */
-  interface FitGrid {
-    cols: number;
-    rows: number;
-    /** Columns that actually fit the box (cols may exceed it: MIN_FIT_COLS). */
-    fitCols: number;
-    cellWidth: number;
-  }
   /** The grid the last successful safeFit measured. */
   let measuredGrid: FitGrid | null = null;
 
-  /** Resize the xterm to `g` (it reflows its buffer when the grid differs). */
-  function applyGrid(g: FitGrid, reason: string): void {
-    if (!term) return;
-    if (term.element) {
-      const scrollbar = term.options.scrollback === 0 ? 0 : (term.options.overviewRuler?.width || 15);
-      horizontalOverflow = g.cols > g.fitCols;
-      term.element.style.width = horizontalOverflow
-        ? `${Math.ceil(g.cols * g.cellWidth + scrollbar)}px` : '100%';
+  // A viewer has two distinct sizes. The preferred grid is this pane's
+  // stable fit for typing. The displayed grid follows the actual PTY when
+  // another viewer owns it. Never feed the latter back into a takeover.
+  let preferredGrid: FitGrid | null = null;
+  let reading: ReturnType<typeof captureReading> = null;
+  let restoringSelection = false;
+
+  function mirroring(): boolean {
+    return !!gridSync.pty?.cols && (gridSync.owner === 'other' || (gridSync.owner === 'self' && gridSync.owed && gridSync.differs()));
+  }
+
+  function receiveGrid(f: WsTermGridFrame): void {
+    const previous = gridSync.pty;
+    const changed = previous && (previous.cols !== f.cols || previous.rows !== f.rows);
+    gridSync.onFrame(f);
+    if (!f.cols || !f.rows) return;
+    if (mirroring() || (gridSync.owner === 'self' && !gridSync.differs())) displayGrid(f);
+    if (changed && f.owner === 'other' && !gridSync.snapshotAsked) {
+      // Cursor-addressed output can race a size notification. A fresh
+      // boundary also removes stale rows from the preceding screen.
+      rebuildFromServer();
     }
-    const from = `${term.cols}x${term.rows}`;
-    term.resize(g.cols, g.rows);
+  }
+
+  function applyGrid(g: FitGrid, reason: string): void {
+    preferredGrid = g;
+    displayGrid(mirroring() && gridSync.pty ? gridSync.pty : g, reason);
+  }
+
+  function displayGrid(g: { cols: number; rows: number }, reason = 'mirror'): void {
+    if (!term || !container) return;
+    const fitGrid = preferredGrid ?? measuredGrid;
+    const differs = term.cols !== g.cols || term.rows !== g.rows;
+    if (differs && reason === 'mirror') reading ??= captureReading(term);
+    if (fitGrid) horizontalOverflow = fitTerminalScreen(term, container, fitGrid, g, mirroring());
+    if (differs) {
+      if (latencyOn) console.debug('[otto term]', sessionId, reason, g.cols, g.rows);
+      term.resize(g.cols, g.rows);
+      localReflowed = reason !== 'mirror';
+    }
     syncViewportScroll(term);
     wheelCtl?.syncScrollbar();
-    const to = `${term.cols}x${term.rows}`;
-    if (from !== to) {
-      localReflowed = true;
-      // Diagnostics next to the daemon's "pty resize" log: which layout step
-      // produced a passing grid on the affected Mac.
-      if (latencyOn) console.debug(`[otto term ${sessionId}] local resize ${from} → ${to} (${reason}, pty ${lastCols}x${lastRows})`);
-    }
-    container?.setAttribute('data-cols', String(term.cols));
+    container.dataset.cols = String(term.cols);
+    container.dataset.rows = String(term.rows);
+  }
+
+  function keepCursorVisible(): void {
+    if (!viewport.navDrawer || !term || !container || mirroring() || !atBottom) return;
+    const h = preferredGrid?.cellHeight;
+    if (!h) return;
+    const top = term.buffer.active.cursorY * h;
+    container.scrollTop = Math.max(0, top + h - container.clientHeight);
   }
 
   function safeFit(apply = true): boolean {
@@ -1266,7 +1351,7 @@
     const boxW = container.clientWidth, boxH = container.clientHeight;
     if (boxW < 1 || boxH < 1) return false;
     const curFont = term.options.fontSize ?? effFontSize;
-    if (measuredGrid && boxW === lastFitBoxW && boxH === lastFitBoxH && curFont === lastFitFont && ui.termFontSize === lastFitZoom && viewport.isPhone === lastFitPhone) {
+    if (measuredGrid && boxW === lastFitBoxW && boxH === lastFitBoxH && curFont === lastFitFont && ui.termFontSize === lastFitZoom && viewport.navDrawer === lastFitPhone) {
       if (apply && (term.cols !== measuredGrid.cols || term.rows !== measuredGrid.rows)) applyGrid(measuredGrid, 'fit');
       return true;
     }
@@ -1298,7 +1383,7 @@
     // Fit the default 13px grid, then apply the user's zoom offset. Fitting
     // the requested size itself used to undo every Zoom in on narrow panes.
     const automatic = Math.max(11, Math.min(13, Math.floor(cur * dims.cols / MIN_FIT_COLS)));
-    const target = viewport.isPhone ? effFontSize
+    const target = viewport.navDrawer ? effFontSize
       : Math.max(11, automatic + ui.termFontSize - 13);
     fittedFontSize = target;
     onfontfit?.(target);
@@ -1308,24 +1393,9 @@
       dims = fit.proposeDimensions();
       if (!dims) return false;
     }
-    const cols = viewport.isPhone ? dims.cols : Math.max(MIN_FIT_COLS, dims.cols);
     try {
-      // Use the same measured cell metrics as FitAddon. DOM screen bounds
-      // lag resize by a render frame, so dividing them by NEW rows/columns
-      // oscillates the grid and prevents the stability confirmation below.
-      const cell = (term as unknown as {
-        _core: { _renderService: { dimensions: { css: { cell: { width: number; height: number } } } } };
-      })._core._renderService.dimensions.css.cell;
-      // clientHeight excludes classic horizontal scrollbars; overlay macOS
-      // scrollbars consume no height. Keep the last terminal row reachable.
-      const rows = Math.floor(container.clientHeight / cell.height);
-      const grid: FitGrid = {
-        cols,
-        rows: Number.isFinite(rows) && rows >= 3 ? rows : dims.rows,
-        fitCols: dims.cols,
-        cellWidth: cell.width,
-      };
-      measuredGrid = grid; lastFitBoxW = boxW; lastFitBoxH = boxH; lastFitFont = target; lastFitZoom = ui.termFontSize; lastFitPhone = viewport.isPhone;
+      const grid = measureTerminalGrid(term, container, dims, viewport.navDrawer);
+      measuredGrid = grid; lastFitBoxW = boxW; lastFitBoxH = boxH; lastFitFont = target; lastFitZoom = ui.termFontSize; lastFitPhone = viewport.navDrawer;
       if (apply) applyGrid(grid, 'fit');
     } catch {
       return false; // detached mid-fit
@@ -1334,10 +1404,6 @@
     wheelCtl?.syncScrollbar();
     return true;
   }
-
-  // A stable minimum preserves provider transcript wrapping in split/tile
-  // views. At the 11px readability floor, overflow stays inside the terminal.
-  const MIN_FIT_COLS = 80;
 
   /** Cap below which a shell frame MAY be interactive (not a stream dump).
    *  Only used when we are NOT in full-redraw mode (plain shells on WebGL). */
@@ -1844,7 +1910,7 @@
 
   function initialTermFontSize(): number {
     const base = untrack(() => effFontSize);
-    if (untrack(() => viewport.isPhone) || !container || container.clientWidth < 1) return base;
+    if (untrack(() => viewport.navDrawer) || !container || container.clientWidth < 1) return base;
     const estCols = container.clientWidth / (base * 0.6);
     if (estCols >= MIN_FIT_COLS) return base;
     return Math.max(11, Math.max(11, Math.min(13, Math.floor((base * estCols) / MIN_FIT_COLS))) + untrack(() => ui.termFontSize) - 13);
@@ -2009,7 +2075,7 @@
       ta.value = text;
       if (text) ta.select();
     }
-    if (ui.termCopyOnSelect && text) void copyText(text);
+    if (!restoringSelection && ui.termCopyOnSelect && text) void copyText(text);
   }
 
   function onTermBinary(data: string): void {
@@ -2032,13 +2098,9 @@
   function onTermFocus(): void {
     keyContext.terminalFocused = true;
     keyContext.openFind = openFind;
-    // Claim PTY size authority: multiple viewers share one PTY (pane +
-    // tiled-overview tile + phone tab) and last-resize-wins let a passive
-    // small viewer pin the size (sessions stuck at 80 cols in a 150-col
-    // pane). The server only honors resizes from the typing/focused owner;
-    // clicking into a pane reclaims it WITH our grid (one step server-side).
-    gridSync.claim();
-    sendResize(true);
+    // Focus can come from a sheet, tab restore or a tap to select text.
+    // Only deliberate input and the takeover action move an occupied grid.
+    gridSync.onWindowBack();
     // The pane the user works in renders on the GPU (L4): take a slot from
     // the least recently focused terminal when the budget is full.
     gpuClient.lastFocus = performance.now();
@@ -2063,6 +2125,7 @@
     // is a DOM overlay above the renderer).
     const linkProvider = t.registerLinkProvider(makeLinkProvider());
     t.attachCustomKeyEventHandler(termKeyHandler);
+    commands = claimOnAttach ? commandMarks(t, (value) => { hasMarks = value; }) : undefined;
     const subs = [
       t.onData(onTermData),
       t.onSelectionChange(onTermSelection),
@@ -2094,6 +2157,7 @@
       keyContext.openFind = openFind;
     }
     termBindings = () => {
+      commands?.dispose(); commands = undefined;
       cancelHoverProbe(); linkProvider.dispose(); t.attachCustomKeyEventHandler(() => true);
       for (const sub of subs) sub.dispose();
       textarea?.removeEventListener('compositionstart', onCompStart); textarea?.removeEventListener('compositionend', onCompEnd);
@@ -2273,9 +2337,8 @@
       forceViewportRefresh();
       syncViewportScroll(term);
       wheelCtl?.syncScrollbar();
-      // Painted at another viewer's grid while parked: take the grid back
-      // (primary pane) and rebuild once it is ours (onGridFrame / settleGrid).
-      if (gridSync.owed && claimOnAttach && !readOnly) gridSync.claim();
+      // Restore a mirror without taking the active device’s grid.
+      if (gridSync.owed && !gridSync.snapshotAsked && gridSync.owner === 'other') rebuildFromServer();
       gridSync.settle();
     });
   }
@@ -2301,6 +2364,10 @@
     exitCode = null;
     dormantView = false;
     reconnectAttempts = 0;
+    reading = null;
+    preferredGrid = measuredGrid = null;
+    gridSync.reset();
+    phoneView = 'terminal';
     const adopted = adoptEngine(sid);
     if (!adopted) buildTerm();
     bindTerm();
@@ -2324,7 +2391,7 @@
     const rtl = ui.rtlBidi;
     // Screen-reader support needs the DOM renderer: a WebGL canvas exposes no
     // text to assistive tech, so toggling it rebuilds like RTL does.
-    const wantDom = viewport.isPhone || FORCE_DOM_RENDERER || ui.termScreenReader || !!socketFactory; // rooms: DOM (WebGL drew tiny glyphs; termRoom.ts)
+    const wantDom = viewport.navDrawer || FORCE_DOM_RENDERER || ui.termScreenReader || !!socketFactory; // rooms: DOM (WebGL drew tiny glyphs; termRoom.ts)
     // Everything else is untracked. Loading the WebGL addon (and the xterm
     // callbacks it fires synchronously) reads component state such as
     // `connected`; tracked, the socket opening re-ran this effect, whose
@@ -2350,7 +2417,7 @@
       term?.selectAll();
       return true;
     });
-    if (autoFocus && !readOnly && !viewport.isPhone && canAutoFocus(container)) {
+    if (autoFocus && !readOnly && !viewport.navDrawer && canAutoFocus(container)) {
       gpuClient.lastFocus = performance.now(); term?.focus();
     }
     // Renderer selection: WebGL2 on desktop (up to MAX_WEBGL_TERMINALS), DOM on phone/RTL/screen-reader.
@@ -2460,6 +2527,7 @@
     };
     // Coalesce ResizeObserver bursts via rAF and defer steady-state resize 60 ms + rAF.
     const ro = new ResizeObserver(() => {
+      if (didFirstFit) keepCursorVisible();
       if (!didFirstFit) { if (refitRaf === null) refitRaf = requestAnimationFrame(refit); return; }
       if (refitTimer !== null) clearTimeout(refitTimer);
       if (refitRaf !== null) { cancelAnimationFrame(refitRaf); refitRaf = null; }
@@ -2490,6 +2558,7 @@
       ? {
           sessionId: () => sessionId,
           pending: () => flow.pending,
+          ...readingProbe(probeTerm),
           queued: () => writes.queued,
           scrollback: () => term?.options.scrollback ?? 0,
           renderer: () => (webglAddon ? 'webgl' : 'dom'),
@@ -2739,7 +2808,8 @@
     // same-size resize is free server-side).
     if (!readOnly) {
       gridSync.claim();
-      sendJson({ type: 'resize', cols: term.cols, rows: term.rows });
+      const desired = preferredGrid ?? term;
+      sendJson({ type: 'resize', cols: desired.cols, rows: desired.rows });
     } else if (term.cols !== lastCols || term.rows !== lastRows) {
       lastCols = term.cols;
       lastRows = term.rows;
@@ -2768,7 +2838,7 @@
 <!-- term-outer wraps the terminal canvas + the phone-only key bar below it.
      On desktop this is just a transparent flex pass-through; on phone it stacks
      the key bar underneath the canvas so the bar doesn't overlap the scrollback. -->
-<div class="term-outer" class:phone={viewport.isPhone}>
+<div class="term-outer" class:phone={viewport.navDrawer}>
   <div class="term-wrap" class:otto-force-dark={forceDark} class:bell-pulse={bellPulse}>
     {#if findOpen}
       <div class="find-bar" role="search" aria-label="Find in terminal">
@@ -2868,7 +2938,7 @@
         {/each}
       </div>
     {/if}
-    {#if !viewport.isPhone && ui.termToolbar && showToolbar}
+    {#if !viewport.navDrawer && ui.termToolbar && showToolbar}
       <div class="desk-toolbar" role="toolbar" aria-label="Terminal controls">
         <button
           class="icon-btn"
@@ -2897,13 +2967,17 @@
     {/if}
 
     <!-- Task 5.3: touch-scroll — pointer events drive term.scrollLines on phone.
-         onpointerdown/move/up are no-ops on desktop (we check viewport.isPhone
+         onpointerdown/move/up are no-ops on desktop (we check viewport.navDrawer
          + e.pointerType inside the handlers). Desktop mouse-wheel uses xterm's
          own built-in scroll handler which is completely untouched. -->
     <!-- A narrow desktop grid can be scrolled horizontally with the keyboard
          from this region; terminal input retains its own xterm focus target. -->
     <div
       class="term-host"
+      class:remote={!!foreignGrid}
+      class:phone-strip={viewport.navDrawer && claimOnAttach}
+      class:mirror={!!foreignGrid}
+      inert={viewport.navDrawer && phoneView !== 'terminal'}
       class:ro={readOnly}
       class:force-dark={forceDark}
       class:rtl-bidi={ui.rtlBidi}
@@ -2950,16 +3024,16 @@
       </div>
     {:else if !connected}
       <div class="term-overlay dim"><span class="ov-status">Connecting…</span></div>
-    {:else if foreignGrid}
-      <!-- Another window (a remote browser, a phone tab) sizes this session's
-           terminal: what is drawn here is laid out for ITS grid. -->
-      <div class="term-overlay" data-foreign-grid="{foreignGrid.cols}x{foreignGrid.rows}">
-        <span class="ov-status warning" title="Another window typed in this session last, so the terminal is sized for it ({foreignGrid.cols}×{foreignGrid.rows}). Output here is laid out for that size.">Sized for another window</span>
-        <button class="btn" onclick={() => { gridSync.claim(); term?.focus(); }} title="Size the session to this pane and redraw it">Use this pane</button>
-      </div>
     {/if}
 
-    {#if !atBottom}
+    {#if viewport.navDrawer || claimOnAttach}
+      <TermScreenControls {sessionId} {foreignGrid} {claimOnAttach} {readOnly} {connected} ended={exitCode !== null}
+        terminal={() => term} connection={() => sock} relay={!!socketFactory} takeOver={() => { prepareTakeover(); gridSync.claim(); }}
+        enter={() => sendSeqToTerm('\r')} {hasMarks} jump={(kind) => commands?.jump(kind) ?? false}
+        bind:keybarVisible bind:phoneView />
+    {/if}
+
+    {#if !atBottom && (!viewport.navDrawer || phoneView === 'terminal')}
       <button
         class="jump-bottom"
         onclick={jumpToBottom}
@@ -2982,50 +3056,13 @@
       </div>
     {/if}
 
-    <!-- Task 5.1 + 5.3: phone-only floating control strip (keyboard + zoom).
-         Positioned in the top-right corner (below the overlay badges).
-         Tap-to-focus: the ⌨ button focuses term.textarea to raise the soft
-         keyboard on iOS/Android (iOS requires a real user-gesture → onclick).
-         Zoom: calls termZoomIn/Out (fontSize-based, same as keyboard shortcut). -->
-    {#if viewport.isPhone}
-      <div class="phone-controls">
-        <!-- Task 5.3: on-screen zoom buttons (fontSize-based — no CSS zoom) -->
-        <button
-          class="phone-btn"
-          onclick={() => ui.termZoomOut()}
-          aria-label="Zoom out terminal"
-          title="Zoom out terminal"
-        ><Icon name="minus" size={14} /></button>
-        <button
-          class="phone-btn"
-          onclick={() => ui.termZoomIn()}
-          aria-label="Zoom in terminal"
-          title="Zoom in terminal"
-        ><Icon name="plus" size={14} /></button>
-        <!-- Task 5.1: keyboard toggle — focuses term.textarea (real user gesture) -->
-        <button
-          class="phone-btn"
-          class:active={keybarVisible}
-          onclick={() => {
-            keybarVisible = !keybarVisible;
-            // iOS/Android: focus MUST happen inside the onclick to count as a
-            // user gesture; the soft keyboard only appears for that gesture.
-            if (keybarVisible) {
-              term?.focus();
-            }
-          }}
-          aria-label="Toggle keyboard"
-          title="Show/hide keyboard"
-        >⌨</button>
-      </div>
-    {/if}
   </div>
 
   <!-- Task 5.2: key accessory bar — only mounted on phone, only shown when the
        keyboard is toggled on. Rendered below the terminal canvas (not overlaid)
        so it never covers the scrollback. The sendSeq prop wires directly to
        sendSeqToTerm which uses the same sendJson path as term.onData. -->
-  {#if viewport.isPhone && keybarVisible}
+  {#if viewport.navDrawer && keybarVisible}
     <TermKeysBar sendSeq={sendSeqToTerm} {readOnly} />
   {/if}
 </div>
@@ -3089,6 +3126,9 @@
     contain: strict;
     touch-action: none;
   }
+  .term-host.remote { inset-block-start: 42px; }
+  .term-host.phone-strip { inset-block-start: 50px; }
+  .term-host.mirror { overflow: hidden; }
   .term-host :global(.xterm-scrollable-element > .scrollbar.vertical) {
     transform: translateX(var(--term-vbar-x, 0px));
   }
@@ -3271,52 +3311,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  /* ── Task 5.1 + 5.3: phone-only floating controls (keyboard toggle + zoom) ──
-     Positioned bottom-RIGHT: terminal output (and the live prompt/cursor where
-     you type) is left-aligned, so the right edge is almost always empty — this
-     keeps the floating buttons from covering the input line. The overlay badges
-     sit top-right, so bottom-right doesn't collide with them either. A solid-ish
-     backdrop + blur keeps the glyphs legible on the rare line that reaches the
-     edge. Only rendered when viewport.isPhone. */
-  .phone-controls {
-    position: absolute;
-    bottom: 8px;
-    inset-inline-end: 8px;
-    z-index: 7;
-    display: flex;
-    flex-direction: row;
-    gap: 6px;
-    align-items: center;
-  }
-  .phone-btn {
-    /* ≥44×44px tap target (WCAG 2.5.5 / iOS HIG) */
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0 8px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: var(--radius-s);
-    border: 1px solid var(--border);
-    /* Opaque: no glass over the terminal (foundations §7). */
-    background: var(--surface);
-    color: var(--text);
-    font-size: var(--fs-xl);
-    cursor: pointer;
-    touch-action: manipulation;
-    -webkit-tap-highlight-color: transparent;
-    transition: background var(--dur-fast);
-  }
-  .phone-btn:active {
-    background: var(--accent-solid);
-    color: var(--accent-contrast);
-  }
-  .phone-btn.active {
-    background: var(--accent-solid);
-    color: var(--accent-contrast);
-    border-color: var(--accent-solid);
   }
 
   /* ── Latency HUD (opt-in, termLatency.ts) — top-start corner, clear of the

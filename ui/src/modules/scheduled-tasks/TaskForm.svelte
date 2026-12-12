@@ -358,9 +358,11 @@
   // typed for Monday reads "Sun …" before Save — same idea as the workflow
   // trigger preview, but live (debounced) instead of behind a button.
   const previewSeq = latestOnly();
+  let previewRetry = $state(0);
+  const missingTime = $derived((fCadence === 'daily' || fCadence === 'weekly') && !/^([01]\d|2[0-3]):[0-5]\d$/.test(fAt));
   let firePreview = $state<{ key: string; times: string[]; tz: string; error: string } | null>(null);
   const previewKey = $derived.by(() => {
-    if (!(creating || editId)) return '';
+    if (!(creating || editId) || missingTime) return '';
     if (fCadence === 'interval') {
       if (intervalTooShort()) return '';
     } else if (!tzOk) return '';
@@ -369,6 +371,7 @@
     return JSON.stringify([buildSchedule(), tzSent]);
   });
   $effect(() => {
+    void previewRetry;
     const key = previewKey;
     if (!key) {
       firePreview = null;
@@ -384,7 +387,9 @@
         })
         .catch((e: unknown) => {
           if (t.current && alive && previewKey === key) {
-            firePreview = { key, times: [], tz: timezone, error: loadErrorText(e) };
+            firePreview = { key, times: [], tz: timezone, error: e && typeof e === 'object' && 'status' in e && e.status === 404
+              ? 'Check that your Otto daemon supports schedule previews.'
+              : loadErrorText(e) };
           }
         });
     }, 350);
@@ -392,7 +397,7 @@
   });
   /** Only a preview for the CURRENT form is shown (never a stale one). */
   const shownPreview = $derived(firePreview && firePreview.key === previewKey ? firePreview : null);
-  $effect(() => { if (shownPreview) announce(previewSpeech(shownPreview)); }); // the inserted line is silent
+  $effect(() => { if (shownPreview && !shownPreview.error) announce(previewSpeech(shownPreview, fEnabled)); }); // the inserted line is silent
 
   function buildDestination(): Record<string, unknown> {
     switch (fDestType) {
@@ -479,6 +484,10 @@
       return;
     }
     intervalError = '';
+    if (missingTime) {
+      void focusField('sched-at');
+      return;
+    }
     if (fCadence !== 'interval' && !tzOk) {
       void focusField('sched-tz');
       return;
@@ -638,7 +647,8 @@
 
     <TaskCadenceFields
       bind:fCadence bind:fEveryMin bind:fRunAt bind:fCronExpr bind:fAt bind:fWeekday bind:fTimezone
-      {intervalError} {fieldError} {cronFieldCount} {tzOk} {onIntervalInput} {shownPreview}
+      {intervalError} {fieldError} {cronFieldCount} {tzOk} {onIntervalInput} {shownPreview} {missingTime} enabled={fEnabled}
+      onretry={() => { firePreview = null; previewRetry++; }}
     />
 
     <div class="frow">
@@ -699,8 +709,11 @@
 
     <div class="task-switch">
       <Switch checked={fEnabled} label="Run on this schedule" onchange={(enabled) => (fEnabled = enabled)} />
-      <span>Run on this schedule (off = paused)</span>
+      <span>{fEnabled ? 'Run on this schedule' : 'Paused'}</span>
     </div>
+    {#if !fEnabled}
+      <p class="hint">Automatic runs and report delivery wait until you enable this task.</p>
+    {/if}
 
     <div class="adv">
       <button type="button" class="adv-toggle" aria-expanded={showAdvanced} aria-controls="sched-advanced" onclick={() => (showAdvanced = !showAdvanced)}>
@@ -747,7 +760,7 @@
     <div class="actions">
       <button type="button" class="btn" disabled={busy} onclick={closeForm}>Cancel</button>
       <button type="submit" class="btn primary" disabled={busy || !ws.currentId}>
-        {busy ? 'Saving…' : editId ? 'Save changes' : 'Create task'}
+        {busy ? 'Saving…' : editId ? 'Save changes' : fEnabled ? 'Create task' : 'Create paused task'}
       </button>
     </div>
   </form>

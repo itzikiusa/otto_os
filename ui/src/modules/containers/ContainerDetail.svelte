@@ -29,6 +29,7 @@
 
   interface Props {
     container: ContainerSummary;
+    contextKey: string;
     tab: ContainerDetailTab;
     busy: boolean;
     dockerCliAvailable: boolean;
@@ -39,6 +40,7 @@
 
   let {
     container,
+    contextKey,
     tab,
     busy,
     dockerCliAvailable,
@@ -191,22 +193,29 @@
   const isPaused = $derived(effectiveState.toLowerCase() === 'paused');
   /** One action follows the state (Resume / Stop / Start); the rest — and
    *  Remove, never beside Stop — sit in ⋯. */
+  const diagnostic = $derived(tab === 'logs' || tab === 'stats');
   function moreMenu(e: MouseEvent): void {
+    const target = container;
     const items: MenuItem[] = [];
+    if (diagnostic) {
+      const action = isPaused ? 'unpause' : isRunning ? 'stop' : 'start';
+      const label = isPaused ? 'Resume' : isRunning ? 'Stop' : 'Start';
+      items.push({ label: `${label} ${target.name}`, disabled: busy, action: () => onaction(target, action) });
+    }
     if (isRunning) {
       items.push(
-        { label: 'Restart…', icon: 'refresh', disabled: busy, action: () => onaction(container, 'restart') },
-        { label: 'Pause', icon: 'pause', disabled: busy, action: () => onaction(container, 'pause') },
+        { label: 'Restart…', icon: 'refresh', disabled: busy, action: () => onaction(target, 'restart') },
+        { label: 'Pause', icon: 'pause', disabled: busy, action: () => onaction(target, 'pause') },
         { separator: true },
-        { label: 'Kill (SIGKILL)…', icon: 'zap', danger: true, disabled: busy, action: () => onaction(container, 'kill') },
+        { label: 'Kill (SIGKILL)…', icon: 'zap', danger: true, disabled: busy, action: () => onaction(target, 'kill') },
       );
     } else if (isPaused) {
       items.push(
-        { label: 'Kill (SIGKILL)…', icon: 'zap', danger: true, disabled: busy, action: () => onaction(container, 'kill') },
+        { label: 'Kill (SIGKILL)…', icon: 'zap', danger: true, disabled: busy, action: () => onaction(target, 'kill') },
         { separator: true },
       );
     }
-    items.push({ label: 'Remove container…', icon: 'trash', danger: true, disabled: busy, action: () => onaction(container, 'remove') });
+    items.push({ label: 'Remove container…', icon: 'trash', danger: true, disabled: busy, action: () => onaction(target, 'remove') });
     ctxMenu.show(e, items);
   }
 </script>
@@ -242,20 +251,22 @@
     </div>
 
     <div class="ct-detail-actions">
-      {#if isPaused}
-        <button type="button" class="btn small" disabled={busy} onclick={() => onaction(container, 'unpause')}>
-          <Icon name="play" size={12} /> Resume
-        </button>
-      {:else if isRunning}
-        <button type="button" class="btn small" disabled={busy} onclick={() => onaction(container, 'stop')}>
-          <Icon name="stop" size={12} /> Stop
-        </button>
-      {:else}
-        <button type="button" class="btn small" disabled={busy} onclick={() => onaction(container, 'start')}>
-          <Icon name="play" size={12} /> Start
-        </button>
+      {#if !diagnostic}
+        {#if isPaused}
+          <button type="button" class="btn small" disabled={busy} onclick={() => onaction(container, 'unpause')}>
+            <Icon name="play" size={12} /> Resume
+          </button>
+        {:else if isRunning}
+          <button type="button" class="btn small" disabled={busy} onclick={() => onaction(container, 'stop')}>
+            <Icon name="stop" size={12} /> Stop
+          </button>
+        {:else}
+          <button type="button" class="btn small" disabled={busy} onclick={() => onaction(container, 'start')}>
+            <Icon name="play" size={12} /> Start
+          </button>
+        {/if}
       {/if}
-      <button type="button" class="icon-btn" aria-label="More container actions" title="More container actions" aria-haspopup="menu" data-testid="container-more" onclick={moreMenu}>
+      <button type="button" class="icon-btn" aria-label={diagnostic ? `Lifecycle actions for ${container.name}` : 'More container actions'} title={diagnostic ? `Lifecycle actions for ${container.name}` : 'More container actions'} aria-haspopup="menu" data-testid="container-more" onclick={moreMenu}>
         <Icon name="more" size={14} />
       </button>
     </div>
@@ -295,6 +306,7 @@
           what="container logs"
           variant="panel"
           props={{
+            contextKey,
             containerId: container.id,
             containerName: container.name,
             running: isRunning,
@@ -314,16 +326,14 @@
         }}
       />
     {:else if tab === 'stats'}
-      <LazyMount
-        lazy={ContainerStatsTab}
-        what="container stats"
-        variant="panel"
-        props={{
-          containerId: container.id,
-          containerName: container.name,
-          running: isRunning,
-        }}
-      />
+      {#key container.id}
+        <LazyMount
+          lazy={ContainerStatsTab}
+          what="container stats"
+          variant="panel"
+          props={{ contextKey, containerId: container.id, containerName: container.name, running: isRunning }}
+        />
+      {/key}
     {/if}
   </div>
 </section>

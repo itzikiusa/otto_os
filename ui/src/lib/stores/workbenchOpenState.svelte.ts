@@ -9,7 +9,7 @@ import { auth } from './auth.svelte';
 import { ws } from './workspace.svelte';
 import type { Id } from '../api/types';
 import type { SshLiveness } from '../database/sshTabRules';
-import type { ConnStatus, SshTab } from './database/model';
+import type { ConnStatus, QueryTab, SshTab } from './database/model';
 
 function openKey(): string {
   return auth.isRoot ? 'otto_db_open' : `otto_db_open:user:${auth.me?.id ?? 'anonymous'}`;
@@ -21,6 +21,17 @@ function legacyOpenKey(): string | null {
 export class WorkbenchOpenState {
   openConnIds: Id[] = $state([]);
   selectedConnId: Id | null = $state(null);
+  // Registered by the lazy workbench. Only read by the library or the
+  // session picker, so typing in a query does not rebuild the session list.
+  focusedId = (): Id | null => this.selectedConnId;
+  draftIds = (): Set<Id> => new Set();
+  register(focus: () => Id | null, queries: () => { connId: Id; tab: QueryTab }[]): void {
+    this.dbStoreLoaded = true;
+    this.focusedId = focus;
+    this.draftIds = () => new Set(queries()
+      .filter(({ tab }) => !!tab.statement.trim() && (tab.savedQueryId ? tab.statement !== tab.savedBase : tab.statement !== tab.ran_statement))
+      .map(({ connId }) => connId));
+  }
   sshTabs: SshTab[] = $state([]);
   connStatus: Map<Id, ConnStatus> = $state(new Map());
   readonly sshLiveness = new SvelteMap<string, SshLiveness>();

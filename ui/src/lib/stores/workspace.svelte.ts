@@ -318,13 +318,11 @@ class WorkspaceStore {
     if (on) void this.refreshOtherSessions();
   }
 
-  /** Non-archived sessions from workspaces other than the current one, loaded
-   *  by fanning out over the membership list ({@link refreshOtherSessions}).
-   *  RBAC holds — each per-workspace list is the same one the user would see
-   *  after switching there. */
+  /** Foreground sessions from other workspaces visible to this identity. */
   otherWsSessions: Session[] = $state.raw([]);
   otherWsSessionById: Map<Id, Session> = $derived(new Map(this.otherWsSessions.map((s) => [s.id, s] as const)));
   otherWsLoaded = $state(false); // refreshOtherSessions answered once (either way) for this identity
+  otherWsStale = $state(false);
   private otherWsLoadedAt = 0;
   otherWsFresh(ttlMs = 15_000): boolean { return this.otherWsLoaded && Date.now() - this.otherWsLoadedAt < ttlMs; }
   /** Open views needing them whatever the toggle says (Threads: same threads on desktop and phone). */
@@ -376,7 +374,7 @@ class WorkspaceStore {
     const selection = this.selectionGeneration;
     const others = new Set(this.workspaces.filter((w) => w.id !== this.currentId).map((w) => w.id));
     this.otherUpdates = null;
-    if (others.size === 0) { this.otherWsSessions = []; this.otherWsLoaded = true; this.otherWsLoadedAt = Date.now(); return; }
+    if (others.size === 0) { this.otherWsSessions = []; this.otherWsLoaded = true; this.otherWsStale = false; this.otherWsLoadedAt = Date.now(); return; }
     // Only rows the grouped view can show (foreground agents): background
     // engine sessions of every workspace used to ride along. A failure keeps the old groups.
     const updates: SessionUpdates = new Map();
@@ -386,7 +384,8 @@ class WorkspaceStore {
     this.otherUpdates = null;
     if (token === getToken() && selection === this.selectionGeneration && (this.allWorkspaces || this.otherWsWanted)) {
       this.otherWsLoaded = true;
-      if (rows) this.otherWsLoadedAt = Date.now();
+      this.otherWsStale = !rows;
+      this.otherWsLoadedAt = rows ? Date.now() : 0;
     }
     if (!rows) return;
     if (token !== getToken() || selection !== this.selectionGeneration || (!this.allWorkspaces && !this.otherWsWanted)) return;
@@ -536,7 +535,7 @@ class WorkspaceStore {
       this.scratch = null;
       this.sessions = [];
       this.otherWsSessions = [];
-      this.otherWsLoaded = false;
+      this.otherWsLoaded = false; this.otherWsStale = false;
       this.otherWsLoadedAt = 0;
       workflowRuns.clear();
       this.resetArchived();
@@ -636,7 +635,7 @@ class WorkspaceStore {
         const others = this.workspaces.length > 0 ? new Set(this.workspaces.filter((w) => w.id !== id).map((w) => w.id)) : null;
         ({ sessions: this.sessions, otherWsSessions: this.otherWsSessions } = partitionSessionsForWorkspace(this.sessions, this.otherWsSessions, id, others, visibleOnThisDevice));
       } else {
-        this.sessions = []; this.otherWsSessions = []; this.otherWsLoaded = false; this.otherWsLoadedAt = 0;
+        this.sessions = []; this.otherWsSessions = []; this.otherWsLoaded = false; this.otherWsStale = false; this.otherWsLoadedAt = 0;
       }
       this.tabRefs = [];
       workflowRuns.clear(id); // clear old workspace's runs immediately; late refreshes drop against `id`
@@ -1404,10 +1403,10 @@ class WorkspaceStore {
       const del = pref === 'delete';
       const what = !many
         ? del
-          ? `Closing this tab deletes “${name}”: it stops and its history is removed for good. This can’t be undone.`
+          ? `Closing this tab stops “${name}” and permanently deletes its transcript. Usage may keep the title and time.`
           : `Closing this tab archives “${name}”: it stops and keeps its history (resumable from the Archived list).`
         : del
-          ? `Closing these tabs deletes ${n} sessions: they stop and their history is removed for good. This can’t be undone.`
+          ? `Closing these tabs permanently deletes ${n} sessions and their transcripts. Usage may keep titles and times.`
           : `Closing these tabs archives ${n} sessions: they stop and keep their history (resumable from the Archived list).`;
       const ok = await confirmer.ask(
         `${what}${busyNote}\n\nYour remembered choice is “Always ${pref}” — change it in Settings → Appearance.`,
@@ -1420,8 +1419,8 @@ class WorkspaceStore {
       return ok ? pref : null;
     }
     const message = many
-      ? `Closing these tabs ends ${n} sessions. Archive stops them and keeps their history (resumable from the Archived list); Delete stops them and removes their history for good.`
-      : `Closing this tab ends “${name}”. Archive stops it and keeps its history (resumable from the Archived list); Delete stops it and removes its history for good.`;
+      ? `Closing these tabs stops ${n} sessions. Archive lets you resume them later. Delete permanently removes the transcripts. Usage may keep titles and times.`
+      : `Closing this tab stops “${name}”. Archive lets you resume it later. Delete permanently removes the transcript. Usage may keep the title and time.`;
     const picked = await confirmer.choose(message + busyNote, {
       title: many ? `Close ${n} sessions?` : 'Close session?',
       options: [
@@ -1441,7 +1440,7 @@ class WorkspaceStore {
     const base = `Close ${noun} (⌘W)`;
     if (!this.isEndable(id)) return base;
     if (ui.closeTabPref === 'archive') return `${base} — archives the session (resumable)`;
-    if (ui.closeTabPref === 'delete') return `${base} — deletes the session and its history`;
+    if (ui.closeTabPref === 'delete') return `${base} — deletes the session and transcript`;
     return `${base} — asks to archive or delete the session`;
   }
 
@@ -1615,7 +1614,7 @@ class WorkspaceStore {
       const working = this.isAgentMidTurn(id);
       const name = this.getAnySession(id)?.title?.trim() || this.archivedSessions.find((s) => s.id === id)?.title?.trim();
       const ok = await confirmer.ask(
-        `Delete ${name ? `“${name}”` : 'this session'} and its entire history? This cannot be undone.${working ? ' It is working right now and will stop mid-turn.' : ''}`,
+        `Delete ${name ? `“${name}”` : 'this session'} and its transcript permanently? Usage may keep the title and time.${working ? ' It is working right now and will stop mid-turn.' : ''}`,
         { title: 'Delete session', confirmLabel: 'Delete', danger: true },
       );
       if (!ok) return;

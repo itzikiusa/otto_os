@@ -427,7 +427,7 @@
     {#if allProblems.length === 0}
       <EmptyState
         icon="check"
-        title="No problems detected"
+        title="No reported problems"
         body="Compiler, linter, and language-server diagnostics for your workspace appear here."
         headingLevel={2}
       />

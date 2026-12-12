@@ -11,8 +11,6 @@
   import PageHeader, { type PageHeaderHost } from '../../lib/components/PageHeader.svelte';
   import CustomizeViewButton, { type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
-  import PageBody from '../../lib/components/PageBody.svelte';
-  import EmptyState from '../../lib/components/EmptyState.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent, type LazyComponent } from '../../lib/lazy-component.svelte';
   import { setContext, untrack, type Component, type Snippet } from 'svelte';
@@ -25,6 +23,7 @@
     findSection,
     groupLabel,
     matchedSetting,
+    movedSections,
     scopeDescription,
     SCOPE_LABEL,
     type SettingsSection,
@@ -37,6 +36,7 @@
   import { HEADER_HOST, pageNav } from '../../lib/components/side/pageNav.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { daemonStatus } from './daemonStatus.svelte';
+  import { settingsReturn } from '../../lib/stores/settingsReturn.svelte';
   import { settingsUi } from './settingsUiState.svelte';
 
   // As a sheet over another page (Threads' footer ⚙), Settings keeps its own
@@ -188,6 +188,28 @@
   let listEl = $state<HTMLDivElement | null>(null);
   const results = $derived(settingsUi.query.trim() ? filterSections(sections, settingsUi.query) : null);
 
+  const elsewhere = $derived(!sheet && results ? filterSections(movedSections(auth), settingsUi.query) : []);
+  const showUsage = $derived(!sheet && !!results && 'usage'.includes(settingsUi.query.trim().toLowerCase()) &&
+    (auth.isRoot || auth.can('usage', 'view')));
+  $effect(() => {
+    if (!sheet && View && !section?.movedTo) settingsReturn.lastPage = pageId;
+  });
+  // ListPane owns scrolling. Keep the last position across module handoffs.
+  $effect(() => {
+    const pane = listEl?.parentElement;
+    if (!pane || sheet) return;
+    untrack(() => {
+      if (settingsReturn.restoreFocus) {
+        const match = listEl?.querySelector<HTMLButtonElement>(`[data-target="${settingsReturn.restoreFocus}"]`);
+        (match ?? filterEl)?.focus({ preventScroll: true });
+        settingsReturn.restoreFocus = '';
+      }
+      pane.scrollTop = settingsUi.listTop;
+    });
+    const remember = () => { settingsUi.listTop = pane.scrollTop; };
+    pane.addEventListener('scroll', remember);
+    return () => pane.removeEventListener('scroll', remember);
+  });
   function open(s: SettingsSection): void {
     goPage(s.id);
   }
@@ -198,10 +220,10 @@
 
   function onFilterKey(e: KeyboardEvent): void {
     if (e.key === 'Enter') {
-      const first = results?.[0];
+      const first = results && navItems()[0];
       if (first) {
         e.preventDefault();
-        open(first);
+        first.click();
       }
     } else if (e.key === 'Escape') {
       // Esc clears first; a second Esc leaves the field.
@@ -265,46 +287,7 @@
   }
   onDestroy(cancelPrefetch);
 
-  /** Plain-words names for the feature grants (never the raw snake_case id). */
-  const FEATURE_LABEL: Record<string, string> = {
-    agents: 'Agents',
-    connections: 'Connections',
-    database: 'the Database Explorer',
-    git: 'Git',
-    issues: 'Issues',
-    product: 'Product',
-    api_client: 'the API client',
-    workflows: 'Workflows',
-    channels: 'Channels',
-    skill_eval: 'Skills evaluator',
-    skills: 'Skills',
-    insights: 'Insights',
-    usage: 'Usage',
-    self_improvement: 'Self-improvement',
-    context: 'the Context library',
-    settings: 'Settings',
-    users: 'Users',
-    canvas: 'Canvas',
-    design: 'Design Hall',
-    mcp: 'the MCP control plane',
-    scheduled_tasks: 'Scheduled tasks',
-    browser: 'the Browser',
-    aws: 'AWS',
-    aws_s3: 'AWS S3',
-    aws_sqs: 'AWS SQS',
-    aws_ec2: 'AWS EC2',
-    aws_athena: 'AWS Athena',
-    aws_eks: 'AWS EKS',
-    aws_rds: 'AWS RDS',
-    kubernetes: 'Kubernetes',
-  };
-
-  function gateHint(s: SettingsSection): string {
-    const g = s.gate;
-    if (g === 'root') return 'Only the root account can open this section.';
-    if (g == null) return '';
-    return `Ask a workspace admin for ${g.level} access to ${FEATURE_LABEL[g.feature] ?? g.feature.replace(/_/g, ' ')}.`;
-  }
+  const Unavailable = lazyComponent(() => import('./UnavailableSettings.svelte'));
 </script>
 
 {#snippet customize()}
@@ -313,14 +296,15 @@
 
 {#snippet navRow(s: SettingsSection, detail?: string)}
   {@const match = settingsUi.query.trim() ? matchedSetting(s, settingsUi.query) : null}
+  {@const platform = !inDesktopApp() && ['clipboard', 'keep-awake', 'updates'].includes(s.id) ? 'Mac app only' : ''}
   {@const current = pageId === s.id}
   <!-- The shared row look (.side-row); the scope tag and warning dot are
        aria-hidden so the row's name stays its label; both are in the title
        (the row's description). -->
-  <div class="side-row" class:two-line={!!match} class:selected={current}>
+  <div class="side-row" class:two-line={!!match || !!platform} class:selected={current}>
     <button use:rowMenuKeys
       class="side-row-main settings-nav-item"
-      data-side-row
+      data-side-row data-target={s.id}
       aria-current={current ? 'page' : undefined}
       title={warnSecrets(s) ? `${scopeDescription(s)} Secrets are not encrypted.` : scopeDescription(s)}
       onclick={() => open(s)}
@@ -333,7 +317,7 @@
     >
       <span class="side-row-text">
         <span class="side-row-title settings-nav-label">{s.label}</span>
-        {#if match}<span class="side-row-meta settings-nav-match">{match}</span>{/if}
+        {#if match || platform}<span class="side-row-meta settings-nav-match" aria-hidden={!results || undefined}>{platform || match}</span>{/if}
       </span>
       <span class="side-row-trailing">
         {#if warnSecrets(s)}<span class="settings-nav-dot" aria-hidden="true" data-testid="settings-nav-secrets-dot"></span>{/if}
@@ -389,13 +373,31 @@
           {/snippet}
           <div id="settings-nav-list" bind:this={listEl}>
             {#if results}
+              {#if View && section && !results.some(s => s.id === pageId)}
+                <div class="settings-current">Current · {section.label}</div>
+              {/if}
               <div class="side-section">
+                {#if results.length}<div class="side-section-head"><span class="ssh-title">Settings results</span></div>{/if}
                 {#each results as s (s.id)}
                   {@render navRow(s, groupLabel(s.group))}
                 {:else}
-                  <p class="settings-nav-empty">No sections match “{settingsUi.query.trim()}”</p>
+                  {#if !showUsage && !elsewhere.length}<p class="settings-nav-empty">No sections match “{settingsUi.query.trim()}”</p>{/if}
                 {/each}
               </div>
+              {#if showUsage || elsewhere.length}
+                <div class="side-section">
+                  <div class="side-section-head"><span class="ssh-title">Elsewhere in Otto</span></div>
+                  {#if showUsage}
+                    <div class="side-row">
+                      <button class="side-row-main settings-nav-item" data-side-row data-target="usage" onclick={() => router.go('usage')} onkeydown={onListKey}>
+                        <span class="side-row-text"><span class="side-row-title settings-nav-label">Usage</span></span>
+                        <Icon name="chevronRight" size={12} />
+                      </button>
+                    </div>
+                  {/if}
+                  {#each elsewhere as s (s.id)}{@render navRow(s, 'Open')}{/each}
+                </div>
+              {/if}
             {:else}
               {#each groups as g (g.id)}
                 <div class="side-section" role="group" aria-label={g.label}>
@@ -418,35 +420,8 @@
       {/if}
       {#if View && (!viewport.navDrawer || phoneOpen)}
         <LazyMount lazy={View} what={`${section?.label ?? 'these'} settings`} />
-      {:else if !View && section}
-        {@const desktopRequired = section.desktopOnly && !inDesktopApp()}
-        <PageHeader title={section.label} />
-        <PageBody>
-          <EmptyState
-            variant="page"
-            icon={desktopRequired ? 'download' : 'lock'}
-            title={desktopRequired ? 'Updates are available in the Mac app' : `You don’t have access to ${section.label}`}
-            body={desktopRequired ? 'Open Otto on the Mac you want to update and choose Settings → Updates.' : gateHint(section)}
-            actionLabel="Open Appearance"
-            onaction={() => goPage('appearance')}
-          >
-            {#if router.canBack && !sheet}
-              <button class="btn ghost" onclick={() => router.back()}>Go back</button>
-            {/if}
-          </EmptyState>
-        </PageBody>
-      {:else}
-        <PageHeader title="Settings" />
-        <PageBody>
-          <EmptyState
-            variant="page"
-            icon="gear"
-            title={`No settings section called “${pageId}”`}
-            body="The link may be out of date. Pick a section from the list, or filter it by name."
-            actionLabel="Open Appearance"
-            onaction={() => goPage('appearance')}
-          />
-        </PageBody>
+      {:else if !View}
+        <LazyMount lazy={Unavailable} what="section availability" props={{ section, pageId, sheet, goPage }} />
       {/if}
     </div>
   </ListDetail>
@@ -467,6 +442,7 @@
     min-height: 0;
   }
   .settings-nav :global(.side-section-head) { text-align: start; }
+  .settings-current { margin: 8px; color: var(--text-dim); font-size: var(--fs-s); overflow-wrap: anywhere; }
   .settings-nav-heading {
     color: var(--text-dim);
     font-size: var(--fs-xs);

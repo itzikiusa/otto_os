@@ -31,10 +31,10 @@
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import SkillActivity from './SkillActivity.svelte';
   import { metaList, parseFrontmatter, sourceLabel, type SkillGroup, type VariantSource } from './skillGroups';
 
   // The editor (CodeMirror), the diff and the sync dialog load when opened.
+  const ActivityLazy = lazyComponent(() => import('./SkillActivity.svelte'));
   const EditorLazy = lazyComponent(() => import('./SkillEditor.svelte'));
   const DiffLazy = lazyComponent(() => import('../../lib/components/DiffView.svelte'));
   const SyncLazy = lazyComponent(() => import('./SyncProvidersModal.svelte'));
@@ -468,7 +468,10 @@
         }}
       />
     {:else}
-      <SkillActivity {group} view={tab} {wsId} {onevaluate} {onreview} {onopenrun} {onopenreview} onview={(v) => ontab(v)} />
+      <LazyMount lazy={ActivityLazy} what="skill activity" variant="panel"
+        props={{ group, savedBody: loading || loadError ? null : body, view: tab, wsId,
+          onevaluate, onreview, onopenrun, onopenreview, onview: ontab }}
+      />
     {/if}
   </div>
 </div>

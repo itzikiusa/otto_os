@@ -52,6 +52,7 @@
   $effect(() => {
     void ui.theme;
     void ui.look;
+    void ui.palette;
     void ui.accent;
     void ui.resolvedScheme;
     accentNow = ui.accent || getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
@@ -132,7 +133,7 @@
 </script>
 
 <div class="settings-section">
-  <PageHeader title={sectionLabel('appearance')} subtitle="Themes apply instantly and persist per device" />
+  <PageHeader title={sectionLabel('appearance')} subtitle="Preview layouts before applying. Theme changes save immediately on this device." />
   <PageBody width="readable">
 
   <WorkspaceLooks />
@@ -379,7 +380,7 @@
         </label>
         <label class="switch-row">
           <input type="radio" name="close-tab-pref" checked={ui.closeTabPref === 'delete'} onchange={() => ui.setCloseTabPref('delete')} />
-          <span>Always delete — stop it and remove its history for good (can’t be undone)</span>
+          <span>Always delete — stop it and permanently delete the transcript. Usage may keep the title and time.</span>
         </label>
       </div>
 

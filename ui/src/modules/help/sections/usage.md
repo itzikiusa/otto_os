@@ -3,12 +3,13 @@ id: usage
 title: Usage
 group: Insight
 route: usage
-summary: Check plan limits, trace token costs to sessions, and investigate slow operations or high CPU and memory use.
+summary: Check plan limits, trace tokens to features and sessions, and investigate slow operations or high CPU and memory use.
 ---
 
 ## What it's for
 
-**Remaining** shows how much of each provider plan you can still use.
+**Token usage** shows activity over the selected period. **Remaining plan limits**
+shows how much of each subscription you can still use.
 **Estimated cost** applies model rates to the tokens Otto recorded. A plan
 can have capacity left even when the estimated cost is high. Your provider’s
 bill reflects your subscription and discounts.
@@ -23,8 +24,8 @@ bill reflects your subscription and discounts.
    Plan limits work independently of the usage database.
 3. Choose **7d**, **30d**, **90d** or **180d**. The range includes today.
    The root account can turn off **⋯ → Otto sessions only** to include
-   recorded activity outside Otto.
-4. Check **Updated** above the estimate. **Refresh** requests a new
+   unattributed provider activity, including CLI runs outside Otto.
+4. Check **Updated** beside the token count. **Refresh** requests a new
    summary and remaining limits. **⋯ → Refresh every minute** controls
    automatic summary updates while the page is visible.
 
@@ -52,11 +53,14 @@ has passed, wait for a new reading before relying on the percentage.
 **Find what changed**
 
 - Expand **Token breakdown** for input, output, cache reads and cache
-  writes. Switch the daily chart between cost and tokens. Select a day
-  to read its totals on a phone or desktop.
+  writes. Select **Peak** to inspect the busiest day, or use the arrows
+  to move one day at a time. Select **Est. cost** for API price estimates.
 - In **Where it went**, choose **Provider**, **Model**, **Feature** or
   **Session**. Filter models by provider. Session rows show the login when
-  known. Open a linked session to inspect the work behind a spike.
+  known. Select a feature to see its sessions. Search by name or date
+  (for example, `2026-12-03`). **Show more history** loads up to 1,000
+  sessions ranked by token count. Rows marked **History** have activity
+  dates but no conversation to reopen.
 - The root account can select **Work item** and group tagged usage by
   origin, repository, branch, pull request, story, workflow, channel or
   code review. Rows without that tag are absent. Copy a row as JSON or
@@ -108,6 +112,10 @@ has passed, wait for a new reading before relying on the percentage.
   (1–3,650 days), sample interval (5–3,600 seconds), or ClickHouse binary.
   Daily totals are kept for at least 180 days. Shortening retention takes
   effect as ClickHouse merges data.
+- **Keep titles in Usage after deleting sessions** is on by default.
+  A title can contain part of the first message. Turn this off to hide
+  previously saved titles and stop saving titles on deletion. Usage keeps
+  timestamps and counts without retaining the transcript.
 
 ## Keyboard shortcuts
 

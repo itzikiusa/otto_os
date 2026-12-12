@@ -1,5 +1,5 @@
 <script lang="ts">
-  import Icon from '../../lib/components/Icon.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { fireLabel } from './firePreview';
 
@@ -12,6 +12,9 @@
     fWeekday: number;
     fTimezone: string;
     intervalError: string;
+    missingTime: boolean;
+    enabled: boolean;
+    onretry: () => void;
     fieldError: { id: string; message: string } | null;
     cronFieldCount: number;
     tzOk: boolean;
@@ -21,7 +24,7 @@
   let {
     fCadence = $bindable(), fEveryMin = $bindable(), fRunAt = $bindable(),
     fCronExpr = $bindable(), fAt = $bindable(), fWeekday = $bindable(), fTimezone = $bindable(),
-    intervalError, fieldError, cronFieldCount, tzOk, onIntervalInput, shownPreview,
+    missingTime, onretry, enabled, intervalError, fieldError, cronFieldCount, tzOk, onIntervalInput, shownPreview,
   }: Props = $props();
 
   /** Known IANA zones for the timezone field's suggestions (empty on engines
@@ -76,7 +79,11 @@
   {:else}
     <label class="field">
       <span>At (24h, in the timezone)</span>
-      <input class="input" type="time" bind:value={fAt} />
+      <input id="sched-at" class="input" type="time" bind:value={fAt} aria-invalid={missingTime}
+        aria-describedby={missingTime ? 'sched-at-err' : undefined} />
+      {#if missingTime}
+        <small id="sched-at-err" class="field-hint bad" use:announceShown={{ text: 'Choose a time for this schedule.', assertive: true }}>Choose a time for this schedule.</small>
+      {/if}
     </label>
     {#if fCadence === 'weekly'}
       <label class="field">
@@ -102,11 +109,11 @@
   {/if}
 </div>
 {#if shownPreview}
-  <div class="fire-preview" class:bad={!!shownPreview.error} data-testid="sched-next-fires">
+  <div class="fire-preview" data-testid="sched-next-fires">
     {#if shownPreview.error}
-      <Icon name="warning" size={12} /> {shownPreview.error}
+      <LoadState what="the next runs" errorTitle="Couldn’t preview the next runs" variant="compact" error={shownPreview.error} empty {onretry} />
     {:else if shownPreview.times.length}
-      <span class="fp-h">Next fires ({shownPreview.tz}):</span>
+      <span class="fp-h">{enabled ? 'Next fires' : 'If enabled'} ({shownPreview.tz})</span>
       <ul>
         {#each shownPreview.times.slice(0, 3) as at (at)}<li>{fireLabel(at, shownPreview.tz)}</li>{/each}
       </ul>
@@ -126,7 +133,6 @@
   .field .field-hint { color: var(--text-dim); font-size: var(--fs-xs); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .field .field-hint.bad { color: var(--danger); }
   .fire-preview { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; font-size: var(--fs-xs); color: var(--text-dim); }
-  .fire-preview.bad { color: var(--danger); align-items: center; }
   .fire-preview .fp-h { font-weight: 600; }
   .fire-preview ul { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 0; list-style: none; }
   .fire-preview li { font-variant-numeric: tabular-nums; }

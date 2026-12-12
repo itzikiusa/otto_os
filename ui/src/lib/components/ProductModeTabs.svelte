@@ -106,8 +106,8 @@
   @media (max-width: 640px) {
     .m-view-toggle > button {
       min-height: var(--hit-min);
-      font-size: var(--fs-m);
-      padding: 0 12px;
+      font-size: clamp(var(--fs-s), 3.3vw, var(--fs-m));
+      padding: 0 clamp(4px, calc(10vw - 28px), 12px);
     }
   }
 </style>

@@ -93,3 +93,15 @@ test('Terminal.svelte: both engines decode through termProtocol, not a private c
   assert.doesNotMatch(src, /binarySnapHeaders/, 'the header handshake lives in termProtocol');
   assert.equal((src.match(/applySnapshot\(snapTarget, /g) ?? []).length, 2, 'one snapshot rule for both');
 });
+
+test('both snapshot encodings bind the captured grid to the bytes', () => {
+  const sock = {};
+  const grid = { cols: 60, rows: 15, grid_revision: 9 };
+  const header = { type: 'scrollback', epoch: 5, ...grid };
+  const json = decodeTermFrame(text({ ...header, data: 'YQ==' }), sock);
+  assert.deepEqual({ ...json.grid }, grid);
+  decodeTermFrame(text({ ...header, binary: true, len: 1 }), sock);
+  const raw = decodeTermFrame(bin(97), sock);
+  assert.deepEqual({ ...raw.grid }, grid);
+  assert.deepEqual([...raw.bytes], [...json.bytes]);
+});

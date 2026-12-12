@@ -51,7 +51,7 @@
   const effort = $derived(normalizeEffort(draft.effort ?? (armed ? null : session?.effort)));
   const label = $derived.by(() => {
     const name = chosen ? formatModelLabel(shown, chosen, auth.meta) : harnessLabel(shown);
-    return [name, effort && formatEffortShort(effort), account].filter(Boolean).join(' · ');
+    return [name, effort ? formatEffortShort(effort) : levels?.length ? 'Default effort' : '', account].filter(Boolean).join(' · ');
   });
   // The context meter waits for the thread's first paint (whenIdle).
   let meterIdle = $state(false);

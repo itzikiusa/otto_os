@@ -138,6 +138,8 @@ export function computeBudgetForecast(
   opts: {
     windowDays: number;
     summaryDays?: number;
+    /** Local day at the end of the measured budget window. */
+    asOf?: string;
     summaryWorkspaceId?: string | null;
     daily?: readonly DailySpendPoint[];
     dailyModels?: readonly ModelDailySpendPoint[];
@@ -151,9 +153,24 @@ export function computeBudgetForecast(
   let scopedDaily: readonly DailySpendPoint[] | null = null;
 
   if (row.scope === 'provider' && opts.dailyModels?.length) {
-    const filtered = opts.dailyModels
+    let filtered = opts.dailyModels
       .filter((m) => m.provider === row.key)
       .map((m) => ({ day: m.day, cost_usd: m.cost_usd }));
+    // No events on a covered date means zero spend. Include those dates so a
+    // quiet week and rolling expiry both end today, even for an idle provider.
+    const end = opts.asOf ? parseUtcDay(opts.asOf) : null;
+    if (end !== null) {
+      const start = end - (windowDays - 1) * DAY_MS;
+      filtered = filtered.filter(point => {
+        const day = parseUtcDay(point.day);
+        return day !== null && day >= start && day <= end;
+      });
+      // The expiry projection already fills missing dates. Only the pace
+      // calculation needs explicit zeros, at most one week.
+      for (let day = Math.max(start, end - 6 * DAY_MS); day <= end; day += DAY_MS) {
+        filtered.push({ day: formatUtcDay(day), cost_usd: 0 });
+      }
+    }
     const recent = recentDailyPace(filtered, 7, windowDays);
     if (recent) {
       dailyPaceUsd = recent.paceUsd;

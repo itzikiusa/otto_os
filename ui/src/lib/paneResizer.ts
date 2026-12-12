@@ -60,6 +60,8 @@ export interface PaneResizerOptions {
   /** The page's pointer drag, attached as `mousedown` (double-click then
    *  runs `onReset`). Leave it out when the page wires its own pointer events. */
   onDragStart?: (e: MouseEvent) => void;
+  /** Captured pointer drag for touch, pen and mouse. Return its cancellation. */
+  onPointerStart?: (e: PointerEvent) => () => void;
 }
 
 export function paneResizer(node: HTMLElement, initial: PaneResizerOptions) {
@@ -99,13 +101,20 @@ export function paneResizer(node: HTMLElement, initial: PaneResizerOptions) {
     o.onChange(Math.max(o.min, Math.min(o.max, o.value + delta)));
   }
 
+  let cancel: (() => void) | undefined;
+  const onPointerDown = (e: PointerEvent): void => {
+    if (!o.onPointerStart || !e.isPrimary || e.button !== 0) return;
+    cancel?.();
+    cancel = o.onPointerStart(e);
+  };
   const onMouseDown = (e: MouseEvent): void => o.onDragStart?.(e);
   const onDblClick = (): void => {
-    if (o.onDragStart) o.onReset?.();
+    if (o.onDragStart || o.onPointerStart) o.onReset?.();
   };
 
   sync();
   node.addEventListener('keydown', onKeyDown);
+  node.addEventListener('pointerdown', onPointerDown);
   node.addEventListener('mousedown', onMouseDown);
   node.addEventListener('dblclick', onDblClick);
   return {
@@ -115,6 +124,8 @@ export function paneResizer(node: HTMLElement, initial: PaneResizerOptions) {
     },
     destroy() {
       node.removeEventListener('keydown', onKeyDown);
+      cancel?.();
+      node.removeEventListener('pointerdown', onPointerDown);
       node.removeEventListener('mousedown', onMouseDown);
       node.removeEventListener('dblclick', onDblClick);
     },

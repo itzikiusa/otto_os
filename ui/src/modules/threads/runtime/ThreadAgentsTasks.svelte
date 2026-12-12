@@ -3,30 +3,24 @@
   // and timers (agentTasks.ts; subagents are not listed here) — running
   // first with live step/log preview and elapsed time, finished folded below.
   // Clicking any row drills down to inspect its prompt/command, live tool steps,
-  // streaming stdout/stderr logs, final output, or open its child thread.
+  // streaming stdout/stderr logs and final output.
   import { backgroundTasks } from './backgroundTasks';
   import { tick, untrack } from 'svelte';
   import { copyWithToast } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
   import type { IconName } from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
-  import { scrollBehavior } from '../../../lib/motion';
-  import { sessionProviderSlug } from '../../../lib/providers';
   import { now } from '../../../lib/stores/now.svelte';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import { threads } from '../threadsStore.svelte';
-  import { agentTasks, taskElapsed, type AgentTask, type LinkedChildThreadSummary } from './agentTasks';
-  import { swarmMemberOf } from './swarmTasks';
+  import { agentTasks, taskElapsed, type AgentTask } from './agentTasks';
   import { isSubagentTask } from './liveStatus';
-  import RuntimeSwarmWork from './RuntimeSwarmWork.svelte';
   import RuntimeTaskOutput from './RuntimeTaskOutput.svelte';
   import RuntimeTaskStop from './RuntimeTaskStop.svelte';
   import RuntimeWorkRow from './RuntimeWorkRow.svelte';
-  import { linkedChildren } from './council';
   import { runtimeThreads } from './runtimeThreads.svelte';
   import { runtimeViews } from './runtimeView.svelte';
-  import { subagentChildren, workLabel } from './timeline';
-  import { turnOutcome } from './childThreads';
+  import { subagentChildren } from './timeline';
 
   let { sessionId }: { sessionId: string } = $props();
 
@@ -34,38 +28,13 @@
   const FINISHED_SHOWN = 8;
   let showAllFinished = $state(false);
   const p = $derived(runtimeViews.projections[sessionId] ?? null);
-  const childThreads = $derived.by((): LinkedChildThreadSummary[] => {
-    const out: LinkedChildThreadSummary[] = [];
-    for (const s of linkedChildren(Object.values(runtimeThreads.byId), sessionId)) {
-      const cp = runtimeViews.projections[s.id];
-      const lastItem = cp?.items.findLast((it) => it.type !== 'user_message');
-      const stepSummary = lastItem
-        ? lastItem.type === 'assistant_message'
-          ? (lastItem.text.trim().split('\n')[0]?.slice(0, 120) ?? null)
-          : workLabel(lastItem)
-        : null;
-      out.push({
-        id: s.id,
-        title: s.title,
-        provider: sessionProviderSlug(s),
-        model: s.model ?? null,
-        status: s.status === 'idle' && backgroundTasks(cp, s).length ? 'working' : s.status,
-        createdAt: s.created_at,
-        updatedAt: s.last_active_at,
-        stepSummary,
-        lastTurnStatus: turnOutcome(s, cp),
-      });
-    }
-    return out;
-  });
-
   /** Commands and timers only: subagents — threads, the provider's own,
    *  swarm members — are in the timeline's row and the details' Subagents. */
   const tasks = $derived.by(() => {
     const all = agentTasks(
       p?.items ?? [],
       backgroundTasks(p, runtimeThreads.get(sessionId)),
-      { output: p?.output ?? {}, childThreads },
+      { output: p?.output ?? {} },
     );
     return { running: all.running.filter((t) => !isSubagentTask(t)), finished: all.finished.filter((t) => !isSubagentTask(t)) };
   });
@@ -87,10 +56,9 @@
     expandedIds = { ...expandedIds, [id]: !expandedIds[id] };
   }
 
-  // Hydrate omitted TurnItem details and keep expanded child thread projections live.
+  // Hydrate omitted command details only when a row is expanded.
   $effect(() => {
     const allRows = [...tasks.running, ...tasks.finished];
-    const releases: Array<() => void> = [];
     for (let i = 0; i < allRows.length; i++) {
       const r = allRows[i];
       if (!expandedIds[r.id]) continue;
@@ -103,23 +71,8 @@
           void runtimeViews.ensureItemDetail(sessionId, r.itemId, { force: true });
         }
       }
-      if (r.childSessionId) {
-        releases.push(runtimeViews.open(r.childSessionId));
-      }
     }
-    return () => {
-      for (let i = 0; i < releases.length; i++) releases[i]();
-    };
   });
-
-  function scrollToTimelineCard(itemId: string): void {
-    if (typeof document === 'undefined') return;
-    const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(itemId) : itemId;
-    const target =
-      document.querySelector<HTMLElement>(`[data-testid="runtime-subagent-${esc}"]`) ??
-      document.querySelector<HTMLElement>(`[data-item-id="${esc}"]`);
-    target?.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
-  }
 
   let el = $state<HTMLElement | null>(null);
   const revealed = untrack(() => threads.agentsTasksReveal);
@@ -133,7 +86,6 @@
 
   const STATUS: Record<AgentTask['status'], { icon: IconName; label: string }> = {
     queued: { icon: 'clock', label: 'Queued' },
-    // A subagent that runs says Working (the one subagent vocabulary); a command or timer, Running.
     running: { icon: 'dot', label: 'Running' },
     'needs-you': { icon: 'bell', label: 'Needs you' },
     done: { icon: 'check', label: 'Done' },
@@ -142,7 +94,6 @@
   };
 
   function kindIcon(kind: string): IconName {
-    if (kind === 'agent') return 'assistant';
     if (kind === 'timer') return 'clock';
     return 'terminal';
   }
@@ -152,16 +103,11 @@
   {@const e = taskElapsed(t, nowMs)}
   {@const open = Boolean(expandedIds[t.id])}
   {@const subLine = [t.sublabel, t.stepSummary].filter(Boolean).join(' · ')}
-  {@const activity = t.itemId
-    ? (childrenMap.get(t.itemId) ?? [])
-    : t.childSessionId
-      ? (runtimeViews.projections[t.childSessionId]?.items.filter((it) => it.type !== 'user_message').slice(-10) ?? [])
-      : []}
+  {@const activity = open && t.itemId ? (childrenMap.get(t.itemId) ?? []) : []}
   {@const liveOut = (t.itemId ? p?.output?.[t.itemId] : null) || t.output}
   {@const detailKey = t.itemId ? `${sessionId}:${t.itemId}` : ''}
   {@const detailLoading = Boolean(detailKey && runtimeViews.loadingItem[detailKey])}
   {@const detailError = detailKey ? (runtimeViews.itemError[detailKey] ?? null) : null}
-  {@const swarmMember = swarmMemberOf(t, p?.items ?? [])}
   <li
     class="tat-item"
     class:failed={t.status === 'failed'}
@@ -187,7 +133,7 @@
         <Icon name={kindIcon(t.kind)} size={12} />
         <span class="ellipsis" dir="auto" title={t.label}>{t.label}</span>
         <span class="tat-meta">
-          {t.kind === 'agent' && t.status === 'running' ? 'Working' : STATUS[t.status].label}{e ? ` · ${e}` : ''}
+          {STATUS[t.status].label}{e ? ` · ${e}` : ''}
         </span>
         <span class="tat-chev" aria-hidden="true">
           <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
@@ -202,46 +148,8 @@
     </div>
     <RuntimeTaskStop part="note" {sessionId} task={t} />
 
-    {#if open && swarmMember && !t.itemId}
+    {#if open}
       <div class="tat-detail" data-testid="agents-tasks-detail">
-        <RuntimeSwarmWork {sessionId} member={swarmMember} live={t.status === 'running'} />
-      </div>
-    {:else if open}
-      <div class="tat-detail" data-testid="agents-tasks-detail">
-        {#if t.childSessionId || t.itemId}
-          <div class="tat-actions">
-            {#if t.childSessionId}
-              {@const cid = t.childSessionId}
-              <button
-                type="button"
-                class="tat-act-btn"
-                onclick={() => threads.openBeside(cid)}
-              >
-                <Icon name="split" size={12} />
-                Open beside
-              </button>
-              <button
-                type="button"
-                class="tat-act-btn"
-                onclick={() => threads.selectThread(cid)}
-              >
-                <Icon name="arrow" size={12} />
-                Open thread
-              </button>
-            {:else if t.itemId && t.kind === 'agent'}
-              {@const iid = t.itemId}
-              <button
-                type="button"
-                class="tat-act-btn"
-                onclick={() => scrollToTimelineCard(iid)}
-              >
-                <Icon name="arrow" size={12} />
-                Show in chat
-              </button>
-            {/if}
-          </div>
-        {/if}
-
         {#if detailLoading || detailError}
           <LoadState
             variant="compact"
@@ -267,9 +175,9 @@
                 <div class="tat-md" dir="auto"><Markdown md={a.text} /></div>
               {:else}
                 <RuntimeWorkRow
-                  sessionId={t.childSessionId ?? sessionId}
+                  {sessionId}
                   item={a}
-                  output={(t.childSessionId ? runtimeViews.projections[t.childSessionId]?.output : p?.output)?.[a.id]}
+                  output={p?.output?.[a.id]}
                 />
               {/if}
             {/each}
@@ -286,17 +194,13 @@
           <pre class="tat-log is-error" dir="auto">{t.error}</pre>
         {:else if liveOut}
           <div class="tat-sec-row">
-            <p class="tat-sec-label">{t.kind === 'agent' ? 'Result' : 'Output'}</p>
+            <p class="tat-sec-label">Output</p>
             <button type="button" class="icon-btn tat-copy" aria-label="Copy task logs" title="Copy logs" onclick={() => void copyWithToast(liveOut, 'Copied logs')}>
               <Icon name="copy" size={12} />
             </button>
           </div>
-          {#if t.kind === 'agent'}
-            <div class="tat-md" dir="auto"><Markdown md={liveOut} /></div>
-          {:else}
-            <pre class="tat-log" dir="ltr">{liveOut}</pre>
-          {/if}
-        {:else if activity.length === 0 && !t.prompt && !t.taskId && !swarmMember}
+          <pre class="tat-log" dir="ltr">{liveOut}</pre>
+        {:else if activity.length === 0 && !t.prompt && !t.taskId}
           <p class="tat-empty-note">
             {t.kind === 'timer'
               ? 'Scheduled timer — resumes thread automatically when due.'
@@ -307,12 +211,9 @@
         {/if}
 
         <!-- The launch call's output is only "running in background with ID …":
-             the command's own output, and a swarm card's board, come from disk. -->
+             the command's own output comes from disk. -->
         {#if t.taskId && runtimeThreads.get(sessionId)?.provider === 'claude'}
           <RuntimeTaskOutput {sessionId} taskId={t.taskId} live={t.status === 'running'} />
-        {/if}
-        {#if swarmMember}
-          <RuntimeSwarmWork {sessionId} member={swarmMember} live={t.status === 'running'} />
         {/if}
       </div>
     {/if}
@@ -479,32 +380,6 @@
     margin-inline-start: 14px;
     border-inline-start: 2px solid var(--border);
     min-inline-size: 0;
-  }
-  .tat-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .tat-act-btn {
-    appearance: none;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text);
-    font-size: var(--fs-xs);
-    padding-block: 2px;
-    padding-inline: 8px;
-    border-radius: var(--radius-s);
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    cursor: pointer;
-  }
-  .tat-act-btn:hover {
-    background: var(--hover);
-  }
-  .tat-act-btn:focus-visible {
-    outline: 2px solid var(--accent-text);
-    outline-offset: 1px;
   }
   .tat-sec-row {
     display: flex;

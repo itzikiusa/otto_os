@@ -271,3 +271,14 @@ test('preview parsers: kinds, CSV/TSV, JSON, HTML documents', () => {
   assert.match(htmlDoc('<p>x</p>'), /^<!doctype html>.*<body><p>x<\/p><\/body><\/html>$/s);
   assert.equal(htmlDoc('<html><body>y</body></html>'), '<html><body>y</body></html>');
 });
+
+test('quoted user paths preserve the root and anchor without rendering other Markdown or HTML', () => {
+  const path = '`/Users/dev/repo/src/main.ts:42`';
+  const html = chat.renderQuotedPaths('<img src=x> **literal** ' + path);
+  assert.match(html, /&lt;img src=x&gt; \*\*literal\*\*/);
+  assert.ok(html.includes('data-path="/Users/dev/repo/src/main.ts"'));
+  assert.ok(html.includes('data-anchor="42"'));
+  assert.ok(html.includes('data-auto="1"'));
+  assert.ok(html.includes(path));
+  assert.equal(chat.renderQuotedPaths('``' + path + '``'), '``' + path + '``');
+});

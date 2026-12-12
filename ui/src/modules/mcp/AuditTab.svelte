@@ -31,18 +31,24 @@
   interface Props {
     servers: McpServerDetail[];
     refreshKey?: number;
+    initialServer?: string;
+    initialTool?: string;
+    initialRule?: string;
+    initialRuleName?: string;
+    onback?: () => void;
   }
-  let { servers, refreshKey = 0 }: Props = $props();
+  let { servers, refreshKey = 0, initialServer = '', initialTool = '', initialRule = '', initialRuleName = '', onback }: Props = $props();
 
   let rows = $state<McpCallLogRow[]>([]);
   let loading = $state(false);
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);
-  let fServer = $state('');
-  let fTool = $state('');
+  let fServer = $state(untrack(() => initialServer));
+  let fTool = $state(untrack(() => initialTool));
+  let fRule = $state(untrack(() => initialRule));
   let fDecision = $state('');
   let view = $state<'log' | 'stats'>('log');
-  let filtersOpen = $state(false);
+  let filtersOpen = $state(untrack(() => !!(initialServer || initialTool || initialRule)));
 
   /** Rows per request. The server pages the ledger BEFORE its per-row
    *  visibility check, so `offset` counts ledger rows, not shown ones. */
@@ -62,7 +68,7 @@
 
   /** The filters of the rows on screen: Load more pages THEM, never a tool
    *  name typed into the box but not yet applied. */
-  let applied = { server: '', tool: '', decision: '' };
+  let applied = { server: '', tool: '', decision: '', rule: '' };
   /** Rows on screen come from a filtered query: an empty result then means
    *  "nothing matches", not "no calls yet" (the filter bar may be collapsed). */
   let filtered = $state(false);
@@ -73,6 +79,7 @@
     const effectReloads = !!(fServer || fDecision);
     fServer = '';
     fTool = '';
+    fRule = '';
     fDecision = '';
     if (!effectReloads) void load();
   }
@@ -80,6 +87,7 @@
   function query(offset: number) {
     return {
       server_id: applied.server || undefined,
+      rule_id: applied.rule || undefined,
       tool: applied.tool || undefined,
       decision: applied.decision || undefined,
       limit: PAGE,
@@ -89,8 +97,8 @@
 
   async function load(): Promise<void> {
     const gen = ++generation;
-    applied = { server: fServer, tool: fTool.trim(), decision: fDecision };
-    filtered = !!(applied.server || applied.tool || applied.decision);
+    applied = { server: fServer, tool: fTool.trim(), decision: fDecision, rule: fRule };
+    filtered = !!(applied.server || applied.tool || applied.decision || applied.rule);
     loading = true;
     moreError = null;
     if (typeof windowStart !== 'undefined') windowStart = 0;
@@ -180,6 +188,7 @@
     {view === 'log' && !loading && !loadError ? (rows.length > MAX_RENDERED_ROWS ? windowRange : rowCount) : ''}
   </span>
   <div class="head">
+    {#if onback}<button type="button" class="btn small" onclick={onback}><Icon name="chevronLeft" size={12} />{initialServer ? 'Back to servers' : 'Back to tools'}</button>{/if}
     <h2>Audit</h2>
     {#if view === 'log'}
       {#if !loading && !loadError}<Badge><span class="count num">{rowCount}</span></Badge>{/if}
@@ -216,10 +225,16 @@
   </div>
 
   {#if view === 'stats'}
+    {#if filtered}<p class="more-note">By tool includes all visible calls. Return to Log to see the filtered results.</p>{/if}
     <StatsTab {refreshKey} />
   {:else}
     {#if filtersOpen}
       <div class="filter-fields">
+        {#if fRule}
+          <button type="button" class="btn small rule-filter" aria-label="Remove rule filter {initialRuleName || fRule}" title={fRule} onclick={() => { fRule = ''; void load(); }}>
+            Rule · {initialRuleName || fRule}<Icon name="x" size={12} />
+          </button>
+        {/if}
         <select class="input filter-field" aria-label="Server" bind:value={fServer}>
           <option value="">All servers</option>
           {#each servers as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
@@ -246,7 +261,7 @@
     <LoadState what="the audit log" {loading} error={loadError} empty={rows.length === 0} onretry={() => void load()}>
       {#snippet emptyView()}
         {#if filtered}
-          <EmptyState icon="note" title="No calls match these filters" body="Change the server, tool or decision filter, or clear them to see every call." actionLabel="Clear filters" actionKind="secondary" onaction={clearFilters} />
+          <EmptyState icon="note" title="No calls match these filters" body="Change a filter or clear them all to see every visible call." actionLabel="Clear filters" actionKind="secondary" onaction={clearFilters} />
         {:else}
           <EmptyState icon="note" title="No calls yet" body="Calls made by external MCP clients and by sessions through the gateway appear here." />
         {/if}
@@ -311,6 +326,7 @@
 </div>
 
 <style>
+  .rule-filter { max-inline-size: 100%; white-space: normal; overflow-wrap: anywhere; }
   .audit {
     display: flex;
     flex-direction: column;
@@ -346,6 +362,10 @@
   }
   .filter-field {
     max-inline-size: 100%;
+  }
+  input.filter-field { flex: 1 1 min(30ch, 100%); }
+  @media (max-width: 640px) {
+    input.filter-field { flex-basis: 100%; }
   }
   .window-range,
   .more-note {

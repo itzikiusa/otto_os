@@ -122,6 +122,7 @@ test('PAT mint keeps the uncopied secret through repeated submit and clipboard f
   const posts: any[] = [], revoked: string[] = [], copied: string[] = [];
   const c = componentFunctions(new URL('../src/modules/settings/PersonalAccessTokens.svelte', import.meta.url),
     ['mint', 'copySecret', 'dismissSecret', 'revoke'], {
+      auth: { me: { id: 'owner', username: 'alice' } }, permission: 'Editor',
       minting: false, freshSecret: null, freshInfo: null, newLabel: 'A', tokens: [], revoking: new Set(),
       api: { post: async (_path: string, body: any) => { posts.push(body); return { token: `secret-${posts.length}`, info: { id: `id-${posts.length}`, label: body.label } }; }, del: async (path: string) => revoked.push(path) },
       copyTextOrThrow: async (text: string) => { copied.push(text); throw new Error('clipboard denied'); },
@@ -130,7 +131,15 @@ test('PAT mint keeps the uncopied secret through repeated submit and clipboard f
   await c.mint(); c.newLabel = 'B'; await c.mint(); await c.mint();
   assert.equal(posts.length, 1); assert.equal(c.freshSecret, 'secret-1');
   await c.copySecret(); assert.deepEqual(copied, ['secret-1']); assert.equal(c.freshSecret, 'secret-1');
-  c.dismissSecret(); await c.mint(); assert.equal(posts.length, 2); assert.equal(c.freshSecret, 'secret-2');
+  c.dismissSecret();
+  const pending = deferred<boolean>();
+  c.confirmer.ask = () => pending.promise;
+  const changedAccount = c.mint();
+  c.auth.me = { id: 'other', username: 'bob' };
+  pending.resolve(true); await changedAccount;
+  assert.equal(posts.length, 1, 'the previous review cannot mint a token for a different user');
+  c.confirmer.ask = async () => true;
+  await c.mint(); assert.equal(posts.length, 2); assert.equal(c.freshSecret, 'secret-2');
   await c.revoke({ id: 'id-1', label: 'A' }); assert.deepEqual(revoked, ['/auth/tokens/id-1']); assert.equal(c.freshSecret, 'secret-2');
 });
 

@@ -108,6 +108,32 @@ const base = new Set([...entry, ...shell]);
 /** @type {Record<string, number>} */
 const measured = { entry: sum(entry), shell: sum(shell) };
 
+// Keep the source chain for actionable diagnostics. Only count the files
+// unique to each target, exactly as the budget calculation does.
+const targets = new Map([['entry', [entryKey, entry]], ['shell', ['src/shell/App.svelte', shell]]]);
+function measure(name, src, files) {
+  targets.set(name, [src, files]);
+  measured[name] = sum(files);
+}
+function explain(name) {
+  const [src, files] = targets.get(name);
+  const paths = new Map();
+  const queue = [[src]];
+  const seen = new Set();
+  for (const chain of queue) {
+    const key = chain.at(-1);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const chunk = manifest[key];
+    for (const file of [chunk.file, ...(chunk.css ?? [])]) {
+      if (files.has(file) && !paths.has(file)) paths.set(file, chain);
+    }
+    for (const imp of chunk.imports ?? []) queue.push([...chain, imp]);
+  }
+  return [...paths].sort(([a], [b]) => gz(b) - gz(a))
+    .map(([file, chain]) => `    ${gz(file)} B  ${chain.join(' → ')}  (${file})`).join('\n');
+}
+
 /** `key → manifest key` of a `{ key: () => import('./x') }` loader map in a
  *  src/shell file, read from source so a new entry is budgeted the moment it
  *  is added. A key's target is the first `import('…')` after it. */
@@ -134,7 +160,7 @@ function loaderMap(file, marker) {
 // Page targets straight from the lazy page map.
 const pages = loaderMap(PAGES, 'const LOADERS');
 for (const [key, src] of pages) {
-  if (manifest[src]) measured[`page:${key}`] = sum(minus(closure(src), base));
+  if (manifest[src]) measure(`page:${key}`, src, minus(closure(src), base));
 }
 
 // The right activity panel and its per-tab chunks (perf G1).
@@ -143,13 +169,34 @@ if (manifest[RP_KEY]) {
   const agents = pages.get('agents');
   const landing = new Set([...base, ...(agents && manifest[agents] ? closure(agents) : [])]);
   const rp = minus(closure(RP_KEY), landing);
-  measured.rightPanel = sum(rp);
+  measure('rightPanel', RP_KEY, rp);
   const withPanel = new Set([...landing, ...rp]);
   for (const [key, src] of loaderMap(RIGHT_PANEL, 'PANEL_LOADERS: Record')) {
-    if (manifest[src]) measured[`panel:${key}`] = sum(minus(closure(src), withPanel));
+    if (manifest[src]) measure(`panel:${key}`, src, minus(closure(src), withPanel));
   }
 } else {
   throw new Error(`bundle-budget: no manifest entry "${RP_KEY}" — is the right panel still a lazy chunk?`);
+}
+
+// The runtime only needs a compact list of opaque chunk indices and
+// gzip sizes. Discard source paths and the full manifest before packaging.
+if (args.has('--write-prefetch')) {
+  const bytes = [];
+  const ids = new Map();
+  const chunks = {};
+  for (const key of pages.keys()) {
+    const target = targets.get(`page:${key}`);
+    if (!target) continue;
+    const files = new Set(target[1]);
+    // Agents also starts the panel import as part of its loader.
+    if (key === 'agents') for (const f of targets.get('rightPanel')[1]) files.add(f);
+    chunks[key] = [...files].map(file => {
+      if (!ids.has(file)) ids.set(file, bytes.push(gz(file)) - 1);
+      return ids.get(file);
+    });
+  }
+  writeFileSync(join(DIST, 'idle-costs.json'), JSON.stringify({ bytes, chunks }));
+  process.exit(0);
 }
 
 // ---- lazy-only: heavy components out of named pages' static import sets ----
@@ -295,9 +342,11 @@ for (const [name, bytes] of Object.entries(measured)) {
   } else if (bytes < cap * (1 - TOLERANCE)) {
     shrunk.push(name);
   }
-  rows.push(`${name.padEnd(24)} ${kb(bytes).padStart(10)}  ${cap === undefined ? '—'.padStart(10) : kb(cap).padStart(10)}  ${status}`);
+  const remaining = cap === undefined ? '—' : Math.floor(cap * (1 + TOLERANCE)) - bytes;
+  rows.push(`${name.padEnd(24)} ${kb(bytes).padStart(10)}  ${cap === undefined ? '—'.padStart(10) : kb(cap).padStart(10)}  ${String(remaining).padStart(12)}  ${status}`);
+  if (status === 'OVER' || args.has('--explain')) rows.push(explain(name));
 }
-console.log(`${'target'.padEnd(24)} ${'gzip'.padStart(10)}  ${'budget'.padStart(10)}`);
+console.log(`${'target'.padEnd(24)} ${'gzip'.padStart(10)}  ${'budget'.padStart(10)}   headroom (B)`);
 console.log(rows.join('\n'));
 if (shrunk.length) {
   console.log(`\nbundle-budget: ${shrunk.length} target(s) shrank past the tolerance (${shrunk.join(', ')}) — ratchet with --update.`);

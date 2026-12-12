@@ -17,6 +17,9 @@
     if (ctxMenu.open) return untrack(() => backCloses(() => ctxMenu.close()));
   });
 
+  $effect(() => {
+    if (openSubIndex >= 0) return untrack(() => backCloses(() => closeSubmenu(true)));
+  });
   const PAD = 8; // viewport margin
   const GAP = 4; // trigger ↔ menu
 
@@ -352,7 +355,7 @@
     switch (e.key) {
       case 'Escape':
         swallow();
-        if (inSub) closeSubmenu(true);
+        if (openSubIndex >= 0) closeSubmenu(true);
         else ctxMenu.close();
         return;
       case 'Tab':

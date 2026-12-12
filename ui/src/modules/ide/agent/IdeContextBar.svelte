@@ -40,7 +40,7 @@
     });
   }
 
-  export function showIdeContextMenu(anchor: HTMLElement | null, onFocusComposer?: () => void): void {
+  export function ideContextItems(onFocusComposer?: () => void): MenuItem[] {
     const failedTest = ide.activeRun?.tests.find((t) => t.status === 'failed') ?? null;
     const wrap = (fn: () => void) => () => {
       fn();
@@ -106,8 +106,13 @@
         });
       }
     }
+    return menu;
+  }
+
+  export function showIdeContextMenu(anchor: HTMLElement | null, onFocusComposer?: () => void): void {
+    const menu = ideContextItems(onFocusComposer);
     ctxMenu.showAt(anchor, menu, {
-      filter: otherTabs.length > 6,
+      filter: menu.length > 10,
       filterPlaceholder: 'Filter files & context…',
     });
   }

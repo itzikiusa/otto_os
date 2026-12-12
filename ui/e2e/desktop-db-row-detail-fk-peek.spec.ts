@@ -42,4 +42,23 @@ test('Row detail peeks the customer an order references', async ({ page }, info)
   await expect(page.locator('.grid tbody tr')).toHaveCount(3);
   await peekBtn.click();
   await expect(peek).toHaveCount(0);
+
+  // The pane owns filter state and the shortcut even when the lazy field
+  // renderer has been unmounted.
+  const filter = detail.getByRole('textbox', { name: 'Find a field' });
+  await filter.fill('customer_id');
+  await expect(detail.locator('.rd-field')).toHaveCount(1);
+  await peekBtn.click();
+  await expect(peek).toContainText('email');
+  const queries = seen.length;
+  await page.getByTestId('row-detail-close').click();
+  await expect(detail).toBeHidden();
+  await page.keyboard.press('Alt+ControlOrMeta+KeyB');
+  await expect(filter).toHaveValue('customer_id');
+  await expect(peekBtn).toBeVisible();
+  await expect(detail.locator('.rd-field')).toHaveCount(1);
+  await expect(peek).toContainText('email');
+  expect(seen).toHaveLength(queries);
+  await detail.getByRole('button', { name: 'Next row' }).click();
+  await expect(peek).toHaveCount(0);
 });

@@ -20,6 +20,7 @@
   import RuntimeChildGroup from './RuntimeChildGroup.svelte';
   import { memoTurnSubagents } from './childThreads';
   import { keepIfSame } from './stableMap';
+  import RuntimeDelivery from './RuntimeDelivery.svelte';
   import RuntimeAttachments from './RuntimeAttachments.svelte';
   import RuntimeSubagentCard from './RuntimeSubagentCard.svelte';
   import RuntimeThreadCallRow from './RuntimeThreadCallRow.svelte';
@@ -378,15 +379,16 @@
         {#if review.prose}<div class="rt-bubble" dir="auto">{review.prose}</div>{/if}
         {#if ReviewBlock.component}<ReviewBlock.component label={review.label} notes={review.notes} />{/if}
       {:else if parsed.prose || (parsed.badges.length === 0 && row.item.text)}
-        <div class="rt-bubble" dir="auto">{parsed.badges.length > 0 ? parsed.prose : row.item.text}</div>
+        <div class="rt-bubble" dir="auto">{#if userCopy.includes('`')}<Markdown md={parsed.badges.length > 0 ? parsed.prose : row.item.text} literalPaths emoji={false} />{:else}{parsed.badges.length > 0 ? parsed.prose : row.item.text}{/if}</div>
       {/if}
+      {#if row.item.status !== 'completed'}<RuntimeDelivery item={row.item} {onedituser} />{/if}
       <div class="rt-msg-foot">
         {#if userCopy}
           <button type="button" class="rt-msg-act" aria-label="Copy message" title="Copy message" onclick={() => void copyWithToast(userCopy, 'message')}>
             <Icon name="copy" size={12} /><span>Copy</span>
           </button>
         {/if}
-        {#if onedituser && (row.item.text || row.item.attachments?.length)}
+        {#if onedituser && row.item.status === 'completed' && (row.item.text || row.item.attachments?.length)}
           {@const userItem = row.item}
           {@const isLatest = row.item.id === lastUserId}
           <button type="button" class="rt-msg-act" title={isLatest ? 'Put this message back in the composer — sending it starts a new message; the conversation above stays as it is' : 'Put this earlier message back in the composer'} data-testid={isLatest ? 'runtime-user-edit' : 'runtime-user-reuse'} onclick={() => onedituser?.(userItem)}>
@@ -394,12 +396,7 @@
           </button>
         {/if}
         {#if userClock && userIso}
-          <time
-            class="rt-msg-time"
-            datetime={userIso}
-            title={formatMessageTooltip(userIso)}
-            data-testid="runtime-user-time"
-          >{userClock}</time>
+          <time class="rt-msg-time" datetime={userIso} title={formatMessageTooltip(userIso)} data-testid="runtime-user-time">{userClock}</time>
         {/if}
       </div>
     </div>
@@ -785,13 +782,13 @@
     min-inline-size: 0;
     padding-block-end: var(--sp-4);
   }
-  /* Skip off-screen layout & paint on long 200-turn histories; keep the tail 4
-     rows and any streaming assistant row eagerly laid out for jitter-free follow. */
+  /* Virtualize the live tail. Measure paged windows once to avoid WebKit resize feedback. */
   :is(.rt-user, .rt-assistant, .rt-work, .rt-from) {
     content-visibility: auto;
     contain-intrinsic-size: auto 120px;
     contain: layout style;
   }
+  :global(.rt-scroll[data-paged]) :is(.rt-user, .rt-assistant, .rt-work, .rt-from),
   :is(.rt-user, .rt-assistant, .rt-work, .rt-from):nth-last-child(-n+4),
   .rt-assistant.streaming {
     content-visibility: visible;

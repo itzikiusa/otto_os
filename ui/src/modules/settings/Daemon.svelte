@@ -6,6 +6,7 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   // Daemon settings (root): network listener toggle + port, log path display.
   import { api } from '../../lib/api/client';
+  import { settingsUi } from './settingsUiState.svelte';
   import { router } from '../../lib/router.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -105,6 +106,22 @@
   const portError = $derived(enabled && !portValid ? 'Enter a whole number from 1024 to 65535.' : '');
   /** Where the installed ottod writes its daily files (ottod config.rs; a dev
    *  daemon with OTTO_DATA_DIR logs elsewhere — Settings ▸ Logs shows that). */
+  function openLogs(button: HTMLButtonElement): void {
+    const pane = button.closest('.page-body');
+    settingsUi.daemonLogOrigin = { top: pane?.scrollTop ?? 0, advanced: !!pane?.querySelector('details.advanced[open]') };
+    router.go('settings/logs');
+  }
+  function restoreLogs(button: HTMLButtonElement): void {
+    const from = settingsUi.daemonLogOrigin;
+    if (!from) return;
+    settingsUi.daemonLogOrigin = null;
+    const pane = button.closest('.page-body');
+    const details = pane?.querySelector<HTMLDetailsElement>('details.advanced');
+    if (details) details.open = from.advanced;
+    if (pane) pane.scrollTop = from.top;
+    button.focus({ preventScroll: true });
+    button.scrollIntoView({ block: 'nearest' });
+  }
   const LOG_DIR = '~/Library/Logs/Otto/';
   const formError = $derived(portError || archiveError || Object.values(machineErrors)[0] || '');
   // Latest full settings object (the PUT response). Saves send ONLY the keys
@@ -444,7 +461,7 @@
 
     <SettingsGroup title="Logs">
       <div class="log-line">
-        <span class="dim">Folder</span>
+        <span class="dim">Default folder</span>
         <span class="mono path" dir="ltr" title={LOG_DIR}>{LOG_DIR}</span>
       </div>
       <div>
@@ -452,12 +469,12 @@
           <span class="dim">Files</span>
           <span class="mono path" dir="ltr">ottod.log.YYYY-MM-DD</span>
         </div>
-        <p class="hint-line">A new file each day, named by its date; older files are kept.</p>
+        <p class="hint-line">Otto keeps a file for each day. Open the log viewer to copy the folder this daemon uses.</p>
       </div>
       <div class="log-actions">
-        <button class="btn small" onclick={() => router.go('settings/logs')}>Open log viewer</button>
-        <button class="btn small" onclick={() => void copyWithToast(LOG_DIR, 'the log folder path')}>
-          <Icon name="copy" size={12} /> Copy folder path
+        <button class="btn small" use:restoreLogs onclick={(e) => openLogs(e.currentTarget)}>Open log viewer</button>
+        <button class="btn small" onclick={() => void copyWithToast(LOG_DIR, 'the default log folder path')}>
+          <Icon name="copy" size={12} /> Copy default path
         </button>
       </div>
     </SettingsGroup>

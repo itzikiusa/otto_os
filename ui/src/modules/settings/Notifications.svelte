@@ -10,7 +10,8 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import type { NotificationSettings } from '../../lib/api/types';
+  import { ws } from '../../lib/stores/workspace.svelte';
+  import type { Integration, NotificationSettings } from '../../lib/api/types';
   import { router } from '../../lib/router.svelte';
   import SettingToggle from './SettingToggle.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
@@ -64,6 +65,27 @@
   // ---------------------------------------------------------------------------
   // Per-event channel notify toggles (all off by default, root-only).
   // ---------------------------------------------------------------------------
+
+  let destinations = $state<string | null>(null);
+  let destinationError = $state('');
+  let retry = $state(0);
+  $effect(() => {
+    const id = ws.currentId;
+    void retry;
+    destinations = null;
+    destinationError = '';
+    if (!auth.isRoot || !id) return;
+    const ctrl = new AbortController();
+    api.get<Integration[]>(`/workspaces/${encodeURIComponent(id)}/integrations`, ctrl.signal)
+      .then(rows => {
+        if (ctrl.signal.aborted) return;
+        destinations = rows.filter(row => row.workspace_id === id && row.enabled && row.has_bot_token &&
+          row.channel !== 'webhook' && row.channel_id.trim())
+          .map(row => `${row.channel === 'slack' ? 'Slack' : 'Telegram'} ${row.channel_id}`).join(' · ');
+      })
+      .catch(e => { if (!ctrl.signal.aborted) destinationError = loadErrorText(e); });
+    return () => ctrl.abort();
+  });
 
   type NotifyFlag = {
     key: string;
@@ -153,6 +175,7 @@
       <LoadState variant="compact" what="notification preferences" error={prefsError} empty onretry={() => void retryPrefs()} />
     </div>
   {/if}
+  {#if prefsReady}
   <SettingsGroup>
     <SettingToggle
       label="Native macOS notifications for important alerts"
@@ -198,17 +221,35 @@
     </div>
   </SettingsGroup>
 
+  {:else if !prefsError}
+    <LoadState what="notification preferences" loading empty rows={3} />
+  {/if}
   {#if auth.isRoot}
     <div class="section-title">Channel notifications</div>
     <p class="section-note">
-      Each one posts a one-line message to this workspace’s Slack or Telegram channel (set up in
-      <button class="link" onclick={() => router.go('settings/channels')}>Slack, Telegram &amp; webhooks</button>). All are off by default.
+      Rules apply across Otto. Events post to channels in the originating workspace. Insights reports go to every enabled workspace. Manage recipients in
+      <button class="link" onclick={() => router.go('settings/channels')}>Slack, Telegram &amp; webhooks</button>.
     </p>
+    <div class="section-note" role="status">
+      {#if !ws.currentId}
+        Select a workspace to inspect recipients.
+      {:else}
+        <strong>{ws.current?.name}</strong> ·
+        {#if destinationError}
+          <LoadState what="notification recipients" error={destinationError} variant="compact" empty onretry={() => retry++} />
+        {:else if destinations === null}
+          Checking recipients…
+        {:else}
+          {destinations || 'No enabled Slack or Telegram destination with a bot token.'}
+        {/if}
+      {/if}
+    </div>
     {#if flagsError}
       <div class="flags-error">
         <LoadState variant="compact" what="the channel notification settings" error={flagsError} empty onretry={() => void loadChannelFlags()} />
       </div>
     {/if}
+    {#if !flagsError && !Object.values(flagLoading).some(Boolean)}
     <SettingsGroup>
       {#each CHANNEL_NOTIFY_FLAGS as flag (flag.key)}
         <SettingToggle
@@ -221,6 +262,7 @@
         />
       {/each}
     </SettingsGroup>
+    {/if}
   {/if}
   </PageBody>
 </div>
@@ -240,6 +282,7 @@
     width: 96px;
   }
   .section-note {
+    overflow-wrap: anywhere;
     margin: 0 0 8px;
     max-width: var(--settings-col);
     font-size: var(--fs-s);

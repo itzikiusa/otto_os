@@ -14,6 +14,8 @@
   // soul. Library writes are root-only on the server; this page is gated to root
   // in Settings.svelte, mirroring Providers/Users/Daemon.
   import { contextApi } from '../../lib/api/context';
+  import { skillLabApi } from '../../lib/api/skillLab';
+  import { latestOnly } from '../../lib/latest';
   import type {
     LibraryContext,
     LibrarySkill,
@@ -36,6 +38,11 @@
   // ---------------------------------------------------------------------------
 
   type Tab = 'skills' | 'souls' | 'context';
+  const purpose: Record<Tab, string> = {
+    skills: 'Reusable tasks, such as code review, available to agents in new sessions.',
+    souls: 'A persona, such as a concise reviewer, sets the voice of new sessions in workspaces that select it.',
+    context: 'Shared instructions, such as build steps, give agents project guidance when sessions start.',
+  };
   const TABS: Tab[] = ['skills', 'souls', 'context'];
 
   // A library entry as shown in the list (skills carry a description).
@@ -49,6 +56,10 @@
   let phoneOpen = $state(false);
   let entries: Entry[] = $state([]);
   let defaultSoul: string | null = $state(null);
+  let defaultBusy = $state(false);
+  let defaultError = $state('');
+  const inventory = latestOnly();
+  const detail = latestOnly();
   let loading = $state(false);
   let loadError = $state('');
 
@@ -111,30 +122,33 @@
   /** Load a tab's list and open an entry: `open` if given, else the
    *  remembered/first one — never a bare "pick one" pane when items exist. */
   async function loadTab(t: Tab, open?: string): Promise<void> {
+    const request = inventory.begin();
     loading = true;
     try {
       const list = await fetchEntries(t);
-      if (tab !== t) return;
+      if (!request.current || tab !== t) return;
       entries = list;
       loadError = '';
       const pick = open && list.some((e) => e.name === open) ? open : initialSelection(`context-library.${t}`, list, (e) => e.name);
       if (pick) void openEntry(pick);
       else closeEditor();
     } catch (e) {
-      if (tab !== t) return;
+      if (!request.current || tab !== t) return;
       loadError = loadErrorText(e);
     } finally {
-      if (tab === t) loading = false;
+      if (request.current && tab === t) loading = false;
     }
   }
 
   async function loadDefaultSoul(): Promise<void> {
+    defaultBusy = true;
+    defaultError = '';
     try {
       const resp = await contextApi.getDefaultSoul();
       defaultSoul = resp.name;
-    } catch {
-      // non-fatal: leave default-soul selector empty
-    }
+    } catch (e) {
+      defaultError = loadErrorText(e);
+    } finally { defaultBusy = false; }
   }
 
   // ---------------------------------------------------------------------------
@@ -151,6 +165,8 @@
   }
 
   function closeEditor(): void {
+    detail.cancel();
+    bodyLoading = false;
     selected = null;
     isNew = false;
     editName = '';
@@ -162,14 +178,14 @@
   }
 
   async function switchTab(t: Tab): Promise<void> {
-    if (t === tab || !(await okToLeave())) return;
+    if (saving || t === tab || !(await okToLeave())) return;
     closeEditor();
     entries = [];
     tab = t;
   }
 
   async function startNew(): Promise<void> {
-    if (!(await okToLeave())) return;
+    if (saving || !(await okToLeave())) return;
     closeEditor();
     isNew = true;
     selected = '';
@@ -179,6 +195,7 @@
   }
 
   async function pickEntry(name: string): Promise<void> {
+    if (saving) return;
     phoneOpen = true;
     if (name === selected && !isNew) return;
     if (!(await okToLeave())) return;
@@ -186,6 +203,9 @@
   }
 
   async function openEntry(name: string): Promise<void> {
+    // Different tabs can have identically named entries, and a rapid
+    // A → B → A selection can resolve the first A last.
+    const request = detail.begin();
     isNew = false;
     selected = name;
     editName = name;
@@ -201,14 +221,14 @@
       if (tab === 'skills') body = (await contextApi.getSkill(name)).body;
       else if (tab === 'souls') body = (await contextApi.getSoul(name)).body;
       else body = (await contextApi.getContext(name)).body;
-      if (selected !== name) return;
+      if (!request.current) return;
       editBody = body;
       loadedBody = body;
       editorKey++;
     } catch (e) {
-      if (selected === name) bodyError = loadErrorText(e);
+      if (request.current) bodyError = loadErrorText(e);
     } finally {
-      if (selected === name) bodyLoading = false;
+      if (request.current) bodyLoading = false;
     }
   }
 
@@ -218,6 +238,9 @@
   // ---------------------------------------------------------------------------
 
   async function save(): Promise<void> {
+    if (saving || loading || bodyLoading || bodyError || selected === null) return;
+    const target = tab;
+    const body = editBody;
     const name = editName.trim();
     if (name === '') {
       nameError = `Give this ${meta.singular} a name first.`;
@@ -228,31 +251,50 @@
       return;
     }
     const previous = isNew ? null : selected;
-    if (name !== previous && entries.some((e) => e.name === name)) {
-      nameError = `A ${meta.singular} named “${name}” already exists.`;
+    // A case-only rename on the default macOS filesystem would write and
+    // then remove the very same file.
+    if (name !== previous && entries.some((e) => e.name.toLowerCase() === name.toLowerCase())) {
+      nameError = 'This name is already in use. Choose a different name.';
       return;
     }
     nameError = '';
     saving = true;
     try {
-      if (tab === 'skills') await contextApi.putSkill(name, editBody);
-      else if (tab === 'souls') await contextApi.putSoul(name, editBody);
-      else await contextApi.putContext(name, editBody);
+      // The single-document endpoint writes SKILL.md only. Renaming a
+      // package through it would retire all its supporting files.
+      if (target === 'skills' && previous && previous !== name) {
+        const files = await skillLabApi.listFiles(previous);
+        if (files.length !== 1 || files[0].path !== 'SKILL.md') {
+          nameError = 'This skill has supporting files. Keep its original name to save changes here.';
+          return;
+        }
+      }
+      if (target === 'skills') await contextApi.putSkill(name, body);
+      else if (target === 'souls') await contextApi.putSoul(name, body);
+      else await contextApi.putContext(name, body);
 
       // Rename: the name changed on an existing entry → remove the old one.
       if (previous && previous !== name) {
-        if (tab === 'skills') await contextApi.deleteSkill(previous);
-        else if (tab === 'souls') await contextApi.deleteSoul(previous);
-        else await contextApi.deleteContext(previous);
+        try {
+          if (target === 'skills') await contextApi.deleteSkill(previous);
+          else if (target === 'souls') await contextApi.deleteSoul(previous);
+          else await contextApi.deleteContext(previous);
+        } catch (e) {
+          // The new entry exists. Reopen it and show the actual result of
+          // the second operation instead of inviting a blind second write.
+          toastError(`Saved “${name}” but couldn’t remove “${previous}”`, e);
+          await loadTab(target, name);
+          return;
+        }
       }
 
       toasts.success(`${meta.singular[0].toUpperCase()}${meta.singular.slice(1)} saved`, name);
       // Mark clean before reloading so the reload doesn't ask to discard.
       loadedName = name;
-      loadedBody = editBody;
+      loadedBody = body;
       isNew = false;
       selected = name;
-      await loadTab(tab, name);
+      await loadTab(target, name);
     } catch (e) {
       toastError(`Couldn’t save the ${meta.singular}`, e);
     } finally {
@@ -265,6 +307,8 @@
   // ---------------------------------------------------------------------------
 
   async function remove(name: string): Promise<void> {
+    if (saving) return;
+    const target = tab;
     if (
       !(await confirmer.ask(
         `Delete the ${meta.singular} “${name}” from the library? Workspaces stop receiving it at their next session spawn.`,
@@ -275,16 +319,20 @@
       ))
     )
       return;
+    if (saving || target !== tab || name !== selected) return;
+    saving = true;
     try {
-      if (tab === 'skills') await contextApi.deleteSkill(name);
-      else if (tab === 'souls') await contextApi.deleteSoul(name);
+      if (target === 'skills') await contextApi.deleteSkill(name);
+      else if (target === 'souls') await contextApi.deleteSoul(name);
       else await contextApi.deleteContext(name);
       toasts.info(`Deleted ${name}`);
       if (selected === name) closeEditor();
       rememberSelection(`context-library.${tab}`, null);
-      await loadTab(tab);
+      await loadTab(target);
     } catch (e) {
       toastError(`Couldn’t delete ${name}`, e);
+    } finally {
+      saving = false;
     }
   }
 
@@ -293,14 +341,17 @@
   // ---------------------------------------------------------------------------
 
   async function setDefaultSoul(name: string): Promise<void> {
-    const prev = defaultSoul;
+    if (defaultBusy || defaultError) return;
+    defaultBusy = true;
     try {
       const resp = await contextApi.setDefaultSoul(name);
       defaultSoul = resp.name;
       toasts.success('Default soul updated', resp.name ?? 'None');
     } catch (e) {
-      defaultSoul = prev;
+      defaultError = loadErrorText(e);
       toastError('Couldn’t set the default soul', e);
+    } finally {
+      defaultBusy = false;
     }
   }
 </script>
@@ -311,11 +362,11 @@
       {#if selected !== null}
         <button
           class="btn small primary"
-          disabled={saving || bodyLoading || (!dirty && !isNew)}
+          disabled={saving || loading || bodyLoading || !!bodyError || (!dirty && !isNew)}
           title={dirty || isNew ? `Save this ${meta.singular}` : 'No unsaved changes'}
           onclick={save}
         >
-          {saving ? 'Saving…' : isNew ? `Create ${meta.singular}` : 'Save'}
+          {saving ? 'Working…' : isNew ? `Create ${meta.singular}` : 'Save'}
         </button>
       {/if}
     {/snippet}
@@ -326,6 +377,7 @@
           <button
             id={`lib-tab-${t}`}
             role="tab"
+            disabled={saving}
             aria-selected={tab === t}
             aria-controls="lib-panel"
             tabindex={tab === t ? 0 : -1}
@@ -340,7 +392,8 @@
     {/snippet}
   </PageHeader>
   <PageBody fill padded={false}>
-  <div id="lib-panel" class="lib-panel" role="tabpanel" aria-labelledby={`lib-tab-${tab}`}>
+  <p class="purpose">{purpose[tab]}</p>
+  <div id="lib-panel" class="lib-panel" role="tabpanel" aria-labelledby={`lib-tab-${tab}`} inert={saving}>
     <LoadState what={`library ${meta.label.toLowerCase()}`} {loading} error={loadError} empty={loading || !!loadError} rows={4} onretry={() => void loadTab(tab)}>
       <ListDetail module="settings" pane="context-library" name={meta.label} open={phoneOpen} onback={() => (phoneOpen = false)} empty={entries.length === 0 && !isNew} legacy={{ w: 'settings.contextLibrary.listW' }}>
         {#snippet list()}
@@ -356,21 +409,29 @@
         <div class="lib-content">
           <SectionIntro>Edits apply to new sessions, and skills can also be installed in <button type="button" class="intro-link" onclick={() => router.go('skills-eval/bundled')}>Skills Lab → Bundled</button> or edited and tested in <button type="button" class="intro-link" onclick={() => router.go('skills-eval')}>Skills Lab</button>.</SectionIntro>
           <!-- Default soul selector (souls tab only) -->
-          {#if tab === 'souls' && entries.length > 0}
+          {#if tab === 'souls' && (entries.length > 0 || defaultSoul || defaultError)}
             <div class="default-soul field">
+              {#if defaultError}
+                <LoadState what="the default soul" variant="compact" error={defaultError} empty onretry={() => void loadDefaultSoul()} />
+              {:else}
               <label for="lib-default-soul">Global default soul</label>
               <select
                 id="lib-default-soul"
                 class="input"
                 value={defaultSoul ?? ''}
+                disabled={defaultBusy}
                 onchange={(e) => setDefaultSoul(e.currentTarget.value)}
               >
-                <option value="">None</option>
+                <option value="">{defaultBusy ? 'Checking…' : 'None'}</option>
+                {#if defaultSoul && !entries.some(e => e.name === defaultSoul)}
+                  <option value={defaultSoul} disabled>{defaultSoul} (missing)</option>
+                {/if}
                 {#each entries as e (e.name)}
                   <option value={e.name}>{e.name}</option>
                 {/each}
               </select>
               <span class="hint">Used by any workspace whose soul is set to “Global default”.</span>
+              {/if}
             </div>
           {/if}
           {#if entries.length === 0 && !isNew}
@@ -405,6 +466,7 @@
                 id="lib-name"
                 class="input mono"
                 bind:value={editName}
+                disabled={saving || bodyLoading || !!bodyError}
                 spellcheck="false"
                 autocomplete="off"
                 placeholder={tab === 'skills' ? 'support-triage-router' : 'otto'}
@@ -435,7 +497,7 @@
                     root=""
                     content={editBody}
                     language="md"
-                    readOnly={false}
+                    readOnly={saving}
                     placeholder={tab === 'skills'
                       ? 'Markdown: front matter (name, description), then the instructions'
                       : `Write the ${meta.singular} in markdown`}
@@ -467,6 +529,7 @@
 </div>
 
 <style>
+  .purpose { margin: 8px 16px; color: var(--text-dim); font-size: var(--fs-s); }
   /* Section chrome: shared PageHeader bar + scrolling PageBody. */
   .settings-section {
     display: flex;

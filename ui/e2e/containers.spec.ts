@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { mockContainersApi } from './containers-mock';
 import {
   expectContentHasHeight,
@@ -15,6 +15,51 @@ import {
 //   - Responsive desktop, tablet, and phone (push nav) + light/dark parity + zero overflow
 
 test.use({ serviceWorkers: 'block' });
+
+async function checkLogAnchor(page: Page) {
+  await mockContainersApi(page, { initialOffline: false });
+  await page.route('**/containers/*/logs?*', route => route.fulfill({ json: {
+    lines: Array.from({ length: 190 }, (_, i) => ({
+      text: 'ledger line ' + i, stream: 'stderr', timestamp: new Date(1700000000000 + i * 1000).toISOString(),
+    })),
+    truncated: false,
+  } }));
+  await openPage(page, 'containers');
+  const pick = async (name: string) => {
+    const back = page.getByRole('button', { name: 'Back to Containers', exact: true });
+    if (await back.isVisible()) await back.click();
+    await page.getByTestId('container-row').filter({ hasText: name }).click();
+  };
+  await pick('payments-api');
+  const detail = page.getByTestId('container-detail');
+  const logs = detail.getByRole('tab', { name: 'Logs' });
+  const stats = detail.getByRole('tab', { name: 'Stats' });
+  await logs.click();
+  const viewport = detail.locator('.ct-logs-vlist');
+  await expect(viewport).toBeVisible();
+  await detail.getByRole('button', { name: 'stderr' }).click();
+  await detail.getByRole('button', { name: 'Enable soft wrap' }).click();
+  await detail.getByLabel('Find in logs').fill('ledger');
+  await expect.poll(() => viewport.evaluate(el => el.scrollHeight)).toBeGreaterThan(2000);
+  await expect.poll(() => viewport.evaluate(el => el.scrollTop)).toBeGreaterThan(2000);
+  await viewport.evaluate(el => { el.scrollTop = 600; });
+  await expect.poll(() => viewport.evaluate(el => el.scrollTop)).toBe(600);
+  await stats.click();
+  await detail.getByRole('button', { name: 'Pause' }).click();
+  await pick('redis-cache');
+  await stats.click();
+  await expect(detail.getByRole('button', { name: 'Pause' })).toBeEnabled();
+  await logs.click();
+  await expect(detail.getByLabel('Find in logs')).toHaveValue('');
+  await pick('payments-api');
+  await stats.click();
+  await expect(detail.getByRole('button', { name: 'Resume' })).toBeEnabled();
+  await logs.click();
+  await expect(detail.getByLabel('Find in logs')).toHaveValue('ledger');
+  await expect(detail.getByRole('button', { name: 'stderr' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(detail.getByRole('button', { name: 'Disable soft wrap' })).toBeVisible();
+  await expect.poll(() => viewport.evaluate(el => el.scrollTop)).toBe(600);
+}
 
 test.describe('Containers — desktop', () => {
   test.use({ viewport: { width: 1280, height: 800 }, isMobile: false, hasTouch: false });
@@ -44,6 +89,10 @@ test.describe('Containers — desktop', () => {
     await expect(page.getByTestId('container-detail')).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId('container-detail').getByRole('heading', { name: 'payments-api' })).toBeVisible();
     await expectNoHorizontalOverflow(page);
+  });
+
+  test('log anchor, stream, wrap and pause stay with their container', async ({ page }) => {
+    await checkLogAnchor(page);
   });
 
   test('online views cover Compose groups, masked env reveal, logs, stats, resource tabs, and Run modal', async ({
@@ -84,6 +133,30 @@ test.describe('Containers — desktop', () => {
     await detail.getByRole('tab', { name: 'Stats' }).click();
     await expect(detail.getByText('4.2%')).toBeVisible({ timeout: 10_000 });
     await expect(detail.getByText('12.5%')).toBeVisible();
+
+    await detail.getByRole('button', { name: 'Pause' }).click();
+    await expect(detail.getByText(/Sampling paused/)).toBeVisible();
+    let calls = 0;
+    page.on('request', r => { if (r.url().includes('/stats')) calls++; });
+    await detail.getByRole('tab', { name: 'Logs' }).click();
+    await expect(detail.getByLabel('Find in logs')).toHaveValue('ledger');
+    await expect(detail.getByText('Payments API listening on :3000')).toHaveCount(0);
+    await expect(detail.getByRole('button', { name: 'Stop' })).toHaveCount(0);
+    await detail.getByRole('button', { name: 'Lifecycle actions for payments-api' }).click();
+    await expect(page.getByRole('menuitem', { name: 'Stop payments-api' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await detail.getByRole('tab', { name: 'Stats' }).click();
+    await expect(detail.getByText(/Sampling paused/)).toBeVisible();
+    await expect(detail.getByText('4.2%')).toBeVisible();
+    expect(calls).toBe(0);
+    await detail.getByRole('button', { name: 'Resume' }).click();
+    await expect.poll(() => calls).toBeGreaterThan(0);
+    await page.getByRole('button', { name: 'Actions for stack payments (2 containers)' }).click();
+    await page.getByRole('menuitem', { name: 'Restart stack payments…' }).click();
+    const restart = page.getByRole('dialog', { name: 'Restart Compose stack' });
+    await expect(restart).toContainText('payments-api');
+    await expect(restart).toContainText('payments-db');
+    await restart.getByRole('button', { name: 'Cancel' }).click();
 
     // Images, Volumes, Networks tabs render cleanly without overflow.
     const sections = page.getByRole('tablist', { name: 'Containers sections' });
@@ -134,6 +207,10 @@ test.describe('Containers — desktop', () => {
 });
 
 test.describe('Containers — responsive & themes', () => {
+  test('log anchor, stream, wrap and pause stay with their container', async ({ page }) => {
+    await checkLogAnchor(page);
+  });
+
   for (const scheme of ['light', 'dark'] as const) {
     test(`renders cleanly in ${scheme} scheme with zero horizontal overflow and phone push nav`, async ({
       page,
@@ -155,6 +232,14 @@ test.describe('Containers — responsive & themes', () => {
         await rows.first().tap();
         await expect(page.getByTestId('container-detail')).toBeVisible();
         await expect(rows.first()).toBeHidden();
+        const detail = page.getByTestId('container-detail');
+        await detail.getByRole('tab', { name: 'Logs' }).tap();
+        await expect(detail.getByRole('button', { name: 'Stop', exact: true })).toHaveCount(0);
+        await expectFullyInViewport(page, detail.getByRole('button', { name: 'Follow', exact: true }));
+        await detail.getByRole('tab', { name: 'Stats' }).tap();
+        await detail.getByRole('button', { name: 'Pause', exact: true }).tap();
+        await detail.getByRole('button', { name: 'Resume', exact: true }).tap();
+        await expect(detail.getByRole('button', { name: 'Stop', exact: true })).toHaveCount(0);
         await expectNoHorizontalOverflow(page);
         await page.getByRole('button', { name: 'Back to Containers', exact: true }).tap();
         await expect(rows.first()).toBeVisible();

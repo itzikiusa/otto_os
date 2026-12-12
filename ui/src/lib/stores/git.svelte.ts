@@ -209,7 +209,7 @@ class GitStore {
     this.activeRepoId = repoId;
     this.repoUsedAt[repoId] = Date.now();
     this.persistOpenTabs();
-    readOverview(repoId).then((o) => o?.status && this.setStatus(repoId, o.status)).catch(() => {});
+    readOverview(repoId).then((o) => o?.status && this.setStatus(repoId, o.status, 0)).catch(() => {});
     this.fetchOnArrival();
     const repo = this.allRepos.find((r) => r.id === repoId);
     if (repo && this.primary?.id !== repoId) void this.selectPrimary(repo);
@@ -338,11 +338,11 @@ class GitStore {
     this.primaryStatus = this.statusById[repo.id] ?? null; // G-075: never A's status under B's name
     if (!this.repos.some((r) => r.id === repo.id)) this.repos = [...this.repos, repo];
     try {
-      const ov = recentOverview(repo.id); // an open's overview carries the status
-      const s = this.freshFetchStatus(repo.id) ?? (ov ? (await ov.catch(() => null))?.status : undefined) ?? await gitApi.status(repo.id);
-      this.setStatus(repo.id, s);
-      if (!t.current || this.primary?.id !== repo.id) return;
-      this.primaryStatus = s;
+      const ov = recentOverview(repo.id);
+      const cached = this.freshFetchStatus(repo.id) ?? (ov ? (await ov.catch(() => null))?.status : undefined);
+      // A cached overview can prefill an empty tab, never replace a newer branch.
+      const start = cached ? 0 : ++this.statusSeq;
+      this.setStatus(repo.id, cached ?? await gitApi.status(repo.id), start);
     } catch {
       if (!t.current || this.primary?.id !== repo.id) return;
       this.primaryStatus = null;
@@ -390,10 +390,8 @@ class GitStore {
     const repo = this.primary;
     if (!repo) return;
     try {
-      const s = this.freshFetchStatus(repo.id) ?? await gitApi.status(repo.id);
-      this.setStatus(repo.id, s);
-      if (this.primary?.id !== repo.id) return; // primary moved on meanwhile
-      this.primaryStatus = s;
+      const start = ++this.statusSeq;
+      this.setStatus(repo.id, this.freshFetchStatus(repo.id) ?? await gitApi.status(repo.id), start);
     } catch {
       /* keep stale status */
     }
@@ -724,9 +722,7 @@ class GitStore {
   completeMerge(repoId: Id, message?: string): Promise<MergeResult> { return api.post<MergeResult>(`/repos/${repoId}/merge/commit`, { message: message ?? null }); }
   abortMerge(repoId: Id): Promise<RepoStatusResp> { return api.post<RepoStatusResp>(`/repos/${repoId}/merge/abort`); }
 
-  // ── Commit (lifted from WipPanel so an agent-driven commit — agent UI
-  // control, lib/uiCommands/git.ts — takes the exact same path) ─────────────
-
+  // WipPanel and agent UI commands share this commit path.
   /** Commit the index. `sign` absent → the repo's `commit.gpgsign` decides.
    *  Refreshes the shared status and bumps `refsRev` so an open graph re-syncs
    *  (the branch ref moved). Throws on failure; the caller reports it. */
@@ -736,8 +732,9 @@ class GitStore {
   ): Promise<{ sha: string; status: RepoStatusResp }> {
     const body: { message: string; amend: boolean; sign?: boolean } = { message: opts.message, amend: opts.amend ?? false };
     if (opts.sign !== undefined) body.sign = opts.sign;
+    const branch = this.statusById[repoId]?.branch;
     const r = await postCommit(repoId, body);
-    wipEnded(repoId, body.message);
+    wipEnded(repoId, body.message, branch);
     const status = await gitApi.status(repoId).catch((e: unknown) => ({ ...this.statusById[repoId], status_error: String(e) }) as RepoStatusResp); // G-035: it landed
     this.setStatus(repoId, status); this.bumpRefs(repoId);
     return { sha: r.sha, status };

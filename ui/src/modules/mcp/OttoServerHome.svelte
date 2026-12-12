@@ -8,6 +8,7 @@
   import { mcpCpApi } from '../../lib/api/mcp';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { mcpCpExtraApi, type McpGatewayToolRow } from './cp-api';
@@ -19,7 +20,7 @@
   import { attachView, builtInToolsLine, gatewayView } from './sessionAttach';
   import { loadErrorText } from '../../lib/loadError';
   import type {
-    McpAutoApproveRef,
+    McpAutoApproveRule,
     McpOttoServerStatus,
     McpOttoToolInfo,
     McpSessionAttach,
@@ -28,9 +29,12 @@
   interface Props {
     wsId: string | null;
     refreshKey?: number;
+    onaudit?: (tool: string, rule: string, name: string) => void;
   }
 
-  let { wsId, refreshKey = 0 }: Props = $props();
+  let { wsId, refreshKey = 0, onaudit }: Props = $props();
+  let rulePanel = $state<AutoApprovePanel>();
+  let rules = $state.raw<McpAutoApproveRule[]>([]);
 
   let status = $state<McpOttoServerStatus | null>(null);
   let loading = $state(false);
@@ -194,6 +198,14 @@
   <div data-testid="mcp-outage"><LoadState what="the MCP control plane" variant="compact" error={loadError} empty onretry={retryAll} /></div>
 {:else}
 <div class="otto">
+  {#snippet settings()}
+  <details class="access" open={!viewport.isPhone || attachState === 'error'}>
+    <summary data-testid="mcp-access-summary">
+      Tool access
+      {#if attachState === 'ready' && status}
+        <span class="muted small">{Number(!!attach?.attached) + Number(status.enabled)} of 2 on</span>
+      {/if}
+    </summary>
   <section class="hero">
     {#if attachState === 'error'}
       <LoadState what="the session-attach setting" variant="compact" error={attachError} empty onretry={() => wsId && void loadAttach(wsId)} />
@@ -234,12 +246,16 @@
     </label>
   </section>
 
-  <AutoApprovePanel {isMcpAdmin} revision={rulesRevision + refreshKey} onchange={() => void load()} />
+  </details>
+  <AutoApprovePanel bind:this={rulePanel} {isMcpAdmin} {onaudit} onrules={(list) => (rules = list)}
+    revision={rulesRevision + refreshKey} onchange={() => void load()} />
+  {/snippet}
 
   {#if loading && !status}
     <LoadState what="Otto’s tools" loading empty rows={3} />
   {:else if status}
-    <ToolCatalog {tools} {patch} reload={afterRuleChange} disabled={saving || !isMcpAdmin} {approvalsOn} />
+    <ToolCatalog {tools} {patch} {settings} {rules} onrule={(id) => void rulePanel?.reveal(id)}
+      reload={afterRuleChange} disabled={saving || !isMcpAdmin} {approvalsOn} />
   {/if}
 
   <section class="panel" data-testid="mcp-sessions-panel">
@@ -303,7 +319,7 @@
     max-width: var(--page-readable);
     box-sizing: border-box;
   }
-  .hero,
+  .access,
   .panel {
     display: flex;
     flex-direction: column;
@@ -313,6 +329,11 @@
     background: var(--surface);
     padding: 14px;
   }
+  .access { display: block; padding: var(--sp-4) var(--sp-5); }
+  .access summary { cursor: pointer; font-weight: 600; }
+  .access summary span { margin-inline-start: var(--sp-4); font-weight: 400; }
+  .hero { display: grid; gap: var(--sp-4); margin-block-start: var(--sp-4); }
+  @media (pointer: coarse) { .access summary { line-height: 2; } }
   .switchrow {
     display: flex;
     align-items: flex-start;

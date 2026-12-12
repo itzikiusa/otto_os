@@ -27,10 +27,22 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { routeAllowed as sidebarRouteAllowed } from '../../lib/sidebar';
   import { GUIDE_GROUPS, searchSections, splitChord, timeLabel, type GuideSection } from './guide';
-  import { DEFAULT_GUIDE_ID, FILM, GUIDE_INDEX as GUIDES, guideIndexById as guideById } from './sectionsIndex';
+  import { DEFAULT_GUIDE_ID, GUIDE_INDEX as GUIDES, guideIndexById as guideById } from './sectionsIndex';
   import type TourFilm from './TourFilm.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+
+  // A missing film chunk must never prevent reading or searching the guides.
+  let FILM = $state.raw<import('./guide').FilmManifest | null | undefined>(undefined);
+  let filmError = $state<string | null>(null);
+  function loadFilmIndex() {
+    filmError = null;
+    void import('./tourManifest').then(
+      (m) => (FILM = m.FILM),
+      (e: unknown) => (filmError = e instanceof Error ? e.message : String(e)),
+    );
+  }
+  loadFilmIndex();
 
   const TourFilmLazy = lazyComponent(() => import('./TourFilm.svelte'));
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
@@ -97,8 +109,12 @@
   /** Phone: a guide is pushed over the list. A routed guide (⌘K, a link) opens
    *  pushed; Back shows the list again with that guide still marked. */
   let phoneOpen = $state(false);
+  let wasViewingGuide = false;
   $effect(() => {
-    phoneOpen = !!param;
+    // A phone goes back to the filtered list. A desktop visit to Help's
+    // landing route starts a new search, even when this page stays mounted.
+    if (wasViewingGuide && !param && !viewport.navDrawer) query = '';
+    phoneOpen = wasViewingGuide = !!param;
   });
 
   function backToList(): void {
@@ -150,7 +166,36 @@
   const openAllowed = $derived(selected?.route ? routeAllowed(selected.route) : false);
 
   // ---- search ----
-  let query = $state('');
+  // Store the reading position on this history entry only. A fresh Help visit
+  // gets a fresh search. A paragraph anchor also survives changes in width.
+  type Reading = { id: string; query: string; top: number; anchor: number; offset: number };
+  const saved: Reading | undefined = history.state?.ottoGuide;
+  const blocks = () => [...(mainEl?.querySelectorAll<HTMLElement>('.guide-body :is(h2,h3,h4,p,li,pre,table)') ?? [])];
+  function openModule(path: string) {
+    if (mainEl) {
+      const top = mainEl.getBoundingClientRect().top;
+      const items = blocks();
+      const anchor = items.findIndex(el => el.getBoundingClientRect().bottom > top);
+      const offset = anchor < 0 ? 0 : items[anchor].getBoundingClientRect().top - top;
+      const reading: Reading = { id: selectedId, query, top: mainEl.scrollTop, anchor, offset };
+      try {
+        history.replaceState({ ...history.state, ottoGuide: reading }, '');
+      } catch {
+        // A webview with unavailable history must still open the module.
+      }
+    }
+    router.go(path);
+  }
+  let query = $state(saved?.id === (router.parts[1] ?? DEFAULT_GUIDE_ID) ? saved.query : '');
+  let returned = false;
+  $effect(() => {
+    if (returned || !saved || !mainEl || !texts || (FILM === undefined && !filmError)) return;
+    returned = true;
+    if (saved.id !== selectedId) return;
+    const el = mainEl;
+    const anchor = blocks()[saved.anchor];
+    el.scrollTop = anchor ? el.scrollTop + anchor.getBoundingClientRect().top - el.getBoundingClientRect().top - saved.offset : saved.top;
+  });
   let searchEl: HTMLInputElement | undefined = $state();
   // Search the synchronous guide index immediately (titles, summaries, groups,
   // shortcuts) and seamlessly upgrade to full-text once the lazy chunk lands.
@@ -167,7 +212,7 @@
   function searchCountText(q: string, n: number, fullReady = true, err: string | null = null): string {
     if (!q.trim()) return '';
     if (!fullReady && n === 0 && !err) return 'Loading the guides…';
-    const base = n === 0 ? `No guides match “${q.trim()}”` : `${n} ${n === 1 ? 'guide' : 'guides'}`;
+    const base = n === 0 ? `No guides match “${q.trim()}”` : `${n} of ${GUIDES.length} guides`;
     if (err) return `${base} (titles and summaries only)`;
     if (!fullReady) return `${base} (loading full text…)`;
     return base;
@@ -231,22 +276,20 @@
   }
 
   const pageSubtitle = 'Guides to every part of Otto, with shortcuts and limits';
-  /** The guide the list marks: on a phone the one last opened, kept on Back. */
-  const markedId = $derived(searching ? null : selectedId);
 </script>
 
 {#snippet row(g: GuideSection, match?: { kind: string; text: string })}
   {@const meta = searching ? (match?.kind !== 'shortcut' && match?.text ? `${g.group} · ${match.text}` : g.group) : viewport.navDrawer ? g.summary : ''}
   <!-- The shared row look (.side-row), drawn here to keep the guide id on the
        row (arrow keys open as they go) and aria-current="page" (a nav). -->
-  <div class="side-row" class:two-line={!!meta} class:selected={g.id === markedId}>
+  <div class="side-row" class:two-line={!!meta} class:selected={g.id === selectedId}>
     <button
       type="button"
       class="side-row-main"
       data-side-row
       data-guide={g.id}
       data-testid="guide-row"
-      aria-current={g.id === markedId ? 'page' : undefined}
+      aria-current={g.id === selectedId ? 'page' : undefined}
       onclick={() => open(g.id)}
       onkeydown={onRailKey}
     >
@@ -274,7 +317,7 @@
           class="btn small primary"
           disabled={!openAllowed}
           title={openAllowed ? `Go to ${selected.title}` : `You don’t have access to ${selected.title}. Ask an admin for access.`}
-          onclick={() => selected?.route && router.go(selected.route)}
+          onclick={() => selected?.route && openModule(selected.route)}
           data-testid="guide-open-module"
         >
           Open {selected.title}
@@ -296,7 +339,7 @@
     <PageBody fill padded={false}>
       <ListDetail module="walkthroughs" name="Guides" open={phoneOpen} onback={backToList} legacy={{ w: 'walkthroughs.listW' }}>
         {#snippet list()}
-          <ListPane as="nav" count={GUIDES.length} testid="guides-list">
+          <ListPane as="nav" count={searching ? null : GUIDES.length} testid="guides-list">
             {#snippet searchRow()}
               <div class="rail-search" bind:this={railEl}>
                 <Icon name="search" size={13} />
@@ -318,7 +361,9 @@
               <span class="sr-only" role="status" data-testid="guide-search-count">{countText}</span>
             {/snippet}
 
-            {#if viewport.navDrawer && FILM}
+            {#if viewport.navDrawer && filmError}
+              <LoadState what="the tour film" variant="compact" empty error={filmError} onretry={loadFilmIndex} />
+            {:else if viewport.navDrawer && FILM}
               <div class="rail-film" hidden={searching || phoneOpen}>
                 {#if TourFilmLazy.component}
                   {@const Film = TourFilmLazy.component}
@@ -354,7 +399,7 @@
                 {#if texts === null && !textsError}
                   <p class="rail-pending">Showing title matches while full text loads…</p>
                 {/if}
-                <SideSection title="{hits.length} {hits.length === 1 ? 'guide' : 'guides'}" foldable={false}>
+                <SideSection title="{hits.length} of {GUIDES.length} guides" foldable={false}>
                   {#each hits as h (h.section.id)}
                     {@render row(h.section, h.match)}
                   {/each}
@@ -375,7 +420,9 @@
         <main class="main" class:phone={viewport.navDrawer} bind:this={mainEl} data-testid="guide-main">
           <div class="column">
             {#if showFilm && !(viewport.navDrawer && !phoneOpen)}
-              {#if TourFilmLazy.component}
+              {#if filmError}
+                <LoadState what="the tour film" variant="compact" empty error={filmError} onretry={loadFilmIndex} />
+              {:else if TourFilmLazy.component && FILM !== undefined}
                 {@const Film = TourFilmLazy.component}
                 <Film bind:this={film} film={FILM} {guideIds} onopenguide={(id, chId) => open(id, false, chId)} />
               {:else}
@@ -424,6 +471,8 @@
 </div>
 
 <style>
+  /* Keep the leading number with “of … guides” in a right-to-left rail. */
+  .help-page :global(h3.ssh-title) { unicode-bidi: plaintext; }
   .help-page {
     height: 100%;
     min-height: 0;
@@ -615,6 +664,13 @@
     text-align: center;
   }
 
+  @media (max-width: 1024px), (pointer: coarse) {
+    .chapter-links button {
+      min-block-size: 44px;
+      white-space: normal;
+      block-size: auto;
+    }
+  }
   @media (max-width: 1024px) {
     .main {
       padding-inline: 20px;

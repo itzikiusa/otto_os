@@ -181,7 +181,7 @@ test('API2-2: Angular .component.html connects to angular server but sends langu
         },
         '@codemirror/lint': { setDiagnostics: () => ({}) },
         '../fileUri.ts': { fileUriToPath: (u: string) => u.replace(/^file:\/\//, '') },
-        './cm-ide-drafts.ts': { markLiveLspDiagnostics: () => {} },
+        './cm-ide-drafts.ts': { markLiveLspDiagnostics: () => {}, clearLiveLspDiagnostics: () => {} },
         './cm-ide-lsp-completion.ts': {
           buildLspInitializationOptions: () => undefined,
           createIdeLspCompletionExtension: () => ({}),

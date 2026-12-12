@@ -5,7 +5,7 @@
   // unified / side by side, wrap, expand / collapse all, hide whitespace,
   // hide test files. Wraps instead of overflowing ≤1024px, where the file
   // stepper (DiffFileStepper) gets a row of its own. State lives in DiffViewer.
-  import type { Snippet } from 'svelte';
+  import { tick, type Snippet } from 'svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { plural } from '../../lib/plural';
@@ -13,6 +13,10 @@
 
   interface Props {
     lead?: Snippet;
+    reader: string | null;
+    unresolved: number;
+    onreturn: (path: string, close: boolean) => void;
+    unfilteredCount: number;
     totalFiles: number;
     /** Files matching the active search (shown only while `searching`). */
     matchCount: number;
@@ -54,7 +58,7 @@
     ontoggleai?: () => void;
   }
   let {
-    lead,
+    lead, reader, unresolved, onreturn, unfilteredCount,
     totalFiles,
     matchCount,
     searching,
@@ -90,27 +94,49 @@
   // (diff-pr.css: `scroll-margin-top`) rather than under the pinned toolbar.
   let el: HTMLDivElement | undefined = $state();
   let height = $state(0);
+  let finding = $state(false);
+  let field = $state<HTMLInputElement>();
+  const scoped = $derived(matchCount !== unfilteredCount);
+  async function toggleSearch(path: string): Promise<void> {
+    finding = !finding;
+    if (!finding) { onreturn(path, false); return; }
+    await tick();
+    field?.focus();
+  }
+  $effect(() => { if (!reader) finding = false; });
   $effect(() => {
     el?.parentElement?.style.setProperty('--pr-toolbar-h', `${height}px`);
   });
 </script>
 
 <div class="diff-toolbar pr-toolbar" bind:this={el} bind:offsetHeight={height}>
+  {#if reader}
+    {@const path = reader}
+    <div class="pr-reading">
+      <button class="btn ghost" onclick={() => onreturn(path, true)} aria-label="Return to files"><Icon name="chevronLeft" size={14} />Files</button>
+      <bdi dir="ltr" title={path}>{path.split('/').pop()}</bdi>
+      <span>{unresolved} unresolved</span>
+      <button class="icon-btn" title={finding ? 'Close search' : 'Search diff'} aria-label={finding ? 'Close search' : 'Search diff'} onclick={() => void toggleSearch(path)}>
+        <Icon name={finding ? 'x' : 'search'} size={16} />
+      </button>
+    </div>
+  {/if}
+  {#if !reader || finding}
   {#if lead}{@render lead()}{/if}
   <span class="pt-stats">
-    {#if searching}
-      <span>{matchCount} / {plural(totalFiles, 'file')}</span>
+    {#if scoped}
+      <span>{matchCount} of {plural(unfilteredCount, 'file')}</span>
     {:else}
       <span>{plural(totalFiles, 'file')}</span>
     {/if}
     <span class="pt-dot" aria-hidden="true">·</span>
-    <span class="pt-viewed">{viewedCount} / {totalFiles} viewed</span>
+    <span class="pt-viewed">{viewedCount} / {matchCount} viewed{scoped ? ' in filter' : ''}</span>
     {#if hideTests && hiddenTests > 0}
       <span class="pt-dot" aria-hidden="true">·</span>
       <span class="pt-hidden">{plural(hiddenTests, 'test file')} hidden</span>
     {/if}
-    <span class="pt-add">+{add}</span>
-    <span class="pt-del">−{del}</span>
+    <span class="pt-add" title={scoped ? 'Lines added in filter' : 'Total added lines'}>+{add}</span>
+    <span class="pt-del" title={scoped ? 'Lines removed in filter' : 'Total removed lines'}>−{del}</span>
     {#if largeNote}
       <span class="pt-note" title="The diff is too large to send at once; open a file to load its lines.">
         Large diff — some files load on demand
@@ -122,7 +148,7 @@
   </span>
   <span class="grow"></span>
   <div class="pt-search-wrap">
-      <input dir="auto"
+      <input bind:this={field} dir="auto"
         class="toolbar-search input"
         type="text"
         placeholder="Search files & diff…"
@@ -203,7 +229,8 @@
       onclick={ontoggletests}
     ><Icon name="flask" size={14} /></button>
   </div>
-  {#if viewport.navDrawer && feedKey}<DiffFileStepper {feedKey} />{/if}
+  {#if viewport.navDrawer && feedKey && !reader}<DiffFileStepper {feedKey} />{/if}
+  {/if}
 </div>
 
 <style>
@@ -223,8 +250,21 @@
     z-index: var(--z-sticky);
     background: var(--surface);
   }
+  .pr-reading {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    inline-size: 100%;
+    min-inline-size: 0;
+    flex: none;
+    font-size: var(--fs-s);
+  }
+  .pr-reading bdi { font-weight: 600; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pr-reading span { color: var(--text-dim); }
+  .pr-reading button { min-block-size: 44px; min-inline-size: 44px; flex: none; }
   .pt-stats {
     display: inline-flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
     font-size: var(--fs-xs);

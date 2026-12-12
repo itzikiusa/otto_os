@@ -64,7 +64,6 @@
   const commentedCount = $derived(
     feed ? files.reduce((n, f) => n + ((feed.commentCounts.get(f.path) ?? 0) > 0 ? 1 : 0), 0) : 0,
   );
-  const viewedCount = $derived(feed ? files.reduce((n, f) => n + (feed.viewed.has(f.path) ? 1 : 0), 0) : 0);
   const tree = $derived(buildNavTree(files));
   /** Files left by the name filter and "Hide viewed" (null = every file). The
    *  current file stays while it is open, even once ticked. */
@@ -75,6 +74,10 @@
       (!hideViewed || !feed.viewed.has(f.path) || f.path === feed.current)
       && (!q || f.path.toLowerCase().includes(q))).map((f) => f.path));
   });
+
+  const scoped = $derived(shown ? files.filter((f) => shown?.has(f.path)) : files);
+  const limited = $derived((feed?.unfilteredCount ?? files.length) !== scoped.length);
+  const viewedCount = $derived(feed ? scoped.reduce((n, f) => n + (feed.viewed.has(f.path) ? 1 : 0), 0) : 0);
 
   function open(path: string): void {
     void prFilesBridge.open(key, path);
@@ -115,19 +118,19 @@
   function setAllViewed(viewed: boolean): void {
     if (!feed) return;
     if (feed.setAllViewed) {
-      feed.setAllViewed(viewed);
+      feed.setAllViewed(viewed, scoped);
       return;
     }
-    for (const f of files) {
+    for (const f of scoped) {
       if (feed.viewed.has(f.path) !== viewed) feed.toggleViewed(f.path);
     }
   }
   function headerMenu(e: MouseEvent): void {
     if (!feed) return;
-    const allViewed = files.length > 0 && viewedCount === files.length;
+    const allViewed = scoped.length > 0 && viewedCount === scoped.length;
     ctxMenu.show(e, [
-      { label: 'Mark all viewed', icon: 'check', disabled: files.length === 0 || allViewed, action: () => setAllViewed(true) },
-      { label: 'Reset viewed', icon: 'undo', disabled: viewedCount === 0, action: () => setAllViewed(false) },
+      { label: limited ? 'Mark filtered files viewed' : 'Mark all viewed', icon: 'check', disabled: scoped.length === 0 || allViewed, action: () => setAllViewed(true) },
+      { label: limited ? 'Reset viewed in filter' : 'Reset viewed', icon: 'undo', disabled: viewedCount === 0, action: () => setAllViewed(false) },
     ]);
   }
   function fileMenu(e: MouseEvent, path: string): void {
@@ -156,8 +159,8 @@
       <span>Files</span>
     </button>
     {#if feed}
-      <span class="pfp-count" title="{viewedCount} of {plural(files.length, 'file')} viewed">{viewedCount}/{files.length} viewed</span>
-      <span class="pfp-progress" aria-hidden="true"><span style="inline-size:{files.length ? (viewedCount / files.length) * 100 : 0}%"></span></span>
+      <span class="pfp-count" title="{viewedCount} of {plural(scoped.length, 'file')} viewed">{viewedCount}/{scoped.length} {limited ? 'in filter' : 'viewed'}</span>
+      <span class="pfp-progress" aria-hidden="true"><span style="inline-size:{scoped.length ? (viewedCount / scoped.length) * 100 : 0}%"></span></span>
       <span class="grow"></span>
       <button class="pfp-icon" aria-label="Mark viewed and go to the next unviewed file" title="Mark viewed · next unviewed file"
         disabled={!nextUnviewed} onclick={viewedAndNext}>
@@ -176,7 +179,7 @@
         title={hideViewed ? 'Show viewed files' : 'Hide viewed files'} onclick={toggleHideViewed}>
         <Icon name={hideViewed ? 'eyeOff' : 'eye'} size={13} />
       </button>
-      <button type="button" class="pfp-icon" aria-haspopup="menu" aria-label="Files actions" title="Mark all viewed / Reset viewed" onclick={headerMenu}>
+      <button type="button" class="pfp-icon" aria-haspopup="menu" aria-label="Files actions" title={limited ? 'Mark or reset filtered files' : 'Mark all viewed / Reset viewed'} onclick={headerMenu}>
         <Icon name="more" size={13} />
       </button>
     {/if}

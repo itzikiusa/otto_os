@@ -243,32 +243,17 @@
                 <button
                   type="button"
                   class="icon-btn"
-                  disabled={stackBusy || item.fullRunning === item.fullTotal}
-                  aria-label="Start stack {proj} ({item.fullTotal} containers)"
-                  title="Start all {plural(item.fullTotal, 'container')} in stack {proj}"
-                  onclick={() => onstackaction(proj, 'start')}
+                  disabled={stackBusy}
+                  aria-haspopup="menu"
+                  aria-label="Actions for stack {proj} ({item.fullTotal} containers)"
+                  title="Actions for stack {proj} ({plural(item.fullTotal, 'container')})"
+                  onclick={(e) => ctxMenu.show(e, [
+                    { label: `Start stack ${proj}`, hint: plural(item.fullTotal, 'container'), icon: 'play', disabled: item.fullRunning === item.fullTotal, action: () => onstackaction(proj, 'start') },
+                    { label: `Restart stack ${proj}…`, hint: plural(item.fullTotal, 'container'), icon: 'refresh', disabled: !item.fullRunning, action: () => onstackaction(proj, 'restart') },
+                    { label: `Stop stack ${proj}…`, hint: `${item.fullRunning} running`, icon: 'stop', disabled: !item.fullRunning, action: () => onstackaction(proj, 'stop') },
+                  ])}
                 >
-                  <Icon name="play" size={12} />
-                </button>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  disabled={stackBusy || item.fullRunning === 0}
-                  aria-label="Restart stack {proj} ({item.fullTotal} containers)"
-                  title="Restart all {plural(item.fullTotal, 'container')} in stack {proj}…"
-                  onclick={() => onstackaction(proj, 'restart')}
-                >
-                  <Icon name="refresh" size={12} />
-                </button>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  disabled={stackBusy || item.fullRunning === 0}
-                  aria-label="Stop stack {proj} ({item.fullRunning} running)"
-                  title="Stop {plural(item.fullRunning, 'running container')} in stack {proj}…"
-                  onclick={() => onstackaction(proj, 'stop')}
-                >
-                  <Icon name="stop" size={12} />
+                  <Icon name="more" size={14} />
                 </button>
               {/if}
             </div>

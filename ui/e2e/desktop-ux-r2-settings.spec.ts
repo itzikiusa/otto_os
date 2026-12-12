@@ -237,7 +237,12 @@ test('plugin install failure preserves source for keyboard retry without duplica
   let release!: () => void;
   const held = new Promise<void>(resolve => release = resolve);
   await page.route('**/api/v1/plugin-admin', route => route.fulfill({ json: [] }));
+  await page.route('**/api/v1/plugin-admin/preview', route => route.fulfill({ json: {
+    manifest: { name: 'Synthetic', slug: 'synthetic', version: '2', capabilities: ['repos'], agent_tools: false },
+    installed_version: '1', enabled: true, preview_id: 'reviewed',
+  } }));
   await page.route('**/api/v1/plugin-admin/install', async route => {
+    expect(route.request().postDataJSON().expected_preview).toBe('reviewed');
     posts++;
     if (posts === 1) await held;
     await route.fulfill({ status: 503, json: { code: 'upstream', message: 'Synthetic install unavailable' } });
@@ -246,16 +251,26 @@ test('plugin install failure preserves source for keyboard retry without duplica
   const source = page.getByLabel('Plugin source');
   await source.fill('/tmp/synthetic-plugin');
   await source.press('Enter');
+  const preview = page.getByRole('dialog', { name: 'Replace plugin?' });
+  await expect(preview).toContainText('Replaces 1');
+  await expect(preview).toContainText('repos');
+  await page.keyboard.press('Escape');
+  await expect(preview).toBeHidden();
+  expect(posts).toBe(0);
+  await source.press('Enter');
+  await preview.getByRole('button', { name: 'Replace' }).click();
   await expect(page.getByRole('button', { name: 'Installing…' })).toBeDisabled();
   await source.press('Enter');
   expect(posts).toBe(1);
   release();
-  await expect(page.getByRole('alert')).toContainText('Synthetic install unavailable');
+  await expect(page.locator('#plugin-install-err')).toContainText('Synthetic install unavailable');
+  await expect(page.getByTestId('announcer-assertive')).toContainText('Synthetic install unavailable');
   await expect(source).toHaveValue('/tmp/synthetic-plugin');
   await expect(source).toHaveAttribute('aria-invalid', 'true');
   await source.press('Enter');
+  await preview.getByRole('button', { name: 'Replace' }).click();
   await expect.poll(() => posts).toBe(2);
-  await expect(page.getByRole('button', { name: 'Install', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Review plugin…' })).toBeEnabled();
 });
 
 test('MCP delayed attachment save does not overwrite a newly selected workspace', async ({ page }) => {

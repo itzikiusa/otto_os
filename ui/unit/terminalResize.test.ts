@@ -12,11 +12,12 @@ const { shouldDeferLocalResize, resizeSendStep } = loadSource(
   { document: { visibilityState: 'visible' } },
 );
 
-test('only a connected TUI (DOM-preferring) pane off the phone defers its local resize', () => {
+test('connected TUIs and phone keyboards defer intermediate local grids', () => {
   assert.equal(shouldDeferLocalResize({ preferDom: true, connected: true, phone: false }), true);
   assert.equal(shouldDeferLocalResize({ preferDom: false, connected: true, phone: false }), false, 'a shell resizes at once');
   assert.equal(shouldDeferLocalResize({ preferDom: true, connected: false, phone: false }), false, 'not before the socket is up');
-  assert.equal(shouldDeferLocalResize({ preferDom: true, connected: true, phone: true }), false, 'the soft keyboard must not wait');
+  assert.equal(shouldDeferLocalResize({ preferDom: true, connected: true, phone: true }), true, 'do not reflow through transient keyboard heights');
+  assert.equal(shouldDeferLocalResize({ preferDom: false, connected: true, phone: true }), true);
 });
 
 const g = (cols: number, rows: number) => ({ cols, rows });

@@ -206,6 +206,7 @@ test('"Always delete": bulk close still confirms once and Cancel preserves every
   await ws.requestCloseTabs(['s1', 's2']);
   assert.equal(asked.length, 1);
   assert.match(asked[0], /deletes 2 sessions/);
+  assert.match(asked[0], /Usage may keep titles and times/);
   assert.deepEqual(deleted, []);
   assert.deepEqual(posted, []);
   assert.deepEqual([...ws.openTabs], ['s1', 's2']);

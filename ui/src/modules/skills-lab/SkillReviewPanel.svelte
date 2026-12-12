@@ -99,22 +99,35 @@
    *  silently lists fewer skills. */
   let skillsFailed = $state<string[]>([]);
   let skillsLoading = $state(false);
+  // A fulfilled empty list is different from a first-load failure.
+  let inventory: { Library?: LibrarySkill[]; Bundled?: BundledSkillView[]; Provider?: ProviderSkillInfo[] } = {};
+  let inventoryWorkspace = '';
+  let inventorySeq = 0;
+  let staleSources = $state<string[]>([]);
+  const firstFailures = $derived(skillsFailed.filter(source => !staleSources.includes(source)));
+  const reviewers = $derived(fProviders.size ? [...fProviders] : [defaultAgentProvider()]);
   async function loadSkills(): Promise<void> {
+    const seq = ++inventorySeq;
+    const workspace = wsId;
+    if (inventoryWorkspace !== workspace) { inventoryWorkspace = workspace; inventory = {}; }
     skillsLoading = true;
     const [libR, bundledR, providerR] = await Promise.allSettled([
       skillLabApi.listLibrary(),
       skillLabApi.listBundled(),
       skillLabApi.listProvider(),
     ]);
+    if (disposed || seq !== inventorySeq || workspace !== wsId) return;
     skillsLoading = false;
-    const lib = libR.status === 'fulfilled' ? libR.value : ([] as LibrarySkill[]);
-    const bundled = bundledR.status === 'fulfilled' ? bundledR.value : ([] as BundledSkillView[]);
-    const provider = providerR.status === 'fulfilled' ? providerR.value : ([] as ProviderSkillInfo[]);
+    if (libR.status === 'fulfilled') inventory.Library = libR.value;
+    if (bundledR.status === 'fulfilled') inventory.Bundled = bundledR.value;
+    if (providerR.status === 'fulfilled') inventory.Provider = providerR.value;
+    const { Library: lib = [], Bundled: bundled = [], Provider: provider = [] } = inventory;
     skillsFailed = [
       libR.status === 'rejected' ? 'Library' : '',
       bundledR.status === 'rejected' ? 'Bundled' : '',
       providerR.status === 'rejected' ? 'Provider' : '',
     ].filter(Boolean);
+    staleSources = skillsFailed.filter(source => Object.hasOwn(inventory, source));
     const opts: SkillOpt[] = [];
     for (const s of lib) opts.push({ name: s.name, source: 'library', label: `${s.name} · library` });
     const libNames = new Set(lib.map((s) => s.name));
@@ -495,9 +508,8 @@
       <div class="lr-form card">
         <h3>New skill review</h3>
         <p class="lr-hint">
-          A deterministic static pass runs instantly. In <strong>agents</strong> mode, N provider
-          agents run the bundled <code>skills-reviewer</code> method — their shells embed live below —
-          and a summarizer folds everything into one ranked report.
+          Static analysis checks the skill locally. Choose review agents for a second opinion
+          and a combined report. Their sessions appear here as they work.
         </p>
         <label class="lr-field">
           <span>Skill under review</span>
@@ -508,8 +520,11 @@
             {/each}
           </select>
         </label>
-        {#if skillsFailed.length > 0}
-          <LoadState what="{skillsFailed.join(', ')} skills" variant="compact" loading={skillsLoading} error="{skillsFailed.join(', ')} skills didn’t load" onretry={() => void loadSkills()} />
+        {#if firstFailures.length}
+          <LoadState what="{firstFailures.join(', ')} skills" variant="compact" empty loading={skillsLoading} error="Retry to check this inventory." onretry={() => void loadSkills()} />
+        {/if}
+        {#if staleSources.length}
+          <LoadState what="{staleSources.join(', ')} skills" variant="compact" loading={skillsLoading} error="Inventory unavailable" onretry={() => void loadSkills()} />
         {/if}
         <fieldset class="lr-field">
           <legend>Mode</legend>
@@ -537,7 +552,13 @@
           ></textarea>
         </label>
         <div class="lr-actions">
-          <span class="dim lr-cost">{fMode === 'static' ? 'No agents — runs instantly' : `${plural(Math.max(1, fProviders.size), 'review agent')} + a summarizer`}</span>
+          {#if fMode === 'static'}
+            <span class="dim lr-cost">No agents · runs instantly</span>
+          {:else if reviewers.length <= 3}
+            <span class="dim lr-cost">{reviewers.join(', ')} + summarizer</span>
+          {:else}
+            <details class="dim lr-cost"><summary>{plural(reviewers.length, 'review agent')} + summarizer</summary>{reviewers.join(', ')}</details>
+          {/if}
           <span class="grow"></span>
           <button class="btn primary" disabled={!fSkill || starting} title={!fSkill ? 'Pick a skill to review' : undefined} onclick={start} data-testid="start-skill-review">
             {starting ? 'Starting…' : 'Start review'}

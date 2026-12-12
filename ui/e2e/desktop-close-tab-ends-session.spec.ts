@@ -57,6 +57,7 @@ test.beforeEach(async ({ page }, info) => {
   await seedSessions();
   await page.addInitScript((id) => {
     localStorage.setItem('otto_workspace', id as string);
+    localStorage.setItem('otto_nav_all_ws', '0'); // Keep identically named sessions from earlier fixtures out.
     localStorage.removeItem('otto_close_tab_pref');
     localStorage.setItem('otto_agents_fold_nav', '1'); // the real Agents width: navigator on its rail
   }, wsId);
@@ -88,7 +89,7 @@ test('tab ×: Cancel keeps the session; Archive ends it and closes the tab', asy
   const tab = await openTab(page, 'Kaka');
   await tab.locator('.tab-close').click();
   const dialog = page.locator('.cf-msg');
-  await expect(dialog).toContainText('ends “Kaka”');
+  await expect(dialog).toContainText('stops “Kaka”');
   await page.getByRole('button', { name: 'Cancel' }).click();
   await expect(dialog).toBeHidden();
   await expect(tab).toBeVisible();
@@ -139,8 +140,8 @@ test('archived list: multi-select deletes the checked sessions in one confirm', 
   await page.getByTestId('agents-select-toggle').click();
   await page.getByLabel('Select Kaka').check();
   await page.getByLabel('Select Nesta').check();
-  // The count sits beside select-all (a bare number); Delete carries no "(N)".
-  await expect(page.getByTestId('agents-select-tools').locator('.ai-count')).toHaveText('2');
+  // The count sits beside select-all; Delete carries no "(N)".
+  await expect(page.getByTestId('agents-select-tools').locator('.sel-count')).toHaveText('2 sessions selected');
   // Delete is under the selection bar's ⋯ (Archive is its one button).
   await page.getByTestId('agents-select-more').click();
   const del = page.getByRole('menuitem', { name: 'Delete…' });
@@ -149,7 +150,7 @@ test('archived list: multi-select deletes the checked sessions in one confirm', 
   // The shared bulk-close confirm (shell/closeConfirm.ts, ux-design-3-03)
   // names the count and lists the checked sessions.
   const msg = page.locator('.cf-msg');
-  await expect(msg).toContainText('Delete 2 sessions and their history permanently?');
+  await expect(msg).toContainText('Delete 2 sessions and their transcripts permanently? Usage may keep titles and times.');
   await expect(msg).toContainText('• Kaka');
   await expect(msg).toContainText('• Nesta');
   await expect(msg).not.toContainText('Maldini');
@@ -173,7 +174,7 @@ test('"Always delete" pref: split-pane header × deletes without asking again', 
   await openTab(page, 'Gattuso');
   // ⌘D splits the focused session into a second pane → header × shows.
   await page.keyboard.press('Meta+d');
-  const hdrClose = page.locator('button[aria-label="Close session (⌘W) — deletes the session and its history"]').first();
+  const hdrClose = page.locator('button[aria-label="Close session (⌘W) — deletes the session and transcript"]').first();
   await expect(hdrClose).toBeVisible({ timeout: 10_000 });
   await hdrClose.click();
   // The remembered Delete applies directly — no second dialog.
@@ -242,8 +243,8 @@ test('archived list: bulk toolbar stays inside the sidebar with many long titles
   await page.getByTestId('agents-select-toggle').click();
   // Select the 30 archived rows (the live rows stay unchecked).
   for (const box of await page.getByTestId('agents-history-list').getByRole('checkbox').all()) await box.check();
-  const count = page.getByTestId('agents-select-tools').locator('.ai-count');
-  await expect(count).toHaveText('30');
+  const count = page.getByTestId('agents-select-tools').locator('.sel-count');
+  await expect(count).toHaveText('30 sessions selected');
   await expectFullyInViewport(page, count, 'selected count');
   const more = page.getByTestId('agents-select-more');
   await expectFullyInViewport(page, more, 'selection ⋯ button');

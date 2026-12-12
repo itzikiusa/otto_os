@@ -7,6 +7,7 @@
   // auth (the daemon drives the system `sftp` binary). Opened from the
   // Connections page; no terminal session required.
   import type { Connection, SftpEntry, SftpTransfer } from '../../lib/api/types';
+  import { sftpEntryActions } from './sftpEntryActions';
   import { toastError } from '../../lib/toastError';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { sftp } from '../../lib/stores/sftp.svelte';
@@ -53,8 +54,6 @@
   const view = $derived(sftp.state(conn.id));
   // A production host: every write confirms against PRODUCTION (confirmProd).
   const isProd = $derived(isProdEnv(conn.environment));
-  const hostLabel = (): string => `${conn.name}${view.cwd ? ` · ${view.cwd}` : ''}`;
-
   // Picker overlays: download-dir picker (per remote file with frozen path) and upload-file picker.
   let downloadFor: { entry: SftpEntry; path: string } | null = $state(null);
   let uploadOpen = $state(false);
@@ -66,6 +65,7 @@
   const readGate = createTokenGate();
   const busyTokens = new Map<string, number>();
   const uploadAbort = new AbortController();
+  const { renameEntry, deleteEntry } = sftpEntryActions(() => conn, () => canWrite && !uploadAbort.signal.aborted, refreshDir);
 
   // Path bar (Go to folder: ⌘L / ⇧⌘G), dotfiles filter, sorting, keyboard selection, and failed-path retry.
   let pathEditOpen = $state(false);
@@ -440,52 +440,6 @@
       if ((sftp.state(conn.id).cwd || '/') === frozenDir) await refreshDir();
     } catch (err) {
       toastError('Couldn’t create the item', err);
-    }
-  }
-
-  async function renameEntry(e: SftpEntry): Promise<void> {
-    const next = await confirmer.promptText(`Rename “${e.name}” to`, {
-      title: 'Rename',
-      confirmLabel: 'Rename',
-      initial: e.name,
-    });
-    if (!next || next === e.name) return;
-    if (isProd) {
-      const ok = await confirmProd({
-        env: conn.environment,
-        verb: 'Rename',
-        where: `SFTP ${hostLabel()}`,
-        what: `“${e.name}” → “${next}”`,
-      });
-      if (!ok) return;
-    }
-    const path = sftp.childPath(conn.id, e.name);
-    try {
-      await sftp.rename(conn.id, path, next);
-      await refreshDir();
-    } catch (err) {
-      toastError('Couldn’t rename the item', err);
-    }
-  }
-
-  async function deleteEntry(e: SftpEntry): Promise<void> {
-    const isDir = e.kind === 'dir';
-    const ok = await confirmProd({
-      env: conn.environment,
-      verb: 'Delete',
-      title: isDir ? 'Delete directory?' : 'Delete file?',
-      where: `SFTP ${hostLabel()}`,
-      what: `${isDir ? 'Directory' : 'File'} “${e.name}”${isDir ? ' (must be empty)' : ''}. This can’t be undone.`,
-      typed: isProd ? e.name : undefined,
-      danger: true,
-    });
-    if (!ok) return;
-    const path = sftp.childPath(conn.id, e.name);
-    try {
-      await sftp.remove(conn.id, path, isDir);
-      await refreshDir();
-    } catch (err) {
-      toastError('Couldn’t delete the item', err);
     }
   }
 

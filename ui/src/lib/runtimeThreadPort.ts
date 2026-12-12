@@ -196,6 +196,7 @@ export type RuntimeThreadViewProps = {
   formatAssistantText?: (item: Extract<TurnItem, { type: 'assistant_message' }>) => string;
   assistantFooter?: Snippet<[Extract<TurnItem, { type: 'assistant_message' }>]>;
   composerTopSlot?: Snippet<[{ focusComposer: () => void }]>;
+  contextItems?: (focus: () => void) => import('./contextmenu.svelte').MenuItem[];
   composerFootLeadSlot?: Snippet<[{ focusComposer: () => void }]>;
   testIds?: RuntimeComposerTestIds;
 };
@@ -268,7 +269,7 @@ export interface RuntimeComposerUiPort {
     pick(seat: IdeCouncilSeatInput): void;
     start(
       workspaceId: string,
-      req: { prompt: string; title: string; cwd: string | null; images?: PromptImage[] },
+      req: { prompt: string; title: string; cwd: string | null; images?: PromptImage[]; usage_surface?: 'ide' },
       open: 'panes' | 'background',
     ): Promise<RuntimeSession[]>;
   };
@@ -330,6 +331,7 @@ export interface RuntimeSessionPort {
         prompt: string;
         attachments?: readonly { name: string; mime: string; data_base64: string }[];
         accessMode?: RuntimeAccessMode;
+        usageSurface?: 'ide';
         source?: EmbeddedThreadSource;
         origin?: EmbeddedOrigin;
       },

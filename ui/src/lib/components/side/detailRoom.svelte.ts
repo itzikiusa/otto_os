@@ -45,5 +45,6 @@ export function detailRoom(request: Request) {
     }
     return Math.max(1, width - 1);
   }
-  return { join, available };
+  // Only the most recently requested sheet can own the row's modal edge.
+  return { join, available, last: () => !host || host.panes.at(-1) === request };
 }

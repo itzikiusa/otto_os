@@ -3,6 +3,7 @@
   // one: your global default, and an override for the current Otto workspace
   // (the override wins). Per person — other Otto users keep their own. Shown
   // under "Act as me in Slack" once two or more Slack workspaces are connected.
+  import LoadState from '../../lib/components/LoadState.svelte';
   import { api } from '../../lib/api/client';
   import type { SlackAsMeDefault, SlackMeTeam } from '../../lib/api/types';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -23,61 +24,87 @@
   const url = (id: string | null): string =>
     id ? `/workspaces/${encodeURIComponent(id)}/integrations/slack/as-me-default` : '/integrations/slack/as-me-default';
 
+  let revision = $state(0);
+  let generation = 0;
   $effect(() => {
     const id = wsId;
-    void teams.length; // re-read when a team is connected / disconnected
-    let live = true;
+    void teams;
+    void revision;
+    const request = ++generation;
+    cur = null;
+    error = '';
+    // Workspace reads proceed independently even if the previous workspace is saving.
+    const active = () => request === generation && id === wsId;
     api.get<SlackAsMeDefault>(url(id))
-      .then((d) => { if (live) { cur = d; error = ''; } })
-      .catch((e) => { if (live) error = loadErrorText(e); });
-    return () => { live = false; };
+      .then((d) => { if (active()) cur = d; })
+      .catch((e) => { if (active()) error = loadErrorText(e); });
+    return () => { generation++; };
   });
 
   async function save(level: 'global' | 'workspace', team: string): Promise<void> {
+    const id = wsId;
+    if (busy || !cur || (level === 'workspace' && !id)) return;
+    const request = generation;
     busy = true;
     try {
-      const body = { team_id: team || null };
-      if (level === 'global') await api.put(url(null), body);
-      cur = level === 'workspace' && wsId ? await api.put<SlackAsMeDefault>(url(wsId), body) : await api.get<SlackAsMeDefault>(url(wsId));
+      const saved = await api.put<SlackAsMeDefault>(url(level === 'workspace' ? id : null), { team_id: team || null });
+      // Global changes affect the newly active workspace too. Re-read its override.
+      if (level === 'global' || (request !== generation && id === wsId)) revision++;
+      else if (request === generation && id === wsId) cur = saved;
     } catch (e) {
+      if (request === generation && id === wsId) revision++;
       toastError('Couldn’t save the default Slack workspace', e);
     } finally {
       busy = false;
     }
   }
-  const nameOf = (id: string | null | undefined): string => teams.find((t) => t.team_id === id)?.team ?? '—';
+  const selected = $derived(teams.find(t => t.team_id === cur?.effective));
+  const nameOf = (id: string): string => teams.find(t => t.team_id === id)?.team ?? 'Disconnected workspace';
 </script>
 
 <div class="defaults" data-testid="slack-as-me-defaults">
+  {#if teams.length > 1 && cur}
   <div class="sd-row">
-    <label class="lbl" for="slack-default-global">Default Slack workspace</label>
+    <label class="lbl" for="slack-default-global">Default Slack workspace across Otto</label>
     <select id="slack-default-global" class="input" disabled={busy || !cur} value={cur?.global ?? ''}
       onchange={(e) => void save('global', (e.currentTarget as HTMLSelectElement).value)}>
+      {#if cur.global && !teams.some(t => t.team_id === cur?.global)}<option value={cur.global}>Disconnected workspace</option>{/if}
       <option value="">None — ask each time</option>
       {#each teams as t (t.team_id)}<option value={t.team_id}>{t.team}</option>{/each}
     </select>
   </div>
-  {#if wsId}
+  {/if}
+  {#if wsId && teams.length > 1 && cur}
     <div class="sd-row">
       <label class="lbl" for="slack-default-ws">In {wsName}</label>
       <select id="slack-default-ws" class="input" disabled={busy || !cur} value={cur?.workspace ?? ''}
         onchange={(e) => void save('workspace', (e.currentTarget as HTMLSelectElement).value)}>
+        {#if cur.workspace && !teams.some(t => t.team_id === cur?.workspace)}<option value={cur.workspace}>Disconnected workspace</option>{/if}
         <option value="">Use the default{cur?.global ? ` (${nameOf(cur.global)})` : ''}</option>
         {#each teams as t (t.team_id)}<option value={t.team_id}>{t.team}</option>{/each}
       </select>
     </div>
   {/if}
-  {#if error}
-    <p class="error-text">{error}</p>
-  {:else if cur}
-    <p class="hint">Sends from {wsName} go out as you in <strong>{nameOf(cur.effective)}</strong> unless you pick another workspace. The workspace choice wins over the default.</p>
-  {/if}
+  <div role="status" class="hint">
+    {#if error}
+      <LoadState what={`the Slack destination for ${wsName}`} {error} empty variant="compact" onretry={() => revision++} />
+    {:else if selected}
+      In {wsName}, send as <strong>{selected.user}</strong> in <strong>{selected.team}</strong>
+      ({cur?.workspace ? 'workspace override' : cur?.global ? 'your default' : 'only connected team'}).
+      Choose the channel or recipient and approve each agent post.
+    {:else if cur}
+      {cur.effective || cur.workspace || cur.global ? 'That Slack workspace is disconnected.' : 'No Slack default is set. Ask every time.'}
+      Choose a connected team and recipient before approving an agent post as yourself in {wsName}.
+    {:else}
+      {busy ? 'Saving Slack preferences…' : 'Checking the Slack destination…'}
+    {/if}
+  </div>
 </div>
 
 <style>
   .defaults { display: flex; flex-direction: column; gap: 6px; }
   .sd-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .lbl { min-inline-size: 180px; font-size: var(--fs-s); color: var(--text-dim); }
-  .sd-row select { min-inline-size: 220px; max-inline-size: 100%; }
+  .lbl { inline-size: min(240px, 100%); overflow-wrap: anywhere; font-size: var(--fs-s); color: var(--text-dim); }
+  .sd-row select { min-inline-size: min(220px, 100%); max-inline-size: 100%; }
   .hint { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
 </style>

@@ -10,11 +10,13 @@
   import Skeleton from '../../../lib/components/Skeleton.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
+  import WipReviewBar from './WipReviewBar.svelte';
   import DiffViewer from '../DiffViewer.svelte';
   import { splitPath } from './wipTree';
   import { localWs } from '../../../lib/diff/diff-load';
 
   interface Props {
+    review?: ComponentProps<typeof WipReviewBar>;
     path: string;
     id: string;
     /** Staged and unstaged edits both exist: pick the side the hunk actions use. */
@@ -33,7 +35,8 @@
      *  all out so single hunks can be staged. */
     onpickhunks?: () => void;
   }
-  let { path, id, both, stagedView = $bindable(), diff, loading, error, refreshError = null, repoId, loadFile, wip, onretry, onclose, onpickhunks }: Props = $props();
+  let { review, path, id, both, stagedView = $bindable(), diff, loading, error, refreshError = null, repoId, loadFile, wip, onretry, onclose, onpickhunks }: Props = $props();
+  const reviewing = $derived(!!review);
   const parts = $derived(splitPath(path));
   $effect(() => localWs.on(onretry)); // "Hide whitespace changes" re-reads the diff
 
@@ -54,7 +57,7 @@
     });
   }
   $effect(() => {
-    if (!viewport.navDrawer) return;
+    if (!viewport.navDrawer && !reviewing) return;
     reader.focus({ preventScroll: true });
     function key(e: KeyboardEvent): void {
       if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
@@ -72,8 +75,9 @@
 </script>
 
 <div class="wp-diff" {id} bind:this={reader} role="region" aria-label="Changes in {path}" tabindex="-1">
+  {#if review}<WipReviewBar {...review} />{/if}
   {#snippet toolbarLead()}
-    <div class="wp-diff-head" class:reading={viewport.navDrawer}>
+    <div class="wp-diff-head" class:reading={viewport.navDrawer || reviewing}>
       {#if both}
         <div class="segmented wp-target" role="group" aria-label="Diff side">
           <button class:active={!stagedView} aria-pressed={!stagedView} onclick={() => (stagedView = false)}>Unstaged</button>
@@ -83,7 +87,7 @@
       {#if onpickhunks}
         <button type="button" class="btn small ghost" title="Choose individual hunks to commit instead of including every file" onclick={onpickhunks}>Pick hunks</button>
       {/if}
-      {#if viewport.navDrawer}
+      {#if viewport.navDrawer || reviewing}
         <button type="button" class="btn ghost small wp-close" onclick={closeDiff} aria-label="Close diff and return to files"><Icon name="chevronLeft" size={14} />Files</button>
       {:else}
         <button class="icon-btn wp-close" onclick={closeDiff} title="Close diff" aria-label="Close diff"><Icon name="x" size={14} /></button>

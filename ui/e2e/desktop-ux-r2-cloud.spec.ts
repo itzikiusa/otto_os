@@ -246,7 +246,7 @@ test('S3 folder response cannot replace newer navigation and text preview retrie
   await page.getByRole('cell', { name: 'readme.txt', exact: true }).click();
   await expect(page.locator('#app-content').getByText('Preview temporarily unavailable', { exact: false })).toBeVisible();
   failed = false;
-  await page.getByRole('button', { name: 'Retry preview', exact: true }).click();
+  await page.getByTestId('aws-s3-preview').getByRole('button', { name: 'Retry', exact: true }).click();
   await expect(page.getByText('Synthetic preview recovered')).toBeVisible();
 });
 

@@ -29,7 +29,10 @@ for (const scheme of ['light', 'dark']) {
       daily_models: empty ? [] : daily.map(d => ({ ...d, provider: 'codex', model: 'fixture-model' })), scope: 'all',
     } }));
     await page.goto('/#/usage');
-    // Cost per day first, tokens one tap away; the Day picker says the day in words.
+    // Tokens per day first, cost estimates one tap away; the Day picker says the day in words.
+    await expect(page.getByRole('heading', { name: 'Tokens per day' })).toBeVisible();
+    await expect(page.getByTestId('usage-daily-details')).not.toContainText('$');
+    await page.getByRole('button', { name: 'Est. cost' }).click();
     await expect(page.getByRole('heading', { name: 'Cost per day' })).toBeVisible();
     const dailySelect = page.getByLabel('Chart day');
     await page.locator('.daily-svg .bar-hit').first().click();

@@ -77,18 +77,19 @@ export function kubectlErrorSummary(raw: string | null | undefined): string {
   return pick.length > 240 ? `${pick.slice(0, 237)}…` : pick;
 }
 
-/** A pod manifest's containers (init first) with their live status — the
- *  client-side twin of the daemon's `pod_containers`, so the resource drawer
- *  derives them from the `/resource` manifest it already has instead of a
- *  second `kubectl get pod` per open. */
-export function podContainers(pod: unknown): K8sContainer[] {
+/** A manifest can arrive before the kubelet reports a container's first status. */
+export type PodContainer = Omit<K8sContainer, 'restarts'> & { restarts: number | null };
+
+/** Derive containers (init first) from the existing manifest to avoid a
+ *  second `kubectl get pod` per open. Missing counts stay distinct from zero. */
+export function podContainers(pod: unknown): PodContainer[] {
   type Ctr = { name?: string; image?: string };
   type St = { name?: string; ready?: boolean; restartCount?: number; state?: Record<string, { reason?: string }> };
   const p = (pod ?? {}) as {
     spec?: { containers?: Ctr[]; initContainers?: Ctr[] };
     status?: { containerStatuses?: St[]; initContainerStatuses?: St[] };
   };
-  const out: K8sContainer[] = [];
+  const out: PodContainer[] = [];
   const add = (specs: Ctr[] | undefined, statuses: St[] | undefined, init: boolean): void => {
     for (const c of specs ?? []) {
       const name = c.name ?? '';
@@ -99,7 +100,7 @@ export function podContainers(pod: unknown): K8sContainer[] {
         image: c.image ?? '',
         ready: st?.ready ?? false,
         state: first ? (first[1]?.reason ? `${first[0]}:${first[1].reason}` : first[0]) : 'unknown',
-        restarts: st?.restartCount ?? 0,
+        restarts: st?.restartCount ?? null,
         init,
       });
     }

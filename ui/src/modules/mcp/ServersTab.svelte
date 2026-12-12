@@ -44,9 +44,10 @@
     onToggleRules: () => void;
     onReload: () => Promise<void> | void;
     onPatch: (s: McpServerDetail) => void;
+    onInspect?: (id: string, view: 'audit' | 'approvals') => void;
     onSelect: (id: string) => void;
   }
-  let { wsId, servers, loading, error = null, selectedServerId, rulesOpen, showRulesButton, onToggleRules, onReload, onPatch, onSelect }: Props = $props();
+  let { wsId, servers, loading, error = null, selectedServerId, rulesOpen, showRulesButton, onToggleRules, onReload, onPatch, onSelect, onInspect }: Props = $props();
 
   let accessId = $state<string | null>(null);
   const can = (id: string, op: string) => resourceAccess.can('mcp_server',id,op,'mcp','admin');
@@ -223,6 +224,10 @@
           { label: busy[s.id] === 'health' ? 'Checking health…' : 'Check health', icon: 'radar', disabled: !configure, action: () => void health(s) },
           { label: expandedId === s.id ? 'Hide tools' : 'View tools', icon: 'eye', action: () => toggleExpanded(s.id) },
         ];
+    if (onInspect && serverRuns(s) !== 'native') items.push(
+      { label: 'View approvals', icon: 'check', action: () => onInspect?.(s.id, 'approvals') },
+      { label: 'View audit history', icon: 'listBullet', action: () => onInspect?.(s.id, 'audit') },
+    );
     if (serverRuns(s) !== 'native' && isRemote(s)) {
       items.push({ label: 'Sign in…', icon: 'key', disabled: !configure, action: () => void oauth(s, signIn) }, { label: 'Sign out…', icon: 'key', disabled: !configure, action: () => void oauth(s, signOut) });
     }

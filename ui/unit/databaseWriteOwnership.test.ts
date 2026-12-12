@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import * as connectionTarget from '../src/lib/database/connectionTarget.ts';
 import * as id from '../src/lib/id.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -64,10 +65,11 @@ function setup(options: { holdCancel?: boolean; holdReplacement?: boolean } = {}
       if (path.endsWith('/toast.svelte')) return { toasts: { error() {}, info() {}, warn() {} } };
       if (path.endsWith('/router.svelte')) return { router: { module: 'database' } };
       if (path.endsWith('/clipHistory.svelte')) return { clipHistory: { setGuard() {} } };
-      if (path.endsWith('/connectionList.svelte')) return { connectionList: { onRefreshed: () => () => {}, recordStatus() {}, ensure: async () => {}, rows: [], error: null } };
+      if (path.endsWith('/database/connectionTarget')) return connectionTarget;
+      if (path.endsWith('/connectionList.svelte')) return { connectionList: { captureRevision: () => () => true, onRefreshed: () => () => {}, recordStatus() {}, ensure: async () => {}, rows: [], error: null } };
       if (path.endsWith('/userIdle')) return { idleMs: () => 0 };
       if (path.endsWith('/workbenchOpenState.svelte')) return {
-        workbenchOpenState: { openConnIds: [], selectedConnId: null, sshTabs: [], connStatus: new Map(), sshLiveness: new Map(), dbStoreLoaded: false, hydratedOnly: false },
+        workbenchOpenState: { register() { this.dbStoreLoaded = true; }, openConnIds: [], selectedConnId: null, sshTabs: [], connStatus: new Map(), sshLiveness: new Map(), dbStoreLoaded: false, hydratedOnly: false },
       };
       if (path.endsWith('/sql-util')) return { isDdl: () => false };
       if (path.endsWith('/dbPrefs.svelte')) return {
@@ -158,6 +160,18 @@ for (const entry of ['runManagedStatement', 'runQuery']) {
     assert.equal(h.queries[1].body.statement, 'DELETE FROM orders');
     assert.equal(h.queries[1].body.node, 'db:app');
     assert.equal(h.queries[1].body.confirm_write, true);
+  });
+
+  test(`${entry}: switching database during typed confirmation requires a new decision`, async () => {
+    const h = setup();
+    const pending = h.v[entry]('DELETE FROM orders', 'db:app');
+    h.refused.reject(new ApiError('write_blocked: production'));
+    await h.prompted.promise;
+    assert.match(h.prompts[0].text, /Production A · db:app · Production/);
+    h.v.activeDb = 'db:other';
+    h.approval.resolve('Production A');
+    assert.equal(canceledAs(entry, await pending), entry === 'runQuery' ? null : 'stale');
+    assert.equal(h.queries.length, 1);
   });
 
   test(`${entry}: declined typed confirmation never retries`, async () => {

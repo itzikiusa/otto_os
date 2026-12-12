@@ -853,10 +853,10 @@
 <div class="builder" class:compact bind:this={rootEl}>
   <div class="name-row">
       <input
-        class="name-input"
-        size={Math.min(48, Math.max(14, (draft.name || apiClient.tabLabel({ ...draft, name: '' })).length + 2))}
+        class="name-input" dir="auto"
+        size={Math.min(48, Math.max(14, draft.name.length + 2))}
         value={draft.name}
-        placeholder={apiClient.tabLabel({ ...draft, name: '' })}
+        placeholder="Request name"
         aria-label="Request name"
         oninput={(e) => setField('name', (e.currentTarget as HTMLInputElement).value)}
         spellcheck="false"
@@ -1418,7 +1418,7 @@
 <style>
   .builder { display: flex; flex-direction: column; min-height: 0; gap: 10px; container-type: inline-size; }
   .name-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .name-input { flex: 0 1 auto; min-width: 80px; max-width: 60%; height: 32px; padding: 0 6px; margin-inline-start: -6px; border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-xl); font-weight: 600; }
+  .name-input { text-overflow: ellipsis; flex: 0 1 auto; min-width: 80px; max-width: 60%; height: 32px; padding: 0 6px; margin-inline-start: -6px; border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-xl); font-weight: 600; }
   .compact .name-input { width: auto; flex: 1; }
   .name-input:hover { border-color: var(--border); }
   .name-input:focus { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); background: var(--surface-2); }
@@ -1524,7 +1524,7 @@
     .name-input { flex: 1 1 60%; max-width: none; }
     .where { order: 3; flex: 1 1 100%; }
   }
-  @container (max-width: 400px) {
+  @container (max-width: 510px) {
     .urlbar { flex-wrap: wrap; }
     .url-wrap { flex: 1 1 100%; order: 3; }
     .send { margin-inline-start: auto; padding: 0 12px; }

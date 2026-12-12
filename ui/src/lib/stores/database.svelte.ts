@@ -99,7 +99,7 @@ export { DbMcpActivityStore, type DbMcpActivityEvent, type DbMcpActivityItem, ty
 export class DatabaseStore {
   readonly openState: WorkbenchOpenState = workbenchOpenState;
   constructor() {
-    this.openState.dbStoreLoaded = true;
+    this.openState.register(() => this.activePane?.id ?? this.selectedConnId, () => this.openQueryTabs());
   }
 
   // ── Connections ────────────────────────────────────────────────────────────
@@ -189,7 +189,7 @@ export class DatabaseStore {
   addSshTab(tab: SshTab): void { this.conn.addSshTab(tab); }
   closeSshTab(connId: Id): void { this.conn.closeSshTab(connId); }
   retryConnection(id: Id | null = this.selectedConnId): Promise<void> { return this.conn.retryConnection(id); }
-  testConnection(): Promise<void> { return this.conn.testConnection(); }
+  testConnection(id?: Id): Promise<void> { return this.conn.testConnection(id); }
 
   selectedConn: Connection | null = $derived(
     this.connections.find((c) => c.id === this.selectedConnId) ?? null,

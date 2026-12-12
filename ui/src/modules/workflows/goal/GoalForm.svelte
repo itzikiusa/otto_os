@@ -25,16 +25,23 @@
   import { goalTemplates, type GoalTemplateId } from './goalTemplates';
   import type { Criterion } from '../../../lib/api/types';
 
-  let { workspaceId, initial = null, onclose }: { workspaceId: string; initial?: GoalFields | null; onclose: () => void } = $props();
+  let { workspaceId, initial = null, onclose }: { workspaceId: string; initial?: GoalFields | null; onclose: (started?: boolean) => void } = $props();
 
   const ids = $props.id();
   // The form's own copy: the starting fields are read once.
-  const opened = structuredClone(untrack(() => $state.snapshot(initial)) ?? emptyFields()) as GoalFields;
-  const startText = opened.goal;
-  const startCriteria = JSON.stringify(opened.criteria);
-  let f = $state<GoalFields>(opened);
-  // Esc / backdrop / swipe asks before discarding a goal or criteria typed since it opened.
-  const dirty = $derived(f.goal !== startText || JSON.stringify(f.criteria) !== startCriteria);
+  const opened = untrack(() => $state.snapshot(initial)) ?? emptyFields();
+  let f = $state<GoalFields>(structuredClone(opened));
+  // Compare on dismissal only, so typing in a long goal does not serialize every field.
+  // titleEdited controls autofill and is not a change to the draft itself.
+  function canDiscard(): boolean | Promise<boolean> {
+    if (busy) return false;
+    if (JSON.stringify({ ...f, titleEdited: opened.titleEdited }) === JSON.stringify(opened)) return true;
+    return confirmer.ask('Your changes to this goal will be lost.', {
+      title: 'Discard unsaved changes?', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true,
+    });
+  }
+  let budgetEdited = false;
+  let targetEdited = false;
   let template = $state<GoalTemplateId | null>(null);
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -58,7 +65,10 @@
         if (ac.signal.aborted) return;
         repos = rows;
         reposError = null;
-        if (!f.repoId && !f.continueLoop && rows.length === 1) f.repoId = rows[0].id;
+        if (!f.repoId && !opened.repoId && !f.continueLoop && rows.length === 1) {
+          // Auto-selecting the only repository is part of the pristine defaults.
+          f.repoId = opened.repoId = rows[0].id;
+        }
       },
       (e) => { if (!ac.signal.aborted) reposError = loadErrorText(e); },
     );
@@ -89,13 +99,27 @@
     f.criteria = f.criteria.map((c, k) => (k === i ? { ...c, ...p } : c));
   }
   /** The criteria as the last template left them: replacing those needs no confirm. */
-  let templateCriteria = '';
+  let templateCriteria = JSON.stringify(opened.criteria);
   async function pickTemplate(id: GoalTemplateId): Promise<void> {
-    const edited = f.criteria.some((c) => c.text.trim()) && JSON.stringify(f.criteria) !== templateCriteria;
-    const title = goalTemplates.find((t) => t.id === id)?.title ?? 'this template';
-    if (edited && !(await confirmer.ask(`Replace your criteria and budget with “${title}”? Your goal text stays.`, { title: 'Use this template?', confirmLabel: 'Replace' }))) return;
+    const edited = JSON.stringify(f.criteria) !== templateCriteria;
+    const newTarget = id === 'research' ? 'research' : 'repo';
+    const changes: string[] = [];
+    if (edited) changes.push('Replace your edited criteria.');
+    if (targetEdited && newTarget !== f.work) {
+      changes.push(newTarget === 'repo' ? 'Switch back to a repository.' : 'Switch to research without a repository.');
+    }
+    if (changes.length && !(await confirmer.ask(changes.join(' '), {
+      title: 'Use this template?', confirmLabel: 'Use template', cancelLabel: 'Keep editing', danger: edited,
+    }))) return;
+    // Re-read after confirmation. The default repository may have loaded in the meantime.
+    const next = applyTemplate(f, id);
+    if (budgetEdited) {
+      next.iterations = f.iterations;
+      next.activeS = f.activeS;
+    }
+    if (next.work !== f.work) targetEdited = false;
     template = id;
-    f = applyTemplate(f, id);
+    f = next;
     templateCriteria = JSON.stringify(f.criteria);
   }
 
@@ -108,7 +132,7 @@
       const spec = toSpec(f);
       const res = f.continueLoop ? await continueLoopAsGoal(f.continueLoop.id, spec) : await startGoal(workspaceId, spec);
       toasts.success('Goal started', spec.title);
-      onclose();
+      onclose(true);
       router.go(runRoutePath(res.workflow.id, res.run.id));
     } catch (e) {
       error = loadErrorText(e);
@@ -118,7 +142,7 @@
   }
 </script>
 
-<Modal title={f.continueLoop ? 'Continue as a goal' : 'New goal'} width={640} bottom dismissable={!busy} {dirty} {onclose}>
+<Modal title={f.continueLoop ? 'Continue as a goal' : 'New goal'} width={640} bottom dismissable={!busy} onbeforeclose={canDiscard} onclose={() => onclose()}>
   <form class="gf" id="{ids}-form" data-testid="wf-goal-form" onsubmit={(e) => { e.preventDefault(); void start(); }}>
     <label class="lbl" for="{ids}-goal">Goal</label>
     <textarea id="{ids}-goal" class="input gf-in" rows="3" dir="auto" data-testid="wf-goal-field-goal" placeholder={example}
@@ -169,14 +193,14 @@
       <p class="hint">Earlier person verifications are not carried over: they were for earlier work.</p>
     {:else}
       <div class="work" data-testid="wf-goal-field-work">
-        <label class="radio"><input type="radio" name="{ids}-work" checked={f.work === 'repo'} onchange={() => (f.work = 'repo')} />A repository</label>
+        <label class="radio"><input type="radio" name="{ids}-work" checked={f.work === 'repo'} onchange={() => { f.work = 'repo'; targetEdited = true; }} />A repository</label>
         {#if f.work === 'repo'}
           <div class="pick">
-            <select class="input gf-in" aria-label="Repository" value={f.repoId} onchange={(e) => { f.repoId = e.currentTarget.value; f.base = ''; }}>
+            <select class="input gf-in" aria-label="Repository" value={f.repoId} onchange={(e) => { f.repoId = e.currentTarget.value; f.base = ''; targetEdited = true; }}>
               <option value="">{reposError ? 'Couldn’t load the repositories' : repos.length ? 'Pick a repository' : 'No repositories in this workspace'}</option>
               {#each repos as r (r.id)}<option value={r.id} title={r.path}>{r.name}</option>{/each}
             </select>
-            <select class="input gf-in" aria-label="From" value={f.base} disabled={!f.repoId || branchesLoading} onchange={(e) => (f.base = e.currentTarget.value)}>
+            <select class="input gf-in" aria-label="From" value={f.base} disabled={!f.repoId || branchesLoading} onchange={(e) => { f.base = e.currentTarget.value; targetEdited = true; }}>
               <option value="">{branchesLoading ? 'Loading branches…' : 'From the current commit'}</option>
               {#each branches as b (b.name)}<option value={b.name}>From {b.name}</option>{/each}
             </select>
@@ -184,7 +208,7 @@
           {#if reposError}<LoadState what="the repositories" variant="compact" error={reposError} empty onretry={() => reposTry++} />{/if}
           {#if branchesError}<LoadState what="the branches" variant="compact" error={branchesError} empty onretry={() => branchesTry++} />{/if}
         {/if}
-        <label class="radio"><input type="radio" name="{ids}-work" checked={f.work === 'research'} onchange={() => (f.work = 'research')} />Research — no repository</label>
+        <label class="radio"><input type="radio" name="{ids}-work" checked={f.work === 'research'} onchange={() => { f.work = 'research'; targetEdited = true; }} />Research — no repository</label>
       </div>
     {/if}
 
@@ -192,9 +216,9 @@
     <div class="budget" data-testid="wf-goal-field-budget">
       <label class="inline">Up to
         <input class="input gf-in num" type="number" min="1" max={MAX_ITERATIONS} aria-label="Iterations" value={f.iterations}
-          oninput={(e) => (f.iterations = Number(e.currentTarget.value) || 1)} /> iterations</label>
+          oninput={(e) => { f.iterations = Number(e.currentTarget.value) || 1; budgetEdited = true; }} /> iterations</label>
       <label class="inline">and
-        <select class="input gf-in" aria-label="Active time" value={f.activeS} onchange={(e) => (f.activeS = Number(e.currentTarget.value))}>
+        <select class="input gf-in" aria-label="Active time" value={f.activeS} onchange={(e) => { f.activeS = Number(e.currentTarget.value); budgetEdited = true; }}>
           {#each activeChoices as o (o.s)}<option value={o.s}>{o.label}</option>{/each}
         </select> of active time</label>
     </div>
@@ -218,7 +242,7 @@
     {/if}
   </form>
   {#snippet footer()}
-    <button type="button" class="btn" disabled={busy} onclick={onclose}>Cancel</button>
+    <button type="button" class="btn" disabled={busy} onclick={async () => { if (await canDiscard()) onclose(); }}>Cancel</button>
     <button type="submit" class="btn primary" form="{ids}-form" data-testid="wf-goal-start" disabled={busy} title={problem?.text}>{busy ? 'Starting…' : 'Start goal'}</button>
   {/snippet}
 </Modal>

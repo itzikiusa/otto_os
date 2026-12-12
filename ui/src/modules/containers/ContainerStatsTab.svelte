@@ -13,14 +13,18 @@
   import { formatBytes, formatCount } from '../../lib/metric-format';
   import type { ContainerStatsResp } from '../../lib/api/types/containers';
 
+  import { diagnosticsFor } from './diagnostics';
+
   interface Props {
+    contextKey: string;
     containerId: string;
     containerName: string;
     running: boolean;
   }
-  let { containerId, containerName, running }: Props = $props();
+  let { contextKey, containerId, containerName, running }: Props = $props();
 
   const MAX_POINTS = 30;
+  const session = untrack(() => diagnosticsFor(contextKey, containerId));
 
   let latest = $state<ContainerStatsResp | null>(null);
   let cpuHistory = $state.raw<number[]>([]);
@@ -64,16 +68,17 @@
     const id = containerId;
     const isRunning = running;
     untrack(() => {
-      latest = null;
-      cpuHistory = [];
-      memHistory = [];
+      if (!isRunning) session.frozen = undefined;
+      latest = session.frozen ?? null;
+      cpuHistory = latest ? [latest.cpu_percent] : [];
+      memHistory = latest ? [latest.memory_percent] : [];
       netRxRate = null;
       netTxRate = null;
       blockReadRate = null;
       blockWriteRate = null;
       prevSnap = null;
       prevAtMs = 0;
-      paused = false;
+      paused = !!latest;
       error = null;
     });
     void id;
@@ -148,14 +153,16 @@
   {:else}
     <div class="ct-stats-bar">
       <span class="ct-stats-status">
-        {paused ? 'Sampling paused' : 'Live · every 2.5 s'}
+        {paused && latest ? `Sampling paused · ${new Date(latest.read_at).toLocaleTimeString()}` : 'Live · every 2.5 s'}
       </span>
       <button
         type="button"
         class="btn small"
         aria-pressed={paused}
+        disabled={!latest}
         onclick={() => {
           paused = !paused;
+          session.frozen = paused && latest ? latest : undefined;
           if (!paused) {
             prevSnap = null;
             prevAtMs = 0;

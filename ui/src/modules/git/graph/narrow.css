@@ -1,0 +1,32 @@
+/* The lane always starts at the leading edge. A ref is only allocated
+   space next to the metadata of its own row, never across all subjects. */
+.graphview .graph-panel.tight {
+  .gh-branch { display: none; }
+  .branch-cell {
+    position: absolute;
+    inset-inline-end: 0;
+    inset-block-end: 3px;
+    max-inline-size: 44%;
+    justify-content: flex-end;
+  }
+  .branch-cell:not(:has(> *)) { display: none; }
+  .graph-row:has(.branch-cell > *) .ci-meta { padding-inline-end: 44%; }
+  .wip-row .branch-cell { inset-block-end: auto; inset-block-start: 6px; }
+  .wip-row .ci-meta { padding-inline-end: 0; }
+  .ci-subject {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .ci-meta { gap: 6px; overflow: hidden; white-space: nowrap; }
+  .ci-date { order: -1; }
+}
+
+/* Review-first borrows the graph column without changing its saved width. */
+.ld-main:has(.detail-pane:not(.sheet) .review-bar) {
+  > .ld-content, > [role="separator"] { display: none; }
+  .detail-pane { flex: 1; }
+}

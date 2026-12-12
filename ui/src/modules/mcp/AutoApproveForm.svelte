@@ -260,7 +260,9 @@
       </label>
     {/if}
     {#if (kind === 'category' && category === 'Channels') || (kind === 'tool' && slackBotTool(tool))}
-      <p class="hint">Slack rules cover bot posts and reactions. Agents always ask before acting as you.</p>
+      <p class="hint">Slack rules cover bot posts and reactions. Agents always ask before acting as you.
+        An omitted sender differs from as=bot. The channel names daily and #daily are distinct in an exact filter.
+        To cover both spellings, check the tool’s Slack approval rules and choose its resolved channel.</p>
     {/if}
 
     {#if irreversible}
@@ -276,7 +278,7 @@
         </label>
       </div>
     {/if}
-    <p class="hint">Every auto-approved call is still recorded in Activity → Audit as “Auto approved”, naming this rule.</p>
+    <p class="hint">Audit records each auto-approved call and the rule that allowed it.</p>
   </div>
 
   {#snippet footer()}

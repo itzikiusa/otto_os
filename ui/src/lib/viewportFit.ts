@@ -14,8 +14,7 @@
 //     the layout viewport keeps its height (`innerHeight`), only the visual
 //     viewport shrinks — the keyboard is innerHeight − vv.height.
 //   Android "resizes-content" (older Chrome, other browsers): both shrink, so
-//     the gap is measured against the tallest height seen at this WIDTH (a
-//     rotation starts a new baseline).
+//     the gap is measured against the last keyboard-free height at this width.
 // `--app-h` is the visual height in both cases, so nothing is subtracted
 // twice. A text field must have focus too: a hardware keyboard, Safari's
 // toolbars or a split-screen resize never count as the keyboard.
@@ -181,6 +180,7 @@ export function fitToVisualViewport(win: Win, root: Root): void {
     for (const f of listeners) f(current);
   };
   let appTop = 0;
+  let settlingKeyboard = false;
   const sync = (): void => {
     const focused = isTextEntry(win.document?.activeElement);
     if (Math.abs(vv.scale - 1) > 0.01) {
@@ -200,7 +200,12 @@ export function fitToVisualViewport(win: Win, root: Root): void {
     trace('fit', { h: vv.height, top: vv.offsetTop, appTop: `${appTop}→${top}` });
     appTop = top;
     root.style.setProperty('--app-top', `${top}px`);
-    base = nextBaseline(base, win.innerWidth ?? 0, win.innerHeight ?? vv.height, vv.height);
+    // Same-width window/split-screen resizes can shorten *both* viewports.
+    // Rebase while unfocused, except during a keyboard transition (tapping
+    // Send or moving focus to a different field can briefly blur the editor).
+    const layout = win.innerHeight ?? vv.height;
+    if (!focused && !settlingKeyboard && Math.abs(layout - vv.height) <= 1) base = null;
+    base = nextBaseline(base, win.innerWidth ?? 0, layout, vv.height);
     const next = keyboardState(base.height, vv.height, focused);
     emit(next);
   };
@@ -218,8 +223,12 @@ export function fitToVisualViewport(win: Win, root: Root): void {
   // at once.
   let timer: ReturnType<typeof setTimeout> | undefined;
   const later = (): void => {
+    // Hardware focus (including tablet autofocus) never raised a keyboard.
+    // A resize immediately after such a blur is a real window change.
+    settlingKeyboard ||= current.open;
     clearTimeout(timer);
     timer = setTimeout(() => {
+      settlingKeyboard = false;
       trace('recheck');
       sync();
     }, 400);
@@ -231,7 +240,7 @@ export function fitToVisualViewport(win: Win, root: Root): void {
   const onOrient = (): void => {
     sync();
     clearTimeout(timer);
-    timer = setTimeout(sync, 200);
+    timer = setTimeout(() => { settlingKeyboard = false; sync(); }, 200);
   };
   win.addEventListener?.('orientationchange', onOrient);
 }

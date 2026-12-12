@@ -5,6 +5,8 @@
 // instance as `runs` and delegates its public methods here.
 
 import { api, ApiError, isAbortError } from '../../api/client';
+import { executionTarget } from '../../database/connectionTarget';
+import { connectionList } from '../connectionList.svelte';
 import { confirmer } from '../../confirm.svelte';
 import type {
   Connection,
@@ -228,6 +230,10 @@ export class DbQueryRunsStore {
     // Scope to the active database (so unqualified tables resolve) unless a
     // node was passed — `null` included, which means "no scope".
     const scopeNode = node === undefined ? this.db.activeDb || null : node;
+    const destination = origin ? executionTarget(origin, scopeNode) : '';
+    const settingsCurrent = origin && connectionList.captureRevision(origin);
+    const activeDb = this.db.activeDb;
+    const targetChanged = () => !settingsCurrent?.() || this.db.selectedConnId !== id || this.db.activeDb !== activeDb;
     t.running = true;
     t.error = null;
     t.err_statement = null;
@@ -290,15 +296,15 @@ export class DbQueryRunsStore {
           const guarded = origin?.environment === 'prod' || origin?.read_only === true;
           opts?.awaitingHuman?.(guarded ? 'Waiting for the typed write confirm' : 'Waiting for you to allow the write');
           const answer: GuardedWriteAnswer = guarded
-            ? await this.confirmGuardedWrite(origin, e, opts?.agentLabel)
+            ? await this.confirmGuardedWrite(origin, e, opts?.agentLabel, destination)
             : (await (opts?.confirmWrite?.() ?? Promise.resolve(false)))
               ? 'confirmed'
               : 'declined';
-          if (answer !== 'confirmed' || stopped()) {
+          if (answer !== 'confirmed' || stopped() || targetChanged()) {
             // A mistyped name was already explained by the gate.
-            if (answer !== 'mismatch') toasts.info('Write canceled');
+            if (answer !== 'mismatch') toasts.info(targetChanged() ? 'Target changed. Run again to confirm.' : 'Write canceled');
             if (t.pending?.queryId === queryId) this.clearPending(t);
-            if (outcome) Object.assign(outcome, { status: 'cancelled', error: 'the user declined the write' });
+            if (outcome) Object.assign(outcome, { status: 'cancelled', error: targetChanged() ? 'the execution target changed' : 'the user declined the write' });
             return null;
           }
           readOnly = false;
@@ -308,11 +314,11 @@ export class DbQueryRunsStore {
           // guarded connection. Ask for a typed confirmation and, if granted,
           // retry with the explicit confirm flag.
           opts?.awaitingHuman?.('Waiting for the typed write confirm');
-          const answer = await this.confirmGuardedWrite(origin, e, opts?.agentLabel);
-          if (answer !== 'confirmed' || stopped()) {
-            if (answer !== 'mismatch') toasts.info('Write canceled');
+          const answer = await this.confirmGuardedWrite(origin, e, opts?.agentLabel, destination);
+          if (answer !== 'confirmed' || stopped() || targetChanged()) {
+            if (answer !== 'mismatch') toasts.info(targetChanged() ? 'Target changed. Run again to confirm.' : 'Write canceled');
             if (t.pending?.queryId === queryId) this.clearPending(t);
-            if (outcome) Object.assign(outcome, { status: 'cancelled', error: 'the user declined the write' });
+            if (outcome) Object.assign(outcome, { status: 'cancelled', error: targetChanged() ? 'the execution target changed' : 'the user declined the write' });
             return null;
           }
           result = await post(true);
@@ -453,6 +459,7 @@ export class DbQueryRunsStore {
     conn: Pick<Connection, 'name' | 'environment'> | null,
     blocked?: unknown,
     agentLabel?: string,
+    destination = '',
   ): Promise<GuardedWriteAnswer> {
     if (!conn) return 'declined';
     const prod = conn.environment === 'prod';
@@ -477,7 +484,7 @@ export class DbQueryRunsStore {
       : prod
         ? 'Confirm production write'
         : 'Confirm write on a read-only connection';
-    const typed = await confirmer.promptText(who + body, {
+    const typed = await confirmer.promptText((destination ? destination + '\n\n' : '') + who + body, {
       title,
       confirmLabel: blockingKeys ? 'Run KEYS' : 'Run write',
       placeholder: conn.name,
@@ -510,6 +517,10 @@ export class DbQueryRunsStore {
     // an explicit `null` (a grid edit of a result that ran unscoped) stays
     // unscoped instead of landing in whatever database is selected now.
     const scopeNode = node === undefined ? this.db.activeDb || null : node;
+    const destination = origin ? executionTarget(origin, scopeNode) : '';
+    const settingsCurrent = origin && connectionList.captureRevision(origin);
+    const activeDb = this.db.activeDb;
+    const targetChanged = () => !settingsCurrent?.() || this.db.selectedConnId !== id || this.db.activeDb !== activeDb;
     const post = (confirmWrite: boolean): Promise<QueryResult> =>
       api.post<QueryResult>(`${this.db.connBase(id)}/query`, {
         statement: sql,
@@ -522,9 +533,9 @@ export class DbQueryRunsStore {
       return res;
     } catch (e) {
       if (isWriteBlocked(e)) {
-        const answer = await this.confirmGuardedWrite(origin, e);
+        const answer = await this.confirmGuardedWrite(origin, e, undefined, destination);
         if (answer !== 'confirmed') return { canceled: answer };
-        if (accessEpoch !== this.db.accessEpoch || connEpoch !== this.db.epochs.of(id)) return { canceled: 'stale' };
+        if (targetChanged() || accessEpoch !== this.db.accessEpoch || connEpoch !== this.db.epochs.of(id)) return { canceled: 'stale' };
         const res = await post(true);
         this.db.conn.touchActivity?.(id);
         return res;

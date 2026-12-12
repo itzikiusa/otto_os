@@ -73,7 +73,7 @@
   import { openExternal } from '../../../lib/external';
   import { codeReader } from './codeReader.svelte';
   import { runCodeAction, type CodeActionHost } from './codeBlocks';
-  import { splitLocation } from './chatMarkdown';
+  import { splitLocation, renderQuotedPaths } from './chatMarkdown';
   import { resolvePath } from './format';
   import { activatePathLink, resolvePathLinksBatch, showPathLinkMenu, PATH_LINK_CTX, type PathLinkTarget } from '../../../lib/pathLinks/open';
   import Lightbox from '../../../lib/components/Lightbox.svelte';
@@ -83,6 +83,7 @@
 
   interface Props {
     md: string;
+    literalPaths?: boolean;
     /** Compact variant for tool-result text / notes. */
     small?: boolean;
     /** Active streaming turn: cache completed paragraphs/fences without polluting `mdCache` on tail deltas. */
@@ -91,7 +92,7 @@
      *  Pass false for the person's own messages. */
     emoji?: boolean;
   }
-  let { md, small = false, streaming = false, emoji = true }: Props = $props();
+  let { md, literalPaths = false, small = false, streaming = false, emoji = true }: Props = $props();
   const ctx = getContext<(Partial<ConvContext> & { issueUrl?: (n: number, kind?: 'pr' | 'issue') => string | null }) | undefined>(CONV_CTX);
   // File references resolve against the session's folders (lib/pathLinks): the
   // conversation view's session, or the Threads runtime thread hosting us.
@@ -122,6 +123,7 @@
   let streamRender: StreamingBlocksRenderer | null = null;
   let streamKey = '';
   const rendered = $derived.by((): { blocks: string[]; openFence: { lang: string; code: string } | null } => {
+    if (literalPaths) return { blocks: [renderQuotedPaths(md)], openFence: null };
     const fenced = FENCE.test(md);
     const cacheable = !fenced || hlReady;
     const withEmoji = emoji && agentEmojiFor(md);
@@ -232,9 +234,7 @@
     }
   });
 
-  // Verify auto-detected file references in one batched `/fs/resolve` call once
-  // the block settles: stamp verified paths for 0ms clicks and demote misses
-  // so bogus prose tokens never lead to a broken "not found" page.
+  // Batch /fs/resolve once the block settles and demote misses.
   let verifyGen = 0;
   $effect(() => {
     const host = rootEl;
@@ -258,6 +258,10 @@
           a.classList.remove('file-ref-missing');
           a.title = `${res.path}${a.dataset.anchor ? `:${a.dataset.anchor}` : ''}`;
         } else {
+          if (literalPaths) { // Keep the DOM node owned by Svelte, strip all interaction.
+            for (const attr of a.getAttributeNames()) a.removeAttribute(attr);
+            continue;
+          }
           a.classList.add('file-ref-missing');
           delete a.dataset.resolvedPath;
           delete a.dataset.isDir;

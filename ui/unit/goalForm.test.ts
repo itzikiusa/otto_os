@@ -71,7 +71,10 @@ test('a template fills the criteria and the budget, never the goal', () => {
   assert.ok(f.criteria.every((c) => c.verify === 'agent' && c.how));
   assert.equal(f.iterations, 5);
   assert.equal(f.activeS, 7200); // 75 minutes → the next choice up
-  assert.equal(applyTemplate(filled(), 'research').work, 'research');
+  const research = applyTemplate({ ...filled(), repoId: 'r1', base: 'release' }, 'research');
+  assert.equal(research.work, 'research');
+  const coding = applyTemplate(research, 'go');
+  assert.deepEqual(toSpec(coding).work, { kind: 'build', repo_id: 'r1', base: 'release' });
 });
 
 test('the Insights handoff fills the goal and the title and marks the source', () => {

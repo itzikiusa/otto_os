@@ -101,6 +101,18 @@ test('browser page: dock starts detached, attaches a session, ask sends page + m
   // Its terminal mounts inside the dock.
   await expect(dock.locator('.xterm')).toBeVisible({ timeout: 15_000 });
 
+  // A user-requested session follows the view between a sheet and a rail.
+  await openFixture(page);
+  await ask.fill('Still drafting');
+  await page.getByTestId('open-side-panel').click();
+  await expect(page.locator('.rpanel')).toBeVisible();
+  await page.getByTestId('open-side-panel').click();
+  await expect(ask).toHaveValue('Still drafting');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole('dialog', { name: 'Agent' })).toContainText('E2E Shell');
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(dock).toContainText('E2E Shell');
+  await expect(ask).toHaveValue('Still drafting');
   // The binding survives a reload (persisted per workspace).
   await page.reload();
   await expect(page.locator('.shell')).toBeVisible({ timeout: 15_000 });
@@ -213,7 +225,8 @@ test('agent mode: the Side panel stays on the Browser module in a web session', 
   // The classic panel uses native tabs. A web session keeps the module even
   // when this device has the classic preference.
   await openPage(page, 'settings/browser');
-  await page.getByRole('radio', { name: /Classic session browser/ }).check();
+  await expect(page.getByRole('radio', { name: /Classic session browser/ })).toBeDisabled();
+  await page.evaluate(() => localStorage.setItem('otto_browser_panel_version', 'v1'));
   await page.reload();
   await expect(page.getByRole('radio', { name: /The Browser module/ })).toBeChecked();
   await openPage(page, 'agents');

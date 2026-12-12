@@ -18,13 +18,16 @@ test('workspace context previews all shared fields, sends version and preserves 
       stored = { ...stored, ...saved, context_version: stored.context_version + 1 };
       return route.fulfill({ json: stored });
     }
+    if (path.endsWith('/two/context')) return route.fulfill({ status: 503, json: { code: 'unavailable', message: 'Offline' } });
     if (path.endsWith('/context')) return route.fulfill({ json: stored });
     return route.fulfill({ json: [] });
   });
   await page.goto('/e2e/fixtures/workspace-context.html');
   await expect(page.getByRole('heading', { name: 'Workspace context', exact: true })).toBeVisible();
   await expect(page.getByLabel('Goal', { exact: true })).toHaveValue('Initial goal');
+  await expect(page.getByText(/Saved revision 3/)).toBeVisible();
   await page.getByLabel('Shared instructions').fill('Keep changes local');
+  await expect(page.getByText(/Saved revision 3.*Preview includes unsaved edits/)).toBeVisible();
   await page.getByLabel('Workspace memory', { exact: true }).fill('Use the office bastion');
   await page.getByLabel('References', { exact: true }).fill('docs/contracts/api.md\nhttps://example.test/design');
   await saveButton(page).click();
@@ -36,10 +39,17 @@ test('workspace context previews all shared fields, sends version and preserves 
   rejectSave = true;
   await page.getByLabel('Goal', { exact: true }).fill('Unsaved goal');
   await saveButton(page).click();
-  await expect(page.getByRole('alert')).toContainText('changed');
+  await expect(page.locator('[aria-live="assertive"]')).toContainText('changed');
+  const failure = page.locator('.save-err');
+  await expect(failure).toBeVisible();
+  await expect(failure).toContainText('Workspace context changed');
   await expect(page.getByLabel('Goal', { exact: true })).toHaveValue('Unsaved goal');
   await page.getByRole('button', { name: 'Reload saved context' }).click();
   await expect(page.getByLabel('Goal', { exact: true })).toHaveValue('Initial goal');
+  await page.getByRole('button', { name: 'Workspace two' }).click();
+  await expect(page.getByText('Workspace two · Saved revision unknown.')).toBeVisible();
+  await expect(page.getByLabel('Goal', { exact: true })).toHaveCount(0);
+  await expect(page.getByText(/Saved revision 4/)).toHaveCount(0);
 });
 
 test('late load and save responses cannot overwrite a different workspace draft', async ({ page }) => {

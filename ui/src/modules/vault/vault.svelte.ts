@@ -1,3 +1,5 @@
+import { vaultConflictKind } from './vaultConflict';
+import { passages } from './passages.svelte';
 import { refreshVisibleTree } from './treeRefresh';
 import { appendBacklinks, toBacklinkPage } from './backlinkPaging';
 import {
@@ -7,7 +9,7 @@ import {
   pushNavHistory, quoteSearchPathToken, recordRecentPath, remapVaultRename, sameVaultStatus,
   stepNavBack, stepNavForward, type VaultNoteViewMode,
 } from './vaultNavigation';
-export { linkSignature };
+export { linkSignature, vaultConflictKind };
 // Vault module store — the docs home. One class instance holds the vault
 // list + selection, the lazy file tree, the open note (edit/split/read), panels,
 // and status polling (only while the page is visible).
@@ -54,18 +56,6 @@ export interface TreeNode {
   loaded: boolean;
   loading: boolean;
   children: TreeNode[];
-}
-
-/** How a vault 409 should be handled. The daemon uses 409 both for a REAL
- *  optimistic-concurrency conflict ("note changed on disk") and for transient
- *  back-pressure ("indexing is busy" / "index is refreshing; retry"). Showing
- *  the conflict banner for the latter pushed users to "reload", discarding
- *  their draft over a condition that clears in a second. */
-export function vaultConflictKind(e: unknown): 'disk' | 'busy' | null {
-  if (!(e instanceof ApiError) || e.status !== 409) return null;
-  if (/changed on disk/i.test(e.message)) return 'disk';
-  if (/busy|refreshing|retry/i.test(e.message)) return 'busy';
-  return null;
 }
 
 const LAST_VAULT_KEY = 'otto_vault_last';
@@ -324,6 +314,7 @@ class VaultStore {
     this.okfReport = null; this.okfBusy = false; this.roots = []; this.treeLoading = false; this.treeError = '';
     this.docsRun = null; this.docsRuns = []; this.docsRunsSig = ''; this.docsAgentsDir = '';
     this.tabs = []; this.activeTab = -1; this.backStack = []; this.forwardStack = [];
+    passages.reset();
     this.pendingMatch = null; this.recentPaths = []; this.clearFileView(); this.centerMode = 'empty';
     if (!v) return;
     lsSet(LAST_VAULT_KEY, String(v.id));
@@ -647,11 +638,13 @@ class VaultStore {
     if (!opts.fromHistory && prevPath && prevPath !== path) {
       const nav = pushNavHistory(this.backStack, prevPath, path);
       this.backStack = nav.backStack; this.forwardStack = nav.forwardStack;
+      passages.keep(this.backStack);
     }
     this.recentPaths = recordRecentPath(this.recentPaths, path);
     lsSet(`${RECENTS_KEY}:${this.current.id}`, JSON.stringify(this.recentPaths));
     if (opts.matchText?.trim()) this.pendingMatch = { path, text: opts.matchText.trim(), seq: ++this.matchSeq };
     this.claimTab({ kind: 'note', path }, opts.newTab);
+    passages.open(path, opts.fromHistory);
     this.persistView();
     return true;
   }

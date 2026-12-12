@@ -1,6 +1,13 @@
 // Module-local types for the usage attribution + forecast features (B1).
 // Do NOT export from ui/src/lib/api/types.ts — these are usage-module-scoped.
 
+/** GET /usage/attribution. Existing API consumers default to all sessions. */
+export interface AttributionQuery {
+  by: AttributionDim;
+  days: number;
+  otto_only: boolean;
+}
+
 /** One row in an attribution GROUP BY response from `GET /usage/attribution`. */
 export interface AttributionRow {
   /** The grouped dimension value (repo id, branch name, origin tag, …). */

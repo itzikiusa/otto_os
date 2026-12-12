@@ -146,7 +146,7 @@ export function willLine(f: GoalFields, repoName: string | null): string {
 export function applyTemplate(f: GoalFields, id: GoalTemplateId): GoalFields {
   const t = templateGoal(id);
   const active = ACTIVE_OPTIONS.find((o) => o.s >= t.activeS)?.s ?? MAX_ACTIVE_S;
-  return { ...f, criteria: t.criteria, iterations: Math.min(MAX_ITERATIONS, t.iterations), activeS: active, work: t.research ? 'research' : f.work };
+  return { ...f, criteria: t.criteria, iterations: Math.min(MAX_ITERATIONS, t.iterations), activeS: active, work: t.research ? 'research' : 'repo' };
 }
 
 /** The Insights handoff (goal.md §4.2): Goal = the prompt, Title = its title. */

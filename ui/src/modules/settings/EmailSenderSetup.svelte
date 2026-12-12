@@ -43,6 +43,7 @@
   let savingBaseUrl = $state(false);
   /** Set when the saved domain couldn't be read: an empty box would otherwise
    *  look like "not set", one Save away from clearing the real value. */
+  let domainLoading = $state(true);
   let baseUrlError = $state('');
   /** Set when the sender status couldn't be read (inline, with Retry). */
   let loadError = $state('');
@@ -73,6 +74,7 @@
   }
 
   async function loadBaseUrl(): Promise<void> {
+    domainLoading = true;
     baseUrlError = '';
     try {
       const settings = await api.get<Record<string, unknown>>('/settings');
@@ -80,6 +82,8 @@
       fBaseUrl = savedBaseUrl = typeof v === 'string' ? v : '';
     } catch (e) {
       baseUrlError = loadErrorText(e);
+    } finally {
+      domainLoading = false;
     }
   }
 
@@ -91,7 +95,22 @@
       what: 'the sharing settings',
     }),
   );
-  const baseUrlInvalid = $derived(fBaseUrl.trim() !== '' && !/^https?:\/\/[^\s/]+/i.test(fBaseUrl.trim()));
+  function domain(value: string): URL | null {
+    try {
+      const url = new URL(value);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null;
+      return url;
+    } catch { return null; }
+  }
+  const baseUrlInvalid = $derived(!!fBaseUrl.trim() && !domain(fBaseUrl.trim()));
+  const linkStatus = $derived.by(() => {
+    const url = domain(savedBaseUrl.trim() || location.origin);
+    if (!url) return savedBaseUrl ? 'Check the saved domain' : 'Uses the request host';
+    const local = /^(?:localhost|127(?:\.\d+){3}|0\.0\.0\.0|\[::1?\])$/i.test(url.hostname) || url.hostname.endsWith('.localhost');
+    if (local && !savedBaseUrl.trim()) return `${url.origin} is local only. A LAN listener may supply a network address. Set a public domain for remote guests.`;
+    return local ? `${url.origin} is local only. Set a host your guests can reach.`
+      : `${url.origin}${url.pathname.replace(/\/+$/, '')} · Guest reachability unverified`;
+  });
 
   async function saveBaseUrl(): Promise<void> {
     if (baseUrlInvalid) return;
@@ -177,13 +196,19 @@
   <PageHeader title={sectionLabel('sharing')} subtitle="Emails one-time codes to guests of shared sessions" />
   <PageBody width="readable">
   <SectionIntro>Use a Gmail sender to verify each guest by email before they join a shared session.</SectionIntro>
+  <p class="invite-status" role="status">
+    Email · {loading ? 'Checking…' : loadError ? 'Unknown' : verifiedLabel}
+    {#if auth.isRoot} · Link · {domainLoading ? 'Checking…' : baseUrlError ? 'Unknown' : linkStatus}
+      {#if baseUrlDirty} · Unsaved domain excluded{/if}
+    {/if}
+  </p>
 
   <!-- ── Every live share link, across sessions ── -->
   <ActiveShareLinks />
 
   <!-- ── Gmail sender: status + setup form in one card ── -->
   <div class="section-title">Gmail sender</div>
-  <LoadState what="the email sender" {loading} error={loadError} empty={!status} onretry={() => void load()} rows={2}>
+  <LoadState variant="compact" what="the email sender" {loading} error={loadError} empty={!status} onretry={() => void load()} rows={2}>
   <div class="card s-card">
     <div class="status-row">
       <span class="status-address" class:unset={!status?.gmail_address} title={status?.gmail_address ?? undefined}>
@@ -294,11 +319,11 @@
         type="url"
         placeholder="https://otto.example.com"
         aria-invalid={baseUrlInvalid}
-        disabled={!!baseUrlError}
+        disabled={!!baseUrlError || domainLoading || savingBaseUrl}
         bind:value={fBaseUrl}
       />
       {#if baseUrlInvalid}
-        <span class="field-error">Start with https:// (or http://) followed by the host.</span>
+        <span class="field-error">Enter an HTTP or HTTPS address without credentials, query parameters or fragments.</span>
       {:else}
         <span class="hint">
           Used in share links and in the link emailed with the code. Leave empty to use the host the
@@ -307,7 +332,7 @@
       {/if}
     </div>
     <div class="form-actions">
-      <button class="btn" disabled={savingBaseUrl || !baseUrlDirty || baseUrlInvalid || !!baseUrlError} onclick={saveBaseUrl}>
+      <button class="btn" disabled={domainLoading || savingBaseUrl || !baseUrlDirty || baseUrlInvalid || !!baseUrlError} onclick={saveBaseUrl}>
         {savingBaseUrl ? 'Saving…' : 'Save domain'}
       </button>
     </div>
@@ -325,6 +350,7 @@
 </div>
 
 <style>
+  .invite-status { max-inline-size: var(--settings-col); overflow-wrap: anywhere; }
   /* Section chrome: shared PageHeader bar + scrolling PageBody. */
   .settings-section {
     display: flex;

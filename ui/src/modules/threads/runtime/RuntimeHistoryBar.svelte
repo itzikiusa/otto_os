@@ -75,12 +75,10 @@
   import { tick } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
-  import { captureReadingAnchor, type ReadingAnchor } from '../../../lib/readingAnchor';
+  import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../../../lib/readingAnchor';
   import { plural } from '../../../lib/plural';
   import { runtimeViews } from './runtimeView.svelte';
 
-  const INITIAL_ROW_CAP = 200;
-  const ROW_STEP = 200;
   const AUTO_LOAD_TOP_PX = 240;
 
   interface Props {
@@ -89,19 +87,16 @@
     olderTurns: number;
     loadingOlder: boolean;
     totalRows: number;
-    /** Index of the first currently mounted row (defaults to tail window `totalRows - rowCap`). */
-    windowStart?: number;
-    /** Number of currently mounted rows (defaults to `min(totalRows, rowCap)`). */
-    mountedRows?: number;
+    windowStart: number;
+    mountedRows: number;
     scroller: HTMLDivElement | null;
     streamEl: HTMLDivElement | null;
     onreleasebottom?: () => void;
     onprepended?: (before?: ReadingAnchor | null) => void;
     /** Shift a bounded viewport window earlier without unbounding mounted DOM rows. */
-    onshowearlier?: () => void;
+    onshowearlier: (before?: ReadingAnchor | null) => void;
     /** Jump to the start of loaded history inside a bounded viewport window. */
-    onjumptostart?: () => void;
-    rowCap?: number;
+    onjumptostart: () => void;
   }
 
   let {
@@ -118,13 +113,9 @@
     onprepended,
     onshowearlier,
     onjumptostart,
-    rowCap = $bindable(INITIAL_ROW_CAP),
   }: Props = $props();
 
-  const hiddenLocalRows = $derived(
-    windowStart !== undefined ? Math.max(0, windowStart) : Math.max(0, totalRows - rowCap),
-  );
-  const shownRows = $derived(mountedRows !== undefined ? mountedRows : Math.min(totalRows, rowCap));
+  const hiddenLocalRows = $derived(Math.max(0, windowStart));
   const olderError = $derived(runtimeViews.olderError[sessionId] ?? null);
   let barEl = $state<HTMLDivElement | null>(null);
   let busy = $state(false);
@@ -133,15 +124,22 @@
     if (busy || loadingOlder) return;
     onreleasebottom?.();
     if (hiddenLocalRows > 0) {
-      if (onjumptostart) {
-        onjumptostart();
-      } else {
-        rowCap = Math.min(totalRows, Math.max(rowCap, INITIAL_ROW_CAP));
-      }
+      onjumptostart();
       await tick();
       onprepended?.();
     }
     if (scroller) scroller.scrollTop = 0;
+  }
+
+  function currentAnchor(el: HTMLElement): ReadingAnchor | null {
+    const line = captureReadingAnchor(el);
+    if (line) return line;
+    // The history controls can cover the entire hit-test area on a phone.
+    // Retain the first row by identity even for a server page over 200 rows.
+    const first = el.querySelector<HTMLElement>('[data-rt-msg],[data-rt-work]');
+    if (!first) return null;
+    const attribute = first.hasAttribute('data-rt-msg') ? 'data-rt-msg' : 'data-rt-work';
+    return { attribute, id: first.getAttribute(attribute)!, rowTop: first.getBoundingClientRect().top - el.getBoundingClientRect().top };
   }
 
   async function loadMore(): Promise<void> {
@@ -153,19 +151,20 @@
     );
     const el = scroller;
     const content = streamEl;
-    const before = el ? captureReadingAnchor(el) : null;
+    const before = el ? currentAnchor(el) : null;
     const anchor = (barEl?.nextElementSibling ?? null) as HTMLElement | null;
     const beforeAnchorDocY =
       anchor && el ? anchor.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop : null;
     const beforeH = content?.offsetHeight ?? el?.scrollHeight ?? 0;
     try {
       if (hiddenLocalRows > 0) {
-        if (onshowearlier) onshowearlier();
-        else rowCap += ROW_STEP;
+        onshowearlier();
       } else {
-        rowCap = Math.max(rowCap + ROW_STEP, Math.min(totalRows + ROW_STEP, rowCap + ROW_STEP));
         const loaded = await runtimeViews.loadOlder(sessionId);
-        if (!loaded) return;
+        if (!loaded || el !== scroller || !el?.isConnected) return;
+        // The new data can contain hundreds of rows. Move the window to
+        // the retained message, without ever expanding its mounted limit.
+        onshowearlier(before);
       }
       await tick();
       if (el && el.isConnected) {
@@ -174,7 +173,7 @@
             anchor.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
           const delta = afterAnchorDocY - beforeAnchorDocY;
           if (Math.abs(delta) >= 0.5) el.scrollTop += delta;
-        } else {
+        } else if (!restoreReadingAnchor(el, before)) {
           const afterH = content?.offsetHeight ?? el.scrollHeight;
           const delta = afterH - beforeH;
           if (delta > 0) el.scrollTop += delta;
@@ -222,7 +221,14 @@
     };
     const onScroll = () => maybeAutoLoad(false);
     const onWheel = (e: WheelEvent) => {
-      if (e.deltaY < 0 && el.scrollTop <= AUTO_LOAD_TOP_PX) maybeAutoLoad(true);
+      // Away from the absolute top the native scroll event is authoritative.
+      // At the boundary a log or code block may still consume this gesture.
+      if (e.defaultPrevented || e.ctrlKey || e.deltaY >= 0 || el.scrollTop > 0) return;
+      for (const target of e.composedPath()) {
+        if (target === el) break;
+        if (target instanceof HTMLElement && target.scrollTop > 0 && /auto|scroll/.test(getComputedStyle(target).overflowY)) return;
+      }
+      maybeAutoLoad(true);
     };
     el.addEventListener('scroll', onScroll, { passive: true });
     el.addEventListener('wheel', onWheel, { passive: true });
@@ -245,18 +251,17 @@
         onretry={() => void loadMore()}
       />
     {:else}
-      <span class="rt-older-meta">Showing {shownRows} of {totalRows}{hasOlder && olderTurns > 0 ? ` (+${plural(olderTurns, 'earlier turn')})` : ''}</span>
+      <span class="rt-older-meta">Showing {mountedRows} of {totalRows}{hasOlder && olderTurns > 0 ? ` (+${plural(olderTurns, 'earlier turn')})` : ''}</span>
       <button
         type="button"
         class="btn small ghost"
         data-testid="runtime-load-older"
+        aria-busy={loadingOlder}
         disabled={busy || loadingOlder}
         onclick={() => void loadMore()}
       >
-        <Icon name="arrowUp" size={12} />
-        {#if loadingOlder}
-          Loading earlier…
-        {:else if hasOlder && olderTurns > 0}
+        {#if loadingOlder}<span class="spinner" aria-label="Loading earlier turns"></span>{:else}<Icon name="arrowUp" size={12} />{/if}
+        {#if hasOlder && olderTurns > 0 && !hiddenLocalRows}
           Load earlier ({plural(olderTurns, 'turn')})
         {:else}
           Show earlier ({hiddenLocalRows > 0 ? hiddenLocalRows : 'more'})
@@ -285,6 +290,7 @@
     gap: 6px;
     padding-block-end: 12px;
   }
+  .rt-older .spinner { inline-size: 12px; block-size: 12px; }
   .rt-older-meta {
     font-size: var(--fs-xs);
     color: var(--text-dim);

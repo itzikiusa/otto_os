@@ -27,8 +27,8 @@
   import { isTouchFirst } from '../../lib/enterSends';
   import { trackComposerFocus, typingChrome } from './threadsTyping'; import { consumeThreadDraftHandoff } from './recapThreadConsumer';
   import { SCRATCH_WORKSPACE_ID, ws } from '../../lib/stores/workspace.svelte';
-  import ThreadCanvas from './ThreadCanvas.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const ThreadCanvas = lazyComponent(() => import('./ThreadCanvas.svelte'));
   const ThreadInspector = lazyComponent(() => import('./ThreadInspector.svelte'));
   const ThreadPopoverView = lazyComponent(() => import('./ThreadPopover.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -292,7 +292,7 @@
         e.preventDefault();
         const extra = liveThreadIds.find((id) => !threads.paneIds.includes(id));
         if (extra && threads.paneIds.length < 4) threads.openBeside(extra);
-        else threads.setLayout('split', liveThreadIds);
+        else pickLayout('split');
         return true;
       }
       if (e.key === '[' || e.key === ']') {
@@ -341,22 +341,28 @@
         ? [{ id: 'threads.mcp-servers', title: 'MCP servers for this thread', group: 'Threads', keywords: 'mcp tools servers missing', run: () => mcpServersSheet.open(focused!.id) }]
         : []),
       {
+        id: 'threads.layout.reading',
+        title: reading ? 'Leave reading layout' : 'Use reading layout',
+        group: 'Threads',
+        run: () => threadsChrome.setReading(!reading),
+      },
+      {
         id: 'threads.layout.single',
         title: 'Threads layout: 1-up single view',
         group: 'Threads',
-        run: () => threads.setLayout('single', liveThreadIds),
+        run: () => pickLayout('single'),
       },
       {
         id: 'threads.layout.split',
         title: 'Threads layout: 2-up Split view',
         group: 'Threads',
-        run: () => threads.setLayout('split', liveThreadIds),
+        run: () => pickLayout('split'),
       },
       {
         id: 'threads.layout.grid',
         title: 'Threads layout: 4-up Grid view',
         group: 'Threads',
-        run: () => threads.setLayout('grid', liveThreadIds),
+        run: () => pickLayout('grid'),
       },
       {
         id: 'threads.toggle.inspector',
@@ -424,8 +430,9 @@
   // the space left of it (`--thread-card-reserve` on .th-stage), so the card
   // never covers a message. Anywhere else the card heads the right panel.
   // Hidden with its ×, remembered on this device; ⋯ › View brings it back.
+  const reading = $derived(threadsChrome.reading && !!focused && isRuntimeThread(focused));
   const cardRoom = $derived(
-    cardFloats({
+    !reading && cardFloats({
       centerWidth,
       compact,
       rightPanel: threads.inspectorOpen,
@@ -453,7 +460,7 @@
     const items = threadsPageMenu(
       {
         threadItems,
-        layout: threads.layoutMode,
+        layout: threads.layoutMode, reading,
         terminalOpen: threadsChrome.terminalOpen,
         cardOn: cardRoom ? threadsChrome.cardVisible : null,
         threadId: target?.id ?? null,
@@ -469,6 +476,7 @@
         related: (id) => relatedPopover.open(id),
         toggleCard: () => threadsChrome.toggleCard(),
         layout: pickLayout,
+        toggleReading: target && isRuntimeThread(target) ? () => threadsChrome.setReading(!reading) : undefined,
         toggleTerminal: () => threadsChrome.setTerminal(!threadsChrome.terminalOpen),
         toggleSidebar: !viewport.navDrawer && pageNav.toggle ? () => pageNav.toggle?.() : undefined,
         setMidTurn: (m) => threadPrefs.setMidTurn(m),
@@ -525,6 +533,7 @@
   );
 
   function pickLayout(mode: ThreadsLayoutMode): void {
+    threadsChrome.setReading(false);
     threads.setLayout(mode, liveThreadIds);
   }
 </script>
@@ -592,7 +601,7 @@
             {:else if showWelcomeStage}
               <LazyMount lazy={NewThreadStageView} what="the new thread" variant="panel" props={{}} />
             {:else}
-              <ThreadCanvas onstartroom={(sid) => (roomSessionId = sid)} />
+              <LazyMount lazy={ThreadCanvas} what="the conversation" variant="panel" props={{ reading, onstartroom: (sid: string) => (roomSessionId = sid) }} />
             {/if}
             {#if cardShown && cardIdle && contextCwd && DetailsCardView.component}
               <div class="th-card-float">

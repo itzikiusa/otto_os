@@ -178,6 +178,9 @@ test('the Side panel button and shortcut return to the same thread file and line
     await expect(page.getByTestId('threads-tab-files')).toHaveAttribute('aria-selected', 'true');
     await expect(files.getByRole('tab', { name: 'out.html' })).toHaveAttribute('aria-selected', 'true');
     await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
+    await page.locator('a.file-ref', { hasText: 'results/out.html' }).last().press('Enter');
+    await expect(files.getByRole('tab', { name: 'out.html' })).toBeFocused();
+    await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
     await expect(draft).toHaveValue('Keep my draft and source position');
     await expect(page.locator('.rpanel')).toHaveCount(0);
   }
@@ -244,4 +247,129 @@ test('a widened thread panel responds immediately to the divider and remembers t
   await expect.poll(width).toBe(wide - 10);
   await divider.press('Enter');
   await expect.poll(width).toBe(initial);
+});
+
+test('closing a report whose source was paged out lands in the composer', async ({ page }) => {
+  await page.setViewportSize({ width: 1540, height: 920 });
+  await setupFileThread(page, workspaceId, false);
+  const link = page.locator('a.file-ref', { hasText: 'results/out.html' }).last();
+  await link.press('Enter');
+  const report = page.getByRole('tab', { name: 'out.html' });
+  await expect(report).toBeFocused();
+  await link.evaluate(el => el.remove());
+  await report.press('Escape');
+  await expect(page.getByTestId('threads-inspector')).toBeHidden();
+  await expect(page.getByTestId('runtime-composer')).toBeFocused();
+});
+
+test('reading and working layouts keep independent places beside the same file and draft', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1680, height: 920 });
+  const answer = Array.from({ length: 90 }, (_, i) =>
+    'Paragraph ' + i + '. A queued change should keep the last edit and retry it when the connection returns to the device.\n\n').join('');
+  await setupFileThread(page, workspaceId, false, answer);
+  const draft = page.getByTestId('runtime-composer');
+  await draft.fill('Keep my selection');
+  await draft.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(5, 7));
+  await page.locator('a.file-ref', { hasText: 'results/out.html' }).last().press('Enter');
+  const files = page.getByTestId('inspector-files-tab');
+  await files.getByRole('button', { name: 'Source' }).click();
+  const source = files.locator('.cm-scroller');
+  await source.evaluate(el => el.scrollTop = 2200);
+  const scroll = page.locator('.rt-scroll');
+  const toggle = async (on: boolean) => {
+    await page.getByTestId('threads-thread-menu').click();
+    await page.locator('.ctx-menu').first().getByRole('menuitem', { name: 'View', exact: true }).click();
+    await page.locator('.ctx-submenu').getByRole('menuitemcheckbox', { name: on ? 'Reading layout' : 'Leave reading layout' }).click();
+    await expect(page.locator('.tc-canvas.reading')).toHaveCount(on ? 1 : 0);
+    await expect(draft).toHaveValue('Keep my selection');
+    expect(await draft.evaluate((node: HTMLTextAreaElement) => [node.selectionStart, node.selectionEnd])).toEqual([5, 7]);
+    await expect.poll(() => source.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
+    await expectNoHorizontalOverflow(page);
+  };
+  const go = async (n: number) => {
+    const p = scroll.getByText('Paragraph ' + n + '.', { exact: false }).last();
+    const box = (await scroll.boundingBox())!;
+    await scroll.hover();
+    await page.mouse.wheel(0, Math.round((await p.boundingBox())!.y - box.y - box.height / 2));
+    await expect(p).toBeInViewport();
+    return scroll.evaluate(el => el.scrollTop);
+  };
+  const working = await go(28);
+  const width = (await scroll.locator('.rt-col').boundingBox())!.width;
+  await toggle(true);
+  expect((await scroll.locator('.rt-col').boundingBox())!.width).toBeLessThan(width);
+  await expect(scroll.getByText('Paragraph 28.').last()).toBeInViewport();
+  const reading = await go(60);
+  await page.screenshot({ path: info.outputPath('reading-layout.png'), animations: 'disabled' });
+  await toggle(false);
+  await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeCloseTo(working, -1);
+  await toggle(true);
+  await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeCloseTo(reading, -1);
+});
+
+test('duplicate filenames get distinct visible labels and separate file and panel actions', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1600, height: 920 });
+  await page.addInitScript(() => localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ surfaces: ['files', 'flow'] })));
+  await setupFileThread(page, workspaceId, false, 'See `results/retry.md` and `archive/retry.md`. ');
+  const panel = page.getByTestId('threads-inspector');
+  for (const name of ['results/retry.md', 'archive/retry.md']) {
+    await page.locator('a.file-ref', { hasText: name }).last().press('Enter');
+    await expect(panel.getByRole('heading', { name: 'Design notes' })).toBeVisible();
+  }
+  for (const name of ['results/retry.md', 'archive/retry.md']) {
+    const tab = panel.getByRole('tab', { name });
+    await expect(tab).toBeVisible();
+    await expect(tab).toContainText(name);
+  }
+  await page.screenshot({ path: info.outputPath('report-tabs.png'), animations: 'disabled' });
+  const fileMenu = panel.getByRole('button', { name: 'File actions' });
+  await expect(fileMenu).toHaveText('File');
+  const panelMenu = panel.getByRole('button', { name: 'Thread details actions' });
+  await expect(panelMenu).toHaveText('Panel');
+  await fileMenu.click();
+  for (const name of ['Close file', 'Copy full path']) await expect(page.getByRole('menuitem', { name })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await panelMenu.click();
+  await expect(page.getByRole('menuitem', { name: 'Widen panel' })).toBeVisible();
+});
+
+test('the same link rechecks a regenerated report and keeps its source offset', async ({ page }) => {
+  await page.setViewportSize({ width: 1580, height: 900 });
+  await setupFileThread(page, workspaceId, false);
+  let revision = 1;
+  await page.route('**/api/v1/fs/read?*', route => route.fulfill({ json: {
+    path: '/tmp/harbor/results/out.html', language: 'html', truncated: false,
+    content: '<h1>Report ' + revision + '</h1>\n' + ('<!-- revision ' + revision + ' -->\n').repeat(640),
+  } }));
+  const link = page.locator('a.file-ref', { hasText: 'results/out.html' }).last();
+  const files = page.getByTestId('inspector-files-tab');
+  await link.press('Enter');
+  const report = files.getByTestId('file-preview-html-frame').contentFrame().getByRole('heading');
+  await expect(report).toHaveText('Report 1');
+  revision = 2;
+  await link.press('Enter');
+  await expect(report).toHaveText('Report 2');
+  await files.getByRole('button', { name: 'Source' }).press('Enter');
+  const scroll = files.locator('.cm-scroller');
+  await scroll.evaluate(el => el.scrollTop = 2200);
+  await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
+  revision = 3;
+  await link.press('Enter');
+  await expect(files.locator('.cm-content')).toContainText('revision 3');
+  await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
+});
+
+test('the narrow file view switch keeps focus while its action changes', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 820 });
+  await setupFileThread(page, workspaceId, true);
+  await page.locator('a.file-ref', { hasText: 'results/out.html' }).last().press('Enter');
+  const files = page.getByTestId('inspector-files-tab');
+  const source = files.getByRole('button', { name: 'Source' });
+  const preview = files.getByRole('button', { name: 'Preview' });
+  await source.press('Enter');
+  await expect(preview).toBeFocused();
+  await expect(files.locator('.cm-scroller')).toBeVisible();
+  await preview.press('Space');
+  await expect(source).toBeFocused();
+  await expect(files.getByTestId('file-preview-html-frame')).toBeVisible();
 });

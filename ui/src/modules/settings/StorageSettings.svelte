@@ -37,7 +37,9 @@
   $effect(() => saveStorageView({ open: view.open, days: { ...view.days }, scroll: view.scroll }));
 
   async function load(refresh = false): Promise<void> {
+    if (loading) return;
     loading = true;
+    preview = null;
     loadError = '';
     try {
       report = await api.get<StorageReport>(refresh ? '/admin/storage?refresh=true' : '/admin/storage');
@@ -77,6 +79,7 @@
 
   function groupSummary(group: string): string {
     if (!report) return '';
+    if (group === 'usage' && report.usage_store_note) return 'Breakdown unavailable';
     if (group === 'database') {
       const free = report.db_free_bytes > 0 ? ` · ${formatBytes(report.db_free_bytes)} reclaimable` : '';
       return `${formatBytes(report.db_file_bytes)}${free}`;
@@ -172,15 +175,17 @@
 <div class="settings-section" bind:this={root}>
   <PageHeader title={sectionLabel('storage')} subtitle="What Otto keeps on this Mac">
     {#snippet actions()}
+      {#if !loadError}
       <button class="btn" onclick={() => load(true)} disabled={loading || busy} data-keep title="Measure again">
         <Icon name="refresh" size={13} />
-        {loading && report ? 'Measuring…' : 'Refresh'}
+        {loading ? 'Measuring…' : 'Refresh'}
       </button>
+      {/if}
     {/snippet}
   </PageHeader>
-  <PageBody width="readable">
+  <PageBody width="readable" onrefresh={busy || loading ? undefined : () => load(true)}>
     <SectionIntro>
-      Sizes are measured when you open this page. Nothing is deleted unless you clean up a category here or switch on
+      Measuring storage leaves your files intact. Nothing is deleted unless you clean up a category here or switch on
       its automatic clean-up. Repositories, workspaces, vault notes, connections, secrets and live sessions are never
       touched.
     </SectionIntro>
@@ -188,7 +193,9 @@
       <LoadState what="storage sizes" {loading} error={loadError} empty={true} onretry={() => load()} variant="page" />
     {:else}
       <p class="summary" data-testid="storage-summary">
+        {#if loadError}<strong>Stale measurement</strong> · {/if}
         {formatBytes(report.data_dir_bytes)} in Otto’s data folder · measured {measuredAt}
+        {#if report.usage_store_note}<strong> · Partial breakdown. Usage tables are unavailable.</strong>{/if}
       </p>
       {#if loadError}
         <LoadState what="storage sizes" error={loadError} onretry={() => load(true)} variant="compact" />
@@ -200,13 +207,14 @@
           {/if}
           {#each groupCategories(report, g.id) as c (c.id)}
             {@const open = view.open === c.id}
+            {@const incomplete = c.group === 'usage' && !!report.usage_store_note}
             <div class="cat" class:open data-testid={`storage-cat-${c.id}`}>
               <button class="cat-row" aria-expanded={open} onclick={() => toggle(c.id)}>
                 <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
                 <span class="cat-label">{c.label}</span>
                 {#if c.retention_days > 0}<span class="auto" title="Automatic clean-up">{c.retention_days} d</span>{/if}
-                <span class="bar" aria-hidden="true"><span style:inline-size={share(c.bytes)}></span></span>
-                <span class="size">{formatBytes(c.bytes)}</span>
+                {#if !incomplete}<span class="bar" aria-hidden="true"><span style:inline-size={share(c.bytes)}></span></span>
+                <span class="size">{formatBytes(c.bytes)}</span>{:else}<span class="size">Unknown</span>{/if}
               </button>
               {#if open}
                 <div class="detail">
@@ -218,7 +226,9 @@
                       {/each}
                     </ul>
                   {/if}
-                  {#if c.cleanable}
+                  {#if incomplete}
+                    <p class="note">Skipped in cleanup until the usage store can be measured.</p>
+                  {:else if c.cleanable}
                     <div class="controls">
                       <label for={`older-${c.id}`}>Clean up older than</label>
                       <select id={`older-${c.id}`} class="input" value={String(daysFor(view, c.id))} disabled={busy} onchange={(e) => setDays(c, e)}>
@@ -228,6 +238,7 @@
                     </div>
                     {#if preview && preview.category === c.id}
                       <div class="preview" data-testid="storage-preview">
+                        {#if report.usage_store_note}<p class="note">Only {c.label} is included. Usage tables could not be measured.</p>{/if}
                         {#if preview.items.length === 0}
                           <p class="dim">Nothing in {c.label} is older than {preview.older_than_days} days.</p>
                         {:else}

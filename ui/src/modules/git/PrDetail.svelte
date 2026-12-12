@@ -737,14 +737,14 @@
               class:active={activeTab === t.id} onclick={() => selectTab(t.id)}>
               {t.label}
               {#if t.id === 'summary' && generalComments.length > 0}<span class="prd-tab-count" aria-hidden="true">{generalComments.length}</span>{:else if t.id === 'timeline' && commits}<span class="prd-tab-count" aria-hidden="true">{commits.length}</span>{/if}
-              {#if t.id === 'code' && stats}<span class="prd-tab-count" aria-hidden="true">{stats.files}{#if !viewport.isPhone} <span class="add">+{stats.add.toLocaleString()}</span> <span class="del">−{stats.del.toLocaleString()}</span>{/if}</span>{/if}
+              {#if t.id === 'code' && stats}<span class="prd-tab-count" aria-hidden="true">{stats.files}</span>{/if}
             </button>
           {/each}
         </div>
         {#if compactHead && !compactInfoOpen && stats && !viewport.isMobile}
           <span class="grow"></span>
           <span class="prd-stats prd-stats-compact" title="{pr.source_branch} → {pr.target_branch}">
-            <Icon name="file" size={12} /> {plural(stats.files, 'file')}
+            PR total · {plural(stats.files, 'file')}
             <span class="add">+{stats.add.toLocaleString()}</span>
             <span class="del">−{stats.del.toLocaleString()}</span>
           </span>

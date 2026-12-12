@@ -8,6 +8,7 @@
   // PDFs via <object> (the viewer runs no document script). Object URLs are
   // revoked on change and on destroy.
   import { awsApi, awsDownloadBlob } from '../../lib/api/aws';
+  import { s3CsvPreview } from './s3Model';
   import { copyWithToast } from '../../lib/clipboard';
   import Icon from '../../lib/components/Icon.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -72,40 +73,9 @@
     }
   });
   let csvRaw = $state(false);
-  const CSV_ROWS = 200;
-  const csv = $derived.by<string[][]>(() => {
-    if (kind !== 'csv' || !data?.text) return [];
-    const sep = obj.key.toLowerCase().endsWith('.tsv') ? '\t' : ',';
-    return data.text
-      .split(/\r?\n/)
-      .filter((l) => l.length)
-      .slice(0, CSV_ROWS + 2) // Header, displayed rows and one more to detect clipping.
-      .map((l) => splitCsvLine(l, sep));
-  });
-
-  /** One CSV line → cells, honouring "quoted, fields" and "" escapes. */
-  function splitCsvLine(line: string, sep: string): string[] {
-    if (sep === '\t' || !line.includes('"')) return line.split(sep);
-    const out: string[] = [];
-    let cur = '';
-    let quoted = false;
-    for (let i = 0; i < line.length; i++) {
-      const c = line[i];
-      if (quoted) {
-        if (c === '"' && line[i + 1] === '"') {
-          cur += '"';
-          i++;
-        } else if (c === '"') quoted = false;
-        else cur += c;
-      } else if (c === '"') quoted = true;
-      else if (c === sep) {
-        out.push(cur);
-        cur = '';
-      } else cur += c;
-    }
-    out.push(cur);
-    return out;
-  }
+  const csv = $derived(kind === 'csv' && data?.text
+    ? s3CsvPreview(data.text, obj.key.toLowerCase().endsWith('.tsv') ? '\t' : ',', !!data.truncated)
+    : null);
 
   // ── binary media (image / PDF) ──
   let mediaUrl = $state<string | null>(null);
@@ -189,11 +159,11 @@
     <button type="button" class="btn small" onclick={() => data?.text && void copyWithToast(data.text, 'preview content')}><Icon name="copy" size={12} /> Copy</button>
   </div>
   <div class="pv-body mono"><JsonTree value={json.value} /></div>
-{:else if kind === 'csv' && csv.length}
+{:else if kind === 'csv' && csv?.rows.length}
   <div class="pv-tools">
     <button class="btn small" onclick={() => (csvRaw = !csvRaw)}>{csvRaw ? 'Table' : 'Raw'}</button>
     {#if !csvRaw}
-      <span class="pv-dim">{csv.length > CSV_ROWS + 1 ? `First ${CSV_ROWS} rows` : plural(csv.length - 1, 'row')}</span>
+      <span class="pv-dim">{csv.clipped ? `First ${csv.rows.length - 1} rows` : plural(csv.rows.length - 1, 'row')}</span>
     {/if}
     <span class="pv-grow"></span>
     <button type="button" class="btn small" onclick={() => data?.text && void copyWithToast(data.text, 'preview content')}><Icon name="copy" size={12} /> Copy</button>
@@ -203,9 +173,9 @@
   {:else}
     <div class="pv-body">
       <table class="pv-csv">
-        <thead><tr>{#each csv[0] as h, i (i)}<th>{h}</th>{/each}</tr></thead>
+        <thead><tr>{#each csv.rows[0] as h, i (i)}<th>{h}</th>{/each}</tr></thead>
         <tbody>
-          {#each csv.slice(1, CSV_ROWS + 1) as row, ri (ri)}
+          {#each csv.rows.slice(1) as row, ri (ri)}
             <tr>{#each row as c, ci (ci)}<td>{c}</td>{/each}</tr>
           {/each}
         </tbody>
@@ -220,6 +190,9 @@
     </div>
   {/if}
   <pre class="pv-body pv-text">{data?.text ?? ''}</pre>
+{/if}
+{#if !loading && !error && csv?.partial}
+  <p class="pv-dim">The final record is incomplete. Only complete rows are counted.</p>
 {/if}
 {#if !loading && !error && data?.truncated && (kind === 'text' || kind === 'json' || kind === 'csv')}
   <p class="pv-dim">Truncated — showing the first 64 KB of {fmtBytes(size)}. Download for the whole object.</p>

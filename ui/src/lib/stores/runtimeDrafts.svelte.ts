@@ -55,6 +55,14 @@ export class RuntimeDrafts {
   private live = new Map<string, () => void>();
   /** Drafts no view holds, least recently released first. */
   private idle: string[] = [];
+  // Sidebar indicators must not create a writer (and GET) per row. Keep
+  // just a boolean for a draft whose buffer has left the idle cache.
+  private evicted = $state<Record<string, true>>({});
+  hasContent(id: string): boolean {
+    const d = this.byId[id];
+    if (d && (d.text.trim() || d.images.length || d.context.length)) return true;
+    return !!this.evicted[id] && (!d || !d.recovered);
+  }
   /** Evicted drafts still saving: a re-open loads after the save lands. */
   private settling = new Map<string, Promise<void>>();
   /** Threads deleted in this window (`forget`). */
@@ -88,6 +96,7 @@ export class RuntimeDrafts {
     this.live.clear();
     this.roots.clear();
     this.idle = [];
+    this.evicted = {};
     this.settling.clear();
     this.gone.clear();
     this.byId = {};
@@ -99,6 +108,8 @@ export class RuntimeDrafts {
   forget(id: string): (deleted: boolean) => void {
     const epoch = this.epoch;
     this.gone.add(id);
+    const hadContent = this.hasContent(id);
+    delete this.evicted[id];
     this.live.get(id)?.();
     this.live.delete(id);
     const draft = this.byId[id];
@@ -110,6 +121,7 @@ export class RuntimeDrafts {
       // Another identity signed in meanwhile: this draft is not theirs.
       if (deleted || this.epoch !== epoch) return void root?.dispose();
       this.gone.delete(id);
+      if (hadContent) this.evicted[id] = true;
       if (!draft) return;
       this.byId[id] = draft;
       if (root) this.roots.set(id, root);
@@ -165,6 +177,8 @@ export class RuntimeDrafts {
       if (d && (d.sending || d.reopening || d.stopping || d.saveStatus === 'error')) continue;
       excess--;
       this.idle = this.idle.filter((x) => x !== id);
+      if (this.hasContent(id)) this.evicted[id] = true;
+      else delete this.evicted[id];
       const done = this.roots.get(id)?.dispose(true);
       this.roots.delete(id);
       delete this.byId[id];

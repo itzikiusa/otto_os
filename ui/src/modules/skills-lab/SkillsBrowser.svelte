@@ -214,7 +214,12 @@
     if (await runInstallAll(cat)) await loadAll();
   }
   let driftedOnly = $state(initialBrowser.driftedOnly);
-  const cats = $derived(categoryCounts(groups));
+  const matching = $derived(filterGroups(groups, { query }));
+  const cats = $derived.by(() => {
+    const counts = categoryCounts(filterGroups(matching, { source, driftedOnly }));
+    if (category && !counts.some(([key]) => key === category)) counts.unshift([category, 0]);
+    return counts;
+  });
   // The four biggest categories as chips; the rest in a (clamped) ctxMenu so
   // the filter block stays two or three rows however many categories exist.
   const TOP_CATS = 4;
@@ -231,8 +236,13 @@
       { filter: moreCats.length > 8 },
     );
   }
-  const sources = $derived(sourceCounts(groups));
-  const driftedCount = $derived(groups.filter((g) => g.sync === 'drifted').length);
+  const sourceMatches = $derived(filterGroups(matching, { category, driftedOnly }));
+  const sources = $derived.by(() => {
+    const counts = sourceCounts(sourceMatches);
+    if (source !== 'all' && !counts.some(([key]) => key === source)) counts.unshift([source, 0]);
+    return counts;
+  });
+  const driftedCount = $derived(matching.filter((g) => g.sync === 'drifted').length);
   const shown = $derived(filterGroups(groups, { query, category, source, driftedOnly }));
   const shownByCat = $derived.by(() => {
     const m = new Map<string, SkillGroup[]>();
@@ -442,7 +452,7 @@
     <ListDetail module="skills-eval" pane="skills" name="Skills" open={phoneDetail && !!selected} onback={() => void back()} legacy={{ w: 'skills.listW' }}>
       {#snippet list()}
         <ListPane
-          count={groups.length}
+          count={filtering ? undefined : groups.length}
           primary={{ icon: 'plus', label: 'New skill…', onclick: openNew, testid: 'new-skill' }}
           menu={paneMenu}
           loading={loading}
@@ -452,19 +462,20 @@
             <label class="search">
               <Icon name="search" size={14} />
               <input dir="ltr" type="search" placeholder="Filter skills…" bind:value={query} aria-label="Filter skills" />
+              <span class="match-count" aria-live="polite">{#if filtering}{shown.length} of {groups.length}{/if}</span>
             </label>
           {/snippet}
           {#snippet filterRow()}
             <div class="chips">
               <div class="chip-group" role="group" aria-label="Filter by source">
-                <button class="fchip" class:active={source === 'all'} aria-pressed={source === 'all'} onclick={() => (source = 'all')}>All <span class="n">{groups.length}</span></button>
+                <button class="fchip" class:active={source === 'all'} aria-pressed={source === 'all'} onclick={() => (source = 'all')}>All <span class="n">{sourceMatches.length}</span></button>
                 {#each sources as [s, n] (s)}
                   <button class="fchip" class:active={source === s} aria-pressed={source === s} onclick={() => (source = source === s ? 'all' : s)} title="Skills with a {sourceLabel(s)} copy">
                     {#if s === 'library'}<Icon name="book" size={12} />{:else if s === 'bundled'}<Icon name="box" size={12} />{:else}<ProviderIcon provider={s} size={12} />{/if}
                     {sourceLabel(s)} <span class="n">{n}</span>
                   </button>
                 {/each}
-                {#if driftedCount > 0}
+                {#if driftedCount > 0 || driftedOnly}
                   <button class="fchip warn" class:active={driftedOnly} aria-pressed={driftedOnly} onclick={() => (driftedOnly = !driftedOnly)} title="Skills whose copies differ">
                     <span class="sdot drifted"></span>Drifted <span class="n">{driftedCount}</span>
                   </button>
@@ -492,7 +503,7 @@
           <div bind:this={listEl} data-testid="skill-list" onkeydown={onListKey} role="presentation">
             {#each shownByCat as [cat, items] (cat)}
               <div class="side-section" role="group" aria-label={cat}>
-                <div class="side-section-head"><h3 class="ssh-title">{cat}</h3><span class="ssh-count">{items.length}</span></div>
+                {#if shownByCat.length > 1}<div class="side-section-head"><h3 class="ssh-title">{cat}</h3><span class="ssh-count">{items.length}</span></div>{/if}
                 {#each items as g (g.name)}
                   <div class="side-row" class:two-line={!!g.description} class:selected={g.name === selName}>
                     <button
@@ -577,6 +588,7 @@
 {/if}
 
 <style>
+  .match-count { font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; }
   .browser {
     height: 100%;
     min-height: 0;

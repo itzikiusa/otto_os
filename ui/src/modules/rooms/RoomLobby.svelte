@@ -1,7 +1,7 @@
 <script lang="ts">
   import RoomSettingsModal from './RoomSettingsModal.svelte';
   import { announceShown } from '../../lib/announce.svelte';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -59,15 +59,41 @@
     catch (e) { error = loadErrorText(e); }
     finally { loading = false; }
   }
+  let review = $state<ReturnType<typeof parseRoomInvite> | null>(null);
+  let invitationInput = $state<HTMLInputElement>();
+  let hostLine = $state<HTMLParagraphElement>();
+  function cancelJoin() {
+    joinOpen = false;
+    link = joinError = '';
+    review = null;
+  }
+  async function editLink() {
+    review = null;
+    joinError = '';
+    await tick();
+    invitationInput?.focus();
+  }
+  async function reviewLink() {
+    joinError = '';
+    try {
+      review = parseRoomInvite(link);
+    } catch (e) {
+      joinError = e instanceof TypeError ? 'Paste the complete invitation link, starting with https://.' : loadErrorText(e);
+      invitationInput?.focus();
+      return;
+    }
+    await tick();
+    hostLine?.focus();
+  }
   async function join() {
+    const invitation = review;
+    if (!invitation || joining) return;
     joinError = ''; joining = true;
     try {
-      const invitation = parseRoomInvite(link);
-      if (!await confirmer.ask(`Connect to ${invitation.origin}? Your display name and room activity will be shared with this host and admitted participants.`, {title: 'Join room', confirmLabel: 'Join'})) return;
       if ('__TAURI_INTERNALS__' in window) {
         const { invoke } = await import('@tauri-apps/api/core');
         const opened = await invoke<string>('open_room_window', {url: invitation.url});
-        joinOpen = false; link = '';
+        cancelJoin();
         // A host on this network serves a self-signed certificate the native
         // window cannot accept, so the room opens in the default browser.
         if (opened === 'browser') toasts.push('info', 'Room opened in your browser', 'This host is on your local network. If the browser warns about its certificate, confirm the address matches and continue.', 12000);
@@ -94,11 +120,25 @@
 </div>
 {#if startFor}<StartRoomModal sessionId={startFor} onclose={() => { startFor = ''; void load(); }} />{/if}
 {#if settingsOpen}<RoomSettingsModal onclose={() => settingsOpen = false} />{/if}
-{#if joinOpen}<Modal title="Join a room" onclose={() => joinOpen = false}>
-  <label>Invitation link <input dir="ltr" type="url" bind:value={link} oninput={() => joinError = ''} placeholder="https://host/#/room/…" autocomplete="off" spellcheck="false" /></label>
-  <p>You will see the destination before connecting.</p>
+{#if joinOpen}<Modal title="Join a room" onclose={cancelJoin} dismissable={!joining}>
+  {#if review}
+    <p class="destination" tabindex="-1" bind:this={hostLine}>Connect to {review.origin}?</p>
+    <p class="destination">Room <bdi dir="ltr">{review.roomId}</bdi></p>
+    <p>Your display name and room activity will be shared with this host and admitted participants.</p>
+  {:else}
+    <label>Invitation link <input bind:this={invitationInput} dir="ltr" type="url" bind:value={link} oninput={() => joinError = ''} placeholder="https://host/#/room/…" autocomplete="off" spellcheck="false" /></label>
+    <p>You will see the destination before connecting.</p>
+  {/if}
   {#if joinError}<p class="form-error" use:announceShown={{ text: joinError, assertive: true }}>{joinError}</p>{/if}
-  {#snippet footer()}<button class="btn" onclick={() => joinOpen = false}>Cancel</button><button class="btn primary" disabled={!link.trim() || joining} onclick={join}>{joining ? 'Joining…' : 'Continue'}</button>{/snippet}
+  {#snippet footer()}
+    <button class="btn" disabled={joining} onclick={cancelJoin}>Cancel</button>
+    {#if review}
+      <button class="btn" disabled={joining} onclick={editLink}>Edit link</button>
+      <button class="btn primary" disabled={joining} onclick={join}>{joining ? 'Joining…' : 'Join'}</button>
+    {:else}
+      <button class="btn primary" disabled={!link.trim()} onclick={reviewLink}>Continue</button>
+    {/if}
+  {/snippet}
 </Modal>{/if}
 <style>
   .rooms-page { display: flex; flex-direction: column; height: 100%; min-width: 0; }
@@ -106,5 +146,6 @@
   .room-list { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
   article { border: 1px solid var(--border); border-radius: var(--radius-m); padding: 16px; background: var(--surface); }
   h2 { font-size: var(--fs-l); margin: 0; } p { color: var(--text-dim); line-height: 1.5; }
+  .destination { color: var(--text); overflow-wrap: anywhere; font-weight: 600; }
   .form-error { color: var(--danger); }
 </style>

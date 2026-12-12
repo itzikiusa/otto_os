@@ -2,7 +2,7 @@
 // copy (un-applied grid edits, unsaved saved queries), the reopen stack, and
 // moving a tab.
 import { plural } from '../../lib/plural.ts';
-import { runningNote } from './conn-close-prompt.ts';
+import { runningNote } from '../../lib/database/conn-close-prompt.ts';
 import type { QueryTab } from '../../lib/stores/database/model.ts';
 
 /** A closed query tab, enough to reopen it (⇧⌥⌘W). */

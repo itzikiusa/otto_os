@@ -105,3 +105,61 @@ for (const touch of [false, true]) {
     });
   });
 }
+
+for (const width of [390, 820, 1440]) {
+  test.describe('live reading at ' + width, () => {
+    test.use({ viewport: { width, height: 880 }, hasTouch: width < 1000 });
+    test('small upward bursts keep the visible line while output, previous rows and pane size change', async ({ page }) => {
+      const thread = page.getByTestId('runtime-thread-rt_jitter');
+      const scroller = thread.locator('.rt-scroll');
+      await expect(scroller.locator('.rt-assistant')).toHaveCount(8);
+      const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+      const report = Array.from({ length: 120 }, (_, i) => 'Progress ' + i).join('\n\n');
+      await page.evaluate(text => (window as unknown as { __mockRuntime: RuntimeMock }).__mockRuntime.stream('rt_jitter', 'long', text), report);
+      await expect(scroller.getByText('Progress 119', { exact: true })).toBeAttached();
+      await expect.poll(gap).toBeLessThan(1);
+      const trace = await scroller.evaluate(async (el, { report, touch }) => {
+        const m = (window as unknown as { __mockRuntime: RuntimeMock }).__mockRuntime;
+        const rows = el.querySelectorAll<HTMLElement>('.rt-assistant');
+        const top = el.getBoundingClientRect().top;
+        const label = Array.from(rows[8].querySelectorAll('p')).find(p => {
+          const y = p.getBoundingClientRect().top - top;
+          return y > 36 && y < 144;
+        })?.textContent;
+        if (!label) throw new Error('No visible paragraph');
+        const position = () => {
+          const p = Array.from(rows[8].querySelectorAll('p')).find(p => p.textContent === label);
+          if (!p) throw new Error('Lost ' + label);
+          return p.getBoundingClientRect().top - el.getBoundingClientRect().top;
+        };
+        const ys = [position()];
+        const frame = async () => { await new Promise(requestAnimationFrame); ys.push(position()); };
+        let text = report;
+        for (let i = 0; i < 8; i++) {
+          el.dispatchEvent(touch
+            ? Object.assign(new Event('touchmove', { bubbles: true }), { touches: [{ clientX: 195, clientY: 350 + i * 8 }] })
+            : new WheelEvent('wheel', { deltaY: -8, bubbles: true }));
+          el.scrollTop -= 8;
+          text += '\n\nMore output ' + i;
+          m.stream('rt_jitter', 'long', text);
+          await frame();
+          if (i === 1) rows[7].style.paddingBlockStart = '42px';
+          if (i === 3) el.style.inlineSize = '88%';
+          if (i === 5) el.style.removeProperty('inline-size');
+          await frame();
+          await frame();
+        }
+        return ys;
+      }, { report, touch: width < 1000 });
+      expect(Math.max(...trace.slice(1).map((y, i) => trace[i] - y)), 'position per frame: ' + trace.join(', ')).toBeLessThanOrEqual(1);
+      expect(trace.at(-1)! - trace[0]).toBeCloseTo(64, 0);
+      await expect(scroller.getByText('More output 7', { exact: true })).toBeAttached();
+      await expect(scroller).toHaveAttribute('data-at-bottom', '0');
+      await thread.getByTestId('runtime-new-pill').click();
+      await expect.poll(gap).toBeLessThan(1);
+      await page.evaluate(() => (window as unknown as { __mockRuntime: RuntimeMock }).__mockRuntime.stream('rt_jitter', 'follow', 'Following again.'));
+      await expect(scroller.getByText('Following again.')).toBeInViewport();
+      await expect.poll(gap).toBeLessThan(1);
+    });
+  });
+}

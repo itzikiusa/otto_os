@@ -331,6 +331,21 @@ const AUTO_PROMOTE = / data-unresolved="1"/g;
 // global `_blank` handler would open them a second time.
 const BLANK = / target="_blank"/g;
 
+/** User messages remain literal, including quotes. Only recognized inline
+ *  code references become links, through the same verifier as agent replies. */
+export function renderQuotedPaths(text: string): string {
+  if (text.length > 256 * 1024) return esc(text);
+  let result = '';
+  let start = 0;
+  for (const match of text.matchAll(/(?<!`)`([^`\n]+)`(?!`)/g)) {
+    const ref = codeSpanFile(match[1]);
+    if (!ref) continue;
+    result += esc(text.slice(start, match.index)) + fileRefHtml(ref, esc(match[0]), false);
+    start = match.index + match[0].length;
+  }
+  return (result + esc(text.slice(start))).replace(REF_OPEN, '<a tabindex="0" role="link" class="$1').replace(AUTO_PROMOTE, ' data-auto="1"');
+}
+
 /** Render one block of chat prose to sanitized, decorated, BiDi-isolated HTML;
  *  `emoji` expands `:shortcode:`s (agent replies, once the table has loaded). */
 export function renderChatMarkdown(md: string, emoji = false): string {

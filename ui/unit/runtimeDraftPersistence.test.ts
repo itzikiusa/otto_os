@@ -325,3 +325,24 @@ test('explicit "Default model" choice (model: null) persists as model_default: t
   await p2.save();
   assert.equal(writeCount, 1, 'recovering unchanged model_default draft must not write a new revision');
 });
+
+test('an old draft acknowledgement or read never replaces newer local text', async () => {
+  const current = emptyDraft();
+  const states: string[] = [];
+  let revision = 2;
+  const p = new DraftPersistence(current, {
+    load: async () => ({ revision: 2, draft: null }),
+    save: async (draft) => ({ revision, draft }),
+  }, () => true, state => states.push(state));
+  await p.load();
+  current.text = 'Read the report';
+  await p.save();
+  assert.equal(states.at(-1), 'error');
+  await p.syncIfClean();
+  assert.equal(current.text, 'Read the report');
+  revision = 3;
+  await p.retry();
+  assert.equal(states.at(-1), 'saved');
+  await p.syncIfClean();
+  assert.equal(current.text, 'Read the report');
+});

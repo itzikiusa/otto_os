@@ -75,7 +75,12 @@ test('another Otto signs in at its own origin and leaves this computer intact', 
   await expect(dialog).toBeHidden();
   expect(requests).toBe(0);
 
-  await address.fill(remote);
+  await expect(page.getByLabel('Online Macs')).toHaveValue(peer);
+  await address.fill(remote + '/settings');
+  await expect(page.getByLabel('Online Macs')).toHaveValue('');
+  await page.getByRole('button', { name: 'Use ' + remote }).click();
+  await expect(address).toHaveValue(remote);
+  expect(requests).toBe(0);
   await address.press('Enter');
   await dialog.getByRole('checkbox').check();
   const opened = context.waitForEvent('page');
@@ -96,7 +101,44 @@ test('another Otto signs in at its own origin and leaves this computer intact', 
   await page.reload();
   const list = page.getByRole('list', { name: 'Saved computers' });
   await expect(list.getByRole('button', { name: remote, exact: true })).toBeVisible();
+  await list.getByRole('button', { name: 'Rename ' + remote }).click();
+  await page.getByRole('dialog').getByRole('textbox').fill('Studio');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.reload();
+  await expect(list).toContainText('Studio');
+  await expect(list).toContainText(remote);
   await page.screenshot({ path: info.outputPath('remote-computers.png') });
+  await page.evaluate(({ remote, peer }) => {
+    const key = Object.keys(localStorage).find(k => k.startsWith('otto.remoteComputers:') && !k.endsWith('.labels'))!;
+    localStorage.setItem(key, JSON.stringify([remote, peer]));
+    localStorage.setItem(key + '.labels', JSON.stringify({[remote]:'Studio', [peer]:'Studio 2'}));
+  }, { remote, peer });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await expect(list).toContainText('Studio 2');
+  await page.addStyleTag({ content: 'html { font-size: 125% !important }' });
+  const review = page.getByRole('button', { name: 'Review address…' });
+  await address.fill(peer);
+  await review.scrollIntoViewIfNeeded();
+  await expectFullyInViewport(page, review);
+  const inputBox = (await address.boundingBox())!;
+  const reviewBox = (await review.boundingBox())!;
+  expect(reviewBox.y >= inputBox.y + inputBox.height || reviewBox.x >= inputBox.x + inputBox.width).toBeTruthy();
+  await review.click();
+  await expect(dialog).toContainText(peer);
+  await page.keyboard.press('Escape');
+  const beforeReview = requests;
+  for (const origin of [remote, peer]) {
+    await list.getByRole('button').filter({hasText: origin}).click();
+    await expect(dialog).toContainText(origin);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+  }
+  expect(requests).toBe(beforeReview);
+  await list.getByRole('button', { name: 'Forget ' + peer }).click();
+  await page.getByRole('button', { name: 'Forget', exact: true }).click();
+  await expect(list).not.toContainText(peer);
+  await expect(list).toContainText(remote);
   await list.getByRole('button', { name: 'Forget ' + remote }).click();
   await page.getByRole('button', { name: 'Forget', exact: true }).click();
   await expect(list).toBeHidden();
@@ -127,7 +169,9 @@ for (const state of ['offline', 'login']) {
 test('desktop recovery keeps Retry available and reports failed supervisor actions', async ({ page }) => {
   // No calls to an installed daemon. Simulate the Tauri IPC bridge and an
   // unavailable local daemon, including its independent reconnect loop.
-  await page.route('**/api/**', r => r.abort());
+  // Restrict the outage to daemon routes. Vite also serves source modules
+  // under /src/lib/api/ that this test needs in order to boot the shell.
+  await page.route('**/api/v1/**', r => r.abort());
   await page.routeWebSocket(/.*/, socket => socket.close());
   await page.addInitScript(() => {
     let id = 0;

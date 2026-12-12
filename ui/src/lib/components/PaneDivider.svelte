@@ -8,7 +8,7 @@
   //   <aside style:width="{listW}px">…</aside>
   //   <PaneDivider bind:width={listW} storageKey="proof.railW" label="Resize the runs list" />
   import { LIST_PANE, paneResizer, pxWide, RESIZE_TITLE, savePaneWidth } from '../paneResizer';
-  import { rafCoalesce, startMouseDrag } from '../dragCursor';
+  import { paneDrag } from '../paneDrag';
 
   interface Props {
     width: number;
@@ -44,32 +44,11 @@
     width = defaultWidth;
     savePaneWidth(storageKey, width);
   }
-  function touchDrag(e: PointerEvent): void {
-    if (e.pointerType === 'mouse' || !e.isPrimary) return;
-    e.preventDefault();
-    const grip = e.currentTarget as HTMLElement;
-    const start = shown;
-    const sign = (getComputedStyle(grip).direction === 'rtl' ? -1 : 1) * (invert ? -1 : 1);
-    const moves = rafCoalesce((x: number) => width = clamp(start + sign * (x - e.clientX)));
-    grip.setPointerCapture(e.pointerId);
-    grip.onpointermove = ev => { if (ev.pointerId === e.pointerId) moves.push(ev.clientX); };
-    grip.onlostpointercapture = ev => {
-      if (ev.pointerId !== e.pointerId) return;
-      grip.onpointermove = grip.onlostpointercapture = null;
-      moves.flush();
-      savePaneWidth(storageKey, width);
-    };
-  }
-  function startDrag(e: MouseEvent): void {
-    if (e.button !== 0) return;
-    const startX = e.clientX;
-    const startW = shown;
-    const rtl = getComputedStyle(e.currentTarget as HTMLElement).direction === 'rtl';
-    const dir = (rtl ? -1 : 1) * (invert ? -1 : 1);
-    startMouseDrag(e, {
-      cursor: 'col-resize',
-      onMove: (ev) => (width = clamp(startW + dir * (ev.clientX - startX))),
-      onEnd: () => savePaneWidth(storageKey, width),
+  function startDrag(e: PointerEvent): () => void {
+    const preferred = width;
+    return paneDrag(e, invert, shown, w => width = clamp(w), commit => {
+      if (commit) savePaneWidth(storageKey, width);
+      else width = preferred;
     });
   }
 </script>
@@ -82,8 +61,7 @@
   aria-orientation="vertical"
   aria-label={label}
   title={RESIZE_TITLE}
-  onpointerdown={touchDrag}
-  use:paneResizer={{ value: shown, min, max, invert, step: 10, bigStep: 40, onChange: set, onReset: reset, onDragStart: startDrag, text: pxWide }}
+  use:paneResizer={{ value: shown, min, max, invert, step: 10, bigStep: 40, onChange: set, onReset: reset, onPointerStart: startDrag, text: pxWide }}
 ></div>
 
 <style>

@@ -51,6 +51,8 @@ test('stale and unknown rows stay legible on a phone', async ({ page }) => {
   await expect(stale.getByTestId('limits-stale')).toBeVisible();
   await expect(stale.getByTestId('limits-window-secondary')).toContainText('8% left 5 h ago');
   const unknown = section.getByTestId('limits-row-claude:account:acc-max');
+  await expect(unknown.getByTestId('limits-unknown')).toBeHidden();
+  await unknown.locator('summary').tap();
   await expect(unknown.getByTestId('limits-unknown')).toBeVisible();
   await expect(unknown).toContainText('does not write its plan limits');
   await expect(unknown).not.toContainText('Unknown');

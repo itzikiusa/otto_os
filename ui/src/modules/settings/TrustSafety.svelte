@@ -49,6 +49,12 @@
   let total = $state(0);
   let logLoading = $state(true);
   let logError = $state('');
+  let secretsError = $state('');
+  const unresolved = $derived([
+    auth.isRoot && secretsError && 'secret storage',
+    postureError && 'security posture',
+    logError && 'audit log',
+  ].filter(Boolean));
 
   // Filters.
   let action = $state('');
@@ -249,8 +255,13 @@
   </PageHeader>
   <PageBody padded={false}>
 
+  <div role="status">
+    {#if unresolved.length}
+      <p class="checks"><strong>Checks unavailable</strong> · {unresolved.join(' · ')}. Retry each affected section below.</p>
+    {/if}
+  </div>
   <!-- Secret storage: plaintext warning + "Secure secrets…" (root only) -->
-  {#if auth.isRoot}<SecretsStore />{/if}
+  {#if auth.isRoot}<SecretsStore bind:loadError={secretsError} />{/if}
 
   <!-- Security posture summary -->
   <section class="posture" aria-label="Security posture">
@@ -425,6 +436,7 @@
 </div>
 
 <style>
+  .checks { margin: 12px 16px; color: var(--warning); }
   /* Section chrome: shared PageHeader bar + scrolling PageBody. */
   .settings-section {
     display: flex;

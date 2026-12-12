@@ -92,6 +92,9 @@ export function loadSource(
       if (!(name in imports) && (name === '../telemetry' || name === './telemetry')) {
         return loadSource(new URL('../src/lib/telemetry.ts', import.meta.url), {}, globals);
       }
+      if (!(name in imports) && name === './runtimeThreadStatus') {
+        return loadSource(new URL('../src/modules/threads/runtime/runtimeThreadStatus.ts', import.meta.url), imports, globals, options, cache);
+      }
       if (!(name in imports) && name === './queuedDrafts') {
         return loadSource(new URL('../src/modules/threads/runtime/queuedDrafts.ts', import.meta.url), {}, globals);
       }

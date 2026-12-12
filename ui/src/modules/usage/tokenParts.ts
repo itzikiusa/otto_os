@@ -60,11 +60,20 @@ const FEATURE_LABELS: Record<string, string> = {
   review: 'Code review',
   product: 'Product AI',
   channel: 'Channels',
-  agent: 'Ad-hoc agents',
+  agent: 'Agents',
+  workflow: 'Workflows',
+  ide: 'IDE',
+  personal_agent: 'Personal agents',
+  commit: 'Commit messages',
+  commit_message: 'Commit messages',
+  commit_draft: 'Commit drafts',
   connection: 'Connections',
   thread: 'Threads',
-  external: 'External',
-  deleted: 'Deleted sessions',
+  git_commit: 'Commit messages',
+  git_pr: 'Pull requests',
+  external: 'Unattributed',
+  deleted: 'Unmatched sessions',
+  unmatched: 'Unmatched sessions',
 };
 
 export function featureLabel(k: string): string {

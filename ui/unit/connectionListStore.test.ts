@@ -7,15 +7,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
 
-function store(ws = { currentId: 'w1' }) {
+function store(ws = { currentId: 'w1' }, saved = new Map<string, string>()) {
   const calls: { path: string; opts?: { noDedupe?: boolean }; response: ReturnType<typeof deferred<any>> }[] = [];
   const get = (path: string, _signal?: AbortSignal, opts?: { noDedupe?: boolean }) => { const response = deferred<any>(); calls.push({ path, opts, response }); return response.promise; };
   const { connectionList } = loadSource(new URL('../src/lib/stores/connectionList.svelte.ts', import.meta.url), {
     '../api/client': { api: { get } },
     './workspace.svelte': { ws },
     '../live': { appLive: { on() {}, onResync() {} } },
-    '../storage': { lsGet: () => null, lsSet() {} },
-  });
+    '../storage': { lsGet: (key: string) => saved.get(key) ?? null, lsSet: (key: string, value: string) => saved.set(key, value) },
+  }, {localStorage: { length: 0 }, sessionStorage: { length: 0 }});
   return { connectionList, calls };
 }
 const tick = () => new Promise((r) => setImmediate(r));
@@ -140,4 +140,70 @@ test('removing a connection drops every draft key of that connection only', () =
   connectionList.remove('c1');
   assert.deepEqual([...local.m.keys()], ['otto_db_tabs:c12', 'otto_db_open', 'other:c1']);
   assert.equal(session.m.size, 0);
+});
+
+test('late host A, old credentials and removed targets never restore a check, including after reload', async () => {
+  const cache = new Map<string, string>();
+  const { connectionList, calls } = store(undefined, cache);
+  const a = { ...conn('same'), params: { host: 'host-a' } };
+  const b = { ...conn('same'), params: { host: 'host-b' } };
+  const first = connectionList.refresh();
+  calls[0].response.resolve([a]);
+  calls[1].response.resolve([]);
+  await first;
+  const oldHost = connectionList.captureRevision(a);
+  connectionList.upsert({ ...a, name: 'moved' });
+  assert.equal(oldHost(), true);
+  connectionList.upsert(b, true);
+  assert.equal(oldHost(), false);
+  const oldPassword = connectionList.captureRevision(b);
+  connectionList.upsert(b, true);
+  assert.equal(oldPassword(), false);
+  const beforeRefresh = connectionList.captureRevision(b);
+  connectionList.recordCheck(b.id, { ok: true });
+  const pending = connectionList.refresh();
+  calls[2].response.resolve([a]);
+  calls[3].response.resolve([]);
+  await pending;
+  assert.equal(beforeRefresh(), false);
+  assert.equal(oldHost(), false);
+  assert.equal(connectionList.checks[a.id], undefined);
+  const removed = connectionList.captureRevision(a);
+  connectionList.recordCheck(a.id, { ok: true });
+  assert.equal(store(undefined, cache).connectionList.checks[a.id].ok, true);
+  connectionList.remove(a.id);
+  assert.equal(removed(), false);
+  assert.equal(store(undefined, cache).connectionList.checks[a.id], undefined);
+});
+
+for (const action of ['renameEntry', 'deleteEntry']) test(action + ' binds the full host and path, even with an identical basename after moving', async () => {
+  const view = { cwd: '/first' };
+  const seen: string[] = [];
+  const requests: string[] = [];
+  const prompt = deferred<void>();
+  const sftp = {
+    state: () => view,
+    childPath: (_: string, name: string) => view.cwd + '/' + name,
+    rename: (_: string, path: string) => requests.push(path),
+    remove: (_: string, path: string) => requests.push(path),
+  };
+  const { sftpEntryActions } = loadSource(new URL('../src/modules/connections/sftpEntryActions.ts', import.meta.url), {
+    '../../lib/stores/connectionList.svelte': { connectionList: { captureRevision: () => () => true } },
+    '../../lib/stores/sftp.svelte': { sftp },
+    '../../lib/toastError': { toastError: (msg: string) => assert.fail(msg) },
+    '../../lib/confirm.svelte': { confirmer: { promptText: async (m: string) => { seen.push(m); await prompt.promise; return 'renamed'; } } },
+    '../../lib/confirmProd': { isProdEnv: () => false, confirmProd: async (o: { where: string }) => { seen.push(o.where); await prompt.promise; return true; } },
+  }, {}, { relative: true });
+  const profile = { id: 'test', name: 'Bastion', params: { host: 'sftp.internal', port: 2222 }, environment: 'dev' };
+  const actions = sftpEntryActions(() => profile, () => true, async () => {});
+  const entry = { name: 'export.csv', kind: 'file' };
+  const pending = actions[action](entry);
+  assert.match(seen[0], /sftp\.internal:2222/);
+  assert.match(seen[0], /\/first\/export\.csv/);
+  view.cwd = '/second';
+  prompt.resolve();
+  await pending;
+  assert.deepEqual(requests, []);
+  await actions[action](entry);
+  assert.deepEqual(requests, ['/second/export.csv']);
 });

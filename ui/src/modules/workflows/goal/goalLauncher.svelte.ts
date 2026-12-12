@@ -10,6 +10,8 @@ class GoalLauncher {
   generation = $state(0);
 
   open(prefill?: GoalFields): void {
+    // A repeated shortcut or late handoff must never remount an edited draft.
+    if (this.isOpen) return;
     this.fields = prefill ?? null;
     this.generation += 1;
     this.isOpen = true;

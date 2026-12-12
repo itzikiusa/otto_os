@@ -30,6 +30,9 @@
   import { canDecideTriageApproval, requesterMayDecideApproval, triageBlockedReason } from '../../shell/triageModel';
   import { mcpCpExtraApi } from './cp-api';
   import { argsLine, pendingOf, summarySentences } from './mcpHome';
+  import { canOfferRule } from '../../lib/mcpApprovals';
+  import { isSlackPost, slackMessage } from '../../lib/slackMessage';
+  import SlackMessage from './SlackMessage.svelte';
 
   interface Props {
     wsId: string | null;
@@ -96,14 +99,27 @@
   }
 
   let busy = $state<Record<string, 'approve' | 'deny'>>({});
-  let open = $state<McpApproval | null>(null);
+  let openId = $state<string | null>(null);
+  const open = $derived(openId ? pending.find(a => a.id === openId) : undefined);
+  // Home can link to a specific post. Wait for a fresh approval page and
+  // consume the link once, so a retry or tab change cannot reopen it.
+  $effect(() => {
+    const requested = router.parts[0] === 'mcp' && router.parts[1] === 'home' && router.parts[2];
+    if (!requested || approvals === null) return;
+    if (pending.some(a => a.id === requested)) openId = requested;
+    else toasts.info('This request is no longer in the pending list.');
+    router.replace('mcp/home');
+  });
+  $effect(() => {
+    if (openId && !open) openId = null;
+  });
   async function decide(a: McpApproval, approved: boolean, note?: string | null): Promise<void> {
-    if (!canDecide(a) || busy[a.id]) return;
+    if (!pending.includes(a) || !canDecide(a) || busy[a.id]) return;
     busy = { ...busy, [a.id]: approved ? 'approve' : 'deny' };
     try {
       await mcpCpApi.cpDecide(a.id, { approved, note: note?.trim() || null });
       toasts.success(approved ? 'Approved' : 'Denied', a.title);
-      if (open?.id === a.id) open = null;
+      if (openId === a.id) openId = null;
       ondecided();
       if (!approved) void load(); // the "denied in the last 7 days" count
     } catch (e) {
@@ -135,13 +151,40 @@
   }
 </script>
 
+{#snippet request(a: McpApproval, actionable: boolean)}
+  {@const post = slackMessage(a)}
+  <div class="appr" class:selected={open?.id === a.id} data-testid="mcp-home-approval">
+    <InboxRow
+      onPage
+      strong={actionable}
+      selected={open?.id === a.id}
+      title={post ? `Slack · ${post.channel} · ${post.sender}` : a.detail ?? a.title}
+      word={word(a)}
+      tone={wordTone(word(a))}
+      tip={post ? `Review Slack message to ${post.channel}` : 'Open the request'}
+      onclick={() => (openId = a.id)}
+    >
+      {#snippet context()}<span class="who ellipsis" dir="auto">{who(a)} asks</span>{/snippet}
+      {#snippet line3()}<span class="ellipsis" class:mono={!post} dir="auto">{post?.text ?? argsLine(a)}</span>{#if a.expires_at}<span class="exp">· expires {rel(a.expires_at)}</span>{/if}{/snippet}
+    </InboxRow>
+    <div class="appr-act">
+      {#if isSlackPost(a)}
+        <button type="button" class="btn" onclick={() => (openId = a.id)}>Review message</button>
+      {:else}
+        <LazyMount lazy={ApprovalActionsLazy} what="approval actions" quiet props={{ busy: busy[a.id] ?? null, disabled: !canDecide(a), disabledReason: triageBlockedReason(a, auth.me?.id),
+          denyTarget: `this ${a.kind === 'human_ask' ? 'request' : 'tool call'}`, onapprove: () => decide(a, true), ondeny: (reason: string) => decide(a, false, reason) }} />
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
 <!-- The inbox | the open request (the Detail pane: inline beside it, a sheet when there is no room). -->
 <div class="home-row">
 <div class="home-scroll">
 <div class="home read-col" data-testid="mcp-home">
   {#if outage}
     <!-- One outage, one line, one Retry (it reloads everything this view reads). -->
-    <div data-testid="mcp-outage"><LoadState what="the MCP control plane" variant="compact" error={outage} empty onretry={retry} /></div>
+    <div data-testid="mcp-outage"><LoadState what={approvalsError ? 'pending approvals' : 'the MCP control plane'} variant="compact" error={outage} empty onretry={retry} /></div>
   {/if}
 
   {#if approvals !== null}
@@ -165,27 +208,11 @@
     {#if actionablePending.length > 0}
       <InboxFold label="Waiting for you">
         {#each actionablePending as a (a.id)}
-          <div class="appr" class:selected={open?.id === a.id} data-testid="mcp-home-approval">
-            <InboxRow
-              onPage
-              strong
-              selected={open?.id === a.id}
-              title={a.detail ?? a.title}
-              word={word(a)}
-              tone={wordTone(word(a))}
-              tip="Open the request"
-              onclick={() => (open = a)}
-            >
-              {#snippet context()}<span class="who ellipsis" dir="auto">{who(a)} asks</span>{/snippet}
-              {#snippet line3()}<span class="ellipsis mono">{argsLine(a)}</span>{#if a.expires_at}<span class="exp">· expires {rel(a.expires_at)}</span>{/if}{/snippet}
-            </InboxRow>
-            <div class="appr-act">
-              <LazyMount lazy={ApprovalActionsLazy} what="approval actions" quiet props={{ busy: busy[a.id] ?? null, disabled: !canDecide(a), disabledReason: triageBlockedReason(a, auth.me?.id),
-                denyTarget: `this ${a.kind === 'human_ask' ? 'request' : 'tool call'}`, onapprove: () => decide(a, true), ondeny: (reason: string) => decide(a, false, reason) }} />
-            </div>
-          </div>
+          {@render request(a, true)}
         {/each}
       </InboxFold>
+    {:else if pendingTotal > pending.length}
+      <button class="link" onclick={() => router.go('mcp/approvals')}>Review all pending approvals</button>
     {:else}
       <section class="calm read-prose" aria-label="Summary" data-testid="mcp-summary">
         <p class="lead"><Icon name="check" size={16} /> Nothing waits on you.</p>
@@ -197,24 +224,7 @@
     {#if readOnlyPending.length > 0}
       <InboxFold label="Pending (view only)">
         {#each readOnlyPending as a (a.id)}
-          <div class="appr" class:selected={open?.id === a.id} data-testid="mcp-home-approval">
-            <InboxRow
-              onPage
-              selected={open?.id === a.id}
-              title={a.detail ?? a.title}
-              word={word(a)}
-              tone={wordTone(word(a))}
-              tip="Open the request"
-              onclick={() => (open = a)}
-            >
-              {#snippet context()}<span class="who ellipsis" dir="auto">{who(a)} asks</span>{/snippet}
-              {#snippet line3()}<span class="ellipsis mono">{argsLine(a)}</span>{#if a.expires_at}<span class="exp">· expires {rel(a.expires_at)}</span>{/if}{/snippet}
-            </InboxRow>
-            <div class="appr-act">
-              <LazyMount lazy={ApprovalActionsLazy} what="approval actions" quiet props={{ busy: busy[a.id] ?? null, disabled: !canDecide(a), disabledReason: triageBlockedReason(a, auth.me?.id),
-                denyTarget: `this ${a.kind === 'human_ask' ? 'request' : 'tool call'}`, onapprove: () => decide(a, true), ondeny: (reason: string) => decide(a, false, reason) }} />
-            </div>
-          </div>
+          {@render request(a, false)}
         {/each}
       </InboxFold>
     {/if}
@@ -222,18 +232,25 @@
 </div>
 </div>
 
-  <DetailPane module="mcp" pane="approval" open={!!open} title={open?.tool ?? open?.title ?? 'Request'} onclose={() => (open = null)} testid="mcp-home-approval-detail">
+  <DetailPane module="mcp" pane="approval" open={!!open} title={open && isSlackPost(open) ? 'Review Slack message' : open?.tool ?? open?.title ?? 'Request'} onclose={() => (openId = null)} testid="mcp-home-approval-detail">
     {#if open}
       {@const a = open}
+      {@const post = slackMessage(a)}
       <div class="req">
         <dl class="dp-kv">
           <dt>Who asks</dt><dd dir="auto">{who(a)}</dd>
-          <dt>What it will do</dt><dd dir="auto">{a.detail ?? a.title}</dd>
+          {#if !post}<dt>What it will do</dt><dd dir="auto">{a.detail ?? a.title}</dd>{/if}
           {#if a.server_name}<dt>Server</dt><dd>{a.server_name}</dd>{/if}
           {#if a.expires_at}<dt>Expires</dt><dd>{rel(a.expires_at)}</dd>{/if}
         </dl>
-        {#if a.args_redacted_json && a.args_redacted_json !== '{}'}<pre class="args">{prettyArgs(a.args_redacted_json)}</pre>{/if}
-        <p class="dim small">Values are redacted. To stop being asked for this tool, use “Approve &amp; always allow…” in <button class="link" onclick={() => { open = null; router.go('mcp/activity'); }}>Activity</button>.</p>
+        {#if post}
+          <SlackMessage {post} raw={prettyArgs(a.args_redacted_json)} />
+        {:else if a.args_redacted_json && a.args_redacted_json !== '{}'}
+          <pre class="args">{prettyArgs(a.args_redacted_json)}</pre>
+        {/if}
+        {#if canOfferRule(a) && auth.can('mcp', 'admin')}
+          <p class="dim small">Review auto-approval options in <button class="link" onclick={() => { openId = null; router.go('mcp/approvals'); }}>Approvals</button>.</p>
+        {/if}
       </div>
     {/if}
     {#snippet footer()}

@@ -44,9 +44,10 @@
     <label class="k" for="tts-provider">Provider</label>
     <span class="tts-sel">
       <select id="tts-provider" class="input" bind:value={providerId} data-testid="tts-provider-select">
+        {#if !providerId}<option value="" disabled>Choose a provider</option>{/if}
         {#each providers as p (p.id)}
-          <option value={p.id} disabled={!p.enabled || !p.ready}>
-            {p.name}{p.ready ? '' : ' (Needs setup)'}
+          <option value={p.id}>
+            {p.name}{!p.enabled ? ' (Disabled)' : p.ready ? '' : ' (Needs setup)'}
           </option>
         {/each}
       </select>
@@ -59,6 +60,7 @@
     {#if voices.length > 0}
       <span class="tts-sel">
         <select id="tts-voice" class="input" bind:value={voiceId} data-testid="tts-voice-select">
+          {#if !voiceId}<option value="" disabled>Choose a replacement</option>{/if}
           {#each voiceGroups as g (g.locale)}
             {#if g.locale}
               <optgroup label={localeLabel(g.locale)}>

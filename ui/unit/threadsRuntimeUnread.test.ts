@@ -7,17 +7,21 @@ import { loadSource } from './sourceHarness.ts';
 
 function load(router: { module?: string; parts?: string[] }, threads: { focusedSessionId?: string | null; paneIds?: string[] }, get = async (_p: string): Promise<unknown> => []) {
   const gets: string[] = [];
+  const waiting = new Set<string>();
   const { runtimeThreads } = loadSource(new URL('../src/modules/threads/runtime/runtimeThreads.svelte.ts', import.meta.url), {
     '../../../lib/api/client': { api: { get: (p: string) => { gets.push(p); return get(p); } } },
     '../../../lib/stores/runtimeDraftRecovery.svelte': { installRuntimeDraftRecovery: () => {} },
     '../../../lib/live': { onLive: () => () => {}, appLive: { onResync: () => () => {} } }, '../../../lib/router.svelte': { router },
-    '../../../lib/stores/runtimeAttention.svelte': { noteRuntimeWaiting: () => {}, syncRuntimeWaiting: () => {} },
+    '../../../lib/stores/runtimeAttention.svelte': {
+      noteRuntimeWaiting: (id: string, pending: boolean) => pending ? waiting.add(id) : waiting.delete(id),
+      syncRuntimeWaiting: (rows: { id: string }[]) => { waiting.clear(); for (const row of rows) waiting.add(row.id); },
+    },
     '../../../lib/stores/uiControl.svelte': { uiControl: { addSource: () => {} } },
     '../threadsStore.svelte': { threads }, '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { forget: () => () => {} } },
     './childThreads': { inWatchedFamily: () => false, isEngineThread: () => false },
     '../../../lib/providers': { isRuntimeProvider: (p: string) => ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi'].includes(p), RUNTIME_PROVIDERS: ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi'] },
   });
-  return { runtimeThreads, gets };
+  return { runtimeThreads, gets, waiting };
 }
 
 const row = { id: 'A', workspace_id: 'ws', status: 'idle', title: 'A', last_active_at: '2026-11-12T10:00:00Z' };
@@ -87,4 +91,45 @@ test('an exact thread read escapes path delimiters', async () => {
   const { runtimeThreads, gets } = load({}, {}, async () => row);
   await runtimeThreads.loadOne('a/other?x');
   assert.deepEqual(gets, ['/runtime-sessions/a%2Fother%3Fx']);
+});
+
+test('both late lists and a point read keep a newer terminal status and accept a subsequent turn', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const stale = { ...row, status: 'awaiting_permission', last_sequence: 10 };
+  const { runtimeThreads, waiting } = load({}, {}, async (p) => {
+    await gate;
+    return p.endsWith('/A') ? stale : [stale];
+  });
+  runtimeThreads.byId = { A: stale };
+  waiting.add('A');
+  const lists = [runtimeThreads.load('ws'), runtimeThreads.loadAll(), runtimeThreads.loadOne('A')];
+  runtimeThreads.onEvent({ ...done('A'), sequence: 11 });
+  assert.equal(waiting.has('A'), false);
+  release();
+  await Promise.all(lists);
+  assert.equal(runtimeThreads.get('A').status, 'idle');
+  assert.equal(runtimeThreads.get('A').last_sequence, 11);
+  assert.equal(waiting.has('A'), false);
+  runtimeThreads.onEvent({ session_id: 'A', sequence: 12, ts: 'now', type: 'provider_session.updated', provider_session: { status: 'running' } });
+  assert.equal(runtimeThreads.get('A').status, 'working');
+});
+
+test('the shell clears both attention indicators when a terminal arrives away from Threads', () => {
+  const waiting = new Set<string>();
+  const needsYou: Record<string, boolean> = {};
+  const { shellRoutes } = loadSource(new URL('../src/lib/events/routes/shell.ts', import.meta.url), {
+    '../../stores/workspace.svelte': { ws: {
+      needsYou, markNeedsYou: (id: string) => needsYou[id] = true, clearNeedsYou: (id: string) => delete needsYou[id],
+    } },
+    '../../stores/runtimeAttention.svelte': { noteRuntimeWaiting: (id: string, pending: boolean) => pending ? waiting.add(id) : waiting.delete(id) },
+    '../../stores/notifications.svelte': {}, '../../stores/activity.svelte': {}, '../../stores/transcript.svelte': {},
+    '../../stores/git.svelte': {}, '../../stores/uiControl.svelte': {}, '../../stores/secretRequests.svelte': {},
+  });
+  shellRoutes.agent_runtime_event({ event: { session_id: 'A', type: 'provider_session.updated', provider_session: { status: 'waiting' } } });
+  assert.equal(waiting.has('A'), true);
+  assert.equal(needsYou.A, true);
+  shellRoutes.agent_runtime_event({ event: done('A') });
+  assert.equal(waiting.has('A'), false);
+  assert.equal(needsYou.A, undefined);
 });

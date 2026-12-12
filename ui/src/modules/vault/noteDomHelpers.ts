@@ -225,18 +225,60 @@ export function captureNoteScrollRatio(
   return computeScrollRatio(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight);
 }
 
-/** Restore a previously captured scroll ratio on the destination pane once laid out. */
+/** Called after Svelte binds the destination panes. The first edit can still
+ * be downloading CodeMirror, so observe its mount instead of guessing a delay. */
 export function restoreNoteScrollRatio(
   ratio: number,
   mode: 'read' | 'edit' | 'split',
   readEl: HTMLElement | undefined,
   editorHost: HTMLElement | undefined,
-): void {
-  requestAnimationFrame(() => {
-    const scroller = mode === 'read' ? readEl : editorHost?.querySelector<HTMLElement>('.cm-scroller') ?? readEl;
-    if (!scroller) return;
-    scroller.scrollTop = targetScrollTop(ratio, scroller.scrollHeight, scroller.clientHeight);
-  });
+  done: () => void,
+): (() => void) | undefined {
+  if ((mode !== 'edit' && !readEl) || (mode !== 'read' && !editorHost)) return;
+  let frame = 0;
+  let observer: MutationObserver | undefined;
+  const input = new AbortController();
+  const finish = () => {
+    input.abort();
+    observer?.disconnect();
+    cancelAnimationFrame(frame);
+    done();
+  };
+  const restore = () => {
+    const cm = mode === 'read' ? null : editorHost?.querySelector<HTMLElement>('.cm-scroller');
+    if (mode !== 'read' && !cm) return;
+    // CodeMirror first estimates line heights, then adjusts scrollTop when
+    // its virtual window is measured. Wait for two settled frames before
+    // mirroring this scroll back onto the reading pane. Input always wins.
+    let stable = 0, measurements = 0;
+    const apply = () => {
+      if (cm) {
+        const next = targetScrollTop(ratio, cm.scrollHeight, cm.clientHeight);
+        if (Math.abs(cm.scrollTop - next) < 1) stable++;
+        else { stable = 0; cm.scrollTop = next; }
+      }
+      if (mode !== 'edit' && readEl) readEl.scrollTop = targetScrollTop(ratio, readEl.scrollHeight, readEl.clientHeight);
+      if (cm && observer && stable < 2 && ++measurements < 8) frame = requestAnimationFrame(apply);
+      else finish();
+    };
+    if (!observer) return apply();
+    observer.disconnect();
+    frame = requestAnimationFrame(apply);
+  };
+  if (editorHost && mode !== 'read' && !editorHost.querySelector('.cm-scroller')) {
+    for (const target of [editorHost, readEl]) {
+      for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+        target?.addEventListener(type, finish, { signal: input.signal, passive: true });
+      }
+    }
+    observer = new MutationObserver(restore);
+    observer.observe(editorHost, { childList: true, subtree: true });
+  } else restore();
+  return () => {
+    input.abort();
+    observer?.disconnect();
+    cancelAnimationFrame(frame);
+  };
 }
 
 /** Highlight and scroll to the first case-insensitive occurrence of `term` inside `root`. */
@@ -445,26 +487,22 @@ export function findHeadingLine(raw: string, headingText: string, occurrence = 0
 
 /** Bind proportional bidirectional scroll sync between CodeMirror and the reading pane. */
 export function bindSplitScrollSync(editorHost: HTMLElement, readPane: HTMLElement): () => void {
-  let lock: 'editor' | 'read' | null = null;
-  let releaseTimer: ReturnType<typeof setTimeout> | null = null;
-  const setLock = (who: 'editor' | 'read') => {
-    lock = who;
-    if (releaseTimer) clearTimeout(releaseTimer);
-    releaseTimer = setTimeout(() => { lock = null; releaseTimer = null; }, 80);
-  };
+  // Ignore only the resulting programmatic event. A timed lock also drops
+  // real scrolls when the user changes panes or reverses direction quickly.
+  const expected = new WeakMap<HTMLElement, number>();
   let cmScroller: HTMLElement | null = null;
-  const onEditorScroll = () => {
-    if (lock === 'read' || !cmScroller) return;
-    setLock('editor');
-    const ratio = computeScrollRatio(cmScroller.scrollTop, cmScroller.scrollHeight, cmScroller.clientHeight);
-    readPane.scrollTop = targetScrollTop(ratio, readPane.scrollHeight, readPane.clientHeight);
+  const sync = (source: HTMLElement, target: HTMLElement) => {
+    const top = expected.get(source);
+    expected.delete(source);
+    if (top !== undefined && Math.abs(top - source.scrollTop) < 1) return;
+    const ratio = computeScrollRatio(source.scrollTop, source.scrollHeight, source.clientHeight);
+    const next = targetScrollTop(ratio, target.scrollHeight, target.clientHeight);
+    if (Math.abs(target.scrollTop - next) < 1) return;
+    expected.set(target, next);
+    target.scrollTop = next;
   };
-  const onReadScroll = () => {
-    if (lock === 'editor' || !cmScroller) return;
-    setLock('read');
-    const ratio = computeScrollRatio(readPane.scrollTop, readPane.scrollHeight, readPane.clientHeight);
-    cmScroller.scrollTop = targetScrollTop(ratio, cmScroller.scrollHeight, cmScroller.clientHeight);
-  };
+  const onEditorScroll = () => { if (cmScroller) sync(cmScroller, readPane); };
+  const onReadScroll = () => { if (cmScroller) sync(readPane, cmScroller); };
   const bindScroller = () => {
     const sc = editorHost.querySelector<HTMLElement>('.cm-scroller');
     if (sc && sc !== cmScroller) {
@@ -479,7 +517,6 @@ export function bindSplitScrollSync(editorHost: HTMLElement, readPane: HTMLEleme
   readPane.addEventListener('scroll', onReadScroll, { passive: true });
   return () => {
     obs.disconnect();
-    if (releaseTimer) clearTimeout(releaseTimer);
     cmScroller?.removeEventListener('scroll', onEditorScroll);
     readPane.removeEventListener('scroll', onReadScroll);
   };

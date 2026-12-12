@@ -8,7 +8,6 @@
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import LoadState from '../../lib/components/LoadState.svelte';
   import { initialSelection, rememberSelection } from '../../lib/lastSelection';
   import { api } from '../../lib/api/client';
   import { brokers } from '../../lib/stores/brokers.svelte';
@@ -16,7 +15,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import type { BrokerCluster, ConnectionSection, TestClusterResp } from '../../lib/api/types';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -78,9 +77,16 @@
     ]),
   );
 
+  // An empty list is conclusive only after this workspace's clusters AND
+  // sections have arrived. The Connections cache may hold just the clusters.
+  let loadedFor = $state<string | null>(null);
   $effect(() => {
     const id = ws.currentId;
-    if (id) void brokers.load(id);
+    loadedFor = null;
+    if (!id) return;
+    let active = true;
+    void brokers.load(id).then(() => { if (active) loadedFor = id; });
+    return () => { active = false; };
   });
 
   $effect(() => {
@@ -93,7 +99,7 @@
   // Agent UI control (lib/uiCommands/brokers.ts) switches the sub-tab here.
   $effect(() => brokersPagePort.bind({ setTab }));
 
-  const selected = $derived(brokers.selected);
+  const selected = $derived(ws.currentId ? brokers.selected : null);
   const openClusterTabs = $derived<TabItem<string>[]>(
     brokers.openClusters.map((c) => ({ id: c.id, label: c.name, title: c.name })),
   );
@@ -141,7 +147,10 @@
   });
   // Nothing to list (no clusters, no sections): hide the list pane — the one
   // page-level empty state owns the page and its "Add a cluster" CTA.
-  const isEmpty = $derived(!brokers.loading && !brokers.loadError && brokers.clusters.length === 0 && brokers.sections.length === 0);
+  const noWorkspace = $derived(ws.listSettled && !ws.currentId);
+  const noRows = $derived(!brokers.clusters.length && !brokers.sections.length);
+  const waiting = $derived(!ws.currentId || loadedFor !== ws.currentId || brokers.loading);
+  const isEmpty = $derived(noRows && !waiting && !brokers.loadError);
 
 
   async function testConn(c: BrokerCluster) {
@@ -190,6 +199,21 @@
         // silent — tunnel pill stays grey until a real op succeeds
       });
   });
+
+  function clusterActions(): MenuItem[] {
+    const cluster = selected;
+    if (!cluster) return [];
+    const actions: MenuItem[] = [];
+    if (brokers.openClusters.length === 1) {
+      actions.push({ label: `Close ${cluster.name}`, action: () => brokers.close(cluster.id) });
+    }
+    if (topicOpen) actions.push(
+      { label: 'Test connection', action: () => void testConn(cluster) },
+      { label: 'Edit…', action: () => openEdit(cluster) },
+      { label: 'Remove…', icon: 'trash', danger: true, action: () => void removeCluster(cluster) },
+    );
+    return actions;
+  }
 
   function openEdit(c: BrokerCluster) {
     editTarget = c;
@@ -352,7 +376,8 @@
 <PageHeader
   class="cluster-head"
   title={selected?.name ?? 'Message Brokers'}
-  subtitle={selected?.bootstrap_servers} more={() => (selected && topicOpen ? [{ label: 'Test connection', action: () => void testConn(selected) }, { label: 'Edit…', action: () => openEdit(selected) }, { label: 'Remove…', icon: 'trash', danger: true, action: () => void removeCluster(selected) }] : [])}
+  subtitle={selected?.bootstrap_servers}
+  more={clusterActions}
 >
   {#snippet leading()}
     {#if selected}<span class="dot" style="background: {selected.color || 'var(--accent)'}"></span>{/if}
@@ -380,7 +405,7 @@
     name="Clusters"
     open={phoneOpen && !!selected}
     onback={() => (phoneOpen = false)}
-    empty={isEmpty}
+    empty={isEmpty || noWorkspace}
     legacy={{ w: 'brokers.sideW' }}
   >
     {#snippet list()}
@@ -391,8 +416,8 @@
           { label: 'New section…', icon: 'folder', action: () => void newSection(null) },
           { label: 'Refresh', icon: 'refresh', action: () => ws.currentId && void brokers.load(ws.currentId) },
         ]}
-        loading={brokers.loading && brokers.clusters.length === 0 && brokers.sections.length === 0}
-        error={brokers.clusters.length === 0 && brokers.sections.length === 0 ? brokers.loadError : null}
+        loading={waiting && noRows}
+        error={noRows ? brokers.loadError : null}
         onretry={() => ws.currentId && void brokers.load(ws.currentId)}
         testid="brokers-cluster-list"
       >
@@ -431,7 +456,7 @@
     {/snippet}
 
     <main class="cluster-main">
-      {#if brokers.openClusters.length > 0}
+      {#if brokers.openClusters.length > 1}
         <div class="tabstrip">
           <Tabs
             label="Open clusters"
@@ -477,6 +502,8 @@
             {/if}
           {/key}
         </div>
+      {:else if noWorkspace}
+        <EmptyState variant="page" icon="folder" title="No workspace selected" body="Choose a workspace in the sidebar to browse Kafka clusters." />
       {:else if isEmpty}
         <EmptyState
           variant="page"

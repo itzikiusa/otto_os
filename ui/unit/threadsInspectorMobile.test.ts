@@ -99,8 +99,14 @@ test('a preview never replaces a linked file or leaks to a different thread, pro
   threads.closeFileTab(key, '/c.ts');
   assert.equal(threads.fileState(key).activeFilePath, '/a.ts');
   assert.equal(threads.fileState(key).tabs[0].line, 91);
+  const current = threads.fileState(key).tabs[0];
   threads.consumeOpenFileRequest(key, { path: '/a.ts', n: 2 });
-  assert.equal(threads.fileState(key).tabs[0].line, null, 'a plain link starts at the beginning');
+  assert.equal(threads.fileState(key).tabs[0], current, 'a plain link reuses the existing reader and scroll state');
+  assert.equal(current.line, 91);
+  assert.equal(current.col, 2);
+  threads.consumeOpenFileRequest(key, { path: '/a.ts', line: 12, n: 3 });
+  assert.notEqual(threads.fileState(key).tabs[0], current);
+  assert.equal(threads.fileState(key).tabs[0].line, 12);
   assert.equal(threads.fileState(key).tabs[0].col, undefined);
   for (const other of [
     threadFileKey('https://otto.test', 'work', 'other'),
@@ -120,4 +126,10 @@ test('Wrap persists the visible reader selection and respects the existing Git s
   assert.equal(make().enabled, false);
   make().toggle(false);
   assert.equal(make().enabled, true);
+});
+
+test('only tabs with colliding names gain the shortest unique parent path', () => {
+  const { fileTabLabels } = loadSource(new URL('../src/modules/threads/fileReading.ts', import.meta.url), {});
+  const names = fileTabLabels(['/r/result/retry.md', '/r/b/archive/retry.md', '/r/c/archive/retry.md', '/r/notes.md'].map(path => ({ path })));
+  assert.deepEqual([...names], ['result/retry.md', 'b/archive/retry.md', 'c/archive/retry.md', 'notes.md']);
 });

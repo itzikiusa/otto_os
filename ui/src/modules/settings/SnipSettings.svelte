@@ -18,6 +18,25 @@
 
   const DEFAULT_ACCEL = 'Cmd+Ctrl+Shift+2';
 
+  let captureError = $state('');
+  let capturing = $state(false);
+  async function capture(): Promise<void> {
+    if (capturing) return;
+    capturing = true;
+    captureError = '';
+    try {
+      await startSnip(message => {
+        captureError = /screen recording|blocked by macOS/i.test(message)
+          ? 'On the Mac running Otto, grant Screen Recording to ottod in System Settings → Privacy & Security.'
+          : message.includes('already in progress')
+            ? 'Finish or cancel the active capture on the Mac running Otto.'
+            : 'Screen capture is unavailable. Check that Otto is running on the Mac and that you have capture access.';
+      });
+    } finally {
+      capturing = false;
+    }
+  }
+
   let accel = $state('');
   let loading = $state(true);
   let recording = $state(false);
@@ -83,6 +102,19 @@
   <PageBody width="readable">
   <SectionIntro>Capture and annotate a screen region, with each edit copied to your clipboard.</SectionIntro>
 
+  <div class="card snip-card">
+    <div class="snip-row">
+      <div class="row-text">
+        <span class="row-title">Capture on the Mac running Otto</span>
+        <span class="row-desc">{isTauri ? 'Use ⌘⇧S, File → Take Snip or the command palette.' : 'Start here, then select a region on that Mac. The editor opens in this browser.'}</span>
+      </div>
+      <div class="row-controls">
+        <button class="btn primary" disabled={capturing} onclick={() => void capture()}><Icon name="image" size={13} /> {capturing ? 'Capturing…' : captureError ? 'Try capture again' : 'Take a snip'}</button>
+      </div>
+    </div>
+    {#if captureError}<div class="error" use:announceShown={{ text: captureError, assertive: true }}>{captureError}</div>{/if}
+  </div>
+
   {#if isTauri}
     <div class="card snip-card">
       <div class="snip-row">
@@ -133,28 +165,12 @@
       <div class="row-text">
         <span class="row-title">Global shortcut</span>
         <span class="row-desc">
-          Available in the Otto desktop app (default ⌘⌃⇧2). In the browser, use the in-app
-          triggers below.
+          Global shortcuts and File → Take Snip are available in the Mac app.
         </span>
       </div>
     </div>
   {/if}
 
-  <div class="card snip-card">
-    <div class="snip-row">
-      <div class="row-text">
-        <span class="row-title">In-app triggers</span>
-        <span class="row-desc">
-          ⌘⇧S anywhere in Otto, “Take screenshot (snip)” in the ⌘K palette, or File → Take Snip.
-          The first capture asks macOS for Screen Recording permission for
-          <span class="mono">ottod</span> (System Settings → Privacy &amp; Security).
-        </span>
-      </div>
-      <div class="row-controls">
-        <button class="btn primary" onclick={() => void startSnip()}><Icon name="image" size={13} /> Take a snip</button>
-      </div>
-    </div>
-  </div>
   </PageBody>
 </div>
 

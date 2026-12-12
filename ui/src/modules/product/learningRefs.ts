@@ -18,14 +18,7 @@ export function parseLearningTags(tags: string): string[] {
 }
 
 export function parseLearningRefs(refsJson: string): LearningRef[] {
-  if (!refsJson) return [];
-  try {
-    const parsed = JSON.parse(refsJson);
-    if (Array.isArray(parsed)) return parsed as LearningRef[];
-  } catch {
-    // ignore malformed
-  }
-  return [];
+  return checkLearningRefs(refsJson).rows;
 }
 
 export function learningRefHref(r: LearningRef): string | null {
@@ -43,4 +36,17 @@ export function learningRefClass(type: string): string {
     case 'url': return 'ref-url';
     default: return 'ref-other';
   }
+}
+
+/** Keep invalid advanced input editable. Never turn malformed JSON into [] on save. */
+export function checkLearningRefs(value: string): { rows: LearningRef[]; error: string } {
+  let rows: unknown;
+  try { rows = JSON.parse(value.trim() || '[]'); }
+  catch { return { rows: [], error: 'Check the JSON syntax or clear the field.' }; }
+  if (!Array.isArray(rows) || rows.some(r => !r || typeof r !== 'object' || Array.isArray(r) ||
+    typeof r.type !== 'string' || typeof r.ref !== 'string' || (r.label != null && typeof r.label !== 'string'))) {
+    return { rows: [], error: 'Use an array of objects with type, ref and an optional label.' };
+  }
+  const invalid = rows.findIndex(r => !r.type.trim() || !r.ref.trim() || (r.type === 'url' && !learningRefHref(r)));
+  return { rows, error: invalid < 0 ? '' : `Check reference ${invalid + 1}. Enter a type and reference. URLs must start with http:// or https://.` };
 }

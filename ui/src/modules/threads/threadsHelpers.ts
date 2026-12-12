@@ -74,10 +74,36 @@ export function relToRoot(filePath: string, rootPath: string | null | undefined)
   return f;
 }
 
+/** Build once per repository list. Probe path ancestors instead of scanning
+ *  every repo for every sidebar row on each character typed. */
+export function indexRepoFolders(repos: readonly Repo[]): (cwd: string) => Repo | null {
+  const roots = new Map<string, Repo>();
+  for (const repo of repos) {
+    const path = repo.path.replace(/\/+$/, '');
+    if (!roots.has(path)) roots.set(path, repo);
+  }
+  const matches = new Map<string, Repo | null>();
+  return (cwd) => {
+    const clean = cwd.trim().replace(/\/+$/, '');
+    if (!clean) return null;
+    const cached = matches.get(clean);
+    if (cached !== undefined) return cached;
+    let parent = clean;
+    while (!roots.has(parent)) {
+      const slash = parent.lastIndexOf('/');
+      if (slash < 0) break;
+      parent = parent.slice(0, slash);
+    }
+    const result = roots.get(parent) ?? null;
+    matches.set(clean, result);
+    return result;
+  };
+}
+
 /** Best-known git branch for a session from its metadata or matching workspace repo. */
 export function sessionBranch(
   session: Session | null | undefined,
-  repos: readonly Repo[],
+  repos: readonly Repo[] | ((cwd: string) => Repo | null),
   statusById: Record<string, { branch?: string | null } | null | undefined>,
 ): string | null {
   if (!session) return null;
@@ -89,7 +115,7 @@ export function sessionBranch(
   const cwd = (session.cwd ?? '').replace(/\/+$/, '');
   if (!cwd) return null;
   // Strict match: never another repo's branch for a folder no repo contains.
-  const repo = repoForCwd(cwd, repos);
+  const repo = typeof repos === 'function' ? repos(cwd) : repoForCwd(cwd, repos);
   if (!repo) return null;
   return statusById[repo.id]?.branch ?? null;
 }

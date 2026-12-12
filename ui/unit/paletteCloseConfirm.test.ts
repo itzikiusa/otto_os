@@ -13,7 +13,8 @@ test('one session reads singular, never "Delete 1 sessions"', () => {
   assert.equal(c.title, 'Delete session?');
   assert.equal(c.confirmLabel, 'Delete');
   assert.equal(c.danger, true);
-  assert.match(c.message, /^Delete 1 session and its history permanently\?/);
+  assert.match(c.message, /^Delete 1 session and its transcript permanently\?/);
+  assert.match(c.message, /Usage may keep the title and time/);
   assert.match(c.message, /• Maldini/);
   assert.doesNotMatch(c.message, /sessions/);
 });

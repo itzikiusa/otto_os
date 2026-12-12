@@ -29,9 +29,10 @@
     description = $state(''),
     memberId = $state(''),
     error = $state('');
-  let busy = $state(false),
-    loading = $state(true);
-  let loadError = $state('');
+  let busy = $state(false);
+  type Inventory = 'groups' | 'presets';
+  const pending = $state({groups: true, presets: true});
+  const failures = $state({groups: '', presets: ''});
   let roleId = $state(''),
     roleName = $state(''),
     roleDescription = $state('');
@@ -39,11 +40,13 @@
   let operations = $state<string[]>([]),
     grantable = $state<string[]>([]);
   let membershipGeneration = 0;
-  let loadGeneration = 0;
+  const loadGeneration = {groups: 0, presets: 0};
   // Groups and role presets are two list/detail editors; showing one at a
   // time (like Context library's Skills | Souls | Context) keeps ONE primary
   // action on screen instead of two stacked forms each with its own.
-  let tab = $state<'groups' | 'presets'>('groups');
+  let tab = $state<Inventory>('groups');
+  const loading = $derived(pending[tab]);
+  const loadError = $derived(failures[tab]);
   /** Phone: the group / preset form is pushed over its list ("‹ Groups"). */
   let phoneOpen = $state(false);
   // Save stays disabled until something changed (layout.md → Settings form).
@@ -60,28 +63,31 @@
       !sameSet(operations, savedRole.operations ?? []) ||
       !sameSet(grantable, savedRole.grantable_operations ?? []),
   );
-  async function load() {
-    const generation = ++loadGeneration;
-    loading = true;
-    error = '';
+  async function loadInventory(which: Inventory): Promise<void> {
+    const generation = ++loadGeneration[which];
+    const current = () => generation === loadGeneration[which];
+    pending[which] = true;
+    failures[which] = '';
     try {
-      const loaded = await Promise.all([
-        accessApi.groups(),
-        accessApi.roles(),
-        api.get<User[]>('/users'),
-      ]);
-      if (generation === loadGeneration) {
-        [groups, roles, users] = loaded;
-        loadError = '';
-        // Open on an item, not on a blank form: the first group / preset.
+      if (which === 'groups') {
+        const loaded = await Promise.all([accessApi.groups(), api.get<User[]>('/users')]);
+        if (!current()) return;
+        [groups, users] = loaded;
         if (!selected && groups[0]) void selectGroup(groups[0]);
+      } else {
+        const loaded = await accessApi.roles();
+        if (!current()) return;
+        roles = loaded;
         if (!roleId && roles[0]) editRole(roles[0]);
       }
     } catch (e) {
-      if (generation === loadGeneration) loadError = loadErrorText(e);
+      if (current()) failures[which] = loadErrorText(e);
     } finally {
-      if (generation === loadGeneration) loading = false;
+      if (current()) pending[which] = false;
     }
+  }
+  function load() {
+    return Promise.all([loadInventory('groups'), loadInventory('presets')]);
   }
   onMount(() => {
     if (auth.isRoot) void load();
@@ -95,7 +101,8 @@
   $effect(() =>
     resourceAccess.subscribe((change) => {
       if (change.type === 'reset' && change.identity) {
-        loadGeneration++;
+        loadGeneration.groups++;
+        loadGeneration.presets++;
         membershipGeneration++;
         groups = [];
         roles = [];
@@ -267,10 +274,10 @@
       {#if auth.isRoot}
         <div class="segmented" role="group" aria-label="Show">
           <button class:active={tab === 'groups'} aria-pressed={tab === 'groups'} onclick={() => { tab = 'groups'; error = ''; }}>
-            Groups{#if !loading && !loadError} <span class="count">{groups.length}</span>{/if}
+            Groups{#if !pending.groups && !failures.groups} <span class="count">{groups.length}</span>{/if}
           </button>
           <button class:active={tab === 'presets'} aria-pressed={tab === 'presets'} onclick={() => { tab = 'presets'; error = ''; }}>
-            Role presets{#if !loading && !loadError} <span class="count">{roles.length}</span>{/if}
+            Role presets{#if !pending.presets && !failures.presets} <span class="count">{roles.length}</span>{/if}
           </button>
         </div>
       {/if}
@@ -280,7 +287,7 @@
     <PageBody width="readable"><p class="hint">Only the root account can manage groups and role presets.</p></PageBody>
   {:else}
   <PageBody fill padded={false}>
-  <LoadState what="groups and role presets" {loading} error={loadError} empty={loading || !!loadError} rows={4} onretry={() => void load()}>
+  <LoadState what={tab === 'groups' ? 'groups and members' : 'role presets'} {loading} error={loadError} empty={loading || !!loadError} rows={4} onretry={() => void loadInventory(tab)}>
     {#if tab === 'groups'}
       <!-- An empty list hides its pane: the page opens on the create form. -->
       <ListDetail module="settings" pane="access-groups" name="Groups" open={phoneOpen} onback={() => (phoneOpen = false)} empty={groups.length === 0}>

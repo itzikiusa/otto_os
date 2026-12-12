@@ -1,6 +1,6 @@
 <script lang="ts">
   // The one tour film (Help page). Plays `lib/walkthroughs/film.json`'s file
-  // with chapter markers + a chapter list; a chapter whose `section` names an
+  // with a playback indicator and searchable chapter list; a chapter whose `section` names an
   // existing guide links to it ("Read the guide"), and guides seek back here
   // through `playAt()` ("Watch this part").
   //
@@ -30,7 +30,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { chapterAt, timeLabel, type FilmManifest } from './guide';
-  import { BUNDLED_CAPTIONS } from './sectionsIndex';
+  import { BUNDLED_CAPTIONS } from './tourManifest';
 
   interface Props {
     film: FilmManifest | null;
@@ -77,6 +77,9 @@
   const duration = $derived(mediaDuration || film?.duration || 0);
   const chapters = $derived(film?.chapters ?? []);
   const activeChapter = $derived(chapterAt(chapters, currentTime));
+  let showOfflineChapters = $state(false);
+  let chapterQuery = $state('');
+  const visibleChapters = $derived(chapters.filter(c => c.title.toLowerCase().includes(chapterQuery.trim().toLowerCase())));
 
   // Captions: bundled VTT → blob URL; else remote only from a CORS-capable host.
   const loadBundledVtt = $derived(film?.captions ? BUNDLED_CAPTIONS[film.captions] : undefined);
@@ -211,7 +214,7 @@
   }
 
   /** Seek to `seconds` and play (queued until the metadata is in). Used by the
-   *  chapter list, the markers and the guides' "Watch this part". */
+   *  chapter list and the guides' "Watch this part". */
   export function playAt(seconds: number): void {
     revealPlayer();
     currentTime = seconds;
@@ -247,10 +250,10 @@
       <div class="film-frame fallback" data-testid="tour-film-unavailable">
         <LoadState
           what="the tour film"
-          errorTitle="The tour film can’t load right now"
-          error="It streams from the internet. Check your connection, then try again. The guides work offline."
+          errorTitle="Tour video unavailable"
+          error="The guides work offline."
           empty
-          variant="panel"
+          variant="compact"
           onretry={retry}
         >
           {#snippet errorActions()}
@@ -297,51 +300,46 @@
       </div>
     {/if}
 
-    <div class="film-meta">
-      <div class="film-caption">
-        <strong>Tour of Otto</strong>
-        {#if duration}<span class="dim">{timeLabel(duration)}{chapters.length ? ` · ${chapters.length} chapters` : ''}</span>{/if}
-      </div>
-      {#if playBlocked}
-        <button class="btn small primary" onclick={startPlayback}>
-          <Icon name="play" size={12} /> Play from {timeLabel(currentTime)}
-        </button>
-      {/if}
-      {#if captionsState === 'failed'}
-        <LoadState what="captions" variant="compact" error="Captions unavailable" empty={false} onretry={retryCaptions} />
-      {:else if captionsSrc && status !== 'failed'}
-        <button
-          class="btn small ghost cc"
-          aria-pressed={captionsOn}
-          onclick={toggleCaptions}
-          title={captionsOn ? 'Hide captions' : 'Show captions'}
-        >
-          CC {captionsOn ? 'on' : 'off'}
-        </button>
-      {/if}
-    </div>
-
-    {#if chapters.length && duration}
-      <!-- Scrubber markers: one segment per chapter, proportional to its length. -->
-      <div class="markers" aria-hidden="true">
-        {#each chapters as c (c.id)}
+    {#if status !== 'failed'}
+      <div class="film-meta">
+        <div class="film-caption">
+          <strong>Tour of Otto</strong>
+          {#if duration}<span class="dim">{timeLabel(duration)}{chapters.length ? ` · ${chapters.length} chapters` : ''}</span>{/if}
+        </div>
+        {#if playBlocked}
+          <button class="btn small primary" onclick={startPlayback}>
+            <Icon name="play" size={12} /> Play from {timeLabel(currentTime)}
+          </button>
+        {/if}
+        {#if captionsState === 'failed'}
+          <LoadState what="captions" variant="compact" error="Captions unavailable" empty={false} onretry={retryCaptions} />
+        {:else if captionsSrc}
           <button
-            class="marker"
-            class:active={activeChapter?.id === c.id}
-            style:inset-inline-start="{(c.start / duration) * 100}%"
-            style:width="{(Math.max(c.duration, 0) / duration) * 100}%"
-            tabindex="-1"
-            title="{timeLabel(c.start)} {c.title}"
-            onclick={() => playAt(c.start)}
-          ></button>
-        {/each}
-        <span class="playhead" style:inset-inline-start="{Math.min(currentTime / duration, 1) * 100}%"></span>
+            class="btn small ghost cc"
+            aria-pressed={captionsOn}
+            onclick={toggleCaptions}
+            title={captionsOn ? 'Hide captions' : 'Show captions'}
+          >
+            CC {captionsOn ? 'on' : 'off'}
+          </button>
+        {/if}
       </div>
+
+      {#if chapters.length && duration}
+        <progress aria-label="Tour playback" max={duration} value={currentTime}
+          aria-valuetext="{timeLabel(currentTime)} of {timeLabel(duration)} · {activeChapter?.title ?? 'Tour'}"></progress>
+      {/if}
+    {:else if chapters.length}
+      <button class="btn small ghost chapter-toggle" aria-expanded={showOfflineChapters} onclick={() => (showOfflineChapters = !showOfflineChapters)}>
+        <Icon name={showOfflineChapters ? 'chevronDown' : 'chevronRight'} size={12} /> {chapters.length} chapters
+      </button>
     {/if}
 
-    {#if chapters.length}
+    {#if chapters.length && (status !== 'failed' || showOfflineChapters)}
+      <input dir="auto" class="input chapter-query" type="search" aria-label="Find a chapter" placeholder="Find a chapter…" bind:value={chapterQuery} />
+      {#if !visibleChapters.length}<span class="dim">No chapters match this search.</span>{/if}
       <ol class="chapters" aria-label="Chapters">
-        {#each chapters as c (c.id)}
+        {#each visibleChapters as c (c.id)}
           <li class="chapter" class:active={activeChapter?.id === c.id}>
             <button
               class="chapter-play"
@@ -398,7 +396,9 @@
   .film-frame.fallback {
     /* No 16:9 box for a film that isn't there: a compact inline notice. */
     aspect-ratio: auto;
-    min-height: 168px;
+    padding: var(--sp-3);
+    box-sizing: border-box;
+    max-height: none;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -442,40 +442,23 @@
   .cc[aria-pressed='true'] {
     color: var(--accent-text);
   }
-  .markers {
-    position: relative;
-    height: 8px;
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-  }
-  .marker {
-    position: absolute;
-    inset-block: 0;
+  progress { inline-size: 100%; block-size: 6px; accent-color: var(--accent); }
+  .chapter-query { inline-size: min(100%, 320px); }
+  .chapter-toggle { align-self: flex-start; }
+  .film-frame.fallback :global(.ls-compact) {
+    inline-size: 100%;
+    box-sizing: border-box;
+    flex-flow: row wrap;
+    align-items: center;
     padding: 0;
-    border: 0;
-    border-inline-end: 2px solid var(--bg);
-    background: var(--hover);
-    cursor: pointer;
   }
-  .marker:hover {
-    background: var(--border-strong);
-  }
-  .marker.active {
-    background: var(--accent-soft);
-  }
-  .playhead {
-    position: absolute;
-    inset-block: -2px;
-    width: 2px;
-    background: var(--accent);
-    pointer-events: none;
-  }
+  .film-frame.fallback :global(.ls-compact-text) { flex: 1 1 240px; }
   .chapters {
     list-style: none;
     margin: 0;
     padding: 0;
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
     gap: 4px;
   }
   .chapter {
@@ -533,11 +516,12 @@
   .dim {
     color: var(--text-dim);
   }
-  @media (max-width: 640px) {
+  @media (max-width: 1024px), (pointer: coarse) {
+    .chapter-query, .chapter-toggle, .film-frame.fallback :global(.btn),
     .chapter-play,
     .chapter-guide,
     .cc {
-      min-height: 36px;
+      min-height: 44px;
     }
   }
 </style>

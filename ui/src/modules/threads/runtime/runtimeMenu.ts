@@ -115,7 +115,7 @@ export function runtimeThreadMenu(id: string, { onselectmany }: { onselectmany?:
         : []),
     ...(status !== 'closed'
       ? [{ label: 'Close thread…', icon: 'x', danger: true, hint: 'to History', title: 'Stop the agent; the thread moves to History, where you can reopen it', action: () => void closeThread(id) }] : []),
-    { label: 'Delete thread…', icon: 'trash', danger: true, hint: 'for good', title: 'Remove the thread and its transcript; this cannot be undone', action: () => void deleteThread(id) },
+    { label: 'Delete thread…', icon: 'trash', danger: true, hint: 'for good', title: 'Permanently delete the thread and its transcript. Usage may keep the title and time.', action: () => void deleteThread(id) },
   ];
 }
 
@@ -141,7 +141,7 @@ export async function deleteThread(id: string): Promise<void> {
     const name = r?.title?.trim();
     const working = r?.status === 'working' || (r?.background_tasks?.length ?? 0) > 0;
     const ok = await confirmer.ask(
-      `Delete ${name ? `“${name}”` : 'this thread'} and its entire history? This cannot be undone.${working ? ' Its agent is working right now and will stop.' : ''}`,
+      `Delete ${name ? `“${name}”` : 'this thread'} and its transcript permanently? Usage may keep the title and time.${working ? ' Its agent is working right now and will stop.' : ''}`,
       { title: 'Delete thread', confirmLabel: 'Delete', danger: true },
     );
     if (!ok) return;

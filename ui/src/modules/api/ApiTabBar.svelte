@@ -13,6 +13,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { viewport } from '../../lib/stores/viewport.svelte';
+  import { requestLabels } from '../../lib/stores/apiClient/tabLabels';
   import { scrollBehavior } from '../../lib/motion';
 
   import type { ApiPageView } from './apiPageState.svelte';
@@ -63,6 +64,7 @@
     ]);
   }
 
+  const labels = $derived(requestLabels(apiClient.tabs));
   let tablistEl: HTMLDivElement | null = $state(null);
   // Keep the active tab scrolled into view when opening or cycling tabs.
   $effect(() => {
@@ -83,7 +85,7 @@
   <div class="req-tablist scroll-thin" bind:this={tablistEl}>
     {#each apiClient.tabs as t, i (t.tabId ?? i)}
       {@const active = viewKind === 'request' && apiClient.activeTab === i}
-      {@const label = apiClient.tabLabel(t)}
+      {@const { title: label, method, path, destination } = labels[i]}
       {@const dirty = apiClient.isDirty(t)}
       {@const st = apiClient.tabStatus(t.tabId)}
       {@const streamSt = apiStream.statusFor(t.tabId)}
@@ -105,10 +107,11 @@
           oncontextmenu={(e) => { e.stopPropagation(); reqTabMenu(e, i); }}
           title={dirty ? `${label} (unsaved changes)` : label}
         >
-          <MethodTag method={t.kind === 'http' || t.kind === 'sse' ? t.method : t.kind === 'grpc' ? 'gRPC' : 'WS'} />
-          <span class="req-tab-label">{label}</span>
+          <MethodTag {method} />
+          <span class="req-tab-label" dir="ltr">{path}</span>
+          {#if destination}<small class="req-tab-host" dir="ltr">{destination}</small>{/if}
           {#if streamLive}<span class="req-tab-stream" class:connecting={streamSt === 'connecting'} title={streamSt === 'open' ? 'Live stream connected' : 'Stream connecting…'} aria-hidden="true"></span>{/if}
-          {#if dirty}<span class="req-tab-dirty" aria-hidden="true">Edited</span>{/if}
+          {#if dirty}<span class="req-tab-dirty" aria-hidden="true"></span>{/if}
           {#if st === 'sending'}<span class="spinner" style="--spinner-size: 9px" aria-hidden="true" title="Sending…"></span>
           {:else if st}<span class="req-tab-status {st}" aria-label={st === 'ok' ? 'Last send succeeded' : 'Last send failed'} title={st === 'ok' ? 'Last send succeeded' : 'Last send failed'}><Icon name={st === 'ok' ? 'check' : 'x'} size={12} /></span>{/if}
         </button>
@@ -198,14 +201,31 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .req-tab-dirty { color: var(--warning); font-size: var(--fs-xs); flex-shrink: 0; }
+  .req-tab-main:has(.req-tab-host) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) repeat(3, auto);
+    height: auto;
+    min-height: 40px;
+    row-gap: 0;
+  }
+  .req-tab-host {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    min-width: 0;
+    font-size: var(--fs-xs);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .req-tab-dirty { background: var(--warning); inline-size: 6px; block-size: 6px; border-radius: 50%; flex-shrink: 0; }
   .req-tab-stream { width: 7px; height: 7px; border-radius: 50%; background: var(--success); flex-shrink: 0; }
   .req-tab-stream.connecting { background: var(--warning); }
   .req-tab-status { display: inline-flex; flex-shrink: 0; }
   .req-tab-status.ok { color: var(--success); }
   .req-tab-status.fail { color: var(--danger); }
   @media (pointer: coarse), (max-width: 640px) {
-    .req-tab-main { min-height: 36px; }
+    .req-tab-main { min-height: 36px; padding-inline: 4px; gap: 4px; }
+    .req-tab:not(.active) .req-tab-close { display: none; }
     .req-tab-more, .req-tab-close { min-width: 36px; min-height: 36px; }
   }
   .req-tab-more,

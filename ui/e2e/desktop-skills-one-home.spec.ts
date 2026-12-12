@@ -68,6 +68,7 @@ test('old Settings routes land in Skills Lab and leave the Settings list', async
   await expect(page).toHaveURL(/#\/skills-eval\/evaluator$/);
   await page.getByRole('dialog', { name: 'Evaluator defaults' }).getByRole('button', { name: 'Cancel' }).click();
   await expect(page.getByRole('dialog', { name: 'Evaluator defaults' })).toHaveCount(0);
+  await expect(page).toHaveURL(/#\/settings\/appearance$/);
 
   await page.goto('/#/settings/appearance');
   const nav = page.locator('.settings-nav-label');
@@ -92,6 +93,9 @@ test('the Skills ⋯ holds Install all bundled skills; the Lab ⋯ Evaluator def
   const sheet = page.getByRole('dialog', { name: 'Evaluator defaults' });
   await expect(sheet.getByTestId('eval-defaults')).toBeVisible();
   await expectFullyInViewport(page, sheet);
+  await sheet.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByTestId('page-header').getByRole('button', { name: 'More actions' })).toBeFocused();
+  await expect(page.getByTestId('tab-evaluator')).toHaveAttribute('aria-selected', 'true');
 });
 
 test('a save that lost a race shows the conflict and never drops the draft', async ({ page }) => {

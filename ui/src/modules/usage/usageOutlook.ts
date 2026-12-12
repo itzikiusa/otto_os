@@ -78,12 +78,20 @@ export interface CostRow<T> {
   item: T;
   /** Share of the largest cost in the list (0–100), for the row's bar. */
   share: number;
+  /** Actual portion of the window's measurement. */
+  percent: number;
 }
 
 /** The rows of one "Where it went" view: biggest cost first (ties by tokens). */
-export function costRows<T extends CostRowSource>(items: readonly T[], keyOf: (t: T) => string, labelOf: (t: T) => string): CostRow<T>[] {
-  const sorted = [...items].sort((a, b) => b.cost_usd - a.cost_usd || b.total_tokens - a.total_tokens);
+export function costRows<T extends CostRowSource>(items: readonly T[], keyOf: (t: T) => string, labelOf: (t: T) => string, metric: 'tokens' | 'cost' = 'cost'): CostRow<T>[] {
+  const value = (item: T) => metric === 'tokens' ? item.total_tokens : item.cost_usd;
+  const total = items.reduce((sum, item) => sum + value(item), 0);
+  const sorted = [...items].sort((a, b) => value(b) - value(a) || b.total_tokens - a.total_tokens);
   // Sorted: the first is the largest (a spread of 65k+ costs throws in WebKit).
-  const max = Math.max(0, sorted[0]?.cost_usd ?? 0);
-  return sorted.map((item) => ({ key: keyOf(item), label: labelOf(item), item, share: max > 0 ? (item.cost_usd / max) * 100 : 0 }));
+  const max = sorted.length ? value(sorted[0]) : 0;
+  return sorted.map((item) => ({
+    key: keyOf(item), label: labelOf(item), item,
+    share: max > 0 ? (value(item) / max) * 100 : 0,
+    percent: total > 0 ? (value(item) / total) * 100 : 0,
+  }));
 }

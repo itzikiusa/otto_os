@@ -191,7 +191,12 @@
   const touch = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
   const sheet = $derived(viewport.navDrawer || touch);
   function place(): void {
-    if (panelEl && !sheet) pos = placeAnchored(anchor, panelEl, { prefer: 'above', align: 'end' });
+    if (!panelEl || sheet) return;
+    // Keep a multiline draft readable while comparing models. A very tall
+    // composer can leave too little room, in which case keep the trigger.
+    const composer = anchor.closest('.rt-composer, .nt-composer');
+    const target = composer && composer.getBoundingClientRect().top >= 240 ? composer : anchor;
+    pos = placeAnchored(target, panelEl, { prefer: 'above', align: 'end' });
   }
 
   function closePicker(): void {
@@ -364,7 +369,7 @@
 >
   {#if sheet}
     <header class="mp-sheet-head">
-      <h2 class="mp-sheet-title">Model</h2>
+      <h2 class="mp-sheet-title">{efforts.length ? 'Model and effort' : 'Model'}</h2>
       <button type="button" class="icon-btn mp-sheet-close" aria-label="Close" title="Close" onclick={closePicker}><Icon name="x" size={14} /></button>
     </header>
   {/if}
@@ -416,7 +421,7 @@
     <div class="mp-cols">
       <section class="mp-models" aria-label="Models">
         <h3 class="mp-provname" data-testid="model-picker-provider-name">
-          {#if view === '★'}<Icon name="star" size={13} />Favorite models{:else}<ProviderIcon provider={view} size={14} />{harnessLabel(view)}{/if}
+          {#if view === '★'}<Icon name="star" size={13} />Favorite models{:else}<ProviderIcon provider={view} size={14} />{harnessLabel(view)}{efforts.length ? ' · Model and effort' : ''}{/if}
         </h3>
         {#if home && view !== home && view !== '★'}
           <p class="mp-switch" data-testid="model-picker-switch-hint">

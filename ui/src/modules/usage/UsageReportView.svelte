@@ -11,14 +11,15 @@
   import { toasts } from '../../lib/toast.svelte';
   import { downloadText } from '../../lib/components/exporters';
   import { usage } from '../../lib/api/usage.svelte';
-  import { buildReportHtml, reportFileName, tokenCells, TOKEN_HEADERS } from './reportHtml';
+  import { buildReportHtml, reportFileName, reportSessionName, tokenCells, TOKEN_HEADERS } from './reportHtml';
+  import { outageTime } from './usageHealth';
   import { scrollFocus } from './scrollFocus';
   import CcusagePanel from './CcusagePanel.svelte';
 
   let { admin }: { admin: boolean } = $props();
 
   const SESSION_PAGE = 100;
-  /** Daemon-side session list cap (matches `otto_usage::REPORT_SESSION_LIMIT`). */
+  /** One report page. The overview's Session tab can fetch further pages. */
   const REPORT_SESSION_CAP = 1000;
   /** Model rows rendered (a provider can record thousands of model names). */
   const MODEL_CAP = 50;
@@ -63,9 +64,9 @@
     sessions.map((s) => ({
       key: s.session_id,
       lead: [
-        s.title ?? (s.kind != null ? s.session_id.slice(0, 12) : 'Session outside Otto'),
+        reportSessionName(s),
         s.workspace_name ?? '—',
-        [s.provider, s.account_label, s.model || 'unknown'].filter(Boolean).join(' · '),
+        [s.provider_slug || s.provider, s.account_label, s.model || 'unknown'].filter(Boolean).join(' · '),
         s.last_active.slice(0, 16),
       ],
       cells: tokenCells(s),
@@ -73,7 +74,7 @@
   );
 
   async function download(): Promise<void> {
-    // The page holds the slim report; the export needs every session and the
+    // The export requests the first 1,000 measured sessions and the
     // day×model table, fetched once on demand.
     const full = await usage.fullReport();
     if (!full) {
@@ -82,10 +83,10 @@
     }
     const file = reportFileName(full);
     let html = buildReportHtml(full);
-    // UX #121: note when the session table hit the daemon's 1,000-row cap while
+    // UX #121: note when the session table hit this file's 1,000-row cap while
     // summary totals above still reflect the full date range.
     if (full.sessions.length >= REPORT_SESSION_CAP) {
-      const note = `<p class="dim">Session list is capped at the top ${REPORT_SESSION_CAP.toLocaleString('en-US')} sessions; totals above cover the full range.</p>`;
+      const note = `<p class="dim">Session list is capped at the top ${REPORT_SESSION_CAP.toLocaleString('en-US')} measured sessions. Totals above cover the full range.</p>`;
       html = html.includes('</main>') ? html.replace('</main>', `${note}</main>`) : html.replace('</body>', `${note}</body>`);
     }
     downloadText(html, file, 'text/html');
@@ -108,9 +109,9 @@
 <div class="report" data-testid="usage-report">
   <div class="report-bar">
     <span class="dim small">
-      {#if report}{scopeLabel()} · last {report.days} days · cost estimated at rates as of {report.priced_as_of}{/if}
+      {#if report}{scopeLabel()} · last {report.days} days · generated {outageTime(report.generated_at)} · API estimates at {report.priced_as_of} rates{/if}
     </span>
-    <button class="btn small" disabled={!report || usage.reportLoading} onclick={() => void download()} title={report ? 'Save this report as one HTML file' : 'Load the report first'}>
+    <button class="btn small" disabled={!report || usage.reportLoading || !!usage.reportError} onclick={() => void download()} title={report ? 'Save this report as one HTML file' : 'Load the report first'}>
       <Icon name="download" size={12} /> Download HTML
     </button>
   </div>
@@ -122,9 +123,6 @@
   {:else if report.totals.total_tokens === 0 && report.daily.length === 0}
     <EmptyState icon="chart" title="No usage in this window" body={admin && usage.ottoOnly ? 'Choose a longer window or turn off Otto sessions only in More actions.' : 'Choose a longer window.'} />
   {:else}
-    {#if usage.reportError}
-      <LoadState what="the usage report" error={usage.reportError} onretry={() => void usage.loadReport()} loading={usage.reportLoading} />
-    {/if}
     {#snippet tokenTable(id: string, caption: string, lead: string[], rows: TableRow[], total?: string[])}
       <section class="panel card" aria-labelledby="usage-report-{id}">
         <h3 id="usage-report-{id}">{caption}</h3>
@@ -175,7 +173,7 @@
         </button>
       </div>
     {:else if sessionsCapped}
-      <p class="dim small" data-testid="usage-report-sessions-cap">Showing the top {REPORT_SESSION_CAP.toLocaleString('en-US')} sessions · totals above cover every session in this window</p>
+      <p class="dim small" data-testid="usage-report-sessions-cap">Showing the top {REPORT_SESSION_CAP.toLocaleString('en-US')} measured sessions. Open Session in the overview for more history.</p>
     {/if}
   {/if}
 

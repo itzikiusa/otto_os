@@ -79,3 +79,15 @@ test('incomplete per-session counters remain visibly different from reported zer
   assert.equal(parts[3], 'Not reported');
   assert.equal(parts[5], 'Not reported');
 });
+
+test('report export distinguishes unmatched, historical and unattributed rows', () => {
+  const session = { ...row(), kind: null, title: null, provider: 'codex', workspace_id: 'w', model: '', last_active: '2026-12-01' };
+  const html = buildReportHtml(report({ sessions: [
+    { ...session, session_id: 'lost' },
+    { ...session, session_id: 'provider', workspace_id: 'external' },
+    { ...session, session_id: 'old', kind: 'thread', title: 'Test & verify', historical: true },
+  ] }));
+  assert.match(html, /Unmatched · lost/);
+  assert.match(html, /Unattributed · provider/);
+  assert.match(html, /History · Test &amp; verify/);
+});

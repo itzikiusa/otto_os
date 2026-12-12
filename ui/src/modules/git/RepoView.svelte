@@ -96,7 +96,7 @@
     const cachedOv = retry ? null : recentOverview(id);
     if (cachedOv) {
       void cachedOv.then((o) => {
-        if (gen === statusGen && !directSettled && id === repo.id && o?.status) git.setStatus(id, o.status);
+        if (gen === statusGen && !directSettled && id === repo.id && o?.status) git.setStatus(id, o.status, 0);
       }).catch(() => {});
     }
     void direct.finally(() => {

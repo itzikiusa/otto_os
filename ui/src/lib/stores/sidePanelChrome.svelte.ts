@@ -5,15 +5,15 @@ import { untrack } from 'svelte';
 export type SidePanelAttention = { tone: 'error' | 'working' | 'warn' | 'subtle'; text: string };
 
 class SidePanelChrome {
-  /** Page headers currently hosting the toggle; the status bar keeps its own only while none does. */
-  headerToggles = $state(0);
-  /** The inline panel hosts the same toggle at the outer edge once mounted. */
-  docked = $state(false);
+  /** A drawer can replace a drawer in one tick. Release only our own claim. */
+  private counts = $state({ trail: 0, panel: 0 });
+  get docked(): boolean { return this.counts.panel > 0; }
+  get headerToggles(): number { return this.counts.trail; }
   /** The tabs' live badges, registered by the shell (shell/sidePanelBadges). */
   badges = $state.raw<{ readonly attention: SidePanelAttention | null } | null>(null);
-  claimHeaderToggle(): () => void {
-    untrack(() => this.headerToggles++);
-    return () => untrack(() => this.headerToggles--);
+  claim(part: 'panel' | 'trail'): () => void {
+    untrack(() => this.counts[part]++);
+    return () => untrack(() => this.counts[part]--);
   }
 }
 

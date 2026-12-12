@@ -24,6 +24,11 @@ export const DEFAULT_BG_ARCHIVE_DAYS = 7;
 export const DEFAULT_LOW_DISK_GB = 10;
 const MAX_ARCHIVE_DAYS = 36_500;
 
+export function pressureSummary(cores: number, perCore: number, seconds: number): string {
+  const threshold = Number((cores * perCore).toFixed(3));
+  return `On ${cores} cores, a one-minute load above ${threshold} can delay a new background agent for up to ${seconds} seconds. The live limit and critical memory pressure can delay it longer.`;
+}
+
 export type BuildMode = 'auto' | 'fixed' | 'off';
 
 /** A blank number field is `null` (Svelte binds an empty number input as

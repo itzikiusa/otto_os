@@ -4,7 +4,9 @@
   // right. Split out of OverviewTab (architecture-5-04). The parent owns the
   // publish dialog (`onpublish`); this owns the unsaved-draft form, its
   // per-field reseeding and the leave guard.
-  import { untrack } from 'svelte';
+  import { getDraftNavigation } from './draftNavigation';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import { product } from '../../lib/stores/product.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -25,6 +27,38 @@
   const isDraft = $derived(story?.source_kind === 'draft');
 
   // ── Draft edit state ─────────────────────────────────────────────────────
+  const navigation = getDraftNavigation();
+  let body: HTMLTextAreaElement;
+  onMount(() => {
+    const saved = navigation.position;
+    navigation.position = undefined;
+    if (!saved || saved.id !== story.id || saved.version !== (source?.id ?? null)) return;
+    void tick().then(() => {
+      if (!body?.isConnected) return;
+      body.setSelectionRange(saved.start, saved.end);
+      body.scrollTop = saved.scrollTop;
+    });
+  });
+
+  async function discover(tab: 'questions' | 'analysis'): Promise<void> {
+    const owns = product.captureSelection();
+    if (draftDirty && !(await saveDraft())) return;
+    if (!owns()) return;
+    await tick();
+    if (!owns() || draftDirty) return;
+    navigation.position = { id: story.id, version: source?.id ?? null,
+      start: body.selectionStart, end: body.selectionEnd, scrollTop: body.scrollTop };
+    await product.changeTab(tab);
+  }
+
+  function publishMenu(e: MouseEvent): void {
+    const owns = product.captureSelection();
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [
+      { label: 'Publish as Jira story…', action: () => { if (owns()) void publishDraft('story'); } },
+      { label: 'Publish as Confluence RFC…', action: () => { if (owns()) void publishDraft('rfc'); } },
+    ]);
+  }
+
   let draftTitle = $state('');
   let draftBody = $state('');
   /** The draft form differs from the saved draft (Save enabled; leaving asks). */
@@ -96,6 +130,8 @@
       const owns = product.captureSelection();
       const saved = await saveDraft();
       if (!saved || !owns()) return;
+      await tick();
+      if (!owns() || draftDirty) return; // New edits arrived during the save.
     }
     onpublish(mode);
   }
@@ -137,7 +173,14 @@
   <div class="col-left">
     <div class="draft-section">
       <div class="draft-hint">
-        Open Discover for analysis and questions. Use Rewrite under Story to revise the draft before publishing.
+        {#if navigation.outside(story.id)}
+          “{story.title}” is outside your filter. <button class="link" onclick={navigation.showCurrent}>Show current</button>
+        {:else}
+          Discover
+          <button class="link" disabled={draftSaving} onclick={() => discover('analysis')}>{draftDirty ? 'Save and open Analysis' : 'Analysis'}</button>
+          or
+          <button class="link" disabled={draftSaving} onclick={() => discover('questions')}>{draftDirty ? 'Save and open Questions' : 'Questions'}</button>
+        {/if}
       </div>
 
       <div class="field">
@@ -154,7 +197,7 @@
       <div class="field">
         <label class="label" for="draft-body">Body (Markdown)</label>
         <textarea dir="auto"
-          id="draft-body"
+          id="draft-body" bind:this={body}
           class="textarea"
           bind:value={draftBody}
           rows={14}
@@ -165,6 +208,7 @@
       </div>
 
       <div class="draft-save-row">
+        <span class="ellipsis" title={draftTitle}>{draftTitle || 'Untitled'}</span>
         <button
           class="btn"
           onclick={saveDraft}
@@ -173,9 +217,8 @@
         >
           {draftSaving ? 'Saving…' : draftDirty ? 'Save draft' : 'Saved'}
         </button>
+        <button class="btn primary" aria-haspopup="menu" disabled={draftSaving} onclick={publishMenu}>Publish…</button>
       </div>
-
-      <!-- ── Publish bar ─────────────────────────────────────── -->
       <div class="publish-bar">
         <button class="btn" disabled={draftSaving} onclick={() => void publishDraft('rfc')}>
           Publish as Confluence RFC…
@@ -270,9 +313,20 @@
     border-color: var(--accent-text);
     box-shadow: 0 0 0 3px var(--accent-soft-strong);
   }
+  .link { color: var(--accent-text); text-decoration: underline; font: inherit; background: none; border: none; cursor: pointer; padding: 0; }
   .draft-save-row {
     display: flex;
+    align-items: center;
+    gap: var(--sp-2);
     justify-content: flex-end;
+  }
+  .draft-save-row > span { min-inline-size: 0; margin-inline-end: auto; color: var(--text-dim); }
+  .draft-save-row .primary { display: none; }
+  @media (max-width: 1024px) {
+    .draft-section .publish-bar { display: none; }
+    .draft-save-row .primary { display: inline-flex; }
+    .draft-save-row { position: sticky; inset-block-end: 0; background: var(--surface); padding-block: var(--sp-2); z-index: 1; }
+    .draft-section .textarea { block-size: clamp(120px, 29dvh, 320px); }
   }
   /* Save is a quiet, neutral action; the publish bar below owns the one
      filled button in this pane. */

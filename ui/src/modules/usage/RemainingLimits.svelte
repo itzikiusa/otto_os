@@ -5,7 +5,8 @@
   // rollouts); a login Otto has nothing for says so, with why, and so does
   // a stale one. A percent is never shown
   // without its age once it is old (limitsText.ts keeps that rule).
-  import { onMount } from 'svelte';
+  import { MediaQuery } from 'svelte/reactivity';
+  import { announceShown } from '../../lib/announce.svelte';
   import { router } from '../../lib/router.svelte';
   import { limits } from '../../lib/stores/usageLimits.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -29,7 +30,7 @@
   } from './limitsText';
 
   // One shared poller (lib/stores/usageLimits.svelte.ts) — the Threads sidebar's meter reads it too.
-  onMount(() => limits.mount());
+  const compact = new MediaQuery('(max-width: 640px)');
   const data = $derived(limits.data);
   const error = $derived(limits.error);
   const loading = $derived(limits.loading);
@@ -37,7 +38,7 @@
 
   const staleAfter = $derived.by(() => data?.stale_after_secs ?? 1800);
   function retry(): void {
-    limits.refresh();
+    void limits.refresh();
   }
 </script>
 
@@ -45,6 +46,7 @@
   <div class="limits-head">
     <h3 id="usage-limits-title">Remaining plan limits</h3>
 
+    {#if loading && data}<span use:announceShown={'Refreshing limits'} class="small dim">Refreshing limits…</span>{/if}
     <button
       class="icon-btn refresh-btn"
       aria-label="Refresh remaining limits"
@@ -54,6 +56,9 @@
     ><Icon name="refresh" size={14} /></button>
   </div>
 
+  {#if data?.save_pending}
+    <p class="pending small" use:announceShown={'Latest limits aren’t saved. Otto will retry on the next refresh.'}>Latest limits aren’t saved. Otto will retry on the next refresh.</p>
+  {/if}
   <!-- A failed refresh keeps the last answer under LoadState's "Couldn’t refresh" bar. -->
   <LoadState what="remaining limits" variant="compact" rows={2} {loading} {error} empty={!data || data.accounts.length === 0} onretry={retry}>
     {#snippet emptyView()}
@@ -93,7 +98,12 @@
 
             {#if a.status === 'unknown'}
               <!-- A failed check: the check line below says why (once). -->
-              {#if !(a.check?.enabled && a.check.error)}<p class="reason small dim" data-testid="limits-unknown">{a.reason ?? 'Otto has no reading for this login.'}</p>{/if}
+              {#if !(a.check?.enabled && a.check.error)}
+                <details class="explanation" open={!compact.current}>
+                  <summary class="small">No reading yet · Why?</summary>
+                  <p class="reason small dim" data-testid="limits-unknown">{a.reason ?? 'Otto has no reading for this login.'}</p>
+                </details>
+              {/if}
             {:else}
               {@const summary = limitSummary(a, stale, now)}
               {@const credits = creditsLine(a, stale, now)}
@@ -114,7 +124,7 @@
               <div class="wins">
                 {#each a.windows as w (w.id)}
                   {@const reset = windowReset(w, now)}
-                  {@const text = windowText(w, stale, a.taken_at, now)}
+                  {@const text = windowText(w, stale, w.observed_at ?? a.taken_at, now)}
                   {@const left = reset ? null : w.left_percent}
                   <div class="win" class:stale class:inactive={w.active === false} data-testid="limits-window-{w.id}">
                     <span class="win-name">{w.name}</span>
@@ -136,7 +146,7 @@
               {/if}
             {/if}
             {#if a.provider === 'claude' && a.check}
-              <ClaudeCheckControls row={a} check={a.check} {now} onresp={(r) => limits.set(r)} />
+              <ClaudeCheckControls row={a} check={a.check} {now} lastReadAt={limits.lastReadAt} onresp={(r) => limits.set(r)} />
             {/if}
           </li>
         {/each}
@@ -162,6 +172,15 @@
     font-weight: 600;
     margin: 0;
     color: var(--text);
+  }
+  .pending { color: var(--warning); margin: 0 0 var(--sp-3); }
+  .explanation summary { color: var(--accent-text); cursor: pointer; }
+  @media (pointer: coarse) {
+    .explanation summary { min-block-size: 44px; align-content: center; }
+  }
+  @media (max-width: 640px) {
+    .limits .acct { padding-block: var(--sp-3); }
+    .limits .win { gap: var(--sp-1) var(--sp-2); padding-block: var(--sp-2); }
   }
   .refresh-btn { margin-inline-start: auto; }
   @media (pointer: coarse) {

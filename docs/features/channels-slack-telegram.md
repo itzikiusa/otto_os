@@ -692,7 +692,11 @@ by default. An auto-approve rule can cover bot calls in one thread, one
 workspace or everywhere. **Acting as you always requires your approval**
 for each agent post or reaction (`as=user` or `as=me`) and for each
 `slack_mark_unread`. The card identifies the account and destination.
-Check **MCP → Activity → Audit** for the rule applied to a bot call.
+Otto resolves the Slack team ID before asking. Changing the default cannot
+move that approval to another team. If an `@handle` matches several members
+or the directory is incomplete, choose a member ID with `slack_find_user`
+and retry. Looking up the recipient does not open a DM.
+Check **MCP → Audit** for the rule applied to a bot call.
 A provider's own tool permission prompt is separate from Otto's approval.
 
 **`as=bot`** (default) uses the workspace's Slack integration bot token

@@ -4,6 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildStatus,
+  checkoutGroups,
+  stageLocations,
   computePopoverPlacement,
   isRebuildCauseFor,
   jobLabel,
@@ -189,4 +191,23 @@ test('popover placement clamps inside small and resized viewports', () => {
   assert.ok(placed.y >= 8, `y negative: ${JSON.stringify(placed)}`);
   assert.ok(placed.maxH <= 300 - 16, `maxH exceeds viewport: ${JSON.stringify(placed)}`);
   assert.ok(placed.y + Math.min(260, placed.maxH) <= 300 - 8, `bottom overflows: ${JSON.stringify(placed)}`);
+});
+
+test('group repeated full revisions only within a known repository', () => {
+  const one = { commit: 'a'.repeat(40), author: 'Dana', message: 'Fix', repository_group: 1 };
+  const samePrefix = { ...one, commit: 'a'.repeat(8) + 'b'.repeat(32) };
+  const short = { ...one, commit: 'a'.repeat(8) };
+  const unknown = { ...one, repository_group: undefined };
+  assert.deepEqual(checkoutGroups([one, { ...one, repository_group: 2 }, one, samePrefix, short, short, unknown, unknown])
+    .map((g) => g.length), [2, 1, 1, 1, 1, 1, 1]);
+});
+
+test('nested stage titles preserve matrix branches when Build is repeated', () => {
+  const cell = (id: string, name: string, children: JenkinsStage[] = []): JenkinsStage =>
+    ({ id, name, children, start_ms: 1, duration_ms: 1, status: 'failed' });
+  const stages = stageLocations([cell('1', 'Matrix', [
+    cell('2', 'Linux', [cell('3', 'Build')]), cell('4', 'Mac', [cell('5', 'Build')]),
+  ])]);
+  assert.equal(stages.get('3')?.path, 'Matrix › Linux › Build');
+  assert.equal(stages.get('5')?.path, 'Matrix › Mac › Build');
 });

@@ -3,6 +3,7 @@
   // This read-only history keeps the loops made before, reachable from the
   // Runs tab's foot, old notices and pasted `#/loops/<id>` links. An
   // unfinished loop can be continued as a goal (the Goal form on Workflows).
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { loops } from '../../lib/stores/loops.svelte';
   import { loopsPagePort } from '../../lib/uiCommands/loops';
@@ -12,10 +13,8 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import StatusBadge from '../../lib/components/StatusBadge.svelte';
+  const LoopCards = lazyComponent(() => import('./LoopCards.svelte'));
   const LoopDetailLazy = lazyComponent(() => import('./LoopDetail.svelte'));
-  import { loopStatusOf } from './loopStatus';
-  import RelTime from '../../lib/components/RelTime.svelte';
   import { untrack } from 'svelte';
   import { router } from '../../lib/router.svelte';
 
@@ -87,13 +86,19 @@
   {:else}
     <PageHeader title="Older goal loops" subtitle="Read-only history. New goals run in Workflows.">
       {#snippet actions()}
-        <button class="btn primary sm" onclick={() => router.go('workflows')}>Go to Workflows</button>
+        <button class="btn small" data-icon="arrowRight" onclick={() => router.go('workflows')}>Go to Workflows</button>
+        {#if ws.currentId}
+          <button class="btn small primary" title="New goal in Workflows" onclick={() => router.go('workflows/runs/goal-from-loops')}>{viewport.navDrawer ? 'New goal' : 'New goal in Workflows'}</button>
+        {/if}
       {/snippet}
     </PageHeader>
     <PageBody>
     {#if !ws.currentId}
       <EmptyState variant="page" icon="refresh" title="No workspace" body="Older goal loops belong to a workspace." />
     {:else}
+    {#if viewport.navDrawer}
+      <p class="archive-note">This history is read-only. New goals run in Workflows.{loops.listError ? ' Retry reloads older goals.' : ''}</p>
+    {/if}
     <LoadState
       what="older goal loops"
       variant="page"
@@ -105,27 +110,7 @@
       {#snippet emptyView()}
         <EmptyState variant="page" icon="target" title="No older goal loops" body="This workspace has no saved goal history." />
       {/snippet}
-      <ul class="cards">
-        {#each list as l (l.id)}
-          {@const st = loopStatusOf(l)}
-          <li>
-            <button type="button" class="loop-card" aria-label={l.name} aria-describedby="{l.id}-st {l.id}-meta" onclick={() => open(l.id)}>
-              <span class="card-top">
-                <span class="name" title={l.name}>{l.name}</span>
-                <span id="{l.id}-st"><StatusBadge status={st} /></span>
-              </span>
-              {#if l.definition?.summary}<span class="goal" title={l.definition.summary}>{l.definition.summary}</span>{/if}
-              <span class="bar" aria-hidden="true"><span class="bar-fill tone-{st.tone}" style:width={`${l.progress_pct}%`}></span></span>
-              <span class="card-meta" id="{l.id}-meta">
-                <span>{l.config.graph ? 'Engineering graph' : 'Goal loop'}</span>
-                <span>Iteration {l.current_iteration} of {l.limits.max_iterations}</span>
-                <span>{l.progress_pct}% complete</span>
-                {#if l.updated_at}<span class="when">Updated <RelTime iso={l.updated_at} /></span>{/if}
-              </span>
-            </button>
-          </li>
-        {/each}
-      </ul>
+      <LazyMount lazy={LoopCards} what="the older goal list" props={{ list, open }} />
     </LoadState>
     {/if}
     </PageBody>
@@ -134,95 +119,11 @@
 
 
 <style>
+  .archive-note { color: var(--text-dim); font-size: var(--fs-s); margin-block: 0 var(--sp-3); }
   .loops {
     display: flex;
     flex-direction: column;
     height: 100%;
     min-height: 0;
-  }
-  .cards {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
-    gap: 12px;
-  }
-  .loop-card {
-    width: 100%;
-    text-align: start;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    padding: 12px 14px;
-    cursor: pointer;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .loop-card:hover {
-    border-color: var(--border-strong);
-    background: var(--hover);
-  }
-  .loop-card:focus-visible {
-    outline: 2px solid var(--accent-text);
-    outline-offset: 2px;
-  }
-  .card-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .name {
-    font-weight: 600;
-    font-size: var(--fs-m);
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .card-meta {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 12px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .when {
-    margin-inline-start: auto;
-  }
-  .goal {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-  .bar {
-    display: block;
-    height: 5px;
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    overflow: hidden;
-  }
-  .bar-fill {
-    display: block;
-    height: 100%;
-    background: var(--text-dim);
-  }
-  .bar-fill.tone-info {
-    background: var(--info);
-  }
-  .bar-fill.tone-warning {
-    background: var(--warning);
-  }
-  .bar-fill.tone-danger {
-    background: var(--danger);
-  }
-  .bar-fill.tone-success {
-    background: var(--success);
   }
 </style>

@@ -57,6 +57,12 @@ test('one DELETE offers Count rows: the count runs read-only and the confirm say
   assert.equal(posts.length, 1);
   assert.equal(posts[0].path, '/connections/c1/db/query');
   assert.equal(posts[0].body.read_only, true);
+  assert.equal(posts[0].body.node, 'shop');
+  let changed = false;
+  const target = { label: 'Staging', activeDb: 'orders', current: () => false, onChanged: () => { changed = true; } };
+  assert.equal(await mod.confirmRun('DELETE FROM orders', dev, 'c1', target), false);
+  assert.equal(changed, true);
+  assert.equal(posts.length, 1, 'do not issue a preview query after a target change');
   assert.equal(posts[0].body.statement, 'SELECT COUNT(*) FROM (\nSELECT * FROM orders\n) AS otto_preview');
   assert.match(asked[0], /It touches 1,?204 rows right now\./);
 });

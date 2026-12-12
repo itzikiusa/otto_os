@@ -219,7 +219,7 @@ export class DraftPersistence {
     this.syncing = this.transport
       .load()
       .then(record => {
-        if (!this.owns() || this.inSaveCall || this.conflicted) return;
+        if (!this.owns() || this.inSaveCall || this.conflicted || record.revision < this.revision) return;
         const remoteDraft = record.draft ?? emptyDraft();
         const remoteJson = JSON.stringify(remoteDraft);
         if (JSON.stringify(this.current) === this.saved) {
@@ -278,6 +278,12 @@ export class DraftPersistence {
       try {
         const record = await this.transport.save(snapshot, this.revision);
         if (!this.owns()) return;
+        // A stale acknowledgement cannot mark the local text clean. Doing
+        // so would let an empty background GET replace an unsaved prompt.
+        if (!Number.isSafeInteger(record.revision) || record.revision <= this.revision) {
+          this.status('error', 'Draft save was not confirmed. Retry to keep your changes.');
+          return;
+        }
         this.revision = record.revision;
         this.saved = currentJson;
       } catch (e) {

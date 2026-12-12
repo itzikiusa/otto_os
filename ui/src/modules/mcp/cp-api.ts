@@ -8,6 +8,7 @@ import type {
   McpAutoApproveList,
   McpAutoApproveRule,
   McpSessionAttach,
+  McpSlackPreview,
   MemberEntry,
   RotateMcpTokenResp,
   UpdateMcpAutoApproveReq,
@@ -52,6 +53,8 @@ export const mcpCpExtraApi = {
     ),
   // Auto-approve rules: mutating otto.* tools that skip the per-call approval.
   autoApproveRules: () => api.get<McpAutoApproveList>(`/mcp/auto-approve`),
+  previewSlack: (tool: string, args: Record<string, unknown>, sessionId?: string) =>
+    api.post<McpSlackPreview>('/mcp/auto-approve/slack-preview', { tool, arguments: args, session_id: sessionId }),
   createAutoApprove: (body: CreateMcpAutoApproveReq) =>
     api.post<McpAutoApproveRule>(`/mcp/auto-approve`, body),
   updateAutoApprove: (id: Id, body: UpdateMcpAutoApproveReq) =>

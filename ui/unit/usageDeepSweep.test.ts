@@ -135,6 +135,7 @@ test('WhereItWent model export respects the selected provider and normalizes non
     admin: true,
     summary: { days: 7, providers: [{ provider: 'claude' }], models, by_kind: [], sessions: [] },
     usage: {
+      exportName: (group: string) => `otto-${group}-7d-otto-2026-12-12.csv`,
       exportModelsCsv: () => { allModelsCalled++; },
       exportProvidersCsv: () => { providersCalled++; },
     },
@@ -146,7 +147,7 @@ test('WhereItWent model export respects the selected provider and normalizes non
   };
   const f = componentFunctions(new URL('../src/modules/usage/WhereItWent.svelte', import.meta.url), ['exportShown'], state);
 
-  assert.equal(f.exportShown(), 'otto-usage-models-codex-7d.csv');
+  assert.equal(f.exportShown(), 'otto-usage-models-codex-7d-otto-2026-12-12.csv');
   assert.equal(allModelsCalled, 0);
   assert.equal(exported.length, 1);
   assert.equal(exported[0].rows.length, 1);
@@ -154,7 +155,7 @@ test('WhereItWent model export respects the selected provider and normalizes non
 
   // Stale provider filter not present in models falls back to exporting all models.
   state.usageUi.modelProvider = 'grok';
-  assert.equal(f.exportShown(), 'otto-usage-models-7d.csv');
+  assert.equal(f.exportShown(), 'otto-usage-models-7d-otto-2026-12-12.csv');
   assert.equal(allModelsCalled, 1);
 
   // Non-admin with remembered `work` view normalizes to `provider`.
@@ -163,7 +164,7 @@ test('WhereItWent model export respects the selected provider and normalizes non
     admin: false,
     usageUi: { where: 'work', modelProvider: 'all' },
   });
-  assert.equal(nonAdminF.exportShown(), 'otto-usage-providers-7d.csv');
+  assert.equal(nonAdminF.exportShown(), 'otto-usage-providers-7d-otto-2026-12-12.csv');
   assert.equal(providersCalled, 1);
 });
 
@@ -267,4 +268,19 @@ test('OttoTelemetryStore.toggleEnabled submits last saved config and preserves u
   assert.equal(store.config.enabled, true);
   assert.equal(store.config.retention_days, 60);
   assert.equal(store.dirty, true, 'unrelated draft edit must remain dirty after toggling collection');
+});
+
+test('provider pace counts every calendar day through the budget snapshot, including a quiet week', () => {
+  const dailyModels = Array.from({ length: 7 }, (_, i) => ({
+    day: new Date(Date.UTC(2026, 10, 15 + i)).toISOString().slice(0, 10), provider: 'codex', cost_usd: 70,
+  }));
+  const row = { scope: 'provider', key: 'codex', spent_usd: 490, limit_usd: 500, exceeded: false };
+  const idle = computeBudgetForecast(row, { windowDays: 30, asOf: '2026-12-12', dailyModels });
+  assert.equal(idle?.dailyPaceUsd, 0);
+  assert.equal(idle?.daysUntilCap, null);
+  const active = computeBudgetForecast(row, {
+    windowDays: 30, asOf: '2026-12-12',
+    dailyModels: [...dailyModels, { day: '2026-12-10', provider: 'codex', cost_usd: 7 }],
+  });
+  assert.equal(active?.dailyPaceUsd, 1);
 });

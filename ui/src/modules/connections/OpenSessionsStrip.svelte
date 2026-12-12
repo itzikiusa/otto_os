@@ -4,6 +4,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
+  import { KIND_LABEL, type KindWithLabel } from '../../lib/database/kindLabel';
   import { engineGlyph } from '../../lib/database/engineGlyph';
   import { rowMenu } from '../../lib/rowMenu';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -18,23 +19,108 @@
     status: 'connected' | 'connecting' | 'error' | 'idle' | 'ended';
     statusTitle?: string;
     prod?: boolean;
+    current?: boolean;
+    draft?: boolean;
   }
 
-  let {
-    sessions,
-    onopen,
-    onclose,
-    onmenu,
-    oncloseended,
-    oncloseall,
-  }: {
-    sessions: readonly OpenSessionItem[];
-    onopen: (item: OpenSessionItem) => void;
-    onclose: (item: OpenSessionItem) => void;
-    onmenu: (e: MouseEvent, item: OpenSessionItem) => void;
-    oncloseended?: () => void;
-    oncloseall?: () => void;
-  } = $props();
+  import { connectionList } from '../../lib/stores/connectionList.svelte';
+  import { brokers } from '../../lib/stores/brokers.svelte';
+  import { workbenchOpenState } from '../../lib/stores/workbenchOpenState.svelte';
+  import { orderedWorkbenchTabs, workbenchTabCloseMenuItems, type WorkbenchTabRef } from '../../lib/database/workbenchTabs';
+  import { router } from '../../lib/router.svelte';
+
+  let { selectRow }: { selectRow: (id: string) => void } = $props();
+  const connById = $derived(new Map(connectionList.rows.map((c) => [c.id, c])));
+
+  const sessions = $derived.by((): OpenSessionItem[] => {
+    const out: OpenSessionItem[] = [];
+    const currentId = workbenchOpenState.focusedId();
+    const drafts = workbenchOpenState.draftIds();
+    for (const id of workbenchOpenState.openConnIds) {
+      const c = connById.get(id);
+      if (!c) continue;
+      const st = workbenchOpenState.connStatus.get(id);
+      const status = st?.phase === 'ready' ? 'connected' : st?.phase === 'connecting' ? 'connecting' : st?.phase === 'error' ? 'error' : 'idle';
+      const statusTitle = st?.phase === 'error' ? (st.error || 'Can’t connect') : st?.phase === 'ready' ? 'Connected' : st?.phase === 'connecting' ? 'Connecting…' : 'Open tab';
+      out.push({ kind: 'db', id: c.id, current: currentId === c.id, draft: drafts.has(c.id), name: c.name, engineKind: c.kind, status, statusTitle, prod: c.environment === 'prod' });
+    }
+    for (const cl of brokers.openClusters) {
+      const chk = connectionList.checks[cl.id];
+      const status = chk ? (chk.ok ? 'connected' : 'error') : 'idle';
+      const statusTitle = chk
+        ? (chk.ok ? 'Connected' : (chk.message || 'Can’t connect'))
+        : 'Open tab';
+      out.push({ kind: 'kafka', id: cl.id, current: currentId === cl.id, name: cl.name, engineKind: 'kafka', status, statusTitle, prod: cl.environment === 'prod' });
+    }
+    for (const t of workbenchOpenState.sshTabs) {
+      const ended = workbenchOpenState.sshLiveness.get(t.sessionId) === 'exited';
+      const sc = connById.get(t.connId);
+      out.push({ kind: 'ssh', id: t.connId, current: currentId === t.connId, name: t.name, engineKind: t.kind, status: ended ? 'ended' : 'connected', statusTitle: ended ? 'Session ended' : 'Connected', prod: sc?.environment === 'prod' });
+    }
+    return out;
+  });
+
+  async function closeDbHome(id: string): Promise<void> {
+    if (!workbenchOpenState.dbStoreLoaded) {
+      workbenchOpenState.removePersistedDbId(id);
+      return;
+    }
+    const { closeDbWithGuard } = await import('../../lib/database/conn-close');
+    await closeDbWithGuard(id);
+  }
+
+  async function closeKafkaHome(id: string): Promise<void> {
+    brokers.close(id);
+    if (!workbenchOpenState.dbStoreLoaded) return;
+    const { database } = await import('../../lib/stores/database.svelte');
+    if (database.activePane?.kind === 'kafka' && database.activePane.id === id) {
+      database.activePane = brokers.selectedId ? { kind: 'kafka', id: brokers.selectedId } : null;
+    }
+  }
+
+  async function closeSshHome(id: string): Promise<void> {
+    const { sshTabs } = await import('../../lib/stores/sshTabs.svelte');
+    await sshTabs.close(id);
+  }
+
+  function onopen(s: OpenSessionItem): void {
+    selectRow(s.id);
+    connectionList.stampOpened(s.id);
+    if (s.kind === 'kafka') brokers.select(s.id);
+    if (workbenchOpenState.dbStoreLoaded && (s.kind === 'kafka' || s.kind === 'ssh')) {
+      void import('../../lib/stores/database.svelte').then(({ database }) => {
+        if (s.kind === 'kafka') database.focusKafka(s.id);
+        else database.focusSsh(s.id);
+      });
+    }
+    router.go(`database/${s.id}`);
+  }
+
+  function onclose(s: OpenSessionItem): void {
+    if (s.kind === 'db') void closeDbHome(s.id);
+    else if (s.kind === 'kafka') void closeKafkaHome(s.id);
+    else void closeSshHome(s.id);
+  }
+
+  function onmenu(e: MouseEvent, s: OpenSessionItem): void {
+    const all = orderedWorkbenchTabs(
+      sessions.filter((x) => x.kind === 'db').map((x) => x.id),
+      sessions.filter((x) => x.kind === 'kafka').map((x) => x.id),
+      sessions.filter((x) => x.kind === 'ssh').map((x) => x.id),
+    );
+    const target: WorkbenchTabRef = { kind: s.kind, id: s.id };
+    ctxMenu.show(e, [
+      { label: s.name, disabled: true },
+      { label: 'Open', icon: engineGlyph(s.engineKind), action: () => onopen(s) },
+      { separator: true },
+      ...workbenchTabCloseMenuItems(all, target, {
+        selectedDbId: workbenchOpenState.selectedConnId,
+        closeDb: (id) => void closeDbHome(id),
+        closeKafka: (id) => void closeKafkaHome(id),
+        closeSsh: closeSshHome,
+      }, { includeRight: false }).filter(item => !item.disabled && item.label !== 'Close all'),
+    ]);
+  }
 
   const endedCount = $derived(sessions.filter((s) => s.status === 'ended').length);
 
@@ -45,12 +131,7 @@
         icon: 'x',
         disabled: endedCount === 0,
         action: () => {
-          if (oncloseended) oncloseended();
-          else {
-            for (const s of sessions) {
-              if (s.status === 'ended') onclose(s);
-            }
-          }
+          for (const s of sessions) if (s.status === 'ended') onclose(s);
         },
       },
       {
@@ -58,10 +139,7 @@
         icon: 'trash',
         danger: true,
         action: () => {
-          if (oncloseall) oncloseall();
-          else {
-            for (const s of [...sessions]) onclose(s);
-          }
+          for (const s of [...sessions]) onclose(s);
         },
       },
     ]);
@@ -78,11 +156,11 @@
         class="icon-btn open-strip-btn"
         onclick={stripMenu}
         aria-haspopup="menu"
-        aria-label="Open sessions actions"
-        title="Close ended or all open sessions"
+        aria-label="Manage open sessions"
+        title="Manage open sessions"
         data-testid="open-sessions-more"
       >
-        <Icon name="more" size={13} />
+        Manage
       </button>
     </div>
     <div class="open-strip-list">
@@ -100,18 +178,20 @@
           <button
             type="button"
             class="open-tab-main"
+            aria-current={s.current ? 'true' : undefined}
             onclick={() => onopen(s)}
             title={s.statusTitle ? `${s.name} — ${s.statusTitle}` : s.name}
           >
             <span class="open-tab-glyph"><Icon name={engineGlyph(s.engineKind)} size={12} /></span>
-            <span class="open-tab-name ellipsis">{s.name}</span>
+            <span class="session-info">
+              <span class="open-tab-name">{s.name}</span>
+              <span class="session-meta">{KIND_LABEL[s.engineKind as KindWithLabel] ?? s.engineKind}{s.current ? ' · Current' : ''}{s.draft ? ' · Draft' : ''}</span>
+            </span>
             {#if s.prod}
               <EnvBadge env="prod" />
             {/if}
             {#if s.status === 'connecting'}
               <Badge tone="info" label="Connecting…" live />
-            {:else if s.status === 'connected'}
-              <Badge tone="ok" label="Connected" />
             {:else if s.status === 'error'}
               <Badge tone="bad" label="Can’t connect" />
             {:else if s.status === 'ended'}
@@ -162,7 +242,10 @@
     font-weight: 600;
     color: var(--text-dim);
   }
-  .open-strip-head .open-strip-btn { margin-inline-start: auto; }
+  .open-strip-head .open-strip-btn { margin-inline-start: auto; inline-size: auto; padding-inline: var(--sp-2); font-size: var(--fs-s); color: var(--accent-text); }
+  .session-info { display: grid; gap: 2px; min-inline-size: 0; text-align: start; overflow-wrap: anywhere; }
+  .session-meta { color: var(--text-dim); font-size: var(--fs-xs); }
+  .open-tab-main[aria-current] .session-meta { color: var(--accent-text); font-weight: 600; }
   .open-strip-list {
     display: flex;
     flex-wrap: wrap;
@@ -177,7 +260,7 @@
     padding-block: 0;
     padding-inline: var(--sp-3) var(--sp-1);
     border: 1px solid transparent;
-    border-radius: 999px;
+    border-radius: var(--radius-m);
     background: var(--surface-2);
     color: var(--text);
     transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
@@ -191,7 +274,7 @@
     gap: var(--sp-2);
     min-inline-size: 0;
     border: 0;
-    padding: 0;
+    padding-block: 4px;
     background: transparent;
     color: inherit;
     font: inherit;
@@ -212,8 +295,11 @@
     min-inline-size: 0;
     max-inline-size: 220px;
   }
-  @media (pointer: coarse) {
-    .open-tab-main, .open-strip-btn { min-block-size: var(--hit-min); }
-    .open-strip-btn { min-inline-size: var(--hit-min); }
+  @media (max-width: 1024px), (pointer: coarse) {
+    .open-tab-main, .open-strip-btn { min-block-size: 44px; min-inline-size: 44px; }
+    .open-tab-main { flex: 1; }
+    .open-tab { inline-size: 100%; gap: 0; padding-inline: var(--sp-2) 0; }
+    .open-strip { padding: 0 0 var(--sp-3); gap: 0; }
+    .open-strip-list { max-block-size: min(30dvh, 240px); overflow-y: auto; }
   }
 </style>

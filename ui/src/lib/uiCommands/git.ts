@@ -17,7 +17,7 @@ import { router } from '../router.svelte';
 import { api, isDirtyGitRefusal } from '../api/client';
 import { toasts } from '../toast.svelte';
 import type { DiffResp, FileChange, PullMode, Repo, RepoStatusResp } from '../api/types';
-import { pullReport } from '../api/git';
+import { gitApi, pullReport } from '../api/git';
 import { asUiError, capList, highlightWhenReady } from './pagePort';
 import { plural } from '../plural';
 
@@ -325,12 +325,14 @@ registerUiCommands('git', {
     if (s.upstream && s.ahead === 0) {
       return { pushed: false, note: `${s.branch} has nothing to push to ${s.upstream}.`, ...statusResult(repo, s) };
     }
-    const n = s.ahead;
+    const target = await gitApi.pushTarget(repo.id);
+    if (target.branch !== s.branch) {
+      await git.refreshStatus(repo.id, { force: true });
+      throw new UiCommandError('failed', 'Branch changed. Review and retry the push.');
+    }
+    const destination = `${target.remote}/${target.destination_ref.replace(/^refs\/heads\//, '')}`;
     const ok = await ctx.confirmWrite({
-      what: `${s.upstream
-        ? `Push ${plural(n, 'commit')} from ${s.branch} to ${s.upstream}.`
-        : `Publish the new branch ${s.branch} to the remote${repo.remote_url ? ` (${repo.remote_url})` : ''}.`
-      }\n\nWho sees it: everyone with access to the remote repository.`,
+      what: `Push ${s.branch} at ${target.source_sha.slice(0, 12)} to ${destination}.\n\nEveryone with access to this repository can see the commits.`,
       where: `${repo.name} (${s.branch})`,
       verb: 'Push',
       outward: true,
@@ -338,10 +340,14 @@ registerUiCommands('git', {
     if (!ok) throw new UiCommandError('cancelled_by_user', 'The user declined the push.');
     ctx.progress(`Pushing ${s.branch}`);
     try {
-      const next = await git.push(repo.id);
+      const next = await git.push(repo.id, { expected_target: target });
       toasts.success(s.upstream ? 'Pushed' : 'Branch published', next.upstream ?? s.branch);
       return { pushed: true, ...statusResult(repo, next) };
     } catch (e) {
+      if ((e as { status?: number })?.status === 409) {
+        git.bumpRefs(repo.id);
+        await git.refreshStatus(repo.id, { force: true });
+      }
       throw asUiError(e);
     }
   },

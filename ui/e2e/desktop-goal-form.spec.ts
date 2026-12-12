@@ -88,3 +88,84 @@ test('on a phone the form is a sheet inside the viewport', async ({ page }) => {
   await expectFullyInViewport(page, page.getByTestId('wf-goal-start'));
   await expectNoHorizontalOverflow(page);
 });
+
+test('all dismissals guard edited goals while auto-selected repositories stay pristine', async ({ page }) => {
+  const { started } = await boot(page);
+  await page.setViewportSize({ width: 375, height: 732 });
+  await page.goto('/#/workflows');
+  await newGoal(page);
+  const form = page.getByTestId('wf-goal-form');
+  await expect(form.getByLabel('Repository', { exact: true })).toHaveValue('r1');
+  await page.keyboard.press('Escape');
+  await expect(form).toHaveCount(0);
+  await newGoal(page);
+  const title = page.getByTestId('wf-goal-field-title');
+  await title.fill('Budget review');
+  const iterations = form.getByLabel('Iterations');
+  await iterations.fill('1');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Keep editing' }).click();
+  await expect(title).toHaveValue('Budget review');
+  await expect(iterations).toHaveValue('1');
+  const goal = page.getByTestId('wf-goal-field-goal');
+  await goal.fill('Examine the error rate.');
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.getByRole('button', { name: 'Keep editing' }).click();
+  await expect(goal).toHaveValue('Examine the error rate.');
+  await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('button', { name: 'Discard', exact: true }).click();
+  await expect(form).toHaveCount(0);
+  expect(started).toEqual([]);
+});
+
+test('a coding template restores the repository and keeps explicit budget limits', async ({ page }) => {
+  const { started } = await boot(page);
+  await page.setViewportSize({ width: 810, height: 1080 });
+  await page.goto('/#/workflows');
+  await newGoal(page);
+  const form = page.getByTestId('wf-goal-form');
+  await expect(form.getByLabel('Repository', { exact: true })).toHaveValue('r1');
+  await form.getByLabel('Iterations').fill('1');
+  await form.getByLabel('Active time').selectOption('900');
+  await form.getByRole('button', { name: 'Research', exact: true }).click();
+  await expect(form.getByLabel('Iterations')).toHaveValue('1');
+  await expect(form.getByLabel('Active time')).toHaveValue('900');
+  await expect(form.getByRole('radio', { name: /Research/ })).toBeChecked();
+  await form.getByRole('button', { name: 'Go feature' }).click();
+  await expect(form.getByLabel('Repository', { exact: true })).toHaveValue('r1');
+  await form.getByRole('radio', { name: /Research/ }).click();
+  await form.getByRole('button', { name: 'Go feature' }).click();
+  await page.getByRole('button', { name: 'Keep editing' }).click();
+  await expect(form.getByRole('radio', { name: /Research/ })).toBeChecked();
+  await form.getByRole('button', { name: 'Go feature' }).click();
+  await page.getByRole('button', { name: 'Use template', exact: true }).click();
+  await page.getByTestId('wf-goal-field-goal').fill('Add export pagination');
+  expect(started).toEqual([]);
+  await page.getByTestId('wf-goal-start').click();
+  await expect.poll(() => started.length).toBe(1);
+  expect(started[0]).toMatchObject({ work: { kind: 'build', repo_id: 'r1' }, budget: { iterations: 1, active_s: 900 } });
+});
+
+test.describe('Goal sheet on a touch screen', () => {
+  test.use({ viewport: { width: 375, height: 732 }, isMobile: true, hasTouch: true });
+
+  test('a system Back gesture protects a target-only draft and remains armed', async ({ page }) => {
+    const { started } = await boot(page, { title: 'Review exports', prompt: 'Review the export path' });
+    await page.goto('/#/workflows');
+    const target = page.getByRole('radio', { name: /Research/ });
+    await target.tap();
+    await expect(target).toBeChecked();
+    const sheet = await page.evaluate(() => history.state?.ottoSheet);
+    expect(sheet).toBeTruthy();
+    await page.goBack();
+    await page.getByRole('button', { name: 'Keep editing' }).tap();
+    await expect(target).toBeChecked();
+    // Wait for the confirmation's own history marker to be replaced by the original sheet.
+    await expect.poll(() => page.evaluate(() => history.state?.ottoSheet)).toBe(sheet);
+    await page.goBack();
+    await page.getByRole('button', { name: 'Discard', exact: true }).tap();
+    await expect(page.getByTestId('wf-goal-form')).toHaveCount(0);
+    await expect(page).toHaveURL(/#\/workflows$/);
+    expect(started).toEqual([]);
+  });
+});

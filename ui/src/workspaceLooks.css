@@ -85,3 +85,7 @@ html[data-look="grid"] .shell .page-header-bar { background: var(--surface-2); }
 html[data-look="paper"] .shell .side-list .tr-row.compact.active { background: var(--surface); }
 html[data-look="paper"] .shell .ph-title-text { line-height: 1.2; }
 html[data-look="focus"] .shell .side-list .tr-row.compact.active { background: var(--surface-2); }
+
+/* Override only radii. With no override each layout keeps its original shape. */
+html[data-look][data-corners="square"] { --radius-s: 2px; --radius-m: 4px; --radius-l: 4px; }
+html[data-look][data-corners="soft"] { --radius-s: 8px; --radius-m: 10px; --radius-l: 16px; }

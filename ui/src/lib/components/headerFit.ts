@@ -44,7 +44,7 @@ export function nodeSig(el: SigNode): string {
 
 /** Skips a fit pass whose inputs match the last one. */
 export class FitGate {
-  private sizes = new Map<object, number>();
+  private sizes = new WeakMap<object, number>();
   private last: string | null = null;
   /** Passes actually run (perf probes read it). */
   runs = 0;

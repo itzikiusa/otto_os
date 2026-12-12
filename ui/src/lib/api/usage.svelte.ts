@@ -7,9 +7,12 @@ import { pollWhileVisible, type Poller } from '../poll';
 import { toasts } from '../toast.svelte';
 import { loadErrorText } from '../loadError';
 import { exportCsv, downloadJson } from '../components/exporters';
-import type { MetricPoint, UsageSummary, UsageReport, CcusageCheck, UsageStatus, UsageConfigReq, UsageBudgetConfig, UsageBudgetStatus } from './types/usage';
+import type { MetricPoint, UsageSummary, UsageReport, SessionUsage, CcusageCheck, UsageStatus, UsageConfigReq, UsageBudgetConfig, UsageBudgetStatus } from './types/usage';
 export type * from './types/usage';
 import { announceModule } from '../lazyModule';
+
+/** Locally mark rows from the separate unmetered list. A measured zero remains zero. */
+export type UsageHistoryRow = SessionUsage & { unmetered?: true };
 
 /** Sessions the report page loads first (one past the 100 it shows, so it
  *  knows whether "Show more" has anything to fetch) vs the full export. */
@@ -41,6 +44,9 @@ class UsageStore {
   /** Usage budgets (caps + live spend status). Null until loaded. */
   budgets: UsageBudgetStatus | null = $state(null);
   savingBudgets = $state(false);
+  budgetsAt = $state<number | null>(null);
+  budgetHistory = $state.raw<UsageSummary['daily_models']>();
+  private historySeq = 0;
 
   // Load failures render INLINE with Retry (never a toast, never mistaken for
   // "ClickHouse isn't installed" / "no usage" / "no budgets").
@@ -79,6 +85,7 @@ class UsageStore {
   private loadSeq = 0;
   summaryAt = $state<number | null>(null);
   summaryOttoOnly = $state(true);
+  summaryRevision = $state(0);
   private autoRefreshPoll: Poller | null = null;
   /** Default auto-refresh cadence in ms (mirrors the Brokers panel pattern). */
   static readonly AUTO_REFRESH_MS = 60_000;
@@ -102,6 +109,9 @@ class UsageStore {
     ++this.reportSeq;
     ++this.loadSeq;
     ++this.budgetsSeq;
+    ++this.historySeq;
+    this.budgetsAt = null;
+    this.budgetHistory = undefined;
     this.summaries.clear();
     this.status = this.summary = this.report = this.budgets = this.ccusage = null;
     this.statusError = this.summaryError = this.reportError = this.budgetsError = this.ccusageError = null;
@@ -139,12 +149,25 @@ class UsageStore {
     return `days=${this.days}&otto_only=${this.ottoOnly}`;
   }
 
+  private acceptStatus(status: UsageStatus): void {
+    if (status.retain_session_titles === false && this.status?.retain_session_titles !== false) {
+      // Do not keep a previously visible title in cached tables or downloads
+      // when the first refresh after opting out fails.
+      this.summaries.clear();
+      this.summary = this.report = null;
+      this.summaryAt = null;
+      ++this.reportSeq;
+      this.reportFull = this.reportLoading = false;
+    }
+    this.status = status;
+  }
+
   async loadStatus(): Promise<void> {
     const mine = ++this.statusSeq;
     try {
       const status = await api.get<UsageStatus>('/usage/status');
       if (mine !== this.statusSeq) return;
-      this.status = status;
+      this.acceptStatus(status);
       this.statusError = null;
     } catch (e) {
       if (mine === this.statusSeq) this.statusError = loadErrorText(e);
@@ -159,7 +182,7 @@ class UsageStore {
     const mine = ++this.summarySeq;
     this.summaries.clear();
     this.loading = true;
-    const budgets = this.admin ? this.loadBudgets() : Promise.resolve();
+    const budgets = this.admin ? this.loadBudgets(false) : Promise.resolve();
     // Keep status + summary concurrent. An early scope click while status
     // is unknown cannot issue its own read, so re-check the query afterwards.
     const key = this.summaryQuery();
@@ -172,7 +195,6 @@ class UsageStore {
       if (load !== this.loadSeq) return;
       if (this.status?.available) {
         if (this.metricsSubscribers > 0) void this.loadMetrics();
-        if (this.reportReaders > 0 && !this.reportLoading) void this.loadReport(this.reportFull);
         if (mine !== this.summarySeq) return;
         if (!pending || this.summaryQuery() !== key) {
           await this.refreshSummary();
@@ -182,6 +204,10 @@ class UsageStore {
         if (mine !== this.summarySeq) return;
         if (!result.ok) throw result.err;
         this.acceptSummary(key, result.value);
+      } else if (this.status?.enabled && this.status.outage_since) {
+        // A recovering database is still configured. Keep only this login's
+        // last confirmed snapshot with its original capture time and scope.
+        if (mine === this.summarySeq) this.summaryError = 'Usage database unavailable. Otto is retrying.';
       } else if (this.status) {
         ++this.summarySeq;
         this.summary = null;
@@ -194,6 +220,7 @@ class UsageStore {
     } finally {
       if (mine === this.summarySeq) this.loading = false;
       await budgets;
+      if (load === this.loadSeq && this.admin && !this.budgetsError) void this.refreshBudgetHistory();
     }
   }
 
@@ -202,6 +229,7 @@ class UsageStore {
     this.summaryAt = at;
     this.summaryOttoOnly = this.admin ? this.ottoOnly : true;
     this.summary = value;
+    ++this.summaryRevision;
     this.summaryError = null;
   }
 
@@ -226,13 +254,36 @@ class UsageStore {
   /** Load the budget config + live spend status (root-only). */
   private budgetsSeq = 0;
 
-  async loadBudgets(): Promise<void> {
+  /** A provider cap always counts Otto spend in its own rolling window.
+   *  Reuse a matching dashboard read, otherwise fetch only for configured caps. */
+  private async refreshBudgetHistory(): Promise<void> {
+    const mine = ++this.historySeq;
+    const budget = this.budgets;
+    this.budgetHistory = undefined;
+    if (!budget?.rows?.some(row => row.scope === 'provider') || budget.spend_unavailable || !this.status?.available) return;
+    const days = budget.config.window_days;
+    if (this.summary && this.summaryOttoOnly && !this.summaryError && this.summary.days >= days) {
+      this.budgetHistory = this.summary.daily_models;
+      return;
+    }
+    try {
+      const history = await api.get<UsageSummary>(`/usage/summary?days=${days}&otto_only=true`);
+      if (mine === this.historySeq) this.budgetHistory = history.daily_models;
+    } catch {
+      // An unavailable projection must never replace the measured balance.
+      if (mine === this.historySeq) this.budgetHistory = undefined;
+    }
+  }
+
+  async loadBudgets(withHistory = true): Promise<void> {
     const mine = ++this.budgetsSeq;
     try {
       const next = await api.get<UsageBudgetStatus>('/usage/budgets');
       if (mine !== this.budgetsSeq || this.savingBudgets) return;
       this.budgets = next;
+      this.budgetsAt = Date.now();
       this.budgetsError = null;
+      if (withHistory) void this.refreshBudgetHistory();
     } catch (e) {
       if (mine !== this.budgetsSeq || this.savingBudgets) return;
       // Non-fatal: the dashboard still renders; the Budgets panel shows why.
@@ -249,6 +300,9 @@ class UsageStore {
       const next = await api.put<UsageBudgetStatus>('/usage/budgets', cfg);
       if (epoch !== this.authEpoch) return false;
       this.budgets = next;
+      this.budgetsAt = Date.now();
+      this.budgetsError = null;
+      void this.refreshBudgetHistory();
       toasts.success('Budgets saved');
       return true;
     } catch (e) {
@@ -265,13 +319,13 @@ class UsageStore {
 
   async setDays(days: number): Promise<void> {
     this.days = days;
-    await Promise.all([this.refreshSummary(), this.reportReaders > 0 ? this.loadReport() : Promise.resolve()]);
+    await (this.reportReaders > 0 ? this.loadReport() : this.refreshSummary());
   }
 
   /** Toggle the Otto-only vs all-sessions view and reload. */
   async setOttoOnly(ottoOnly: boolean): Promise<void> {
     this.ottoOnly = ottoOnly;
-    await Promise.all([this.refreshSummary(), this.reportReaders > 0 ? this.loadReport() : Promise.resolve()]);
+    await (this.reportReaders > 0 ? this.loadReport() : this.refreshSummary());
   }
 
   /** Load the ccusage-style report for the current window + scope. Slim by
@@ -323,6 +377,13 @@ class UsageStore {
     }
   }
 
+  /** Group, scope and date always describe the accepted snapshot. */
+  exportName(group: string, extension = 'csv'): string {
+    const scope = this.summary?.scope === 'own' ? 'own' : this.summaryOttoOnly ? 'otto' : 'all';
+    const date = this.summaryAt === null ? 'undated' : new Date(this.summaryAt).toISOString().slice(0, 10);
+    return `otto-${group}-${this.summary?.days}d-${scope}-${date}.${extension}`;
+  }
+
   /** Export the model rollup as CSV. */
   exportModelsCsv(): void {
     const models = this.summary?.models ?? [];
@@ -339,7 +400,7 @@ class UsageStore {
         total_tokens: m.total_tokens,
         cost_usd: m.cost_usd,
       })),
-      `otto-usage-models-${this.summary?.days}d.csv`,
+      this.exportName('usage-models'),
     );
   }
 
@@ -369,7 +430,10 @@ class UsageStore {
     this.autoRefresh = on;
     if (on && this.readers) {
       // Shared poll chain: no overlapping loadAll, paused while hidden.
-      this.autoRefreshPoll ??= pollWhileVisible(() => this.loading ? undefined : this.loadAll(), {
+      this.autoRefreshPoll ??= pollWhileVisible(() => {
+        if (this.reportReaders) return this.reportLoading ? undefined : this.loadReport(this.reportFull);
+        return this.loading ? undefined : this.loadAll();
+      }, {
         ms: UsageStore.AUTO_REFRESH_MS,
         immediate: false,
       });
@@ -394,6 +458,7 @@ class UsageStore {
   }
 
   private async refreshSummary(): Promise<void> {
+    if (!this.status?.available && this.status?.enabled && this.status.outage_since) return this.loadAll();
     if (!this.status?.available) return;
     const mine = ++this.summarySeq;
     const key = this.summaryQuery();
@@ -430,7 +495,7 @@ class UsageStore {
         total_tokens: p.total_tokens,
         cost_usd: p.cost_usd,
       })),
-      `otto-usage-providers-${this.summary.days}d.csv`,
+      this.exportName('usage-providers'),
     );
   }
 
@@ -448,33 +513,37 @@ class UsageStore {
         total_tokens: d.total_tokens,
         cost_usd: d.cost_usd,
       })),
-      `otto-usage-daily-${this.summary.days}d.csv`,
+      this.exportName('usage-daily'),
     );
   }
 
   /** Export the top-sessions table as CSV. */
-  exportSessionsCsv(): void {
-    if (!this.summary) return;
+  exportSessionsCsv(sessions: UsageHistoryRow[] | undefined = this.summary?.sessions, file = this.exportName('usage-sessions')): void {
+    if (!sessions?.length) return;
     exportCsv(
-      this.summary.sessions.map((s) => ({
+      sessions.map((s) => ({
         session_id: s.session_id,
         title: s.title ?? '',
         kind: s.kind ?? '',
         workspace: s.workspace_name ?? '',
-        provider: s.provider,
+        provider: s.provider_slug || s.provider,
+        provider_family: s.provider,
         account: s.account_label ?? '',
         model: s.model,
-        events: s.events,
-        input_tokens: s.input_tokens,
-        output_tokens: s.output_tokens,
-        cache_read_tokens: s.cache_read_tokens,
-        cache_write_tokens: s.cache_write_tokens,
-        total_tokens: s.total_tokens,
-        cost_usd: s.cost_usd,
-        fallback_priced: s.fallback_priced ? 'yes' : 'no',
+        measurement: s.unmetered ? 'unmetered' : 'measured',
+        events: s.unmetered ? '' : s.events,
+        input_tokens: s.unmetered ? '' : s.input_tokens,
+        output_tokens: s.unmetered ? '' : s.output_tokens,
+        cache_read_tokens: s.unmetered ? '' : s.cache_read_tokens,
+        cache_write_tokens: s.unmetered ? '' : s.cache_write_tokens,
+        total_tokens: s.unmetered ? '' : s.total_tokens,
+        cost_usd: s.unmetered ? '' : s.cost_usd,
+        fallback_priced: s.unmetered ? '' : s.fallback_priced ? 'yes' : 'no',
+        first_active: s.first_active ?? '',
         last_active: s.last_active,
+        historical: s.historical ? 'yes' : 'no',
       })),
-      `otto-usage-sessions-${this.summary.days}d.csv`,
+      file,
     );
   }
 
@@ -493,14 +562,14 @@ class UsageStore {
         total_tokens: f.total_tokens,
         cost_usd: f.cost_usd,
       })),
-      `otto-usage-features-${this.summary.days}d.csv`,
+      this.exportName('usage-features'),
     );
   }
 
   /** Export the full summary payload as JSON (for programmatic consumption). */
   exportSummaryJson(): void {
     if (!this.summary) return;
-    downloadJson(this.summary, `otto-usage-summary-${this.summary.days}d.json`);
+    downloadJson(this.summary, this.exportName('usage-summary', 'json'));
   }
 
   /** Install/update ClickHouse via the official installer (large download). */
@@ -512,9 +581,9 @@ class UsageStore {
     try {
       const next = await api.post<UsageStatus>('/usage/install', {});
       if (epoch !== this.authEpoch) return;
-      this.status = next;
-      if (this.status.available) {
-        toasts.success('ClickHouse ready', this.status.version ?? 'installed');
+      this.acceptStatus(next);
+      if (next.available) {
+        toasts.success('ClickHouse ready', next.version ?? 'installed');
         await this.loadAll();
       } else {
         toasts.error('Install finished but engine is not available', 'Check daemon logs.');
@@ -533,7 +602,7 @@ class UsageStore {
     try {
       const next = await api.put<UsageStatus>('/usage/config', req);
       if (epoch !== this.authEpoch) return false;
-      this.status = next;
+      this.acceptStatus(next);
       toasts.success('Usage settings saved');
       await this.loadAll();
       return true;

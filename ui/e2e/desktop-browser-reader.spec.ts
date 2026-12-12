@@ -133,6 +133,13 @@ test('mark → note → rail shows it', async ({ page }) => {
   // The marked element itself gets a highlight class once the annotation
   // round-trips and ReaderView re-resolves its selector against the DOM.
   await expect(page.locator('.reader .page-title')).toHaveClass(/marked/);
+  await page.getByRole('button', { name: 'Edit note' }).click();
+  const note = page.getByLabel('Note for this mark');
+  await note.fill('Draft still in progress');
+  await page.getByTestId('open-side-panel').click();
+  await expect(page.locator('.rpanel')).toBeVisible();
+  await page.getByTestId('open-side-panel').click();
+  await expect(note).toHaveValue('Draft still in progress');
 });
 
 test('send-to-session posts the annotation id + chosen session', async ({ page }) => {
@@ -249,3 +256,34 @@ test('a page that cannot load says so once, inline — no second toast', async (
   await page.waitForTimeout(500); // ui-guards: allow — proves no toast follows the inline error
   await expect(page.locator('.toasts .toast')).toHaveCount(0);
 });
+
+for (const width of [1360, 834]) {
+  test(`Marks yields to the Side panel and returns without another dismissal at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const url = page.getByPlaceholder('e.g. https://example.com');
+    await url.fill(FIXTURE_URL);
+    await url.press('Enter');
+    await expect(page.locator('.reader .page-title')).toHaveText('Fixture Page');
+    await page.setViewportSize({ width, height: 920 });
+    const local = page.getByTestId('browser-pane');
+    await expect(local).not.toBeVisible();
+    const show = page.getByRole('button', { name: 'Show marks', exact: true });
+    if (await show.isVisible()) await show.click();
+    else {
+      await page.getByRole('button', { name: 'More browser tools' }).click();
+      await page.getByRole('menuitem', { name: /^Show marks/ }).click();
+    }
+    await expect(local.getByRole('tab', { name: /^Marks/, selected: true })).toBeVisible();
+    const toggle = page.getByTestId('open-side-panel');
+    await expect(toggle).toHaveCount(1);
+    await toggle.click();
+    await expect(page.locator('.rpanel')).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Marks' })).not.toBeVisible();
+    await expect(toggle).toHaveCount(1);
+    await toggle.click();
+    await expect(page.locator('.rpanel')).not.toBeVisible();
+    await expect(local.getByRole('tab', { name: /^Marks/, selected: true })).toBeVisible();
+    await expect(toggle).toBeFocused();
+    await expectNoHorizontalOverflow(page);
+  });
+}

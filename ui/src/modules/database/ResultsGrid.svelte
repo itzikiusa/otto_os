@@ -39,6 +39,7 @@
     type ViewMode,
   } from '../../lib/stores/database.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
+  import ResultViewPicker from './ResultViewPicker.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { isTouchFirst } from '../../lib/enterSends';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -82,7 +83,7 @@
     scanRowAt,
     type ViewRow,
   } from './grid-view-cache';
-  import RowDetail from './RowDetail.svelte';
+  import RowDetail, { prefetchRowDetail } from './RowDetail.svelte';
   import AddRowButton from './AddRowButton.svelte';
   import InsertRowHost from './InsertRowHost.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
@@ -461,8 +462,9 @@
   let altShown = $state(ALT_BATCH);
   $effect(() => {
     const r = result;
-    void mode;
-    altShown = altBatchSize(r?.columns.length ?? 1);
+    const selectedIndex = mode === 'vertical' ? untrack(() =>
+      flow.selected.size ? viewRows.slice(0, VIEW_CAP).findIndex(row => flow.selected.has(row.idx)) : -1) : -1;
+    altShown = Math.max(selectedIndex + 1, altBatchSize(r?.columns.length ?? 1));
   });
 
   // ── Search / filter ─────────────────────────────────────────────────────────
@@ -1398,6 +1400,17 @@
     const c = await confirmer.promptText("A condition for the WHERE clause, e.g. status = 'paid'", { title: 'Filter on the server', confirmLabel: 'Filter' });
     if (c?.trim()) { database.chips.addRawFilter(c); void database.runQuery(); }
   }
+  function selectionMenu(e: MouseEvent): void {
+    const items: MenuItem[] = [];
+    if (flow.copyTarget) items.push({ label: 'Copy as INSERT', icon: 'file', action: () => flow.copySelectedAsInsert() });
+    if (flow.editable && engine !== 'redis') items.push({ label: 'Copy WHERE pk IN (…)', icon: 'copy', action: () => flow.copySelectedWhere() });
+    if (flow.selected.size === 2) items.push({ label: 'Compare', icon: 'split', action: () => (compare = [...flow.selected] as [number, number]) });
+    if (flow.editable) items.push({
+      label: 'Delete selected rows…', icon: 'trash', danger: true, disabled: filterStale,
+      action: () => flow.deleteSelected(filtering || chipFiltering ? new Set(viewRows.map(r => r.idx)) : undefined),
+    });
+    ctxMenu.show(e, items);
+  }
   function moreMenu(e: MouseEvent): void { // a phone keeps the view switch + filter in the toolbar, the rest here
     const btn = e.currentTarget as HTMLElement | null;
     const items: MenuItem[] = viewport.isPhone ? [...(mode === 'grid' ? [{ label: 'Filter row', icon: 'filter', checked: filterRow, action: toggleFilterRow }, { label: 'Row detail', icon: 'info', checked: showDetail, action: toggleDetail }] : []), ...(flow.insert.target ? [{ label: engine === 'mongodb' ? 'Insert document' : 'Add row', icon: 'plus', action: () => void flow.insert.open() }] : []), { separator: true }, ...exportItems(), { separator: true }] : [];
@@ -1663,17 +1676,7 @@
             </button>
           {/if}
         </div>
-        <div class="view-seg" title={modeReason}>
-          <div class="view-tabs" role="group" aria-label="Result view">
-            <button class="vs" class:on={mode === 'grid'} aria-pressed={mode === 'grid'} onclick={() => pickView('grid')} title="Columnar grid">Grid</button>
-            <button class="vs" class:on={mode === 'vertical'} aria-pressed={mode === 'vertical'} onclick={() => pickView('vertical')} title="One record per block (field: value)">Vertical</button>
-            <button class="vs" class:on={mode === 'json'} aria-pressed={mode === 'json'} onclick={() => pickView('json')} title="One JSON object per row">JSON</button>
-          </div>
-          {#if showAutoChip}
-            <!-- Not a fourth tab: clears THIS tab's pick only (the connection memory stays). -->
-            <button class="vs auto" onclick={() => pickView(null)} title={autoTitle}>Auto</button>
-          {/if}
-        </div>
+        <ResultViewPicker {mode} {modeReason} {showAutoChip} {autoTitle} {pickView} />
         {#if mode === 'grid' && !viewport.isPhone}
           <button
             class="icon-btn tb-toggle"
@@ -1687,6 +1690,8 @@
             class="icon-btn tb-toggle"
             class:on={showDetail}
             aria-pressed={showDetail}
+            onpointerenter={prefetchRowDetail}
+            onfocus={prefetchRowDetail}
             onclick={toggleDetail}
             aria-label="Row detail"
             title="Row detail — the selected record, one field per line (⌥⌘B)"
@@ -1706,6 +1711,11 @@
     {#if !mini && flow.selected.size > 0}
       <div class="sel-bar">
         <span class="sel-count">{flow.selected.size} selected</span>
+        {#if viewport.isPhone}
+          {#if flow.copyTarget || flow.editable || flow.selected.size === 2}
+            <button class="btn small ghost" aria-haspopup="menu" onclick={selectionMenu}>Actions <Icon name="chevronDown" size={12} /></button>
+          {/if}
+        {:else}
         {#if flow.copyTarget}
           <button
             class="sel-gen"
@@ -1733,6 +1743,7 @@
         <button class="sel-del" onclick={() => flow.deleteSelected(filtering || chipFiltering ? new Set(viewRows.map((r) => r.idx)) : undefined)} disabled={filterStale} title={filterStale ? 'Still filtering…' : 'Delete selected rows (you review before it runs)'}>
           <Icon name="trash" size={12} />Delete…
         </button>
+        {/if}
         {/if}
         <button class="sel-clear" onclick={() => flow.clearSelection()}>Clear</button>
         {#if flow.editable}<span class="sel-hint">you’ll review the statement before it runs</span>{/if}
@@ -1993,7 +2004,7 @@
             class="gt-edit-hint"
             title={flow.engine === 'mongodb' ? 'Double-click a cell to edit (you review the statement before it runs). An _id change copies the document under the new _id, then deletes the old one.' : `Double-click a cell to edit (you review the SQL before it runs). Primary key ${flow.editPkCols.length > 1 ? 'columns' : 'column'} (${flow.editPkCols.join(', ')}) ${flow.editPkCols.length > 1 ? 'are' : 'is'} read-only.`}
           >
-            <Icon name="edit" size={12} />Editable · double-click a cell
+            <Icon name="edit" size={12} />Editable{viewport.isPhone ? '' : ' · double-click a cell'}
           </span>
         {:else if result.message}
           <span class="msg" title={result.message}>{result.message}</span>
@@ -2578,53 +2589,6 @@
     background: var(--accent-soft);
     cursor: help;
   }
-  /* Segmented control: selection is a surface lift, never accent/green. */
-  .view-seg {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    height: 26px;
-    box-sizing: border-box;
-    padding: 2px;
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    flex-shrink: 0;
-  }
-  /* The tablist wraps only the three real views (a11y: the Auto chip is a
-     button, not a tab); `contents` keeps the chips in one flex row. */
-  .view-tabs {
-    display: contents;
-  }
-  .vs {
-    height: 22px;
-    padding: 0 8px;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-    cursor: pointer;
-    transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
-  }
-  .vs:hover {
-    color: var(--text);
-  }
-  .vs.on {
-    background: var(--surface);
-    color: var(--text);
-    font-weight: 500;
-    box-shadow: var(--shadow-xs);
-  }
-  /* "Auto" is an escape hatch, not a fourth view — dimmed and italic so it
-     reads as "clear my pick" next to the three real modes. */
-  .vs.auto {
-    font-style: italic;
-    opacity: 0.7;
-  }
-  .vs.auto:hover {
-    opacity: 1;
-    color: var(--accent-text);
-  }
   /* Nudge the user toward the full export when the shown result is capped. */
   .export-nudge {
     border-color: var(--accent-line-strong);
@@ -2788,9 +2752,12 @@
   }
   @media (max-width: 640px) {
     .grid-toolbar { flex-wrap: wrap; row-gap: 6px; height: auto; }
-    .gt-search { flex: 1 1 100%; min-height: 44px; }
-    .view-seg { height: 48px; }
-    .vs, .rg-more { height: 44px; min-width: 44px; }
+    .gt-search { flex: 1 1 0; min-height: 44px; min-width: 88px; }
+    .gt-search-clear { min-height: 44px; min-width: 44px; }
+    .sel-bar { flex: none; flex-wrap: wrap; padding-block: 0; }
+    .sel-bar button { flex: none; min-height: 44px; }
+    .sel-hint { display: none; }
+    .rg-more { height: 44px; min-width: 44px; }
     .rg-more::after { inset: 0; }
     .gt-search-input { font-size: var(--fs-m); align-self: stretch; }
     .grid-empty, .grid-error { font-size: var(--fs-m); }

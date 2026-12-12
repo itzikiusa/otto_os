@@ -12,8 +12,10 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { toastError } from '../../lib/toastError';
-  import type { McpAutoApproveRef, McpOttoToolInfo, UpdateMcpOttoServerReq } from '../../lib/api/types';
+  import type { McpAutoApproveRef, McpAutoApproveRule, McpOttoToolInfo, UpdateMcpOttoServerReq } from '../../lib/api/types';
   import { mcpCpExtraApi } from './cp-api';
+  import { tick, type Snippet } from 'svelte';
+  import SlackRuleCheck from './SlackRuleCheck.svelte';
   import { catalogRows, firstSentence, toolState } from './toolCatalog';
   import { personalSlackTool, slackBotTool } from '../../lib/mcpApprovals';
 
@@ -25,8 +27,11 @@
     reload: () => Promise<void>;
     disabled: boolean;
     approvalsOn: boolean;
+    settings: Snippet;
+    rules: McpAutoApproveRule[];
+    onrule: (id: string) => void;
   }
-  let { tools, patch, reload, disabled, approvalsOn }: Props = $props();
+  let { tools, patch, reload, disabled, approvalsOn, settings, rules, onrule }: Props = $props();
 
   let filterInput = $state('');
   let filter = $state('');
@@ -94,10 +99,15 @@
     return undefined;
   }
   const otherRules = (t: McpOttoToolInfo): McpAutoApproveRef[] => (t.auto_approved_by ?? []).filter((r) => r.id !== globalToolRule(t)?.id);
-  function ruleBadge(rule: McpAutoApproveRef): string {
-    const where = rule.scope === 'global' ? 'everywhere' : rule.scope === 'workspace' ? 'in a workspace' : 'for one session';
-    if (rule.narrowed) return `for matching arguments ${where}`;
-    return rule.target_kind === 'category' ? `${rule.target} writes ${where}` : where;
+  function ruleScope(rule: McpAutoApproveRef, full?: McpAutoApproveRule): string {
+    if (rule.scope === 'workspace') return `Workspace · ${full?.workspace_name || rule.workspace_id}`;
+    if (rule.scope === 'session') return `Session · ${full?.session_title || rule.session_id}`;
+    return 'All workspaces';
+  }
+  async function showRule(id: string): Promise<void> {
+    detailName = null;
+    await tick();
+    onrule(id);
   }
 
   async function confirmAuto(what: string, irreversible: boolean): Promise<boolean> {
@@ -172,6 +182,7 @@
     </div>
     <input dir="ltr" class="input filter" type="search" placeholder="Search tools…" bind:value={filterInput} aria-label="Search tools" />
   </div>
+  {@render settings()}
   <p class="dim small note">
     Enabled tools are available to agents and external clients. Otto records every call.
   </p>
@@ -221,7 +232,11 @@
   {@const bot = slackBotTool(detail.name)}
   {@const personal = personalSlackTool(detail.name)}
   <Modal title={detail.name} width={560} onclose={() => (detailName = null)}>
-    <p class="t-full">{#each descParts(detail.description) as part, i (i)}{#if part.code}<code>{part.text}</code>{:else}{part.text}{/if}{/each}</p>
+    {#if bot}
+      <p class="t-full">{detail.name.endsWith('slack_react') ? 'Add an emoji reaction to a Slack message.' : 'Post a message or reply in a Slack thread.'}</p>
+    {:else}
+      <p class="t-full">{#each descParts(detail.description) as part, i (i)}{#if part.code}<code>{part.text}</code>{:else}{part.text}{/if}{/each}</p>
+    {/if}
     <p class="dim small">{toolState(detail, approvalsOn)}{detail.mutating ? ' · can change things' : ' · read-only'}{detail.irreversible ? ' · irreversible' : ''}</p>
     {#if bot || personal}
       <p class="small">Agents must ask each time they act as you in Slack.{bot ? ' Auto-approval covers the workspace bot only.' : ''}</p>
@@ -234,7 +249,23 @@
           onchange={(event) => void setRule('tool', detail.name, own, event.currentTarget.checked, bot ? `${detail.name} as the bot` : detail.name, !!detail.irreversible, event.currentTarget)} />
         <span>{bot ? 'Auto-approve bot calls in all workspaces' : 'Auto-approve eligible calls in all workspaces'}</span>
       </label>
-      {#each otherRules(detail) as rule (rule.id)}<p class="noask small" title={rule.name}>Auto-approved {ruleBadge(rule)}</p>{/each}
+      {#if bot && !disabled}
+        <SlackRuleCheck tool={detail.name} onsaved={reload} />
+      {/if}
+      {#each otherRules(detail) as rule (rule.id)}
+        {@const full = rules.find((r) => r.id === rule.id)}
+        <div class="rule-info small">
+          <button class="link" disabled={!full} onclick={() => void showRule(rule.id)}>{rule.name} <Icon name="chevronRight" size={12} /></button>
+          <span>{ruleScope(rule, full)}{bot ? ' · Bot only' : ''}</span>
+          {#if full?.args_match}
+            {#each Object.entries(full.args_match) as [key, value]}
+              <span>{key === 'slack_bot_channel_id' ? 'Resolved channel' : key} = <bdi>{value}</bdi></span>
+            {/each}
+          {:else if rule.narrowed}
+            <span>Argument restrictions unavailable</span>
+          {/if}
+        </div>
+      {/each}
     {/if}
   </Modal>
 {/if}
@@ -381,8 +412,25 @@
     gap: var(--sp-3);
     cursor: pointer;
   }
-  .noask {
-    color: var(--warning);
+  .rule-info {
+    display: grid;
+    gap: var(--sp-2);
+    margin-block-start: var(--sp-4);
+    padding-block-start: var(--sp-4);
+    border-block-start: 1px solid var(--border);
+    overflow-wrap: anywhere;
+  }
+  .rule-info button {
+    background: transparent;
+    padding: 0;
+    border: none;
+    color: var(--accent-text);
+    cursor: pointer;
+    font-weight: 600;
+    text-align: start;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    justify-self: start;
   }
   .mono {
     font-family: var(--font-mono);
@@ -410,6 +458,7 @@
     }
   }
   @media (pointer: coarse) {
+    .ask-toggle, .rule-info button { min-block-size: 44px; }
     .tc-row {
       block-size: 56px;
     }

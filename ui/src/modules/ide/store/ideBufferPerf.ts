@@ -587,8 +587,7 @@ export async function performOpenFile(
     }
   };
   if (existing) {
-    // A restored tab that was never read is read by this call (cleared first, so the
-    // activation just below does not start a second read).
+    // Clear deferred before activation to avoid starting two reads.
     const unread = Boolean(existing.deferred);
     existing.deferred = false;
     if (projectScoped) {
@@ -598,6 +597,7 @@ export async function performOpenFile(
     existing.preview = false;
     existing.lastAccessedAt = nextTabAccessStamp();
     if (opts.inSplit && host.activePath && host.tabs.some((t) => t.path === host.activePath)) host.openInSplit(fullPath, host.splitDirection ?? 'right'); else if (!opts.background) host.activePath = fullPath;
+    if (opts.background && existing.loading && !unread && !opts.reload) return perf.reads.get(fullPath);
     if ((existing.error || opts.reload || unread) && !isGuest) {
       existing.error = null; existing.loading = true;
       await readTab();

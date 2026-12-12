@@ -24,7 +24,7 @@ step-by-step way to set up a git token so PR creation works.
 | **Forges supported** | GitHub, **Bitbucket Cloud**, GitLab (incl. GitHub Enterprise and self-hosted GitLab via host heuristics). |
 | **How PRs authenticate** | A per-user **git account** (a PAT/app password) stored in the macOS Keychain. |
 | **Branch push on PR create** | Automatic (`git push --set-upstream` for a fresh branch) before the PR is opened. |
-| **Agent drafting** | The "Draft message with agent" button runs a lean claude turn over the branch diff to produce title + Markdown body. It runs as a real, watchable Otto session and uses the fast `pr_draft_model` (default `haiku`), not your default agent model. |
+| **Agent drafting** | Draft message with agent runs Claude in the background with the branch diff to produce a title and Markdown body. The `pr_draft_model` setting defaults to `haiku`. |
 | **Where it lives** | The **Git** section of the app (top-level nav); accounts under **Settings → Git Accounts**. |
 | **Daemon** | `ottod` on `127.0.0.1:7700`; routes under `/api/v1` (contract endpoints #31–#56 plus the extras table). |
 
@@ -435,9 +435,16 @@ The **WIP** panel shows the working tree from `git status`. A dirty checkout
 starts with every change included. This leaves the Git index untouched until
 you exclude a file or commit. On a wide screen the first diff opens with the
 panel. The commit message and actions sit below the file list. Otto keeps a
-separate draft per repo across navigation and failed commits. A successful
+separate draft per branch in each repository across navigation and failed
+commits. Switch back to recover your own draft or use **Copy draft from**
+to reuse another branch's text in an empty message. A successful
 local commit clears the submitted message, even if the push fails. Undo
 restores the message unless you started another draft.
+
+For a single wide diff, open **Commit options** and enable **Review files first**.
+Work through the remaining files, stage individual hunks or include a file,
+then finish review to write your message. Otto remembers this layout.
+On a short screen, use **Edit** to return to the draft from the file list.
 
 Each agent draft spends tokens. Press **Draft with agent** to start one. It
 keeps running when you switch tabs or pages and appears when you return.
@@ -445,7 +452,10 @@ Cancel, closing the repository's tab, committing or leaving every file out
 ends it.
 
 Use **Commit only** to keep the commit local or **Commit and push** to send it
-to the displayed destination. History selects the new commit and shows
+to the displayed destination. When editing, the shortcut hint tells you which
+action ⌘ Enter or Ctrl Enter will run. Otto checks the reviewed commit, branch,
+remote and destination again before a regular push. If they changed, review
+the updated target and retry. History selects the new commit and shows
 **Create pull request** or **Open pull request** when available. Push and
 Publish live in the Git toolbar. For a partial commit, select **Pick hunks** in
 the diff, then stage the hunks you want.
@@ -645,6 +655,10 @@ branch/commit context menu, which pre-fills the source branch).
    message appears in the fields as the model writes it (subject first), with
    **Agent drafting… · Cancel** beside it — Cancel keeps what has arrived — and a failed
    draft says why in one line, with **Retry**.
+
+   If Usage recording is enabled, Otto counts the totals reported by Claude
+   once per draft. A cancelled draft with no final usage report has no totals
+   to record. Otto does not save a CLI transcript for either kind of draft.
 3. **Create.** On **Create Pull Request**, Otto:
    - **pushes the source branch first** (`POST /repos/{id}/push`,
      `--set-upstream` for a fresh branch) so the provider can see it. A real push

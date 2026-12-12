@@ -22,6 +22,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { loadErrorText } from '../../lib/loadError';
+  import { passages } from './passages.svelte';
   import { scrollBehavior } from '../../lib/motion';
   import { renderNote, resolverFrom, slugifyHeading, stripFrontmatter } from '../../lib/render/markdown';
   import { plainPreview, rendersOffThread } from './noteRenderPlan';
@@ -130,13 +131,15 @@
   let splitWorkerHtml = $state<string | null>(null);
   let splitWorkerKey = $state('');
   let splitRenderSeq = 0;
+  const noteKey = $derived(`${vault.wsId}:${vault.current?.id}:${vault.notePath}`);
+  let splitNote = '';
 
   $effect(() => {
-    const mode = vault.viewMode;
+    if (splitTimer) { clearTimeout(splitTimer); splitTimer = null; }
+    if (vault.viewMode !== 'split') { splitNote = ''; return; }
     const text = vault.draft;
-    if (mode !== 'split') return;
-    if (splitTimer) clearTimeout(splitTimer);
-    if (!splitDraft && text) {
+    if (splitNote !== noteKey) {
+      splitNote = noteKey;
       splitDraft = text;
       draftRev += 1;
       return;
@@ -286,7 +289,8 @@
   let readEl = $state<HTMLElement | undefined>();
   let editorWrapEl = $state<HTMLElement | undefined>();
   let bodyW = $state(0);
-  const splitMax = $derived(bodyW > 0 ? Math.max(260, bodyW - 260) : 1100);
+  const narrowSplit = $derived(viewport.navDrawer);
+  const splitMax = $derived(bodyW > 0 ? Math.max(320, bodyW - 340) : 1100);
   let splitEditorW = $state(loadPaneWidth('otto.vault.splitW', 520, 260, 1100));
   let scrollSync = $state((() => {
     try { return localStorage.getItem('otto.vault.splitSync') !== 'off'; } catch { return true; }
@@ -296,13 +300,11 @@
     try { localStorage.setItem('otto.vault.splitSync', scrollSync ? 'on' : 'off'); } catch { /* private */ }
   }
 
-  // Live proportional scroll sync in Split mode (re-entrancy guarded).
   $effect(() => {
-    if (vault.viewMode !== 'split' || !scrollSync || !readEl || !editorWrapEl) return;
+    if (vault.viewMode !== 'split' || pendingScroll || !scrollSync || !readEl || !editorWrapEl) return;
     return bindSplitScrollSync(editorWrapEl, readEl);
   });
 
-  // Track active heading in reading view for RightPanel Outline highlight.
   $effect(() => {
     const host = readEl;
     if (!host) return;
@@ -311,7 +313,6 @@
     });
   });
 
-  // Handle outline jumps from RightPanel WITHOUT kicking out of Split/Edit mode!
   $effect(() => {
     const req = vault.headingScrollRequest;
     if (!req) return;
@@ -324,7 +325,6 @@
     });
   });
 
-  // Scroll to and highlight the first match when opened from Full-Text Search.
   $effect(() => {
     const match = vault.pendingMatch;
     void rendered;
@@ -342,6 +342,25 @@
       if (ln) requestAnimationFrame(() => editor?.goToLine?.(ln, 1));
       vault.pendingMatch = null;
     }
+  });
+
+  $effect(() => {
+    const passage = passages.pending;
+    const host = readEl;
+    if (!host || !passage || passage.path !== vault.notePath || !isFinalRender) return;
+    const frame = requestAnimationFrame(() => {
+      if (passage !== passages.pending || passage.path !== vault.notePath) return;
+      const links = host.querySelectorAll<HTMLElement>('[data-path]');
+      const link = links[passage.index];
+      host.scrollTop = passage.top;
+      if (link?.dataset.path === passage.target) {
+        host.scrollTop += link.getBoundingClientRect().top - host.getBoundingClientRect().top - passage.offset;
+        link.tabIndex = 0;
+        link.focus({ preventScroll: true });
+      }
+      passages.pending = null;
+    });
+    return () => cancelAnimationFrame(frame);
   });
 
   function onReadClick(e: MouseEvent): void {
@@ -403,8 +422,11 @@
       const newTab = Boolean(e.metaKey || e.ctrlKey);
       if (/\.md$/i.test(path)) {
         const anchor = t.getAttribute('data-anchor');
+        if (readEl && vault.notePath && vault.notePath !== path) {
+          passages.remember(vault.notePath, readEl, t, path);
+        }
         void vault.open(path, { newTab }).then(() => {
-          if (anchor && !anchor.startsWith('^')) scrollToHeading(anchor);
+          if (vault.notePath === path && anchor && !anchor.startsWith('^')) scrollToHeading(anchor);
         });
       } else {
         void vault.openFile(path, { newTab });
@@ -514,13 +536,21 @@
     });
   }
 
+  let pendingScroll = $state.raw<{ key: string; mode: VaultNoteViewMode; ratio: number } | null>(null);
   function switchMode(next: VaultNoteViewMode): void {
     const prev = vault.viewMode;
     if (prev === next) return;
-    const ratio = captureNoteScrollRatio(prev, readEl, editorWrapEl);
+    const source = prev === 'split' && next === 'read' ? 'read' : prev;
+    const ratio = captureNoteScrollRatio(source, readEl, editorWrapEl);
+    pendingScroll = ratio === null ? null : { key: noteKey, mode: next, ratio };
     vault.setViewMode(next);
-    if (ratio !== null) restoreNoteScrollRatio(ratio, next, readEl, editorWrapEl);
   }
+  $effect(() => {
+    const p = pendingScroll;
+    if (!p) return;
+    if (p.key !== noteKey || p.mode !== vault.viewMode) { pendingScroll = null; return; }
+    if (isFinalRender) return restoreNoteScrollRatio(p.ratio, p.mode, readEl, editorWrapEl, () => { pendingScroll = null; });
+  });
 
   function onKeydown(e: KeyboardEvent): void {
     if (!e.metaKey && !e.ctrlKey) return;
@@ -632,13 +662,13 @@
       <LazyMount lazy={VaultMarkdownBarLazy} what="formatting bar" variant="compact" props={{ editorHost: editorWrapEl, splitMode: vault.viewMode === 'split', scrollSync, ontogglesync: toggleScrollSync }} />
     {/if}
     <AttachmentBar bind:this={attach} note={vault.notePath} insert={insertAttachment} />
-    <div class="note-body" class:split={vault.viewMode === 'split'} class:narrow={viewport.isPhone} bind:clientWidth={bodyW}>
+    <div class="note-body" aria-busy={!!pendingScroll} class:split={vault.viewMode === 'split'} class:narrow={narrowSplit} bind:clientWidth={bodyW}>
       {#if editorEverMounted || vault.viewMode === 'edit' || vault.viewMode === 'split'}
-        <div class="editor-wrap is-md-assist" class:hidden-pane={vault.viewMode === 'read'} style:width={vault.viewMode === 'split' && !viewport.isPhone ? `${Math.min(splitEditorW, splitMax)}px` : undefined} bind:this={editorWrapEl} use:fileTarget={(files, source) => attach?.add(files, source)}>
+        <div class="editor-wrap is-md-assist" class:hidden-pane={vault.viewMode === 'read'} style:width={vault.viewMode === 'split' && !narrowSplit ? `${Math.min(splitEditorW, splitMax)}px` : undefined} bind:this={editorWrapEl} use:fileTarget={(files, source) => attach?.add(files, source)}>
           <LazyCodeEditor bind:this={editor} path={vault.notePath ?? 'note.md'} content={vault.draft} root="" language="markdown" readOnly={false} minimal wrap completionSource={vaultCompletions} onchange={(c: string) => vault.onDraftChange(c)} />
         </div>
       {/if}
-      {#if vault.viewMode === 'split' && !viewport.isPhone}
+      {#if vault.viewMode === 'split' && !narrowSplit}
         <PaneDivider bind:width={splitEditorW} storageKey="otto.vault.splitW" label="Resize editor and preview" min={260} max={splitMax} defaultWidth={520} />
       {/if}
       {#if vault.viewMode === 'read' || vault.viewMode === 'split'}

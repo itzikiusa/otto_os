@@ -16,6 +16,7 @@
   import { phoneDevice } from '../../lib/stores/phoneDevice.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { browserLive } from '../../lib/stores/browserLive.svelte';
+  import { isEmbedded } from '../../lib/desktop';
   import { nativeBrowserAvailable } from '../../lib/nativeBrowser';
   import { formatBytes } from '../../lib/metric-format';
   import { toasts } from '../../lib/toast.svelte';
@@ -80,7 +81,16 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('browser')} subtitle="Live tabs and the browser engine that runs them" />
   <PageBody width="readable">
-    <SectionIntro>Live tabs use this Mac’s web view in the desktop app or stream from Otto’s Chromium.</SectionIntro>
+    <SectionIntro>
+      <span role="status">
+        Panel on this device · {ui.browserPanelVersion === 'v2' ? 'Browser module' : 'Classic session browser'}.
+        {#if browserLive.renderer === 'native'}Live tabs use this Mac’s web view.
+        {:else if browserLive.loadError || browserLive.supported === false || !browserLive.ready}
+          Use Reader in Browser while streamed live tabs are unavailable.
+        {:else}Reader and streamed live tabs are available in Browser.{/if}
+        Remote engine · {browserLive.supported === false ? 'unavailable' : browserLive.loadError ? 'status unknown' : browserLive.engineState}.
+      </span>
+    </SectionIntro>
 
     <SettingsGroup title="Browser beside a session" role="radiogroup" aria-label="Browser beside a session">
       <label class="choice">
@@ -99,12 +109,13 @@
         <input
           type="radio"
           name="panel-browser"
+          disabled={!nativeBrowserAvailable || isEmbedded}
           checked={ui.browserPanelVersion === 'v1'}
           onchange={() => ui.setBrowserPanelVersion('v1')}
         />
         <span>
           <span class="choice-title">Classic session browser</span>
-          <span class="row-desc">The earlier per-session panel: native tabs and the take-over picker.</span>
+          <span class="row-desc">Native tabs and the take-over picker. Available only in the Mac app’s main window.</span>
         </span>
       </label>
       {#snippet footer()}

@@ -2,6 +2,7 @@
   // Compact API client for the right-side panel. Reuses RequestBuilder +
   // ResponseViewer; a slim collection/history dropdown replaces the big tree.
   import { untrack } from 'svelte';
+  import { requestLabels, requestAddress } from '../../lib/stores/apiClient/tabLabels';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
   /** The API client's home workspace: stable across workspace switches. */
   const homeWs = $derived(apiClient.wsId());
@@ -15,14 +16,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
 
   const activeDraft = $derived(apiClient.draft);
-  const activeLabel = $derived(apiClient.tabLabel(activeDraft));
-  const activeMethod = $derived(
-    activeDraft.kind === 'http' || activeDraft.kind === 'sse'
-      ? activeDraft.method
-      : activeDraft.kind === 'grpc'
-        ? 'gRPC'
-        : 'WS',
-  );
+  const active = $derived(requestLabels(apiClient.tabs)[apiClient.activeTab]);
   function openFullApiClient(): void {
     router.go(activeDraft.requestId ? `api/${activeDraft.requestId}` : 'api');
   }
@@ -41,7 +35,7 @@
     const items: MenuItem[] = [
       { label: 'New request', icon: 'plus', pinned: true, action: () => apiClient.newDraft() },
       ...apiClient.history.slice(0, 15).map((h): MenuItem => ({
-        label: `${h.method} · ${h.url}`,
+        label: `${h.method} · ${requestAddress(h.url)}`,
         icon: 'clock',
         pinned: true,
         action: () => void apiClient.selectHistory(h.id),
@@ -50,7 +44,7 @@
     if (apiClient.requests.length > 0) {
       items.push({ separator: true, pinned: true });
       for (const r of apiClient.requests) {
-        items.push({ label: `${r.method} · ${r.name} · ${r.url}`, action: () => void apiClient.openRequest(r.id) });
+        items.push({ label: `${r.method} · ${r.name} · ${requestAddress(r.url)}`, action: () => void apiClient.openRequest(r.id) });
       }
     }
     ctxMenu.show(e, items, { filter: true, filterPlaceholder: 'Search saved requests', maxVisible: 50 });
@@ -65,8 +59,8 @@
   {/if}
   <div class="picker-row">
     <button type="button" class="input picker" aria-label="Load request" aria-haspopup="menu" title="Load a saved or recent request" onclick={openPicker}>
-      <MethodTag method={activeMethod} />
-      <span class="picker-label" title={activeLabel}>{activeLabel}</span>
+      <MethodTag method={active.method} />
+      <span class="picker-label" title={active.title}>{active.destination}{active.path}</span>
       <Icon name="chevronDown" size={12} />
     </button>
     <button

@@ -78,7 +78,7 @@
       else if (e.status === 404) why = ' The project, space or parent page was not found.';
       else if (e.status === 409) why = ' It conflicts with the current state on the server.';
     } else if (e instanceof TypeError) why = " Otto can’t reach the daemon.";
-    formError = `${what}.${why}`;
+    formError = `${what}.${why}`.replace(/\.$/, '');
     formErrorDetail = raw;
   }
 
@@ -326,6 +326,7 @@
 
 <Modal {title} width={440} {onclose}>
   {#snippet children()}
+    {#if storyTitle}<div class="pd-preview-title">Publishing “{storyTitle}”</div>{/if}
     {#if accountsLoading}
       <LoadState what="your publishing accounts" variant="compact" loading empty />
     {:else if accounts.length === 0 && formError}

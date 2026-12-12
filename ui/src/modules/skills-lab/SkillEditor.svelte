@@ -18,6 +18,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  let previewOpen = $state(false);
   import DiffView from '../../lib/components/DiffView.svelte';
   import CodeEditor from '../../lib/components/CodeEditor.svelte';
   import { sourceLabel } from './skillGroups';
@@ -83,6 +84,8 @@
   // Bumped whenever the text is replaced from outside (another file, Revert,
   // a reload) so the uncontrolled CodeEditor remounts on the new document.
   let docKey = $state(0);
+  let wrapOverride = $state<Record<string, boolean>>({});
+  const wrap = $derived(wrapOverride[currentFile] ?? /\.md$/i.test(currentFile));
   const dirty = $derived(editable && content !== original);
   $effect(() => {
     ondirty?.(dirty);
@@ -377,6 +380,9 @@
         <span class="mono path" dir="ltr" title={currentFile}>{currentFile}</span>
         {#if dirty}<Badge tone="warn" label="Unsaved" />{/if}
         <span class="grow"></span>
+        {#if !loading && !binary && !loadError}
+          <button type="button" class="btn small ghost" aria-pressed={wrap} onclick={() => wrapOverride[currentFile] = !wrap}>Wrap</button>
+        {/if}
         {#if editable && !loading && !binary && !loadError && !conflict}
           {#if dirty}
             <button class="btn small ghost" onclick={revert} title="Drop your changes to {currentFile}">Revert</button>
@@ -391,6 +397,12 @@
           </button>
         {/if}
       </div>
+      {#if dirty && !conflict}
+        <details class="conflict-diff" bind:open={previewOpen}>
+          <summary>Preview local changes before evaluation</summary>
+          {#if previewOpen}<DiffView before={original} after={content} mode="word" contextLines={3} />{/if}
+        </details>
+      {/if}
       {#if conflict && conflict.path === currentFile}
         <div class="conflict" data-testid="skill-conflict" use:announceShown={{ text: conflict.lookupError ? `${currentFile} changed since you opened it, and Otto couldn’t load the version on disk. Your draft is still in the editor.` : `${currentFile} changed since you opened it. Your text is still in the editor.`, assertive: true }}>
           <Icon name="warning" size={14} />
@@ -448,6 +460,7 @@
               root=""
               {content}
               language={currentFile.toLowerCase().endsWith('.md') ? 'md' : undefined}
+              {wrap}
               readOnly={!editable}
               onchange={(v) => (content = v)}
             />

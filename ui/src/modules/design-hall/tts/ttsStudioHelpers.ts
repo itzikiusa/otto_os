@@ -1,8 +1,8 @@
 // Audio blob LRU cache, provider readiness checks, and batch synthesis runner for TtsStudioPage.
 import * as mapi from '../../../lib/api/media';
 import { loadErrorText } from '../../../lib/loadError';
-import type { TtsClip, TtsFormat, TtsProvider } from '../../../lib/api/types';
-import { matchPresetByCharacter, parseDialogueScript, type CharacterVoicePreset } from './ttsPresets';
+import type { TtsClip, TtsFormat, TtsProvider, TtsVoice } from '../../../lib/api/types';
+import { matchPresetByCharacter, parseDialogueScript, resolveVoiceId, type CharacterVoicePreset } from './ttsPresets';
 
 export const CLIP_PAGE = 50;
 export const MAX_CLIPS = 500;
@@ -215,4 +215,46 @@ export async function executeBatchSynthesis(opts: {
     }
   }
   return { okCount, failed, remaining: [], stopped, last };
+}
+
+export function voiceReadiness(
+  providers: TtsProvider[], activeProvider: TtsProvider | null, providerId: string,
+  voices: TtsVoice[], voiceId: string, loadingVoices: boolean, presets: CharacterVoicePreset[],
+  activePresetId: string | null, parsedLines: DialogueLine[], batchMode: boolean,
+) {
+  const providerById = new Map(providers.map((p) => [p.id, p]));
+  const activeProviderIssue = getActiveProviderIssue(activeProvider, providers.length);
+  const batchProviderIssues = batchMode ? getBatchProviderIssues(parsedLines, presets, providerId, providerById) : [];
+  const missing = new Set(presets.filter(p =>
+    !providerById.has(p.provider_id) || (providerId === p.provider_id && voices.length && !resolveVoiceId(voices, p.voice_id))
+  ).map(p => p.id));
+  const selectedPreset = presets.find(p => p.id === activePresetId);
+  const voiceIssue = !loadingVoices && !voiceId && selectedPreset && missing.has(selectedPreset.id)
+    ? `${selectedPreset.voice_id} isn’t available for ${selectedPreset.name}. Choose a replacement voice.` : null;
+  const missingSpeaker = parsedLines.map(l => matchPresetByCharacter(presets, l.character)).find(p => p && missing.has(p.id));
+  const needDefault = !voiceId && parsedLines.some(l => !matchPresetByCharacter(presets, l.character));
+  const batchIssue = missingSpeaker ? `Choose an available voice and save the preset for ${missingSpeaker.name}.`
+    : needDefault ? 'Choose a voice for unassigned lines.' : null;
+  const blockingProviderIssue = batchMode ? batchProviderIssues[0] ?? batchIssue : activeProviderIssue ?? voiceIssue;
+  return { providerById, activeProviderIssue, missing, selectedPreset, missingSpeaker, voiceIssue, blockingProviderIssue };
+}
+
+// Resolve every speaker before generating the first clip, fetching once per
+// provider. A custom provider with no catalog takes explicit voice IDs.
+export async function resolveSpeakers(
+  lines: DialogueLine[], presets: CharacterVoicePreset[], providerId: string, voices: TtsVoice[],
+): Promise<CharacterVoicePreset[]> {
+  const used = new Set(lines.map(l => matchPresetByCharacter(presets, l.character)?.id));
+  const catalogs = new Map([[providerId, voices]]);
+  const resolved = [];
+  for (const preset of presets) {
+    if (!used.has(preset.id)) continue;
+    const pid = preset.provider_id;
+    if (!catalogs.has(pid)) catalogs.set(pid, await mapi.listTtsVoices(pid));
+    const list = catalogs.get(pid) ?? [];
+    const id = list.length ? resolveVoiceId(list, preset.voice_id) : preset.voice_id;
+    if (!id) throw new Error(`Choose an available voice and save the preset for ${preset.name}.`);
+    resolved.push({ ...preset, voice_id: id });
+  }
+  return resolved;
 }

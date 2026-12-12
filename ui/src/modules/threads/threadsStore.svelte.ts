@@ -656,13 +656,12 @@ class ThreadsStore {
     const existingIdx = cur.tabs.findIndex((t) => t.path === path);
     const tabs = [...cur.tabs];
     if (existingIdx >= 0) {
-      tabs[existingIdx] = {
-        ...tabs[existingIdx],
-        line: opts.line === undefined ? tabs[existingIdx].line : opts.line,
-        col: opts.line === undefined ? tabs[existingIdx].col : opts.col,
-        source: opts.line === undefined ? tabs[existingIdx].source : undefined,
-        pinned: opts.pin ? true : tabs[existingIdx].pinned,
-      };
+      // The tab object also owns its reading positions. A plain reference
+      // focuses that same reader. Only a precise location requests a jump.
+      const tab = tabs[existingIdx];
+      if (opts.line != null) {
+        tabs[existingIdx] = { ...tab, line: opts.line, col: opts.col, source: true, pinned: opts.pin || tab.pinned };
+      } else if (opts.pin) tab.pinned = true;
     } else if (opts.pin) {
       tabs.push({ path, line: opts.line ?? null, col: opts.col, pinned: true });
     } else {

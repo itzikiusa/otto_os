@@ -12,7 +12,7 @@
   import { actionOperation } from './permissions';
   import { untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import Tabs from '../../lib/components/Tabs.svelte';
+  import ResourceViews from './ResourceViews.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -26,7 +26,7 @@
   import { fetchResourceSections } from '../../lib/k8s/extApi';
   import { resolveDrawerTab } from '../../lib/k8s/viewState';
   import { k8s, type K8sDrawerTab } from '../../lib/stores/k8s.svelte';
-  import type { K8sContainer, K8sEvent, K8sResourceDetail, K8sResourceKind, K8sRow } from '../../lib/api/types';
+  import type { K8sEvent, K8sResourceDetail, K8sResourceKind, K8sRow } from '../../lib/api/types';
   import type { ActionDef } from './actions';
   import { actionsFor } from './actions';
   import { isPending, pendingActionLabel } from './actionPending.svelte';
@@ -107,14 +107,13 @@
   /** Resolve the remembered tab against the current target & permissions so
    *  moving from e.g. a Pod Terminal to a Service falls back to Overview. */
   const activeTab = $derived(resolveDrawerTab(tab, TABS));
+  let sheet = $state(false);
+  let expanded = $state(false);
+  const wideLogs = $derived(expanded && activeTab === 'logs' && !sheet);
   /** Container names across the workload’s pod template (Logs container filter). */
-  const templateContainers = $derived.by((): K8sContainer[] => {
+  const templateContainers = $derived.by(() => {
     if (isPod || !detail) return [];
-    const spec = (detail.manifest as { spec?: { template?: { spec?: { containers?: { name: string }[]; initContainers?: { name: string }[] } } } }).spec?.template?.spec;
-    const out: K8sContainer[] = [];
-    for (const c of spec?.initContainers ?? []) out.push({ name: c.name, init: true } as K8sContainer);
-    for (const c of spec?.containers ?? []) out.push({ name: c.name, init: false } as K8sContainer);
-    return out;
+    return podContainers((detail.manifest as { spec?: { template?: unknown } } | null)?.spec?.template);
   });
 
   let current: AbortController | null = null;
@@ -137,7 +136,7 @@
 
   // Derived from the pod manifest `/resource` already returns (was a second
   // `/containers` call → another `kubectl get pod -o json` per open).
-  const containers = $derived<K8sContainer[]>(isPod && detail ? podContainers(detail.manifest) : []);
+  const containers = $derived(isPod && detail ? podContainers(detail.manifest) : []);
   const podDiag = $derived(isPod && detail ? parsePodDiagnostics(detail.manifest) : null);
   const objectUid = $derived((detail?.manifest as { metadata?: { uid?: string } } | null)?.metadata?.uid ?? '');
 
@@ -419,6 +418,7 @@
     const getYaml = kubectlGetCmd({ kind, name, ns, context, output: 'yaml' });
     const describe = kubectlDescribeCmd({ kind, name, ns, context });
     const items: MenuItem[] = [
+      ...(activeTab === 'logs' && !sheet ? [{ label: 'Refresh details', icon: 'refresh', disabled: refreshing, action: () => void refresh() }, { separator: true }] : []),
       {
         label: 'kubectl get -o yaml',
         icon: 'copy',
@@ -496,12 +496,16 @@
 <!-- The shared Detail pane (inline beside the table while it keeps 480 px,
      else a right sheet; resizable, Esc, focus return): the tabs are its
      header, Refresh its one action, "Copy as kubectl" its ⋯. -->
-<DetailPane open module="kubernetes" pane="resource" title="{def.singular} details" {onclose} menu={kubectlItems} legacy={{ w: 'otto_k8s_drawer_w' }} testid="k8s-drawer">
+<DetailPane open bind:sheet bind:maximized={() => wideLogs, (v) => expanded = v} minContent={wideLogs ? 0 : undefined} module="kubernetes" pane="resource" title="{def.singular} details" {onclose} menu={kubectlItems} legacy={{ w: 'otto_k8s_drawer_w' }} testid="k8s-drawer">
   {#snippet views()}
-    <Tabs size="s" label="Detail tabs" idBase="k8s" tabs={TABS} value={activeTab} onchange={ontab} />
+    <ResourceViews tabs={TABS} {activeTab} {ontab} />
   {/snippet}
   {#snippet action()}
-    <button class="icon-btn" onclick={() => void refresh()} disabled={refreshing} aria-label="Refresh details" title="Refresh details" data-testid="k8s-drawer-refresh"><Icon name="refresh" size={14} /></button>
+    {#if activeTab === 'logs' && !sheet}
+      <button class="icon-btn" aria-label={wideLogs ? 'Restore split view' : 'Expand logs'} title={wideLogs ? 'Restore split view' : 'Expand logs'} aria-pressed={wideLogs} onclick={() => (expanded = !expanded)}><Icon name="split" size={14} /></button>
+    {:else}
+      <button class="icon-btn" onclick={() => void refresh()} disabled={refreshing} aria-label="Refresh details" title="Refresh details" data-testid="k8s-drawer-refresh"><Icon name="refresh" size={14} /></button>
+    {/if}
   {/snippet}
   <div class="dr-title">
     <span class="dr-kind">{def.singular}</span>
@@ -640,7 +644,7 @@
         </div>
       {:else}
         {#key logsSeed.seq}
-          <LazyMount lazy={LogsLazy} what="the logs" variant="panel" props={{ clusterId, ns, pod: name, containers, initialContainer: resolvedLogsContainer, initialPrevious: logsSeed.previous, instanceNote: logsInstanceNote }} />
+          <LazyMount lazy={LogsLazy} what="the logs" variant="panel" props={{ clusterId, ns, pod: name, containers, podRestarts: row?.restarts, initialContainer: resolvedLogsContainer, initialPrevious: logsSeed.previous, instanceNote: logsInstanceNote }} />
         {/key}
       {/if}
     {:else if activeTab === 'terminal' && canExec}

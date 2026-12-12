@@ -16,6 +16,7 @@ test.beforeAll(async () => {
 test.beforeEach(async ({ page }) => {
   await page.addInitScript((id) => localStorage.setItem('otto_workspace', id), wsId);
   await page.route('**/walkthroughs/resolve**', (r) => r.fulfill({ json: { url: `${new URL(page.url()).origin}/__tour.mp4` } }));
+  await page.route('https://github.com/**', (r) => r.abort());
   await page.route('**/__tour.mp4', (r) => r.abort());
 });
 async function openHelp(page: Page, id = '') {
@@ -30,6 +31,7 @@ test('Getting started opens from the list and the first chapter', async ({ page 
   await page.locator('[data-guide="getting-started"]').click();
   await expect(page.getByTestId('guide-article')).toHaveAttribute('data-guide-id', 'getting-started');
   await page.getByRole('button', { name: 'Back to Guides' }).click();
+  await page.getByRole('button', { name: /24 chapters/ }).click();
   await page.locator('.chapter').first().getByRole('button', { name: 'Read the guide' }).click();
   await expect(page.getByTestId('guide-article')).toHaveAttribute('data-guide-id', 'getting-started');
   await expectNoHorizontalOverflow(page);
@@ -54,6 +56,7 @@ test('search, no results, keyboard selection and unknown guide recovery', async 
 test('phone tour controls do not trigger guide-list keyboard navigation', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await openHelp(page);
+  await page.getByRole('button', { name: /24 chapters/ }).click();
   const video = page.locator('.chapter-play').first();
   await video.focus();
   const canceled = await video.evaluate((el) => !el.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
@@ -131,4 +134,58 @@ test('real instrumental tour: playback, audio, seek, captions, guide and retry',
   await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.readyState)).toBeGreaterThanOrEqual(1);
   expect(await video.evaluate((el: HTMLVideoElement) => el.paused)).toBe(true);
   await expectNoHorizontalOverflow(page);
+});
+
+test('a filtered guide resumes at the paragraph used to launch a module', async ({ page }) => {
+  await openHelp(page);
+  const search = page.getByTestId('guide-search');
+  await search.fill('threads');
+  const match = page.locator('[data-guide="threads"]');
+  await match.click();
+  await expect(match).toHaveAttribute('aria-current', 'page');
+  await expect(page.getByTestId('guide-search-count')).toHaveText(/\d+ of \d+ guides/);
+  const composer = page.getByTestId('guide-main').getByText('Composer', { exact: true });
+  await composer.evaluate(el => el.scrollIntoView({ block: 'center' }));
+  const y = (await composer.boundingBox())!.y;
+  await page.getByTestId('guide-open-module').click();
+  await expect(page).toHaveURL(/#\/threads/);
+  await page.goBack();
+  await expect(search).toHaveValue('threads');
+  await expect.poll(async () => Math.abs(((await composer.boundingBox())?.y ?? -99) - y)).toBeLessThan(3);
+  await openHelp(page);
+  await expect(search).toHaveValue('');
+});
+
+for (const width of [320, 1360]) {
+  test(`offline chapters at ${width}px leave room for written help and support precise selection`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 568 });
+    await openHelp(page);
+    const toggle = page.getByRole('button', { name: '24 chapters' });
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.locator('[data-guide="getting-started"]')).toBeInViewport();
+    await toggle.click();
+    await expect(page.locator('.chapter-play')).toHaveCount(24);
+    await page.getByLabel('Find a chapter').fill('Home');
+    const chapter = page.locator('.chapter-play');
+    await expect(chapter).toHaveCount(1);
+    await expect(chapter).toContainText('0:08');
+    if (width === 320) expect((await chapter.boundingBox())!.height).toBeGreaterThanOrEqual(36);
+    await chapter.press('Enter');
+    await expect(chapter).toHaveAttribute('aria-current', 'step');
+    await expectNoHorizontalOverflow(page);
+  });
+}
+
+test.describe('touch chapter navigation', () => {
+  test.use({ viewport: { width: 320, height: 568 }, isMobile: true, hasTouch: true });
+
+  test('the shortest chapter can be tapped beside its neighbors', async ({ page }) => {
+    await openHelp(page);
+    await page.getByRole('button', { name: '24 chapters' }).tap();
+    const item = page.getByRole('button', { name: tourChapter('Home').label, exact: true });
+    await item.tap();
+    await expect(item).toHaveAttribute('aria-current', 'step');
+    await expect(page.locator('.chapter-play[aria-current="step"]')).toHaveCount(1);
+    await expectNoHorizontalOverflow(page);
+  });
 });

@@ -16,7 +16,7 @@
   import { router } from '../../lib/router.svelte';
   import { codeWrap } from '../../lib/stores/codeWrap.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { fileReading } from './fileReading';
+  import { fileReading, fileTabLabels } from './fileReading';
   import { baseName, previewKindForPath, relToRoot } from './threadsHelpers';
   import { threads, type OpenFileTab } from './threadsStore.svelte';
 
@@ -34,14 +34,15 @@
   let treeOpen = $state(false);
   let treeMounted = $state(false);
   let folder = $state.raw<{ path: string } | null>(null);
-  let fileRead = $state.raw<{ requested: string; tab: OpenFileTab; data: FsRead } | null>(null);
+  let fileRead = $state.raw<{ requested: string; tab: OpenFileTab; selection: object; data: FsRead } | null>(null);
   let fileError = $state<string | null>(null);
   let fileRetry = $state(0);
 
   const tabState = $derived(threads.fileState(wsKey));
   const activeTab = $derived(tabState.tabs.find((t) => t.path === tabState.activeFilePath) ?? null);
-  const tabs = $derived(tabState.tabs.map((t) => ({
-    id: t.path, label: baseName(t.path), title: t.pinned ? t.path : `${t.path} (preview)`,
+  const labels = $derived(fileTabLabels(tabState.tabs));
+  const tabs = $derived(tabState.tabs.map((t, index) => ({
+    id: t.path, label: labels[index], title: t.pinned ? t.path : `${t.path} (preview)`,
   })));
   const requested = $derived(activeTab ? resolveFilePath(activeTab.path) : '');
   const kind = $derived(previewKindForPath(requested));
@@ -84,11 +85,20 @@
     const path = requested;
     const tab = activeTab;
     void fileRetry;
-    if (!visible || !tab || !path || binary || matchedRead) return;
+    // openFileTab replaces the selection even when it keeps the tab. An
+    // explicit re-open must see a regenerated report. Keep the last reader
+    // visible until the fresh content arrives, preserving its scroll state.
+    const selection = tabState;
+    if (!visible || !tab || !path || binary || (matchedRead && fileRead?.selection === selection)) return;
     const ctl = new AbortController();
     fileError = null;
     void api.get<FsRead>(`/fs/read?path=${encodeURIComponent(path)}`, ctl.signal)
-      .then((data) => { if (!ctl.signal.aborted) fileRead = { requested: path, tab, data }; })
+      .then((data) => {
+        if (ctl.signal.aborted) return;
+        const same = matchedRead?.content === data.content && matchedRead?.truncated === data.truncated
+          && matchedRead?.path === data.path && matchedRead?.language === data.language;
+        fileRead = { requested: path, tab, selection, data: same ? matchedRead! : data };
+      })
       .catch((e) => { if (!ctl.signal.aborted && !isAbortError(e)) fileError = loadErrorText(e); });
     return () => ctl.abort();
   });
@@ -184,25 +194,28 @@
         <Tabs {tabs} label="Open files" size="s" value={path}
           onchange={(next) => threads.setActiveFile(wsKey, next)} onclose={closeTab} onmenu={fileMenu} />
         {#if !binary && kind !== 'code'}
-          <button type="button" class="btn small ghost" title={preview ? 'Show source' : 'Show preview'}
-            onclick={() => { activeTab.source = preview; threads.save(); }}>
-            {preview ? 'Source' : 'Preview'}
-          </button>
+          <button type="button" class="btn small ghost tf-switch" onclick={() => { activeTab.source = preview; threads.save(); }}>{preview ? 'Source' : 'Preview'}</button>
+          <div class="segmented tf-mode" role="group" aria-label="File view">
+            <button type="button" aria-pressed={preview} class:active={preview}
+              onclick={() => { activeTab.source = false; threads.save(); }}>Preview</button>
+            <button type="button" aria-pressed={!preview} class:active={!preview}
+              onclick={() => { activeTab.source = true; threads.save(); }}>Source</button>
+          </div>
         {/if}
         {#if !preview}
           <button type="button" class="icon-btn" title="Wrap lines" aria-label="Wrap lines" aria-pressed={codeWrap.enabled}
             onclick={() => codeWrap.toggle()}><Icon name="wrap" size={16} /></button>
         {/if}
-        <button type="button" class="icon-btn" title="File actions" aria-label="File actions" aria-haspopup="menu"
-          onclick={(e) => fileMenu(e, path)}><Icon name="more" size={16} /></button>
+        <button type="button" class="btn small ghost" title="File actions" aria-label="File actions" aria-haspopup="menu"
+          onclick={(e) => fileMenu(e, path)}>File <Icon name="chevronDown" size={12} /></button>
       {/if}
     </div>
 
     {#key activeTab}
-      {#key preview}
+      {#key binary ? tabState : preview ? matchedRead?.content : matchedRead}
         <div class="tf-reader" hidden={browsing} use:fileReading={{ tab: activeTab, preview }}>
           <LoadState what="file contents" variant="panel" loading={!binary && !matchedRead && !fileError}
-            error={binary || matchedRead ? null : fileError} empty={false} onretry={() => fileRetry++}>
+            error={binary ? null : fileError} empty={false} onretry={() => fileRetry++}>
             {#if matchedRead?.truncated && !matchedRead.content}
               <EmptyState variant="panel" icon="file" title="No text preview" body="This file contains binary data." />
             {:else if binary || matchedRead}
@@ -247,6 +260,7 @@
   .tf-reader[hidden] { display: none; }
   .compact .tf-strip { order: -1; }
   .tf-strip {
+    container-type: inline-size;
     display: flex;
     align-items: center;
     gap: 2px;
@@ -261,10 +275,15 @@
     border: none;
     align-self: stretch;
   }
-  .tf-strip > button { flex: none; }
+  .tf-strip > button, .tf-mode { flex: none; }
+  .tf-strip > .tf-switch { display: none; }
+  @container (max-width: 410px) {
+    .tf-mode { display: none; }
+    .tf-strip > .tf-switch { display: inline-flex; padding-inline: 4px; }
+  }
   .tf-strip > .tf-back { flex: 0 1 auto; min-inline-size: 0; }
   @media (pointer: coarse) {
-    .tf-strip > button { min-inline-size: var(--hit-min); min-block-size: var(--hit-min); }
+    .tf-strip > button, .tf-mode > button { min-inline-size: var(--hit-min); min-block-size: var(--hit-min); }
   }
   .tf-strip > button[aria-pressed="true"] { color: var(--accent-text); background: var(--accent-soft); }
   .tf-limit { font-size: var(--fs-s); color: var(--text-dim); padding: 6px 10px; }

@@ -12,6 +12,7 @@
   // Pin / beside / ⋯ appear on hover or focus over line 3's end; on touch they
   // live in the row's long-press menu (use:rowMenu).
   import { getContext } from 'svelte';
+  import { runtimeDrafts } from '../../lib/stores/runtimeDrafts.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import { scrollBehavior } from '../../lib/motion';
   import Icon from '../../lib/components/Icon.svelte';
@@ -213,6 +214,7 @@
     {#if kids.length + nativeTasks.length > 0}<span class="tr-kids" dir="auto" data-family-count title={folded ? 'Show subagents' : 'Fold subagents'} data-testid="thread-family-count-{s.id}">{familyCountLabel([...kids.map((id) => !!councilOf(runtimeThreads.get(id))), ...nativeTasks.map(() => false)])}</span>{/if}
   {/snippet}
   {#snippet line3()}
+    {#if runtime && !history && runtimeDrafts.hasContent(s.id)}<span class="tr-draft" data-testid="thread-draft-{s.id}">Draft</span>{/if}
     {#if !child && branch}
       <Icon name={worktreeBranch ? 'worktree' : 'branch'} size={12} />
       <span class="tr-branch ellipsis" dir="ltr" data-worktree={worktreeBranch ? '' : undefined}>{branch}</span>
@@ -318,6 +320,7 @@
     overflow-wrap: anywhere;
     line-height: 1.35;
   }
+  .tr-draft { flex: none; font-weight: 600; color: var(--accent-text); }
   .tr-branch {
     min-width: 0;
   }
