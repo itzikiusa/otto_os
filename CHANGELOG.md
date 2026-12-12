@@ -5,6 +5,14 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.18
+
+- **Threads keeps your place.** Opening a link, clicking the side panel button and pressing ⌘J use the same panel. Reopen it to return to the same file and scroll position. Workspace tools are available from the View menu.
+- **Read earlier messages while an agent works.** Threads and Agents stop following new output when you scroll up. Loading older messages keeps the line you were reading in view. Approval cards can show the full request and working folder.
+- **Open files where you work.** Agent terminal links keep the leading slash across colour changes. In the IDE, links from the agent open in the editor at the requested line and column. Drag the divider to give the conversation more room on wide screens.
+- **Review changes on a phone.** In landscape you can read the diff and return to the file list with your commit draft intact. In pull requests, Commented only filters both the file list and the diffs.
+- **See what needs attention.** Usage explains stale readings and offers a retry. CI/CD keeps working connections available when another connection fails. Agent status, narrow layouts and error messages are clearer across Otto.
+
 ### What's new in 0.7.17
 
 - **Choose a workspace layout.** Settings → Appearance offers ten layouts with previews of Threads, Files, Git and Usage. You can also switch layouts from the command palette. Otto has a new, simpler icon.
