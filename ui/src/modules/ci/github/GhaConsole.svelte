@@ -62,10 +62,11 @@
     onselect: (id: string) => void;
     onmanage: () => void;
     switcher?: Snippet;
+    connectionNotice?: Snippet;
     /** Every CI connection to switch to (CiPage): the phone's ⋯ "Connection" submenu. */
     switchItems?: () => MenuItem[];
   }
-  let { connections, selected, onmanage, switcher, switchItems }: Props = $props();
+  let { connections, selected, onmanage, switcher, switchItems, connectionNotice }: Props = $props();
 
   const conn = $derived(connections.find((c) => c.id === selected) ?? connections[0]);
   const connId = $derived(conn.id);
@@ -397,7 +398,7 @@
     {/snippet}
     {#snippet actions()}{#if !viewport.navDrawer}{@render primaryAction()}{/if}{/snippet}
   </PageHeader>
-
+  {@render connectionNotice?.()}
   <PageBody fill padded={false}>
     {#if conn.account_missing}
       <EmptyState variant="page" icon="play" title="This connection’s GitHub account was removed" body="Pick another of your GitHub accounts for it, or remove the connection." actionLabel="Connections…" onaction={onmanage} />
@@ -448,7 +449,7 @@
             {tabScroll}
             {history}
             error={viewError}
-            phoneAction={viewport.navDrawer ? primaryAction : undefined}
+            phoneAction={viewport.navDrawer && !waiting ? primaryAction : undefined}
             onpickrun={(id) => pick({ ...sel!, run: id, attempt: null, job: null }, false)}
             onattempt={(n) => pick({ ...sel!, run: view!.run.id, attempt: n, job: null }, false)}
             onjob={(id) => keepSel({ ...sel!, job: id })}

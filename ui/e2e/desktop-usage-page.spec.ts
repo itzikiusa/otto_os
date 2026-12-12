@@ -4,7 +4,7 @@
 // fetched only when their view opens. Canned data (usage-page-fixture.ts).
 import { test, expect } from '@playwright/test';
 import { routeUsage } from './usage-page-fixture';
-import { expectNoHorizontalOverflow } from './helpers';
+import { expectNoHorizontalOverflow, expectFullyInViewport } from './helpers';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -182,4 +182,34 @@ test('opening Report fetches its tables once and keeps the summary warm', async 
   await expect(page.getByTestId('usage-report')).toContainText('No usage in this window');
   expect(calls.filter((c) => c.endsWith('/usage/summary'))).toHaveLength(1);
   expect(calls.filter((c) => c.endsWith('/usage/report'))).toHaveLength(1);
+});
+
+test('the selected period drives the cost headline and a failed switch identifies the retained figures', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await routeUsage(page);
+  let fail = false;
+  await page.route('**/usage/summary?**', route => fail
+    ? route.fulfill({ status: 503, json: { code: 'unavailable', message: 'Weekly totals offline' } })
+    : route.fallback());
+  await page.goto('/#/usage');
+  const spend = page.getByTestId('usage-spend');
+  const heading = spend.locator('.headline');
+  await expect(heading).toContainText('Last 30 days ≈ $854.23');
+  await expect(spend).toContainText('Otto sessions only');
+  await page.getByRole('button', { name: '90d', exact: true }).click();
+  await expect(heading).toContainText('Last 90 days');
+  fail = true;
+  await page.getByRole('button', { name: '7d', exact: true }).click();
+  const scope = page.getByTestId('usage-scope-status');
+  await expect(scope).toContainText(/90d.*7d.*failed/);
+  await expectFullyInViewport(page, scope);
+  expect(await scope.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.clientHeight >= 12)).toBe(true);
+  await expect(heading).toContainText('Last 90 days');
+  await expect(spend.getByTestId('usage-refreshed')).toContainText('Last updated');
+  await expectNoHorizontalOverflow(page);
+  fail = false;
+  await page.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(heading).toContainText('Last 7 days');
+  await expect(scope).toHaveCount(0);
+  await expect(spend.getByTestId('usage-refreshed')).toContainText('Updated');
 });

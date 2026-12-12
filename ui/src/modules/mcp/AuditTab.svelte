@@ -182,7 +182,7 @@
   <div class="head">
     <h2>Audit</h2>
     {#if view === 'log'}
-      <Badge><span class="count num">{rowCount}</span></Badge>
+      {#if !loading && !loadError}<Badge><span class="count num">{rowCount}</span></Badge>{/if}
       {#if rows.length > MAX_RENDERED_ROWS}
         <div class="window-nav" role="group" aria-label="Visible audit rows">
           <span class="window-range num">{windowRange}</span>

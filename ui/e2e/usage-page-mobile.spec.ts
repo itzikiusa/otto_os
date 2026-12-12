@@ -49,3 +49,24 @@ test('Usage keeps current allowances before the chart at compact widths', async 
   await page.locator('html').evaluate((el) => el.setAttribute('dir', 'rtl'));
   await expectNoHorizontalOverflow(page);
 });
+
+test('all four time windows fit their touch control and remain tappable at its bottom edge', async ({ page }) => {
+  await routeUsage(page);
+  await page.goto('/#/usage');
+  const group = page.getByRole('group', { name: 'Time window' });
+  const buttons = group.getByRole('button');
+  await expect(buttons).toHaveCount(4);
+  const controls = await buttons.all();
+  await expectFingerSized(...controls);
+  for (const control of controls) {
+    const parent = (await group.boundingBox())!;
+    const box = (await control.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(parent.y);
+    expect(box.y + box.height).toBeLessThanOrEqual(parent.y + parent.height + 1);
+    await control.tap({ position: { x: box.width / 2, y: box.height - 3 } });
+    await expect(control).toHaveAttribute('aria-pressed', 'true');
+    const days = (await control.innerText()).replace('d', '');
+    await expect(page.getByTestId('usage-spend').locator('.headline')).toContainText('Last ' + days + ' days');
+  }
+  await expectNoHorizontalOverflow(page);
+});

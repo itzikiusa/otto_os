@@ -95,42 +95,20 @@
 
   // Track the settled (days, ottoOnly) scope of the currently loaded summary so
   // switching scopes never mislabels or exports stale totals.
-  type SettledScope = { days: number; ottoOnly: boolean };
-  let settledScope = $state<SettledScope | null>(null);
-  let lastSummaryRef: unknown = null;
-  $effect(() => {
-    const current = usage.summary;
-    if (!current) {
-      settledScope = null;
-      lastSummaryRef = null;
-      return;
-    }
-    if (current !== lastSummaryRef) {
-      lastSummaryRef = current;
-      settledScope = { days: current.days, ottoOnly: admin ? usage.summaryOttoOnly : true };
-    }
-  });
+  const settledScope = $derived(usage.summary
+    ? { days: usage.summary.days, ottoOnly: admin ? usage.summaryOttoOnly : true }
+    : null);
   function formatScope(days: number, ottoOnly: boolean, isAdmin: boolean): string {
     return isAdmin ? `${ottoOnly ? 'Otto' : 'All'} · ${days}d` : `${days}d`;
   }
-  const settledScopeLabel = $derived(
-    settledScope
-      ? formatScope(settledScope.days, settledScope.ottoOnly, admin)
-      : usage.summary
-        ? formatScope(usage.summary.days, admin ? usage.ottoOnly : true, admin)
-        : '',
-  );
+  const settledScopeLabel = $derived(settledScope ? formatScope(settledScope.days, settledScope.ottoOnly, admin) : '');
   const requestedScopeLabel = $derived(formatScope(usage.days, admin ? usage.ottoOnly : true, admin));
   const scopeMismatch = $derived(
-    Boolean(
-      usage.summary &&
-        settledScope &&
-        (settledScope.days !== usage.days || (admin && settledScope.ottoOnly !== usage.ottoOnly)),
-    ),
+    !!settledScope && (settledScope.days !== usage.days || (admin && settledScope.ottoOnly !== usage.ottoOnly)),
   );
   const showScope = $derived(!!usage.status?.available && view !== 'otto');
   const scopeStatus = $derived(
-    showScope && scopeMismatch
+    showScope && view === 'overview' && scopeMismatch
       ? usage.loading
         ? `Showing ${settledScopeLabel} while loading ${requestedScopeLabel}…`
         : usage.summaryError
@@ -139,9 +117,9 @@
       : '',
   );
   const subtitle = $derived.by(() => {
-    if (scopeStatus) return scopeStatus;
-    if (showScope && usage.summary?.scope === 'own') return 'Your sessions only';
-    if (showScope && admin) return usage.ottoOnly ? 'Otto only' : 'All sessions';
+    // Keep the scope with the numbers. The header truncates on phones and
+    // the session filter does not apply to provider limits.
+    if (showScope) return;
     if (view === 'overview') return admin ? 'What is left on your plans and what it cost' : 'What your sessions used and cost';
   });
   const exportDisabled = $derived(!usage.summary || (scopeMismatch && usage.loading));
@@ -293,7 +271,7 @@
 {/snippet}
 
 <div class="usage">
-  <PageHeader {title} {crumbs} {subtitle} class={showScope ? 'usage-scope-header' : undefined} tabs={showScope ? usageTabs : undefined} tabsPlacement="inline" more={view === 'otto' ? undefined : moreItems}>
+  <PageHeader {title} {crumbs} {subtitle} tabs={showScope ? usageTabs : undefined} tabsPlacement="inline" more={view === 'otto' ? undefined : moreItems}>
     {#snippet actions()}
       {#if canView}<CustomizeViewButton {...customization} />{/if}
       {#if showScope && pinned.includes('refresh')}
@@ -320,8 +298,9 @@
       {/key}
     {:else}
     {#if scopeStatus}
-      <!-- PageHeader draws the visible subtitle. Keep the scope announcement and test hook here. -->
-      <span class="sr-only" aria-hidden="true" use:announceShown={scopeStatus} data-testid="usage-scope-status">{scopeStatus}</span>
+      <!-- While switching, the current range stays with the totals and the
+           refresh label shows progress. Only a failed switch needs a warning. -->
+      <p class={usage.loading ? 'sr-only' : 'scope-status'} use:announceShown={scopeStatus} data-testid="usage-scope-status">{scopeStatus}</p>
     {/if}
 
     <!-- Ingestion health: tailer retrying/stopped, database down, journal filling. -->
@@ -422,9 +401,11 @@
       min-block-size: 44px;
     }
   }
-  /* Usage needs to name the scope of its totals even in the compact header. */
-  .usage :global(.usage-scope-header .ph-sub) {
-    display: block;
+  .scope-status {
+    margin: 0 0 var(--sp-4);
+    color: var(--text);
+    font-weight: 500;
+    overflow-wrap: anywhere;
   }
   /* Live WS budget banner — top of the page body. */
   .budget-banner {

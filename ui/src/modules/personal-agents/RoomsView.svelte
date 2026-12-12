@@ -230,7 +230,7 @@
 <div class="rooms">
 <ListDetail module="personal-agents" pane="channels" name="Channels" open={phoneOpen} onback={() => (phoneOpen = false)} empty={!roomsLoading && !roomsError && rooms.length === 0} legacy={{ w: 'personalAgents.rooms.listW' }}>
   {#snippet list()}
-    <ListPane count={rooms.length} primary={canEdit ? { icon: 'plus', label: 'New channel', onclick: () => void createRoom(), testid: 'pa-new-channel' } : undefined} testid="pa-channels">
+    <ListPane count={roomsLoading || roomsError ? null : rooms.length} primary={canEdit ? { icon: 'plus', label: 'New channel', onclick: () => void createRoom(), testid: 'pa-new-channel' } : undefined} testid="pa-channels">
       {#if createError}<div class="err" use:announceShown={{ text: createError, assertive: true }}>{createError}</div>{/if}
       {#each rooms as r (r.room.id)}
         <SideRow

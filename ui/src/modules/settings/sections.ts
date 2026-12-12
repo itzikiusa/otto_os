@@ -152,7 +152,7 @@ export interface SettingsSection {
 }
 
 /** In the Otto desktop app (the Tauri webview) — false in Node and on the web. */
-const inDesktopApp = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+export const inDesktopApp = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 const SECTIONS: readonly SettingsSection[] = SETTINGS_SECTIONS;
 

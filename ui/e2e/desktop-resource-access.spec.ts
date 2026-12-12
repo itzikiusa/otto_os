@@ -22,7 +22,7 @@ test('root creates reusable access group', async ({ page }) => {
     route.fulfill({ json: [] }),
   );
   await page.goto('/#/settings/access-groups');
-  await expect(page.getByRole('heading', { name: 'Groups & access', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Settings Groups & access', exact: true })).toBeVisible();
   await page.getByLabel('Group name').fill('Database readers');
   await page.getByRole('button', { name: 'Create group', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Database readers', exact: true })).toBeVisible();
@@ -294,4 +294,12 @@ test('revocation discards cached results and rejects late cloud responses; token
     return { statement: database.tabs[0].statement, selected: database.selectedConnId };
   });
   expect(identity).toEqual({ statement: '', selected: null });
+});
+
+test('failed access reads never advertise zero groups or zero roles', async ({ page }) => {
+  await page.route('**/api/v1/access/groups', r => r.fulfill({ status: 503, json: { message: 'Offline' } }));
+  await page.goto('/#/settings/access-groups');
+  await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Groups', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Role presets', exact: true })).toBeVisible();
 });

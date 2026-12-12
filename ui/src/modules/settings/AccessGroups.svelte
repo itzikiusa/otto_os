@@ -267,10 +267,10 @@
       {#if auth.isRoot}
         <div class="segmented" role="group" aria-label="Show">
           <button class:active={tab === 'groups'} aria-pressed={tab === 'groups'} onclick={() => { tab = 'groups'; error = ''; }}>
-            Groups <span class="count">{groups.length}</span>
+            Groups{#if !loading && !loadError} <span class="count">{groups.length}</span>{/if}
           </button>
           <button class:active={tab === 'presets'} aria-pressed={tab === 'presets'} onclick={() => { tab = 'presets'; error = ''; }}>
-            Role presets <span class="count">{roles.length}</span>
+            Role presets{#if !loading && !loadError} <span class="count">{roles.length}</span>{/if}
           </button>
         </div>
       {/if}

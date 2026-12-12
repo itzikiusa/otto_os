@@ -1,5 +1,6 @@
 <script lang="ts">
   import { announce } from '../../lib/announce.svelte';
+  import { plural } from '../../lib/plural';
   // Inline S3 object preview body: text (pretty JSON tree, CSV/TSV table with
   // a raw toggle, plain text/logs), images and PDFs. Images/PDFs stream the
   // object through the size-capped `download?inline=true` route into a Blob
@@ -71,13 +72,14 @@
     }
   });
   let csvRaw = $state(false);
+  const CSV_ROWS = 200;
   const csv = $derived.by<string[][]>(() => {
     if (kind !== 'csv' || !data?.text) return [];
     const sep = obj.key.toLowerCase().endsWith('.tsv') ? '\t' : ',';
     return data.text
       .split(/\r?\n/)
       .filter((l) => l.length)
-      .slice(0, 200)
+      .slice(0, CSV_ROWS + 2) // Header, displayed rows and one more to detect clipping.
       .map((l) => splitCsvLine(l, sep));
   });
 
@@ -190,7 +192,9 @@
 {:else if kind === 'csv' && csv.length}
   <div class="pv-tools">
     <button class="btn small" onclick={() => (csvRaw = !csvRaw)}>{csvRaw ? 'Table' : 'Raw'}</button>
-    <span class="pv-dim">{csv.length >= 200 ? 'First 200 rows' : `${csv.length} rows`}</span>
+    {#if !csvRaw}
+      <span class="pv-dim">{csv.length > CSV_ROWS + 1 ? `First ${CSV_ROWS} rows` : plural(csv.length - 1, 'row')}</span>
+    {/if}
     <span class="pv-grow"></span>
     <button type="button" class="btn small" onclick={() => data?.text && void copyWithToast(data.text, 'preview content')}><Icon name="copy" size={12} /> Copy</button>
   </div>
@@ -201,7 +205,7 @@
       <table class="pv-csv">
         <thead><tr>{#each csv[0] as h, i (i)}<th>{h}</th>{/each}</tr></thead>
         <tbody>
-          {#each csv.slice(1) as row, ri (ri)}
+          {#each csv.slice(1, CSV_ROWS + 1) as row, ri (ri)}
             <tr>{#each row as c, ci (ci)}<td>{c}</td>{/each}</tr>
           {/each}
         </tbody>

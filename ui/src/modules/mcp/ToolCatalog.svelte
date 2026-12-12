@@ -232,7 +232,7 @@
       <label class="ask-toggle" title="This rule applies in all workspaces. Other rules remain in effect.">
         <input type="checkbox" data-testid="mcp-auto-{detail.name}" checked={!!own} disabled={off || !approvalsOn}
           onchange={(event) => void setRule('tool', detail.name, own, event.currentTarget.checked, bot ? `${detail.name} as the bot` : detail.name, !!detail.irreversible, event.currentTarget)} />
-        <span>{bot ? 'Auto-approve bot calls everywhere' : 'Auto-approve everywhere'}</span>
+        <span>{bot ? 'Auto-approve bot calls in all workspaces' : 'Auto-approve eligible calls in all workspaces'}</span>
       </label>
       {#each otherRules(detail) as rule (rule.id)}<p class="noask small" title={rule.name}>Auto-approved {ruleBadge(rule)}</p>{/each}
     {/if}

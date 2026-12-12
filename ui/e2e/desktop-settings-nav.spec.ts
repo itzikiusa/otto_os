@@ -105,3 +105,11 @@ test('an unknown section shows an empty state with a way back', async ({ page })
   await expect.poll(() => page.evaluate(() => location.hash)).toBe('#/settings/appearance');
   await expect(title(page)).toHaveText('Appearance');
 });
+
+test('a browser Updates link explains where to go without blaming account permissions', async ({ page }) => {
+  await boot(page, 'settings/updates');
+  const message = page.getByTestId('page-empty');
+  await expect(message).toContainText('Updates are available in the Mac app');
+  await expect(message).not.toContainText('don’t have access');
+  await expect(message.getByRole('button', { name: 'Open Appearance' })).toBeVisible();
+});

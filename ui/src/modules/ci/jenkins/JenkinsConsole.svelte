@@ -1,6 +1,5 @@
 <script lang="ts">
-  // The Jenkins console (design jenkins-devops.md §3, layer 4; CiPage owns the controller and its switcher): virtualized job tree, queue/agents strip & popover,
-  // build page; Waiting / Pinned / Recent groups; kept state per connection and window (jenkinsViewState.ts) and page memory (jenkinsPageMemory.ts); landing rule; Find builds.
+  // Jenkins console. CiPage owns selection and recovery across providers.
   import { untrack, type Snippet } from 'svelte';
   import { on } from 'svelte/events';
   import { registry } from '../../../lib/commands.svelte';
@@ -55,10 +54,11 @@
     onselect: (id: string) => void;
     onmanage: () => void;
     switcher?: Snippet;
+    connectionNotice?: Snippet;
     /** Every CI connection to switch to (CiPage): the phone's ⋯ "Connection" submenu. */
     switchItems?: () => MenuItem[];
   }
-  let { connections: controllers, selected: ctrlId, onselect, onmanage, switcher, switchItems }: Props = $props();
+  let { connections: controllers, selected: ctrlId, onselect, onmanage, switcher, switchItems, connectionNotice }: Props = $props();
 
   const hidden = () => document.visibilityState === 'hidden';
   const ctrl = $derived(controllers.find((c) => c.id === ctrlId) ?? controllers[0]);
@@ -618,7 +618,7 @@
     {/snippet}
     {#snippet actions()}{#if !viewport.isPhone}{@render primaryAction()}{/if}{/snippet}
   </PageHeader>
-
+  {@render connectionNotice?.()}
   <PageBody fill padded={false}>
     {#if treeStore.loading || (treeStore.error && treeStore.tree.length === 0)}
       <LoadState variant="page" empty what="the jobs on {ctrl.name}" loading={treeStore.loading} error={treeStore.error} onretry={() => void loadTree(true)} />

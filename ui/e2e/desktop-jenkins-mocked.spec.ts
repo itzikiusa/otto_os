@@ -511,3 +511,50 @@ test('a parameter kind Otto cannot fill is shown, not sent; Cancel on the confir
   const sent = w.posts.find((x) => x.path === '/jenkins/controllers/c1/build');
   expect(sent?.body).toEqual({ job: 'team/legacy', parameters: { GREETING: 'hello there' }, confirm_name: 'team/legacy' });
 });
+
+test('one unavailable CI provider leaves the current controller and build usable through retry', async ({ page }) => {
+  const w = await standIn(page);
+  let offline = true;
+  await page.route('**/api/v1/argocd/connections', route => offline
+    ? route.fulfill({ status: 503, json: { code: 'upstream', message: 'Argo service offline' } })
+    : route.fulfill({ json: [{ id: 'argo-1', name: 'Recovered cluster', environment: 'dev' }] }));
+  await page.route('**/api/v1/gha/connections', route => route.fulfill({ json: [] }));
+  await openPage(page, 'ci');
+  const issue = page.getByTestId('load-error');
+  await expect(issue).toContainText('Argo CD');
+  await expect(issue).toContainText('Argo service offline');
+  await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '7');
+  await page.getByTestId('jk-controller').click();
+  await page.getByRole('menuitemcheckbox', { name: /ci-prod/ }).click();
+  await expect(page.getByTestId('jk-controller')).toContainText('ci-prod');
+  await page.getByTestId('jk-job-team/legacy').click();
+  await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '2');
+  await shot(page, 'ci-partial');
+  offline = false;
+  await issue.getByRole('button', { name: 'Retry' }).click();
+  await expect(issue).toHaveCount(0);
+  await expect(page.getByTestId('jk-controller')).toContainText('ci-prod');
+  await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '2');
+  await page.getByTestId('jk-controller').click();
+  await expect(page.getByRole('menuitemcheckbox', { name: /Recovered cluster/ })).toBeVisible();
+  expect(w.posts).toEqual([]);
+});
+
+test('unavailable CI lists never look empty and retry restores the remembered connection', async ({ page }) => {
+  await standIn(page);
+  await page.addInitScript(() => localStorage.setItem('otto.lastSelection.ci.connection', 'c2'));
+  let failed = true;
+  await page.route(/\/api\/v1\/(jenkins\/controllers|argocd\/connections|gha\/connections)$/, route => {
+    if (failed) return route.fulfill({ status: 503, json: { message: 'Connection list unavailable' } });
+    return route.fulfill({ json: route.request().url().endsWith('/controllers') ? CONTROLLERS : [] });
+  });
+  await openPage(page, 'ci');
+  const issue = page.getByTestId('load-error');
+  for (const provider of ['Jenkins', 'Argo CD', 'GitHub Actions']) await expect(issue).toContainText(provider);
+  await expect(page.getByText('No CI connection yet')).toHaveCount(0);
+  failed = false;
+  await issue.getByRole('button', { name: 'Retry' }).click();
+  await expect(page.getByTestId('jk-controller')).toContainText('ci-prod');
+  await expect(page.getByTestId('jk-build')).toHaveAttribute('data-number', '7');
+  await expect(issue).toHaveCount(0);
+});
