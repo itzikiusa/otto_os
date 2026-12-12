@@ -1,5 +1,6 @@
-//! Safe, non-executing discovery of a Claude-family custom provider's effective
-//! `CLAUDE_CONFIG_DIR` (e.g. `~/.claude-work` for `claudework` -> `claude-work`).
+//! Safe, non-executing discovery of custom `CLAUDE_CONFIG_DIR` and `CODEX_HOME`.
+//! Both use the same environment and static script parsing, with an additional
+//! conventional directory fallback for Claude only.
 //!
 //! Resolution precedence:
 //!   1. Explicit `CLAUDE_CONFIG_DIR` in the provider's `env`, or a leading
@@ -155,16 +156,55 @@ pub fn resolve_claude_config_dir_with<'a, I>(
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    // 1a. Explicit `env.get("CLAUDE_CONFIG_DIR")`.
+    resolve_home_with(
+        "CLAUDE_CONFIG_DIR",
+        Some(slug),
+        cmd,
+        args,
+        env,
+        home,
+        (path_dirs, rc_files),
+    )
+}
+
+/// Resolve an explicit Codex home from the same environment, wrapper and
+/// shell-alias forms as Claude. Codex has no slug-derived directory fallback.
+pub fn resolve_codex_home<'a>(
+    cmd: &str,
+    args: &[String],
+    env: impl IntoIterator<Item = (&'a str, &'a str)>,
+    home: &Path,
+) -> Option<PathBuf> {
+    resolve_home_with(
+        "CODEX_HOME",
+        None,
+        cmd,
+        args,
+        env,
+        home,
+        (&default_search_path_dirs(home), &default_rc_files(home)),
+    )
+}
+
+fn resolve_home_with<'a>(
+    key: &str,
+    claude_slug: Option<&str>,
+    cmd: &str,
+    args: &[String],
+    env: impl IntoIterator<Item = (&'a str, &'a str)>,
+    home: &Path,
+    (path_dirs, rc_files): (&[PathBuf], &[PathBuf]),
+) -> Option<PathBuf> {
+    // 1a. An explicit provider environment value wins.
     for (k, v) in env {
-        if k == "CLAUDE_CONFIG_DIR" {
+        if k == key {
             if let Some(dir) = expand_home_path(v, home) {
                 return Some(dir);
             }
         }
     }
 
-    // 1b. Leading `CLAUDE_CONFIG_DIR=…` in `cmd` or `args` (allowing `env …`).
+    // 1b. Leading home assignment in `cmd` or `args` (allowing `env …`).
     let cmd_tokens = split_command_tokens(cmd);
     let mut program: Option<String> = None;
     for tok in cmd_tokens.iter().chain(args.iter()) {
@@ -173,7 +213,7 @@ where
         }
         if program.is_none() {
             if let Some((k, v)) = parse_env_assignment(tok) {
-                if k == "CLAUDE_CONFIG_DIR" {
+                if k == key {
                     if let Some(dir) = expand_home_path(v, home) {
                         return Some(dir);
                     }
@@ -201,7 +241,7 @@ where
     {
         if let Some(exec_path) = locate_program_file(&expanded_prog, cmd.trim(), home, path_dirs) {
             if let Some(script) = read_small_utf8_script(&exec_path) {
-                if let Some(dir) = extract_claude_config_dir_from_script(&script, home) {
+                if let Some(dir) = home_from_script(&script, home, key) {
                     return Some(dir);
                 }
             }
@@ -211,9 +251,7 @@ where
         if !expanded_prog.contains('/') {
             for rc in rc_files {
                 if let Some(text) = read_capped_utf8(rc, MAX_RC_BYTES) {
-                    if let Some(dir) =
-                        extract_claude_config_dir_from_rc(&text, &expanded_prog, home)
-                    {
+                    if let Some(dir) = home_from_rc(&text, &expanded_prog, home, key) {
                         return Some(dir);
                     }
                 }
@@ -222,7 +260,7 @@ where
     }
 
     // 3. Conventional `<home>/.claude-<suffix>` fallback when it exists on disk.
-    infer_conventional_claude_dir(slug, &expanded_prog, home)
+    infer_conventional_claude_dir(claude_slug?, &expanded_prog, home)
 }
 
 fn default_search_path_dirs(home: &Path) -> Vec<PathBuf> {
@@ -339,19 +377,23 @@ fn strip_matching_quotes(s: &str) -> &str {
 /// - `CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude-work}"`
 /// - `: "${CLAUDE_CONFIG_DIR:=$HOME/.claude-work}"`
 pub fn extract_claude_config_dir_from_script(script: &str, home: &Path) -> Option<PathBuf> {
+    home_from_script(script, home, "CLAUDE_CONFIG_DIR")
+}
+
+fn home_from_script(script: &str, home: &Path, key: &str) -> Option<PathBuf> {
     for raw_line in script.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(dir) = extract_claude_config_dir_from_statement(line, home) {
+        if let Some(dir) = home_from_statement(line, home, key) {
             return Some(dir);
         }
     }
     None
 }
 
-fn extract_claude_config_dir_from_statement(stmt: &str, home: &Path) -> Option<PathBuf> {
+fn home_from_statement(stmt: &str, home: &Path, key: &str) -> Option<PathBuf> {
     for seg in stmt.split([';', '&', '|']) {
         let seg = seg.trim();
         if seg.is_empty() || seg.starts_with('#') {
@@ -362,19 +404,15 @@ fn extract_claude_config_dir_from_statement(stmt: &str, home: &Path) -> Option<P
                 continue;
             }
             if let Some((k, v)) = parse_env_assignment(&tok) {
-                if k == "CLAUDE_CONFIG_DIR" {
-                    if let Some(dir) = clean_config_value(v, home) {
+                if k == key {
+                    if let Some(dir) = clean_config_value(v, home, key) {
                         return Some(dir);
                     }
                 }
                 continue;
             }
-            if let Some(inner) = tok
-                .strip_prefix("${CLAUDE_CONFIG_DIR:-")
-                .or_else(|| tok.strip_prefix("${CLAUDE_CONFIG_DIR:="))
-                .and_then(|s| s.strip_suffix('}'))
-            {
-                if let Some(dir) = clean_config_value(inner, home) {
+            if let Some(inner) = default_value(&tok, key) {
+                if let Some(dir) = clean_config_value(inner, home, key) {
                     return Some(dir);
                 }
             }
@@ -384,13 +422,17 @@ fn extract_claude_config_dir_from_statement(stmt: &str, home: &Path) -> Option<P
     None
 }
 
-fn clean_config_value(raw: &str, home: &Path) -> Option<PathBuf> {
+fn default_value<'a>(token: &'a str, key: &str) -> Option<&'a str> {
+    let rest = token
+        .strip_prefix("${")?
+        .strip_prefix(key)?
+        .strip_suffix('}')?;
+    rest.strip_prefix(":-").or_else(|| rest.strip_prefix(":="))
+}
+
+fn clean_config_value(raw: &str, home: &Path, key: &str) -> Option<PathBuf> {
     let trimmed = strip_matching_quotes(raw.trim()).trim();
-    if let Some(inner) = trimmed
-        .strip_prefix("${CLAUDE_CONFIG_DIR:-")
-        .or_else(|| trimmed.strip_prefix("${CLAUDE_CONFIG_DIR:="))
-        .and_then(|s| s.strip_suffix('}'))
-    {
+    if let Some(inner) = default_value(trimmed, key) {
         return expand_home_path(inner, home);
     }
     // Reject unexpanded dynamic parameter expressions like `$1` or `$(...)`.
@@ -411,6 +453,10 @@ pub fn extract_claude_config_dir_from_rc(
     program: &str,
     home: &Path,
 ) -> Option<PathBuf> {
+    home_from_rc(rc_content, program, home, "CLAUDE_CONFIG_DIR")
+}
+
+fn home_from_rc(rc_content: &str, program: &str, home: &Path, key: &str) -> Option<PathBuf> {
     if program.is_empty() {
         return None;
     }
@@ -424,7 +470,7 @@ pub fn extract_claude_config_dir_from_rc(
         }
 
         if in_target_fn {
-            if let Some(dir) = extract_claude_config_dir_from_statement(line, home) {
+            if let Some(dir) = home_from_statement(line, home, key) {
                 return Some(dir);
             }
             brace_depth += count_braces(line);
@@ -443,7 +489,7 @@ pub fn extract_claude_config_dir_from_rc(
             ] {
                 if let Some(rhs) = rest.strip_prefix(&prefix) {
                     let body = strip_matching_quotes(rhs.trim());
-                    if let Some(dir) = extract_claude_config_dir_from_statement(body, home) {
+                    if let Some(dir) = home_from_statement(body, home, key) {
                         return Some(dir);
                     }
                 }
@@ -472,7 +518,7 @@ pub fn extract_claude_config_dir_from_rc(
                 .trim_start()
                 .trim_start_matches('{')
                 .trim_end_matches('}');
-            if let Some(dir) = extract_claude_config_dir_from_statement(body, home) {
+            if let Some(dir) = home_from_statement(body, home, key) {
                 return Some(dir);
             }
             brace_depth = count_braces(line);

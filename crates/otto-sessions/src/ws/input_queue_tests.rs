@@ -205,7 +205,7 @@ async fn a_full_input_budget_still_reads_acks_so_output_keeps_flowing() {
                 msg = rx.recv(), if deferred.reading() => {
                     let Some(text) = msg else { break };
                     match serde_json::from_str::<ClientFrame>(&text).unwrap() {
-                        ClientFrame::Input { data, user } => {
+                        ClientFrame::Input { data, user, .. } => {
                             let bytes = B64.decode(data.as_bytes()).unwrap();
                             deferred.push(&q, bytes, user, None);
                         }

@@ -120,6 +120,19 @@ pub enum DriverEvent {
         native_thread_id: Option<String>,
         model: Option<String>,
     },
+    /// The provider changed its advertised controls after the handshake.
+    CapabilitiesChanged,
+    /// The agent acknowledged an effort RPC, possibly after the turn ended.
+    EffortApplied {
+        turn_id: String,
+        level: String,
+        latest: bool,
+    },
+    /// Update the exact user message, even if replies arrive out of order.
+    Interjection {
+        item_id: String,
+        status: TurnItemStatus,
+    },
     /// Upsert a timeline item. `ordinal` and a missing `turn_id` are filled
     /// in by the runtime.
     TurnItem(TurnItem),
@@ -234,6 +247,8 @@ pub enum DriverEvent {
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct DriverStep {
+    /// The user item whose delivery requires a separate provider reply.
+    pub pending_steer_id: Option<String>,
     pub events: Vec<DriverEvent>,
     /// Complete JSON documents, one per stdin line.
     pub writes: Vec<String>,
@@ -599,6 +614,11 @@ pub(crate) fn restore_keeping_program<T: serde::de::DeserializeOwned>(
 
 /// One provider's protocol translator.
 pub trait StructuredDriver: Send + 'static {
+    /// This driver reports the effective effort only after an RPC reply.
+    fn confirms_effort(&self) -> bool {
+        false
+    }
+
     fn provider(&self) -> RuntimeProvider;
 
     fn launch(&self, ctx: &LaunchContext) -> LaunchSpec;

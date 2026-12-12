@@ -421,6 +421,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tts_preview_does_not_create_a_clip() {
+        let (ctx, ws, _dir, _root, _secrets) = setup_test(true).await;
+        let app = app(&ctx);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/product/tts/preview")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"workspace_id":ws,"voice_id":"Samantha","text":"Voice check","speed":1.2})
+                    .to_string(),
+            ))
+            .unwrap();
+        let resp = with_request_credential(
+            RequestCredential {
+                agent: false,
+                root_withheld: false,
+            },
+            app.clone().oneshot(req),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert_eq!(resp.headers()["content-type"], "audio/wav");
+        assert!(!resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+        let (status, clips) = call_json(
+            &app,
+            Method::GET,
+            &format!("/product/tts/clips?workspace_id={ws}"),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(clips, json!([]));
+    }
+
+    #[tokio::test]
     async fn hunyuan_and_trellis2_payload_builders_honor_real_parameters() {
         let now = Utc::now();
         let hunyuan = Media3dProviderRecord {

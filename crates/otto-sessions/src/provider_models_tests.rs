@@ -451,12 +451,19 @@ async fn account_codex_models_use_only_this_profiles_advertised_efforts() {
         std::fs::write(dir.path().join("models_cache.json"), rows.to_string()).unwrap();
     }
     for (dir, level) in [(&work, "persistent"), (&personal, "max")] {
-        let models = account_codex_models(dir.path().to_owned()).await;
+        let (models, modified) = account_codex_models(dir.path().to_owned()).await;
+        assert_eq!(
+            modified.unwrap(),
+            std::fs::metadata(dir.path().join("models_cache.json"))
+                .unwrap()
+                .modified()
+                .unwrap()
+        );
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "astra");
         assert_eq!(models[0].supported_efforts, [level]);
     }
-    assert!(account_codex_models(work.path().join("missing"))
-        .await
-        .is_empty());
+    let (missing, modified) = account_codex_models(work.path().join("missing")).await;
+    assert!(missing.is_empty());
+    assert_eq!(modified, None);
 }

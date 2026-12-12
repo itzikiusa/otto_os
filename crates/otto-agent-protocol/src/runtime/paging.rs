@@ -111,7 +111,7 @@ pub(super) fn estimate_item_lines(item: &TurnItem, compact: bool) -> usize {
     }
 }
 
-/// Owned entities captured under the session lock, then compacted, sorted, and
+/// Only response fields captured under the session lock, then sorted and
 /// shaped into a [`RuntimeSnapshot`] AFTER the lock is released (Codex #50).
 pub(super) struct RawSnapshotCapture {
     provider_session: Option<ProviderSession>,
@@ -126,7 +126,6 @@ pub(super) struct RawSnapshotCapture {
     has_older: bool,
     oldest_turn_ordinal: Option<u32>,
     older_turns: u32,
-    compact: bool,
 }
 
 impl RawSnapshotCapture {
@@ -144,19 +143,11 @@ impl RawSnapshotCapture {
             has_older: false,
             oldest_turn_ordinal: None,
             older_turns: 0,
-            compact: false,
         }
     }
 
     pub(super) fn into_snapshot(self) -> RuntimeSnapshot {
-        let mut turn_items = if self.compact {
-            self.items
-                .into_iter()
-                .map(compact_owned_item)
-                .collect::<Vec<_>>()
-        } else {
-            self.items
-        };
+        let mut turn_items = self.items;
         turn_items.sort_by_key(|i| i.ordinal);
 
         let mut runtime_requests = self.runtime_requests;
@@ -182,39 +173,11 @@ impl RawSnapshotCapture {
     }
 }
 
-/// Compact an already-owned `TurnItem` off-lock, avoiding a second clone of
-/// large settled `FileChange` diffs or `CommandExecution` outputs.
-fn compact_owned_item(mut item: TurnItem) -> TurnItem {
-    if item.status.is_open() || item.is_streaming() {
-        return item;
-    }
-    match &mut item.kind {
-        TurnItemKind::FileChange {
-            diff_str,
-            old_str,
-            new_str,
-            ..
-        } => {
-            if diff_str.is_some() || old_str.is_some() || new_str.is_some() {
-                *diff_str = None;
-                *old_str = None;
-                *new_str = None;
-                item.detail_omitted = true;
-            }
-            item
-        }
-        TurnItemKind::CommandExecution { input, output, .. } if input.len() <= 240 => {
-            if output.is_some() {
-                *output = None;
-                item.detail_omitted = true;
-            }
-            item
-        }
-        TurnItemKind::CommandExecution { .. }
-        | TurnItemKind::DynamicTool { .. }
-        | TurnItemKind::Reasoning { .. }
-        | TurnItemKind::Subagent { .. } => item.compact_for_snapshot(),
-        _ => item,
+fn capture_item(item: &TurnItem, compact: bool) -> TurnItem {
+    if compact {
+        item.compact_for_snapshot()
+    } else {
+        item.clone()
     }
 }
 
@@ -278,7 +241,11 @@ impl Projection {
             .iter()
             .filter_map(|e| self.turns.get(&e.id).cloned())
             .collect();
-        let items: Vec<TurnItem> = self.items.values().cloned().collect();
+        let items: Vec<TurnItem> = self
+            .items
+            .values()
+            .map(|i| capture_item(i, compact))
+            .collect();
         let runtime_requests: Vec<RuntimeRequest> = self.requests.values().cloned().collect();
         let plans: Vec<PlanArtifact> = self.plans.values().cloned().collect();
         RawSnapshotCapture {
@@ -294,7 +261,6 @@ impl Projection {
             has_older: false,
             oldest_turn_ordinal: None,
             older_turns: 0,
-            compact,
         }
     }
 
@@ -423,7 +389,8 @@ impl Projection {
 
         let items: Vec<TurnItem> = kept_item_ids
             .iter()
-            .filter_map(|id| self.items.get(*id).cloned())
+            .filter_map(|id| self.items.get(*id))
+            .map(|i| capture_item(i, compact))
             .collect();
 
         let runtime_requests: Vec<RuntimeRequest> = self
@@ -463,7 +430,6 @@ impl Projection {
             has_older: true,
             oldest_turn_ordinal,
             older_turns: split as u32,
-            compact,
         }
     }
 
@@ -582,7 +548,8 @@ impl Projection {
 
         let items: Vec<TurnItem> = kept_item_ids
             .iter()
-            .filter_map(|id| self.items.get(*id).cloned())
+            .filter_map(|id| self.items.get(*id))
+            .map(|i| capture_item(i, compact))
             .collect();
 
         let runtime_requests: Vec<RuntimeRequest> = self
@@ -621,7 +588,6 @@ impl Projection {
             has_older: split > 0,
             oldest_turn_ordinal,
             older_turns: split as u32,
-            compact,
         }
     }
 }
@@ -988,6 +954,101 @@ mod tests {
         merged_items.extend(page2.turn_items);
         merged_items.extend(tail.turn_items);
         assert_eq!(merged_items, full.turn_items);
+    }
+
+    /// Measure the capture critical section separately from sorting and
+    /// serialization. Each streaming append races one read on the same mutex.
+    #[test]
+    fn compact_capture_never_copies_discarded_images_under_the_lock() {
+        use otto_core::agent_runtime::ToolOutputImage;
+        use std::sync::{Barrier, Mutex};
+        use std::time::Instant;
+        for size in [0, 1_048_576] {
+            let mut p = seed_projection(21);
+            for n in 1..=20 {
+                let mut tool = p.items[&format!("a-{n}")].clone();
+                tool.kind = TurnItemKind::DynamicTool {
+                    tool_name: "read_image".into(),
+                    input: serde_json::json!({"path":"preview.png"}),
+                    output: Some("rendered".into()),
+                    images: vec![ToolOutputImage {
+                        mime: "image/png".into(),
+                        data_base64: "A".repeat(size),
+                    }],
+                    image_files: vec!["preview.png".into()],
+                };
+                p.upsert_item_entry(tool);
+            }
+            let mut streaming = p.items["a-21"].clone();
+            streaming.kind = TurnItemKind::AssistantMessage {
+                message_id: "live".into(),
+                text: String::new(),
+                streaming: true,
+            };
+            streaming.status = TurnItemStatus::Running;
+            p.upsert_item_entry(streaming);
+            let lock = Mutex::new(p);
+            let gate = Barrier::new(2);
+            let mut holds = Vec::new();
+            let mut delays = Vec::new();
+            for _ in 0..40 {
+                let raw = std::thread::scope(|threads| {
+                    let p = lock.lock().unwrap();
+                    threads.spawn(|| {
+                        gate.wait();
+                        let start = Instant::now();
+                        assert!(lock.lock().unwrap().append_streaming_text(
+                            "a-21",
+                            "x",
+                            Utc::now()
+                        ));
+                        delays.push(start.elapsed());
+                    });
+                    gate.wait();
+                    let start = Instant::now();
+                    let raw = p.capture_tail_with_lines(21, true, None);
+                    drop(p);
+                    holds.push(start.elapsed());
+                    raw
+                });
+                let tools: Vec<_> = raw
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i.kind, TurnItemKind::DynamicTool { .. }))
+                    .collect();
+                assert_eq!(tools.len(), 20);
+                for item in tools {
+                    assert!(item.detail_omitted);
+                    assert!(
+                        matches!(&item.kind, TurnItemKind::DynamicTool { input, output: None, images, image_files, .. }
+                            if input.is_null() && images.is_empty() && image_files == &["preview.png"])
+                    );
+                }
+            }
+            holds.sort();
+            delays.sort();
+            eprintln!("20 tools, image bytes {}, captured image bytes 0, capture p95 {:?}, append p95 {:?}", size * 20, holds[37], delays[37]);
+            let p = lock.into_inner().unwrap();
+            let full = p.capture_full(false).into_snapshot();
+            assert!(
+                matches!(&full.turn_items.iter().find(|i| i.id == "a-1").unwrap().kind,
+                TurnItemKind::DynamicTool { images, output: Some(out), .. } if images[0].data_base64.len() == size && out == "rendered")
+            );
+            let older = p
+                .capture_before_with_lines(21, 20, true, None)
+                .into_snapshot();
+            assert_eq!(
+                older.turn_items.iter().filter(|i| i.detail_omitted).count(),
+                20
+            );
+            assert_eq!(
+                p.capture_full(true).into_snapshot().turn_items,
+                full.turn_items
+                    .iter()
+                    .map(TurnItem::compact_for_snapshot)
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

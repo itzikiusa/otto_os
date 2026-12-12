@@ -159,8 +159,17 @@ async fn models(
     Path(id): Path<Id>,
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<Vec<otto_core::api::ProviderModelOption>>> {
-    Ok(Json(ctx.manager.codex_account_models(&user.id, &id).await?))
+) -> ApiResult<impl axum::response::IntoResponse> {
+    let (models, modified) = ctx.manager.codex_account_catalog(&user.id, &id).await?;
+    use axum::http::header::{CACHE_CONTROL, LAST_MODIFIED};
+    let date = modified.map(|at| {
+        let date = chrono::DateTime::<chrono::Utc>::from(at);
+        [(
+            LAST_MODIFIED,
+            date.format("%a, %d %b %Y %T GMT").to_string(),
+        )]
+    });
+    Ok(([(CACHE_CONTROL, "private, no-store")], date, Json(models)))
 }
 
 async fn status(

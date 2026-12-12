@@ -234,6 +234,7 @@ export interface ApiTokenInfo {
 }
 
 /** GET /auth/provider-accounts/{id}/models — the named Codex login only. */
+/** Private, no-store. Optional Last-Modified dates this profile’s model cache. */
 export type ProviderAccountModels = ProviderModelOption[];
 
 export interface ProviderAccount {

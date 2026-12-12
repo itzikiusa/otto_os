@@ -95,6 +95,7 @@ fn agy_sideband_ignores_pre_idle_stream_retry_and_deduplicates_burst() {
             "source": "MODEL",
             "created_at": post_idle,
             "thinking": "Checking health",
+            "token_counts": {"input_tokens":10,"cached_read_tokens":7,"ram_cache_read_tokens":3,"output_tokens":2,"thinking_tokens":1},
             "tool_calls": [{
                 "id": "call_1",
                 "name": "default_api:run_command",
@@ -145,6 +146,9 @@ fn agy_sideband_ignores_pre_idle_stream_retry_and_deduplicates_burst() {
             if matches!(&i.kind, TurnItemKind::AssistantMessage { text, streaming: false, .. }
                 if text == "All tests passed!")
     )));
+    assert!(step.events.iter().any(|e| matches!(e, DriverEvent::Usage(u)
+        if u.input_tokens == 160 && u.cached_input_tokens == Some(50)
+            && u.output_tokens == 27 && u.reasoning_tokens == Some(11))));
     assert!(d.needs_idle_turn_settle());
     let settled = d.on_idle_settle();
     assert!(settled.events.iter().any(|e| matches!(
@@ -255,12 +259,18 @@ fn grok_raw_updates_and_sideband_updates_jsonl_settle_and_deduplicate() {
         &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
             "sessionUpdate":"turn_completed",
             "stop_reason":"end_turn",
-            "usage":{"inputTokens":50,"outputTokens":12,"cachedReadTokens":20,"reasoningTokens":4}
+            "usage":{"inputTokens":50,"outputTokens":12,"cachedReadTokens":20,"reasoningTokens":4,
+                "modelUsage":{
+                    "a":{"inputTokens":40,"outputTokens":10,"cachedReadTokens":20,"cacheCreationTokens":8,"costUsdTicks":5000000000_u64},
+                    "b":{"inputTokens":10,"outputTokens":2,"reasoningTokens":4}
+                }}
         }}})
         .to_string(),
     );
     assert!(tc_done.events.iter().any(
-        |e| matches!(e, DriverEvent::Usage(u) if u.input_tokens == 50 && u.output_tokens == 12)
+        |e| matches!(e, DriverEvent::Usage(u) if u.input_tokens == 50 && u.output_tokens == 12
+            && u.cached_input_tokens == Some(20) && u.cache_write_tokens == Some(8)
+            && u.reasoning_tokens == Some(4) && u.cost_usd == Some(0.5))
     ));
     assert!(!tc_done
         .events
@@ -359,7 +369,8 @@ fn gemini_sideband_diffs_session_json_snapshots_and_deduplicates_burst() {
                     "args": {"command": "git status"},
                     "status": "running"
                 }],
-                "content": ""
+                "content": "",
+                "tokens": {}
             }
         ]
     });
@@ -395,8 +406,9 @@ fn gemini_sideband_diffs_session_json_snapshots_and_deduplicates_burst() {
                     "resultDisplay": "On branch feat/ide"
                 }],
                 "content": "Workspace is clean.",
-                "tokens": {"input": 80, "output": 15, "cached": 10, "thoughts": 5}
-            }
+                "tokens": {"input": 80, "output": 15, "cached": 10, "thoughts": 5, "total": 100}
+            },
+            {"id":"m2","type":"gemini","timestamp":post_ts,"tokens":{"input":4,"output":2,"cached":3,"total":9}}
         ]
     });
     let s2 = d.on_sideband(SidebandPayload::GeminiJson {
@@ -409,6 +421,9 @@ fn gemini_sideband_diffs_session_json_snapshots_and_deduplicates_burst() {
         DriverEvent::TurnItem(i)
             if matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "Workspace is clean.")
     )));
+    assert!(s2.events.iter().any(|e| matches!(e, DriverEvent::Usage(u)
+        if u.input_tokens == 87 && u.cached_input_tokens == Some(13)
+            && u.output_tokens == 17 && u.reasoning_tokens == Some(5))));
     assert!(d.needs_idle_turn_settle());
     let _ = d.on_idle_settle();
 
@@ -469,8 +484,18 @@ fn opencode_sideband_diffs_in_place_part_updates_and_deduplicates_burst() {
     assert!(!d.needs_idle_turn_settle());
 
     // In-place SQLite UPDATE on `prt_2` (`completed`) + streaming `prt_3` text + `step-finish`.
+    let tool_step = json!({
+        "id": "prt_tool_step", "message_id":"msg_auto", "time_created":ts, "time_updated":ts,
+        "data":{"type":"step-finish","reason":"tool-calls","tokens":{"input":5,"output":4,"cache":{"write":8}}}
+    });
     let batch2 = format!(
-        "{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n",
+        tool_step,
+        tool_step,
+        json!({
+            "id":"prt_child", "message_id":"msg_child","session_id":"ses_child","time_created":ts,"time_updated":ts,
+            "data":{"type":"step-finish","reason":"stop","tokens":{"input":99,"output":99}}
+        }),
         json!({
             "id": "prt_2",
             "message_id": "msg_auto",
@@ -523,6 +548,9 @@ fn opencode_sideband_diffs_in_place_part_updates_and_deduplicates_burst() {
             ..
         }
     )));
+    assert!(s2.events.iter().any(|e| matches!(e, DriverEvent::Usage(u)
+        if u.input_tokens == 183 && u.cached_input_tokens == Some(50)
+            && u.cache_write_tokens == Some(8) && u.output_tokens == 34)));
     assert!(!d.needs_idle_turn_settle());
 
     // Next prompt suppresses replayed OpenCode burst.

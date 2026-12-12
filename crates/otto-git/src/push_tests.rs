@@ -413,3 +413,73 @@ async fn branch_and_tag_pushes_follow_the_push_remote() {
         .expect("tag to origin");
     assert_eq!(refs("origin.git"), "refs/tags/v1");
 }
+
+/// A different session can commit, switch branches or retarget the upstream
+/// while the preflight dialog is open. The network leg must not follow it.
+#[tokio::test]
+async fn reviewed_push_refuses_checkout_commit_and_upstream_changes() {
+    let (dir, local) = fixture();
+    let work = dir.path();
+    let bare = work.join("destination.git");
+    git(work, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+    git(
+        work,
+        &["remote", "set-url", "upstream", bare.to_str().unwrap()],
+    );
+    git(
+        work,
+        &[
+            "push",
+            "-q",
+            "upstream",
+            "HEAD:refs/heads/review",
+            "HEAD:refs/heads/other",
+        ],
+    );
+    let base = git(work, &["rev-parse", "HEAD"]);
+    git(work, &["commit", "--allow-empty", "-qm", "outgoing"]);
+    let target = local.push_target().await.unwrap();
+    let scan = local
+        .push_preflight(&crate::preflight::PushPreflightReq {
+            expected_target: Some(target.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(scan.commits_ahead, 1); // the source branch is main, destination is review
+    git(work, &["checkout", "-qb", "other"]);
+    assert!(matches!(
+        local.push_reviewed(None, &target).await,
+        Err(Error::Conflict(_))
+    ));
+    git(work, &["checkout", "-q", "main"]);
+    git(work, &["config", "branch.main.merge", "refs/heads/other"]);
+    assert!(matches!(
+        local.push_reviewed(None, &target).await,
+        Err(Error::Conflict(_))
+    ));
+    git(work, &["config", "branch.main.merge", "refs/heads/review"]);
+    git(work, &["commit", "--allow-empty", "-qm", "second commit"]);
+    assert!(matches!(
+        local.push_reviewed(None, &target).await,
+        Err(Error::Conflict(_))
+    ));
+    for branch in ["review", "other"] {
+        assert_eq!(git(&bare, &["rev-parse", branch]), base);
+    }
+    let fresh = local.push_target().await.unwrap();
+    local.push_reviewed(None, &fresh).await.unwrap();
+    assert_eq!(git(&bare, &["rev-parse", "review"]), fresh.source_sha);
+    assert_eq!(git(&bare, &["rev-parse", "other"]), base);
+    assert_eq!(git(work, &["rev-parse", "@{upstream}"]), fresh.source_sha);
+
+    git(work, &["checkout", "-qb", "new-branch"]);
+    git(work, &["config", "push.default", "simple"]);
+    git(work, &["config", "remote.pushDefault", "upstream"]);
+    let new = local.push_target().await.unwrap();
+    local.push_reviewed(None, &new).await.unwrap();
+    assert_eq!(
+        git(work, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "upstream/new-branch"
+    );
+}

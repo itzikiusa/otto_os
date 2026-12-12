@@ -92,6 +92,9 @@ pub struct CodexDriver {
     auto_turns: u64,
     queued: Option<RuntimePromptReq>,
     codex_turn: Option<String>,
+    /// Last session totals and this turn's accumulated calls. The CLI may
+    /// repeat the previous call verbatim after a tool finishes.
+    turn_usage: Option<(TurnTokenUsage, TurnTokenUsage)>,
     interrupt_when_started: bool,
     items: HashMap<String, Item>,
     pending: HashMap<String, Pending>,
@@ -158,6 +161,7 @@ impl CodexDriver {
             auto_turns: 0,
             queued: None,
             codex_turn: None,
+            turn_usage: None,
             interrupt_when_started: false,
             items: HashMap::new(),
             pending: HashMap::new(),
@@ -201,6 +205,7 @@ impl CodexDriver {
             .map(str::to_string)
             .unwrap_or_else(|| format!("auto-{}", self.auto_turns));
         self.turn_id = Some(id.clone());
+        self.turn_usage = None;
         self.failure = None;
         self.items.clear();
         step.push(DriverEvent::TurnStarted { turn_id: id });
@@ -467,34 +472,79 @@ impl CodexDriver {
         step.push(DriverEvent::Plan { steps, explanation });
     }
 
-    fn on_usage(&self, step: &mut DriverStep, params: &Value) {
+    fn on_usage(&mut self, step: &mut DriverStep, params: &Value) {
+        if let (Some(expected), Some(actual)) = (
+            self.codex_turn.as_deref(),
+            params.get("turnId").and_then(Value::as_str),
+        ) {
+            if !actual.is_empty() && actual != expected {
+                return;
+            }
+        }
         let Some(u) = params.get("tokenUsage") else {
             return;
         };
-        let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
-        if let Some(last) = u
-            .get("last")
-            .filter(|v| n(v, "inputTokens").is_some() || n(v, "outputTokens").is_some())
-        {
-            step.push(DriverEvent::Usage(TurnTokenUsage {
-                unreported: TurnTokenUsage::missing_counts(
-                    last.get("inputTokens").and_then(Value::as_u64),
-                    last.get("outputTokens").and_then(Value::as_u64),
-                ),
+        let counts = |v: &Value| {
+            let n = |k: &str| v.get(k).and_then(Value::as_u64);
+            let input = n("inputTokens");
+            let output = n("outputTokens");
+            input.or(output)?;
+            Some(TurnTokenUsage {
+                unreported: TurnTokenUsage::missing_counts(input, output),
+                input_tokens: input.unwrap_or(0),
+                output_tokens: output.unwrap_or(0),
+                cached_input_tokens: n("cachedInputTokens"),
+                cache_write_tokens: n("cacheWriteInputTokens"),
+                reasoning_tokens: n("reasoningOutputTokens"),
                 cost_usd: None,
-                input_tokens: n(last, "inputTokens").unwrap_or(0),
-                output_tokens: n(last, "outputTokens").unwrap_or(0),
-                cached_input_tokens: n(last, "cachedInputTokens"),
-                reasoning_tokens: n(last, "reasoningOutputTokens"),
-            }));
+            })
+        };
+        let Some(last) = u.get("last") else { return };
+        let Some(call) = counts(last) else { return };
+        // The first call can be in a long resumed session. Only count its
+        // own usage. Subsequent increments are exact even if a packet was
+        // skipped. Without comparable totals retain the last report alone.
+        let mut usage = call.clone();
+        if let Some(total) = u
+            .get("total")
+            .and_then(counts)
+            .filter(|t| t.unreported.is_none())
+        {
+            if let Some((prev, running)) = &self.turn_usage {
+                if total.input_tokens < prev.input_tokens
+                    || total.output_tokens < prev.output_tokens
+                    || (total.input_tokens == prev.input_tokens
+                        && total.output_tokens == prev.output_tokens)
+                {
+                    return;
+                }
+                let delta = |next: Option<u64>, prior: Option<u64>| next?.checked_sub(prior?);
+                usage = running.clone();
+                usage.add(&TurnTokenUsage {
+                    input_tokens: total.input_tokens - prev.input_tokens,
+                    output_tokens: total.output_tokens - prev.output_tokens,
+                    cached_input_tokens: delta(total.cached_input_tokens, prev.cached_input_tokens)
+                        .or(call.cached_input_tokens),
+                    cache_write_tokens: delta(total.cache_write_tokens, prev.cache_write_tokens)
+                        .or(call.cache_write_tokens),
+                    reasoning_tokens: delta(total.reasoning_tokens, prev.reasoning_tokens)
+                        .or(call.reasoning_tokens),
+                    ..Default::default()
+                });
+            }
+            self.turn_usage = Some((total, usage.clone()));
+        } else {
+            self.turn_usage = None;
         }
-        if let Some(total) = u.get("total") {
+        step.push(DriverEvent::Usage(usage));
+        // Window occupancy is the latest call, never the sum of the entire session.
+        if let Some(used_tokens) = last.get("totalTokens").and_then(Value::as_u64) {
             step.push(DriverEvent::ContextUsage(ThreadTokenUsage {
-                used_tokens: n(total, "totalTokens").unwrap_or(0),
+                used_tokens,
                 max_tokens: u.get("modelContextWindow").and_then(Value::as_u64),
-                input_tokens: n(total, "inputTokens"),
-                cached_input_tokens: n(total, "cachedInputTokens"),
-                output_tokens: n(total, "outputTokens"),
+                input_tokens: last.get("inputTokens").and_then(Value::as_u64),
+                cached_input_tokens: call.cached_input_tokens,
+                output_tokens: last.get("outputTokens").and_then(Value::as_u64),
             }));
         }
     }
@@ -1334,6 +1384,7 @@ impl StructuredDriver for CodexDriver {
             ));
         }
         self.turn_id = Some(turn_id.to_string());
+        self.turn_usage = None;
         self.failure = None;
         let mut step = DriverStep::default();
         let (req, dropped) = drop_unsupported_effort(
@@ -1922,8 +1973,42 @@ mod tests {
     }
 
     #[test]
+    fn codex_usage_sums_distinct_calls_after_resume_and_keeps_context_local() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+        let packet = |input, output, cached| {
+            json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"th1","tokenUsage":{"modelContextWindow":1000,
+            "total":{"inputTokens":input,"outputTokens":output,"cachedInputTokens":cached},
+            "last":{"inputTokens":10,"outputTokens":4,"cachedInputTokens":2,"totalTokens":14}}}})
+        };
+        let first = feed(&mut d, packet(510, 104, 42));
+        assert!(matches!(&first.events[0],DriverEvent::Usage(u) if u.input_tokens==10));
+        let mut restored = CodexDriver::default();
+        restored.restore_state(&d.snapshot_state()).unwrap();
+        assert!(feed(&mut restored, packet(510, 104, 42)).events.is_empty());
+        let next = feed(&mut restored, packet(520, 108, 44));
+        assert!(
+            matches!(&next.events[0],DriverEvent::Usage(u) if u.input_tokens==20 && u.output_tokens==8 && u.cached_input_tokens==Some(4))
+        );
+        assert!(
+            matches!(&next.events[1],DriverEvent::ContextUsage(u) if u.used_tokens==14 && u.max_tokens==Some(1000))
+        );
+        feed(
+            &mut restored,
+            json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"native-1","status":"completed"}}}),
+        );
+        restored
+            .prompt("t2", &RuntimePromptReq::of("again"))
+            .unwrap();
+        let fresh = feed(&mut restored, packet(530, 112, 46));
+        assert!(matches!(&fresh.events[0],DriverEvent::Usage(u) if u.input_tokens==10));
+    }
+
+    #[test]
     fn usage_preserves_zero_without_inventing_missing_counts() {
-        let driver = CodexDriver::default();
+        let mut driver = CodexDriver::default();
         let mut step = DriverStep::default();
         driver.on_usage(&mut step, &json!({"tokenUsage":{"last":null}}));
         assert!(step.events.is_empty());

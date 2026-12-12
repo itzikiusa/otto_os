@@ -248,6 +248,7 @@ async fn claudework_custom_provider_create_children_council_and_agent_session_pa
             &"w1".into(),
             CreateCouncilReq {
                 prompt: "Compare designs".into(),
+                usage_surface: Some("ide".into()),
                 title: Some("Design Council".into()),
                 cwd: Some(dir.path().to_string_lossy().into_owned()),
                 seats: vec![
@@ -273,6 +274,7 @@ async fn claudework_custom_provider_create_children_council_and_agent_session_pa
         .unwrap();
     assert_eq!(seats[0].provider_slug(), "claudework");
     for seat_sess in &seats {
+        assert_eq!(seat_sess.meta.as_ref().unwrap()["usage_surface"], "ide");
         let sid = seat_sess.id.clone();
         host.wait(|e| {
             e.session_id == sid && matches!(e.body, RuntimeEventBody::TurnTerminal { .. })
@@ -293,6 +295,7 @@ async fn claudework_custom_provider_create_children_council_and_agent_session_pa
         .await
         .unwrap();
     assert_eq!(judge.provider_slug(), "claudework");
+    assert_eq!(judge.meta.as_ref().unwrap()["usage_surface"], "ide");
 
     // `OpenPeerReq` deserializes & round-trips custom slug `"claudework"`, and
     // `open_peer` preserves `provider_slug` on the spawned linked session.

@@ -406,23 +406,31 @@ impl GeminiState {
         let Some(tok) = msg.get("tokens").and_then(Value::as_object) else {
             return;
         };
-        if !insert_bounded_set(&mut self.seen_tokens, msg_id.to_string()) || baseline_only {
-            return;
-        }
         let n = |k: &str| tok.get(k).and_then(Value::as_u64).unwrap_or(0);
         let input = n("input");
         let cached = n("cached");
         let output = n("output");
         let thoughts = n("thoughts");
-        if input > 0 || cached > 0 || output > 0 || thoughts > 0 {
-            actions.push(SidebandAction::Usage(TurnTokenUsage {
+        // A running message can have an empty placeholder before final counts.
+        if (input > 0 || cached > 0 || output > 0 || thoughts > 0)
+            && insert_bounded_set(&mut self.seen_tokens, msg_id.to_string())
+            && !baseline_only
+        {
+            actions.push(SidebandAction::UsageDelta(TurnTokenUsage {
                 unreported: TurnTokenUsage::missing_counts(
                     tok.get("input").and_then(Value::as_u64),
                     tok.get("output").and_then(Value::as_u64),
                 ),
-                input_tokens: input.saturating_add(cached),
+                input_tokens: super::input_with_cache(
+                    input,
+                    cached,
+                    output,
+                    thoughts,
+                    tok.get("total").and_then(Value::as_u64),
+                ),
                 output_tokens: output,
                 cached_input_tokens: tok.get("cached").and_then(Value::as_u64),
+                cache_write_tokens: None,
                 reasoning_tokens: tok.get("thoughts").and_then(Value::as_u64),
                 cost_usd: None,
             }));

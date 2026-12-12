@@ -11,9 +11,9 @@ import type {
 
 /** Which scheduled insight reports are turned on. All default to false (opt-in). */
 export interface InsightsConfig {
-  /** Previous day, generated the next morning the app is open. */
+  /** Previous day on the daemon's calendar. */
   daily: boolean;
-  /** Previous week (Sunday), catch-up if the app was closed. */
+  /** Previous Monday–Sunday, eligible from Monday. */
   weekly: boolean;
   /** Previous month (1st), catch-up if the app was closed. */
   monthly: boolean;
@@ -22,9 +22,21 @@ export interface InsightsConfig {
   provider?: string;
   /** Optional model alias (empty = provider default). */
   model?: string;
-  /** GET only: cadence word → its last scheduled attempt that produced no
+  /** Response only: cadence word → its last scheduled attempt that produced no
    *  report (cleared once a report lands). Ignored on PUT. */
   schedule_status?: Partial<Record<'daily' | 'weekly' | 'monthly', ScheduleAttempt>>;
+  /** Older daemons do not supply a schedule preview. */
+  schedule_preview?: InsightsScheduleRow[];
+}
+
+export interface InsightsScheduleRow {
+  cadence: 'daily' | 'weekly' | 'monthly';
+  /** Most recently closed period on the daemon's calendar, inclusive. */
+  start: string;
+  end: string;
+  state: 'due' | 'running' | 'complete' | 'no_activity' | 'paused';
+  /** First eligible instant for the next period, in UTC. */
+  next_at: string | null;
 }
 
 /** The last scheduled insights run of one cadence that produced no report. */
@@ -35,6 +47,7 @@ export interface ScheduleAttempt {
   last_error?: string | null;
   /** The scheduler stopped retrying this period (3 attempts). */
   gave_up: boolean;
+  no_activity?: boolean;
   at: string;
 }
 

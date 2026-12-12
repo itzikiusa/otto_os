@@ -182,9 +182,9 @@ impl TurnTokenUsage {
 
     /// Add `other` into `self` (optional counts stay `None` until one side has them).
     pub fn add(&mut self, other: &TurnTokenUsage) {
-        fn opt<T: Copy + std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
+        fn opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
             match (a, b) {
-                (Some(a), Some(b)) => Some(a + b),
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
                 (a, None) => a,
                 (None, b) => b,
             }
@@ -193,11 +193,14 @@ impl TurnTokenUsage {
             (Some(a), Some(b)) if a != b => Some(UnreportedTokens::Both),
             (a, b) => a.or(b),
         };
-        self.input_tokens += other.input_tokens;
-        self.output_tokens += other.output_tokens;
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cached_input_tokens = opt(self.cached_input_tokens, other.cached_input_tokens);
+        self.cache_write_tokens = opt(self.cache_write_tokens, other.cache_write_tokens);
         self.reasoning_tokens = opt(self.reasoning_tokens, other.reasoning_tokens);
-        self.cost_usd = opt(self.cost_usd, other.cost_usd);
+        if let Some(cost) = other.cost_usd {
+            self.cost_usd = Some(self.cost_usd.unwrap_or_default() + cost);
+        }
     }
 }
 
@@ -239,6 +242,7 @@ mod tests {
             input_tokens: 10,
             output_tokens: 2,
             cached_input_tokens: None,
+            cache_write_tokens: Some(1),
             unreported: None,
             reasoning_tokens: Some(1),
             cost_usd: None,
@@ -247,12 +251,14 @@ mod tests {
             input_tokens: 5,
             output_tokens: 3,
             cached_input_tokens: Some(4),
+            cache_write_tokens: None,
             unreported: None,
             reasoning_tokens: Some(2),
             cost_usd: None,
         });
         assert_eq!((a.input_tokens, a.output_tokens), (15, 5));
         assert_eq!(a.cached_input_tokens, Some(4));
+        assert_eq!(a.cache_write_tokens, Some(1));
         assert_eq!(a.reasoning_tokens, Some(3));
         assert_eq!(a.cost_usd, None);
     }

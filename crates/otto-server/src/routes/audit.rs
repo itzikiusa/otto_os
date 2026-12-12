@@ -116,6 +116,8 @@ pub async fn posture(
     let facts = SecurityPostureFacts {
         has_encrypted_secrets: fs_facts.has_encrypted_secrets,
         has_plaintext_secrets: fs_facts.has_plaintext_secrets,
+        plaintext_backend: otto_keychain::control::global()
+            .is_some_and(|store| store.mode() == otto_keychain::SecretsMode::Plaintext),
         orphaned_secret_files: fs_facts.orphaned_secret_files,
         db_mode: fs_facts.db_mode,
         tls_dir_mode: fs_facts.tls_dir_mode,

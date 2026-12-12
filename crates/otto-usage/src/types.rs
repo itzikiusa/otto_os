@@ -67,6 +67,9 @@ pub struct UsageEvent {
 /// `usage` key and editable from the dashboard.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageConfig {
+    /// A session title may include a fragment of the first message.
+    #[serde(default = "keep_titles")]
+    pub retain_session_titles: bool,
     /// Master switch — when false the engine is a no-op recorder.
     pub enabled: bool,
     /// Days of history to keep (the `MergeTree` TTL window).
@@ -78,10 +81,15 @@ pub struct UsageConfig {
     pub clickhouse_path: Option<String>,
 }
 
+fn keep_titles() -> bool {
+    true
+}
+
 impl Default for UsageConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            retain_session_titles: true,
             retention_days: 180,
             metrics_interval_secs: 60,
             clickhouse_path: None,
@@ -140,6 +148,15 @@ pub struct DailyUsage {
 /// `#[serde(default)]` — ClickHouse never supplies them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionUsage {
+    /// Configured provider alias, visible only to the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_slug: Option<String>,
+    /// Recorded Otto activity for which there is no live session to open.
+    #[serde(default)]
+    pub historical: bool,
+    /// Session creation, when retained by Otto. Never inferred from a report window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_active: Option<String>,
     pub session_id: String,
     pub workspace_id: String,
     pub provider: String,
@@ -344,6 +361,8 @@ pub struct MetricPoint {
 /// The full dashboard payload for a time window.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageSummary {
+    #[serde(default)]
+    pub unmetered_session_count: usize,
     pub days: u32,
     pub total_events: u64,
     pub total_input_tokens: u64,
@@ -433,6 +452,10 @@ pub struct MonthlyUsage {
 /// and per-session tables over the window (tokens first; cost secondary).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmetered_session_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmetered_sessions: Option<Vec<SessionUsage>>,
     pub days: u32,
     /// RFC3339 time the report was generated.
     pub generated_at: String,
@@ -519,6 +542,8 @@ pub struct CcusageCheck {
 /// Engine + ClickHouse health/status, for the settings panel and the wizard.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageStatus {
+    #[serde(default = "keep_titles")]
+    pub retain_session_titles: bool,
     /// True when the binary was found and the schema is live.
     pub available: bool,
     pub enabled: bool,

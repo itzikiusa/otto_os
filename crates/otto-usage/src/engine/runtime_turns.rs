@@ -56,8 +56,7 @@ pub struct RuntimeTurnUsage {
     /// same turn must land on the same `event_date` to collapse.
     pub settled_at: String,
     pub duration_ms: u64,
-    /// The runtime's normalized counts: `input_tokens` INCLUDES the cache reads
-    /// (`cached_input_tokens`); `reasoning_tokens` is reported apart from
+    /// Input includes cache reads and writes; `reasoning_tokens` is reported apart from
     /// `output_tokens` by the ACP agents (`thoughtTokens`) and opencode.
     pub usage: TurnTokenUsage,
 }
@@ -69,16 +68,25 @@ pub fn runtime_turn_event(turn: &RuntimeTurnUsage) -> Option<(String, UsageEvent
         return None;
     }
     let u = &turn.usage;
-    // The store keeps fresh input and cache reads apart (the Claude/Codex
+    // The store keeps fresh input, cache reads and writes apart (the Claude/Codex
     // rows do); a cache figure above the input total is clamped, not trusted.
     let cache_read = u.cached_input_tokens.unwrap_or(0).min(u.input_tokens);
-    let input = u.input_tokens - cache_read;
+    let cache_write = u
+        .cache_write_tokens
+        .unwrap_or(0)
+        .min(u.input_tokens - cache_read);
+    let input = u.input_tokens - cache_read - cache_write;
     // Thinking is billed as output; the agents report it apart from it.
     let output = u
         .output_tokens
         .saturating_add(u.reasoning_tokens.unwrap_or(0));
     let reported = u.cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
-    if input == 0 && output == 0 && cache_read == 0 && reported.unwrap_or(0.0) == 0.0 {
+    if input == 0
+        && output == 0
+        && cache_read == 0
+        && cache_write == 0
+        && reported.unwrap_or(0.0) == 0.0
+    {
         return None;
     }
     // The agent's own figure wins. Otherwise estimate only a model on the
@@ -86,7 +94,7 @@ pub fn runtime_turn_event(turn: &RuntimeTurnUsage) -> Option<(String, UsageEvent
     // spend for a local or free model.
     let cost_usd = reported.unwrap_or_else(|| {
         if crate::is_priced(&turn.model) {
-            crate::estimate_cost(&turn.model, input, output, cache_read, 0)
+            crate::estimate_cost(&turn.model, input, output, cache_read, cache_write)
         } else {
             0.0
         }
@@ -104,7 +112,7 @@ pub fn runtime_turn_event(turn: &RuntimeTurnUsage) -> Option<(String, UsageEvent
             input_tokens: input,
             output_tokens: output,
             cache_read_tokens: cache_read,
-            cache_write_tokens: 0,
+            cache_write_tokens: cache_write,
             cost_usd,
             duration_ms: turn.duration_ms,
             origin: RUNTIME_TURN_ORIGIN.into(),
@@ -114,6 +122,20 @@ pub fn runtime_turn_event(turn: &RuntimeTurnUsage) -> Option<(String, UsageEvent
 }
 
 impl UsageEngine {
+    /// One non-persistent CLI turn per attributed headless session. Even a
+    /// normally tailed provider (Claude) leaves no transcript in this mode.
+    /// Use the recorded session ID and settlement date for all retries.
+    pub async fn enqueue_headless_turn(&self, event: UsageEvent) -> Result<bool> {
+        if !self.recording_enabled()
+            || event.session_id.is_empty()
+            || event.ts.as_deref().is_none_or(str::is_empty)
+        {
+            return Ok(false);
+        }
+        let id = format!("headless-turn:{}", event.session_id);
+        self.enqueue_runtime_turn(id, event).await
+    }
+
     /// Record a settled runtime turn (fire-and-forget, safe to call under a
     /// lock): nothing for a tailed provider or an empty turn, else one durable
     /// row keyed by session + turn (see the module docs).
@@ -175,6 +197,7 @@ mod tests {
                 input_tokens: 7,
                 output_tokens: 3,
                 cached_input_tokens: Some(2),
+                cache_write_tokens: None,
                 unreported: None,
                 reasoning_tokens: Some(1),
                 cost_usd: None,
@@ -237,6 +260,37 @@ mod tests {
     }
 
     #[test]
+    fn runtime_usage_preserves_cache_writes_and_free_turns() {
+        for provider in ["pi", "opencode", "gemini"] {
+            let mut t = turn(provider);
+            t.usage.input_tokens = 11;
+            t.usage.cache_write_tokens = Some(4);
+            t.usage.cost_usd = Some(0.0);
+            let (_, ev) = runtime_turn_event(&t).unwrap();
+            assert_eq!(
+                (
+                    ev.input_tokens,
+                    ev.cache_read_tokens,
+                    ev.cache_write_tokens,
+                    ev.output_tokens,
+                    ev.cost_usd
+                ),
+                (5, 2, 4, 4, 0.0)
+            );
+            t.usage = TurnTokenUsage {
+                input_tokens: 4,
+                cache_write_tokens: Some(9),
+                ..Default::default()
+            };
+            let (_, ev) = runtime_turn_event(&t).unwrap();
+            assert_eq!(
+                (ev.input_tokens, ev.cache_read_tokens, ev.cache_write_tokens),
+                (0, 0, 4)
+            );
+        }
+    }
+
+    #[test]
     fn runtime_usage_cost_is_reported_else_rate_card_else_zero() {
         let mut t = turn("pi");
         t.usage.cost_usd = Some(0.5);
@@ -248,6 +302,66 @@ mod tests {
         t.usage.cached_input_tokens = Some(99);
         let (_, ev) = runtime_turn_event(&t).unwrap();
         assert_eq!((ev.input_tokens, ev.cache_read_tokens), (0, 7));
+    }
+
+    #[tokio::test]
+    async fn headless_claude_survives_clickhouse_outage_and_replay() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("usage");
+        let usage = UsageEngine::start(
+            crate::UsageConfig {
+                enabled: true,
+                clickhouse_path: Some(root.path().join("missing-clickhouse").display().to_string()),
+                ..Default::default()
+            },
+            dir.clone(),
+        )
+        .await;
+        for source in ["git_commit", "git_pr"] {
+            let event = UsageEvent {
+                ts: Some("2026-11-16T10:00:00.000Z".into()),
+                provider: "claude".into(),
+                origin: source.into(),
+                session_id: format!("session-{source}"),
+                workspace_id: "workspace".into(),
+                repo_id: "repo".into(),
+                input_tokens: 7,
+                cache_read_tokens: 11,
+                cache_write_tokens: 12,
+                output_tokens: 3,
+                cost_usd: 0.25,
+                ..Default::default()
+            };
+            assert!(usage.enqueue_headless_turn(event.clone()).await.unwrap());
+            assert!(!usage.enqueue_headless_turn(event).await.unwrap());
+        }
+        // Reopen independently of the writer. The two deliveries have to be
+        // on disk even though there has never been a ClickHouse connection.
+        let journal =
+            crate::ingestion::IngestionJournal::open(&dir.join("usage-ingestion.sqlite3"))
+                .await
+                .unwrap();
+        let rows = journal.pending(10).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        for source in ["git_commit", "git_pr"] {
+            let row = rows.iter().find(|r| r.event.origin == source).unwrap();
+            let event = &row.event;
+            assert_eq!(row.event_id, format!("headless-turn:session-{source}"));
+            assert_eq!(event.ts.as_deref(), Some("2026-11-16T10:00:00.000Z"));
+            assert_eq!(event.workspace_id, "workspace");
+            assert_eq!(event.repo_id, "repo");
+            assert_eq!(event.provider, "claude");
+            assert_eq!(event.cost_usd, 0.25);
+            assert_eq!(
+                (
+                    event.input_tokens,
+                    event.cache_read_tokens,
+                    event.cache_write_tokens,
+                    event.output_tokens
+                ),
+                (7, 11, 12, 3)
+            );
+        }
     }
 
     #[tokio::test]

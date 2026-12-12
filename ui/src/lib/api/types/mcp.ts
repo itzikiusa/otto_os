@@ -403,6 +403,7 @@ export interface McpApprovalCount {
 
 /** Filters for `GET /mcp/audit`. */
 export interface McpAuditQuery {
+  rule_id?: Id;
   server_id?: string;
   tool?: string;
   decision?: string;
@@ -607,6 +608,14 @@ export interface McpAutoApproveList {
     workspace_eligible?: boolean;
     person_only?: boolean;
   }[] }[];
+}
+
+/** Read-only simulation of an agent's Slack write approval gate. */
+export interface McpSlackPreview {
+  decision: 'denied' | 'mandatory' | 'matched' | 'allowed' | 'ask' | 'unavailable';
+  reason: string;
+  rule_id?: Id;
+  bot_channel_id?: string | null;
 }
 
 /** `POST /mcp/auto-approve`. */

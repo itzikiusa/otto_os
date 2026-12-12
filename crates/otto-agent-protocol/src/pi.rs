@@ -159,10 +159,12 @@ struct Spent {
     output: u64,
     cached: Option<u64>,
     #[serde(default)]
+    written: Option<u64>,
+    #[serde(default)]
     missing_input: bool,
     #[serde(default)]
     missing_output: bool,
-    cost: f64,
+    cost: Option<f64>,
 }
 
 /// Serialized whole for a daemon restart ([`StructuredDriver::snapshot_state`]):
@@ -428,20 +430,25 @@ impl PiDriver {
         };
         let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
         let cached = n("cacheRead");
-        let input = n("input") + cached + n("cacheWrite");
+        let input = n("input")
+            .saturating_add(cached)
+            .saturating_add(n("cacheWrite"));
+        if let Some(write) = u.get("cacheWrite").and_then(Value::as_u64) {
+            self.spent.written = Some(self.spent.written.unwrap_or(0).saturating_add(write));
+        }
         self.spent.missing_input |= u.get("input").and_then(Value::as_u64).is_none();
         self.spent.missing_output |= u.get("output").and_then(Value::as_u64).is_none();
-        self.spent.input += input;
-        self.spent.output += n("output");
+        self.spent.input = self.spent.input.saturating_add(input);
+        self.spent.output = self.spent.output.saturating_add(n("output"));
         if u.get("cacheRead").and_then(Value::as_u64).is_some() {
-            *self.spent.cached.get_or_insert(0) += cached;
+            self.spent.cached = Some(self.spent.cached.unwrap_or(0).saturating_add(cached));
         }
         if let Some(c) = u
             .pointer("/cost/total")
             .and_then(Value::as_f64)
-            .filter(|c| c.is_finite())
+            .filter(|c| c.is_finite() && *c >= 0.0)
         {
-            self.spent.cost += c;
+            self.spent.cost = Some(self.spent.cost.unwrap_or(0.0) + c);
         }
         let sp = self.spent;
         step.push(DriverEvent::Usage(TurnTokenUsage {
@@ -452,11 +459,12 @@ impl PiDriver {
                 (!sp.missing_output).then_some(sp.output),
             ),
             cached_input_tokens: sp.cached,
+            cache_write_tokens: sp.written,
             reasoning_tokens: None,
-            cost_usd: (sp.cost > 0.0).then_some(sp.cost),
+            cost_usd: sp.cost,
         }));
         step.push(DriverEvent::ContextUsage(ThreadTokenUsage {
-            used_tokens: input + n("output"),
+            used_tokens: input.saturating_add(n("output")),
             max_tokens: self.context_window,
             input_tokens: Some(input),
             cached_input_tokens: (cached > 0).then_some(cached),

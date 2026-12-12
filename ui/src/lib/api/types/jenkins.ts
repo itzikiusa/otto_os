@@ -167,7 +167,7 @@ export interface JenkinsBuildDetail extends JenkinsBuildSummary {
   parameters: { name: string; value?: unknown; secret: boolean }[];
   revision?: string;
   branch?: string;
-  changes: { commit: string; message: string; author: string }[];
+  changes: { commit: string; message: string; author: string; checkout?: number; repository_group?: number }[];
   artifacts: { file_name: string; relative_path: string }[];
 }
 
@@ -175,7 +175,7 @@ export interface JenkinsTestSummary {
   passed: number;
   failed: number;
   skipped: number;
-  failures: { class_name: string; name: string; status: string; error?: string }[];
+  failures: { class_name: string; name: string; status: string; error?: string; enclosing_blocks?: string[] }[];
 }
 
 /** `GET …/build?job=&number=`. */

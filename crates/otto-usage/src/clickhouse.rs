@@ -482,11 +482,12 @@ impl ClickHouse {
         } else {
             format!("{base_url}/?{settings}")
         };
-        let resp = self
-            .http
-            .post(&url)
-            .timeout(timeout)
-            .body(sql)
+        self.send_query(self.http.post(&url).timeout(timeout).body(sql))
+            .await
+    }
+
+    async fn send_query(&self, request: reqwest::RequestBuilder) -> Result<impl AsRef<[u8]>> {
+        let resp = request
             .send()
             .await
             .map_err(|e| Error::Internal(format!("clickhouse http: {e}")))?;
@@ -574,6 +575,45 @@ impl ClickHouse {
         // A request's ClickHouse read (incl. an unpark): its own span, no SQL.
         let body = otto_telemetry::context::measure_result("clickhouse.query", post).await?;
         parse_typed_rows(body.as_ref())
+    }
+
+    /// Long-lived workspaces can have tens of thousands of historical
+    /// sessions. Supply the allow-list as a per-request external table so the
+    /// query size and AST stay constant. No shared table, no unscoped retry.
+    pub(crate) async fn query_scoped<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        ids: Option<&[String]>,
+    ) -> Result<Vec<T>> {
+        let Some(ids) = ids else {
+            return self.query_typed(sql).await;
+        };
+        let (_busy, base) = self.begin(sql).await?;
+        let mut body = Vec::with_capacity(ids.len().saturating_mul(31));
+        for id in ids {
+            serde_json::to_writer(&mut body, &[id])
+                .map_err(|e| Error::Internal(format!("serialize usage scope: {e}")))?;
+            body.push(b'\n');
+        }
+        let form = reqwest::multipart::Form::new()
+            .text("query", format!("{sql}\nFORMAT JSONEachRow"))
+            .part(
+                "owned_sessions",
+                reqwest::multipart::Part::bytes(body).file_name("sessions.jsonl"),
+            );
+        let post = self
+            .http
+            .post(format!("{base}/?{QUERY_SETTINGS}"))
+            .query(&[
+                ("owned_sessions_format", "JSONCompactEachRow"),
+                ("owned_sessions_structure", "id String"),
+            ])
+            .timeout(Duration::from_secs(120))
+            .multipart(form);
+        let data =
+            otto_telemetry::context::measure_result("clickhouse.query", self.send_query(post))
+                .await?;
+        parse_typed_rows(data.as_ref())
     }
 
     /// [`Self::query_rows`] for BACKGROUND readers (S9-303: the budget

@@ -344,7 +344,7 @@ export interface PushReq {
   /** Rewrite the captured target with an explicit remote OID lease and
    *  integration check. Changed source/destination or missing target is 409. */
   force_with_lease?: boolean;
-  /** Required for force: source/destination captured before the original push. */
+  /** Snapshot checked before every UI push. Mandatory for a force retry. */
   expected_target?: PushTarget;
   /** Safety check seen (Push anyway on findings); absent → a potential secret is a 409. */ preflight_ack?: boolean;
 }
@@ -356,6 +356,7 @@ export interface PushTarget {
   remote: string;
   destination_ref: string;
   destination_hash: string;
+  upstream_hash?: string;
   remote_sha: string | null;
 }
 

@@ -127,7 +127,8 @@ pub fn store_cached_response(
 ) {
     let mut guard = response_cache().lock().unwrap_or_else(|e| e.into_inner());
     let key = (user_id.to_string(), is_root);
-    if write_gen != write_generation()
+    if resp.save_pending
+        || write_gen != write_generation()
         || guard
             .get(&key)
             .is_some_and(|(_, dir, rev, generation, current)| {
@@ -197,6 +198,8 @@ pub struct LimitsResp {
     pub accounts: Vec<AccountLimits>,
     pub generated_at: DateTime<Utc>,
     pub stale_after_secs: i64,
+    /// The latest passive readings could not be written to local storage.
+    pub save_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -253,6 +256,9 @@ pub struct ClaudeCheck {
 /// One window of a login's allowance.
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct WindowLimit {
+    /// Passive Claude events report one window at a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<DateTime<Utc>>,
     /// `primary` / `secondary`; `<limit_id>:<slot>` for a model-specific bucket.
     pub id: String,
     /// `5-hour`, `Weekly`, `Monthly`, … (prefixed with a bucket's name).
@@ -583,6 +589,25 @@ impl ActiveLimitProviders {
         lc
     }
 
+    pub fn canonicalize_report(&self, report: &mut crate::UsageReport) {
+        let mut grouped = crate::UsageSummary {
+            models: std::mem::take(&mut report.models),
+            daily_models: std::mem::take(&mut report.daily_models),
+            sessions: std::mem::take(&mut report.sessions),
+            ..Default::default()
+        };
+        self.canonicalize_summary(&mut grouped);
+        report.models = grouped.models;
+        report.daily_models = grouped.daily_models;
+        report.sessions = grouped.sessions;
+        if let Some(rows) = &mut report.unmetered_sessions {
+            let home = home_dir();
+            for row in rows {
+                row.provider = self.resolve_usage_provider_in(&row.provider, &home);
+            }
+        }
+    }
+
     /// Canonicalize `claude-work` / `claude:<dir>` rows onto their matching
     /// custom provider slug (e.g. `claudework`), merging the rows that meet.
     /// Hides nothing, so "All" stays a superset of "Otto". Linear: rows are
@@ -593,6 +618,9 @@ impl ActiveLimitProviders {
 
     pub fn canonicalize_summary_in(&self, summary: &mut crate::UsageSummary, home: &Path) {
         let canon = |p: &str| self.resolve_usage_provider_in(p, home);
+        for session in &mut summary.sessions {
+            session.provider = canon(&session.provider);
+        }
         summary.providers = merge_rows(
             std::mem::take(&mut summary.providers),
             |r| {
@@ -749,6 +777,7 @@ pub async fn remaining_limits_filtered(
         let home = home_dir();
         (env.default_codex_root(&home), home)
     });
+    let snapshot_dir = data_dir.clone();
     let mut rows = tokio::task::spawn_blocking(move || {
         build_filtered(
             &accounts,
@@ -765,13 +794,18 @@ pub async fn remaining_limits_filtered(
     })
     .await
     .map_err(|e| otto_core::Error::Internal(format!("read provider limits: {e}")))?;
+    let mut save_pending = false;
     if let Some((codex, home)) = homes {
-        if let Err(error) = snapshots::reconcile(pool, user_id, &codex, &home, &mut rows, now).await
+        if let Err(error) =
+            snapshots::retain_readings(pool, user_id, &snapshot_dir, &codex, &home, &mut rows, now)
+                .await
         {
             tracing::warn!(%error, "could not retain plan readings");
+            save_pending = true;
         }
     }
     Ok(LimitsResp {
+        save_pending,
         accounts: rows,
         generated_at: now,
         stale_after_secs: STALE_AFTER_SECS,
@@ -1120,6 +1154,7 @@ fn limit_hit_window(h: scan::LimitHit, now: DateTime<Utc>) -> WindowLimit {
     let reset = h.resets_at.is_some_and(|r| r <= now);
     let used = (!reset).then_some(100.0);
     WindowLimit {
+        observed_at: None,
         id: "usage_limit".into(),
         name: "Usage limit".into(),
         window_minutes: None,
@@ -1150,6 +1185,7 @@ fn codex_windows(s: &LimitSnapshot, bucket: Option<&str>, now: DateTime<Utc>) ->
             let reset = w.resets_at.is_some_and(|r| r <= now);
             let used = (!reset).then_some(w.used_percent);
             WindowLimit {
+                observed_at: None,
                 id: match bucket {
                     Some(_) => format!("{}:{}", s.limit_id.as_deref().unwrap_or("bucket"), w.slot),
                     None => w.slot.clone(),
@@ -1823,6 +1859,7 @@ mod tests {
     fn reset_for_reads_the_logins_exhausted_window() {
         let at = |h: i64| Utc::now() + chrono::TimeDelta::hours(h);
         let window = |id: &str, left: f64, resets: DateTime<Utc>| WindowLimit {
+            observed_at: None,
             id: id.into(),
             name: id.into(),
             window_minutes: None,
@@ -1867,6 +1904,7 @@ mod tests {
             ],
             generated_at: Utc::now(),
             stale_after_secs: 600,
+            save_pending: false,
         };
         let r = |a| reset_for(&resp, "codex", a, None).map(|t| (t - Utc::now()).num_hours());
         assert_eq!(r(None), Some(1), "the default login's exhausted window");

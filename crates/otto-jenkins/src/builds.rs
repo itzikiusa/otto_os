@@ -212,6 +212,11 @@ pub struct BuildParam {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BuildChange {
+    /// Stable only within this build. Never expose controller-specific repository metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_group: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<usize>,
     pub commit: String,
     pub message: String,
     pub author: String,
@@ -285,7 +290,7 @@ pub async fn build_detail(c: &JenkinsClient, job: &str, number: u64) -> JResult<
         number,
         "api/json?tree=number,result,building,timestamp,duration,estimatedDuration,displayName,\
          artifacts[fileName,relativePath],actions[_class,causes[shortDescription],parameters[_class,name,value],\
-         lastBuiltRevision[SHA1,branch[name]]],changeSets[items[commitId,msg,author[fullName]]]",
+         lastBuiltRevision[SHA1,branch[name]]],changeSets[items[commitId,msg,author[fullName]],repositoryId]",
     )
     .await?;
     let detail = parse_detail(&v);
@@ -357,7 +362,7 @@ pub async fn build_extras(
         c,
         job,
         number,
-        "api/json?tree=artifacts[fileName,relativePath],changeSets[items[commitId,msg,author[fullName]]]",
+        "api/json?tree=artifacts[fileName,relativePath],changeSets[items[commitId,msg,author[fullName]],repositoryId]",
     )
     .await?;
     let d = parse_detail(&v);
@@ -422,7 +427,7 @@ pub(crate) async fn build_detail_with_remotes(
         .get_json(&format!(
             "{}api/json?tree=number,result,building,timestamp,duration,estimatedDuration,displayName,\
              artifacts[fileName,relativePath],actions[_class,causes[shortDescription],parameters[_class,name,value],\
-             lastBuiltRevision[SHA1,branch[name]],remoteUrls],changeSets[items[commitId,msg,author[fullName]]]",
+             lastBuiltRevision[SHA1,branch[name]],remoteUrls],changeSets[items[commitId,msg,author[fullName]],repositoryId]",
             build_path(job, number)
         ))
         .await?;
@@ -502,26 +507,43 @@ pub(crate) fn parse_detail(v: &Value) -> BuildDetail {
                 .map(|b| s(b, "name"));
         }
     }
-    let changes = v
+    // Keep checkout provenance. Some SCMs supply a repository id, while
+    // others only identify the checkout. Never infer a repo from the SHA.
+    let mut repositories = std::collections::HashMap::new();
+    let mut changes = Vec::new();
+    for (index, cs) in v
         .get("changeSets")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .flat_map(|cs| {
-            cs.get("items")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
-        })
-        .map(|i| BuildChange {
-            commit: s(i, "commitId"),
-            message: s(i, "msg"),
-            author: i
-                .get("author")
-                .map(|a| s(a, "fullName"))
-                .unwrap_or_default(),
-        })
-        .collect();
+        .enumerate()
+    {
+        let repository_group = cs
+            .get("repositoryId")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(|id| {
+                let next = repositories.len() + 1;
+                *repositories.entry(id).or_insert(next)
+            });
+        for i in cs
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            changes.push(BuildChange {
+                repository_group,
+                checkout: Some(index + 1),
+                commit: s(i, "commitId"),
+                message: s(i, "msg"),
+                author: i
+                    .get("author")
+                    .map(|a| s(a, "fullName"))
+                    .unwrap_or_default(),
+            });
+        }
+    }
     let artifacts = v
         .get("artifacts")
         .and_then(Value::as_array)
@@ -928,6 +950,10 @@ pub async fn stage_log(
 /// A failed (or skipped) test case.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TestCase {
+    /// Jenkins JUnit pipeline block ids, when supplied. Only exact Graph View
+    /// stage ids can be linked, never a failure name or a log fragment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enclosing_blocks: Vec<String>,
     pub class_name: String,
     pub name: String,
     pub status: String,
@@ -1010,8 +1036,27 @@ fn parse_failed_cases_page(bytes: &[u8], limit: usize) -> JResult<(Vec<TestCase>
                     f.write_str("a JUnit suite object")
                 }
                 fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                    let start = self.failures.len();
+                    let mut blocks = Vec::new();
                     while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                        if key == "cases" && self.failures.len() < self.limit {
+                        if key == "enclosingBlocks" && start < self.limit {
+                            if let Some(ids) = map.next_value::<Option<Vec<Value>>>()? {
+                                blocks = ids
+                                    .iter()
+                                    .filter_map(|id| {
+                                        if let Some(n) = id.as_u64() {
+                                            return Some(n.to_string());
+                                        }
+                                        let id = id.as_str()?;
+                                        (!id.is_empty()
+                                            && id.len() <= 32
+                                            && id.bytes().all(|b| b.is_ascii_digit()))
+                                        .then(|| id.to_owned())
+                                    })
+                                    .take(32)
+                                    .collect();
+                            }
+                        } else if key == "cases" && self.failures.len() < self.limit {
                             map.next_value_seed(CasesSeed {
                                 failures: self.failures,
                                 limit: self.limit,
@@ -1019,6 +1064,9 @@ fn parse_failed_cases_page(bytes: &[u8], limit: usize) -> JResult<(Vec<TestCase>
                         } else {
                             let _: IgnoredAny = map.next_value()?;
                         }
+                    }
+                    for case in &mut self.failures[start..] {
+                        case.enclosing_blocks.clone_from(&blocks);
                     }
                     Ok(())
                 }
@@ -1055,6 +1103,7 @@ fn parse_failed_cases_page(bytes: &[u8], limit: usize) -> JResult<(Vec<TestCase>
                         };
                         if matches!(raw.status.as_str(), "FAILED" | "REGRESSION") {
                             self.failures.push(TestCase {
+                                enclosing_blocks: Vec::new(),
                                 class_name: raw.class_name,
                                 name: raw.name,
                                 status: raw.status,
@@ -1245,7 +1294,7 @@ pub async fn test_failures_page(
         let start = next_offset;
         let end = start + TEST_SUITES_PAGE_SIZE;
         let path = format!(
-            "{base}testReport/api/json?tree=suites[cases[className,name,status,errorDetails]]{{{start},{end}}}"
+            "{base}testReport/api/json?tree=suites[cases[className,name,status,errorDetails],enclosingBlocks]{{{start},{end}}}"
         );
         let remain_budget = stop_at
             .checked_duration_since(Instant::now())
@@ -1350,6 +1399,37 @@ mod tests {
             "Started by user otto-builder\nok\n"
         );
         assert_eq!(strip_console_notes("plain"), "plain");
+    }
+
+    #[test]
+    fn checkouts_and_junit_cases_keep_their_sources() {
+        let d = parse_detail(&serde_json::json!({"changeSets": [
+            {"repositoryId": "private-a", "items": [{"commitId":"same"}]},
+            {"repositoryId": "private-a", "items": [{"commitId":"same"}]},
+            {"repositoryId": "private-b", "items": [{"commitId":"same"}]},
+            {"items": [{"commitId":"same"}]}
+        ]}));
+        assert_eq!(
+            d.changes
+                .iter()
+                .map(|c| c.repository_group)
+                .collect::<Vec<_>>(),
+            vec![Some(1), Some(1), Some(2), None]
+        );
+        assert_eq!(d.changes[2].checkout, Some(3));
+        assert!(!serde_json::to_string(&d.changes)
+            .unwrap()
+            .contains("private-"));
+        let (cases, _) = parse_failed_cases_page(
+            br#"{"suites":[
+            {"cases":[{"status":"FAILED"}],"enclosingBlocks":["4",3]},
+            {"enclosingBlocks":["6"],"cases":[{"status":"REGRESSION"}]}
+        ]}"#,
+            2,
+        )
+        .unwrap();
+        assert_eq!(cases[0].enclosing_blocks, ["4", "3"]);
+        assert_eq!(cases[1].enclosing_blocks, ["6"]);
     }
 
     #[test]

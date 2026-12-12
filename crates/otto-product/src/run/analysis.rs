@@ -12,7 +12,7 @@ use std::time::Duration;
 use otto_agent_run::fanout::{self, Slot, SlotState};
 use otto_core::cancel::CancelRegistryExt;
 use otto_core::Id;
-use otto_state::{LearningPatch, NewAnalysisAgent, NewEvent, NewLearning, NewQuestion, StoryPatch};
+use otto_state::{NewAnalysisAgent, NewEvent, NewLearning, NewQuestion, StoryPatch};
 use tokio::sync::OwnedMutexGuard;
 use tracing::warn;
 
@@ -611,7 +611,7 @@ async fn create_suggested_learnings(
         }
         let created = ctx
             .product_repo()
-            .create_learning(NewLearning {
+            .suggest_learning(NewLearning {
                 workspace_id: story.workspace_id.clone(),
                 kind: l.kind.clone(),
                 title: l.title.clone(),
@@ -622,26 +622,8 @@ async fn create_suggested_learnings(
                 created_by: story.created_by.clone(),
             })
             .await;
-        match created {
-            Ok(learning) => {
-                // create_learning hardcodes active=1; flip it off.
-                let inactive = LearningPatch {
-                    kind: None,
-                    title: None,
-                    body: None,
-                    tags: None,
-                    refs_json: None,
-                    active: Some(false),
-                };
-                if let Err(e) = ctx
-                    .product_repo()
-                    .update_learning(&learning.id, inactive)
-                    .await
-                {
-                    warn!("product_run: deactivate learning {}: {e}", learning.id);
-                }
-            }
-            Err(e) => warn!("product_run: create_learning '{}': {e}", l.title),
+        if let Err(e) = created {
+            warn!("product_run: suggest_learning '{}': {e}", l.title);
         }
     }
 }

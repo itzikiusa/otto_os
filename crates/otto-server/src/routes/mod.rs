@@ -382,6 +382,10 @@ fn mcp_and_ui_control_routes() -> Router<ServerCtx> {
             get(crate::mcp_auto_approve::list_rules).post(crate::mcp_auto_approve::create_rule),
         )
         .route(
+            "/mcp/auto-approve/slack-preview",
+            post(crate::mcp_auto_approve::slack::preview),
+        )
+        .route(
             "/mcp/auto-approve/{id}",
             patch(crate::mcp_auto_approve::update_rule)
                 .delete(crate::mcp_auto_approve::delete_rule),

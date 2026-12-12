@@ -83,3 +83,21 @@ export type {
   TailnetDevice, PhoneServing, PhoneAccessStatus, PairingCreated, PairingStatus, PairingView,
   PhoneDevice, PairClaimResult, PairPollResult,
 } from './types/phone';
+
+/** POST /plugin-admin/preview. The fingerprint covers manifest and prior registration. */
+export interface PluginInstallPreview {
+  manifest: {
+    slug: string; name: string; version: string; description: string; icon: string;
+    exec: string[]; ui: string | null; health: string | null;
+    capabilities: string[] | null; agent_tools: boolean;
+  };
+  installed_version: string | null;
+  installed_at: string | null;
+  enabled: boolean;
+  preview_id: string;
+}
+
+export interface PluginInstallRequest {
+  source: string;
+  expected_preview?: string;
+}

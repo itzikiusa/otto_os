@@ -29,6 +29,7 @@ pub struct GridState {
 struct Feed {
     tx: watch::Sender<GridState>,
     order: Mutex<()>,
+    authority: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -49,6 +50,7 @@ impl GridFeeds {
                 Arc::new(Feed {
                     tx: watch::channel(state()).0,
                     order: Mutex::new(()),
+                    authority: Mutex::new(()),
                 })
             })
             .tx
@@ -69,6 +71,17 @@ impl GridFeeds {
             *g = now;
             changed
         });
+    }
+
+    /// Serialize socket handoffs with the actual ioctl. Every socket holds a
+    /// feed receiver until detach. Never hold a DashMap shard while resizing
+    /// (another session may be on that shard) or awaiting room permissions.
+    pub(crate) fn with_authority<T>(&self, id: &Id, apply: impl FnOnce() -> T) -> T {
+        let feed = self.0.get(id).map(|f| Arc::clone(&f));
+        let _guard = feed
+            .as_ref()
+            .map(|f| f.authority.lock().unwrap_or_else(|e| e.into_inner()));
+        apply()
     }
 
     /// Drop the feed once nobody holds a receiver (a viewer attaching right

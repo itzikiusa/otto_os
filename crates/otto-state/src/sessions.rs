@@ -56,6 +56,11 @@ pub struct DormantPass {
 /// One session's usage-page label inputs ([`SessionsRepo::list_usage_labels`]).
 #[derive(Debug, Clone)]
 pub struct UsageLabelRow {
+    pub provider: String,
+    pub provider_slug: Option<String>,
+    pub last_active_at: String,
+    pub historical: bool,
+    pub created_at: String,
     pub id: String,
     pub workspace_id: String,
     pub title: String,
@@ -1021,30 +1026,45 @@ impl SessionsRepo {
     /// on-disk transcript turns. Read-only and unfiltered (see [`UsageAttrRow`]).
     /// Narrow projection for the usage routes' session labels (R4): just
     /// what the leaderboard enrichment, the per-kind rollup and the non-root
-    /// scope read — no `meta_json` decode, only its `source` string.
+    /// scope read — just the source or IDE usage marker from session metadata.
     /// Threads (structured-runtime) sessions are included with kind `thread`,
     /// closed ones too.
     pub async fn list_usage_labels(&self) -> sqlx::Result<Vec<UsageLabelRow>> {
         let rows = sqlx::query(
-            "SELECT id, workspace_id, title, created_by, kind, \
+            "SELECT id, workspace_id, title, created_by, created_at, provider, last_active_at, \
+                    CASE WHEN json_valid(meta_json) THEN CASE WHEN json_type(meta_json, '$.provider_slug') = 'text' \
+                    THEN json_extract(meta_json, '$.provider_slug') END END AS provider_slug, 0 AS historical, kind, \
                     CASE WHEN json_valid(meta_json) THEN \
                       CASE WHEN json_type(meta_json, '$.source') = 'text' \
-                           THEN json_extract(meta_json, '$.source') END \
+                           THEN json_extract(meta_json, '$.source') \
+                           WHEN json_extract(meta_json, '$.usage_surface') = 'ide' THEN 'ide' END \
                     END AS source \
              FROM sessions \
              UNION ALL \
-             SELECT id, workspace_id, title, created_by, 'thread' AS kind, \
+             SELECT id, workspace_id, title, created_by, created_at, provider, last_active_at, \
+                    CASE WHEN json_valid(meta) THEN CASE WHEN json_type(meta, '$.provider_slug') = 'text' \
+                    THEN json_extract(meta, '$.provider_slug') END END AS provider_slug, 0 AS historical, 'thread' AS kind, \
                     CASE WHEN json_valid(meta) THEN \
                       CASE WHEN json_type(meta, '$.source') = 'text' \
-                           THEN json_extract(meta, '$.source') END \
+                           THEN json_extract(meta, '$.source') \
+                           WHEN json_extract(meta, '$.usage_surface') = 'ide' THEN 'ide' END \
                     END AS source \
-             FROM agent_runtime_sessions",
+             FROM agent_runtime_sessions \
+             UNION ALL \
+             SELECT id, workspace_id, CASE WHEN titles AND recorded_at >= unixepoch() - days * 86400 THEN title ELSE '' END, created_by, created_at, provider, COALESCE(last_active_at, created_at), provider_slug, 1, kind, source \
+             FROM usage_session_history, usage_history_policy \
+             WHERE recorded_at >= unixepoch() - MAX(180, days) * 86400",
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .iter()
             .map(|r| UsageLabelRow {
+                historical: r.get("historical"),
+                provider: r.get("provider"),
+                provider_slug: r.get("provider_slug"),
+                last_active_at: r.get("last_active_at"),
+                created_at: r.get("created_at"),
                 id: r.get("id"),
                 workspace_id: r.get("workspace_id"),
                 title: r.get("title"),
@@ -1064,7 +1084,10 @@ impl SessionsRepo {
     /// in a terminal) wins the tailer's last-insert-wins index.
     pub async fn list_usage_attribution(&self) -> sqlx::Result<Vec<UsageAttrRow>> {
         let rows = sqlx::query(
-            "SELECT id, workspace_id, provider, cwd, native_thread_id AS provider_session_id \
+            "SELECT id, workspace_id, provider, '' AS cwd, provider_session_id \
+             FROM usage_session_history, usage_history_policy WHERE recorded_at >= unixepoch() - MAX(180, days) * 86400 AND provider_session_id IS NOT NULL AND provider_session_id <> '' \
+             UNION ALL \
+             SELECT id, workspace_id, provider, cwd, native_thread_id AS provider_session_id \
              FROM agent_runtime_sessions \
              WHERE native_thread_id IS NOT NULL AND native_thread_id <> '' \
              UNION ALL \
@@ -1514,10 +1537,12 @@ mod tests {
         let a = insert_session_full(&pool, &ws, &user, "claude", "running", None, 0).await;
         let b = insert_session_full(&pool, &ws, &user, "codex", "exited", None, 0).await;
         let c = insert_session_full(&pool, &ws, &user, "codex", "exited", None, 0).await;
+        let ide = insert_session_full(&pool, &ws, &user, "codex", "exited", None, 0).await;
         for (id, meta) in [
-            (&a, r#"{"source":"review"}"#),
+            (&a, r#"{"source":"review","usage_surface":"ide"}"#),
             (&b, r#"{"source":7}"#),
             (&c, "{}"),
+            (&ide, r#"{"surface":"threads","usage_surface":"ide"}"#),
         ] {
             sqlx::query("UPDATE sessions SET meta_json = ? WHERE id = ?")
                 .bind(meta)
@@ -1531,12 +1556,22 @@ mod tests {
         assert_eq!(src(&a).as_deref(), Some("review"));
         assert_eq!(src(&b), None, "non-string source ignored");
         assert_eq!(src(&c), None, "no source → the session kind labels it");
+        assert_eq!(src(&ide).as_deref(), Some("ide"));
         let row = got.iter().find(|r| r.id == a).unwrap();
         assert_eq!(
             (row.kind.as_str(), row.created_by.as_str()),
             ("agent", user.as_str())
         );
         assert_eq!(row.workspace_id, ws);
+        sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind(&ide)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let archived = repo.list_usage_labels().await.unwrap();
+        let saved = archived.iter().find(|r| r.id == ide).unwrap();
+        assert!(saved.historical);
+        assert_eq!(saved.source.as_deref(), Some("ide"));
     }
 
     #[tokio::test]
@@ -1630,6 +1665,67 @@ mod tests {
         assert_eq!(closed.source.as_deref(), Some("personal_agent"));
         assert_eq!(closed.created_by, user);
         assert!(labels.iter().any(|l| l.id == "t-new"));
+        assert!(!closed.historical);
+        let id = insert_session_full(&pool, &ws, &user, "codex", "exited", Some("cli"), 0).await;
+        sqlx::raw_sql("DELETE FROM agent_runtime_sessions; DELETE FROM sessions;")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let labels = repo.list_usage_labels().await.unwrap();
+        assert_eq!(labels.len(), 3);
+        assert!(labels.iter().all(|l| l.historical && l.created_by == user));
+        let archived = labels.iter().find(|l| l.id == "t-agy").unwrap();
+        assert_eq!(archived.title, "t-agy title");
+        assert_eq!(archived.source.as_deref(), Some("personal_agent"));
+        assert_eq!(archived.created_at, closed.created_at);
+        sqlx::query(r#"INSERT INTO settings(key,value_json) VALUES('usage','{"retain_session_titles":false}')"#)
+            .execute(&pool).await.unwrap();
+        assert!(repo
+            .list_usage_labels()
+            .await
+            .unwrap()
+            .iter()
+            .all(|l| l.title.is_empty()));
+        sqlx::query(r#"UPDATE settings SET value_json='{"retention_days":7}' WHERE key='usage'"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE usage_session_history SET recorded_at=unixepoch()-86400*8 WHERE id='t-agy'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let old = repo.list_usage_labels().await.unwrap();
+        let owner = old.iter().find(|l| l.id == "t-agy").unwrap();
+        assert_eq!(owner.created_by, user);
+        assert!(owner.title.is_empty());
+        sqlx::query("UPDATE usage_session_history SET recorded_at=0 WHERE id='t-new'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(repo.list_usage_labels().await.unwrap().len(), 2);
+        sqlx::query(r#"UPDATE settings SET value_json='{"enabled":false}' WHERE key='usage'"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        insert_session_full(&pool, &ws, &user, "claude", "exited", Some("disabled"), 0).await;
+        sqlx::query("DELETE FROM sessions")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(repo.list_usage_labels().await.unwrap().len(), 2);
+        let attr = repo.list_usage_attribution().await.unwrap();
+        assert_eq!(attr.len(), 2);
+        assert!(attr
+            .iter()
+            .any(|a| a.id == id && a.provider_session_id.as_deref() == Some("cli")));
+        sqlx::query("DELETE FROM workspaces WHERE id = ?")
+            .bind(&ws)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(repo.list_usage_labels().await.unwrap().is_empty());
     }
 
     /// Seed an extra user into an existing pool and return its id.

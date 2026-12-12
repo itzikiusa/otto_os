@@ -1,6 +1,8 @@
 //! Diff and style text for AI commit / PR drafts: what of a diff a drafting
 //! prompt may carry, and the subject-line rule the repository's history asks for.
 
+use otto_core::Error;
+
 /// Fit a unified diff into `max` bytes for a drafting prompt (G-141):
 /// secret-looking files are withheld and lockfiles/generated files reduced to
 /// their header line, and the budget is shared across files so one big file
@@ -128,6 +130,379 @@ pub fn summarised_note(files: &[String]) -> String {
         "(contents left out of the diff, mention only that they changed: {})\n",
         files.join(", ")
     )
+}
+
+/// First `[A-Z]+-[0-9]+` token in a branch name (e.g. `feature/PROJ-16232-x` →
+/// `PROJ-16232`). Seeds the Jira key into commit/PR drafts. Returns `None` when the
+/// branch carries no such token — we never fabricate a key.
+pub fn jira_key_from_branch(branch: &str) -> Option<String> {
+    let b = branch.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_uppercase() {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_uppercase() {
+                i += 1;
+            }
+            // …immediately followed by `-` and at least one digit.
+            if i < b.len() && b[i] == b'-' {
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    return Some(branch[start..j].to_string());
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Guarantee the Jira `key` appears in `subject` (a PR title or a commit subject
+/// line). If it's already present anywhere in the subject, return it unchanged;
+/// otherwise prefix `"{key} "`. Deterministic — the drafting agent is *asked* to
+/// include the key, but LLMs forget (especially under the Conventional-Commits
+/// format), so this makes the reference always present, identically for PRs and
+/// commits.
+pub fn ensure_jira_in_subject(subject: &str, key: &str) -> String {
+    if subject.contains(key) {
+        subject.to_string()
+    } else {
+        format!("{key} {subject}")
+    }
+}
+
+/// Apply [`ensure_jira_in_subject`] to the FIRST LINE of a (possibly multi-line)
+/// commit message, leaving the body untouched.
+pub fn ensure_jira_in_commit(message: &str, key: &str) -> String {
+    match message.split_once('\n') {
+        Some((subject, rest)) => format!("{}\n{}", ensure_jira_in_subject(subject, key), rest),
+        None => ensure_jira_in_subject(message, key),
+    }
+}
+
+/// Prepend an installed skill (its body + `references/`, via `resolve_skill_inline`)
+/// ahead of a built-in draft prompt — the same shape `run_review_core` uses to
+/// inline its review lenses, so the method travels in the prompt on any provider.
+/// An empty skill string ⇒ the prompt is returned byte-for-byte unchanged, so an
+/// un-installed skill is a no-op (identical to the prior drafting behaviour).
+pub fn compose_draft_prompt(skill_text: &str, base_prompt: &str) -> String {
+    if skill_text.is_empty() {
+        base_prompt.to_string()
+    } else {
+        format!("{skill_text}\n\n---\n\n{base_prompt}")
+    }
+}
+
+/// Tolerantly pull `{title, description}` out of an agent reply (which may wrap
+/// the JSON in prose or a markdown fence). Falls back to using the branch name
+/// as the title and the whole reply as the description.
+pub fn parse_pr_draft(text: &str, fallback_title: &str) -> (String, String) {
+    let field = |v: &serde_json::Value, k: &str| -> String {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    // The shared string-aware extractor, taking the first object that carries
+    // a title or description: a brace in the preamble (`fn x() {}`) or a lone
+    // `{` in prose no longer breaks a first-`{`…last-`}` slice.
+    let draft = otto_core::text::extract_json_where(text, |v| {
+        !field(v, "title").is_empty() || !field(v, "description").is_empty()
+    });
+    if let Some(v) = draft {
+        let title = field(&v, "title");
+        let title = if title.is_empty() {
+            fallback_title.to_string()
+        } else {
+            title
+        };
+        return (title, field(&v, "description"));
+    }
+    (fallback_title.to_string(), text.trim().to_string())
+}
+
+/// The PR-draft "nothing to draft" error. `uncommitted`: the source is the
+/// checked-out branch and its working tree has changes that are not in any
+/// commit yet — the PR would carry none of them.
+pub fn no_pr_changes_message(source: &str, base: &str, uncommitted: bool) -> String {
+    if uncommitted {
+        format!(
+            "no commits between '{source}' and '{base}' — your changes are not committed yet. \
+             Commit your changes first: the PR includes commits only"
+        )
+    } else {
+        format!("no changes between '{source}' and '{base}'")
+    }
+}
+
+/// Tolerantly extract a commit message from an agent reply. The agent is asked
+/// to reply with ONLY the message, but it may still wrap it in a markdown fence
+/// or add a stray preamble — strip a leading/trailing ``` fence and trim.
+pub fn parse_commit_draft(text: &str) -> String {
+    let trimmed = text.trim();
+    // Strip a surrounding ```…``` fence if present (with or without a language
+    // tag on the opening line).
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        if let Some(end) = rest.rfind("```") {
+            let inner = &rest[..end];
+            // Drop the (possibly empty) language tag on the first line.
+            let body = inner.split_once('\n').map(|(_, b)| b).unwrap_or(inner);
+            return body.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Build the base prompt from a pull request's diff. The host can add a skill
+/// before invoking the drafting provider. Returns (prompt, source, target).
+pub async fn pr_draft_base(
+    repo_path: &str,
+    base: Option<&str>,
+    head: Option<&str>,
+) -> otto_core::Result<(String, String, String)> {
+    let git = crate::LocalGit::new(repo_path);
+    let source = match head {
+        Some(h) => h.to_string(),
+        None => git.current_branch().await?,
+    };
+    let resolved = git.resolve_base(base).await?;
+    let base = resolved.branch.as_str();
+    // Cap the diff fed to the drafting agent — a title/description doesn't need
+    // every line, and a huge prompt is slow + can exceed input limits. git is
+    // stopped at a bounded multiple of the cap instead of the whole patch being
+    // buffered; [`prompt_diff`] then shares the cap across files.
+    const MAX_DIFF: usize = 40_000;
+    let (diff, git_cut) = match head {
+        Some(h) => {
+            git.range_diff_text_capped(&resolved.diff_ref, h, 8 * MAX_DIFF)
+                .await?
+        }
+        None => {
+            git.diff_text_capped(Some(&resolved.diff_ref), 8 * MAX_DIFF)
+                .await?
+        }
+    };
+    if diff.trim().is_empty() {
+        // An explicit head drafts from COMMITS only. When that head is the
+        // checked-out branch and the work is still in the working tree, say so
+        // — a bare "no changes" reads as a bug to someone looking at their
+        // edits (S15-307).
+        let uncommitted = match head {
+            Some(h) => {
+                git.current_branch().await.is_ok_and(|cur| cur == h)
+                    && git.status().await.is_ok_and(|st| !st.changes.is_empty())
+            }
+            None => false,
+        };
+        return Err(Error::Invalid(no_pr_changes_message(
+            &source,
+            base,
+            uncommitted,
+        )));
+    }
+    let (diff_slice, cut, summarised) = prompt_diff(&diff, MAX_DIFF);
+    let truncated = cut || git_cut;
+
+    // Seed the Jira key from the branch (best-effort). It belongs in the PR
+    // TITLE only — a key in the body auto-links in some clients (GitKraken) and
+    // can crash them. Enrichment (issue summary) is left to the installed skill.
+    let jira = match jira_key_from_branch(&source) {
+        Some(key) => format!(
+            "This branch is for Jira issue {key}. Use `{key}` as the PR title prefix \
+             (e.g. `{key} <summary>`); do NOT put the key, a Jira link, or a Jira \
+             hostname anywhere in the description body.\n"
+        ),
+        None => String::new(),
+    };
+
+    let base_prompt = format!(
+        "You are preparing a pull request from branch `{source}` into `{base}`. Based ONLY on \
+         the diff below, write:\n\
+         - a concise, imperative PR title (max ~72 chars, no trailing period)\n\
+         - a clear PR description in Markdown: a one-line summary, then a \"What changed\" bullet \
+         list, then \"Testing\" notes if any are evident from the diff.\n\
+         {jira}\
+         Reply with ONLY a JSON object, no prose and no markdown fence: \
+         {{\"title\": \"...\", \"description\": \"...\"}}.\n\n\
+         {trunc}{summarised}DIFF:\n{diff}",
+        summarised = summarised_note(&summarised),
+        source = source,
+        base = base,
+        jira = jira,
+        trunc = if truncated {
+            "(diff truncated for brevity)\n\n"
+        } else {
+            ""
+        },
+        diff = diff_slice,
+    );
+    Ok((base_prompt, source, base.to_string()))
+}
+
+/// Build the base prompt from the staged or working diff. Returns the prompt,
+/// branch for subject attribution and whether the staged diff was used.
+pub async fn commit_draft_base(repo_path: &str) -> otto_core::Result<(String, String, bool)> {
+    let git = crate::LocalGit::new(repo_path);
+    // Prefer the staged diff (what's actually about to be committed). When the
+    // index is empty, fall back to the full working diff so the button is still
+    // useful before staging.
+    //
+    // Cap the diff fed to the drafting agent — a commit message doesn't need
+    // every line, and a huge prompt is slow + can exceed input limits. git is
+    // stopped at a bounded multiple of the cap instead of buffering the whole
+    // patch; [`prompt_diff`] then shares the cap across files.
+    const MAX_DIFF: usize = 40_000;
+    let (staged, staged_cut) = git.staged_diff_text_capped(8 * MAX_DIFF).await?;
+    let ((diff, git_cut), from_staged) = if staged.trim().is_empty() {
+        let working = git.diff_text_capped(None, 8 * MAX_DIFF).await?;
+        (working, false)
+    } else {
+        ((staged, staged_cut), true)
+    };
+    if diff.trim().is_empty() {
+        return Err(Error::Invalid(
+            "nothing to commit — no staged or unstaged changes".into(),
+        ));
+    }
+    let (diff_slice, cut, summarised) = prompt_diff(&diff, MAX_DIFF);
+    let truncated = cut || git_cut;
+
+    let scope = if from_staged {
+        "the STAGED changes (what is about to be committed)"
+    } else {
+        "the working-tree changes (nothing is staged yet)"
+    };
+    // Seed the Jira key from the current branch (best-effort) so the subject
+    // carries it. Enrichment (issue summary) is left to the installed skill.
+    let branch = git.current_branch().await.unwrap_or_default();
+    let recent: Vec<String> = git
+        .log(15, 0, false)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.subject)
+        .collect();
+    let jira = match jira_key_from_branch(&branch) {
+        Some(key) => format!(
+            "This change is for Jira issue {key}. Prefix the subject line with `{key}` \
+             (e.g. `{key} type(scope): summary`); do NOT repeat the key in the body. "
+        ),
+        None => String::new(),
+    };
+    let base_prompt = format!(
+        "You are writing a git commit message for {scope}. Based ONLY on the diff below, write:\n\
+         - {subject_rule}\n\
+         - an optional body (blank line, then a short bullet list of WHAT changed and WHY) when \
+         the change is non-trivial; omit the body for tiny changes.\n\
+         Infer and honor any repo convention you can see in the diff (e.g. an emoji prefix or a \
+         scope naming style). {jira}Reply with ONLY the raw commit message text — no prose, no \
+         explanation, and no markdown code fence.\n\n\
+         {trunc}{summarised}DIFF:\n{diff}",
+        summarised = summarised_note(&summarised),
+        subject_rule = commit_subject_rule(&recent),
+        scope = scope,
+        jira = jira,
+        trunc = if truncated {
+            "(diff truncated for brevity)\n\n"
+        } else {
+            ""
+        },
+        diff = diff_slice,
+    );
+    Ok((base_prompt, branch, from_staged))
+}
+
+#[cfg(test)]
+mod commit_pr_draft_tests {
+    use super::{compose_draft_prompt, jira_key_from_branch, parse_pr_draft};
+
+    #[test]
+    fn jira_key_parsed_from_branch() {
+        assert_eq!(
+            jira_key_from_branch("feature/PROJ-16232-rate-limit").as_deref(),
+            Some("PROJ-16232")
+        );
+        assert_eq!(
+            jira_key_from_branch("PROJ-445").as_deref(),
+            Some("PROJ-445")
+        );
+        assert_eq!(
+            jira_key_from_branch("bugfix/PROJ-7").as_deref(),
+            Some("PROJ-7")
+        );
+        assert_eq!(jira_key_from_branch("main"), None);
+        assert_eq!(jira_key_from_branch("hotfix/no-key-here"), None);
+        // An uppercase run without a numeric suffix is not a key.
+        assert_eq!(jira_key_from_branch("release/NOTES-final"), None);
+    }
+
+    #[test]
+    fn jira_prefixed_when_missing_left_alone_when_present() {
+        use super::{ensure_jira_in_commit, ensure_jira_in_subject};
+        // Subject: prefix when absent, untouched when already referenced anywhere.
+        assert_eq!(
+            ensure_jira_in_subject("feat(bonus): add id column", "PROJ-16519"),
+            "PROJ-16519 feat(bonus): add id column"
+        );
+        assert_eq!(
+            ensure_jira_in_subject("PROJ-16519 feat: add id", "PROJ-16519"),
+            "PROJ-16519 feat: add id"
+        );
+        assert_eq!(
+            ensure_jira_in_subject("feat: add id (PROJ-16519)", "PROJ-16519"),
+            "feat: add id (PROJ-16519)"
+        );
+        // Commit: only the subject line is touched; the body is preserved verbatim.
+        assert_eq!(
+            ensure_jira_in_commit("fix: thing\n\n- detail one\n- detail two", "PROJ-7"),
+            "PROJ-7 fix: thing\n\n- detail one\n- detail two"
+        );
+        // Single-line commit message.
+        assert_eq!(
+            ensure_jira_in_commit("chore: bump", "AB-1"),
+            "AB-1 chore: bump"
+        );
+    }
+
+    #[test]
+    fn compose_passthrough_when_no_skill() {
+        assert_eq!(compose_draft_prompt("", "BASE PROMPT"), "BASE PROMPT");
+    }
+
+    #[test]
+    fn parse_pr_draft_skips_braces_before_the_draft() {
+        // backend-correctness-3-03: a balanced `{}` in the preamble made the
+        // first-`{`…last-`}` slice unparseable, and a lone `{` did the same.
+        let reply =
+            "Drafted from the `fn x() {}` change: {\"title\":\"Fix x\",\"description\":\"Body\"}";
+        assert_eq!(
+            parse_pr_draft(reply, "branch"),
+            ("Fix x".to_string(), "Body".to_string())
+        );
+        let lone = "The `if a {` guard moved. {\"title\":\"T\",\"description\":\"D\"}";
+        assert_eq!(
+            parse_pr_draft(lone, "branch"),
+            ("T".to_string(), "D".to_string())
+        );
+        // No draft object: the branch title and the whole reply.
+        assert_eq!(
+            parse_pr_draft("just prose {}", "branch"),
+            ("branch".to_string(), "just prose {}".to_string())
+        );
+    }
+
+    #[test]
+    fn compose_prepends_skill() {
+        assert_eq!(
+            compose_draft_prompt("SKILL", "BASE"),
+            "SKILL\n\n---\n\nBASE"
+        );
+    }
 }
 
 #[cfg(test)]

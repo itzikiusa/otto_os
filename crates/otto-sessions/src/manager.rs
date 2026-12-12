@@ -1026,6 +1026,15 @@ struct TitleProbe {
     gave_up: bool,
 }
 
+/// The cause of a terminal grid change determines whether an attached
+/// owner may be replaced. Only deliberate user actions can take over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewerGrid {
+    Attach,
+    Resize,
+    Take,
+}
+
 /// Owns live sessions: PTY handles keyed by session id plus persistence.
 pub struct SessionManager {
     /// Holders [`Self::adopt_holders`] could not decide on (a transient DB
@@ -2819,8 +2828,7 @@ impl SessionManager {
     /// at 80×48/60×47 while their pane was 150 cols). Typing claims the size;
     /// resizes from non-owners are ignored while the owner stays attached.
     pub fn note_input_authority(&self, id: &Id, conn_id: u64) {
-        self.size_owner.insert(id.clone(), conn_id);
-        self.publish_grid(id);
+        self.claim_input_authority(id, conn_id);
     }
 
     /// Optimistic [`Self::note_input_authority`] for the terminal socket
@@ -2829,7 +2837,9 @@ impl SessionManager {
     /// against stale authority while the PTY write is still pending. Returns
     /// the previous owner for [`Self::revert_input_authority`].
     pub fn claim_input_authority(&self, id: &Id, conn_id: u64) -> Option<u64> {
-        let prev = self.size_owner.insert(id.clone(), conn_id);
+        let prev = self
+            .grids
+            .with_authority(id, || self.size_owner.insert(id.clone(), conn_id));
         if prev != Some(conn_id) {
             self.publish_grid(id);
         }
@@ -2839,20 +2849,25 @@ impl SessionManager {
     /// Undo an optimistic claim whose write failed — only while `conn_id`
     /// still holds it (a newer claim by someone else stands).
     pub fn revert_input_authority(&self, id: &Id, conn_id: u64, prev: Option<u64>) {
-        let mut reverted = false;
-        if let dashmap::mapref::entry::Entry::Occupied(mut e) = self.size_owner.entry(id.clone()) {
-            if *e.get() == conn_id {
-                reverted = true;
-                match prev {
-                    Some(p) => {
-                        e.insert(p);
-                    }
-                    None => {
-                        e.remove();
+        let reverted = self.grids.with_authority(id, || {
+            let mut reverted = false;
+            if let dashmap::mapref::entry::Entry::Occupied(mut e) =
+                self.size_owner.entry(id.clone())
+            {
+                if *e.get() == conn_id {
+                    reverted = true;
+                    match prev {
+                        Some(p) => {
+                            e.insert(p);
+                        }
+                        None => {
+                            e.remove();
+                        }
                     }
                 }
             }
-        }
+            reverted
+        });
         if reverted {
             self.publish_grid(id);
         }
@@ -3683,6 +3698,53 @@ impl SessionManager {
         self.resize_pty(id, &handle, cols, rows)
     }
 
+    /// Validate room permissions first, then re-check the size owner and
+    /// apply the grid under one per-session guard. A resize that waited for
+    /// a room lock must never clobber an intervening keyboard handoff.
+    pub(crate) async fn viewer_grid(
+        &self,
+        id: &Id,
+        user: &Id,
+        scoped: bool,
+        conn_id: u64,
+        action: ViewerGrid,
+        size: Option<(u16, u16)>,
+    ) -> Result<Option<u64>> {
+        if let Some((c, r)) = size {
+            otto_pty::validate_resize(c, r)?;
+        }
+        let mut permit = self.room_authority.entry(id).lock_owned().await;
+        let handle = self
+            .live_handle(id)
+            .ok_or_else(|| Error::Conflict("session is not live".into()))?;
+        permit.human(user, scoped, true, handle.spawn_seq())?;
+        self.grids.with_authority(id, || {
+            let prev = self.size_owner.get(id).map(|e| *e);
+            let allowed = match action {
+                ViewerGrid::Resize => prev.is_none_or(|owner| owner == conn_id),
+                ViewerGrid::Attach => self.grid_state(id).owner.is_none_or(|owner| owner == conn_id),
+                ViewerGrid::Take => true,
+            };
+            if !allowed {
+                tracing::debug!(session = %id, conn = conn_id, "terminal size request from passive viewer ignored");
+                return Ok(prev);
+            }
+            let changed = size.is_some_and(|s| s != handle.size());
+            if let Some((cols, rows)) = size.filter(|_| changed) {
+                handle.resize(cols, rows)?;
+                self.schedule_persist_grid(id, &handle);
+            }
+            let handoff = action != ViewerGrid::Resize && prev != Some(conn_id);
+            if handoff {
+                self.size_owner.insert(id.clone(), conn_id);
+            }
+            if changed || handoff {
+                self.publish_grid(id);
+            }
+            Ok(prev)
+        })
+    }
+
     pub async fn human_claim_size(
         &self,
         id: &Id,
@@ -3690,13 +3752,9 @@ impl SessionManager {
         scoped: bool,
         conn_id: u64,
     ) -> Result<()> {
-        let mut permit = self.room_authority.entry(id).lock_owned().await;
-        let handle = self
-            .live_handle(id)
-            .ok_or_else(|| Error::Conflict("session is not live".into()))?;
-        permit.human(user, scoped, true, handle.spawn_seq())?;
-        self.note_input_authority(id, conn_id);
-        Ok(())
+        self.viewer_grid(id, user, scoped, conn_id, ViewerGrid::Take, None)
+            .await
+            .map(|_| ())
     }
 
     /// Human bracketed paste and delayed Enter share one revocable epoch.

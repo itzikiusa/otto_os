@@ -49,6 +49,12 @@ pub struct ParsedUsage {
 /// model, and the cwd shape can vary, so callers must tolerate `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CodexMeta {
+    /// The explicit spawn edge in a subagent rollout. An absent edge is
+    /// different from a pre-attribution checkpoint that never looked for one.
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub lineage_checked: bool,
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub model: Option<String>,
@@ -520,6 +526,12 @@ pub fn parse_codex_session_meta(line: &str) -> Option<CodexMeta> {
         .or_else(|| v.get("model"))
         .and_then(crate::codex::model_name);
     Some(CodexMeta {
+        parent_thread_id: scope
+            .pointer("/source/subagent/thread_spawn/parent_thread_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+        lineage_checked: true,
         session_id,
         cwd,
         model,

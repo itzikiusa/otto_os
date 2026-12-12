@@ -18,6 +18,7 @@
 //! Only complete transcript lines are consumed. A failed journal commit stops
 //! source advancement until retry succeeds; corrupt journals stop ingestion.
 
+mod homes;
 mod native;
 mod oversized;
 mod owner;
@@ -121,6 +122,7 @@ pub struct UsageTailer {
     roots_env: RootsEnv,
     /// The Claude/Codex roots of the last full listing (labels + kinds).
     roots: TranscriptRoots,
+    provider_families: homes::Families,
     cursors: CursorStore,
     /// Size of each transcript when it was last tailed (memory only). Change
     /// detection compares against THIS, not the cursor: the cursor stops at
@@ -131,6 +133,8 @@ pub struct UsageTailer {
     /// at rollout creation and never changes, so it is read at most once per
     /// file per daemon lifetime (and only once the file has new bytes).
     codex_meta: HashMap<PathBuf, crate::CodexMeta>,
+    /// Derived from cached rollout headers. Never use a shared cwd for ownership.
+    codex_parents: HashMap<String, String>,
     /// Response-level dedup for claude lines (see module docs).
     seen: SeenKeys,
     /// Folds a streamed response's lines into its FINAL usage.
@@ -205,8 +209,10 @@ struct SessionRef {
 /// Attribution indexes, rebuilt from the `sessions` table on demand.
 #[derive(Default)]
 struct Attribution {
-    /// claude: `provider_session_id` (= transcript filename stem) → session.
-    by_provider_session: HashMap<String, SessionRef>,
+    /// Session ids are scoped to a CLI family. The owner retains the actual
+    /// provider slug, including when several aliases share one directory.
+    claude: HashMap<String, SessionRef>,
+    codex: HashMap<String, SessionRef>,
     by_provider_identity: HashMap<(String, String), SessionRef>,
 }
 
@@ -229,6 +235,7 @@ impl UsageTailer {
             pool,
             // Filled by the first listing (`list_files`, before any watch).
             roots: TranscriptRoots::default(),
+            provider_families: homes::Families::new(),
             roots_env: RootsEnv::default(),
             data_dir: data_dir.clone(),
             grok_root: home.join(".grok"),
@@ -238,6 +245,7 @@ impl UsageTailer {
             cursors,
             last_size: HashMap::new(),
             codex_meta: HashMap::new(),
+            codex_parents: HashMap::new(),
             seen,
             folder: ResponseFolder::new(RECENT_RESPONSES_CAP),
             held: HashMap::new(),
@@ -311,8 +319,8 @@ impl UsageTailer {
     /// collects changed `*.jsonl` paths; the loop wakes on them (debounced),
     /// stats and tails only those. A full listing runs at boot, every
     /// RECONCILE_INTERVAL, and whenever the watcher reports dropped events.
-    /// The 20 s timer is armed only while a streamed response is held (its
-    /// release needs a quiet period). No watcher → the old 20 s full scan.
+    /// A 20 s timer checks for owner changes. With no watcher, fall back
+    /// to a full scan on that interval.
     pub fn start(mut self) -> UsageTailerHandle {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_task = Arc::clone(&cancel);
@@ -381,10 +389,19 @@ impl UsageTailer {
             let dirty: Arc<std::sync::Mutex<DirtySet>> = Arc::default();
             let mut watch = TranscriptWatch::new(Arc::clone(&dirty), Arc::clone(&fs_wake));
             let mut last_full: Option<Instant> = None;
+            let generation = self.generation;
+            let mut roots_gen = generation();
             loop {
                 if cancel_task.load(Ordering::Relaxed) {
                     return;
                 }
+                // A new session can create a previously unwatched account or
+                // shadow directory. Check the roots before choosing a path-only
+                // pass, but never walk the transcript trees just for an id write.
+                let current_gen = generation();
+                let roots_changed = current_gen != roots_gen && self.refresh_roots().await;
+                roots_gen = current_gen;
+                let mut watch_added = false;
                 if let Some(w) = watch.as_mut() {
                     let mut roots: Vec<_> = self.roots.all_dirs().map(Path::to_path_buf).collect();
                     // Native providers too: an event-driven pass only scans
@@ -392,13 +409,15 @@ impl UsageTailer {
                     roots.push(self.grok_sessions_root());
                     roots.push(self.muse_sessions_root());
                     roots.extend(self.agy_roots());
-                    w.ensure_roots(&roots);
+                    watch_added = w.ensure_roots(&roots);
                 }
                 let (paths, rescan) = {
                     let mut d = dirty.lock().unwrap_or_else(|e| e.into_inner());
                     (std::mem::take(&mut d.paths), std::mem::take(&mut d.rescan))
                 };
                 let full = watch.is_none()
+                    || roots_changed
+                    || watch_added
                     || rescan
                     || last_full.is_none_or(|t| t.elapsed() >= RECONCILE_INTERVAL);
                 let res = if full {
@@ -410,15 +429,27 @@ impl UsageTailer {
                 if let Err(e) = res {
                     tracing::warn!("usage tailer: scan failed: {e}");
                 }
-                let timeout = if watch.is_none() || !self.held.is_empty() {
-                    SCAN_INTERVAL
-                } else {
-                    RECONCILE_INTERVAL
-                        .saturating_sub(last_full.map(|t| t.elapsed()).unwrap_or_default())
-                };
-                // One timer per pass; dropping the handle wakes us at once.
+                let timeout =
+                    if watch.is_none() || !self.held.is_empty() || !self.owner_wait.is_empty() {
+                        SCAN_INTERVAL
+                    } else {
+                        RECONCILE_INTERVAL
+                            .saturating_sub(last_full.map(|t| t.elapsed()).unwrap_or_default())
+                    };
+                // The idle probe only reads one atomic. A new unwatched tree
+                // cannot generate an FSEvent to wake us.
                 tokio::select! {
-                    _ = tokio::time::sleep(timeout) => {}
+                    _ = async {
+                        let mut remaining = timeout;
+                        while remaining > SCAN_INTERVAL {
+                            tokio::time::sleep(SCAN_INTERVAL).await;
+                            if generation() != roots_gen {
+                                return;
+                            }
+                            remaining -= SCAN_INTERVAL;
+                        }
+                        tokio::time::sleep(remaining).await;
+                    } => {}
                     _ = fs_wake.notified() => {
                         // Debounce: an agent writes a burst of lines; take
                         // them in one pass.
@@ -483,6 +514,20 @@ impl UsageTailer {
             if self.cursors.contains(&f) && self.codex_counters.contains(&codex_thread_uuid(&f)) {
                 continue;
             }
+            // A newly supported root, or a rollout written while the daemon
+            // was down, must start at byte zero. Never prime its counter with
+            // the final snapshot (even on a second boot before the first scan).
+            let catchup = self.checkpoint_initialized
+                || self
+                    .roots
+                    .codex
+                    .iter()
+                    .any(|root| root.kind == RootKind::Extra && f.starts_with(&root.dir));
+            if self.cursors.get(&f) == Some(0) || (!self.cursors.contains(&f) && catchup) {
+                self.cursors.set_if_changed(&f, 0);
+                catchup_files += 1;
+                continue;
+            }
             let mut meta = read_codex_meta(&f).await;
             if let Some(m) = &mut meta {
                 if let Some(model) =
@@ -504,8 +549,8 @@ impl UsageTailer {
                     self.cursors.set(&f, 0);
                     catchup_files += 1;
                 } else {
-                    // Preserve the existing no-historical-backfill policy for
-                    // sessions Otto has never observed.
+                    // First adoption of an existing default or account tree:
+                    // preserve the legacy no-historical-backfill policy.
                     self.cursors.set(&f, size);
                     seeded += 1;
                 }
@@ -514,7 +559,7 @@ impl UsageTailer {
                 new_baseline_sessions.insert(session_id.clone());
             }
             if let Some(m) = &meta {
-                self.codex_meta.insert(f.clone(), m.clone());
+                self.remember_codex_meta(&f, m.clone());
             }
             let model = meta
                 .and_then(|m| m.model)
@@ -634,6 +679,25 @@ impl UsageTailer {
         self.release_held(|f| grew.get(f).is_none_or(|t| t.elapsed() >= HOLD_IDLE));
         self.held_grew = grew;
         self.held_grew.retain(|f, _| self.held.contains_key(f));
+        // A watcher batch is unordered. Index new parent headers before a
+        // grandchild can be billed. Upgrade old checkpoints without replaying
+        // tokens or resetting the latest model read from a turn_context.
+        for (file, size) in codex {
+            if *size == 0 || self.codex_meta.get(file).is_some_and(|m| m.lineage_checked) {
+                continue;
+            }
+            if let Some(mut meta) = read_codex_meta(file).await {
+                let cursor = self.cursors.get(file).unwrap_or(0);
+                if let Some(model) = self.codex_meta.get(file).and_then(|m| m.model.clone()) {
+                    meta.model = Some(model);
+                } else if cursor > 0 && cursor != *size {
+                    if let Some(model) = read_codex_model(file, cursor).await {
+                        meta.model = Some(model);
+                    }
+                }
+                self.remember_codex_meta(file, meta);
+            }
+        }
         for (file, size) in codex {
             if self.commit_failed {
                 return;
@@ -706,6 +770,7 @@ impl UsageTailer {
             serde_json::from_value(state["held_attr"].take()).map_err(|e| e.to_string())?;
         self.codex_meta =
             serde_json::from_value(state["codex_meta"].take()).map_err(|e| e.to_string())?;
+        self.index_codex_parents();
         self.held_providers = match state.get_mut("held_providers") {
             Some(value) => serde_json::from_value(value.take()).map_err(|e| e.to_string())?,
             None => HashMap::new(),
@@ -798,6 +863,7 @@ impl UsageTailer {
         if self.codex_meta.len() > codex.len() {
             let live: HashSet<&PathBuf> = codex.iter().map(|(f, _)| f).collect();
             self.codex_meta.retain(|f, _| live.contains(f));
+            self.index_codex_parents();
         }
         if self.last_size.len() > claude.len() + codex.len() {
             let live: HashSet<&PathBuf> =
@@ -807,15 +873,48 @@ impl UsageTailer {
         self.forget_stale_owner_waits();
     }
 
-    /// List both transcript trees (with sizes) in ONE blocking task.
-    async fn list_files(&mut self) -> (Vec<(PathBuf, u64)>, Vec<(PathBuf, u64)>) {
-        let (home, data_dir, env) = (
+    /// Read only settings and home paths. Refreshing an alias can change
+    /// attribution without changing the physical roots (shared home).
+    async fn refresh_roots(&mut self) -> bool {
+        let (home, data, env) = (
             self.home.clone(),
             self.data_dir.clone(),
             self.roots_env.clone(),
         );
+        let providers = match otto_state::SettingsRepo::new(self.pool.clone())
+            .get("providers")
+            .await
+        {
+            Ok(specs) => specs.unwrap_or_default(),
+            Err(e) => {
+                tracing::warn!("usage tailer: provider settings unavailable: {e}");
+                if !self.roots.claude.is_empty() {
+                    return false;
+                }
+                serde_json::Value::Null
+            }
+        };
+        let Ok((roots, families)) =
+            tokio::task::spawn_blocking(move || homes::discover(&env, &home, &data, providers))
+                .await
+        else {
+            tracing::warn!("usage tailer: home discovery failed");
+            return false;
+        };
+        if families != self.provider_families {
+            self.provider_families = families;
+            self.attr = None;
+        }
+        let changed = self.roots != roots;
+        self.roots = roots;
+        changed
+    }
+
+    /// List both transcript trees (with sizes) in ONE blocking task.
+    async fn list_files(&mut self) -> (Vec<(PathBuf, u64)>, Vec<(PathBuf, u64)>) {
+        self.refresh_roots().await;
+        let roots = self.roots.clone();
         match tokio::task::spawn_blocking(move || {
-            let roots = env.discover(&home, &data_dir);
             let mut seen = HashSet::new();
             let mut unique = |files: Vec<(PathBuf, u64)>, out: &mut Vec<(PathBuf, u64)>| {
                 for (path, size) in files {
@@ -832,14 +931,11 @@ impl UsageTailer {
             for root in roots.codex_dirs() {
                 unique(list_codex_files_under(root), &mut codex);
             }
-            (roots, claude, codex)
+            (claude, codex)
         })
         .await
         {
-            Ok((roots, claude, codex)) => {
-                self.roots = roots;
-                (claude, codex)
-            }
+            Ok(files) => files,
             Err(error) => {
                 tracing::warn!("usage tailer: source discovery failed: {error}");
                 (Vec::new(), Vec::new())
@@ -900,36 +996,51 @@ impl UsageTailer {
 
     /// Claude attribution: transcript stem → Otto session (miss-refreshing).
     async fn lookup_claude(&mut self, stem: &str) -> Option<SessionRef> {
-        if let Some(s) = self.attribution().await.by_provider_session.get(stem) {
+        if let Some(s) = self.attribution().await.claude.get(stem) {
             return Some(s.clone());
         }
         if !self.refresh_after_miss().await {
             return None;
         }
-        self.attr.as_ref()?.by_provider_session.get(stem).cloned()
+        self.attr.as_ref()?.claude.get(stem).cloned()
     }
 
-    /// Exact provider session identity is authoritative. A shared cwd does
-    /// not establish ownership, even when only one Otto session happens to exist.
+    fn remember_codex_meta(&mut self, file: &Path, m: crate::CodexMeta) {
+        if let (Some(child), Some(parent)) = (&m.session_id, &m.parent_thread_id) {
+            self.codex_parents.insert(child.clone(), parent.clone());
+        }
+        self.codex_meta.insert(file.to_path_buf(), m);
+    }
+
+    fn index_codex_parents(&mut self) {
+        self.codex_parents = self
+            .codex_meta
+            .values()
+            .filter_map(|m| Some((m.session_id.clone()?, m.parent_thread_id.clone()?)))
+            .collect();
+    }
+
+    /// Prefer the nearest explicitly owned ancestor. The bound also stops
+    /// malformed cycles. Counters remain keyed by the individual child.
+    fn codex_owner(&self, session_id: &str) -> Option<SessionRef> {
+        let attr = self.attr.as_ref()?;
+        let mut id = session_id;
+        for _ in 0..32 {
+            if let Some(owner) = attr.codex.get(id) {
+                return Some(owner.clone());
+            }
+            id = self.codex_parents.get(id)?;
+        }
+        None
+    }
+
     async fn lookup_codex(&mut self, session_id: &str) -> Option<SessionRef> {
-        if let Some(s) = self
-            .attribution()
-            .await
-            .by_provider_session
-            .get(session_id)
-            .filter(|s| s.provider == "codex")
-        {
-            return Some(s.clone());
+        self.attribution().await;
+        let found = self.codex_owner(session_id);
+        if found.is_some() || !self.refresh_after_miss().await {
+            return found;
         }
-        if !self.refresh_after_miss().await {
-            return None;
-        }
-        self.attr
-            .as_ref()?
-            .by_provider_session
-            .get(session_id)
-            .filter(|s| s.provider == "codex")
-            .cloned()
+        self.codex_owner(session_id)
     }
 
     /// Rebuild exact provider-session attribution from the current session rows.
@@ -944,6 +1055,7 @@ impl UsageTailer {
             }
         };
         let mut attr = Attribution::default();
+        let mut families = self.provider_families.clone();
         // Only rows with a provider-session id can be looked up; the rest
         // (most of a long install's history) build nothing, not even a ref.
         for r in rows {
@@ -955,9 +1067,19 @@ impl UsageTailer {
                 workspace_id: r.workspace_id,
                 provider: r.provider,
             };
-            attr.by_provider_identity
-                .insert((sref.provider.clone(), psid.clone()), sref.clone());
-            attr.by_provider_session.insert(psid, sref);
+            // Retained sessions can outlive their provider configuration.
+            // Infer known slugs once per rebuild, including historical aliases.
+            let family = families.entry(sref.provider.clone()).or_insert_with(|| {
+                otto_core::provider::infer_model_family(None, "", &sref.provider)
+                    .unwrap_or_default()
+            });
+            match family.as_str() {
+                "claude" => attr.claude.insert(psid, sref),
+                "codex" => attr.codex.insert(psid, sref),
+                _ => attr
+                    .by_provider_identity
+                    .insert((sref.provider.clone(), psid), sref),
+            };
         }
         attr
     }
@@ -1094,7 +1216,7 @@ impl UsageTailer {
                     }
                 }
                 if let Some(m) = &m {
-                    self.codex_meta.insert(file.to_path_buf(), m.clone());
+                    self.remember_codex_meta(file, m.clone());
                 }
                 m
             }
@@ -1127,6 +1249,17 @@ impl UsageTailer {
                 return Ok(());
             }
             self.owner_wait.remove(file);
+            let provider = sref
+                .as_ref()
+                .map(|s| s.provider.as_str())
+                .or_else(|| {
+                    self.roots
+                        .codex
+                        .iter()
+                        .find(|r| file.starts_with(&r.dir))
+                        .map(|r| r.label.as_str())
+                })
+                .unwrap_or("codex");
             for (_, record) in totals {
                 if let Some(m) = record.model {
                     model = m;
@@ -1154,7 +1287,7 @@ impl UsageTailer {
                     ts: record.timestamp,
                     workspace_id,
                     session_id,
-                    provider: "codex".to_string(),
+                    provider: provider.to_string(),
                     model: parsed.model,
                     kind: "completion".to_string(),
                     input_tokens: parsed.input,
@@ -1312,8 +1445,19 @@ impl TranscriptWatch {
 
     /// Watch every root that exists and isn't watched yet (a missing
     /// `~/.codex/sessions` is picked up once the CLI creates it).
-    fn ensure_roots(&mut self, roots: &[PathBuf]) {
+    /// Return true when a directory just became watchable. Its first write
+    /// may already have happened before watch() registered the path.
+    fn ensure_roots(&mut self, roots: &[PathBuf]) -> bool {
         use notify::Watcher;
+        let mut added = false;
+        let desired: HashSet<_> = roots.iter().collect();
+        self.watched.retain(|path| {
+            if desired.contains(path) {
+                return true;
+            }
+            let _ = self.watcher.unwatch(path);
+            false
+        });
         for root in roots {
             if self.watched.contains(root) || !root.is_dir() {
                 continue;
@@ -1321,10 +1465,12 @@ impl TranscriptWatch {
             match self.watcher.watch(root, notify::RecursiveMode::Recursive) {
                 Ok(()) => {
                     self.watched.insert(root.clone());
+                    added = true;
                 }
                 Err(e) => tracing::warn!("usage tailer: cannot watch {}: {e}", root.display()),
             }
         }
+        added
     }
 }
 
@@ -1786,20 +1932,20 @@ fn rebuild_events(
 /// Read just the first line of a codex rollout file and parse its session_meta.
 /// Reads a bounded head (the meta line is small) to avoid loading large files.
 async fn read_codex_meta(file: &Path) -> Option<crate::CodexMeta> {
-    use std::io::Read;
+    use std::io::{BufRead, BufReader, Read};
     let path = file.to_path_buf();
-    let head = tokio::task::spawn_blocking(move || -> Option<String> {
-        let mut f = std::fs::File::open(&path).ok()?;
-        // Session meta is the first line; 64 KiB is far more than enough.
-        let mut buf = vec![0u8; 64 * 1024];
-        let n = f.read(&mut buf).ok()?;
-        buf.truncate(n);
-        Some(String::from_utf8_lossy(&buf).into_owned())
+    // Base instructions can exceed 64 KiB. Grow only to the first line,
+    // keep a hard ceiling, and decode large headers off the async runtime.
+    tokio::task::spawn_blocking(move || {
+        let f = std::fs::File::open(&path).ok()?;
+        let mut head = String::new();
+        BufReader::new(f.take(4 * 1024 * 1024))
+            .read_line(&mut head)
+            .ok()?;
+        parse_codex_session_meta(&head)
     })
     .await
-    .ok()??;
-    let first = head.lines().next()?;
-    parse_codex_session_meta(first)
+    .ok()?
 }
 
 /// Search backward through a bounded tail of a rollout for its newest
@@ -1865,6 +2011,21 @@ fn codex_thread_uuid(file: &Path) -> String {
 #[allow(clippy::disallowed_methods)] // tests: plain sync fs is fine
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_parent_after_long_instructions_is_read_from_first_line_only() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let meta = serde_json::json!({"type":"session_meta","payload":{"base_instructions":"x".repeat(72*1024),"id":"worker","source":{"subagent":{"thread_spawn":{"parent_thread_id":"owner"}}}}});
+        std::fs::write(f.path(), format!("{meta}\nnot metadata\n")).unwrap();
+        assert_eq!(
+            read_codex_meta(f.path())
+                .await
+                .unwrap()
+                .parent_thread_id
+                .as_deref(),
+            Some("owner")
+        );
+    }
 
     #[test]
     fn codex_thread_uuid_from_rollout_filename() {
@@ -2879,6 +3040,32 @@ mod accounting_tests {
         assert_eq!(recovered.pending_events[0].input_tokens, 0);
         assert_eq!(recovered.pending_events[0].output_tokens, 10);
         assert_eq!(recovered.pending_events[0].cache_read_tokens, 40);
+
+        // A grandchild arrives first. Parent and child both have independent
+        // cumulative counters, even after the parent session was removed.
+        sqlx::query("DELETE FROM sessions WHERE id='a'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        recovered.rebuild_attribution().await;
+        let mut files = Vec::new();
+        for (child, parent) in [("leaf", "worker"), ("worker", "provider-a")] {
+            let path = root.join(format!("rollout-{child}.jsonl"));
+            let meta = serde_json::json!({"type":"session_meta","payload":{"id":child,"source":{"subagent":{"thread_spawn":{"parent_thread_id":parent}}}}});
+            let data = format!("{meta}\n{}\n", token(22, 2, 10));
+            std::fs::write(&path, &data).unwrap();
+            files.push((path, data.len() as u64));
+        }
+        recovered.tail_listed(&[], &files).await;
+        recovered.tail_listed(&[], &files).await;
+        assert_eq!(recovered.pending_events.len(), 3);
+        for event in &recovered.pending_events[1..] {
+            assert_eq!(event.session_id, "a");
+            assert_eq!(event.workspace_id, "w");
+            assert_eq!(event.input_tokens, 20);
+        }
+        recovered.codex_parents.insert("loop".into(), "loop".into());
+        assert!(recovered.lookup_codex("loop").await.is_none());
         usage.shutdown().await;
         pool.close().await;
         let _ = tokio::fs::remove_dir_all(root).await; // best-effort: the engine may still be closing files

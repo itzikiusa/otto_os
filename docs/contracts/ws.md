@@ -85,11 +85,11 @@ reconnect on close (`crates/otto-sessions/src/ws.rs`).
 ### Client → server (JSON text frames)
 
 ```json
-{"type":"input","data":"<base64 bytes>","user":true}
+{"type":"input","data":"<base64 bytes>","user":true,"cols":120,"rows":32}  // optional measured grid on direct input
 {"type":"resize","cols":120,"rows":32}
 {"type":"scrollback","lines":2000,"cols":160,"rows":48}   // snapshot request; optional grid = "resize to this first" (see below)
 {"type":"search","query":"foo"}                     // server-side ring-buffer search (see below)
-{"type":"claim","cols":160,"rows":48}               // claim size authority (focus / window back / Redraw); optional grid = "and resize to this" (see Size authority)
+{"type":"claim","cols":160,"rows":48}               // explicit takeover with a grid, passive attach without one
 {"type":"pause"}                                    // flow control: stop sending me output (see below)
 {"type":"resume"}                                   // flow control: send again (+ one snapshot if anything was held back)
 {"type":"resync","lines":2000}                      // (optional "cols"/"rows" as on scrollback) typed over a dropped local backlog: discard my queued output, send ONE snapshot (see below)
@@ -203,21 +203,17 @@ already in flight cannot be recalled; authorized writes use chunks of at most
 256 bytes, with a fresh epoch check before each attempt. Ending the room leaves
 its process alive.
 
-**Size authority.** Multiple viewers share one PTY; the connection that most
-recently sent `input` or `claim` (editor+ only) owns the session's size, and
-`resize` frames from other connections are ignored while the owner is
-attached (a passive tile/preview/idle phone tab can no longer pin a wide
-pane's TUI to its own small grid). Authority is STICKY: a detaching owner
-does NOT release it — while the user is away from the pane the session keeps
-the pane's grid (agent output printed meanwhile stays at the owner's width
-instead of being hard-wrapped narrow forever); only a newer `claim`/`input`
-transfers the right, and a daemon restart clears the map. The PRIMARY
-session pane sends `claim` immediately on attach (before its first `resize`)
-— without that, a session nobody has typed into has no owner and the LAST
-viewer to attach/refit set the grid, letting a later-attaching preview
-shrink an open pane. Preview / monitor embeds must never claim on attach; a
-session only ever watched by claim-less embeds (vault-run / workflow panels)
-stays first-come-sized.
+**Size authority.** Each session has one PTY. A primary pane sends a bare
+`claim` on attach. This only succeeds if no other attached viewer controls
+the grid. Previews do not claim. A successful claim sticks until a new claim
+or keystroke takes over, including while the owner is detached. An explicit
+`claim` with both dimensions takes control and sizes the PTY. Merely returning
+to a window or opening the software keyboard does not take control.
+A direct user `input` may include both `cols` and `rows` to transfer the grid
+before queuing the keystroke. Emulator replies (`user:false`) never claim or
+apply dimensions. All permissions, including room driver restrictions, still
+apply. Passive resize requests are checked against the current owner at the
+moment of resize. A detached owner's last grid stays in effect until claimed.
 
 **Grid feed (`grid`, server → client).** Every viewer is told the PTY's real
 grid and who sizes it: once right after the attach `status`, then on every
@@ -228,19 +224,19 @@ closing, a respawn:
 {"type":"grid","cols":100,"rows":30,"owner":"other"}  // "self" = this socket owns the size, "other" = another ATTACHED socket does, "none" = nobody attached does
 ```
 
-`cols`/`rows` are 0 while no process is live. A viewer whose own grid differs
-from `cols`×`rows` is receiving output laid out for another grid (a remote
-browser that typed re-sized the PTY: TUI frames land on the wrong cells and,
-with fewer PTY rows, the pane's bottom rows are never repainted). Otto's
-terminal then (a) shows "sized for another window" with a one-click take-over
-while `owner` is `"other"`; (b) on the PRIMARY pane, takes the grid back by
-itself when `owner` is `"none"` (the other viewer left; authority is still
-sticky server-side, so only a claim moves it) and when the window regains
-focus; and (c) once `owner` is `"self"` at its own grid, rebuilds from ONE
-`scrollback` snapshot, since its buffer was painted at the foreign grid.
-`claim` with `cols`+`rows` claims and resizes in one step: a bare `claim`
-left the PTY at the old owner's grid until the client happened to resize.
-Older servers send no `grid` and ignore the claim's grid.
+`cols`/`rows` are 0 while no process is live. Other viewers mirror the
+owner's grid for terminal output and retain their own preferred dimensions
+for explicit takeover. The visible primary viewer can reclaim a vacant grid
+after the other viewer disconnects. Older servers ignore extra input fields,
+so clients can precede the first keystroke with a sized claim.
+
+A nonempty `scrollback` reply, both JSON and binary header, may also include
+`cols`, `rows` and `grid_revision`. These describe the captured screen.
+The grid revision changes on resize within an epoch, even if the final size
+matches the original. The daemon replaces a snapshot invalidated during
+formatting with a new capture and subscription. Render replay at the captured
+size so screen clearing and cursor addressing also work across different
+viewer heights. For older servers use the latest grid feed.
 
 **Resize semantics.** A `resize` matching the PTY's current grid is dropped
 server-side before the ioctl — no SIGWINCH, no emulator rewrap, no meta
@@ -1848,7 +1844,15 @@ published on the streaming path, never through the internal bus.
   pending background work (api.md "Background work and the agent's own
   turns"); `provider_session.capabilities` (`{steer, images, files,
   efforts?, plan}`) is what the running driver reported after its handshake
-  (api.md `RuntimeSession.capabilities`). The Codex effort list describes
+  (api.md `RuntimeSession.capabilities`). ACP configuration changes publish
+  a fresh list, including no tiers when only the default remains. A partial
+  update without the effort option keeps the previous list. `provider_session.effort`
+  is the current reasoning pin, or null for default. A prompt's ACP effort
+  changes the session and its original turn only on acknowledgement.
+  A Grok `user_message` with a pending interjection has status `pending`,
+  `completed` on acceptance, `failed` on rejection or `interrupted` if
+  delivery is uncertain. It can include an explanatory `error`.
+  The Codex effort list describes
   the driver. Intersect it with the chosen account and model's
   `supported_efforts` to populate a picker. `provider_session.title` is the
   thread's title (a rename, or the agent's own name for it while
@@ -1857,11 +1861,11 @@ published on the streaming path, never through the internal bus.
   `modelUsage.contextWindow`, Codex `thread/tokenUsage/updated`, ACP
   `usage_update {used, size}`, pi's last message usage vs the model's
   `contextWindow`). In `provider_turn.turn_token_usage`, input includes cache
-  reads. A provider omitting required input or output totals sets the optional
+  reads and writes. A provider omitting required input or output totals sets the optional
   `unreported` to `input`, `output` or `both`. This includes a cost-only update.
   Numeric fields stay present for compatibility and may be partial. Show
   a lower bound only when positive counts are known.
-  Optional `cached_input_tokens` and `reasoning_tokens` preserve a
+  Optional `cached_input_tokens` (reads), `cache_write_tokens` and `reasoning_tokens` preserve a
   reported zero. An absent counter means the provider did not supply it.
   Gemini, OpenCode and Antigravity report reasoning separately from output.
   Codex and Claude include it in output. `provider_turn.turn_token_usage.cost_usd` is what the turn

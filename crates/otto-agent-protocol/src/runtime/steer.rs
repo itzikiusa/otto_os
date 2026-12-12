@@ -116,8 +116,14 @@ pub(super) async fn steer_turn(
         };
         let epoch = proc.epoch;
         let mut user = item(
-            format!("{turn_id}:steer:{}", new_id()),
-            TurnItemStatus::Completed,
+            step.pending_steer_id
+                .clone()
+                .unwrap_or_else(|| format!("{turn_id}:steer:{}", new_id())),
+            if step.pending_steer_id.is_some() {
+                TurnItemStatus::Pending
+            } else {
+                TurnItemStatus::Completed
+            },
             None,
             TurnItemKind::UserMessage {
                 text: req.text.clone(),
@@ -132,7 +138,10 @@ pub(super) async fn steer_turn(
             mode_change,
         };
         let Some((rpc_id, receipt)) = confirmed_write else {
-            let response = pending.publish(inner, live, &mut st, (!agy).then_some(req));
+            if let Some(item_id) = step.pending_steer_id.take() {
+                watch_interjection(inner, live, item_id);
+            }
+            let response = pending.publish(inner, live, &mut st, (!acp_steer).then_some(req));
             apply_step_opts(inner, live, &mut st, step, true, true);
             return Ok(Some(response));
         };
@@ -245,13 +254,67 @@ impl SteerItem {
         if let Some(req) = effort {
             selection::accept_effort(inner, live, st, req);
         }
+        let pending_steer_id =
+            (self.user.status == TurnItemStatus::Pending).then(|| self.user.id.clone());
         upsert_item(inner, live, st, self.user);
         st.session.last_active_at = Utc::now();
         RuntimePromptResp {
             turn_id: self.turn_id,
             sequence: st.session.last_sequence,
             queued_id: None,
-            steered: true,
+            steered: pending_steer_id.is_none(),
+            pending_steer_id,
         }
     }
+}
+
+fn watch_interjection(inner: &Arc<Inner>, live: &Arc<Live>, item_id: Id) {
+    let inner = Arc::downgrade(inner);
+    let live = Arc::downgrade(live);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let (Some(inner), Some(live)) = (inner.upgrade(), live.upgrade()) else {
+            return;
+        };
+        let mut st = live.lock();
+        settle_interjection(
+            &inner,
+            &live,
+            &mut st,
+            &item_id,
+            TurnItemStatus::Interrupted,
+        );
+    });
+}
+
+pub(super) fn settle_interjection(
+    inner: &Inner,
+    live: &Live,
+    st: &mut State,
+    item_id: &Id,
+    status: TurnItemStatus,
+) {
+    let Some(mut user) = st
+        .proj
+        .items
+        .get(item_id)
+        .filter(|i| {
+            matches!(i.kind, TurnItemKind::UserMessage { .. })
+                && (i.status == TurnItemStatus::Pending
+                    || (i.status == TurnItemStatus::Interrupted
+                        && status != TurnItemStatus::Interrupted))
+        })
+        .cloned()
+    else {
+        return;
+    };
+    user.status = status;
+    user.error = match status {
+        TurnItemStatus::Failed => Some("Grok declined this message.".into()),
+        TurnItemStatus::Interrupted => {
+            Some("Delivery unconfirmed. Check the reply before resending.".into())
+        }
+        _ => None,
+    };
+    upsert_item(inner, live, st, user);
 }

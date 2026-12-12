@@ -439,28 +439,49 @@ pub(crate) fn extract_tool_output(up: &Value) -> Option<String> {
 }
 
 pub(crate) fn parse_grok_usage(u: Option<&Value>) -> Option<TurnTokenUsage> {
-    let u = u?.as_object()?;
-    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let usage = u?;
+    // The top level mirrors the sum of the per-model rows. Use only one
+    // source, matching otto_transcript::grok_usage, even for multiple models.
+    if let Some(rows) = usage
+        .get("modelUsage")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        return rows
+            .values()
+            .filter_map(grok_model_usage)
+            .reduce(|mut total, row| {
+                total.add(&row);
+                total
+            });
+    }
+    grok_model_usage(usage)
+}
+
+fn grok_model_usage(u: &Value) -> Option<TurnTokenUsage> {
+    let n = |k: &str| u.get(k).and_then(Value::as_u64);
     let input = n("inputTokens");
     let output = n("outputTokens");
-    let cached = n("cachedReadTokens");
-    let reasoning = n("reasoningTokens").max(n("thoughtTokens"));
-    if input == 0 && output == 0 && cached == 0 && reasoning == 0 {
+    let read = n("cachedReadTokens");
+    let write = n("cacheCreationTokens").or_else(|| n("cachedWriteTokens"));
+    let reasoning = n("reasoningTokens").or_else(|| n("thoughtTokens"));
+    if ![input, output, read, write, reasoning]
+        .into_iter()
+        .flatten()
+        .any(|n| n > 0)
+    {
         return None;
     }
     Some(TurnTokenUsage {
-        unreported: TurnTokenUsage::missing_counts(
-            u.get("inputTokens").and_then(Value::as_u64),
-            u.get("outputTokens").and_then(Value::as_u64),
-        ),
-        input_tokens: input,
-        output_tokens: output,
-        cached_input_tokens: u.get("cachedReadTokens").and_then(Value::as_u64),
-        reasoning_tokens: u
-            .get("reasoningTokens")
-            .and_then(Value::as_u64)
-            .max(u.get("thoughtTokens").and_then(Value::as_u64)),
-        cost_usd: None,
+        unreported: TurnTokenUsage::missing_counts(input, output),
+        input_tokens: input.unwrap_or(0),
+        output_tokens: output.unwrap_or(0),
+        cached_input_tokens: read,
+        cache_write_tokens: write,
+        reasoning_tokens: reasoning,
+        cost_usd: n("costUsdTicks")
+            .filter(|v| *v > 0)
+            .map(|ticks| ticks as f64 / otto_transcript::grok_usage::COST_USD_TICKS_PER_USD as f64),
     })
 }
 

@@ -99,6 +99,13 @@ pub(super) fn inherit_tools(
     let Some(dst) = m.as_object_mut() else {
         return;
     };
+    // Linked questions and council comparisons belong to their opener's
+    // surface even across providers. Never override an engine-owned source.
+    if from.get("usage_surface").and_then(|v| v.as_str()) == Some("ide")
+        && !dst.contains_key("source")
+    {
+        dst.insert("usage_surface".into(), serde_json::json!("ide"));
+    }
     for k in [
         "mcp_profiles",
         "browser",
@@ -903,7 +910,7 @@ mod tests {
         let mut lead = session(RuntimeProvider::Claude);
         lead.meta = Some(serde_json::json!({
             "mcp_profiles": ["db"], "browser": true, "network_profile_id": "vpn",
-            "account_id": "work", "personal_agent": "ops",
+            "account_id": "work", "personal_agent": "ops", "usage_surface": "ide",
         }));
         let mut meta = Some(child_meta(&lead.id, ChildOpener::Agent));
         inherit_tools(&lead, RuntimeProvider::Codex, &mut meta);
@@ -911,6 +918,10 @@ mod tests {
         assert_eq!(m["mcp_profiles"], serde_json::json!(["db"]));
         assert_eq!(m["browser"], true);
         assert_eq!(m["network_profile_id"], "vpn");
+        assert_eq!(m["usage_surface"], "ide");
+        let mut worker = Some(serde_json::json!({"source": "thread_flow"}));
+        inherit_tools(&lead, RuntimeProvider::Codex, &mut worker);
+        assert!(worker.unwrap().get("usage_surface").is_none());
         assert!(m.get("account_id").is_none(), "another CLI's account");
         assert!(m.get("personal_agent").is_none());
         assert_eq!(m["child_of"]["id"], "kid");

@@ -312,21 +312,34 @@ impl AgyState {
             }
         }
 
-        let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        // transcript_full.jsonl carries per-planner token_counts. Older files
+        // keep the counters directly on the step. Never add the two shapes.
+        let counts = v.get("token_counts").filter(|x| x.is_object()).unwrap_or(v);
+        let n = |k: &str| counts.get(k).and_then(Value::as_u64);
+        let read = n("cached_read_tokens").or_else(|| n("cache_read_tokens"));
+        let ram = n("ram_cache_read_tokens");
+        let cached = read
+            .or(ram)
+            .map(|_| read.unwrap_or(0).saturating_add(ram.unwrap_or(0)));
+        let write = n("cache_write_tokens");
         let input = n("input_tokens");
-        let cached = n("cache_read_tokens");
         let output = n("output_tokens");
         let thought = n("thinking_tokens");
-        if input > 0 || cached > 0 || output > 0 || thought > 0 {
-            actions.push(SidebandAction::Usage(TurnTokenUsage {
-                unreported: TurnTokenUsage::missing_counts(
-                    v.get("input_tokens").and_then(Value::as_u64),
-                    v.get("output_tokens").and_then(Value::as_u64),
-                ),
-                input_tokens: input.saturating_add(cached),
-                output_tokens: output,
-                cached_input_tokens: v.get("cache_read_tokens").and_then(Value::as_u64),
-                reasoning_tokens: v.get("thinking_tokens").and_then(Value::as_u64),
+        if [input, cached, write, output, thought]
+            .into_iter()
+            .flatten()
+            .any(|n| n > 0)
+        {
+            actions.push(SidebandAction::UsageDelta(TurnTokenUsage {
+                unreported: TurnTokenUsage::missing_counts(input, output),
+                input_tokens: input
+                    .unwrap_or(0)
+                    .saturating_add(cached.unwrap_or(0))
+                    .saturating_add(write.unwrap_or(0)),
+                output_tokens: output.unwrap_or(0),
+                cached_input_tokens: cached,
+                cache_write_tokens: write,
+                reasoning_tokens: thought,
                 cost_usd: None,
             }));
         }

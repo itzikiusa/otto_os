@@ -60,6 +60,7 @@ async fn high_cardinality_backfill_fits_embedded_memory_limit() {
     let tmp = tempfile::tempdir().unwrap();
     let engine = UsageEngine::start(
         UsageConfig {
+            retain_session_titles: true,
             enabled: true,
             retention_days: 7,
             metrics_interval_secs: 3600,
@@ -200,6 +201,7 @@ async fn backfill_retry_preserves_completed_tiers_and_new_inserts() {
     let tmp = tempfile::tempdir().unwrap();
     let engine = UsageEngine::start(
         UsageConfig {
+            retain_session_titles: true,
             enabled: true,
             retention_days: 7,
             metrics_interval_secs: 3600,
@@ -314,6 +316,7 @@ async fn backfill_recovers_partial_writes_and_lost_acknowledgements() {
         let tmp = tempfile::tempdir().unwrap();
         let engine = UsageEngine::start(
             UsageConfig {
+                retain_session_titles: true,
                 enabled: true,
                 retention_days: 7,
                 metrics_interval_secs: 3600,

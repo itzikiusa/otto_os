@@ -52,6 +52,8 @@ pub struct SecurityPostureCheck {
 pub struct SecurityPostureFacts {
     pub has_encrypted_secrets: bool,
     pub has_plaintext_secrets: bool,
+    /// A new plaintext store may have no on-disk file until the first write.
+    pub plaintext_backend: bool,
     pub orphaned_secret_files: usize,
     pub db_mode: Option<u32>,
     pub tls_dir_mode: Option<u32>,
@@ -92,6 +94,12 @@ pub fn evaluate_security_posture(
             Some(
                 "Complete secrets migration and remove the residual plaintext secrets.json.".into(),
             ),
+        )
+    } else if facts.plaintext_backend {
+        (
+            "warn",
+            "New secrets will be stored in plaintext".to_string(),
+            Some("Enable encrypted storage before saving any credentials.".into()),
         )
     } else if facts.orphaned_secret_files > 0 {
         (
@@ -362,6 +370,19 @@ pub struct SecurityPostureResp {
 #[cfg(test)]
 mod posture_tests {
     use super::*;
+
+    #[test]
+    fn empty_plaintext_store_cannot_report_keychain_protection() {
+        let facts = SecurityPostureFacts {
+            plaintext_backend: true,
+            ..Default::default()
+        };
+        let (overall, checks) = evaluate_security_posture(&facts);
+        assert_ne!(overall, "healthy");
+        let check = checks.iter().find(|c| c.id == "secrets_backend").unwrap();
+        assert_eq!(check.status, "warn");
+        assert!(check.detail.contains("plaintext"));
+    }
 
     #[test]
     fn healthy_baseline_returns_healthy_with_six_passing_checks() {

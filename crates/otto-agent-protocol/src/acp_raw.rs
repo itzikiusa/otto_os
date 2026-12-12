@@ -11,7 +11,7 @@ use super::{AcpDriver, Phase, SegmentKind, Tool};
 use crate::acp_sideband::burst::classify_tool;
 use crate::acp_sideband::grok::{
     extract_diff, extract_location_path, extract_tool_output, extract_update_text,
-    parse_grok_usage, parse_raw_tool_status,
+    parse_raw_tool_status,
 };
 use crate::acp_sideband::SidebandAction;
 use crate::driver::{DriverEvent, DriverStep};
@@ -136,10 +136,11 @@ impl AcpDriver {
                 }
             }
             "turn_completed" => {
-                if let Some(usage) = parse_grok_usage(up.get("usage")) {
-                    if self.state.turn_id.is_some() {
-                        step.push(DriverEvent::Usage(usage));
-                    }
+                if parent_call_id.is_some() || self.state.turn_id.is_none() {
+                    return;
+                }
+                if let Some(usage) = self.turn_usage(up.get("usage")) {
+                    step.push(DriverEvent::Usage(usage));
                 }
                 let raw_stop = up
                     .get("stop_reason")
@@ -565,6 +566,15 @@ impl AcpDriver {
                         steps,
                         explanation: None,
                     });
+                }
+            }
+            SidebandAction::UsageDelta(delta) => {
+                if !is_child_scoped {
+                    self.ensure_autonomous_turn(step);
+                    if self.state.autonomous {
+                        self.state.sideband_usage.add(&delta);
+                        step.push(DriverEvent::Usage(self.state.sideband_usage.clone()));
+                    }
                 }
             }
             SidebandAction::Usage(usage) => {

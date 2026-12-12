@@ -3801,6 +3801,7 @@ fn council_req(
 ) -> otto_core::agent_runtime::CreateCouncilReq {
     otto_core::agent_runtime::CreateCouncilReq {
         prompt: prompt.into(),
+        usage_surface: None,
         title: None,
         cwd: None,
         seats,

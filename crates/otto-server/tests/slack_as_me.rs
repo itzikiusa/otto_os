@@ -480,6 +480,26 @@ async fn a_thread_rule_covers_its_bot_posts_but_never_personal_posts() {
     assert_eq!(st, 201, "{rule}");
     assert_eq!(rule["session_title"], "Daily updates");
     assert_eq!(rule["session_id"], thread);
+    // A read-only policy check must account for the selected thread,
+    // without borrowing the rule for another call or for a personal post.
+    for (session, sender, decision) in [
+        (Some(thread.as_str()), "bot", "matched"),
+        (None, "bot", "ask"),
+        (Some(thread.as_str()), "user", "mandatory"),
+        (Some("missing"), "bot", "unavailable"),
+    ] {
+        let (st, answer) = d.send(
+            "POST",
+            &d.human,
+            "/mcp/auto-approve/slack-preview",
+            Some(json!({
+                "tool":"otto.slack_post_message", "session_id":session,
+                "arguments":{"workspace_id":"ws1","channel":"C00000001","as":sender,"team":"Acme"}
+            })),
+        ).await;
+        assert_eq!(st, 200, "{answer}");
+        assert_eq!(answer["decision"], decision, "{answer}");
+    }
     let (_, catalog) = d.send("GET", &d.human, "/mcp/auto-approve", None).await;
     let tool = |name: &str| {
         catalog["categories"]
@@ -543,4 +563,142 @@ async fn a_thread_rule_covers_its_bot_posts_but_never_personal_posts() {
     sessions.delete(&thread).await.unwrap();
     let (_, list) = d.send("GET", &d.human, "/mcp/auto-approve", None).await;
     assert_eq!(list["rules"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_cannot_follow_the_default_to_another_slack_workspace() {
+    let d = boot().await;
+    let agent = d.agent_session(json!({})).await;
+    let defaults = otto_state::SlackAsMeDefaultsRepo::new(d.pool.clone());
+    // A bad timestamp stops the self-call before transport even if the
+    // approval fence regresses and a call unexpectedly reaches execution.
+    let args = json!({"workspace_id":"ws1","as":"user","channel":"#daily","text":"hello","thread_ts":"invalid"});
+    let mut cards = vec![];
+    for team in ["T1", "T2", "T1"] {
+        defaults
+            .set("alice", Some("ws1"), Some(team))
+            .await
+            .unwrap();
+        let call = d.invoke(&agent, "slack_post_message", args.clone()).await;
+        assert_eq!(call["decision"], "pending_approval", "{call}");
+        assert_eq!(call["executed"], false);
+        cards.push(call["approval_id"].as_str().unwrap().to_owned());
+    }
+    assert_ne!(cards[0], cards[1]);
+    assert_eq!(cards[0], cards[2]);
+    let (_, pending) = d
+        .send("GET", &d.human, "/mcp/approvals?status=pending", None)
+        .await;
+    for (id, team) in cards.iter().zip(["T1", "T2"]) {
+        let card = pending
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id.as_str())
+            .unwrap();
+        assert!(card["detail"].as_str().unwrap().contains(team));
+        let bound: Value =
+            serde_json::from_str(card["args_redacted_json"].as_str().unwrap()).unwrap();
+        assert_eq!(bound["team"], team);
+    }
+    defaults
+        .set("alice", Some("ws1"), Some("T2"))
+        .await
+        .unwrap();
+    let (st, answer) = d
+        .send(
+            "POST",
+            &d.human,
+            &format!("/mcp/approvals/{}/decide", cards[0]),
+            Some(json!({"approved": true})),
+        )
+        .await;
+    assert_eq!(st, 200, "{answer}");
+    let retry = d.invoke(&agent, "slack_post_message", args.clone()).await;
+    assert_eq!(retry["decision"], "pending_approval", "{retry}");
+    assert_eq!(retry["approval_id"], cards[1]);
+    assert_eq!(retry["executed"], false);
+    defaults
+        .set("alice", Some("ws1"), Some("T1"))
+        .await
+        .unwrap();
+    let original = d.invoke(&agent, "slack_post_message", args).await;
+    assert_eq!(original["decision"], "error", "{original}");
+    assert!(original["content"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("thread_ts"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slack_preview_uses_the_rule_gate_without_writing_approvals_or_messages() {
+    let d = boot().await;
+    let route = "/mcp/auto-approve/slack-preview";
+    let agent = d.agent_session(json!({})).await;
+    let post = |channel: &str| json!({"tool":"otto.slack_post_message","arguments":{"workspace_id":"ws1","channel":channel}});
+    let new_rule = |args: Value| json!({"target":"slack_post_message","target_kind":"tool","scope":"workspace","workspace_id":"ws1","args_match":args});
+    let (st, rule) = d
+        .send(
+            "POST",
+            &d.human,
+            "/mcp/auto-approve",
+            Some(new_rule(json!({"channel":"#daily","as":"bot"}))),
+        )
+        .await;
+    assert_eq!(st, 201, "{rule}");
+    let (st, miss) = d
+        .send("POST", &d.human, route, Some(post("C00000001")))
+        .await;
+    assert_eq!(st, 200, "{miss}");
+    assert_eq!(miss["decision"], "ask", "{miss}");
+    assert!(miss["reason"].as_str().unwrap().contains("omitted"));
+    assert!(miss["reason"].as_str().unwrap().contains("channel"));
+    assert_eq!(miss["bot_channel_id"], "C00000001");
+    let (st, rule) = d
+        .send(
+            "POST",
+            &d.human,
+            "/mcp/auto-approve",
+            Some(new_rule(json!({"slack_bot_channel_id":"C00000001"}))),
+        )
+        .await;
+    assert_eq!(st, 201, "{rule}");
+    let (st, _) = d.send("POST", &agent, route, Some(post("C00000001"))).await;
+    assert_eq!(st, 403);
+    for (channel, as_, decision) in [
+        ("C00000001", "bot", "matched"),
+        ("C00000002", "bot", "ask"),
+        ("C00000001", "user", "mandatory"),
+        ("C00000001", "me", "mandatory"),
+    ] {
+        let mut preview = post(channel);
+        preview["arguments"]["as"] = json!(as_);
+        let (st, reply) = d.send("POST", &d.human, route, Some(preview)).await;
+        assert_eq!(st, 200, "{reply}");
+        assert_eq!(reply["decision"], decision, "{reply}");
+        if decision == "matched" {
+            assert_eq!(reply["rule_id"], rule["id"]);
+        }
+    }
+    let (_, pending) = d
+        .send("GET", &d.human, "/mcp/approvals?status=pending", None)
+        .await;
+    assert_eq!(pending, json!([]));
+    let (_, audit) = d.send("GET", &d.human, "/mcp/audit", None).await;
+    assert_eq!(audit, json!([]));
+    // No Slack credentials here. Invalid timestamp stops execution before transport.
+    let args =
+        json!({"workspace_id":"ws1","channel":"C00000001","text":"fixture","thread_ts":"invalid"});
+    let env = d.invoke(&agent, "slack_post_message", args).await;
+    assert_eq!(env["auto_approved_by"]["id"], rule["id"], "{env}");
+    let path = format!(
+        "/mcp/audit?tool=otto.slack_post_message&rule_id={}",
+        rule["id"].as_str().unwrap()
+    );
+    let (_, audit) = d.send("GET", &d.human, &path, None).await;
+    assert_eq!(audit.as_array().unwrap().len(), 1, "{audit}");
+    let (_, other) = d
+        .send("GET", &d.human, "/mcp/audit?rule_id=unknown", None)
+        .await;
+    assert_eq!(other, json!([]));
 }

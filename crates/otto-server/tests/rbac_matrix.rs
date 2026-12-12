@@ -527,6 +527,7 @@ async fn agent_credentials_are_refused_on_every_admin_and_secret_route() {
     for must in [
         (Method::PUT, "/api/v1/settings"),
         (Method::POST, "/api/v1/plugin-admin/install"),
+        (Method::POST, "/api/v1/plugin-admin/preview"),
         (Method::PATCH, "/api/v1/users/x1"),
         (Method::POST, "/api/v1/admin/impersonate/x1"),
         (Method::POST, "/api/v1/state/connections/export"),

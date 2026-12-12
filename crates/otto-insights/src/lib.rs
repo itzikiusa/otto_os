@@ -47,6 +47,7 @@ use tracing::{info, warn};
 use otto_core::event::Event;
 
 mod ctx;
+mod preview;
 pub use ctx::InsightsCtx;
 use ctx::{require_root, ApiError, ApiResult, CurrentUser};
 
@@ -228,6 +229,7 @@ pub struct InsightsConfigView {
     /// Cadence word (`daily` / `weekly` / `monthly`) → its last failed
     /// scheduled attempt; absent cadences are fine.
     pub schedule_status: std::collections::BTreeMap<String, ScheduleAttempt>,
+    pub schedule_preview: Vec<preview::ScheduleRow>,
 }
 
 fn schedule_state_path(dir: &Path) -> PathBuf {
@@ -1589,26 +1591,14 @@ async fn get_config(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<InsightsConfigView>> {
     require_root(&user)?;
-    let dir = insights_dir(ctx.as_ref());
-    // std::fs off the async workers, like every other insights file read.
-    let cfg = tokio::task::spawn_blocking(move || InsightsConfigView {
-        config: read_config(&dir),
-        schedule_status: read_schedule_status(&dir),
-    })
-    .await
-    .map_err(|e| {
-        ApiError(otto_core::Error::Internal(format!(
-            "read insights config: {e}"
-        )))
-    })?;
-    Ok(Json(cfg))
+    Ok(Json(preview::config_view(ctx.as_ref(), None).await))
 }
 
 async fn put_config(
     State(ctx): State<Arc<dyn InsightsCtx>>,
     CurrentUser(user): CurrentUser,
     Json(cfg): Json<InsightsConfig>,
-) -> ApiResult<Json<InsightsConfig>> {
+) -> ApiResult<Json<InsightsConfigView>> {
     require_root(&user)?;
     let dir = insights_dir(ctx.as_ref());
     let to_write = cfg.clone();
@@ -1621,7 +1611,7 @@ async fn put_config(
                 "write insights config: {e}"
             )))
         })?;
-    Ok(Json(cfg))
+    Ok(Json(preview::config_view(ctx.as_ref(), Some(cfg)).await))
 }
 
 async fn get_reports(
@@ -2277,6 +2267,7 @@ mod tests {
                 ..Default::default()
             },
             schedule_status: all,
+            schedule_preview: vec![],
         })
         .unwrap();
         assert_eq!(view["daily"], true, "config fields stay at the top level");

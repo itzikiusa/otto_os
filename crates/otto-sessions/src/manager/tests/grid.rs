@@ -108,3 +108,68 @@ async fn grid_feed_reads_zero_once_the_process_exits() {
     .expect("the exit publishes 0x0");
     assert_eq!(*rx.borrow(), GridState::default());
 }
+
+#[tokio::test]
+async fn queued_resize_and_attach_cannot_steal_a_newer_grid() {
+    let (mgr, repo, ws, owner) = test_manager().await;
+    let id = seed_session(&repo, &ws, &owner, None).await;
+    let spec = CommandSpec {
+        program: "/bin/cat".into(),
+        args: vec![],
+        cwd: Some("/".into()),
+        env: vec![],
+    };
+    let handle = Arc::new(PtyHandle::spawn_sized(&spec, 150, 40).unwrap());
+    mgr.live.insert(id.clone(), Arc::clone(&handle));
+    let desktop = mgr.attach(&id);
+    let phone = mgr.attach(&id);
+    let mut rx = mgr.grid_watch(&id);
+    let a = desktop.conn_id();
+    let b = phone.conn_id();
+    mgr.note_input_authority(&id, a);
+    let permit = mgr.room_authority.entry(&id).lock_owned().await;
+    let request = mgr.viewer_grid(&id, &owner, false, a, ViewerGrid::Resize, Some((130, 35)));
+    tokio::pin!(request);
+    assert!(futures_util::poll!(&mut request).is_pending());
+    mgr.claim_input_authority(&id, b);
+    drop(permit);
+    request.await.unwrap();
+    assert_eq!(
+        handle.size(),
+        (150, 40),
+        "the delayed resize no longer owns the grid"
+    );
+    let revision = handle.grid_revision();
+    mgr.viewer_grid(&id, &owner, false, b, ViewerGrid::Take, Some((60, 15)))
+        .await
+        .unwrap();
+    assert_eq!(
+        *rx.borrow_and_update(),
+        GridState {
+            cols: 60,
+            rows: 15,
+            owner: Some(b)
+        }
+    );
+    mgr.viewer_grid(&id, &owner, false, a, ViewerGrid::Attach, None)
+        .await
+        .unwrap();
+    assert!(!rx.has_changed().unwrap());
+    mgr.viewer_grid(&id, &owner, false, a, ViewerGrid::Take, Some((150, 40)))
+        .await
+        .unwrap();
+    assert_eq!(
+        *rx.borrow_and_update(),
+        GridState {
+            cols: 150,
+            rows: 40,
+            owner: Some(a)
+        }
+    );
+    assert_ne!(
+        handle.grid_revision(),
+        revision,
+        "A → B → A invalidates an earlier replay"
+    );
+    let _ = handle.kill();
+}

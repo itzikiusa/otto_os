@@ -54,7 +54,10 @@ use PolicyDecision::{Deny, Exempt, Require};
 /// `/mcp/auto-approve[/{id}]` and `/mcp/profiles…`: View to read, Admin to
 /// change (see [`policy_for`]).
 fn is_mcp_rules_path(p: &str) -> bool {
-    p == "/mcp/auto-approve" || p == "/mcp/auto-approve/{id}" || p.starts_with("/mcp/profiles")
+    p == "/mcp/auto-approve"
+        || p == "/mcp/auto-approve/{id}"
+        || p == "/mcp/auto-approve/slack-preview"
+        || p.starts_with("/mcp/profiles")
 }
 
 /// Reads with no per-user data, safe for any signed-in user: static catalogs,
@@ -1177,6 +1180,7 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     // MCP governance + the servers it spawns (`command`/`args`).
                     | "/mcp/otto-server"
                     | "/mcp/auto-approve"
+                    | "/mcp/auto-approve/slack-preview"
                     | "/mcp/auto-approve/{id}"
                     | "/mcp/policies"
                     | "/mcp/policies/{id}"

@@ -50,6 +50,97 @@ pub async fn claude_draft(
     prompt: &str,
     on_text: impl FnMut(&str) + Send,
 ) -> Result<String> {
+    claude_draft_metered(providers, model, prompt, on_text)
+        .await
+        .0
+}
+
+/// A single non-persistent CLI turn. Only terminal result counters are
+/// authoritative: assistant frames and stream deltas overlap those totals.
+#[derive(Default, Debug, PartialEq)]
+pub struct DraftUsage {
+    pub model: String,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost_usd: Option<f64>,
+    pub duration_ms: u64,
+}
+
+fn model_name(name: &str) -> Option<&str> {
+    (!name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-_:/".contains(&c)))
+    .then_some(name)
+}
+
+fn result_usage(msg: &Value, model: &str) -> Option<DraftUsage> {
+    // Prefer canonical aggregate counts. A few wrappers emit only the
+    // per-model breakdown. In print mode one model normally does all the work.
+    let models = msg.get("modelUsage").and_then(Value::as_object);
+    let reported_model = models.and_then(|m| {
+        if m.len() > 1 {
+            Some("mixed")
+        } else {
+            model_name(m.keys().next()?)
+        }
+    });
+    let reported_cost = |value: &Value| value.as_f64().filter(|v| v.is_finite() && *v >= 0.0);
+    let counter = |key: &str, alt: &str| {
+        msg.get("usage")
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                models.map(|m| {
+                    m.values()
+                        .filter_map(|v| v.get(alt)?.as_u64())
+                        .fold(0u64, u64::saturating_add)
+                })
+            })
+            .unwrap_or_default()
+    };
+    let usage = DraftUsage {
+        model: reported_model
+            .or_else(|| model_name(model))
+            .unwrap_or_default()
+            .to_owned(),
+        input: counter("input_tokens", "inputTokens"),
+        output: counter("output_tokens", "outputTokens"),
+        cache_read: counter("cache_read_input_tokens", "cacheReadInputTokens"),
+        cache_write: counter("cache_creation_input_tokens", "cacheCreationInputTokens"),
+        cost_usd: msg
+            .get("total_cost_usd")
+            .and_then(reported_cost)
+            .or_else(|| {
+                let rows = models.filter(|m| !m.is_empty())?;
+                let total = rows.values().try_fold(0.0, |sum, row| {
+                    Some(sum + reported_cost(row.get("costUSD")?)?)
+                })?;
+                total.is_finite().then_some(total)
+            }),
+        duration_ms: msg
+            .get("duration_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+    };
+    (usage.input != 0
+        || usage.output != 0
+        || usage.cache_read != 0
+        || usage.cache_write != 0
+        || usage.cost_usd.unwrap_or_default() > 0.0)
+        .then_some(usage)
+}
+
+/// Preserve billed usage even if the terminal result contains an error.
+pub async fn claude_draft_metered(
+    providers: &otto_sessions::ProviderRegistry,
+    model: &str,
+    prompt: &str,
+    on_text: impl FnMut(&str) + Send,
+) -> (Result<String>, Option<DraftUsage>) {
     let spec = providers.get("claude");
     let program = spec
         .as_ref()
@@ -77,7 +168,18 @@ pub async fn claude_draft(
     } else {
         otto_sessions::providers::shell_wrapped(&program, draft_args(model))
     };
-    text_turn(&program, &args, &env, prompt, DRAFT_TIMEOUT, on_text).await
+    let mut usage = None;
+    let result = metered_turn(
+        &program,
+        &args,
+        &env,
+        prompt,
+        DRAFT_TIMEOUT,
+        on_text,
+        &mut usage,
+    )
+    .await;
+    (result, usage)
 }
 
 /// Run `program args` as one stream-json turn: send `prompt` as the user
@@ -90,7 +192,19 @@ pub async fn text_turn(
     env: &[(String, String)],
     prompt: &str,
     timeout: Duration,
+    on_text: impl FnMut(&str) + Send,
+) -> Result<String> {
+    metered_turn(program, args, env, prompt, timeout, on_text, &mut None).await
+}
+
+async fn metered_turn(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+    prompt: &str,
+    timeout: Duration,
     mut on_text: impl FnMut(&str) + Send,
+    usage: &mut Option<DraftUsage>,
 ) -> Result<String> {
     let mut child = tokio::process::Command::new(program)
         .args(args)
@@ -134,6 +248,7 @@ pub async fn text_turn(
         let _ = stdin.write_all(format!("{user}\n").as_bytes()).await;
         let _ = stdin.flush().await;
         let mut streamed = String::new();
+        let mut model = String::new();
         // Bytes, not `lines()`: one non-UTF-8 byte must not end the read.
         let (mut out, mut buf) = (BufReader::new(stdout), Vec::new());
         // A line is capped: past it, the rest reads as junk lines and is skipped.
@@ -160,7 +275,18 @@ pub async fn text_turn(
                         }
                     }
                 }
+                Some("system") | Some("assistant") => {
+                    if let Some(name) = msg
+                        .pointer("/message/model")
+                        .or_else(|| msg.get("model"))
+                        .and_then(Value::as_str)
+                        .and_then(model_name)
+                    {
+                        model = name.to_owned();
+                    }
+                }
                 Some("result") => {
+                    *usage = result_usage(&msg, &model);
                     let text = msg
                         .get("result")
                         .and_then(Value::as_str)
@@ -258,6 +384,52 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn one_terminal_usage_total_for_a_headless_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = fake(
+            dir.path(),
+            r#"printf '%s\n' '{"type":"assistant","message":{"model":"claude-haiku","usage":{"input_tokens":6,"output_tokens":2}}}'
+printf '%s\n' '{"type":"result","result":"draft","duration_ms":231,"total_cost_usd":0.123,"usage":{"input_tokens":6,"output_tokens":2,"cache_creation_input_tokens":7,"cache_read_input_tokens":8},"modelUsage":{"claude-haiku":{"inputTokens":6,"outputTokens":2}}}'
+printf '%s\n' '{"type":"result","usage":{"input_tokens":100}}'"#,
+        );
+        let mut usage = None;
+        let draft = metered_turn(&p, &[], &[], "secret", DRAFT_TIMEOUT, |_| {}, &mut usage)
+            .await
+            .unwrap();
+        assert_eq!(draft, "draft");
+        assert_eq!(
+            usage,
+            Some(DraftUsage {
+                model: "claude-haiku".into(),
+                input: 6,
+                output: 2,
+                cache_read: 8,
+                cache_write: 7,
+                cost_usd: Some(0.123),
+                duration_ms: 231
+            })
+        );
+        let fallback = result_usage(
+            &json!({"modelUsage":{"claude-v2":{"inputTokens":9,"costUSD":0.0}}}),
+            "",
+        )
+        .unwrap();
+        assert_eq!((fallback.input, fallback.cost_usd), (9, Some(0.0)));
+        let mut mixed = json!({"modelUsage":{
+            "claude-a":{"inputTokens":3,"costUSD":1},
+            "claude-b":{"inputTokens":7,"costUSD":2}
+        }});
+        let totals = result_usage(&mixed, "claude-a").unwrap();
+        assert_eq!(totals.model, "mixed");
+        assert_eq!((totals.input, totals.cost_usd), (10, Some(3.0)));
+        mixed["modelUsage"]["claude-b"]["costUSD"] = json!(-1);
+        assert_eq!(result_usage(&mixed, "").unwrap().cost_usd, None);
+        mixed["total_cost_usd"] = json!(0);
+        assert_eq!(result_usage(&mixed, "").unwrap().cost_usd, Some(0.0));
+        assert_eq!(result_usage(&json!({"result":"no counters"}), ""), None);
     }
 
     #[tokio::test]

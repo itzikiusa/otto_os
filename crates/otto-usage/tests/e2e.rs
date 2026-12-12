@@ -94,6 +94,7 @@ async fn usage_engine_end_to_end() {
     let data_dir = tmp.path().to_path_buf();
 
     let config = UsageConfig {
+        retain_session_titles: true,
         enabled: true,
         retention_days: 180,
         metrics_interval_secs: 60,
@@ -235,6 +236,7 @@ async fn usage_engine_end_to_end() {
     drop(engine);
     let engine2 = UsageEngine::start(
         UsageConfig {
+            retain_session_titles: true,
             enabled: true,
             retention_days: 90,
             metrics_interval_secs: 60,
@@ -478,6 +480,7 @@ async fn explicit_ts_inserts_and_tailer_purge() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let engine = UsageEngine::start(
         UsageConfig {
+            retain_session_titles: true,
             enabled: true,
             retention_days: 180,
             metrics_interval_secs: 60,
@@ -556,6 +559,7 @@ async fn seed_rows(engine: &UsageEngine, n: u64) {
 
 fn test_config() -> UsageConfig {
     UsageConfig {
+        retain_session_titles: true,
         enabled: true,
         retention_days: 180,
         metrics_interval_secs: 60,
@@ -780,6 +784,43 @@ async fn summary_counts_every_session_and_all_contains_otto() {
         40,
         "a session with no usage is not listed"
     );
+    // A 50k owner list exceeds the SQL parser's size budget if interpolated.
+    // Keep the same matching sessions and include adversarial text as data.
+    let mut large = own.clone();
+    large.extend((0..50_000).map(|i| format!("unused-{i:026}")));
+    large.push("s85' OR 1\n".to_owned());
+    let many = UsageScope::Sessions(&large);
+    let long = engine.summary_scoped(30, false, many).await.unwrap();
+    assert_eq!(long.session_count, scoped.session_count);
+    let report = engine.report(30, false, many).await.unwrap();
+    assert_eq!(report.sessions.len(), 40);
+    assert!(report.sessions.iter().all(|s| own.contains(&s.session_id)));
+    for history in [false, true] {
+        let (page, _) = engine
+            .report_snapshot(
+                30,
+                false,
+                many,
+                ReportOptions {
+                    sessions_limit: 10,
+                    daily_models: false,
+                },
+                history,
+                30,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            page.sessions
+                .iter()
+                .map(|s| &s.session_id)
+                .collect::<Vec<_>>(),
+            report.sessions[30..]
+                .iter()
+                .map(|s| &s.session_id)
+                .collect::<Vec<_>>()
+        );
+    }
     engine.shutdown().await;
 }
 
@@ -1212,6 +1253,7 @@ async fn usage_rollup_daily_dedups_preserves_history_and_enforces_min_ttl() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let short_cfg = UsageConfig {
+        retain_session_titles: true,
         enabled: true,
         retention_days: 30,
         metrics_interval_secs: 60,
@@ -1478,5 +1520,48 @@ async fn usage_rollup_daily_dedups_preserves_history_and_enforces_min_ttl() {
     assert_eq!(after_reinit.total_tokens, 1300);
     assert!((after_reinit.total_cost_usd - 0.50).abs() < 1e-6);
 
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn feature_rollup_reuses_only_owned_totals_among_50k_active_sessions() {
+    if ClickHouse::locate(None).is_none() {
+        eprintln!("SKIP: no clickhouse binary found");
+        return;
+    }
+    let _serial = serial().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("clickhouse");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".usage_compacted_v2"), "ok").unwrap();
+    let engine = UsageEngine::start(test_config(), tmp.path().to_path_buf()).await;
+    assert!(engine.wait_ready(Duration::from_secs(30)).await);
+    engine.exec_sql("INSERT INTO usage_events (ts,workspace_id,session_id,provider,model,kind,input_tokens,output_tokens,cost_usd,duration_ms)
+        SELECT now64(3), 'w', concat('s',toString(number)), 'pi','m','completion', 10, 2, 0, 0 FROM numbers(50000)").await.unwrap();
+    engine.refresh_rollup().await.unwrap();
+    let ch = engine.clickhouse().unwrap();
+    for n in [5, 75] {
+        let ids: Vec<_> = (0..n).map(|i| format!("s{}", i * 500)).collect();
+        let before = ch.query_stats().0;
+        let (summary, totals) = engine
+            .summary_with_totals(30, true, UsageScope::Sessions(&ids))
+            .await
+            .unwrap();
+        let calls = std::cell::Cell::new(0);
+        let features = UsageEngine::classify_features(&totals, |row| {
+            assert!(ids.contains(&row.session_id));
+            calls.set(calls.get() + 1);
+            "thread".into()
+        });
+        assert_eq!(calls.get(), n);
+        assert_eq!(summary.sessions.len(), n.min(50));
+        assert_eq!(features[0].total_tokens, n as u64 * 12);
+        assert_eq!(features[0].total_tokens, summary.total_tokens);
+        assert_eq!(
+            ch.query_stats().0 - before,
+            2,
+            "grouped and scoped scans only"
+        );
+    }
     engine.shutdown().await;
 }

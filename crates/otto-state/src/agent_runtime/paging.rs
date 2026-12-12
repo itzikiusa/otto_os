@@ -160,6 +160,7 @@ impl AgentRuntimeRepo {
             .and_then(|p| serde_json::from_str::<ProviderSession>(p).ok());
         let provider = ProviderSession {
             status: ProviderSessionStatus::Stopped,
+            effort: session.effort.clone(),
             cwd: session.cwd.clone(),
             model: prev
                 .as_ref()

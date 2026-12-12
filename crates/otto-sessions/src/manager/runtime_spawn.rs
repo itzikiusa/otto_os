@@ -398,6 +398,18 @@ impl SessionManager {
         owner: &Id,
         id: &Id,
     ) -> Result<Vec<otto_core::api::ProviderModelOption>> {
+        Ok(self.codex_account_catalog(owner, id).await?.0)
+    }
+
+    /// Read the profile cache and its timestamp from the same file handle.
+    pub async fn codex_account_catalog(
+        &self,
+        owner: &Id,
+        id: &Id,
+    ) -> Result<(
+        Vec<otto_core::api::ProviderModelOption>,
+        Option<std::time::SystemTime>,
+    )> {
         let (repo, root) = self
             .provider_accounts
             .as_ref()
