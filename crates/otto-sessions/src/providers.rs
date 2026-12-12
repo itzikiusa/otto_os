@@ -229,6 +229,15 @@ fn normalize_override_command(
     (bin, inline_args, merged, env)
 }
 
+fn has_session_selector(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag),
+            "--session-id" | "--resume" | "--conversation"
+        )
+    })
+}
+
 fn prepend_missing_inline(inline: &[String], explicit: Vec<String>) -> Vec<String> {
     if inline.is_empty() {
         return explicit;
@@ -674,14 +683,7 @@ impl ProviderRegistry {
                             .as_ref()
                             .map(|_| vec!["--model".into(), "{model}".into()]),
                     };
-                    let has_session_flag = base_args.iter().any(|a| {
-                        a == "--session-id"
-                            || a == "--resume"
-                            || a == "--conversation"
-                            || a.starts_with("--session-id=")
-                            || a.starts_with("--resume=")
-                            || a.starts_with("--conversation=")
-                    });
+                    let has_session_flag = has_session_selector(&base_args);
                     let mut args = base_args.clone();
                     if matches!(
                         model_family.as_deref(),
