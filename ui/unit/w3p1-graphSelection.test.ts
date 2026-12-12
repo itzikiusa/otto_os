@@ -202,6 +202,19 @@ test('G-069: a slow jump that finishes after a newer click does not move the gra
   assert.ok(!log.includes('scroll s40'), log.join(', '));
 });
 
+test('opening a worktree supersedes a slow commit jump and keeps the file list visible', async () => {
+  const { sel, host, log } = selection();
+  let release!: (v: boolean) => void;
+  host.loadUntil = () => new Promise<boolean>((r) => { release = r; });
+  const jump = sel.revealSha('s40', 'old-tag');
+  sel.selectWip();
+  release(true);
+  await jump;
+  assert.equal(sel.wipSelected, true);
+  assert.equal(sel.selectedSha, null);
+  assert.ok(!log.includes('scroll s40'));
+});
+
 test('G-180: a history read that failed is not reported as "Not in this graph"', async () => {
   const s2 = selection();
   s2.host.loadUntil = async () => null as unknown as boolean;

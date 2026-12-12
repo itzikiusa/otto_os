@@ -35,6 +35,7 @@
   import GitSyncDialog from './GitSyncDialog.svelte';
   import EnvQuickLookModal from './EnvQuickLookModal.svelte';
   import ApiTabBar from './ApiTabBar.svelte';
+  import ResumeRequestDraft from './ResumeRequestDraft.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
   /** The API client's home workspace: stable across workspace switches. */
   const homeWs = $derived(apiClient.wsId());
@@ -190,6 +191,9 @@
           phoneOpen = !viewport.navDrawer || view.kind === 'environments' || !!router.parts[1];
         }
         void apiClient.loadAll();
+        // loadAll restores local tabs synchronously. Resume the active draft
+        // on entry only, so an explicit Back stays on the list during refresh.
+        if (viewport.navDrawer && view.kind === 'request' && apiClient.isDirty(apiClient.draft)) phoneOpen = true;
       });
     }
   });
@@ -497,7 +501,7 @@
       ...quickActions.filter(({ id }) => onPhoneList || !pinned.includes(id)),
       ...(onPhoneList ? [
         { label: 'Sync with Git…', icon: 'branch', disabled: ws.myRole === 'viewer', action: () => (gitOpen = true) },
-        { label: 'New request', icon: 'plus', hint: '⌘T', action: () => void newRequest() },
+        { label: 'New request', icon: 'plus', action: () => void newRequest() },
         { label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(null, customizeViewItems(customization), { align: 'end' }) },
       ] satisfies MenuItem[] : []),
     ];
@@ -561,6 +565,9 @@
       <div class="api-page" aria-busy={apiClient.listsPending}>
         <ListDetail module="api" name={sideLabel} open={phoneOpen} onback={() => (phoneOpen = false)} legacy={{ w: 'otto_api_side_width' }}>
           {#snippet list()}
+            {#if viewport.navDrawer && !phoneOpen}
+              <ResumeRequestDraft onresume={switchRequestTab} />
+            {/if}
             {#if side === 'collections'}
               <CollectionsTree views={sideViews} onopen={showRequest} />
             {:else if side === 'automations'}

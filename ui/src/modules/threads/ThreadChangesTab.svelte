@@ -1,7 +1,5 @@
 <script lang="ts">
-  // Changes tab: the working tree, or — once the branch is ahead of its
-  // upstream — the local commits a Create PR would send (T3 0.1.6 "review
-  // local commits in the Diff pane"): all of them as one range, or one commit.
+  // Review an uncommitted change, one outgoing commit or the full outgoing range.
   import { focusRow, focusSettled } from './changesFocus';
   import { tick } from 'svelte';
   import { indexNotesByLine, kindLabel, kindTone, notesForLine, windowHunks } from './changesHelpers';
@@ -18,6 +16,7 @@
   import { plural } from '../../lib/plural';
   import { onTabKey } from '../../lib/tabKeys';
   import { git } from '../../lib/stores/git.svelte';
+  import { codeWrap } from '../../lib/stores/codeWrap.svelte';
   import type { CommitInfo, DiffLine, DiffResp, RepoStatusResp } from '../../lib/api/types';
   import { assembleComposerMessage, diffContext, type ComposerContext } from './runtime/composerContext';
   import { runtimeThreads } from './runtime/runtimeThreads.svelte';
@@ -109,7 +108,7 @@
     const q = fileQuery.trim().toLowerCase();
     return q ? rows.filter((r) => r.path.toLowerCase().includes(q)) : rows;
   });
-  const selectedRow = $derived(rows.find((r) => r.path === selectedPath) ?? null);
+  const selectedOldPath = $derived(rows.find((r) => r.path === selectedPath)?.oldPath ?? null);
   const selectedIdx = $derived(filteredRows.findIndex((r) => r.path === selectedPath));
   function stepFile(delta: -1 | 1): void {
     if (filteredRows.length < 2) return;
@@ -124,7 +123,10 @@
     hunkCursor = (hunkCursor + delta + total) % total;
     const idx = hunkCursor;
     if (idx >= shownDiff.shown.length) lineBudget = activeFileDiff!.hunks.slice(0, idx + 1).reduce((n, h) => n + h.lines.length, 0);
-    void tick().then(() => diffPaneEl?.querySelector<HTMLElement>(`[data-hunk-idx="${idx}"]`)?.scrollIntoView({ block: 'start' }));
+    void tick().then(() => {
+      const h = diffPaneEl?.querySelector<HTMLElement>(`[data-hunk-idx="${idx}"]`);
+      if (h && diffPaneEl) diffPaneEl.scrollTop += h.getBoundingClientRect().top - diffPaneEl.getBoundingClientRect().top;
+    });
   }
   async function stageFile(path: string): Promise<void> {
     if (!repo) return;
@@ -135,16 +137,17 @@
     } catch (e) { toastError('Couldn’t stage file', e); }
   }
   async function discardFile(path: string): Promise<void> {
-    if (!repo) return;
+    const owner = repo?.id;
+    if (!owner) return;
     const ok = await confirmer.ask(`Uncommitted edits in ${path} will be lost.`, {
       title: 'Discard changes?',
       confirmLabel: 'Discard changes',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || repo?.id !== owner) return;
     try {
-      const next = await api.post<RepoStatusResp>(`/repos/${repo.id}/discard`, { paths: [path] });
-      git.setStatus(repo.id, next);
+      const next = await api.post<RepoStatusResp>(`/repos/${owner}/discard`, { paths: [path] });
+      git.setStatus(owner, next);
       toasts.info('Discarded', path);
       statusRetry++;
     } catch (e) { toastError('Couldn’t discard file', e); }
@@ -157,15 +160,18 @@
     const want = threads.changesFocus;
     if (!want) return;
     const hit = focusRow(rows, want);
-    if (hit) selectedPath = hit.path;
+    if (hit) {
+      if (!filteredRows.some((r) => r.path === hit.path)) fileQuery = '';
+      selectedPath = hit.path;
+    }
     const loadedFor = activeScope === 'commits' ? null : statusFor;
     if (focusSettled({ hit: !!hit, loading: statusLoading, loadedFor, repoId: repo?.id ?? null })) threads.changesFocus = null;
   });
   // Keep a valid selection as the list changes (wait for refresh to finish before clearing).
   $effect(() => {
     if (statusLoading && rows.length === 0) return;
-    if (rows.length === 0) selectedPath = null;
-    else if (!selectedPath || !rows.some((r) => r.path === selectedPath)) selectedPath = rows[0].path;
+    if (filteredRows.length === 0) selectedPath = null;
+    else if (!selectedPath || !filteredRows.some((r) => r.path === selectedPath)) selectedPath = filteredRows[0].path;
   });
 
   // Load working-tree status + numstat summary for the active repo.
@@ -279,10 +285,11 @@
   $effect(() => {
     void threadId;
     void diffRetry;
+    void statusRetry;
     const repoId = repo?.id ?? null;
     const path = selectedPath;
     const target = diffTarget;
-    const oldPath = selectedRow?.oldPath ?? null;
+    const oldPath = selectedOldPath;
     const full = fullFor === `${target}\0${path}`;
     hunkCursor = 0;
     lineBudget = LINE_STEP;
@@ -612,7 +619,7 @@
       {/snippet}
 
       {#if rows.length > 0}
-        {#if rows.length > 8}
+        {#if rows.length > 8 || fileQuery}
           <div class="tch-filter">
             <input type="search" class="input tch-filter-in" dir="ltr" aria-label="Filter changed files" placeholder="Filter {rows.length} files…" bind:value={fileQuery} />
           </div>
@@ -670,13 +677,14 @@
                 </p>
               {:else}
                 <p class="tch-diff-empty">
-                  {activeFileDiff?.is_binary ? 'Binary file changed.' : 'Select a changed file to inspect its hunks.'}
+                  {filteredRows.length === 0 ? 'No matching files.' : activeFileDiff?.is_binary ? 'Binary file changed.' : 'No text changes in this file.'}
                 </p>
               {/if}
             {/snippet}
 
             {#if activeFileDiff}
               <div class="tch-diff-bar">
+                <button type="button" class="icon-btn" aria-label="Wrap lines" title="Wrap lines" aria-pressed={codeWrap.enabled} onclick={() => codeWrap.toggle()}><Icon name="wrap" size={14} /></button>
                 {#if filteredRows.length > 1}
                   <button type="button" class="icon-btn" aria-label="Previous file" title="Previous file" onclick={() => stepFile(-1)}><Icon name="chevronLeft" size={12} /></button>
                   <button type="button" class="icon-btn" aria-label="Next file" title="Next file" onclick={() => stepFile(1)}><Icon name="chevronRight" size={12} /></button>
@@ -689,7 +697,7 @@
                   <button type="button" class="btn small" data-testid="diff-file-context" onclick={() => addDiff()}>Add file diff to chat</button>
                 {/if}
               </div>
-              <div class="tch-hunks mono hljs" dir="ltr">
+              <div class="tch-hunks mono hljs" class:wrap={codeWrap.enabled} dir="ltr">
                 {#each shownDiff.shown as { hunk, hIdx, lines, split } (hIdx)}
                   <div class="tch-hunk-head" data-hunk-idx={hIdx}><span>{hunk.header}</span>
                     {#if oncontext && threadId}<button type="button" class="btn small ghost" data-testid="diff-hunk-context-{hIdx}" onclick={() => addDiff({ hunk: hIdx })}>Add hunk to chat</button>{/if}
@@ -753,15 +761,15 @@
     .tch-line, .tch-half { align-items: center; }
   }
   .tch-wrap { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
-  .tch-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-block-end: 1px solid var(--border); background: var(--surface); flex-shrink: 0; }
+  .tch-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-block-end: 1px solid var(--border); background: var(--surface); flex-shrink: 0; }
   .tch-repo-meta { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--fs-xs); font-weight: 500; }
   .tch-head-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .tch-commit-pick { padding: 6px 8px; border-block-end: 1px solid var(--border); flex-shrink: 0; }
   .tch-commit-pick select { inline-size: 100%; font-size: var(--fs-s); }
   .tch-filter { padding: 4px 6px; border-block-end: 1px solid var(--border); flex-shrink: 0; }
   .tch-filter-in { inline-size: 100%; font-size: var(--fs-xs); }
-  .tch-diff-bar { display: flex; align-items: center; gap: 4px; padding: 4px 8px; border-block-end: 1px solid var(--border); background: var(--surface); }
-  .tch-files { max-block-size: 192px; overflow-y: auto; padding: 4px 6px; border-block-end: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; flex-shrink: 0; }
+  .tch-diff-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 8px; border-block-end: 1px solid var(--border); background: var(--surface); }
+  .tch-files { max-block-size: min(34%, 192px); overflow-y: auto; padding: 4px 6px; border-block-end: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; flex-shrink: 0; }
   .tch-file-row { display: flex; align-items: center; gap: 4px; border-radius: var(--radius-s); }
   .tch-file-row:hover { background: var(--hover); }
   .tch-file-row.selected { background: var(--accent-soft); }
@@ -779,6 +787,9 @@
   .tch-ln { inline-size: 36px; padding-inline: 4px; text-align: end; color: var(--text-dim); user-select: none; flex-shrink: 0; }
   .tch-sig { inline-size: 16px; text-align: center; color: var(--text-dim); user-select: none; flex-shrink: 0; }
   .tch-code { padding-inline-end: 12px; }
+  .wrap .tch-line { min-inline-size: 0; }
+  .wrap .tch-code { min-inline-size: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .wrap .tch-split-row { min-inline-size: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tch-split-row { display: grid; grid-template-columns: repeat(2, minmax(max-content, 1fr)); min-width: max-content; border-block-end: 1px solid var(--separator); }
   .tch-half { display: flex; white-space: pre; }
   .tch-half + .tch-half { border-inline-start: 1px solid var(--border); }

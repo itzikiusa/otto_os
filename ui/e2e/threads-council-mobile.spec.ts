@@ -7,7 +7,7 @@ import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 // council items fit, and nothing scrolls the page sideways.
 
 test.beforeEach(async ({ page }, ti) => {
-  test.skip(!/^(iphone|android)/.test(ti.project.name), 'phones only');
+  test.skip(!/^(iphone|android|ipad)/.test(ti.project.name), 'touch layouts only');
   await page.addInitScript(() => {
     localStorage.setItem('otto_mock', '1');
     localStorage.setItem('otto_workspace', 'wsp_otto');
@@ -16,7 +16,7 @@ test.beforeEach(async ({ page }, ti) => {
 });
 
 test('a council on a phone: the details drawer switches seats, the parent chip goes back', async ({ page }, info) => {
-  test.skip(info.project.name.includes('landscape'), 'portrait phone layout only');
+  test.skip(info.project.name.includes('landscape') || info.project.name.startsWith('ipad'), 'portrait phone layout only');
   await page.goto('/');
   await page.waitForFunction(() => typeof (window as unknown as { __mockRuntime?: { seed?: unknown } }).__mockRuntime?.seed === 'function');
   await page.evaluate(() => {
@@ -63,7 +63,7 @@ test('a council on a phone: the details drawer switches seats, the parent chip g
 });
 
 test('a council on a phone is not laid side by side: the ⋯ offers no grid', async ({ page }, info) => {
-  test.skip(info.project.name.includes('landscape'), 'portrait phone layout only');
+  test.skip(info.project.name.includes('landscape') || info.project.name.startsWith('ipad'), 'portrait phone layout only');
   await page.goto('/');
   await page.waitForFunction(() => typeof (window as unknown as { __mockRuntime?: { seed?: unknown } }).__mockRuntime?.seed === 'function');
   await page.evaluate(() => {
@@ -93,3 +93,44 @@ test('a council on a phone is not laid side by side: the ⋯ offers no grid', as
   await expectNoHorizontalOverflow(page);
 });
 
+
+test('ten workers can be selected and the last answer opened by touch', async ({ page }, info) => {
+  const rtl = info.project.name === 'ipad-landscape' || info.project.name === 'iphone-se';
+  if (rtl) await page.addInitScript(() => localStorage.setItem('otto_direction', 'rtl'));
+  await page.goto('/');
+  if (rtl) await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+  await page.waitForFunction(() => typeof (window as unknown as { __mockRuntime?: { seed?: unknown } }).__mockRuntime?.seed === 'function');
+  await page.evaluate(() => { location.hash = '#/threads/new'; });
+  const stage = page.getByTestId('new-thread-stage');
+  await stage.getByTestId('new-thread-ask-several').tap();
+  const repeat = stage.getByTestId('new-thread-council-repeat');
+  for (let i = 1; i < 10; i++) await repeat.tap();
+  await stage.getByTestId('new-thread-input').fill('Compare approaches');
+  const send = stage.getByTestId('new-thread-send-btn');
+  await expect(send).toHaveText(/Ask 10/);
+  await expectNoHorizontalOverflow(page);
+  await send.tap();
+  const strip = page.getByTestId('threads-pane-strip');
+  const chips = strip.locator('[data-testid^="pane-chip-"]');
+  await expect(chips).toHaveCount(10);
+  const panes = page.getByTestId('threads-canvas').locator('[data-testid^="thread-pane-"]');
+  const count = /^(iphone|android-phone)/.test(info.project.name) ? 1 : 4;
+  await expect(panes).toHaveCount(count);
+  await chips.last().tap();
+  await expect(chips.last()).toHaveAttribute('aria-pressed', 'true');
+  await expect(panes).toHaveCount(count);
+  await expect(page.getByText(/\(seat 10\): my answer/).first()).toBeVisible();
+  if (count === 1) {
+    for (const testId of ['runtime-access', 'runtime-model']) {
+      const label = page.getByTestId(testId).locator('.ellipsis');
+      await expect(label).toBeVisible();
+      expect(await label.evaluate((el) => el.scrollWidth <= el.clientWidth), testId).toBe(true);
+    }
+  }
+  await expectFullyInViewport(page, strip.getByTestId('pane-strip-council-menu'), 'comparison menu trigger');
+  await expectNoHorizontalOverflow(page);
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.screenshot({ path: info.outputPath(`ten-workers-${colorScheme}.png`), animations: 'disabled' });
+  }
+});

@@ -39,3 +39,58 @@ test('the reset time from the usage meter: the soonest future reset of a spent w
   assert.equal(resetFromLimits([acct('codex', [w(100, 2)])], 'claude', NOW), null);
   assert.equal(resetFromLimits(null, 'claude', NOW), null);
 });
+
+test('resume respects the exact login and the latest exhausted, active window', () => {
+  const at = (h: number) => NOW + h * 3_600_000;
+  const window = (h: number, percent = 100, active = true) => ({
+    id: String(h), used_percent: percent, left_percent: 100 - percent, resets_at: new Date(at(h)).toISOString(), active,
+  });
+  const accounts = [
+    { provider: 'codex', source: 'default', windows: [window(1)] },
+    { provider: 'codex', source: 'account', account_id: 'work', limit_reached: '2', windows: [window(2), window(3), window(4, 99), window(5, 100, false)] },
+    { provider: 'codex', source: 'account', account_id: 'home', windows: [window(6, 99)] },
+  ] as never;
+  assert.equal(resetFromLimits(accounts, 'codex', NOW, 'work'), at(3));
+  assert.equal(resetFromLimits(accounts, 'codex', NOW, 'home'), null);
+  assert.equal(resetFromLimits(accounts, 'codex', NOW, 'removed'), null);
+  assert.equal(resetFromLimits(accounts, 'codex', NOW), at(1));
+});
+
+test('reported zero and missing per-turn usage are distinct, cache and reasoning are included counts', async () => {
+  const { turnUsageBreakdown, turnUsageText } = await import('../src/modules/threads/runtime/turnUsage.ts');
+  const reported = { input_tokens: 100, output_tokens: 40, cached_input_tokens: 0 };
+  assert.deepEqual(turnUsageBreakdown(reported).map((x) => x.value), ['100', '0', '40', 'Not reported']);
+  assert.equal(turnUsageText({ status: 'completed', turn_token_usage: { ...reported, reasoning_tokens: 10 } }), '140 tokens');
+  assert.equal(turnUsageText({ status: 'completed', turn_token_usage: { input_tokens: 0, output_tokens: 0 } }), '0 tokens');
+  assert.equal(turnUsageText({ status: 'completed' }), '');
+});
+
+test('relative reset times belong to the failed turn even when the thread reopens later', () => {
+  const completed = new Date(NOW).toISOString();
+  assert.equal(resetFromText('Please retry in 25s.', NOW + 20_000, completed), NOW + 25_000);
+  assert.equal(resetFromText('resets at 12:30', NOW + 3_600_000, completed), NOW + 1_800_000);
+});
+
+test('only separately reported reasoning increases the token total', async () => {
+  const { turnUsageBreakdown, turnUsageText, threadTokenTotal } = await import('../src/modules/threads/runtime/turnUsage.ts');
+  const usage = { input_tokens: 100, output_tokens: 40, cached_input_tokens: 25, reasoning_tokens: 10 };
+  const turn = { status: 'completed' as const, turn_token_usage: usage };
+  for (const provider of ['codex', 'claude', 'grok']) {
+    assert.equal(turnUsageText(turn, provider), '140 tokens');
+    assert.equal(turnUsageBreakdown(usage, provider)[2].value, '40');
+  }
+  for (const provider of ['gemini', 'opencode', 'agy']) {
+    assert.equal(turnUsageText(turn, provider), '150 tokens');
+    assert.equal(turnUsageBreakdown(usage, provider)[2].value, '50');
+    assert.equal(threadTokenTotal([turn, turn], provider), 300);
+  }
+});
+
+test('a price without counters and a packet with output only never show zero input', async () => {
+  const { turnUsageText, turnUsageBreakdown } = await import('../src/modules/threads/runtime/turnUsage.ts');
+  const priced = { input_tokens: 0, output_tokens: 0, cost_usd: 0.02, unreported: 'both' as const };
+  const partial = { input_tokens: 0, output_tokens: 15, unreported: 'input' as const };
+  assert.equal(turnUsageText({ status: 'completed', turn_token_usage: priced }), 'Tokens not reported');
+  assert.equal(turnUsageText({ status: 'completed', turn_token_usage: partial }), 'At least 15 tokens');
+  assert.deepEqual(turnUsageBreakdown(partial).map((x) => x.value), ['Not reported', 'Not reported', '15', 'Not reported']);
+});

@@ -177,8 +177,13 @@ pub(super) struct Observation {
 /// The working / idle decision, pure.
 pub(super) fn classify(o: &Observation) -> SessionStatus {
     use otto_core::domain::SessionStatus::{Idle, Working};
+    // Painting a prompt is a content burst in its own right. It outranks
+    // both the open turn and every byte / screen heuristic below.
+    if o.awaiting_approval {
+        return Idle;
+    }
     match o.turn {
-        Some(true) if !o.awaiting_approval && o.quiet_for < OPEN_TURN_SILENCE => return Working,
+        Some(true) if o.quiet_for < OPEN_TURN_SILENCE => return Working,
         Some(false) => return Idle,
         _ => {}
     }
@@ -188,7 +193,6 @@ pub(super) fn classify(o: &Observation) -> SessionStatus {
         // (bounded); while only idle decoration repaints, lingers then lets go.
         let bytes = o.quiet_for < WORKING_WINDOW;
         let busy = bytes
-            && !o.awaiting_approval
             && o.busy_age.is_some_and(|a| a < WORKING_WINDOW)
             && content_within(BUSY_ANIMATION_CAP);
         let repainting = bytes && content_within(REPAINT_LINGER);
@@ -428,6 +432,7 @@ pub(super) struct StatusClassifier {
     handle: Arc<PtyHandle>,
     marks: TurnMarks,
     input_reopens: bool,
+    interactive_agent: bool,
     screen: ScreenTracker,
     seen_rev: Option<u64>,
     transcript: Option<TranscriptProbe>,
@@ -468,12 +473,17 @@ impl StatusClassifier {
             handle,
             marks: Arc::clone(&manager.turn_marks),
             input_reopens: family != "claude",
+            interactive_agent: crate::attention::attention_wanted(session) && family != "shell",
             screen: ScreenTracker::default(),
             seen_rev: None,
             transcript,
             spent_open: None,
             adopted,
         }
+    }
+
+    pub(super) fn awaiting_approval(&self) -> bool {
+        self.screen.awaiting_approval
     }
 
     /// This tick's status for a row that currently reads `current`. Samples
@@ -490,7 +500,7 @@ impl StatusClassifier {
             let h = Arc::clone(&self.handle);
             let sample = tokio::task::spawn_blocking(move || h.screen_size_and_rows()).await;
             if let Ok((size, rows)) = sample {
-                self.screen.awaiting_approval = awaits_approval(&rows);
+                self.screen.awaiting_approval = self.interactive_agent && awaits_approval(&rows);
                 let settling = self
                     .handle
                     .last_resize_at()
@@ -635,6 +645,32 @@ mod tests {
             ..open
         };
         assert_eq!(classify(&asking), Idle);
+    }
+
+    #[test]
+    fn status_classify_approval_wins_over_new_output_and_repaint_linger() {
+        for current in [Working, Idle, Running] {
+            for turn in [Some(true), None] {
+                let repaint = Observation {
+                    awaiting_approval: true,
+                    turn,
+                    touched: true,
+                    content_age: Some(Duration::ZERO),
+                    burst: true,
+                    busy_age: Some(Duration::ZERO),
+                    quiet_for: Duration::ZERO,
+                    ..obs(current)
+                };
+                assert_eq!(classify(&repaint), Idle);
+                assert_eq!(
+                    classify(&Observation {
+                        awaiting_approval: false,
+                        ..repaint
+                    }),
+                    Working
+                );
+            }
+        }
     }
 
     #[test]

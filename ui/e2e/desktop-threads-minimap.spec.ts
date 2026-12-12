@@ -60,6 +60,14 @@ test('a long thread has a minimap: marks, hover label, click jumps, the current 
   await u2.click();
   await page.keyboard.press('Alt+ArrowDown');
   await expect(ticks.nth(2)).toHaveAttribute('aria-current', 'location');
+  // Even if the last two turns fit at the same scroll position, keyboard
+  // stepping should still visit both. A real scroll releases that choice.
+  await ticks.nth(8).click();
+  await expect(ticks.nth(8)).toHaveAttribute('aria-current', 'location');
+  await page.keyboard.press('Alt+ArrowUp');
+  await expect(ticks.nth(7)).toHaveAttribute('aria-current', 'location');
+  await thread.locator('.rt-scroll').evaluate(el => el.scrollTop = 0);
+  await expect(ticks.first()).toHaveAttribute('aria-current', 'location');
   await expectNoHorizontalOverflow(page);
   if (SHOTS) {
     mkdirSync(SHOTS, { recursive: true });

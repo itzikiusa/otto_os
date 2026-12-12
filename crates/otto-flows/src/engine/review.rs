@@ -365,7 +365,7 @@ impl Stage<'_> {
                 self.call(Call::new(AgentRole::LensReviewer, &key, &prompt).lens(&lens).delta(delta_only)).await
                     .map(|receipt| (lens, receipt))
             }
-        })).buffered(self.parallel_agents()).collect::<Vec<_>>().await
+        })).buffered(self.linked_parallel_agents().await).collect::<Vec<_>>().await
             .into_iter().collect::<Result<Vec<_>>>()?;
         if receipts.iter().any(|(_, r)| r.is_none()) {
             return Ok(false);
@@ -489,7 +489,7 @@ impl Stage<'_> {
             }
             unreachable!()
         }))
-        .buffered(self.parallel_agents())
+        .buffered(self.linked_parallel_agents().await)
         .collect::<Vec<_>>()
         .await
         .into_iter()

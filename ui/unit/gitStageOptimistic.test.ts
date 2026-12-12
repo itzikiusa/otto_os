@@ -68,6 +68,13 @@ test('a failed uncheck in "all included" keeps every file included (G-091)', asy
   assert.equal(h.state.materialized, false);
 });
 
+test('excluding the last virtually included file shows nothing staged without writing an empty index update', async () => {
+  const h = harness(async () => ({}), { virtualAll: true, inStaged: [ch('a.ts', false)] });
+  await h.stagePaths(['a.ts'], false);
+  assert.equal(h.state.materialized, true);
+  assert.equal(h.posts.length, 0);
+});
+
 test('the guess: untracked becomes added, unstaging an added file makes it untracked again', () => {
   const s = { changes: [ch('n.ts', false, 'untracked'), ch('m.ts', true, 'added')] };
   assert.deepEqual(optimisticStage(s, ['n.ts'], true).changes[0], { ...s.changes[0], kind: 'added', staged: true, unstaged: false });

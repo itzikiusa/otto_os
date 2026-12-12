@@ -1619,3 +1619,188 @@ async fn a_resume_set_while_startup_re_arms_stays_armed() {
         "the later resume stays armed"
     );
 }
+
+#[tokio::test]
+async fn indexed_history_matches_live_pages_without_hydration_on_read_or_seen() {
+    use otto_core::agent_runtime::RuntimeReplay;
+    use otto_state::RuntimeEntityRow;
+    use serde_json::json;
+    let (_dir, host, rt, s) = dormant_thread().await;
+    let mut rows = vec![];
+    // Skip every second ordinal. Older count is a cardinality, not oldest - 1.
+    for n in 2..=300u64 {
+        let tid = format!("t{n}");
+        rows.push(RuntimeEntityRow {
+            kind: "turn".into(),
+            entity_id: tid.clone(),
+            sequence: n * 2 + 5000,
+            payload: json!({"id":tid,"ordinal":n*2,"status":"completed"}),
+        });
+        rows.push(RuntimeEntityRow {
+            kind: "turn_item".into(),
+            entity_id: format!("a{n}"),
+            sequence: n*2+5001,
+            payload: json!({"id":format!("a{n}"),"ordinal":n+20,"turn_id":tid,
+                "status":"completed","updated_at":Utc::now(),"type":"assistant_message","message_id":tid,
+                "streaming":false,"text":"שלום 🌍\n".repeat(5)}),
+        });
+    }
+    rt.repo().upsert_entities(&s.id, &rows).await.unwrap();
+    let page = rt
+        .repo()
+        .history_window(&s.id, None, 21)
+        .await
+        .unwrap()
+        .expect("simple history stays indexed");
+    assert_eq!(page.1, 279);
+    assert!(page.0.len() < 50);
+    let all = super::Projection::load_raw(rt.repo().raw_entities(&s.id).await.unwrap());
+    let last = rt.repo().get(&s.id).await.unwrap().seq_reserved;
+    for before in [None, Some(1), Some(23), Some(205), Some(599)] {
+        let got = rt
+            .replay_paged_opts(&s.id, 0, Some(20), before, Some(20), true, Some(100))
+            .await
+            .unwrap();
+        let expected = match before {
+            Some(ord) => all.snapshot_before_with_lines(ord, 20, true, Some(100)),
+            None => all.snapshot_tail_with_lines(20, true, Some(100)),
+        };
+        assert_eq!(
+            got,
+            RuntimeReplay::Snapshot {
+                snapshot_sequence: last,
+                snapshot: Box::new(expected)
+            }
+        );
+        assert!(!rt.inner.live.contains_key(&s.id));
+    }
+    let patch = json!({"thread_seen_at":"2026-12-12T12:00:00Z"});
+    let updated = rt
+        .update_thread_meta(&s.id, patch.as_object().unwrap().clone())
+        .await
+        .unwrap();
+    assert!(!rt.inner.live.contains_key(&s.id));
+    assert_eq!(updated.last_sequence, last + 1);
+    let ev = host.events.lock().unwrap().last().unwrap().clone();
+    assert_eq!(ev.sequence, updated.last_sequence);
+    let RuntimeReplay::Snapshot {
+        snapshot,
+        snapshot_sequence,
+    } = rt
+        .replay_paged_opts(&s.id, last, Some(20), None, None, true, None)
+        .await
+        .unwrap()
+    else {
+        panic!("missing missed event snapshot")
+    };
+    assert_eq!(snapshot_sequence, updated.last_sequence);
+    assert_eq!(snapshot.provider_session.unwrap().thread, Some(patch));
+    // Turnless notices are distributed using prefix maxima by the full projection.
+    let mut notice = rows[1].clone();
+    notice.payload["turn_id"] = json!(null);
+    notice.sequence = last + 2;
+    rt.repo().upsert_entities(&s.id, &[notice]).await.unwrap();
+    assert!(rt
+        .repo()
+        .history_window(&s.id, None, 21)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn queued_child_answer_waits_for_a_person_when_the_parent_is_stopped() {
+    let (_dir, _host, rt, s) = dormant_thread().await;
+    rt.queue_wake(&s.id, &"child".into(), &"turn".into(), "reply".into())
+        .await
+        .unwrap();
+    let live = rt.live(&s.id).await.unwrap();
+    let st = live.lock();
+    assert!(st.proc.is_none(), "a child started a stopped agent");
+    assert_eq!(st.proj.queue.len(), 1);
+    assert_eq!(st.proj.queue[0].req.text, "reply");
+}
+
+#[tokio::test]
+async fn queued_attachments_above_the_event_backlog_cap_are_durable() {
+    let (_dir, _host, rt, s) = dormant_thread().await;
+    let live = rt.live(&s.id).await.unwrap();
+    let mut req = RuntimePromptReq::of("scan");
+    req.images.push(otto_core::agent_runtime::PromptImage {
+        name: Some("image.png".into()),
+        mime: "image/png".into(),
+        data_base64: "A".repeat(16 * 1024 * 1024),
+    });
+    super::admission::check_queue_room(&[], &req).unwrap();
+    {
+        let mut st = live.lock();
+        st.proj.queue.push(super::QueuedRecord {
+            id: "qid".into(),
+            req: Arc::new(req),
+            created_at: Utc::now(),
+            error: None,
+            wake: None,
+        });
+        super::emit_queue(&rt.inner, &live, &mut st);
+    }
+    rt.flush_result(&s.id).await.unwrap();
+    let rows = rt.inner.repo.entities(&s.id).await.unwrap();
+    let q = rows.iter().find(|row| row.kind == super::K_QUEUE).unwrap();
+    assert_eq!(q.payload[0]["req"]["images"][0]["name"], "image.png");
+}
+
+#[tokio::test]
+async fn queue_recovery_holds_an_uncertain_dispatch_until_explicit_retry() {
+    use otto_core::agent_runtime::PromptDelivery;
+    let (_dir, host, rt, s) = dormant_thread().await;
+    let live = rt.live(&s.id).await.unwrap();
+    {
+        let _prompt = live.prompt_lock.lock().await;
+        {
+            let mut st = live.lock();
+            for id in ["uncertain", "next"] {
+                st.proj.queue.push(super::QueuedRecord {
+                    id: id.into(),
+                    req: Arc::new(RuntimePromptReq::of(id)),
+                    created_at: Utc::now(),
+                    error: None,
+                    wake: None,
+                });
+            }
+            super::emit_queue(&rt.inner, &live, &mut st);
+        }
+        super::drain::claim(&live, "uncertain").await.unwrap();
+        assert!(
+            live.lock().proj.queue[0].error.is_none(),
+            "no false error for a connected client"
+        );
+    }
+    // Simulate loss of the daemon with only the pre-write marker durable.
+    let reboot = AgentRuntime::new(
+        rt.inner.repo.clone(),
+        Arc::clone(&rt.inner.host),
+        Arc::clone(&rt.inner.drivers),
+        rt.inner.config.clone(),
+    );
+    drop(live);
+    drop(rt);
+    reboot.recover().await.unwrap();
+    wait_terminals(&host, 2).await;
+    let recovered = reboot.live(&s.id).await.unwrap();
+    {
+        let st = recovered.lock();
+        assert_eq!(st.proj.queue.len(), 1);
+        assert_eq!(st.proj.queue[0].id, "uncertain");
+        assert!(st.proj.queue[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("before retrying")));
+    }
+    reboot
+        .deliver_queued(&s.id, "uncertain", PromptDelivery::Queue)
+        .await
+        .unwrap();
+    wait_terminals(&host, 3).await;
+    assert!(recovered.lock().proj.queue.is_empty());
+    reboot.shutdown().await;
+}

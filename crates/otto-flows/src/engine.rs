@@ -653,6 +653,17 @@ impl Stage<'_> {
         }
     }
 
+    // Finished worker threads close and release their slot. Keep excess
+    // linked jobs pending instead of bursting past that limit at startup.
+    async fn linked_parallel_agents(&self) -> usize {
+        let requested = self.parallel_agents();
+        if self.run.root_session_id.is_some() {
+            requested.min(self.service.executor.linked_capacity().await.max(1))
+        } else {
+            requested
+        }
+    }
+
     fn key(&self, job: &str) -> String {
         format!("{}:{job}", self.step.id)
     }
@@ -739,7 +750,6 @@ impl Stage<'_> {
     }
 
     async fn plan_or_scan(&self) -> Result<Option<String>> {
-        use futures_util::{StreamExt, stream};
         let role = if self.spec.kind == StepKind::Plan {
             AgentRole::Planner
         } else {
@@ -765,10 +775,12 @@ impl Stage<'_> {
         let needs_shell = self.spec.kind == StepKind::Scan
             && !self.run.config.read_only
             && self.spec.key != "security_scan";
-        let concurrency = if needs_shell && self.repo.repos.is_empty() {
+        let concurrency = if !needs_shell {
+            self.linked_parallel_agents().await
+        } else if self.repo.repos.is_empty() {
             1
         } else {
-            self.parallel_agents()
+            self.parallel_agents().min(self.run.config.max_worktrees)
         };
         let scan_path = |n: usize| {
             self.service
@@ -777,7 +789,27 @@ impl Stage<'_> {
                 .join(format!("scan-{}-{n}", self.spec.key))
         };
         let planner_count = planners.len();
-        let replies = stream::iter(planners.into_iter().enumerate().map(
+        if planner_count > concurrency {
+            let reason = if self.run.config.max_total_tokens.is_some() {
+                "token budget"
+            } else if needs_shell && self.repo.repos.is_empty() {
+                "shared folder without Git"
+            } else if concurrency == self.parallel_agents() {
+                "parallel agent limit"
+            } else if needs_shell {
+                "worktree limit"
+            } else {
+                "linked thread limit"
+            };
+            self.service.notify_root(self.run, &format!(
+                "{} uses {planner_count} workers, up to {concurrency} at a time ({reason}). Remaining jobs wait for a free slot. One synthesis follows.",
+                self.spec.title,
+            )).await;
+        }
+        // Refill a slot whenever any planner settles, even when the
+        // first one is waiting for approval. Restore order on handoff.
+        use futures_util::{StreamExt, stream};
+        let mut replies = stream::iter(planners.into_iter().enumerate().map(
             |(n, assignment)| async move {
                 let key = format!("planner-{n}");
                 let isolated_cwd = if needs_shell && let Some(stamp) = self.repo.baseline() {
@@ -800,15 +832,16 @@ impl Stage<'_> {
                 if needs_shell && (isolated_cwd.is_some() || self.repo.repos.is_empty()) {
                     call = call.write().isolated(isolated_cwd.as_deref());
                 }
-                self.call(call).await
+                self.call(call).await.map(|reply| (n, reply))
             },
         ))
-        .buffered(concurrency)
+        .buffer_unordered(concurrency)
         .collect::<Vec<_>>()
         .await
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-        if replies.iter().any(Option::is_none) {
+        replies.sort_unstable_by_key(|(n, _)| *n);
+        if replies.iter().any(|(_, reply)| reply.is_none()) {
             return Ok(None);
         }
         // Every planner reply is checkpointed, so the scan checkouts are done.
@@ -820,17 +853,33 @@ impl Stage<'_> {
                 }
             }
         }
-        let replies: Vec<_> = replies.into_iter().flatten().collect();
-        let mut summary = replies
-            .iter()
-            .map(|r| r.report.summary.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        if replies.len() > 1 {
-            let prompt = format!(
-                "Reconcile the plans below and produce a single evidence-based plan.\n{}",
-                clip(&summary, 24_000)
-            );
+        let replies: Vec<_> = replies.into_iter().filter_map(|(_, reply)| reply).collect();
+        let summary = if replies.len() > 1 {
+            // Clipping the concatenated text lets the first long plan erase
+            // everyone after it. Divide the budget across all plans and give
+            // unused space from short replies back to the remaining long ones.
+            let mut lengths: Vec<_> = replies.iter().map(|r| r.report.summary.len()).collect();
+            lengths.sort_unstable();
+            let mut budget = 24_000 - 48 * replies.len(); // headers and ellipses
+            let mut share = 0;
+            for (i, &len) in lengths.iter().enumerate() {
+                share = budget / (lengths.len() - i);
+                if len >= share {
+                    break;
+                }
+                budget -= len;
+            }
+            let mut prompt =
+                "Reconcile the plans below and produce a single evidence-based plan.\n".to_string();
+            for (i, reply) in replies.iter().enumerate() {
+                let summary = &reply.report.summary;
+                prompt.push_str(&format!("\nPlanner {}\n", i + 1));
+                prompt.push_str(clip(summary, share));
+                if summary.len() > share {
+                    prompt.push_str("… [truncated]");
+                }
+                prompt.push('\n');
+            }
             let Some(receipt) = self
                 .call(agents::Call::new(
                     AgentRole::Conductor,
@@ -841,8 +890,13 @@ impl Stage<'_> {
             else {
                 return Ok(None);
             };
-            summary = receipt.report.summary;
-        }
+            receipt.report.summary
+        } else {
+            replies
+                .first()
+                .map(|r| r.report.summary.clone())
+                .unwrap_or_default()
+        };
         if self.spec.key == "security_scan" {
             self.service
                 .store

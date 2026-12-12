@@ -191,3 +191,18 @@ test('isPlanToggleKey preserves Shift+Tab and toggles on Ctrl+Shift+P', () => {
   assert.equal(isPlanToggleKey({ key: 'Tab', shiftKey: true, ctrlKey: false, metaKey: false, altKey: false }), false);
   assert.equal(isPlanToggleKey({ key: 'P', code: 'KeyP', shiftKey: true, ctrlKey: true, metaKey: false, altKey: false }), true);
 });
+
+test('a terminal model change clears an incompatible effort in the same restart request', async () => {
+  const changes: unknown[] = [];
+  const { patchComposerModel } = loadSource(new URL('../src/modules/agents/conversation/composerSlash.ts', import.meta.url), {
+    '../../../lib/providerModels': { formatModelLabel: (_p: string, m: string) => m },
+    '../../../lib/stores/auth.svelte': { auth: { meta: null } },
+    '../../../lib/stores/transcript.svelte': { transcript: {} },
+    '../../../lib/stores/workspace.svelte': { ws: { updateSessionConfig: async (_id: string, change: unknown) => changes.push(change) } },
+    '../../../lib/toast.svelte': { toasts: {} },
+    '../../../lib/toastError': { toastError() {} },
+    './api': {},
+  });
+  assert.equal(await patchComposerModel('s', 'codex', 'sol', true), true);
+  assert.deepEqual(structuredClone(changes), [{ model: 'sol', effort: null }]);
+});

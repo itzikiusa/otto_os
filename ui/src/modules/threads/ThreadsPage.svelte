@@ -5,7 +5,7 @@
   import { phoneDevice } from '../../lib/stores/phoneDevice.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
-  import CustomizeViewButton, { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
+  import { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
   import { applyThreadDefaultView, isThreadActionPinned, threadView } from './threadViewPreferences';
   import LoadState from '../../lib/components/LoadState.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
@@ -17,8 +17,9 @@
   import { toastError } from '../../lib/toastError';
   import { toasts } from '../../lib/toast.svelte';
   import { router } from '../../lib/router.svelte';
-  import { openFile } from '../../lib/stores/openfile.svelte';
-  import { pageChrome } from '../../lib/stores/pageChrome.svelte';
+  import { daemonOrigin } from '../../lib/api/client';
+  import { threadFileKey } from './threadsStoreTypes';
+  import { useThreadPanels } from './threadPanels.svelte';
   import { foldNavWhileMounted } from '../../lib/foldNavWhileMounted.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -37,14 +38,16 @@
   import ThreadSidebar from './ThreadSidebar.svelte';
   import { threadsPageMenu } from './threadsPageMenu';
   import { threadPageMore } from './threadPageMore';
-  import { revealThread } from './threadReveal';
+  import { knownThread, revealThread } from './threadReveal';
+  import { useThreadInbox } from './threadInboxView.svelte';
+  import { historyBrowseState } from './historyBrowseState.svelte';
   import { markThreadControl } from './threadControlTestId';
   import ProjectBadge from '../../lib/components/ProjectBadge.svelte';
   import { CARD_RESERVE, cardFloats } from './threadDetails';
   import { relatedPopover } from './relatedPopover.svelte';
   import { threadPrefs } from './runtime/threadPrefs.svelte';
   import { prepareDeepLink } from '../../lib/deepLinkOpen';
-  import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
+  import { isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { mcpServersSheet } from './runtime/mcpServersSheet.svelte';
   import { isThreadSession, projectName } from './threadsHelpers';
   import { threadOrigin } from './threadOrigins';
@@ -54,6 +57,7 @@
 
   let centerWidth = $state(1000);
   let roomSessionId = $state<string | null>(null);
+  useThreadInbox();
   onMount(applyThreadDefaultView);
 
   // Menus and the floating card read "compact" (a phone or a tablet; the card
@@ -134,25 +138,10 @@
     if (!ws.otherWsFresh()) void ws.refreshOtherSessions();
     return () => void ws.otherWsWanted--;
   });
+  const listWorkspaces = $derived([ws.currentId, ws.scratch ? SCRATCH_WORKSPACE_ID : null]);
   $effect(() => {
-    const wids = [ws.currentId, ws.scratch ? SCRATCH_WORKSPACE_ID : null].filter((w): w is string => !!w);
-    // Single-flight cross-workspace fetch (replaces the old 3-call mount storm while always picking up fresh threads).
-    untrack(() => runtimeThreads.loadAll({ workspaces: wids })).catch(() => {});
-  });
-
-  // Like T3, no status bar while Threads is open (the list's status words
-  // carry the working count). The Side panel's rail stays (design.md §1: on
-  // every page); a saved open Side panel is shown closed here (transient, so
-  // the inspector is the one right column) and comes back on leaving; opening
-  // it on purpose (rail, ⌘J, ⌘K) shows it.
-  onMount(() => {
-    const restoreChrome = pageChrome.set({ hideStatusBar: true });
-    const hadTransient = ui.rightTransient !== null;
-    if (!hadTransient && ui.rightOpen) ui.rightTransient = { open: false, tab: ui.rightTab };
-    return () => {
-      restoreChrome();
-      if (!hadTransient && ui.rightTransient && !ui.rightTransient.open) ui.rightTransient = null;
-    };
+    const workspaces = listWorkspaces;
+    untrack(() => runtimeThreads.loadAll({ workspaces })).catch(() => {});
   });
 
   // One sidebar, like T3: Otto's navigator folds to its icon rail while Threads is open.
@@ -168,11 +157,13 @@
     if (router.module !== 'threads') return;
     const handoff = untrack(() => consumeThreadDraftHandoff());
     if (handoff) untrack(() => threads.startNewThread({ workspaceId: handoff.workspaceId ?? ws.currentId, draft: handoff.draft }));
-    if (!openFile.request) return;
-    const focused = threads.focusedSessionId ? ws.getSession(threads.focusedSessionId) : null;
-    const wsKey = focused?.workspace_id ?? ws.currentId ?? 'scratch';
-    untrack(() => threads.consumeOpenFileRequest(wsKey));
   });
+
+  // Keep the selected transcript while the pages that contain it come back.
+  // On a phone the list itself may not be mounted during this interval.
+  const historyView = $derived(historyBrowseState(ws.currentId));
+  const restoringArchive = $derived((threads.historyExpanded || historyView.viewingArchive) &&
+    (!ws.archivedLoaded || (ws.archivedHasMore && ws.archivedPages < historyView.archivePages)));
 
   // Route sync: `#/threads`, `#/threads/<sessionId>` and `#/threads/new`
   // (the composer — the New session sheet's "Start a thread" link).
@@ -201,12 +192,17 @@
           if (threads.paneIds.length === 0 && liveThreadIds.length > 0) threads.selectThread(initialThreadId(liveThreadIds) ?? liveThreadIds[0], { syncRoute: false });
         } : undefined;
         void (async () => {
-          const rt = runtimeThreads.get(routeSessionId);
-          if (!rt && !(await prepareDeepLink(ws, routeSessionId, 'thread', forget))) return;
-          const s = rt ? null : await ws.ensureSession(routeSessionId);
-          if (!s && !runtimeThreads.get(routeSessionId) && ws.currentId) await runtimeThreads.load(ws.currentId).catch(() => {});
-          const id = s?.id ?? runtimeThreads.get(routeSessionId)?.id;
-          if (id && lastRoutedId === routeSessionId && router.parts[1] === routeSessionId && threads.focusedSessionId !== id) {
+          // An older thread can fall outside the newest page. Keep the
+          // exact row fetched by the deep link instead of reloading the list.
+          if (threads.focusedSessionId === routeSessionId && (historyView.viewingArchive || ws.archivedSessions.some(row => row.id === routeSessionId))) return;
+          const found = runtimeThreads.get(routeSessionId) ? 'thread'
+            : await prepareDeepLink(ws, routeSessionId, 'thread', forget, (id) => runtimeThreads.loadOne(id));
+          if (!found || router.module !== 'threads' || router.parts[1] !== routeSessionId) return;
+          const id = found === 'thread'
+            ? runtimeThreads.get(routeSessionId)?.id
+            : (await ws.ensureSession(routeSessionId))?.id;
+          if (id && lastRoutedId === routeSessionId && router.module === 'threads' && router.parts[1] === routeSessionId &&
+              (found === 'thread' || !!ws.getSession(id)) && threads.focusedSessionId !== id) {
             revealThread(id);
             threads.selectThread(id, { syncRoute: false });
           }
@@ -219,16 +215,18 @@
 
   // Keep paneIds clean when sessions are loaded; pick an initial thread or show NewThreadStage.
   $effect(() => {
-    // Closed runtime threads stay open read-only (their History row opens them).
+    // Closed runtime and transcript threads stay open read-only.
+    const archived = ws.archivedSessions;
     const rtById = runtimeThreads.byId;
     const liveIds = liveThreadIds;
     const anyLoaded = ws.sessions.some((s) => !s.archived);
     if ((!ws.listSettled || ws.sessionsLoading) && !anyLoaded) return;
     if (ws.currentId && !runtimeThreads.loaded[ws.currentId]) return;
+    if (restoringArchive && threads.paneIds.length > 0) return;
     untrack(() => {
       let liveSet: Set<string> | null = null;
       const isKnown = (id: string): boolean => {
-        if (id in rtById) return true;
+        if (id in rtById || ws.getSession(id)?.archived || archived.some(s => s.id === id)) return true;
         if (!liveSet) liveSet = new Set(liveIds);
         return liveSet.has(id);
       };
@@ -266,7 +264,7 @@
   // ⌘D split / open beside, ⌃Tab / ⌃⇧Tab / ⌘[ / ⌘] cycle panes or threads.
   $effect(() => {
     const claim = (e: KeyboardEvent): boolean => {
-      if (router.module !== 'threads' || ui.overlayOpen) return false;
+      if (router.module !== 'threads' || ui.overlayOpen || e.isComposing || e.defaultPrevented) return false;
       if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
         e.preventDefault();
         cycleThreadsOrPanes(e.shiftKey ? -1 : 1);
@@ -382,19 +380,22 @@
     ]),
   );
 
-  const failedListId = $derived([ws.currentId, ws.scratch ? SCRATCH_WORKSPACE_ID : null].find((id) => id && runtimeThreads.loadErrors[id]) ?? null);
+  const failedListId = $derived(listWorkspaces.find((id) => id && runtimeThreads.loadErrors[id]) ?? null);
   const threadListError = $derived((failedListId ? runtimeThreads.loadErrors[failedListId] : null) ?? ws.sessionsError ?? null);
   function retryThreads(): void {
-    if (failedListId) void runtimeThreads.load(failedListId).catch(() => {});
+    // The inbox and Scratch share a request. Retry it once for both, even if
+    // either list comes back empty and has no session to clear its error.
+    if (failedListId) void runtimeThreads.loadAll({ force: true, workspaces: listWorkspaces }).catch(() => {});
     if (ws.sessionsError) void ws.retrySessions();
   }
   const showWelcomeStage = $derived(threads.newDraftMode || threads.paneIds.length === 0);
   const focused = $derived.by(() => {
     const id = showWelcomeStage ? null : threads.focusedSessionId;
     if (!id) return null;
-    const rt = runtimeThreads.get(id);
-    return ws.getSession(id) ?? (rt ? asThreadSession(rt) : null);
+    return knownThread(id) ?? null;
   });
+  const fileKey = $derived(threadFileKey(daemonOrigin(), focused?.workspace_id ?? ws.currentId, focused?.id ?? null));
+  useThreadPanels(() => fileKey);
   const crumbProject = $derived.by(() => {
     // A personal agent's thread: its agent's name, never its folder's id.
     const agent = focused ? personalAgentName(focused.meta as Record<string, unknown> | undefined, focused.title) : null;
@@ -437,7 +438,8 @@
   // The card mounts once the opened thread has painted (its space is already
   // reserved by the layout rule, so nothing moves when it appears).
   let cardIdle = $state(false);
-  $effect(() => { void focused?.id; cardIdle = false; return whenIdle(() => (cardIdle = true), 300); });
+  // Defer first paint once. Re-arming this on every thread switch blinked the card.
+  onMount(() => whenIdle(() => (cardIdle = true), 300));
   let menuBtn = $state<HTMLButtonElement | null>(null);
 
   $effect(() => {
@@ -477,7 +479,8 @@
     );
     if (!compact && !pageNav.show && !isThreadActionPinned('new-thread')) items.push({ label: 'New thread', icon: 'plus', action: () => threads.startNewThread({ workspaceId: ws.currentId }) });
     if (!isThreadActionPinned('inspector')) items.push({ label: 'Thread details', icon: 'info', checked: rightOpen, action: toggleRightBar });
-    if (viewport.navDrawer) items.push({ label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(menuBtn, customizeViewItems(threadView), { align: 'end' }) });
+    const view = items.find((item) => item.label === 'View')?.children ?? items;
+    view.push({ separator: true }, { label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(menuBtn, customizeViewItems(threadView), { align: 'end' }) });
     return items;
   }
 
@@ -508,7 +511,13 @@
   // pane; the new-thread stage owns the page. History loads once to know.
   const listSettled = $derived(ws.listSettled && !ws.sessionsLoading && (!ws.currentId || !!runtimeThreads.loaded[ws.currentId]));
   $effect(() => {
-    if (listSettled && liveThreadIds.length === 0 && !ws.archivedLoaded && !ws.archivedLoading) untrack(() => void ws.loadArchived());
+    if (ws.archivedLoading || ws.archivedError) return;
+    if (restoringArchive || (!ws.archivedLoaded && (threads.sidebarSearch.trim() || (listSettled && liveThreadIds.length === 0)))) {
+      untrack(() => void ws.loadArchived(ws.archivedLoaded).catch(() => { /* The History fold owns Retry. */ }));
+    } else if (ws.archivedLoaded) {
+      if (threads.historyExpanded) historyView.archivePages = ws.archivedPages;
+      historyView.viewingArchive = threads.paneIds.some(id => ws.archivedSessions.some(s => s.id === id));
+    }
   });
   const listEmpty = $derived(
     listSettled && liveThreadIds.length === 0 && ws.archivedLoaded && Object.keys(runtimeThreads.byId).length === 0 && !ws.archivedSessions.some((s) => isThreadSession(s) || s.meta?.source === 'thread_flow'),
@@ -548,14 +557,7 @@
     {/snippet}
 
     {#snippet actions()}
-      {#if viewport.isDesktop}
-        <div class="segmented th-layout" role="group" aria-label="Thread layout" data-keep>
-          {#each (['single', 'split', 'grid'] as const) as mode (mode)}
-            <button type="button" aria-pressed={threads.layoutMode === mode} onclick={() => pickLayout(mode)}>{mode}</button>
-          {/each}
-        </div>
-      {/if}
-      {#if viewport.isDesktop && isThreadActionPinned('new-thread')}
+      {#if viewport.isDesktop && pageNav.show && isThreadActionPinned('new-thread')}
         <button type="button" class="btn primary sm" onclick={() => threads.startNewThread({ workspaceId: ws.currentId })}><Icon name="plus" size={14} />New thread</button>
       {/if}
       {#if isThreadActionPinned('inspector')}
@@ -573,7 +575,6 @@
         <Icon name="info" size={14} />
       </button>
       {/if}
-      <CustomizeViewButton {...threadView} />
     {/snippet}
   </PageHeader>
 
@@ -626,7 +627,7 @@
                conversation keeps its floor, else a right sheet. Its chunk loads
                once the page is idle, so the toggle knows which it will be. -->
           {#if inspectorWanted || threads.inspectorVisible}
-            <LazyMount lazy={ThreadInspector} what="the thread details" variant="panel" quiet={!threads.inspectorVisible} props={{}} />
+            <LazyMount lazy={ThreadInspector} what="the thread details" variant="panel" quiet={!threads.inspectorVisible} props={{ wsKey: fileKey }} />
           {/if}
         {/snippet}
       </ListDetail>
@@ -660,7 +661,6 @@
   .th-btn-on {
     background: var(--sel-fill);
   }
-  .th-layout button { text-transform: capitalize; }
   .th-crumbs {
     display: flex;
     align-items: center;
@@ -785,6 +785,10 @@
   .th-page.kb-tight :global(.rt-foot) {
     flex: none;
     gap: 4px;
+  }
+  /* Leave a full line for typing on a small portrait phone. */
+  @container (max-inline-size: 380px) {
+    .th-page.kb-tight :global(.rt-foot) { flex: 1 0 100%; gap: 1px; justify-content: space-between; }
   }
   .th-page.kb-tight :global(.rt-foot :is(.rt-grow, [data-testid='runtime-ask-agent'])) {
     display: none;

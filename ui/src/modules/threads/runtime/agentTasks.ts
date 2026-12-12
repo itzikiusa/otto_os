@@ -18,10 +18,10 @@ import { perfCount } from '../../../lib/perfCount.ts';
 
 /** `needs-you`: a linked child thread waits on a person (an approval, a
  *  question, a secret) — still active, listed with the running ones. */
-export type AgentTaskStatus = 'running' | 'needs-you' | 'done' | 'failed' | 'stopped';
+export type AgentTaskStatus = 'queued' | 'running' | 'needs-you' | 'done' | 'failed' | 'stopped';
 
 /** Still going (running or waiting on a person): the strip's and the running list's rows. */
-export const isActiveTask = (t: Pick<AgentTask, 'status'>): boolean => t.status === 'running' || t.status === 'needs-you';
+export const isActiveTask = (t: Pick<AgentTask, 'status'>): boolean => t.status === 'running' || t.status === 'needs-you' || t.status === 'queued';
 
 export interface LinkedChildThreadSummary {
   id: string;
@@ -91,6 +91,7 @@ export interface AgentTasks {
 }
 
 function statusOf(s: TurnItemStatus): AgentTaskStatus {
+  if (s === 'waiting') return 'needs-you';
   if (s === 'completed') return 'done';
   if (s === 'failed') return 'failed';
   if (s === 'cancelled' || s === 'interrupted') return 'stopped';
@@ -260,6 +261,8 @@ export function agentTasks(
   perfCount('agentTasks');
   const outputMap = opts.output ?? {};
   const itemsById = new Map<string, TurnItem>();
+  const openByLabel = new Map<string, TurnItem[]>();
+  const linkedIds = new Set(background.map((b) => b.item_id ?? b.id));
   let latestActivityMs = 0;
   const settledNotices: {
     id: string;
@@ -273,6 +276,17 @@ export function agentTasks(
   for (let idx = 0; idx < items.length; idx++) {
     const i = items[idx];
     itemsById.set(i.id, i);
+    // Older providers can omit item_id. Match only still-open calls and
+    // never consume another task's named card, even with the same label.
+    if (background.length && i.type === 'subagent' && !linkedIds.has(i.id) &&
+        (i.status === 'running' || i.status === 'pending' || i.status === 'waiting')) {
+      const label = i.description ?? i.subagent_type ?? i.title;
+      if (label) {
+        const calls = openByLabel.get(label) ?? [];
+        calls.push(i);
+        openByLabel.set(label, calls);
+      }
+    }
     const ts = Date.parse(i.started_at ?? i.updated_at ?? '');
     if (Number.isFinite(ts) && ts > latestActivityMs) latestActivityMs = ts;
     if (i.type === 'system_notice') {
@@ -327,14 +341,9 @@ export function agentTasks(
   for (let idx = 0; idx < background.length; idx++) {
     const b = background[idx];
     let linked = (b.item_id ? itemsById.get(b.item_id) : undefined) ?? launches.get(b.id);
-    if (!linked && b.kind === 'agent') {
-      linked = items.find(
-        (i) =>
-          i.type === 'subagent' &&
-          (i.id === b.id ||
-            (i.description ?? i.subagent_type ?? i.title) === b.label) &&
-          !listedSubagentIds.has(i.id),
-      );
+    if (!linked && b.kind === 'agent' && !b.item_id) {
+      const exact = itemsById.get(b.id);
+      linked = exact?.type === 'subagent' ? exact : openByLabel.get(b.label)?.pop();
     }
 
     const timerMatch = ONESHOT_TIMER.exec(b.label);
@@ -344,15 +353,17 @@ export function agentTasks(
 
     // Reconcile against explicit completion notices or expired one-shot timers
     // followed by newer conversation activity (protects resumed sessions).
-    const matchingNotice = settledNotices.find(
-      (n) =>
-        !consumedNoticeIds.has(n.id) &&
-        (n.taskId === b.id ||
-          n.id === `bg:${b.id}` ||
-          (!n.taskId &&
-            n.label === b.label &&
-            (!b.started_at || !n.endedAt || Date.parse(n.endedAt) >= Date.parse(b.started_at)))),
-    );
+    const matchingNotice = settledNotices.find((n) => {
+      if (consumedNoticeIds.has(n.id)) return false;
+      const sameId = n.taskId === b.id || n.id === `bg:${b.id}`;
+      // Codex reuses the thread id on follow-up turns. A prior result
+      // belongs to this card but cannot settle its new work.
+      if (b.started_at && n.endedAt && Date.parse(n.endedAt) < Date.parse(b.started_at)) {
+        if (sameId) consumedNoticeIds.add(n.id);
+        return false;
+      }
+      return sameId || (!n.taskId && !n.id.startsWith('bg:') && n.label === b.label);
+    });
     if (matchingNotice) {
       consumedNoticeIds.add(matchingNotice.id);
       status = matchingNotice.status;
@@ -377,7 +388,7 @@ export function agentTasks(
       const itemStatus = statusOf(linked.status);
       if (itemStatus !== 'running') {
         status = itemStatus;
-        endedAt = linked.completed_at ?? linked.updated_at;
+        endedAt = itemStatus === 'needs-you' ? null : linked.completed_at ?? linked.updated_at;
       }
       const children = childrenByParent.get(linked.id) ?? [];
       rows.push({
@@ -418,16 +429,19 @@ export function agentTasks(
   for (let idx = 0; idx < items.length; idx++) {
     const i = items[idx];
     if (i.type === 'subagent' && !listedSubagentIds.has(i.id)) {
-      const status = statusOf(i.status);
+      const status = i.status === 'pending' || i.tool_name === 'spawn_agent' && i.status === 'running'
+        ? 'queued' : statusOf(i.status);
       const children = childrenByParent.get(i.id) ?? [];
       rows.push({
         id: i.id,
         kind: 'agent',
         label: i.description ?? i.subagent_type ?? i.title ?? 'Subagent',
         status,
-        background: i.background,
+        // A Codex spawn RPC runs in the parent until it returns a real
+        // receiver. Only the live task linked above proves background work.
+        background: i.background && status !== 'queued',
         startedAt: i.started_at,
-        endedAt: i.completed_at ?? (status === 'running' ? null : i.updated_at),
+        endedAt: i.completed_at ?? (isActiveTask({ status }) ? null : i.updated_at),
         itemId: i.id,
         childSessionId: null,
         taskId: null,
@@ -472,14 +486,18 @@ export function agentTasks(
     }
   }
 
+  const settledCards = new Map<string, number>();
+  for (const row of rows) {
+    if (row.kind === 'agent' && !isActiveTask(row)) settledCards.set(row.label, (settledCards.get(row.label) ?? 0) + 1);
+  }
   for (let idx = 0; idx < settledNotices.length; idx++) {
     const n = settledNotices[idx];
     if (consumedNoticeIds.has(n.id)) continue;
-    // Skip duplicate agent notice when a subagent card with the same label already settled.
-    if (
-      n.kind === 'agent' &&
-      rows.some((r) => r.kind === 'agent' && r.status !== 'running' && r.label === n.label)
-    ) {
+    // Pair at most one notice per settled card. Other same-name agents
+    // keep their own history, even if their cards are outside this page.
+    const remaining = settledCards.get(n.label) ?? 0;
+    if (n.kind === 'agent' && remaining > 0) {
+      settledCards.set(n.label, remaining - 1);
       continue;
     }
     // claude_tasks.rs ids the notice `bg:<task id>`; its launch call is the row's work.
@@ -501,9 +519,11 @@ export function agentTasks(
   }
 
   if (opts.childThreads?.length) {
+    const seen = new Set<string>();
     for (let idx = 0; idx < opts.childThreads.length; idx++) {
       const c = opts.childThreads[idx];
-      if (rows.some((r) => r.childSessionId === c.id)) continue;
+      if (seen.has(c.id)) continue;
+      seen.add(c.id);
       const status = childThreadStatusOf(c.status, c.lastTurnStatus);
       const sublabel = [c.provider, c.model].filter(Boolean).join(' · ') || null;
       rows.push({
@@ -571,6 +591,8 @@ function sameTaskList(a: readonly AgentTask[], b: readonly AgentTask[]): boolean
       x.background !== y.background ||
       x.sublabel !== y.sublabel ||
       x.stepSummary !== y.stepSummary ||
+      x.prompt !== y.prompt ||
+      x.output !== y.output ||
       x.startedAt !== y.startedAt ||
       x.endedAt !== y.endedAt ||
       x.error !== y.error ||
@@ -611,7 +633,7 @@ function onlyTextGrew(a: readonly TurnItem[], b: readonly TurnItem[], startIdx =
 }
 
 export function sharedAgentTasks(key: string, items: readonly TurnItem[], background: readonly BackgroundTask[], opts: AgentTasksOptions = {}): AgentTasks {
-  const kids = (opts.childThreads ?? []).map((c) => `${c.id}\u0001${c.status}\u0001${c.lastTurnStatus ?? ''}\u0001${c.title}\u0001${c.stepSummary ?? ''}`).join('\u0002');
+  const kids = (opts.childThreads ?? []).map((c) => [c.id, c.status, c.lastTurnStatus, c.title, c.stepSummary, c.provider, c.model, c.createdAt, c.updatedAt].join('\u0001')).join('\u0002');
   const output = opts.output ?? null;
   const rev = getItemsRev(items);
   const taskRev = getItemsTaskRev(items);

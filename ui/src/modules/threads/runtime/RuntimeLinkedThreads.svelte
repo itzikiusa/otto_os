@@ -39,7 +39,7 @@
       class="rt-chip"
       aria-haspopup="dialog"
       aria-expanded={open}
-      aria-label="Subagents: {linked.length}"
+      aria-label="Subagents: {linked.length - 1}"
       title="Subagents"
       data-testid="runtime-linked"
       onclick={() => (open = !open)}

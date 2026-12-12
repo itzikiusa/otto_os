@@ -6,8 +6,10 @@
   import { plural } from '../../lib/plural';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { threads } from './threadsStore.svelte';
+  import { keepHistoryPosition } from './historyPosition';
 
   interface Props {
+    view: string;
     count: number;
     shown: number;
     loaded: number;
@@ -16,16 +18,16 @@
     onload: (more?: boolean) => Promise<void>;
     children: Snippet;
   }
-  let { count, shown, loaded, filtered, error, onload, children }: Props = $props();
+  let { view, count, shown, loaded, filtered, error, onload, children }: Props = $props();
   const expanded = $derived(threads.historyExpanded);
 </script>
 
 <div class="th-folds">
   <InboxFold label="History" ariaLabel="History and archived threads" {count} {expanded} testid="threads-history-toggle" ontoggle={() => threads.setHistoryExpanded(!expanded)}>
     {#if expanded && error && shown === 0}
-      <LoadState what="archived threads" variant="compact" {error} empty onretry={() => void onload(false)} />
+      <LoadState what="archived threads" variant="compact" {error} empty onretry={() => void onload(ws.archivedLoaded)} />
     {:else}
-      <div class="th-list" data-testid="threads-history-list">
+      <div class="th-list" data-testid="threads-history-list" use:keepHistoryPosition={expanded ? view : null}>
         {#if expanded && shown === 0}
           {#if ws.archivedLoading}
             <LoadState what="archived threads" variant="compact" loading empty rows={2} />

@@ -66,8 +66,8 @@ test('PostgreSQL Processes: hidden sessions explained, Cancel and Terminate ask 
   await expect(c.first()).toBeVisible({ timeout: 30_000 });
   await c.first().click();
   await expect(page.locator('.query-editor')).toBeVisible({ timeout: 20_000 });
-  // The workbench is titled by the connection; its ⋯ carries the connection's menu.
-  await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
+  // Connection actions live on the tab even when only this connection is open.
+  await page.locator('.conn-tab.active .conn-tab-more').click();
   await page.getByRole('menuitem', { name: 'Processes…' }).click();
 
   const panel = page.getByRole('dialog', { name: `Processes · ${CONN}` });

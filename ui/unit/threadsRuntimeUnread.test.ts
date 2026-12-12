@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 
-function load(router: { module?: string }, threads: { focusedSessionId?: string | null }, get = async (_p: string): Promise<unknown> => []) {
+function load(router: { module?: string; parts?: string[] }, threads: { focusedSessionId?: string | null; paneIds?: string[] }, get = async (_p: string): Promise<unknown> => []) {
   const gets: string[] = [];
   const { runtimeThreads } = loadSource(new URL('../src/modules/threads/runtime/runtimeThreads.svelte.ts', import.meta.url), {
     '../../../lib/api/client': { api: { get: (p: string) => { gets.push(p); return get(p); } } },
@@ -69,4 +69,22 @@ test('two panes mounting at once share one row read; peers read once per moment 
   assert.deepEqual(gets, ['/runtime-sessions/A', '/runtime-sessions/A/peers']);
   await runtimeThreads.loadLinked('A');
   assert.equal(gets.length, 3, 'an explicit read still reads');
+});
+
+
+test('a workspace refresh at the 500-row cutoff retains an older open pane and routed thread', async () => {
+  const latest = Array.from({ length: 500 }, (_, i) => ({ ...row, id: 'latest-' + i }));
+  const { runtimeThreads } = load({ module: 'threads', parts: ['threads', 'B'] }, { paneIds: ['A'] }, async () => latest);
+  runtimeThreads.byId = { A: row, B: { ...row, id: 'B' }, C: { ...row, id: 'C' } };
+  await runtimeThreads.load('ws');
+  assert.equal(runtimeThreads.byId.A.id, 'A');
+  assert.equal(runtimeThreads.byId.B.id, 'B');
+  assert.equal(runtimeThreads.byId.C, undefined);
+  assert.equal(runtimeThreads.byId['latest-499'].id, 'latest-499');
+});
+
+test('an exact thread read escapes path delimiters', async () => {
+  const { runtimeThreads, gets } = load({}, {}, async () => row);
+  await runtimeThreads.loadOne('a/other?x');
+  assert.deepEqual(gets, ['/runtime-sessions/a%2Fother%3Fx']);
 });

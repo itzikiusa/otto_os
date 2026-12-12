@@ -283,9 +283,10 @@ test('"Always delete" set in Settings: Delete from the tab menu, pane ⋯ and si
   await expect.poll(() => exists(idByTitle.Kaka), { timeout: 15_000 }).toBe(false);
   await expect(page.getByRole('dialog')).toHaveCount(0);
 
-  // 2. The session pane's ⋯ menu → Delete.
+  // 2. The session pane's ⋯ menu → Manage session → Delete.
   await openTab(page, 'Nesta');
   await page.locator('button[title="More…"]').first().click();
+  await page.getByRole('menuitem', { name: 'Manage session' }).click();
   await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Delete…', exact: true }).click();
   await expect.poll(() => exists(idByTitle.Nesta), { timeout: 15_000 }).toBe(false);
   await expect(page.getByRole('dialog')).toHaveCount(0);

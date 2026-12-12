@@ -97,3 +97,27 @@ test('while a turn runs, its finished steps fold to "N earlier steps" and the li
   await expect(older).toBeVisible();
   await shoot(page, 'running');
 });
+
+test('a paged transcript identifies the copied excerpt without fetching the rest', async ({ page }) => {
+  await mockThread(page, workspaceId, 'read-excerpt', ITEMS, TURNS);
+  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: async (text: string) => { sessionStorage.setItem('copied', text); } },
+  }));
+  let olderRequests = 0;
+  await page.route('**/api/v1/runtime-sessions/read-excerpt/events**', (route) => {
+    if (route.request().url().includes('before_turn_ordinal')) olderRequests++;
+    return route.fulfill({ json: {
+      kind: 'snapshot', snapshot_sequence: 3, snapshot: {
+        provider_session: { status: 'ready', cwd: '/tmp/harbor', model: null, updated_at: at(134), last_error: null },
+        provider_thread: null, turns: [{ ...TURNS[0], ordinal: 51 }], turn_items: ITEMS,
+        runtime_requests: [], plans: [], has_older: true, oldest_turn_ordinal: 51, older_turns: 50,
+      },
+    } });
+  });
+  await page.goto('/#/threads/read-excerpt');
+  await expect(page.getByText('Offline edits now survive')).toBeVisible();
+  await page.getByTestId('threads-thread-menu').click();
+  await page.getByRole('menuitem', { name: 'Copy loaded messages' }).click();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('copied'))).toMatch(/Earlier turns omitted[\s\S]*Notes typed offline[\s\S]*Offline edits now survive/);
+  expect(olderRequests).toBe(0);
+});

@@ -156,6 +156,7 @@ export function isVerifierAgent(a: { role: string; label: string }): boolean {
 }
 /** An agent's role as people read it: "Verifier" for the checklist verifier, not "Skeptic". */
 export function agentRole(a: { role: string; label: string }): string {
+  if (a.role === 'conductor' && a.label.endsWith(' · synthesis')) return 'Synthesis';
   return isVerifierAgent(a) ? 'Verifier' : (ROLE_LABEL[a.role] ?? a.role.replace(/_/g, ' '));
 }
 
@@ -422,7 +423,7 @@ export function durationLabel(secs: number | null | undefined): string {
 export function presetSummary(c: FlowPresetConfig): string {
   const on = c.steps.filter((s) => s.enabled).length;
   const parts = [plural(on, 'step')];
-  if (c.read_only) parts.push('read-only');
+  if (c.read_only) parts.push('read-only', plural(c.max_parallel_agents, 'parallel agent'));
   else parts.push(plural(c.max_parallel_agents, 'parallel agent'), plural(c.max_worktrees, 'worktree'));
   if (c.review_fix_iterations > 0) parts.push(plural(c.review_fix_iterations, 'review+fix round'));
   parts.push(c.session_mode === 'reuse' ? 'reuses sessions' : 'new sessions');
@@ -434,6 +435,8 @@ export function presetSummary(c: FlowPresetConfig): string {
 export interface QuickConfig {
   skills: string;
   links: string;
+  /** Number of planners in each enabled multi-model plan or scan. */
+  planners?: number;
   max_parallel_agents: number;
   max_worktrees: number;
   review_fix_iterations: number;
@@ -456,10 +459,14 @@ export function quickFrom(c: FlowPresetConfig): QuickConfig {
  *  `skills` to the preset's, so a removed one would come back). */
 export function quickOverride(
   c: FlowPresetConfig,
-  q: Pick<QuickConfig, (typeof KNOBS)[number]> & { skills?: string; security?: SecurityRunConfig | null },
+  q: Pick<QuickConfig, (typeof KNOBS)[number]> & { skills?: string; planners?: number; security?: SecurityRunConfig | null },
 ): Partial<FlowPresetConfig> | undefined {
   const out: Partial<FlowPresetConfig> = {};
   if (q.security) out.security = q.security;
+  if (q.planners != null && q.planners !== c.extra_planners.length + 1) {
+    // Preserve distinct picks. Additional workers repeat the configured planner.
+    out.extra_planners = Array.from({ length: q.planners - 1 }, (_, i) => c.extra_planners[i] ?? c.roles.planner);
+  }
   for (const k of KNOBS) {
     if (q[k] !== c[k]) (out as Record<string, unknown>)[k] = q[k];
   }
@@ -729,26 +736,6 @@ export function stepPosition(snap: Pick<FlowRunSnapshot, 'run' | 'steps'>): stri
 /** Steps that work through the task list (Build, per-task review): their rows carry task counts. */
 export const isTaskStep = (run: Pick<ThreadFlowRun, 'config'>, stepKey: string): boolean =>
   run.config.steps.some((s) => s.key === stepKey && (s.kind === 'implement' || s.kind === 'task_review'));
-
-/** Where a run's tasks stand: done (done or skipped), queued (not started), running (the rest),
- *  and the parallel cap when it is what keeps tasks waiting — 1 under a token cap, as the engine
- *  runs it. Labels for the Tasks tab ("0/8"), the board and a task step's row; null with no tasks. */
-export function taskProgress(snap: Pick<FlowRunSnapshot, 'run' | 'tasks'>) {
-  const total = snap.tasks.length;
-  if (!total) return null;
-  const done = snap.tasks.filter((t) => t.status === 'done' || t.status === 'skipped').length;
-  const queued = snap.tasks.filter((t) => t.status === 'pending').length;
-  const running = total - done - queued;
-  const max = snap.run.config.max_total_tokens != null ? 1 : snap.run.config.max_parallel_agents;
-  const cap = queued > 0 && running + queued > max ? max : null;
-  const at = cap ? ` · up to ${cap} at a time` : '';
-  return {
-    total, running, done, queued, cap,
-    tab: `${done}/${total}`,
-    summary: `${running} running · ${done} done · ${queued} queued of ${total}${at}`,
-    step: `${running} of ${total} running, ${done} done${at}`,
-  };
-}
 
 /** A Moonshot bet's outcome: kept, discarded, or not settled yet. */
 export const BET: Record<'kept' | 'discarded' | 'open', StatusMeta> = {

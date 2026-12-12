@@ -15,6 +15,7 @@
   import type { ApprovalDecision, ApprovalOption, RequestKind } from '../../../lib/api/types';
   import { keyHint } from './attentionDock';
   import { approvalButtons, approvalWord } from './approvalOptions';
+  import { isMcpAsk } from './mcpAsks';
   import type { PendingApproval } from './timeline';
 
   interface Props {
@@ -41,8 +42,11 @@
     { decision: 'decline', label: 'Deny' },
     { decision: 'accept', label: 'Allow once' },
   ];
-  const word = (o: ApprovalOption): string =>
-    o.decision === 'accept_for_session' ? 'Allow for this thread' : approvalWord(o);
+  const word = (o: ApprovalOption): string => {
+    if (o.decision === 'accept_for_session') return 'Allow for this thread';
+    if (o.decision === 'accept_always' && isMcpAsk(approval.requestId)) return 'Always allow in workspace';
+    return approvalWord(o);
+  };
 
   let responding = $state(false);
   const options = $derived(approval.options.length > 0 ? approval.options : DEFAULT_OPTIONS);
@@ -132,7 +136,7 @@
           </button>
         {/if}
       {:else}
-        <span class="ra-wait">The agent process is gone. Stop the turn to continue.</span>
+        <span class="ra-wait">{isMcpAsk(approval.requestId) ? 'An authorized reviewer must decide this request.' : 'The agent process is gone. Stop the turn to continue.'}</span>
       {/if}
     </div>
   </div>
@@ -146,7 +150,7 @@
         {#if !inline && approval.prompt}<span class="ra-what ellipsis" dir="auto">· {approval.prompt}</span>{/if}
       </button>
     {:else}
-      <span class="ra-wait">The agent process is gone. Stop the turn to continue.</span>
+      <span class="ra-wait">{isMcpAsk(approval.requestId) ? 'An authorized reviewer must decide this request.' : 'The agent process is gone. Stop the turn to continue.'}</span>
     {/if}
   </div>
 {/if}
@@ -187,6 +191,7 @@
     align-items: flex-start;
     gap: 6px;
     min-inline-size: 0;
+    min-block-size: 24px;
   }
   .ra-copy {
     flex: none;
@@ -208,12 +213,17 @@
     overflow-wrap: anywhere;
   }
   .ra-docked .ra-detail {
-    flex: none;
-    /* The full arguments / preview, scrolling inside a capped block. */
+    /* Keep flex: 1 so even a long command wraps beside its copy button. */
+    align-self: stretch;
     max-block-size: calc(1.5em * 8);
   }
   /* Phone: approving is the thread's main action — full 44 px tap targets. */
   @media (pointer: coarse) {
+    .ra-detail-wrap { min-block-size: var(--hit-min); }
+    .ra-copy {
+      min-block-size: var(--hit-min);
+      min-inline-size: var(--hit-min);
+    }
     .ra-btn {
       min-block-size: calc(var(--hit-min) + 8px);
       padding-inline: 14px;

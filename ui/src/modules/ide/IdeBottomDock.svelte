@@ -333,7 +333,7 @@
   class="dock-shell"
   class:is-open={open}
   class:stack
-  class:stack-hidden={stack && !stackShowing}
+  hidden={stack && !stackShowing}
   aria-label="IDE bottom tool dock"
   data-testid="ide-bottom-dock"
   style:block-size={open && !stack ? `${effectiveHeight}px` : undefined}
@@ -453,8 +453,9 @@
   .dock-header :global(.otabs) { block-size: 32px; min-block-size: 32px; }
   .dock-act { block-size: 22px; inline-size: 22px; }
   .dock-body { flex: 1; min-block-size: 0; min-inline-size: 0; display: flex; flex-direction: column; overflow: hidden; }
-  /* Stacked Tools pane: the dock IS the pane (hidden, still mounted, on the others). */
-  .dock-shell.stack-hidden { display: none; }
+  /* Honor the native hidden state as the lazy stylesheet takes over from
+     browser defaults. Keep the terminal mounted across pane switches. */
+  .dock-shell[hidden] { display: none; }
   .dock-shell.stack.is-open { flex: 1; block-size: 100%; max-block-size: none; }
   /* Stacked: 44 px touch tabs whose underline is the row's bottom edge (no dead band under
      it); the header grows instead of clipping when the ⋯ wraps under a strip that overflows

@@ -36,7 +36,7 @@ test.beforeAll(async () => {
   expect(r.ok(), await r.text()).toBeTruthy();
   wsId = (await r.json()).id as string;
   await thread('idle', 'Phone inbox idle', 'hello');
-  await thread('approval', 'Phone inbox approval', 'ask');
+  await thread('approval', 'Review the invoice rounding changes for the international payments checkout flow and verify the provider response', 'ask');
   await thread('working', 'Phone inbox working', 'hang');
 });
 
@@ -64,6 +64,10 @@ test('the inbox sheet on touch: words, one tap per row, Working fold, long press
 
   const row = (k: string) => side.getByTestId(`thread-row-${ids[k]}`);
   await expect(side.getByTestId(`thread-status-${ids.approval}`)).toHaveText('Approval', { timeout: 30_000 });
+  const title = row('approval').locator('.tr-title');
+  const lines = await title.evaluate((el) => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight));
+  expect(lines).toBeCloseTo(2, 1);
+  await expectFullyInViewport(page, row('approval').locator('.tr-status'), 'approval beside two lines');
   for (const k of ['idle', 'approval']) expect((await row(k).locator('.tr-main').boundingBox())!.height).toBeGreaterThanOrEqual(44);
   await expect(row('approval').locator('.tr-actions')).toBeHidden();
 
@@ -79,8 +83,11 @@ test('the inbox sheet on touch: words, one tap per row, Working fold, long press
   // A long press opens the row's menu: Pin acts at once, Undo takes it back.
   const main = row('idle').locator('.tr-main');
   const box = (await main.boundingBox())!;
-  const at = { pointerType: 'touch', isPrimary: true, clientX: box.x + 40, clientY: box.y + 20 };
+  const at = { pointerType: 'touch', pointerId: 21, isPrimary: true, clientX: box.x + 40, clientY: box.y + 20 };
   await main.dispatchEvent('pointerdown', at);
+  // WebKit can still deliver mouse movement from the preceding fold tap.
+  // Only movement of the pressed finger should cancel its own long press.
+  await fold.dispatchEvent('pointermove', { pointerType: 'mouse', pointerId: 1, isPrimary: true, clientX: 5, clientY: 5 });
   const menu = page.locator('.ctx-menu');
   await expect(menu).toBeVisible();
   await main.dispatchEvent('pointerup', at);

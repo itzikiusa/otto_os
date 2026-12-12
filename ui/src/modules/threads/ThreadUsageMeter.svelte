@@ -6,6 +6,7 @@
   // 100 %). Click (or hover) shows every provider's model groups split into
   // At limit / Available, with Open Usage. No fresh numbers: the plain icon.
   // Lazy (threadLazy.svelte.ts): the Usage wording stays out of the Threads chunk.
+  import { onMount } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { limits } from '../../lib/stores/usageLimits.svelte';
@@ -20,7 +21,7 @@
   // `quiet`: no numbers → nothing (the Threads list's footer then hides; Usage is in its ⋯).
   type Focus = { provider: string; meta?: Record<string, unknown> | null };
   let { session: forSession, onopen, quiet = false }: { session?: Focus | null; onopen?: () => void; quiet?: boolean } = $props();
-  $effect(() => limits.mount());
+  onMount(() => limits.mount());
   const focus = $derived.by((): Focus | null => {
     if (forSession !== undefined) return forSession;
     const id = threads.focusedSessionId;
@@ -70,7 +71,7 @@
   <button
     type="button"
     class="th-meter {meter.tone}"
-    aria-haspopup="menu"
+    aria-haspopup={hasBreakdown ? 'menu' : undefined}
     aria-label="Usage: {meter.partial ? `${meter.atLimit.join(', ')} at limit; others available, ` : ''}{meter.short} window {meter.used}% used. Show usage breakdown"
     title={tooltip}
     data-testid="threads-open-usage"
@@ -80,7 +81,7 @@
   >
     <span>{meter.short}</span>
     <span class="th-meter-bar" aria-hidden="true"><span class="th-meter-fill" style:inline-size="{Math.min(100, meter.used)}%"></span></span>
-    <span class="th-meter-pct" data-testid="threads-usage-meter">{meter.used}%</span>
+    <span class="th-meter-pct" data-testid="threads-usage-meter">{meter.used}%</span> used
     {#if meter.partial}<span class="th-meter-partial" data-testid="threads-usage-partial">partial</span>{/if}
   </button>
 {:else if !quiet}

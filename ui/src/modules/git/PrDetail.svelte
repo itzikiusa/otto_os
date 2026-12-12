@@ -43,7 +43,7 @@
   import { invalidatePr, prCommitsCache, prDetailCache, prKey } from './pr-cache';
   import PrTimelineView from './PrTimelineView.svelte';
   import PrSideColumn from './PrSideColumn.svelte';
-  import PrAvatar from './PrAvatar.svelte';
+  import PrMetadata from './PrMetadata.svelte';
   import PrHeadPill from './PrHeadPill.svelte';
   import { headMoved, headMovedLabel, newCommitCount } from './pr-head-follow';
   import { pickLabel, pickTarget, pinQuery, rememberReviewedHead, reviewedHead, sinceReviewItems, sinceReviewPick } from './pr-since-review';
@@ -338,6 +338,9 @@
   });
   const closeCopy = $derived(prCloseLabels(prRepo?.provider));
   const compactHead = $derived(!editMode && isCompactPrHeaderTab(activeTab));
+  // The phone shell already names the PR. Keep Review and its files visible
+  // together, with checks and merging available from the same overflow menu.
+  const phoneFiles = $derived(compactHead && activeTab === 'code' && viewport.navDrawer);
   const declineWhat = $derived(
     prRepo?.provider === 'bitbucket'
       ? `Bitbucket declines the PR: it is closed without merging and can’t be reopened.`
@@ -564,6 +567,9 @@
   function moreMenu(e: MouseEvent): void {
     if (!pr) return;
     const open = pr.state === 'open';
+    const links: MenuItem[] = [{ label: `Open on ${providerName}`, icon: 'external', action: () => openExternal(pr?.url) }];
+    if (previewUrls.length) links.push({ label: 'Preview in Browser', icon: 'globe', action: () => openPreview(e) });
+    if (phoneFiles && status?.next === 'fix-checks') links.unshift({ label: NEXT_LABEL['fix-checks'], icon: 'external', disabled: busy !== '', action: runNext });
     const items: MenuItem[] = [
       { label: 'Refresh', icon: 'refresh', action: refreshAll },
       { separator: true },
@@ -582,8 +588,7 @@
         { label: 'Link', icon: 'link', action: () => void copyWithToast(pr?.url ?? '', 'Link') },
         { label: 'PR number', icon: 'copy', action: () => void copyWithToast(`#${pr?.number}`, 'PR number') },
       ] },
-      ...(previewUrls.length > 0 ? [{ label: 'Preview in Browser', icon: 'globe', action: () => openPreview(e) } as MenuItem] : []),
-      { label: `Open on ${providerName}`, icon: 'external', action: () => openExternal(pr?.url) },
+      links.length === 1 ? links[0] : { label: 'Open', icon: 'external', children: links },
     ];
     if (open) {
       items.push({ separator: true }, { label: closeCopy.menu, icon: 'x', danger: true, action: () => void action('decline') });
@@ -672,34 +677,38 @@
       <LoadState what="this pull request" variant="page" rows={5} {loading} error={prError} empty onretry={() => void load(repoId, number)} />
     </div>
   {:else if pr}
-    <header class="prd-head" class:compact={compactHead}>
+    <header class="prd-head" class:compact={compactHead} class:reading={phoneFiles}>
       <div class="prd-row prd-row-top">
         {@render lead?.()}
-        <button class="prd-repo link" onclick={() => openExternal(pr?.url)} title="Open on {providerName}">
-          <span class="prd-slug">{repoSlug}</span>
-          <span class="prd-num">#{pr.number}</span>
-          <Icon name="external" size={12} />
-        </button>
-        {#if status}<span class="prd-status" data-tone={status.tone} data-testid="pr-status"><Icon name={stateGlyph(pr.state)} size={12} /> {status.words}</span>{/if}
-        {#if compactHead}
-          <h2 class="prd-title-inline" dir="auto" title={pr.title || `Pull request #${pr.number}`}>{pr.title || `Pull request #${pr.number}`}</h2>
+        {#if phoneFiles}
+          {#if status}<span class="prd-status" data-tone={status.tone} data-testid="pr-status">{status.words}</span>{/if}
         {:else}
-          <span class="grow"></span>
+          <button class="prd-repo link" onclick={() => openExternal(pr?.url)} title="Open on {providerName}">
+            <span class="prd-slug">{repoSlug}</span>
+            <span class="prd-num">#{pr.number}</span>
+            <Icon name="external" size={12} />
+          </button>
+          {#if status}<span class="prd-status" data-tone={status.tone} data-testid="pr-status"><Icon name={stateGlyph(pr.state)} size={12} /> {status.words}</span>{/if}
+          {#if compactHead}
+            <h2 class="prd-title-inline" dir="auto" title={pr.title || `Pull request #${pr.number}`}>{pr.title || `Pull request #${pr.number}`}</h2>
+          {:else}
+            <span class="grow"></span>
+          {/if}
         {/if}
         <PrHeadPill pending={!!pending} {headNote} onapply={() => void applyPending()} ondismiss={() => (headNote = null)} />
         <div class="prd-actions">
-          {#if compactHead}
+          {#if compactHead && !phoneFiles}
             <button class="btn small ghost icon-only" aria-expanded={compactInfoOpen} aria-label="Pull request details" title={compactInfoOpen ? 'Hide PR details' : 'Show PR details, branches and checks'} onclick={() => (compactInfoOpen = !compactInfoOpen)}>
               <Icon name="info" size={13} />
             </button>
           {/if}
-          <!-- ONE primary that follows state (Fix checks / Review / Merge), at most
+          <!-- ONE primary that follows state (Open failed check / Review / Merge), at most
                one secondary (Review ▾), the rest in ⋯ (prStatus.ts). -->
           {#if reviewAt !== 'none'}
             <PrReviewButtons primary={reviewAt === 'primary'} review={mine} {busy} onapprove={() => void action('approve')} onrequestchanges={openRequestChanges}
               oncomment={startComment} onwithdraw={(k) => void withdraw(k)} canWithdrawChanges={prRepo?.provider !== 'gitlab'} />
           {/if}
-          {#if pr.state === 'open' && status && (status.next === 'fix-checks' || status.next === 'merge')}
+          {#if !phoneFiles && pr.state === 'open' && status && (status.next === 'fix-checks' || status.next === 'merge')}
             <button class="btn small primary" data-testid="pr-primary" data-next={status.next} disabled={busy !== ''} onclick={runNext}
               title={status.next === 'merge' ? 'Merge this pull request (asks first)' : 'Open the failing check'}>
               <Icon name={status.next === 'merge' ? 'merge' : 'external'} size={12} /> {NEXT_LABEL[status.next]}
@@ -717,28 +726,8 @@
         <h2 class="prd-title" dir="auto">{pr.title || `Pull request #${pr.number}`}</h2>
       {/if}
 
-      {#if !compactHead || compactInfoOpen}
-        <div class="prd-row prd-meta">
-          <PrAvatar name={pr.author} />
-          <span class="prd-author">{pr.author}</span>
-          <span class="dim" title={new Date(pr.updated_at).toLocaleString()}>
-            {pr.created_at ? `opened ${rel(pr.created_at)} · ` : ''}updated {rel(pr.updated_at)}
-          </span>
-        </div>
-        <div class="prd-row prd-branches">
-          <span class="mono dim prd-branch" title="{pr.source_branch} → {pr.target_branch}">
-            {pr.target_branch} <span class="dir-arrow" aria-label="from">←</span> {pr.source_branch}
-          </span>
-          <button type="button" class="icon-btn prd-copy-branch" aria-label="Copy source branch {pr.source_branch}" title="Copy source branch ({pr.source_branch})" onclick={() => void copyWithToast(pr?.source_branch ?? '', 'Branch name')}><Icon name="copy" size={12} /></button>
-          <span class="grow"></span>
-          {#if stats}
-            <span class="prd-stats" title="Files changed, lines added and deleted">
-              <Icon name="file" size={12} /> {plural(stats.files, 'file')}
-              <span class="add">+{stats.add.toLocaleString()}</span>
-              <span class="del">−{stats.del.toLocaleString()}</span>
-            </span>
-          {/if}
-        </div>
+      {#if !compactHead || (compactInfoOpen && !phoneFiles)}
+        <PrMetadata {pr} {stats} />
       {/if}
 
       <div class="prd-row prd-tabs-row">
@@ -748,11 +737,11 @@
               class:active={activeTab === t.id} onclick={() => selectTab(t.id)}>
               {t.label}
               {#if t.id === 'summary' && generalComments.length > 0}<span class="prd-tab-count" aria-hidden="true">{generalComments.length}</span>{:else if t.id === 'timeline' && commits}<span class="prd-tab-count" aria-hidden="true">{commits.length}</span>{/if}
-              {#if t.id === 'code' && stats}<span class="prd-tab-count" aria-hidden="true">{stats.files} <span class="add">+{stats.add.toLocaleString()}</span> <span class="del">−{stats.del.toLocaleString()}</span></span>{/if}
+              {#if t.id === 'code' && stats}<span class="prd-tab-count" aria-hidden="true">{stats.files}{#if !viewport.isPhone} <span class="add">+{stats.add.toLocaleString()}</span> <span class="del">−{stats.del.toLocaleString()}</span>{/if}</span>{/if}
             </button>
           {/each}
         </div>
-        {#if compactHead && !compactInfoOpen && stats}
+        {#if compactHead && !compactInfoOpen && stats && !viewport.isMobile}
           <span class="grow"></span>
           <span class="prd-stats prd-stats-compact" title="{pr.source_branch} → {pr.target_branch}">
             <Icon name="file" size={12} /> {plural(stats.files, 'file')}
@@ -867,8 +856,6 @@
   .prd-title { margin: 2px 0 0; font-size: var(--fs-xl); font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }
   .prd-title-inline { margin: 0; flex: 1 1 160px; min-width: 0; font-size: var(--fs-m); font-weight: 600; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .prd-title-input { width: 100%; font-size: var(--fs-l); height: 32px; }
-  .prd-meta { font-size: var(--fs-s); } .prd-author { font-weight: 550; white-space: nowrap; } .prd-meta .dim { white-space: nowrap; }
-  .prd-branches { font-size: var(--fs-s); } .prd-branch { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .prd-copy-branch { flex: none; color: var(--text-dim); }
   .prd-stats { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-dim); }
   .prd-stats-compact { font-size: var(--fs-xs); } .add { color: var(--success); } .del { color: var(--danger); }
   .prd-tabs-row { flex-wrap: wrap; } .prd-tabs { align-self: flex-start; margin-block: 6px 10px; } .prd-tab-count { margin-inline-start: 4px; font-size: var(--fs-xs); color: var(--text-dim); }
@@ -885,7 +872,7 @@
   .prd-compose-foot { justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
   .prd-compose-foot .hint { flex: 1 1 220px; min-width: 0; font-size: var(--fs-xs); }
   .link { background: none; border: none; padding: 0; color: var(--accent-text); cursor: pointer; font: inherit; } .link:hover { text-decoration: underline; }
-  .prd-repo.link { color: var(--text-dim); } .dir-arrow { display: inline-block; } :global([dir='rtl']) .dir-arrow { transform: scaleX(-1); }
+  .prd-repo.link { color: var(--text-dim); }
 
   @media (max-width: 1024px) {
     /* One scroller keeps the diff toolbar sticky without trapping it under
@@ -895,11 +882,16 @@
     .prd-code :global(.diff) { overflow-y: visible; }
     .prd-head { padding: 10px 12px 0; }
     .prd-actions { flex-wrap: wrap; flex: 1 1 100%; }
-    .prd-actions > button { min-block-size: var(--hit-min); }
-    .prd-actions .icon-only { min-inline-size: var(--hit-min); }
-    .prd-actions > button:not(.icon-only) { flex: 1 1 0; max-inline-size: 260px; }
+    .prd-actions > button { min-block-size: 44px; }
+    .prd-actions .icon-only { min-inline-size: 44px; }
+    .prd-head.reading { padding: 4px 8px; }
+    .reading .prd-row-top { column-gap: 2px; }
+    .reading .prd-actions { flex: 0 1 auto; }
+    .reading .prd-status { flex: 1 1 0; min-inline-size: 8ch; font-size: var(--fs-s); }
+    .prd-status { white-space: normal; overflow-wrap: anywhere; }
+    .prd-tabs { max-inline-size: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+    .prd-actions > button:not(.icon-only) { flex: 1 1 0; white-space: normal; height: auto; }
     .prd-tabs button, .edit-btn { min-block-size: 44px; }
-    .prd-meta { flex-wrap: wrap; }
     .prd-title-input { height: 38px; font-size: 16px; } /* ui-guards: allow — 16px stops iOS zoom-on-focus */
     .prd-body { padding: 12px; }
     .prd-summary { grid-template-columns: minmax(0, 1fr); }

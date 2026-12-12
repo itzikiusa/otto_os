@@ -8,13 +8,14 @@
   import { git } from '../../lib/stores/git.svelte';
   import { api } from '../../lib/api/client';
   import { gitApi } from '../../lib/api/git';
-  import type { PullMode, PullModeResp, PushOutlook, PushTarget, RemoteInfo, RepoStatusResp, StashInfo } from '../../lib/api/types';
+  import type { PullMode, PullModeResp, PushOutlook, RemoteInfo, RepoStatusResp, StashInfo } from '../../lib/api/types';
   import { toasts } from '../../lib/toast.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import { runPull } from './pullFlow';
+  import { createPushPreview } from './pushPreview.svelte';
   import { outlookTitle, runPush } from './pushFlow';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
   import { recentOverview } from '../../lib/api/gitOverview';
@@ -103,40 +104,12 @@
   const NO_REMOTE = 'Add a remote first (⋯ → Remotes…)';
   const syncWhy = $derived(detached ? 'HEAD is detached — check out a branch first' : noRemote ? NO_REMOTE : undefined);
 
-  // Effective resolved push target (respects branch.<name>.pushRemote,
-  // remote.pushDefault, triangular fork workflows, etc.) so Push's tooltip &
-  // confirmation name the real destination instead of guessing origin/<branch>.
-  // Gated on `(repoId, branch, upstream, remoteCount)` so routine fetches/commits
-  // that bump `refsRev` without changing branch/upstream don't re-fetch `/push-target`.
-  let pushTarget = $state.raw<PushTarget | null>(null);
-  let lastPushTargetKey = '';
-  $effect(() => {
-    const id = repoId;
-    const branch = status.branch;
-    const upstream = status.upstream ?? '';
-    const remotes = remoteCount;
-    if (detached || noRemote || !branch) {
-      lastPushTargetKey = '';
-      pushTarget = null;
-      return;
-    }
-    const key = `${id}\0${branch}\0${upstream}\0${remotes ?? ''}`;
-    if (key === lastPushTargetKey) return;
-    lastPushTargetKey = key;
-    let alive = true;
-    gitApi
-      .pushTarget(id)
-      .then((pt) => {
-        if (alive && id === repoId && pt.branch === branch) pushTarget = pt;
-      })
-      .catch(() => {
-        if (alive && id === repoId) {
-          lastPushTargetKey = '';
-          pushTarget = null;
-        }
-      });
-    return () => { alive = false; };
-  });
+  // Wait for /remotes when there is no known origin. A local-only repo
+  // cannot resolve a push target and would otherwise return a 502 on open.
+  const preview = createPushPreview(() => ({
+    repoId, branch: status.branch, upstream: status.upstream, enabled: !detached && !!remoteCount,
+  }));
+  const pushTarget = $derived(preview());
   const effectivePushDest = $derived(
     pushTarget
       ? `${pushTarget.remote}/${pushTarget.destination_ref.replace(/^refs\/heads\//, '')}`
@@ -290,14 +263,10 @@
   async function doPush(): Promise<void> {
     // No confirm: push is the most routine git action. A REJECTED push asks
     // Pull vs Force-with-lease (runPush) — force is never sent without that pick.
-    // When the effective push target differs from the tracking upstream (fork
-    // workflow), pass it through so confirmations & toasts name the real remote/branch.
     const done = claimVerb(repoId, 'push');
     if (!done) return;
     try {
-      await runPush(repoId, { branch: status.branch, upstream: status.upstream }, onstatus, {
-        target: pushTarget ?? undefined,
-      });
+      await runPush(repoId, { branch: status.branch, upstream: status.upstream }, onstatus);
       onrefresh?.();
     } finally {
       done();
@@ -433,6 +402,7 @@
         { label: stashCount ? `Browse stashes (${stashCount})…` : 'Browse stashes…', icon: 'eye', disabled: nothingToPop, action: browseStashes },
       ] : []),
     ];
+    if (!clean && oncompose) verbs.unshift({ label: 'Open changes', icon: 'commit', action: oncompose });
     const stashNamed: MenuItem = { label: 'Stash with message…', icon: 'stash', disabled: localBusy || clean, title: clean ? 'Nothing to stash — the working tree is clean' : 'Name the stash; choose whether untracked files go with it', action: () => void stashWithMessage() };
     return [
       ...verbs,
@@ -621,15 +591,22 @@
   {/if}
   <!-- Auto-fetch lives in ⋯; paused is a lasting choice, so it says so here. -->
   {#if !git.autoFetchEnabled}
-    <button class="btn small ghost git-autofetch-paused" data-icon="fetch" data-label="Resume auto-fetch" data-testid="git-autofetch-paused" onclick={() => git.setAutoFetch(true)}
-      title="Auto-fetch is paused — a repo is still fetched once when you open it. Click to resume.">Auto-fetch paused</button>
-  {/if}
-  {@render verbs()}
-  {#if !compact && !clean && oncompose}
-    <button class="btn primary small" data-icon="commit" data-overflow="2" onclick={oncompose} title="Open working tree changes and compose a commit">
-      <Icon name="commit" size={14} /> Commit
+    <button
+      type="button"
+      class="{compact ? 'icon-btn' : 'btn small ghost'} git-autofetch-paused"
+      data-keep={compact ? '' : undefined}
+      data-icon="fetch"
+      data-label="Resume auto-fetch"
+      data-testid="git-autofetch-paused"
+      aria-label="Auto-fetch paused. Resume auto-fetch"
+      title="Auto-fetch is paused — a repo is still fetched once when you open it. Click to resume."
+      onclick={() => git.setAutoFetch(true)}
+    >
+      {#if compact}<Icon name="pause" size={16} />{/if}
+      <span class:sr-only={compact}>Auto-fetch paused</span>
     </button>
   {/if}
+  {@render verbs()}
 {:else if !menuOnly}
   <div class="verbs" class:phone-row={variant === 'row'} class:sync={variant === 'sync'} role="group" aria-label="Git" data-testid={variant === 'row' ? 'git-verbs-row' : 'git-verbs-sync'}>
     {@render verbs()}
@@ -661,6 +638,7 @@
     color: var(--warning);
     white-space: nowrap;
   }
+  .git-autofetch-paused:global(.icon-btn) { min-inline-size: 44px; min-block-size: 44px; }
   /* Quiet verbs use the shared header button dimensions. */
   .tbtn {
     color: var(--text-dim);

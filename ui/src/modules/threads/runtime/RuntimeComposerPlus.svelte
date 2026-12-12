@@ -22,16 +22,18 @@
     attachTestId: string;
     onfiles: (files: FileList) => void;
     onmention: () => void;
+    onemoji: () => void;
     onplan: (on: boolean) => void;
     onaccess: (m: RuntimeAccessMode) => void;
   }
-  let { canImages, canFiles, canPlan, planOn, access, agent, cwd, disabled, attachTestId, onfiles, onmention, onplan, onaccess }: Props = $props();
+  let { canImages, canFiles, canPlan, planOn, access, agent, cwd, disabled, attachTestId, onfiles, onmention, onemoji, onplan, onaccess }: Props = $props();
   let fileEl = $state<HTMLInputElement | null>(null);
 
   function open(e: MouseEvent): void {
     const items: MenuItem[] = [
       ...(canImages ? [{ label: canFiles ? 'Attach an image or PDF…' : 'Attach an image…', icon: 'image', hint: 'or paste / drop', action: () => fileEl?.click() }] : []),
       { label: 'Mention a file or agent', icon: 'link', hint: '@', action: onmention },
+      { label: 'Insert emoji…', icon: 'smile', hint: ':', action: onemoji },
       ...(canPlan ? [{ separator: true }, { label: 'Plan mode', icon: 'compass', hint: '⌃⇧P', checked: planOn, title: 'Plan first: the agent researches and proposes, and changes nothing', action: () => onplan(!planOn) }] : []),
       ...(access ? [{ separator: true }, ...accessMenu(access, agent, cwd, onaccess).map((i) => ({ ...i, label: `Access: ${i.label}` }))] : []),
     ];
@@ -43,8 +45,8 @@
   type="button"
   class="icon-btn rt-plus"
   aria-haspopup="menu"
-  aria-label="Attach, mention, plan and access"
-  title="Attach a file or image, mention a file or agent, Plan mode, access"
+  aria-label="Attach, mention, emoji, plan and access"
+  title="Attach, mention, emoji, plan and access"
   data-testid="runtime-plus"
   {disabled}
   onclick={open}

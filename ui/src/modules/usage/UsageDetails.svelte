@@ -46,7 +46,7 @@
           : `${pct}% of budget (${formatUsd(r.spent_usd)} of ${formatUsd(r.limit_usd)})`}
         <div class="dc-row dc-static budget" class:warn={!spendUnavailable && r.warning && !r.exceeded} class:over={!spendUnavailable && r.exceeded}>
           <span class="dc-label" title="{r.scope === 'workspace' ? 'Workspace' : 'Provider'}: {name}">{name}</span>
-          <span class="dc-end">{spendUnavailable ? 'Unavailable' : formatUsd(r.spent_usd)} of {formatUsd(r.limit_usd)}{#if !spendUnavailable && (r.exceeded || r.warning)} · {r.exceeded ? (pct > 100 ? `${pct}% over` : 'over') : `${pct}%`}{/if}</span>
+          <span class="dc-end">{spendUnavailable ? 'Unavailable' : formatUsd(r.spent_usd)} of {formatUsd(r.limit_usd)}{#if !spendUnavailable && (r.exceeded || r.warning)} · {r.exceeded ? (pct > 100 ? `${pct - 100}% over` : 'over') : `${pct}%`}{/if}</span>
         </div>
         {#if spendUnavailable}
           <p class="dc-note meter-unavailable" data-testid="budget-spend-unavailable">Spend unavailable — cap {formatUsd(r.limit_usd)}</p>

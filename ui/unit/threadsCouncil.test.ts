@@ -1,5 +1,5 @@
 // Council (modules/threads/runtime/council.ts): seat selection, membership,
-// membership.
+// account isolation.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -10,7 +10,8 @@ import {
   toggleSeat,
   type CouncilSeat,
 } from '../src/modules/threads/runtime/council.ts';
-import type { RuntimeSession } from '../src/lib/api/types';
+import type { RuntimeSession, Session } from '../src/lib/api/types';
+import { inboxOrder } from '../src/modules/threads/threadFamilies.ts';
 
 const seat = (provider: string, model: string | null = null, effort: string | null = null): CouncilSeat => ({ provider, model, effort });
 
@@ -23,7 +24,18 @@ function row(id: string, extra: Partial<RuntimeSession> = {}): RuntimeSession {
 }
 const cmeta = (seatNo: number, role: 'seat' | 'synthesis' = 'seat', id = 'c1') => ({ council: { id, seat: seatNo, role } });
 
-test('toggleSeat adds up to four seats and takes a picked one out', () => {
+test('council seats stay in number order as individual statuses change', () => {
+  const list = [10, 6, 1, 2, 0, 3].map((n): Session => ({
+    ...row(String(n)), kind: 'agent', status: 'idle', provider_session_id: null,
+    connection_id: null, archived: false, last_active_at: String(n), meta: { council_seat: n },
+  }));
+  for (const urgent of ['2', '10', '0']) {
+    const rows = inboxOrder(list, (s) => s.id === urgent ? 0 : 1, (s) => s.id === '1' ? null : '1');
+    assert.deepEqual(rows.map((r) => r.session.id), ['1', '2', '3', '6', '10', '0']);
+  }
+});
+
+test('toggleSeat adds up to ten seats and takes a picked one out', () => {
   let seats: CouncilSeat[] = [];
   seats = toggleSeat(seats, seat('claude', 'opus'));
   seats = toggleSeat(seats, seat('claude', 'opus', 'high'));
@@ -31,9 +43,14 @@ test('toggleSeat adds up to four seats and takes a picked one out', () => {
   seats = toggleSeat(seats, seat('codex'));
   seats = toggleSeat(seats, seat('gemini'));
   seats = toggleSeat(seats, seat('grok'));
-  assert.equal(seats.length, 4, 'never more than four');
+  for (let i = 1; i <= 6; i++) seats = toggleSeat(seats, seat('gemini', 'model-' + i));
+  assert.equal(seats.length, 10);
+  assert.equal(seats.at(-1)?.model, 'model-5', 'a full council rejects an eleventh seat');
   seats = toggleSeat(seats, seat('codex'));
-  assert.deepEqual(seats.map((s) => s.provider), ['claude', 'claude', 'gemini']);
+  assert.equal(seats.length, 9);
+  assert.deepEqual(seats.slice(0, 4).map((s) => s.provider), ['claude', 'claude', 'gemini', 'grok']);
+  const repeated = [seat('codex'), seat('codex'), seat('gemini')];
+  assert.deepEqual(toggleSeat(repeated, seat('codex')), [seat('codex'), seat('gemini')], 'remove one copy at a time');
 });
 
 test('the agent chip names two seats and counts the rest', () => {
@@ -80,4 +97,11 @@ test('linkedChildren leaves a council\'s peers out: seat 1 never waits on the ot
   const childThreads = kids.map((s) => ({ id: s.id, title: s.title, provider: s.provider, model: null, status: s.status, createdAt: s.created_at, updatedAt: s.last_active_at }));
   const running = agentTasks([], [], { output: {}, childThreads }).running.filter((t) => t.background);
   assert.deepEqual(running.map((t) => t.label), ['A real child']);
+});
+
+test('same model and effort on different logins remain separate seats', () => {
+  const first = { ...seat('codex'), accountId: 'first' };
+  const second = { ...seat('codex'), accountId: 'second' };
+  assert.deepEqual(toggleSeat([first], second), [first, second]);
+  assert.deepEqual(toggleSeat([first, second], first), [second]);
 });

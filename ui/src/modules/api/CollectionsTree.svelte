@@ -462,7 +462,7 @@
       <EmptyState
         icon="folder"
         title="No saved requests yet"
-        body="Press ⌘S in a request to save it here. Collections group requests by API or feature."
+        body="Choose Save in a request to add it here. Collections group requests by API or feature."
       >
         {#if canEdit}
           <button class="btn ghost small" onclick={() => newCollection(null)}><Icon name="folder" size={12} />New collection</button>

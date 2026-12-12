@@ -65,18 +65,26 @@ test('session ⋯ menu stays inside the viewport on a bottom-row tile', async ({
   }
   await heads.nth(lowIdx).locator('button[title="More…"]').click();
 
-  const menu = page.locator('.ctx-menu');
+  const menu = page.locator('.ctx-menu:not(.ctx-submenu)');
   await expect(menu).toBeVisible();
-  // Give the post-render clamp (rAF) a beat to land before measuring.
-  await page.waitForTimeout(100);
+  expect(await menu.locator('.ctx-item').count()).toBeLessThanOrEqual(12);
 
   await expectFullyInViewport(page, menu, 'session ⋯ menu');
 
   // The first action is visible…
   await expect(menu.getByRole('menuitem', { name: 'Rename', exact: true })).toBeVisible();
-  // …and the LAST action (Delete) is reachable (menu scrolls internally).
-  const del = menu.getByRole('menuitem', { name: 'Delete' });
+  // Destructive actions are one level in, still reachable with the keyboard.
+  await expect(menu.getByRole('menuitem', { name: 'Delete' })).toHaveCount(0);
+  const manage = menu.getByRole('menuitem', { name: 'Manage session' });
+  await manage.press('ArrowRight');
+  const sub = page.locator('.ctx-submenu');
+  await expect(sub).toBeVisible();
+  await expectFullyInViewport(page, sub, 'session management submenu');
+  const del = sub.getByRole('menuitem', { name: 'Delete' });
   await del.scrollIntoViewIfNeeded();
   await expect(del).toBeVisible();
   await page.keyboard.press('Escape');
+  await expect(manage).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
 });

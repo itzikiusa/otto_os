@@ -1,7 +1,7 @@
 <script lang="ts">
   // The start composer's account chip (RuntimeStartComposer, beside the agent
   // chip): which login the new thread's agent signs in with — the CLI's default
-  // or a named account (Settings › Accounts), sent as `meta.account_id`. Shown
+  // or a named account (Settings › Agent accounts), sent as `meta.account_id`. Shown
   // only while the provider has a named account; the last pick is kept per provider.
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -9,17 +9,22 @@
   import { providerAccounts, refreshProviderAccounts } from '../../lib/stores/providerAccounts.svelte';
   import { harnessLabel } from './threadsHelpers';
 
-  let { provider, hidden, disabled, value = $bindable('') }: { provider: string; hidden: boolean; disabled: boolean; value?: string } = $props();
+  let { provider, hidden, disabled, value = $bindable(''), onchange }: { provider: string; hidden: boolean; disabled: boolean; value?: string; onchange: () => void } = $props();
   const accounts = $derived(hidden ? [] : providerAccounts().filter((a) => a.provider === provider));
   let picks = $state<Record<string, string>>({});
   refreshProviderAccounts(); // each composer open: an account added in Settings since shows up
   $effect(() => {
     const id = picks[provider] ?? readStartAccount(startPickStore(), provider);
-    value = accounts.some((a) => a.id === id) ? id : '';
+    // The account response may still be in flight or offline. Sending
+    // without the saved id would silently run under a different login.
+    value = hidden ? '' : id;
   });
-  const name = $derived(accounts.find((a) => a.id === value)?.label ?? 'Default login');
+  const name = $derived(accounts.find((a) => a.id === value)?.label ?? (value ? 'Saved account' : 'Default login'));
   function pick(id: string): void {
+    if (value === id) return;
+    value = id;
     picks[provider] = id;
+    onchange();
     writeStartAccount(startPickStore(), provider, id);
   }
   function open(e: MouseEvent): void {
@@ -30,7 +35,7 @@
   }
 </script>
 
-{#if accounts.length > 0}
+{#if !hidden && (accounts.length > 0 || value)}
   <button
     type="button"
     class="nt-account"

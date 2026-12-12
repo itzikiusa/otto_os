@@ -29,7 +29,7 @@ test('a card is a dock approval that names the tool and sorts with the agent req
   );
   assert.deepEqual(items.map((i) => i.id), ['mcp:a', 'r1']);
   assert.ok(isMcpAsk(items[0].id) && !isMcpAsk(items[1].id));
-  assert.equal(attentionHeadline(items[0], 'Claude'), 'otto · create_pr wants to create pr');
+  assert.equal(attentionHeadline(items[0], 'Claude'), 'Otto needs approval to open a pull request');
   assert.equal(askTool(card('g', { server_name: 'github', tool: 'create_issue' })), 'github · create_issue');
 });
 
@@ -45,12 +45,14 @@ test('the row: Deny / Allow once, the summary as the reason, the redacted args a
 });
 
 test('"Always" only for a reversible otto tool in a workspace, for an admin', () => {
-  const none = new Set<string>();
-  assert.equal(canAlways(card('a'), none, true), true);
-  assert.equal(canAlways(card('a'), none, false), false);
-  assert.equal(canAlways(card('a'), new Set(['create_pr']), true), false);
-  assert.equal(canAlways(card('a', { server_id: 'srv' }), none, true), false, 'governed servers have no auto-approve rules');
-  assert.equal(canAlways(card('a', { workspace_id: null }), none, true), false);
+  const reversible = new Set(['create_pr']);
+  assert.equal(canAlways(card('a'), reversible, true), true);
+  assert.equal(canAlways(card('a', { tool: 'create_pr' }), reversible, true), true);
+  assert.equal(canAlways(card('a', { server_name: 'other' }), reversible, true), false);
+  assert.equal(canAlways(card('a'), reversible, false), false);
+  assert.equal(canAlways(card('a', { tool: 'otto.merge_pr' }), reversible, true), false);
+  assert.equal(canAlways(card('a', { server_id: 'srv' }), reversible, true), false, 'governed servers have no auto-approve rules');
+  assert.equal(canAlways(card('a', { workspace_id: null }), reversible, true), false);
   assert.deepEqual(askDecision('accept'), { approved: true, always: false });
   assert.deepEqual(askDecision('accept_always'), { approved: true, always: true });
   assert.deepEqual(askDecision('decline'), { approved: false, always: false });
@@ -64,7 +66,26 @@ test('a long governed call shows every argument, not a 400-character cut (securi
 });
 
 test('the card leads with a plain sentence; the arguments are details (I15)', () => {
-  assert.equal(askSentence(card('a')), 'otto · create_pr wants to create pr');
+  assert.equal(askSentence(card('a')), 'Otto needs approval to open a pull request');
+  assert.equal(askSentence(card('b', { tool: 'slack_react' })), 'Otto needs approval to react in Slack');
+  assert.equal(askSentence(card('c', { server_name: 'external', tool: 'create_pr' })), 'external · create_pr wants to create pr');
   assert.equal(askSentence(card('h', { kind: 'human_ask', tool: 'otto.ask_human_approval', title: 'Deploy to staging?' })), 'otto asks: Deploy to staging?');
   assert.equal(askAsPending(card('a'), { canDecide: true, always: false }).folded, true);
+});
+
+test('mandatory, human, stale and unknown approvals cannot create rules', () => {
+  const reversible = new Set(['slack_post_message', 'create_pr']);
+  const post = { tool: 'otto.slack_post_message' };
+  for (const extra of [
+    { ...post, risk_label: 'sensitive' },
+    { ...post, risk_label: 'agent_rule' },
+    { ...post, args_redacted_json: '{"as":"user"}' }, // older daemon
+    { ...post, args_redacted_json: '{"as":" me "}' },
+    { ...post, args_redacted_json: 'invalid' },
+    { kind: 'human_ask' }, { tool: 'other.create_pr' }, { status: 'expired' },
+    { tool: 'otto.unknown' },
+  ]) assert.equal(canAlways(card('a', extra), reversible, true), false, JSON.stringify(extra));
+  assert.equal(canAlways(card('a', post), new Set(), true), false, 'catalog has not arrived');
+  assert.equal(canAlways(card('a', { ...post, args_redacted_json: '{"as":"bot"}' }), reversible, true), true);
+  assert.equal(canAlways(card('a', post), reversible, true), true, 'default identity is the bot');
 });

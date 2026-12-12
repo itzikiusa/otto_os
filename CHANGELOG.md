@@ -5,6 +5,16 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.17
+
+- **Choose a workspace layout.** Settings → Appearance offers ten layouts with previews of Threads, Files, Git and Usage. You can also switch layouts from the command palette. Otto has a new, simpler icon.
+- **Read and reply in Threads.** A file link opens directly in one inspector. The conversation keeps your place as messages arrive, images load or the keyboard opens. On phones the model and effort picker stays within the visible screen.
+- **Follow the work.** See the goal, worker status and pending approvals in the parent conversation. Queued ACP messages advance after a turn finishes. Steer is the default where supported. Codex offers Persistent reasoning on models and accounts that support it.
+- **Find older conversations.** Search beyond the latest 500 threads, return to your previous History position and read an archived conversation without restarting it. Long conversations open from indexed pages.
+- **Usage refreshes automatically.** Each account shows when its limits were last observed. Older responses cannot overwrite newer readings. Missing or expired readings are labeled, and Diagnostics shows system and app resource usage.
+- **Commit below the files.** A successful commit clears the submitted draft and preserves edits made while it was running. Connections keeps the same controls with one or several open tabs.
+- **Approvals and remote access.** Agent status and approval cards follow live changes more reliably. Slack permissions distinguish bot actions from personal posts. Settings → Remote computers opens another Otto over HTTPS with its own sign-in.
+
 ### What's new in 0.7.16
 
 - **CI/CD opens from Otto's saved copy.** Anything Otto has read from Jenkins before (the jobs tree, a job, a build, History) shows at once, also after Otto restarts, and is refreshed right behind it; a quiet "refreshing" note shows meanwhile. A finished build is read from Jenkins once and never again. Approve and Abort always act on Jenkins' live answer.

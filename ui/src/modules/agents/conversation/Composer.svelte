@@ -25,11 +25,12 @@
   import { loadErrorText } from '../../../lib/loadError';
   import { announce } from '../../../lib/announce.svelte';
   import { toasts } from '../../../lib/toast.svelte';
+  import { accountCatalog } from '../../../lib/stores/providerAccounts.svelte';
   import { composerViewState } from '../../../lib/stores/runtimeDraftCursor';
   import type { SessionStatus, SlashCommand } from '../../../lib/api/types';
   import { fetchSlashCommands, submitPrompt } from './api';
   import type { ToolCallBlock } from './format';
-  import { nextInteractionModeToggle, resolveSessionThreadConfig, supportsInteractionMode, type EffortLevel, type InteractionMode } from '../../../lib/providerModels';
+  import { effortsForModel, nextInteractionModeToggle, resolveSessionThreadConfig, supportsInteractionMode, type EffortLevel, type InteractionMode } from '../../../lib/providerModels';
   import { HOST_ONLY_SLASH_COMMANDS, isImmediateSlashCommand, mergeSlashCommands, parseInteractiveSlashInput, type ComposerSlashCommand, type ParsedSlashIntent } from '../../../lib/slashActions';
   import { detectMentionAtCaret, extractMentionedFiles, removeMentionFromDraft, searchWorkspaceFiles, type MentionEntry } from './fileMentions';
   import ComposerApprovalDock from './ComposerApprovalDock.svelte';
@@ -123,6 +124,8 @@
 
   const sessionObj = $derived(ws.getSession(sessionId));
   const threadCfg = $derived(resolveSessionThreadConfig(sessionObj, model));
+  const accountId = $derived(provider === 'codex' && typeof sessionObj?.meta?.account_id === 'string' ? sessionObj.meta.account_id : undefined);
+  const catalog = accountCatalog(() => accountId);
 
   function runCfg<T>(fn: () => Promise<T>): Promise<T> {
     cfgPending += 1;
@@ -136,8 +139,19 @@
     cfgQueue = next.then(() => undefined, () => undefined);
     return next;
   }
-  const applyModelChange = (m: string | null) => runCfg(() => patchComposerModel(ownerId, provider, m));
-  const applyEffortChange = (eff: EffortLevel | null) => runCfg(() => patchComposerEffort(ownerId, eff));
+  // Patch both fields together. A separate effort reset restarts a PTY
+  // twice and can try to launch an invalid model/effort combination first.
+  const applyModelChange = (m: string | null) => runCfg(() => {
+    const clear = threadCfg.effort !== null && (catalog.unavailable || !effortsForModel(provider, m, catalog.meta).includes(threadCfg.effort));
+    return patchComposerModel(ownerId, provider, m, clear);
+  });
+  const applyEffortChange = (eff: EffortLevel | null) => runCfg(() => {
+    if (eff && provider === 'codex' && (catalog.unavailable || !effortsForModel(provider, threadCfg.effectiveModel, catalog.meta).includes(eff))) {
+      toasts.error('Choose a model that supports this reasoning level');
+      return Promise.resolve(false);
+    }
+    return patchComposerEffort(ownerId, eff);
+  });
   const applyModeChange = (mode: InteractionMode) =>
     mode === threadCfg.interactionMode ? Promise.resolve(true) : runCfg(() => patchComposerMode(ownerId, mode));
 
@@ -208,7 +222,9 @@
         autosize();
       }
     };
-    measure();
+    // The observer owns pane height. Reading it in this effect recreates
+    // the observer during its own delivery every time the keyboard moves.
+    untrack(measure);
     const ro = new ResizeObserver(measure);
     ro.observe(pane);
     return () => ro.disconnect();
@@ -648,6 +664,7 @@
           <ComposerSendControls
             bind:this={boxBar}
             chip={calm}
+            {catalog}
             {provider}
             cfg={threadCfg}
             {configBusy}
@@ -669,6 +686,7 @@
       <ComposerAttachments {attachments} onremoveattachment={removeAttachment} />
     </div>
     <ComposerFooter
+      {catalog}
       bind:this={footerRef}
       {sessionId}
       {agentName}
@@ -752,4 +770,19 @@
     textarea { min-height: 22px; }
   }
   @container (max-width: 420px) { .keys { display: none; } }
+  /* In landscape the full-height two-row composer could leave the
+     conversation at 0px. Keep the model / effort controls in the footer. */
+  @container (min-width: 480px) {
+    :global(html[data-kb-short]) .composer { padding-block: 4px 2px; }
+    :global(html[data-kb-short]) .box:not(.needs-approval) {
+      flex-flow: row wrap;
+      align-items: center;
+      padding-block: 4px;
+    }
+    :global(html[data-kb-short]) .box:not(.needs-approval) textarea {
+      flex: 1 1 130px;
+      max-block-size: 60px;
+    }
+    :global(html[data-kb-short]) .keys { display: none; }
+  }
 </style>

@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { plural } from '../../../lib/plural';
   // The body of History's Detail pane (arch-1-09: split out of GraphView.svelte):
   // the WIP staging panel when the working-tree row is selected, otherwise the
   // selected commit's header (sha, refs, subject, author, the "on <branch>"
@@ -113,10 +112,6 @@
 
 <div class="detail-panel">
   {#if wipSelected}
-    <header class="detail-header">
-      <h2 class="detail-subject">Working tree</h2>
-      <div class="detail-meta">{plural(status.changes.length, 'changed file')}</div>
-    </header>
     <!-- Every change counts as included (the message is drafted only on request), the first
          file's diff opens beside the list (an inline pane). The pane's Close
          closes it. -->

@@ -957,7 +957,9 @@ pub(crate) async fn caller_session_ws(ctx: &ServerCtx, auth: &AuthContext) -> Op
         .managed_session_id
         .as_ref()
         .or(auth.mcp_session_id.as_ref())?;
-    ctx.manager.get(sid).await.ok().map(|s| s.workspace_id)
+    crate::personal_agent_policy::session_binding(&ctx.pool, sid)
+        .await
+        .map(|s| s.workspace_id)
 }
 
 /// The agent-facing directory of `kind` for `auth` (the token's pin applied):

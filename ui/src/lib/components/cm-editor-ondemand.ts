@@ -77,14 +77,57 @@ export async function getLspCapabilities(force = false): Promise<LspCapabilities
   return capabilitiesFetching;
 }
 
-type CodeEditorLspOpts = {
-  editorView: EditorView; filePath: string; rootPath: string; connId?: string | null;
+type LspTarget = {
+  filePath: string; rootPath: string; connId?: string | null;
   projectFolders?: string[];
-  ideMode: boolean; language?: string; lspCompartment: Compartment;
-  isCurrent: () => boolean; ensureIdeMod: () => Promise<typeof CmIdeMod>;
+  ideMode: boolean; language?: string;
   onLocationJump: (targetPath: string, line: number, column: number, absLivePath: string) => void;
   onDiagnostics?: ((diags: IdeDiagnostic[]) => void) | null;
 };
+
+type CodeEditorLspOpts = LspTarget & {
+  editorView: EditorView; lspCompartment: Compartment;
+  isCurrent: () => boolean; ensureIdeMod: () => Promise<typeof CmIdeMod>;
+};
+
+function resolveLspTarget(opts: LspTarget) {
+  if (!opts.connId && !auth.isRoot) return null;
+  const resolvedRoot = resolveIdeLspModuleRoot(opts.rootPath, opts.filePath, opts.projectFolders ?? []);
+  const absFile = toAbsoluteIdeFilePath(opts.rootPath, opts.filePath) || opts.filePath;
+  const lspLang = lspLangFor(absFile, opts.ideMode, opts.language);
+  if (!lspLang || !resolvedRoot) return null;
+  const serverLang = normalizeIdeLspServerLang(lspLang);
+  // The Jenkinsfile server runs for local projects only (lsp_host/servers.rs).
+  if (serverLang === 'jenkinsfile' && opts.connId) return null;
+  return { resolvedRoot, absFile, lspLang, serverLang, isBuiltIn: LSP_CODE_LANGUAGES.has(serverLang) };
+}
+
+function pooledOptions(opts: LspTarget, target: NonNullable<ReturnType<typeof resolveLspTarget>>): CmIdeMod.AttachPooledLspOptions {
+  const { resolvedRoot, absFile, lspLang, serverLang } = target;
+  const token = getToken();
+  return {
+    wsUri: lspWsUrl(serverLang, resolvedRoot, absFile, opts.connId),
+    protocols: token ? [WS_BEARER_SUBPROTOCOL, token] : undefined,
+    rootPath: resolvedRoot, projectFolders: opts.projectFolders, connId: opts.connId,
+    filePath: absFile, languageId: lspLang,
+    onLocationJump: (uri, line, column) => opts.onLocationJump(uriToPath(uri), line, column, absFile),
+    onDiagnostics: opts.onDiagnostics,
+  };
+}
+
+/** A warm IDE mount can install built-in language support immediately. Plugins
+ * and ESLint need asynchronous discovery, so leave those to the normal attach. */
+export function initialCodeEditorLsp(mod: typeof CmIdeMod, opts: LspTarget) {
+  try {
+    const target = resolveLspTarget(opts);
+    if (!target?.isBuiltIn || eslintLanguageId(target.absFile) || !shouldAttachIdeLsp(opts.filePath, target.lspLang, opts.rootPath)) return null;
+    const extensions = mod.initialPooledLspExtensions(pooledOptions(opts, target));
+    return extensions && { root: target.resolvedRoot, extensions };
+  } catch {
+    // Preserve the async attach's direct-client fallback if construction fails.
+    return null;
+  }
+}
 
 let eslintMod: typeof import('./cm-ide-eslint') | null = null;
 const packageJsonReads = new Map<string, { at: number; text: Promise<string | null> }>();
@@ -178,14 +221,9 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
     return [exts, eslintComp.of([])];
   };
   try {
-    const resolvedRoot = resolveIdeLspModuleRoot(opts.rootPath, opts.filePath, opts.projectFolders ?? []);
-    const absFile = toAbsoluteIdeFilePath(opts.rootPath, opts.filePath) || opts.filePath;
-    const lspLang = lspLangFor(absFile, opts.ideMode, opts.language);
-    if (!lspLang || !resolvedRoot) return;
-    const serverLang = normalizeIdeLspServerLang(lspLang);
-    // The Jenkinsfile server runs for local projects only (lsp_host/servers.rs).
-    if (serverLang === 'jenkinsfile' && opts.connId) return;
-    const isBuiltIn = LSP_CODE_LANGUAGES.has(serverLang);
+    const target = resolveLspTarget(opts);
+    if (!target) return;
+    const { resolvedRoot, absFile, lspLang, serverLang, isBuiltIn } = target;
     if (!shouldAttachIdeLsp(opts.filePath, lspLang, opts.rootPath)) {
       // A plugin server (Kotlin, …) is known only from the daemon's capability list.
       if (opts.connId || !auth.isRoot) return;
@@ -228,9 +266,7 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
       markedConnecting = true;
     }
 
-    const wsUri = lspWsUrl(serverLang, resolvedRoot, absFile, opts.connId);
-    const token = getToken();
-    const protocols = token ? [WS_BEARER_SUBPROTOCOL, token] : undefined;
+    const pooled = pooledOptions(opts, target);
     const rootUri = pathToFileUri(resolvedRoot);
     const documentUri = absFile.includes('://') ? absFile : pathToFileUri(absFile);
 
@@ -261,13 +297,8 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
       }
     }
 
-    const jump = (uri: string, line: number, column: number) => opts.onLocationJump(uriToPath(uri), line, column, absFile);
     try {
-      const lspExtensions = await mod.buildPooledLspExtensions({
-        wsUri, protocols, rootPath: resolvedRoot, projectFolders: opts.projectFolders, connId: opts.connId,
-        filePath: absFile, languageId: lspLang,
-        onLocationJump: jump, onDiagnostics: opts.onDiagnostics,
-      });
+      const lspExtensions = await mod.buildPooledLspExtensions(pooled);
       if (!isStillCurrent()) {
         resetConnectingIfOwned();
         mod.disposePooledLspClients();
@@ -282,8 +313,8 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
       }
       markedConnecting = false;
       const fallbackExt = mod.createDirectLspExtension({
-        wsUri, protocols, rootUri, documentUri, filePath: absFile, languageId: lspLang,
-        onLocationJump: jump, onDiagnostics: opts.onDiagnostics ?? undefined,
+        wsUri: pooled.wsUri, protocols: pooled.protocols, rootUri, documentUri, filePath: absFile, languageId: lspLang,
+        onLocationJump: pooled.onLocationJump, onDiagnostics: opts.onDiagnostics ?? undefined,
       });
       opts.editorView.dispatch({ effects: opts.lspCompartment.reconfigure(withEslint(fallbackExt, absFile)) });
     }

@@ -135,7 +135,8 @@ test('G-363: "Opened by me" follows the stable-id match, not the author text (Bi
 test('G-375: the PR ⋯ menu stays at nine entries or fewer', () => {
   let shown: { label?: string; separator?: boolean; children?: unknown[] }[] = [];
   const st = componentFunctions(new URL('../src/modules/git/PrDetail.svelte', import.meta.url), ['moreMenu'], {
-    pr: { state: 'open', number: 7, url: 'u', source_branch: 'feat' }, status: null, previewUrls: [], providerName: 'GitHub', repoId: 'r', number: 7, repoSlug: 's',
+    pr: { state: 'open', number: 7, url: 'u', source_branch: 'feat' }, status: null, previewUrls: [], providerName: 'GitHub', repoId: 'r',
+    phoneFiles: false, busy: '', NEXT_LABEL: { 'fix-checks': 'Open failed check' }, runNext: () => {}, number: 7, repoSlug: 's',
     refreshAll: () => {}, prAgentBridge: { hint: () => '' }, closeCopy: { menu: 'Close pull request' }, checkoutCmd: 'git checkout feat',
     ctxMenu: { show: (_e: unknown, items: typeof shown) => { shown = items; } },
   });
@@ -144,6 +145,14 @@ test('G-375: the PR ⋯ menu stays at nine entries or fewer', () => {
   assert.ok(rows.length <= 9, `${rows.length}: ${rows.map((r) => r.label).join(', ')}`);
   assert.equal(rows.filter((r) => /merge/i.test(r.label ?? '')).length, 1);
   assert.equal(rows.find((r) => r.label === 'Copy')?.children?.length, 4);
+  assert.ok(rows.some((r) => r.label === 'Open on GitHub'));
+  st.phoneFiles = true;
+  st.status = { next: 'fix-checks' };
+  st.previewUrls = [{ url: 'https://example.com' }];
+  st.moreMenu({});
+  assert.ok(shown.filter((r) => !r.separator).length <= 9);
+  const links = shown.find((r) => r.label === 'Open')?.children as { label: string }[];
+  assert.deepEqual(Array.from(links, (r) => r.label), ['Open failed check', 'Open on GitHub', 'Preview in Browser']);
 });
 
 test('G-268: a dirty tree with predicted conflicts says the changes are stashed and when they come back', () => {

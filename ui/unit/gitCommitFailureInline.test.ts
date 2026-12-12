@@ -11,7 +11,8 @@ const REPORT = 'git commit failed (exit 1):\nlint error 1\nlint error 2';
 function harness(fail: boolean) {
   const errors: [string, string][] = [];
   const ctx = componentFunctions(WIP, ['commit'], {
-    repoId: 'r1', committing: false, subject: 'feat: x', body: '', virtualAll: false, inStaged: [], amend: false,
+    composerMessage: (subject: string) => subject,
+    repoId: 'r1', committing: false, staging: false, subject: 'feat: x', body: '', virtualAll: false, inStaged: [], amend: false,
     signCfg: null, signOn: false, pushTarget: null, commitError: 'an older failure', draftedAt: null, selectedPath: null,
     git: { commit: async () => { if (fail) throw { status: 409, message: REPORT }; return { sha: 'a'.repeat(40), status: { branch: null } }; } },
     loadErrorText: (e: { message: string }) => e.message,

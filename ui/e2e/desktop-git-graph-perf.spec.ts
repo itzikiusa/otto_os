@@ -178,6 +178,9 @@ test(`graph of ${TOTAL} commits × ${LANES} lanes: fast first paint, incremental
 
   // A ref moves (one new commit on branch-0) → reload reads ONE page and
   // splices it onto the held tail.
+  const anchor = page.locator(`[data-sha="${sha(190)}"]`);
+  await expect(anchor).toBeInViewport();
+  const anchorY = (await anchor.boundingBox())!.y;
   extra = 1;
   const before = logLimits.length;
   await resetLongTasks(page);
@@ -187,6 +190,7 @@ test(`graph of ${TOTAL} commits × ${LANES} lanes: fast first paint, incremental
   execFileSync('git', ['-C', repoDir, 'branch', '-f', 'ref-move'], { stdio: 'ignore' });
   await expect.poll(() => logLimits.length, { timeout: 15_000 }).toBeGreaterThan(before);
   await page.waitForTimeout(500);
+  expect(Math.abs((await anchor.boundingBox())!.y - anchorY), 'refresh keeps the same commit under the reader').toBeLessThan(2);
   const reloads = logLimits.slice(before);
   console.log(`[perf] reload after ref move: ${JSON.stringify(reloads)}`);
   expect(reloads.length, 'one history request per reload').toBe(1);

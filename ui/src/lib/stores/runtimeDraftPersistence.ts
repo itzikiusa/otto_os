@@ -30,9 +30,13 @@ export function composerContent(d: ComposerContent): RuntimeDraftContent {
   };
 }
 export function snapshotDraft(d: ComposerContent): RuntimeDraftContent {
-  const cloned = JSON.parse(JSON.stringify(composerContent(d))) as RuntimeDraftContent;
-  if (d.model === undefined) cloned.model = undefined;
-  return cloned;
+  // The two arrays contain only flat records. Share immutable strings rather
+  // than serializing and parsing a whole upload on the input event.
+  return {
+    ...composerContent(d),
+    images: d.images.map(image => ({ ...image })),
+    context: d.context.map(item => ({ ...item })),
+  };
 }
 const acknowledged = new WeakSet<RuntimeDraftContent>();
 /** Clear what `sent` carried from the composer, once per snapshot: a send
@@ -72,7 +76,7 @@ function isEmptyDraftContent(d: RuntimeDraftContent | null | undefined): boolean
       !d.provider &&
       !d.model &&
       !d.model_default &&
-      !d.effort &&
+      d.effort == null &&
       !d.access_mode)
   );
 }
@@ -102,7 +106,8 @@ export function acknowledgeDraft(current: RuntimeDraftContent, sent: RuntimeDraf
   if (current.text === sent.text) current.text = '';
   const remaining = [...sent.images];
   current.images = current.images.filter(image => {
-    const index = remaining.findIndex(sentImage => equal(sentImage, image));
+    const index = remaining.findIndex(s =>
+      s.name === image.name && s.mime === image.mime && s.data_base64 === image.data_base64);
     if (index === -1) return true;
     remaining.splice(index, 1);
     return false;
@@ -164,6 +169,10 @@ export class DraftPersistence {
     this.loading = this.transport.load().then(record => {
       if (!this.owns()) return;
       this.revision = record.revision;
+      // A save started during recovery waits for this GET. Marking the merged
+      // draft clean would skip its PUT and let the next sync erase local edits.
+      const edited = DRAFT_KEYS.some(key => !equal(this.current[key], before[key])) ||
+        this.current.model_default !== before.model_default;
       if (record.draft) {
         const addedContext = this.current.context;
         const addedImages = this.current.images;
@@ -188,8 +197,8 @@ export class DraftPersistence {
         }
       }
       this.loaded = true;
-      this.saved = JSON.stringify(this.current);
-      this.status('saved');
+      this.saved = edited ? '' : JSON.stringify(this.current);
+      this.status(edited ? 'saving' : 'saved');
     }).catch(e => { if (this.owns()) this.status('error', String(e)); }).finally(() => { this.loading = null; });
     return this.loading;
   }

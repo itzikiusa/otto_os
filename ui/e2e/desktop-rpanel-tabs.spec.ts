@@ -4,12 +4,9 @@ import { join } from 'node:path';
 import { apiCtx, seedWorkspace, seedShellSession } from './seed';
 import { openPage, expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 
-// The Side panel (⌘J) is on every page and is ONE component in both states:
-// the vertical icon rail never moves or changes; a rail click opens that tab's
-// content beside it under one header (title + Expand + Collapse), the shown
-// tab's icon collapses it again. Off an agent session, Git/Files work in the
-// workspace folder and the session-only tabs (Activity/Outputs/Canvas/Info)
-// are not on the rail. Files has the folder picker's navigation.
+// The Side panel has a page or status-bar toggle, a shared tab strip and a
+// picker that reflects the current route. Files keeps its own navigation.
+// Git owns the shared folder picker outside agents.
 
 let wsA = '';
 let root = '';
@@ -49,62 +46,75 @@ test.beforeEach(async ({ page }, testInfo) => {
   }, wsA);
 });
 
-const rail = (page: Page) => page.locator('.rstrip');
-const railBtn = (page: Page, name: string) => rail(page).getByRole('button', { name, exact: true });
+const toggle = (page: Page) => page.getByRole('button', { name: 'Side panel', exact: true });
+const selected = (page: Page) => page.getByTestId('rpanel-tabs').getByRole('tab', { selected: true });
+const choice = (page: Page, name: string) => page.getByRole('menuitemcheckbox', { name: new RegExp('^' + name + '( |$)') });
+const currentFolder = (page: Page) => page.locator('.rpanel').getByRole('navigation', { name: 'Folder path' })
+  .locator('[aria-current="location"]');
 
-test('off a session: rail on every page, workspace tabs only, open and closed look like one component', async ({ page }) => {
+async function pick(page: Page, name: string) {
+  await page.getByTestId('rpanel-add-tab').click();
+  await choice(page, name).click();
+  await expect(selected(page)).toHaveAccessibleName(name);
+}
+
+test('workspace picker, single header, stable geometry and saved panel state across pages', async ({ page }) => {
   await openPage(page, 'home');
-  await expect(rail(page)).toBeVisible();
-  for (const name of ['Git', 'Files', 'Notes', 'Browser', 'API']) await expect(railBtn(page, name)).toBeVisible();
-  for (const name of ['Activity', 'Outputs', 'Canvas', 'Info']) await expect(railBtn(page, name)).toHaveCount(0);
-  await expect(page.locator('.rpanel')).toHaveCount(0);
-
-  const closedRail = (await rail(page).boundingBox())!;
-  await railBtn(page, 'Files').click();
   const panel = page.locator('.rpanel');
-  await expect(panel).toBeVisible();
-  // One header: the tab's title + Expand + Collapse — no second (text) tab bar.
-  await expect(panel.locator('.rpanel-title')).toHaveText('Files');
-  await expect(panel.getByRole('tab')).toHaveCount(0);
-  await expect(panel.locator('.rpanel-head').getByRole('button')).toHaveCount(2);
-  await expectFullyInViewport(page, panel.getByRole('button', { name: 'Expand panel' }));
-  await expectFullyInViewport(page, panel.getByRole('button', { name: 'Collapse panel' }));
-  // The rail is the same element in the same place, the shown tab pressed.
-  const openRail = (await rail(page).boundingBox())!;
-  expect(Math.round(openRail.x)).toBe(Math.round(closedRail.x));
-  expect(Math.round(openRail.width)).toBe(Math.round(closedRail.width));
-  await expect(railBtn(page, 'Files')).toHaveAttribute('aria-pressed', 'true');
-  // Off a session the folder is the workspace's.
-  const folderBtn = panel.locator('.folder-btn');
-  await expect(folderBtn).toContainText(root.split('/').at(-1)!);
-  await expect(folderBtn).toContainText('workspace');
+  await expect(panel).toHaveCount(0);
+  await expect(toggle(page)).toHaveAttribute('aria-expanded', 'false');
+  await toggle(page).click();
+  await expect(toggle(page)).toHaveAttribute('aria-expanded', 'true');
+  await expect(selected(page)).toHaveAccessibleName('Git');
+  const rootName = root.split('/').at(-1)!;
+  await expect(panel.locator('.folder-btn')).toContainText(rootName);
+  await expect(panel.locator('.folder-btn')).toContainText('workspace');
+  await page.getByTestId('rpanel-add-tab').click();
+  for (const name of ['Git', 'Files', 'Notes', 'Browser', 'API', 'Info']) await expect(choice(page, name)).toBeVisible();
+  for (const name of ['Session', 'Activity', 'Outputs', 'Canvas']) await expect(choice(page, name)).toHaveCount(0);
+  await choice(page, 'Files').click();
+  await expect(selected(page)).toHaveAccessibleName('Files');
+  await expect(currentFolder(page)).toHaveText(rootName);
+  await expect(panel.getByRole('tablist', { name: 'Open panels' })).toHaveCount(1);
+  await expectFullyInViewport(page, page.getByTestId('rpanel-close'));
+  await expectFullyInViewport(page, page.getByTestId('rpanel-more'));
+  await page.getByTestId('rpanel-more').click();
+  const expand = page.getByRole('menuitem', { name: 'Expand panel' });
+  await expect(expand).toBeVisible();
+  await expectFullyInViewport(page, expand);
+  await page.keyboard.press('Escape');
   await expectNoHorizontalOverflow(page);
-
-  // Another icon switches the content; the shown one collapses to the rail.
-  await railBtn(page, 'Notes').click();
-  await expect(panel.locator('.rpanel-title')).toHaveText('Notes');
-  await expect(page.locator('textarea.notes')).toBeVisible();
-  await railBtn(page, 'Notes').click();
-  await expect(page.locator('.rpanel')).toHaveCount(0);
-  await expect(rail(page)).toBeVisible();
-
-  // State persists: open + tab + width survive a reload.
-  await railBtn(page, 'Files').click();
-  await expect(page.locator('.rpanel')).toBeVisible();
+  const before = (await panel.boundingBox())!;
+  expect(before.width).toBeCloseTo(300, 0);
+  await pick(page, 'Notes');
+  await expect(panel.getByRole('textbox', { name: 'Workspace notes' })).toBeVisible();
+  const after = (await panel.boundingBox())!;
+  expect(after.x).toBeCloseTo(before.x, 1);
+  expect(after.width).toBeCloseTo(before.width, 1);
+  await page.getByTestId('rpanel-close').click();
+  await expect(panel).toHaveCount(0);
+  await expect(toggle(page)).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle(page)).toBeFocused();
+  await toggle(page).click();
+  await expect(selected(page)).toHaveAccessibleName('Notes');
+  await page.getByTestId('rpanel-tab-files').click();
+  await expect(selected(page)).toHaveAccessibleName('Files');
   await page.reload();
-  await expect(page.locator('.rpanel .rpanel-title')).toHaveText('Files');
+  await expect(selected(page)).toHaveAccessibleName('Files');
+  expect((await panel.boundingBox())!.width).toBeCloseTo(before.width, 1);
   expect(await page.evaluate(() => [localStorage.getItem('otto_right_open'), localStorage.getItem('otto_right_tab')])).toEqual(['1', 'files']);
   await page.screenshot({ path: test.info().outputPath('side-panel-files-home.png') });
 
-  // Pages that already ARE a tab don't repeat it.
   await openPage(page, 'api');
-  await expect(railBtn(page, 'API')).toHaveCount(0);
-  await expect(railBtn(page, 'Git')).toBeVisible();
+  await page.getByTestId('rpanel-add-tab').click();
+  await expect(choice(page, 'Git')).toBeVisible();
+  await expect(choice(page, 'API')).toHaveCount(0);
 });
 
 test('Files: folder navigation (up, crumbs, typed path, hidden toggle, open folder)', async ({ page }) => {
   await openPage(page, 'home');
-  await railBtn(page, 'Files').click();
+  await toggle(page).click();
+  await pick(page, 'Files');
   const panel = page.locator('.rpanel');
   const crumbs = panel.getByRole('navigation', { name: 'Folder path' });
   const current = crumbs.locator('[aria-current="location"]');
@@ -134,7 +144,8 @@ test('Files: folder navigation (up, crumbs, typed path, hidden toggle, open fold
   await expect(current).toHaveText(rootName);
 
   // Typed path (relative to the shown folder).
-  await panel.getByRole('button', { name: 'Type a path to go to' }).click();
+  await panel.getByRole('button', { name: 'Folder actions' }).click();
+  await page.getByRole('menuitem', { name: 'Type a path…' }).click();
   const input = panel.getByRole('textbox', { name: /Go to folder/ });
   await input.fill('src/lib');
   await input.press('Enter');
@@ -144,7 +155,8 @@ test('Files: folder navigation (up, crumbs, typed path, hidden toggle, open fold
   // A breadcrumb jumps back up; "Back to <root>" follows the panel's folder again.
   await crumbs.getByRole('button', { name: 'src', exact: true }).click();
   await expect(current).toHaveText('src');
-  await panel.getByRole('button', { name: `Back to ${rootName}` }).click();
+  await panel.getByRole('button', { name: 'Folder actions' }).click();
+  await page.getByRole('menuitem', { name: `Back to ${rootName}` }).click();
   await expect(current).toHaveText(rootName);
 
   // The preview still opens beside the tree.
@@ -154,33 +166,32 @@ test('Files: folder navigation (up, crumbs, typed path, hidden toggle, open fold
   await page.screenshot({ path: test.info().outputPath('side-panel-files-nav.png') });
 });
 
-test('agent session: the session tabs join the rail and Files/Git follow the session folder', async ({ page }) => {
+test('session choices and working folder follow the active agent', async ({ page }) => {
   await openPage(page, 'agents');
   await page.getByRole('button', { name: /E2E Shell/ }).first().click();
-  for (const name of ['Session', 'Activity', 'Outputs', 'Canvas', 'Info']) await expect(railBtn(page, name)).toBeVisible();
-  await railBtn(page, 'Files').click();
-  const panel = page.locator('.rpanel');
-  // Files / Git work in the session's folder: their folder bar says so (rc6: the
-  // details card is the Session tab, no longer a card above every tab).
-  await expect(panel.locator('.rpanel-folder')).toContainText('tmp', { timeout: 15_000 });
-  await expect(panel.locator('.rpanel-folder')).toContainText('session');
-  await railBtn(page, 'Session').click();
-  await expect(panel.getByTestId('details-folder')).toContainText('tmp', { timeout: 15_000 });
-  await railBtn(page, 'Activity').click();
-  await expect(panel.locator('.rpanel-title')).toHaveText('Activity');
-  // Leaving the session keeps the choice but shows a tab that exists there.
+  await toggle(page).click();
+  await page.getByTestId('rpanel-add-tab').click();
+  for (const name of ['Session', 'Activity', 'Outputs', 'Canvas', 'Info']) await expect(choice(page, name)).toBeVisible();
+  await choice(page, 'Files').click();
+  await expect(currentFolder(page)).toHaveText('tmp', { timeout: 15_000 });
+  await pick(page, 'Git');
+  await expect(page.locator('.rpanel-folder')).toHaveCount(0);
+  await pick(page, 'Session');
+  await expect(page.getByTestId('details-folder')).toContainText('tmp', { timeout: 15_000 });
+  await pick(page, 'Activity');
   await openPage(page, 'home');
-  await expect(page.locator('.rpanel .rpanel-title')).toHaveText('Git');
-  await expect(railBtn(page, 'Activity')).toHaveCount(0);
+  await expect(selected(page)).toHaveAccessibleName('Git');
+  await expect(page.getByTestId('rpanel-tab-activity')).toHaveCount(0);
   expect(await page.evaluate(() => localStorage.getItem('otto_right_tab'))).toBe('activity');
 });
 
 test('API tab (narrow): full URL preview, params rows keep × on the row, light and dark', async ({ page }) => {
   await openPage(page, 'home');
-  await railBtn(page, 'API').click();
+  await toggle(page).click();
+  await pick(page, 'API');
   const panel = page.locator('.rpanel');
-  await expect(panel.locator('.rpanel-title')).toHaveText('API');
-  await panel.getByRole('textbox', { name: 'Request URL' }).fill('https://gwsinatra-stg.groovegaming.com/games/attribute/get/1.0/list');
+  expect((await panel.boundingBox())!.width).toBeCloseTo(300, 0);
+  await panel.getByRole('textbox', { name: 'Request URL' }).fill('https://api.example.invalid/games/attribute/get/1.0/list');
   const params: [string, string][] = [['type', 'FEATURE'], ['page', '0'], ['size', '100'], ['sort', 'name'], ['order', 'asc'], ['q', 'a b&c']];
   for (const [k, v] of params) {
     await panel.getByRole('button', { name: /Add param/ }).click();
@@ -190,7 +201,7 @@ test('API tab (narrow): full URL preview, params rows keep × on the row, light 
   // Untick the last one: it drops out of the URL.
   await panel.getByRole('checkbox', { name: 'Send q' }).uncheck();
   const full = panel.getByTestId('api-full-url');
-  await expect(full).toHaveText('https://gwsinatra-stg.groovegaming.com/games/attribute/get/1.0/list?type=FEATURE&page=0&size=100&sort=name&order=asc');
+  await expect(full).toHaveText('https://api.example.invalid/games/attribute/get/1.0/list?type=FEATURE&page=0&size=100&sort=name&order=asc');
   await panel.getByRole('checkbox', { name: 'Send q' }).check();
   await expect(full).toHaveText(/&order=asc&q=a\+b%26c$/);
   await expectFullyInViewport(page, panel.getByRole('button', { name: 'Copy the full URL' }));
@@ -218,7 +229,8 @@ test('API tab (narrow): full URL preview, params rows keep × on the row, light 
 
 test('Files follows the panel folder: a pick re-roots a browsed tree; a vanished pick offers the workspace folder', async ({ page }) => {
   await openPage(page, 'home');
-  await railBtn(page, 'Files').click();
+  await toggle(page).click();
+  await pick(page, 'Files');
   const panel = page.locator('.rpanel');
   const current = panel.getByRole('navigation', { name: 'Folder path' }).locator('[aria-current="location"]');
   const rootName = root.split('/').at(-1)!;
@@ -227,6 +239,7 @@ test('Files follows the panel folder: a pick re-roots a browsed tree; a vanished
   // Browse away (Up), then pick another folder in the folder bar.
   await panel.getByRole('button', { name: 'Up one folder' }).click();
   await expect(current).not.toHaveText(rootName);
+  await page.getByTestId('rpanel-tab-git').click();
   await panel.locator('.folder-btn').click();
   // A long, filterable menu (the shared test daemon holds many workspaces).
   const menu = page.locator('.ctx-menu');
@@ -234,25 +247,30 @@ test('Files follows the panel folder: a pick re-roots a browsed tree; a vanished
   if (await find.count()) await find.fill(otherWs);
   await menu.getByRole('menuitemcheckbox', { name: new RegExp(otherWs) }).click();
   await expect(panel.locator('.folder-btn')).toContainText(otherName);
+  await page.getByTestId('rpanel-tab-files').click();
   await expect(current).toHaveText(otherName);
   await expect(panel.locator('.tree-row', { hasText: 'OTHER.md' })).toBeVisible();
   // A fresh Back/Forward history for the new folder.
   await expect(panel.getByRole('button', { name: 'Back', exact: true })).toBeDisabled();
   // The picked folder disappears: the bar says so and offers the workspace's.
+  await page.getByTestId('rpanel-tab-git').click();
+  expect(root2.split('/').at(-1)).toMatch(/^otto-e2e-ws-[A-Za-z0-9]+$/);
   rmSync(root2, { recursive: true, force: true });
   await page.reload();
   await expect(panel.locator('.folder-missing')).toContainText('Not found');
   await panel.getByRole('button', { name: 'Use workspace folder' }).click();
   await expect(panel.locator('.folder-btn')).toContainText(rootName);
   await expect(panel.locator('.folder-missing')).toHaveCount(0);
+  await page.getByTestId('rpanel-tab-files').click();
   await expect(current).toHaveText(rootName);
 });
 
 test('pop-out windows keep the Side panel', async ({ page }) => {
   await page.goto('/?popout=1#/home');
   await expect(page.locator('.shell')).toBeVisible({ timeout: 15_000 });
-  await expect(rail(page)).toBeVisible();
-  await railBtn(page, 'Notes').click();
-  await expect(page.locator('.rpanel .rpanel-title')).toHaveText('Notes');
+  await expect(toggle(page)).toBeVisible();
+  await toggle(page).click();
+  await pick(page, 'Notes');
+  await expect(page.getByRole('textbox', { name: 'Workspace notes' })).toBeVisible();
   await expectNoHorizontalOverflow(page);
 });

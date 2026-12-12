@@ -3,9 +3,6 @@
   // Settings layout: subnav + routed page (#/settings/<page>). The section
   // list itself lives in ./sections.ts (labels, groups, keywords, access) so
   // the nav, each page title and the ⌘K "Settings: …" commands can't drift.
-  // Appearance is the default section, so it ships with the page; every other
-  // section is its own chunk (see VIEWS below).
-  import Appearance from './Appearance.svelte';
   import { router } from '../../lib/router.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -112,7 +109,7 @@
   // Settings chunk — CodeMirror via Context Library, the whole Database store
   // via Appearance — for a page that shows one section at a time.
   const VIEWS: Record<SettingsSectionId, LazyComponent<Component>> = {
-    appearance: lazyComponent(async () => ({ default: Appearance })),
+    appearance: lazyComponent(() => import('./Appearance.svelte')),
     'session-names': lazyComponent(() => import('./SessionNames.svelte')),
     notifications: lazyComponent(() => import('./Notifications.svelte')),
     snipping: lazyComponent(() => import('./SnipSettings.svelte')),
@@ -121,6 +118,7 @@
     threads: lazyComponent(() => /* ui-guards: allow — Threads owns its prefs section (its stores) */ import('../threads/ThreadsSettings.svelte')),
     browser: lazyComponent(() => import('./BrowserSettings.svelte')),
     tokens: lazyComponent(() => import('./PersonalAccessTokens.svelte')),
+    'remote-computers': lazyComponent(() => import('./RemoteComputers.svelte')),
     'git-accounts': lazyComponent(() => import('../git/GitAccounts.svelte')),
     jira: lazyComponent(() => import('./IssueAccounts.svelte')),
     channels: lazyComponent(() => import('./Channels.svelte')),
@@ -128,6 +126,7 @@
     'language-servers': lazyComponent(() => import('./LanguageServers.svelte')),
     'phone-access': lazyComponent(() => import('./PhoneAccess.svelte')),
     sharing: lazyComponent(() => import('./EmailSenderSetup.svelte')),
+    'agent-accounts': lazyComponent(() => import('./AgentAccounts.svelte')),
     providers: lazyComponent(() => import('./Providers.svelte')),
     'context-soul': lazyComponent(() => import('./ContextSoul.svelte')),
     'self-improvement': lazyComponent(() => import('./SelfImprovement.svelte')),

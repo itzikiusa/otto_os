@@ -64,20 +64,21 @@ pub(super) fn model_args(template: Option<&[String]>, meta: &serde_json::Value) 
         .collect()
 }
 
-/// Expand `meta.effort` (`low | medium | high | xhigh | max | ultra`) into the
+/// Expand `meta.effort` (`low | medium | high | xhigh | max | ultra | persistent`) into the
 /// provider CLI's reasoning-effort flags. Unknown or blank values are ignored.
 pub(super) fn effort_args(provider: &str, meta: &serde_json::Value) -> Vec<String> {
     let Some(raw) = meta.get("effort").and_then(|v| v.as_str()) else {
         return vec![];
     };
     let effort = raw.trim().to_ascii_lowercase();
+    let fam = effective_cli_family(provider);
     if !matches!(
         effort.as_str(),
         "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-    ) {
+    ) && (fam != "codex" || effort != "persistent")
+    {
         return vec![];
     }
-    let fam = effective_cli_family(provider);
     match fam.as_str() {
         "claude" | "agy" => {
             let mapped = if effort == "ultra" {

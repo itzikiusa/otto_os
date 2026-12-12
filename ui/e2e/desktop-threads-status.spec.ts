@@ -93,9 +93,13 @@ test.describe('mock rows', () => {
     // The working thread waits in "Working", not in the list.
     expect(ids).not.toContain('rt_work');
     await expect(side.getByTestId('threads-working-list').getByTestId('thread-row-rt_work')).toBeVisible();
-    // Three-line rows: the status word, the title, the agent.
-    const h = (await state('rt_wait').locator('.tr-main').boundingBox())!.height;
-    expect(h).toBeGreaterThanOrEqual(60);
+    // Compact rows must exactly match the virtual slot's initial height.
+    // The status sits beside the title and provider context stays below.
+    const wait = state('rt_wait');
+    await expect(wait.locator('.tr-line')).toHaveCount(2);
+    await expect(wait.locator('.tr-l2')).toContainText('Wait for approval');
+    await expect(wait.locator('.tr-l3 .tr-prov')).toBeVisible();
+    expect((await wait.locator('.tr-main').boundingBox())!.height).toBe(46);
     await expect(side.getByTestId('thread-status-rt_wait')).toHaveText('Approval');
     await expect(state('rt_wait').locator('.tr-prov')).toBeVisible();
     await shot(page, 'sidebar-states');

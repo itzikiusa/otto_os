@@ -72,3 +72,10 @@ test('empty tables say so, and own-scope reports are labelled', () => {
   assert.ok(html.includes('Your sessions'));
   assert.equal(reportFileName(report()), 'otto-usage-report-7d-2026-10-03.html');
 });
+
+test('incomplete per-session counters remain visibly different from reported zero', () => {
+  const parts = tokenCells({ ...row(), cache_read_tokens: Number.NaN, cache_write_tokens: 0, cost_usd: Number.NaN });
+  assert.equal(parts[2], '0');
+  assert.equal(parts[3], 'Not reported');
+  assert.equal(parts[5], 'Not reported');
+});

@@ -17,13 +17,13 @@ const CARD = {
   decided_by: null, decision_note: null, created_at: '2026-11-23T10:00:00Z', decided_at: null, consumed_at: null, expires_at: null,
 };
 
-async function open(page: Page): Promise<void> {
+async function open(page: Page, request = CARD): Promise<void> {
   await page.addInitScript((card) => {
     localStorage.setItem('otto_mock', '1');
     localStorage.setItem('otto_workspace', 'wsp_otto');
     localStorage.removeItem('otto_threads_v1');
     (window as unknown as { __mockMcpAsks: unknown[] }).__mockMcpAsks = [card];
-  }, CARD);
+  }, request);
   await page.goto('/');
   await page.waitForFunction(() => typeof (window as unknown as { __mockRuntime?: { seed?: unknown } }).__mockRuntime?.seed === 'function');
   await page.evaluate(() => {
@@ -37,13 +37,13 @@ export async function checkMcpAsk(page: Page, tag: string): Promise<void> {
   await open(page);
   const card = page.getByTestId('runtime-approval-dock-mcp:apr_1');
   await expect(card).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByTestId('runtime-attention')).toContainText('otto · create_pr wants to create pr');
+  await expect(page.getByTestId('runtime-attention')).toContainText('Otto needs approval to open a pull request');
   await expect(card).toContainText('Opens a pull request on itzik/otto');
   const args = card.locator('.ra-detail');
   await expect(args).toBeHidden();
   const buttons = card.locator('.ra-actions button');
   // An MCP admin (the mock user) may also add a workspace rule.
-  await expect(buttons).toHaveText([/^Allow once/, /^Always allow$/, /^Deny/]);
+  await expect(buttons).toHaveText([/^Allow once/, /^Always allow in workspace$/, /^Deny/]);
   await expect(card.getByRole('button', { name: 'Always allow' })).toHaveAttribute('title', 'Always allow in this workspace');
   await expect(card.getByRole('button', { name: 'Allow once' })).toHaveClass(/primary/);
   await expectFullyInViewport(page, card, 'MCP approval card');
@@ -56,4 +56,25 @@ export async function checkMcpAsk(page: Page, tag: string): Promise<void> {
     await page.emulateMedia({ colorScheme: 'dark' });
     await page.screenshot({ path: `${dir}/mcp-ask-${tag}-details-dark.png`, animations: 'disabled' });
   }
+}
+
+export async function checkPersonalSlackAsk(page: Page): Promise<void> {
+  await open(page, {
+    ...CARD, tool: 'otto.slack_post_message', title: 'Slack post',
+    detail: 'Post as you in Slack to #daily. This needs your approval.',
+    args_redacted_json: JSON.stringify({ as: 'user', text: 'Test only', channel: '#daily' }),
+    risk_label: 'sensitive',
+  });
+  const card = page.getByTestId('runtime-approval-dock-mcp:apr_1');
+  await expect(page.getByTestId('runtime-attention')).toContainText('Otto needs approval to post to Slack');
+  await expect(card).toContainText('Post as you in Slack to #daily');
+  await expect(card.locator('.ra-actions button')).toHaveText([/^Allow once/, /^Deny/]);
+  await expectFullyInViewport(page, card, 'Slack approval card');
+  await page.evaluate(() => { location.hash = '#/mcp/activity'; });
+  const queue = page.getByTestId('mcp-approvals');
+  await expect(queue).toContainText('Post as you in Slack to #daily');
+  await expect(queue.getByTestId('mcp-approve-always')).toHaveCount(0);
+  await queue.getByTestId('mcp-approval-session').click();
+  await expect(page).toHaveURL(/#\/threads\/rt_mcp$/);
+  await expect(card).toBeVisible();
 }

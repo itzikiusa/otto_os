@@ -82,10 +82,18 @@ export function loadSource(
   script.runInNewContext({
     exports,
     require: (name: string) => {
+      // The transport now shares the guarded Web Storage helpers. Give its
+      // reads and writes the same test document, including blocked-storage mocks.
+      if (path.pathname.endsWith('/lib/api/client.ts') && name === '../storage' && !(name in imports)) {
+        return loadSource(new URL('../src/lib/storage.ts', import.meta.url), {}, globals);
+      }
       // Transport/router gained an opt-in dependency. Execute the real disabled
       // collector here so their existing behavior tests also cover its no-op path.
       if (!(name in imports) && (name === '../telemetry' || name === './telemetry')) {
         return loadSource(new URL('../src/lib/telemetry.ts', import.meta.url), {}, globals);
+      }
+      if (!(name in imports) && name === './queuedDrafts') {
+        return loadSource(new URL('../src/modules/threads/runtime/queuedDrafts.ts', import.meta.url), {}, globals);
       }
       // The shared stale-response guard (lib/latest.ts) is pure TS: stores
       // that adopt it run the REAL helper unless a test overrides it.

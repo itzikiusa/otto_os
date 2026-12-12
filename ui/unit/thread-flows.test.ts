@@ -194,7 +194,7 @@ test('flowCounts, presetSummary and quickOverride', () => {
   const c = model.flowCounts(s);
   assert.deepEqual({ tasks: c.tasks, done: c.done, reviewing: c.reviewing, working: c.working, open: c.openQuestions }, { tasks: 3, done: 1, reviewing: 1, working: 1, open: 1 });
   assert.equal(model.presetSummary(config()), '2 steps · 3 parallel agents · 3 worktrees · 2 review+fix rounds · new sessions');
-  assert.equal(model.presetSummary(config({ read_only: true, review_fix_iterations: 0 })), '2 steps · read-only · new sessions');
+  assert.equal(model.presetSummary(config({ read_only: true, review_fix_iterations: 0 })), '2 steps · read-only · 3 parallel agents · new sessions');
   const base = config();
   assert.equal(model.quickOverride(base, { max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false }), undefined);
   assert.deepEqual(plainOf(model.quickOverride(base, { max_parallel_agents: 5, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: true })), { max_parallel_agents: 5, delegate_questions_to_ai: true });
@@ -1090,4 +1090,17 @@ test('Security Review: Launch with kept live targets opens Confirm and starts no
   });
   assert.equal(await c.prepare('/security review the shop', 'ws1')('/repo'), true);
   assert.deepEqual((reqs[0].config_override as Record<string, unknown>).security, statik);
+});
+
+test('ten planning jobs are independent of linked slots and parallelism; preserve pinned models', () => {
+  const pinned = { provider: 'codex', model: 'pinned', effort: 'high' };
+  const base = config({ extra_planners: [pinned] });
+  const quick = model.quickFrom(base);
+  assert.equal(model.quickOverride(base, { ...quick, planners: 2 }), undefined);
+  const override = model.quickOverride(base, { ...quick, planners: 10, max_parallel_agents: 5 });
+  assert.equal(override.max_parallel_agents, 5);
+  assert.equal(override.extra_planners.length, 9);
+  assert.deepEqual(plainOf(override.extra_planners[0]), pinned);
+  assert.deepEqual(plainOf(override.extra_planners[8]), ROLE);
+  assert.equal(base.extra_planners.length, 1);
 });

@@ -56,8 +56,7 @@ export interface TabFitResult {
 }
 
 const GAP = 2;
-const TOOLBAR_W = 660;
-const TAB_SHRUNK = 120;
+const TAB_SHRUNK = 86;
 const MIN_TAB = 64;
 const MORE_W = 36;
 const ADD_BTN_W = 28;
@@ -72,7 +71,7 @@ const textWidthCache = new Map<string, number>();
 export function syncTabMeasureFonts(el: HTMLElement): void {
   const cs = getComputedStyle(el);
   const fam = cs.fontFamily || '-apple-system, BlinkMacSystemFont, sans-serif';
-  const fs = cs.fontSize || '12px';
+  const fs = cs.getPropertyValue('--fs-s').trim() || cs.fontSize || '12px';
   const nextUi = `500 ${fs} ${fam}`;
   const monoFam = cs.getPropertyValue('--font-mono').trim() || 'ui-monospace, SFMono-Regular, Menlo, monospace';
   const nextMono = `400 11px ${monoFam}`;
@@ -106,10 +105,9 @@ export function computeTabFit(opts: {
   activeId: string | null;
   embedded: boolean;
   hasFocusBtn: boolean;
-  rowW: number;
-  otherW: number;
+  stripWidth: number;
 }): TabFitResult {
-  const { tabs, activeId, embedded, hasFocusBtn, rowW, otherW } = opts;
+  const { tabs, activeId, embedded, hasFocusBtn, stripWidth } = opts;
   const tabChrome = embedded ? 38 : 42;
   const changedW = measureTextW('changed', monoFont, 6.5) + 6;
   const active = activeId ? tabs.findIndex((r) => r.id === activeId) : -1;
@@ -117,7 +115,9 @@ export function computeTabFit(opts: {
 
   const measures = tabs.map((r, i) => {
     const nameW = measureTextW(r.name, uiFont, 7);
-    const branchW = r.branch ? 12 + 2 + measureTextW(r.branch, monoFont, 6.5) + 6 : 0;
+    // Keep a useful branch prefix when several long refs share the row.
+    // Flex shows the rest when space permits and the tooltip has the full ref.
+    const branchW = r.branch ? 12 + 2 + measureTextW(r.branch.slice(0, 24), monoFont, 6.5) + 6 : 0;
     const dirtyW = r.dirty && i !== active ? changedW : 0;
     return { full: tabChrome + nameW + branchW + dirtyW + GAP, branch: branchW, nameW };
   });
@@ -125,11 +125,11 @@ export function computeTabFit(opts: {
   const keepName = measures[keep]?.nameW ?? 0;
   const wordW = hasFocusBtn ? FOCUS_WORD_W : 0;
   const chrome = (hasFocusBtn ? FOCUS_ICON_W + FOCUS_WORD_W + GAP : 0) + ADD_BTN_W + GAP + 8;
-  const hasRow = rowW > 0;
-  const others = Math.min(TOOLBAR_W, otherW || TOOLBAR_W);
-  const shrunk = measures.map((m, i) => (i === active ? m.full - m.branch : Math.min(m.full - m.branch, TAB_SHRUNK)));
-  const activeMin = tabs.length ? Math.min(shrunk[keep], shrunk[keep] - keepName + Math.min(keepName, 80)) : 0;
-  let room = hasRow ? rowW - others - chrome : Infinity;
+  // Match the CSS minimum even for short names. Reserve the active tab's
+  // identity first, then allow inactive tabs to elide before overflowing.
+  const activeMin = tabs.length ? Math.max(MIN_TAB, tabChrome + Math.min(keepName, 80) + GAP) : 0;
+  const shrunk = measures.map((m, i) => i === keep ? activeMin : Math.max(MIN_TAB + GAP, Math.min(m.full - m.branch, TAB_SHRUNK)));
+  let room = stripWidth > 0 ? stripWidth - chrome : Infinity;
   const more = tabs.length > 1 ? MORE_W + GAP : 0;
   const focusIconOnly = hasFocusBtn && tabs.length > 0 && room < activeMin + more;
   if (focusIconOnly) room += wordW;
@@ -137,12 +137,12 @@ export function computeTabFit(opts: {
   let tabsRoom = room;
   if (shrunk.reduce((a, b) => a + b, 0) > room) {
     tabsRoom = room - more;
-    let used = shrunk[keep] ?? 0;
+    let used = activeMin;
     shown.fill(false);
     if (tabs.length > 0) shown[keep] = true;
     for (let i = 0; i < tabs.length && used < tabsRoom; i++) {
       if (i === keep) continue;
-      if (used + shrunk[i] <= tabsRoom || used + MIN_TAB <= tabsRoom) {
+      if (used + shrunk[i] <= tabsRoom || used + MIN_TAB + GAP <= tabsRoom) {
         shown[i] = true;
         used += shrunk[i];
       }

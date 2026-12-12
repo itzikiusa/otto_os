@@ -174,6 +174,8 @@ pub enum DriverEvent {
     /// What the running turn cost in US dollars (merged into its usage).
     TurnCost(f64),
     ContextUsage(ThreadTokenUsage),
+    /// Replace (or clear) the current native thread's goal.
+    Goal(Option<otto_core::agent_runtime::ProviderGoal>),
     /// An ACP client method the agent called (`fs/*`, `terminal/*`), for the
     /// runtime to run off the session lock; the answer comes back through
     /// [`StructuredDriver::on_client_result`].

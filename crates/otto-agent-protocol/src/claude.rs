@@ -959,18 +959,30 @@ impl ClaudeDriver {
             .and_then(Value::as_f64)
             .filter(|c| c.is_finite() && *c >= self.cost_total)
             .map(|total| total - std::mem::replace(&mut self.cost_total, total));
-        if let Some(u) = msg.get("usage") {
+        if let Some(u) = msg.get("usage").filter(|u| {
+            [
+                "input_tokens",
+                "output_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            ]
+            .iter()
+            .any(|k| u.get(*k).and_then(Value::as_u64).is_some())
+        }) {
             let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
             let cached = n("cache_read_input_tokens");
             step.push(DriverEvent::Usage(TurnTokenUsage {
+                unreported: TurnTokenUsage::missing_counts(
+                    u.get("input_tokens").and_then(Value::as_u64),
+                    u.get("output_tokens").and_then(Value::as_u64),
+                ),
                 cost_usd: cost,
                 input_tokens: n("input_tokens") + cached + n("cache_creation_input_tokens"),
                 output_tokens: n("output_tokens"),
-                cached_input_tokens: (cached > 0).then_some(cached),
+                cached_input_tokens: u.get("cache_read_input_tokens").and_then(Value::as_u64),
                 reasoning_tokens: u
                     .pointer("/output_tokens_details/thinking_tokens")
-                    .and_then(Value::as_u64)
-                    .filter(|t| *t > 0),
+                    .and_then(Value::as_u64),
             }));
         } else if let Some(c) = cost {
             step.push(DriverEvent::TurnCost(c));

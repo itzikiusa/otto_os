@@ -85,6 +85,20 @@ test('replay events fill the gap and may skip ahead (restart floor)', () => {
   assert.equal(applyEvents(next, [turn(70_001, 'completed')]).gap, false);
 });
 
+test('a native goal survives a compacted replay snapshot and cannot return from an older update after clear', () => {
+  const thread = { native_thread_id: 'native', updated_at: TS };
+  const goal = { objective: 'Ship the release', status: 'paused', tokens_used: 18, token_budget: 90 };
+  const update = ev(1, { type: 'provider_thread.updated', provider_thread: { ...thread, goal } });
+  const active = fold([update, turn(2, 'running'), turn(3, 'completed')]);
+  assert.deepEqual(active.thread?.goal, goal);
+  const replay = applyReplay(emptyProjection(), { kind: 'snapshot', snapshot_sequence: 3, snapshot: {
+    provider_session: null, provider_thread: active.thread, turns: [], turn_items: [], runtime_requests: [], plans: [],
+  } });
+  assert.deepEqual(replay.thread?.goal, goal);
+  const cleared = fold([ev(4, { type: 'provider_thread.updated', provider_thread: thread }), update], replay);
+  assert.equal(cleared.thread?.goal, undefined);
+});
+
 test('a snapshot replaces the projection unless it is older than what is applied', () => {
   const p = fold([ev(1, { type: 'turn_item.updated', turn_item: user() }), turn(2, 'running')]);
   const snapshot = {

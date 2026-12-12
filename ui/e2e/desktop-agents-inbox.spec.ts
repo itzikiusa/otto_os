@@ -209,12 +209,14 @@ test('the rarely used dialogs load on demand from the pane ⋯', async ({ page }
   await page.goto(`/#/agents/${ids.Seedorf}`);
   const pane = page.locator(`[data-pane-key][data-session="${ids.Seedorf}"]`).first();
   await expect(pane).toBeVisible({ timeout: 15_000 });
-  for (const [item, dialog] of [
-    ['Additional directories…', 'Additional directories'],
-    ['Hand over to…', /Hand over/],
-    ['Attach issue…', /issue/i],
+  for (const [group, item, dialog] of [
+    ['Session settings', 'Additional directories…', 'Additional directories'],
+    ['Share and hand over', 'Hand over to…', /Hand over/],
+    ['Share and hand over', 'Start room…', 'Start a session room'],
+    ['Attach', 'Attach issue…', /issue/i],
   ] as const) {
     await pane.locator('button[title="More…"]').click();
+    await page.getByRole('menuitem', { name: group, exact: true }).click();
     await page.getByRole('menuitem', { name: item }).click();
     await expect(page.getByRole('dialog', { name: dialog })).toBeVisible({ timeout: 10_000 });
     await page.keyboard.press('Escape');
@@ -336,8 +338,12 @@ test('the chat Preview is a Detail pane: one action, ⋯, Esc closes, a sheet wi
   await expect(sheet).toHaveCount(0);
 });
 
-test('New session is a stage: tiles, Terminal | Chat, a first message, Start; the rest behind Options (A4)', async ({ page }) => {
+test('New session is a stage: tiles, Terminal | Thread, a first message, Start; the rest behind Options (A4)', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
+  await page.route('**/api/v1/meta', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), default_provider: 'claude' } });
+  });
   await page.goto('/#/agents');
   await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
   await page.keyboard.press('Meta+t');
@@ -346,11 +352,18 @@ test('New session is a stage: tiles, Terminal | Chat, a first message, Start; th
   // Tiles only for providers this machine can start; the rest behind one row.
   const tiles = dialog.locator('.provider-card .card-main');
   for (const t of await tiles.all()) await expect(t).toBeEnabled();
+  const badge = dialog.locator('.default-badge');
+  await expect(badge).toBeVisible();
+  expect(await badge.evaluate((el) => {
+    const card = el.closest('.provider-card')!.getBoundingClientRect();
+    const b = el.getBoundingClientRect();
+    return b.left >= card.left && b.right <= card.right && b.top >= card.top && b.bottom <= card.bottom;
+  }), 'default badge fits inside the provider card').toBe(true);
   // Sized to its content: no band of empty sheet above the footer.
   const optsBottom = (await dialog.getByTestId('ns-options').boundingBox())!;
   const footTop = (await dialog.locator('footer').boundingBox())!.y;
   expect(footTop - (optsBottom.y + optsBottom.height)).toBeLessThan(80);
-  // Defaults cost no rows: title, folder, workspace are behind Options.
+  // The working folder is visible. Editing controls stay behind Options.
   await expect(dialog.locator('#ns-title')).toHaveCount(0);
   await expect(dialog.getByRole('radio', { name: 'No workspace' })).toHaveCount(0);
   for (const s of ['light', 'dark'] as const) {
@@ -399,15 +412,15 @@ test('the Side panel opens on the page’s Session tab (the details card); nothi
   }
 });
 
-test('Chat from the stage starts the chosen provider as a chat pane here (R2, A2)', async ({ page }) => {
+test('Thread from the stage starts the chosen provider as a chat pane here (R2, A2)', async ({ page }) => {
   await page.goto('/#/agents');
   await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
   await page.getByTestId('agents-inbox-new').click();
   const dialog = page.getByRole('dialog', { name: 'New session' });
-  await dialog.getByTestId('ns-kind').getByRole('radio', { name: 'Chat' }).click();
+  await dialog.getByTestId('ns-kind').getByRole('radio', { name: 'Thread' }).click();
   await dialog.locator('.provider-card', { hasText: 'codex' }).locator('.card-main').click();
   await dialog.locator('#ns-prompt').fill('hello there');
-  await dialog.getByRole('button', { name: 'Start chat' }).click();
+  await dialog.getByRole('button', { name: 'Start thread' }).click();
   const pane = page.locator('[data-testid^="thread-pane-"]');
   await expect(pane).toBeVisible({ timeout: 20_000 });
   await expect(pane.getByText('echo: hello there')).toBeVisible({ timeout: 30_000 });
@@ -470,4 +483,67 @@ test('working sessions stay in the one list, needs you first', async ({ page }) 
     ws.markNeedsYou(id);
   }, ids.Pirlo);
   await expect(rows(page).first()).toContainText('Pirlo');
+});
+
+test('a live prompt stays visible on the selected agent and clears when dismissed', async ({ page }) => {
+  await page.goto('/#/agents');
+  const id = ids.Pirlo;
+  const status = page.getByTestId(`agents-status-${id}`);
+  await expect(status).toHaveText('Idle', { timeout: 20_000 });
+  const attention = (reason: string) => page.evaluate(async ({ id, reason, wsId }) => {
+    const path = '/src/lib/stores/workspace.svelte.ts';
+    const { ws } = await import(/* @vite-ignore */ path);
+    ws.applyEvent({ type: 'session_attention', session_id: id, workspace_id: wsId, reason });
+  }, { id, reason, wsId });
+  await attention('prompt_open');
+  await expect(status).toHaveText('Needs you');
+  await page.getByTestId(`agents-row-${id}`).click();
+  const paneStatus = page.getByTestId('pane-status');
+  await expect(paneStatus).toHaveText('Needs you');
+  await expect(status).toHaveText('Needs you');
+  await attention('prompt_closed');
+  await expect(paneStatus).toHaveText('Idle');
+  await expect(status).toHaveText('Idle');
+});
+
+test('a failed history read pauses until Retry, then shows the archived sessions', async ({ page }) => {
+  const archived = { id: 'archived-1', workspace_id: wsId, title: 'Earlier work', archived: true, kind: 'agent', provider: 'shell', status: 'exited', created_at: '2026-01-01', last_active_at: '2026-01-01', meta: {} };
+  let reads = 0;
+  await page.route(`**/api/v1/workspaces/${wsId}/sessions?archived=true*`, route => {
+    if (new URL(route.request().url()).searchParams.get('limit') === '1') return route.fulfill({ json: [archived] });
+    if (++reads === 1) return route.fulfill({ status: 400, json: { error: 'Cannot load history' } });
+    return route.fulfill({ json: [archived] });
+  });
+  await page.goto('/#/agents');
+  await page.getByTestId('archived-toggle').click();
+  const history = page.getByTestId('agents-history-list');
+  const retry = history.getByRole('button', { name: 'Retry' });
+  await expect(retry).toBeVisible();
+  expect(reads).toBe(1);
+  await retry.click();
+  await expect(history).toContainText(archived.title);
+  expect(reads).toBe(2);
+});
+
+test('a thread in another workspace opens as an Agents pane, with a shortcut to Threads', async ({ page }) => {
+  const other = await seedWorkspace(ctx, base, 'Second thread workspace');
+  const created = await ctx.post(`${base}/api/v1/workspaces/${other}/runtime-sessions`, {
+    data: { provider: 'codex', cwd: '/tmp', title: 'Another chat' },
+  });
+  expect(created.ok(), await created.text()).toBeTruthy();
+  const id = (await created.json()).id as string;
+  try {
+    await page.goto('/#/agents');
+    await page.getByTestId('agents-sort-toggle').click();
+    await page.getByRole('menuitemcheckbox', { name: 'All workspaces' }).click();
+    const row = page.getByTestId(`agents-row-${id}`);
+    await row.click();
+    await expect(page.getByTestId(`thread-pane-${id}`)).toBeVisible();
+    await expect(page.getByTestId('agents-current-ws')).toContainText('Second thread workspace');
+    await expect.poll(() => page.evaluate(() => location.hash)).toBe(`#/agents/${id}`);
+    await row.click({ modifiers: ['ControlOrMeta'] });
+    await expect.poll(() => page.evaluate(() => location.hash)).toBe(`#/threads/${id}`);
+  } finally {
+    await ctx.post(`${base}/api/v1/runtime-sessions/${id}/close`);
+  }
 });

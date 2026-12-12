@@ -27,7 +27,7 @@
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
   import InboxRow from '../../lib/components/InboxRow.svelte';
   import { councilOf } from './runtime/council';
-  import { inboxClass, statusWord, subagentWord, threadInboxClass } from './threadInbox';
+  import { inboxClass, statusWord, subagentWord, threadInboxClass, threadScrollRoot } from './threadInbox';
   import { flowPresetName, isFlowRootSession, threadParentId } from './threadOrigins';
   import { flowRunState } from './flows/flowRunState.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
@@ -66,7 +66,13 @@
     const node = rowEl;
     if (!node || threadsChrome.threadReveal?.id !== s.id || threads.focusedSessionId !== s.id) return;
     const frame = requestAnimationFrame(() => {
-      if (node.getClientRects().length) node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: scrollBehavior() });
+      const rect = node.getClientRects()[0];
+      if (!rect) return;
+      // Animating a distant result mounts and discards every intervening
+      // screen of rows. Move directly there, keep short reveals smooth.
+      const area = threadScrollRoot(node)?.getBoundingClientRect();
+      const far = area && Math.max(rect.top - area.bottom, area.top - rect.bottom) > 2 * area.height;
+      node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: far ? 'auto' : scrollBehavior() });
     });
     return () => cancelAnimationFrame(frame);
   });
@@ -156,8 +162,9 @@
         (repo ? (git.statusById[repo.id]?.branch ?? null) : null)),
   );
 
-  // A council seat nested under seat 1 reads as its agent ("… · codex").
-  const label = $derived(child && councilOf(runtimeThreads.get(s.id)) ? s.title.replace(/^.* · /, '') : s.title);
+  // Repeated models need the same seat number here as in the switcher.
+  const seat = $derived(child ? councilOf(runtimeThreads.get(s.id)) : null);
+  const label = $derived(!seat ? s.title : seat.role === 'synthesis' ? 'Comparison' : `${seat.seat} · ${s.title.replace(/^.* · /, '')}`);
   const tip = $derived([s.title, project, external?.title ?? harnessLabel(s.provider), isFlowWorker ? 'Flow worker' : null, branch ? `on ${branch}` : null, subNeeds ? `Needs you: ${subs?.needing || 'a subagent'}` : st.key !== 'idle' ? st.hint ?? st.label : null].filter(Boolean).join(' · '));
 
   const testid = $derived(
@@ -295,6 +302,21 @@
   .tsr-wrap > :global(.tr-row) {
     flex: 1;
     min-width: 0;
+  }
+  /* Leave the status word its own column, even for a long unbroken name.
+     Only the thread title can wrap. Subagent rows stay one line. */
+  .tsr-wrap :global(.tr-row.compact:not(.child) .tr-l2) {
+    block-size: auto;
+    min-block-size: 18px;
+  }
+  .tsr-wrap :global(.tr-row.compact:not(.child) .tr-title) {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
   }
   .tr-branch {
     min-width: 0;

@@ -23,6 +23,7 @@
   import { isSubagentTask } from './liveStatus';
   import { toastError } from '../../../lib/toastError';
   import { runtimeThreads, type QueuedExecutionSettings } from './runtimeThreads.svelte';
+  import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
 
   import type { ComposerFile } from './runtimeComposer';
 
@@ -34,6 +35,7 @@
     onshowtasks?: () => void;
     queued: QueuedPrompt[];
     running: boolean;
+    waiting: boolean;
     canSteer: boolean;
     closed: boolean;
     dormant: boolean;
@@ -42,7 +44,7 @@
     /** Put a queued message (and its attachments + explicit execution settings) back in the composer. */
     onedit: (text: string, attachments: ComposerFile[], targetSessionId: string, settings?: QueuedExecutionSettings) => void;
   }
-  let { sessionId, background: all, onshowtasks, queued, running, canSteer, closed, dormant, reopening, onreopen, onedit }: Props = $props();
+  let { sessionId, background: all, onshowtasks, queued, running, waiting, canSteer, closed, dormant, reopening, onreopen, onedit }: Props = $props();
   /** Commands and timers only: subagents are on the waiting line under the timeline. */
   const background = $derived(all.filter((b) => !isSubagentTask(b)));
   const bgText = $derived(backgroundStripText(background));
@@ -54,8 +56,13 @@
   // A phone (or one on its side) folds several queued messages into one line.
   const small = $derived(viewport.navDrawer);
   let showQueued = $state(false);
-  let viewingQueued = $state<QueuedPrompt | null>(null);
-  const foldQueued = $derived(small && !showQueued && queued.length > 1);
+  let viewingId = $state<string | null>(null);
+  const viewingQueued = $derived(viewingId ? queued.find((q) => q.id === viewingId) : undefined);
+  const foldable = $derived(queued.length > (small ? 1 : 3));
+  const foldQueued = $derived(foldable && !showQueued);
+  const reason = $derived(closed || dormant ? 'Revive the agent to continue.'
+    : waiting ? 'Waiting for your answer in the conversation.'
+    : running ? 'Waiting for the current turn to end.' : 'Waiting for the agent.');
 
   async function stopAll(): Promise<void> {
     const ids = stoppable.map((b) => b.stopId!);
@@ -134,6 +141,7 @@
       const restoreText = popped.text ?? q.text;
       const restoreAtts = popped.attachments;
       const restoreSettings = popped.settings ?? {};
+      const epoch = runtimeDrafts.epoch;
       let restored = false;
       const showUndoToast = (isRetry = false, reason?: string): void => {
         toasts.push(
@@ -145,12 +153,14 @@
             action: isRetry
               ? {
                   label: 'Move to draft',
-                  run: () => onedit(restoreText, restoreAtts, targetSessionId, restoreSettings),
+                  run: () => {
+                    if (runtimeDrafts.epoch === epoch) onedit(restoreText, restoreAtts, targetSessionId, restoreSettings);
+                  },
                 }
               : {
                   label: 'Undo',
                   run: () => {
-                    if (restored) return;
+                    if (restored || runtimeDrafts.epoch !== epoch) return;
                     restored = true;
                     // Re-enqueue only the removed prompt atomically; if re-enqueue fails,
                     // keep the message and attachments recoverable via Move to draft.
@@ -201,41 +211,40 @@
     {/if}
   </div>
 {/if}
-{#if foldQueued}
-  <button type="button" class="qb qb-fold" aria-expanded="false" data-testid="runtime-queued-fold" onclick={() => (showQueued = true)}>
-    <span class="ellipsis">{queued.length} queued messages{queued.some((q) => q.error) ? ' · one couldn’t send' : ''}</span>
-    <Icon name="chevronDown" size={12} />
+{#if foldable}
+  <button type="button" class="qb qb-fold" aria-expanded={showQueued} data-testid="runtime-queued-fold" onclick={() => (showQueued = !showQueued)}>
+    <span class="ellipsis">{queued.length} queued messages · {queued.some((q) => q.error) ? 'Delivery failed' : reason}</span>
+    <Icon name={showQueued ? 'chevronUp' : 'chevronDown'} size={12} />
   </button>
 {/if}
-{#each foldQueued ? [] : queued as q, i (q.id)}
-  {@const busy = busyIds.has(q.id)}
-  {@const v = queuedRow(q, { running, canSteer })}
-  {@const truncated = q.text.length > 100 || q.text.includes('\n')}
-  <div class="qb" class:qb-failed={v.error} data-testid="runtime-queued" data-failed={v.error ? 'true' : undefined}>
-    {#if queued.length > 1}<span class="qb-idx">#{i + 1}</span>{/if}
-    <span class="qb-text">
-      {#if truncated}
-        <button type="button" class="qb-preview ellipsis" disabled={busy} dir="auto" title="View full queued message" onclick={() => (viewingQueued = q)}>
-          {queuedLabel(q.text)}{q.attachments ? ` (+${q.attachments})` : ''}
+{#if !foldQueued && queued.length}
+  <div class="qb-list">
+    {#each queued as q, i (q.id)}
+      {@const busy = busyIds.has(q.id)}
+      {@const v = queuedRow(q, { running, canSteer })}
+      <div class="qb" class:qb-failed={v.error} data-testid="runtime-queued" data-failed={v.error ? 'true' : undefined}>
+        {#if queued.length > 1}<span class="qb-idx">#{i + 1}</span>{/if}
+        <span class="qb-text">
+          <button type="button" class="qb-preview ellipsis" disabled={busy} title={v.error ?? reason} onclick={() => (viewingId = q.id)}>
+            <bdi>{queuedLabel(q.text)}</bdi>{q.attachments ? ` (+${q.attachments})` : ''}
+          </button>
+          {#if v.error}<span class="qb-error" dir="auto" use:announceShown={{ text: v.error, assertive: true }} data-testid="runtime-queued-error">{v.error}</span>{/if}
+        </span>
+        <!-- Send now steers into the running turn; it never stops it (Stop does that). -->
+        {#if v.actions.includes('steer')}
+          <button type="button" class="btn small qb-act" disabled={busy} title="Send it into the running turn — the agent reads it at its next step" onclick={() => void deliver(q, 'steer')}>Send now</button>
+        {/if}
+        {#if v.actions.includes('retry')}
+          <button type="button" class="btn small qb-act" disabled={busy} title="Put it back in line — it is sent after the messages ahead of it" data-testid="runtime-queued-retry" onclick={() => void deliver(q, 'queue')}>Send again</button>
+        {/if}
+        <button type="button" class="btn small qb-act" disabled={busy} onclick={() => void edit(q)}>Edit</button>
+        <button type="button" class="icon-btn qb-act" disabled={busy} aria-label="Remove queued message" title="Remove" onclick={() => void remove(q)}>
+          <Icon name="x" size={12} />
         </button>
-      {:else}
-        <span class="ellipsis" dir="auto" title={q.text.slice(0, 500)}>{queuedLabel(q.text)}{q.attachments ? ` (+${q.attachments})` : ''}</span>
-      {/if}
-      {#if v.error}<span class="qb-error" dir="auto" use:announceShown={{ text: v.error, assertive: true }} data-testid="runtime-queued-error">{v.error}</span>{/if}
-    </span>
-    <!-- Send now steers into the running turn; it never stops it (Stop does that). -->
-    {#if v.actions.includes('steer')}
-      <button type="button" class="btn small qb-act" disabled={busy} title="Send it into the running turn — the agent reads it at its next step" onclick={() => void deliver(q, 'steer')}>Send now</button>
-    {/if}
-    {#if v.actions.includes('retry')}
-      <button type="button" class="btn small qb-act" disabled={busy} title="Put it back in line — it is sent after the messages ahead of it" data-testid="runtime-queued-retry" onclick={() => void deliver(q, 'queue')}>Send again</button>
-    {/if}
-    <button type="button" class="btn small qb-act" disabled={busy} onclick={() => void edit(q)}>Edit</button>
-    <button type="button" class="icon-btn qb-act" disabled={busy} aria-label="Remove queued message" title="Remove" onclick={() => void remove(q)}>
-      <Icon name="x" size={12} />
-    </button>
+      </div>
+    {/each}
   </div>
-{/each}
+{/if}
 {#if closed || dormant}
   <div class="qb" data-testid="runtime-closed">
     <span class="ellipsis">{closed ? 'Closed — in History. Revive to continue this conversation.' : 'Agent stopped.'}</span>
@@ -245,19 +254,25 @@
 
 {#if viewingQueued}
   {@const full = viewingQueued}
-  <Modal title="Queued message" width={520} onclose={() => (viewingQueued = null)}>
+  <Modal title="Queued message" width={520} onclose={() => (viewingId = null)}>
+    <p class="qb-reason">{full.error ?? reason}</p>
     <pre class="qb-full" dir="auto">{full.text}</pre>
     {#snippet footer()}
-      <button type="button" class="btn small ghost" onclick={() => void copyWithToast(full.text, 'Copied message')}>
+      <button type="button" class="btn small ghost" onclick={() => void copyWithToast(full.text, 'message')}>
         <Icon name="copy" size={12} />Copy
       </button>
-      <button type="button" class="btn small" disabled={busyIds.has(full.id)} onclick={() => { viewingQueued = null; void edit(full); }}>Edit in composer</button>
-      <button type="button" class="btn small primary" onclick={() => (viewingQueued = null)}>Close</button>
+      <button type="button" class="btn small" disabled={busyIds.has(full.id)} onclick={() => { void edit(full); viewingId = null; }}>Edit in composer</button>
+      <button type="button" class="btn small primary" onclick={() => (viewingId = null)}>Close</button>
     {/snippet}
   </Modal>
 {/if}
 
 <style>
+  .qb-list {
+    max-block-size: min(240px, 28dvh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
   .qb {
     display: flex;
     align-items: center;
@@ -325,6 +340,7 @@
     font-variant-numeric: tabular-nums;
   }
   .qb-preview {
+    inline-size: 100%;
     border: 0;
     padding: 0;
     background: transparent;
@@ -338,6 +354,7 @@
     text-decoration: underline;
   }
   .qb-full {
+    unicode-bidi: plaintext;
     margin: 0;
     max-block-size: 360px;
     overflow: auto;
@@ -346,6 +363,11 @@
     font: inherit;
     font-size: var(--fs-s);
     line-height: 1.5;
+  }
+  .qb-reason {
+    margin-block: 0 var(--sp-4);
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
   }
   .qb-error {
     color: var(--danger);
@@ -368,6 +390,7 @@
     outline-offset: -2px;
   }
   @media (pointer: coarse) {
+    .qb-preview,
     .qb-act,
     .qb-stop,
     .qb-fold {

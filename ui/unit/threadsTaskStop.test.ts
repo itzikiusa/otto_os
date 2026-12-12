@@ -158,14 +158,14 @@ test('queued attachments are released when the daemon delivers the queue, and on
   await runtimeThreads.prompt('A', { text: 'q1', images: img });
   await runtimeThreads.prompt('A', { text: 'q2', images: img });
   await runtimeThreads.prompt('B', { text: 'q3', images: img });
-  assert.equal(runtimeThreads.queuedAttachments.size, 3);
+  assert.equal(runtimeThreads.queuedDrafts.size, 3);
   // The turn ended and the daemon sent q1: only q2 is still queued on A.
   runtimeThreads.onEvent({ session_id: 'A', sequence: 5, ts: 'now', type: 'queue.updated', queued_prompts: [{ id: 'q2', text: 'q2', attachments: 1, created_at: 'x' }] });
-  assert.deepEqual([...runtimeThreads.queuedAttachments.keys()].sort(), ['q2', 'q3']);
+  assert.deepEqual([...runtimeThreads.queuedDrafts.keys()].sort(), ['q2', 'q3']);
   runtimeThreads.onEvent({ session_id: 'A', sequence: 6, ts: 'now', type: 'queue.updated', queued_prompts: [] });
-  assert.deepEqual([...runtimeThreads.queuedAttachments.keys()], ['q3'], 'another thread’s queue is untouched');
+  assert.deepEqual([...runtimeThreads.queuedDrafts.keys()], ['q3'], 'another thread’s queue is untouched');
   await runtimeThreads.remove('B');
-  assert.equal(runtimeThreads.queuedAttachments.size, 0);
+  assert.equal(runtimeThreads.queuedDrafts.size, 0);
 });
 
 test('a resync re-reads every loaded workspace and the cross-workspace list', async () => {
@@ -216,9 +216,9 @@ test('a retry keeps the queued attachments cached; steer releases them', async (
   const img = [{ name: 'shot.png', mime: 'image/png', data_base64: 'AAAA' }];
   await runtimeThreads.prompt('A', { text: 'q1', images: img });
   await runtimeThreads.deliverQueued('A', 'q1', 'queue');
-  assert.equal(runtimeThreads.queuedAttachments.has('q1'), true);
+  assert.equal(runtimeThreads.queuedDrafts.has('q1'), true);
   await runtimeThreads.deliverQueued('A', 'q1', 'steer');
-  assert.equal(runtimeThreads.queuedAttachments.has('q1'), false);
+  assert.equal(runtimeThreads.queuedDrafts.has('q1'), false);
 });
 
 test('a thread started in Plan keeps asking for a plan until the person leaves it (A4)', async () => {
@@ -319,4 +319,68 @@ test('resync refreshes cached workflow children omitted from open peers (keeps c
   assert.equal(runtimeThreads.byId['wf-closed']?.status, 'closed', 'closed child omitted from peers is refreshed by ID and kept');
   assert.equal(runtimeThreads.byId['wf-gone'], undefined, 'confirmed 404 deletion is pruned from cache');
   stop();
+});
+
+test('Edit on a second device restores the queued overrides and the original Unicode attachment name', async () => {
+  const payload = {
+    text: 'בדיקה 👩🏽‍💻', images: [{ name: 'نتيجة 🇮🇱.png', mime: 'image/png', data_base64: 'AAAA' }],
+    model: 'astra', effort: 'persistent', plan: false, access_mode: 'approval-required',
+  };
+  const { runtimeThreads } = loadSource(new URL('../src/modules/threads/runtime/runtimeThreads.svelte.ts', import.meta.url), {
+    ...harness(async () => []), '../../../lib/api/client': { api: { del: async () => ({ ok: true, ...payload }) } },
+  });
+  const popped = await runtimeThreads.unqueue('A', 'q1');
+  assert.equal(popped.text, payload.text);
+  assert.equal(popped.attachments[0].name, payload.images[0].name);
+  assert.deepEqual({ ...popped.settings }, { model: 'astra', effort: 'persistent', access_mode: 'approval-required', plan: false });
+});
+
+test('an unsuccessful steer keeps the cached payload for Edit with an older daemon', async () => {
+  const { runtimeThreads } = loadSource(
+    new URL('../src/modules/threads/runtime/runtimeThreads.svelte.ts', import.meta.url),
+    harness(async () => [], async (p) => {
+      if (p.endsWith('/prompt')) return { sequence: 1, queued_id: 'q1' };
+      throw new Error('offline');
+    }),
+  );
+  await runtimeThreads.prompt('A', {
+    text: 'queued', images: [{ name: 'sample.png', mime: 'image/png', data_base64: 'AAAA' }],
+    model: '', effort: '', plan: true,
+  });
+  await assert.rejects(runtimeThreads.deliverQueued('A', 'q1', 'steer'), /offline/);
+  const popped = await runtimeThreads.unqueue('A', 'q1');
+  assert.deepEqual({ ...popped.settings }, { model: '', effort: '', plan: true });
+  assert.equal(popped.attachments[0]?.name, 'sample.png');
+});
+
+test('a prompt and an Edit finishing after a connection change cannot populate the same thread id', async () => {
+  const identity = { epoch: 1 };
+  const { runtimeThreads } = loadSource(new URL('../src/modules/threads/runtime/runtimeThreads.svelte.ts', import.meta.url), {
+    ...harness(async () => []),
+    '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: identity },
+    '../../../lib/api/client': { api: {
+      post: async () => ({ sequence: 2, queued_id: 'q2' }),
+      del: async () => ({ ok: true, text: 'prior connection', plan: true }),
+    } },
+  });
+  const sent = runtimeThreads.prompt('A', { text: 'prior connection', effort: 'high' });
+  const edited = runtimeThreads.unqueue('A', 'q1');
+  identity.epoch++;
+  await assert.rejects(edited, /active account changed/);
+  await sent;
+  assert.equal(runtimeThreads.queuedDrafts.size, 0);
+});
+
+test('queued uploads share one budget and Edit restores evicted content from the daemon', async () => {
+  const { rememberQueuedDraft, restoreQueuedDraft } = await import('../src/modules/threads/runtime/queuedDrafts.ts');
+  const cache = new Map();
+  const image = { name: 'one.png', mime: 'image/png', data_base64: 'A'.repeat(13 * 1024 * 1024) };
+  rememberQueuedDraft(cache, 'A', 'q1', { text: 'one', images: [image], effort: '', plan: true });
+  rememberQueuedDraft(cache, 'B', 'q2', { text: 'two', images: [{ ...image, name: 'two.png' }] });
+  assert.equal(cache.get('q1').attachments.length, 0);
+  assert.equal(cache.get('q2').attachments[0].name, 'two.png');
+  const popped = restoreQueuedDraft('A', { ok: true, text: 'one', images: [image] }, cache.get('q1'));
+  assert.equal(popped.attachments[0].name, 'one.png');
+  assert.deepEqual(popped.settings, { effort: '', plan: true });
+  assert.deepEqual(restoreQueuedDraft('C', undefined, cache.get('q2')).attachments, []);
 });

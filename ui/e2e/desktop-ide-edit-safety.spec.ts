@@ -163,10 +163,14 @@ test.describe('Desktop IDE edit safety', () => {
   test('G15: the project tree is one Tab stop with arrow-key navigation', async ({ page }) => {
     await bootIde(page, `root=${encodeURIComponent(rootA)}`);
     const tree = page.getByRole('tree', { name: 'Project files' });
+    const rootRow = page.getByTestId('ide-tree-root-node').getByRole('treeitem');
+    await expect(rootRow).toBeVisible({ timeout: 20_000 });
+    await rootRow.focus();
+    if ((await rootRow.getAttribute('aria-expanded')) !== 'true') await page.keyboard.press('ArrowRight');
+    await expect(rootRow).toHaveAttribute('aria-expanded', 'true');
     await expect(tree.getByRole('treeitem', { name: /a\.ts/ })).toBeVisible({ timeout: 20_000 });
     await expect(tree.locator('[role="treeitem"][tabindex="0"]'), 'exactly one row is in the Tab order').toHaveCount(1);
     await expect(tree.locator('.tree-more[tabindex="-1"]').first()).toBeAttached();
-    const rootRow = page.getByTestId('ide-tree-root-node').getByRole('treeitem');
     await rootRow.focus();
     await page.keyboard.press('ArrowDown');
     await expect(tree.getByRole('treeitem', { name: /a\.ts/ })).toBeFocused();

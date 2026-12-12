@@ -5,24 +5,22 @@
   // footer. Anchored to its chip, preferring above it, and clamped into the
   // viewport with a capped, scrollable height (AGENTS.md floating-UI rule).
   import { onMount, tick, untrack } from 'svelte';
+  import { accountCatalog } from '../stores/providerAccounts.svelte';
   import { backCloses } from '../backCloses';
   import { placeAnchored } from '../anchorPlace';
   import { confirmer } from '../confirm.svelte';
   import {
     canonicalModelId,
-    effortsForModel,
+    pickerEfforts,
     formatEffortLabel,
     INTERACTION_MODES,
     modelsForProvider,
-    normalizeEffort,
-    supportsEffortSelection,
     supportsInteractionMode,
     supportsModelSelection,
     type EffortLevel,
     type InteractionMode,
   } from '../providerModels';
   import { harnessLabel, providerReadiness } from '../providers';
-  import { auth } from '../stores/auth.svelte';
   import { viewport } from '../stores/viewport.svelte';
   import Icon from './Icon.svelte';
   import ProviderIcon from './ProviderIcon.svelte';
@@ -31,6 +29,9 @@
     anchor: HTMLElement;
     providers: readonly string[];
     provider: string;
+    accountId?: string;
+    /** A PTY writes the model and incompatible effort reset in one patch. */
+    terminalCatalog?: ReturnType<typeof accountCatalog>;
     /** A live thread can't change harness: other providers are shown disabled. */
     lockProvider?: boolean;
     /** A live thread's own provider: the others follow it under "Continue
@@ -55,6 +56,8 @@
     anchor,
     providers,
     provider,
+    accountId,
+    terminalCatalog,
     lockProvider = false,
     home,
     model,
@@ -101,7 +104,12 @@
   let searchEl = $state<HTMLInputElement | null>(null);
   let pos = $state<{ top: number; left: number; maxH: number }>({ top: -9999, left: 0, maxH: 480 });
 
-  const meta = $derived(auth.meta);
+  // A named Codex account has an independent models_cache.json. Never
+  // show the default login's reasoning levels while its list is loading.
+  const local = accountCatalog(() => provider === 'codex' ? accountId : undefined);
+  const account = $derived(terminalCatalog ?? local);
+  const meta = $derived(account.meta);
+  const pendingCatalog = $derived(account.unavailable);
   const current = $derived(model ?? effectiveModel);
   const currentId = $derived(canonicalModelId(provider, current, meta));
   const rows = $derived.by(() => {
@@ -113,7 +121,7 @@
             return favs.flatMap((key) => {
               const i = key.indexOf(':');
               const p = key.slice(0, i);
-              if (!providers.includes(p)) return [];
+              if (!providers.includes(p) || (p === 'codex' && pendingCatalog)) return [];
               const resolved = canonicalModelId(p, key.slice(i + 1), meta);
               const m = resolved
                 ? modelsForProvider(p, meta).find((x) => x.id === resolved)
@@ -123,7 +131,7 @@
               return [{ p, m }];
             });
           })()
-        : modelsForProvider(view, meta).map((m) => ({ p: view, m }));
+        : view === 'codex' && pendingCatalog ? [] : modelsForProvider(view, meta).map((m) => ({ p: view, m }));
     return q ? list.filter(({ m }) => `${m.label} ${m.id}`.toLowerCase().includes(q)) : list;
   });
   const shown = $derived(showAll || query.trim() ? rows : rows.slice(0, PAGE));
@@ -138,19 +146,17 @@
     return out;
   });
 
+  // Show all can expose a large catalog. Index the options once instead
+  // of searching the entire list again for every rendered row.
+  const optionIndices = $derived(new Map(selectableItems.map((r, i) => [`${r.p}:${r.id}`, i])));
   $effect(() => {
     void view;
     void query;
     activeIdx = 0;
   });
-  const efforts = $derived.by((): EffortLevel[] => {
-    if (!oneffort) return [];
-    if (!effortLevels) return supportsEffortSelection(provider, meta) ? effortsForModel(provider, current, meta) : [];
-    const reported = effortLevels.map(normalizeEffort).filter((e): e is EffortLevel => e !== null);
-    // The model's own levels, bounded by what the agent takes.
-    const model = supportsEffortSelection(provider, meta) ? effortsForModel(provider, current, meta).filter((e) => reported.includes(e)) : [];
-    return model.length ? model : reported;
-  });
+  const efforts = $derived(oneffort && !pendingCatalog && (view === provider || view === '★')
+    ? pickerEfforts(provider, current, meta, effortLevels)
+    : []);
 
   function pickable(p: string): boolean {
     return providerReadiness(p).available && (!lockProvider || p === provider);
@@ -164,8 +170,8 @@
     // Drop an effort the new pick can't take BEFORE the model lands: a host
     // that acts on `onmodel` at once (Delegate to… adds its chip there)
     // must not send the previous provider's level.
-    if (effort !== null && oneffort) {
-      const nextEfforts = supportsEffortSelection(p, meta) ? effortsForModel(p, id, meta) : [];
+    if (!terminalCatalog && effort !== null && oneffort) {
+      const nextEfforts = pickerEfforts(p, id, meta, p === provider ? effortLevels : undefined);
       if (!nextEfforts.includes(effort)) {
         oneffort(null);
       }
@@ -180,15 +186,17 @@
     oneffort?.(lvl);
   }
 
-  /** A phone: a titled bottom sheet (not a popover from the top edge). */
-  const sheet = $derived(viewport.isPhone);
+  // Keep the same sheet while a keyboard opens, including on landscape
+  // tablets where the shell itself may be wide enough for desktop mode.
+  const touch = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
+  const sheet = $derived(viewport.navDrawer || touch);
   function place(): void {
     if (panelEl && !sheet) pos = placeAnchored(anchor, panelEl, { prefer: 'above', align: 'end' });
   }
 
   function closePicker(): void {
     onclose();
-    anchor.focus();
+    anchor.focus({ preventScroll: true });
   }
 
   async function expandMore(): Promise<void> {
@@ -232,14 +240,14 @@
     void tick().then(() => {
       place();
       // A phone keeps the keyboard down: the sheet opens on its list.
-      if (sheet) panelEl?.focus();
-      else searchEl?.focus();
+      if (sheet || viewport.isMobile) panelEl?.focus({ preventScroll: true });
+      else searchEl?.focus({ preventScroll: true });
     });
     const onResize = (): void => place();
     const onWinKey = (e: KeyboardEvent): void => {
       // Suspend picker keyboard handling while the nested Custom model prompt
       // (or another confirmation dialog) owns the topmost modal layer.
-      if (customPromptOpen || confirmer.open) return;
+      if (e.isComposing || customPromptOpen || confirmer.open) return;
       if (sheet && e.key === 'Tab') {
         trapSheetTab(e);
         return;
@@ -274,7 +282,7 @@
   });
 
   function onSearchKeydown(e: KeyboardEvent): void {
-    if (selectableItems.length === 0) return;
+    if (e.isComposing || selectableItems.length === 0) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       const count = selectableItems.length;
@@ -295,7 +303,7 @@
   }
 
   function onKey(e: KeyboardEvent): void {
-    if (customPromptOpen || confirmer.open) return;
+    if (e.isComposing || customPromptOpen || confirmer.open) return;
     if (sheet && e.key === 'Tab') {
       trapSheetTab(e);
       return;
@@ -334,7 +342,7 @@
     } finally {
       customPromptOpen = false;
     }
-    if (picked && picked.trim()) onmodel(picked.trim());
+    if (picked && picked.trim()) pick(view, picked.trim());
     else searchEl?.focus();
   }
 </script>
@@ -412,7 +420,8 @@
         </h3>
         {#if home && view !== home && view !== '★'}
           <p class="mp-switch" data-testid="model-picker-switch-hint">
-            Continue with another provider: pick a model and your next message continues on {harnessLabel(view)}, with this thread’s history.
+            Your next message continues on {harnessLabel(view)} with this thread’s history.
+            {#if view === 'codex' || view === 'claude'}It uses the default login.{/if}
           </p>
         {/if}
         <div class="mp-search">
@@ -440,7 +449,7 @@
             type="button"
             id={defaultSelectable ? `${uid}-opt-0` : undefined}
             role="option"
-            aria-selected={defaultSelectable && activeIdx === 0}
+            aria-selected={view === provider && model === null}
             class="mp-row"
             class:cur={view === provider && model === null}
             class:kbd-active={defaultSelectable && activeIdx === 0}
@@ -456,14 +465,14 @@
           {@const key = `${r.p}:${r.m.id}`}
           {@const isCur = r.p === provider && model !== null && currentId === r.m.id}
           {@const rowSelectable = pickable(r.p)}
-          {@const rowIdx = rowSelectable ? selectableItems.findIndex((s) => s.p === r.p && s.id === r.m.id) : -1}
+          {@const rowIdx = rowSelectable ? (optionIndices.get(key) ?? -1) : -1}
           {@const favTitle = favs.includes(key) ? `Remove ${r.m.label} from favorites` : `Add ${r.m.label} to favorites`}
           <div class="mp-rowwrap">
             <button
               type="button"
               id={rowIdx >= 0 ? `${uid}-opt-${rowIdx}` : undefined}
               role="option"
-              aria-selected={rowIdx >= 0 && activeIdx === rowIdx}
+              aria-selected={isCur}
               class="mp-row"
               class:cur={isCur}
               class:kbd-active={rowIdx >= 0 && activeIdx === rowIdx}
@@ -490,7 +499,14 @@
             </button>
           </div>
         {:else}
-          <p class="mp-empty">{view === '★' ? 'Star a model to keep it here.' : 'No models match.'}</p>
+          {#if view === 'codex' && pendingCatalog}
+            <p class="mp-empty">
+              {account.failed ? 'Couldn’t load models for this account.' : account.rows ? 'This account has no cached models yet.' : 'Loading account models…'}
+              {#if account.failed || account.rows}<button type="button" class="btn small ghost" onclick={account.retry}>Retry</button>{/if}
+            </p>
+          {:else}
+            <p class="mp-empty">{view === '★' ? 'Star a model to keep it here.' : 'No models match.'}</p>
+          {/if}
         {/each}
         </div>
         {#if !showAll && !query.trim() && rows.length > PAGE}
@@ -587,8 +603,8 @@
   .mp-prov-name { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mp-sep { inline-size: 20px; margin: 4px auto; border: 0; border-block-start: 1px solid var(--border); }
   .mp-switch { margin: 0; padding: 0 8px 4px; font-size: var(--fs-s); color: var(--text-dim); }
-  .mp-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-  .mp-cols { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+  .mp-main { flex: 1; min-inline-size: 0; min-block-size: 0; display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; }
+  .mp-cols { flex: 1 1 auto; min-block-size: 80px; display: flex; overflow: hidden; }
   .mp-models { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding: 6px; overflow-y: auto; }
   .mp-effort { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-block-start: 1px solid var(--border); flex-shrink: 0; min-width: 0; }
   .mp-effort-row { flex-wrap: wrap; min-width: 0; }
@@ -599,13 +615,46 @@
   .mp-rowwrap { display: flex; align-items: center; min-width: 0; }
   .mp-rowwrap > .mp-row { flex: 1; }
   .mp-row { flex: none; min-width: 0; display: flex; align-items: center; gap: 6px; block-size: 30px; padding-inline: 6px 8px; border: 0; border-radius: var(--radius-m); background: transparent; color: var(--text); font: inherit; text-align: start; cursor: pointer; }
-  .mp-row:hover:not(:disabled), .mp-row.kbd-active:not(:disabled) { background: var(--hover); }
-  .mp-row.kbd-active:not(:disabled) { outline: 1px solid var(--accent-line); outline-offset: -1px; }
+  .mp-row:hover:not(:disabled), .mp-models:focus-within .mp-row.kbd-active:not(:disabled) { background: var(--hover); }
+  .mp-models:focus-within .mp-row.kbd-active:not(:disabled) { outline: 1px solid var(--accent-line); outline-offset: -1px; }
   .mp-row.cur { font-weight: 500; }
   .mp-row:disabled { opacity: var(--disabled-opacity); cursor: default; }
   .mp-check { inline-size: 14px; display: inline-flex; color: var(--accent-text); flex-shrink: 0; }
   .mp-name { flex: 1; min-width: 0; }
-  .mp-panel.sheet { inset-inline: 0; inset-block-end: 0; inline-size: 100%; max-block-size: 85dvh; flex-direction: column; border-end-start-radius: 0; border-end-end-radius: 0; padding-block-end: var(--safe-bottom); }
+  /* The keyboard and browser bars shrink the visual viewport but need
+     not resize the layout viewport. Follow the app's measured visible area.
+     Keep a scrollable fallback when the keyboard leaves very little room. */
+  .mp-panel.sheet {
+    inset-inline: 0;
+    inset-block-end: max(0px, calc(100% - var(--app-h, 100dvh) - var(--app-top, 0px)));
+    inline-size: min(100%, 720px);
+    margin-inline: auto;
+    max-block-size: min(640px, calc(var(--app-h, 100dvh) - 8px - var(--safe-top)));
+    flex-direction: column;
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+    padding-block-end: max(8px, var(--safe-bottom));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .mp-panel.sheet .mp-main { flex: 1 1 auto; min-block-size: 100px; }
+  .mp-panel.sheet .mp-provname { display: none; }
+  .mp-panel.sheet .mp-sheet-head { flex: none; }
+  .mp-panel.sheet .mp-effort, .mp-panel.sheet .mp-foot {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .mp-panel.sheet .segmented { flex-wrap: wrap; }
+  .mp-panel.sheet .mp-effort-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); }
+  .mp-panel.sheet .mp-effort-row button { min-block-size: var(--hit-min); padding-inline: 4px; }
+  .mp-panel.sheet .mp-effort-row button.active { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+  :global(html[data-kb-short]) .mp-panel.sheet .mp-sheet-head { padding-block: 0; }
+  :global(html[data-kb-short]) .mp-panel.sheet .mp-prov { block-size: var(--hit-min); }
+  .mp-panel.sheet .mp-search input, .mp-panel.sheet .mp-row, .mp-panel.sheet .mp-fav {
+    min-block-size: var(--hit-min);
+  }
+  .mp-panel.sheet .mp-fav { min-inline-size: var(--hit-min); }
   .mp-sheet-head { display: flex; align-items: center; justify-content: space-between; padding-block: 6px; padding-inline: 14px 6px; border-block-end: 1px solid var(--border); }
   .mp-sheet-title { margin: 0; font-size: var(--fs-l); font-weight: 600; }
   .mp-sheet-close { inline-size: calc(var(--hit-min) + 8px); block-size: calc(var(--hit-min) + 8px); }

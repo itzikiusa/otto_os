@@ -33,6 +33,7 @@
 </script>
 
 <script lang="ts">
+  import { conversationWindow } from './conversationWindow.svelte';
   import { toastError } from '../../../lib/toastError';
   // The agent session as a Claude/Codex-app-style conversation, rebuilt from
   // the provider's transcript on disk (docs/design/conversation-view.md §5.2).
@@ -58,6 +59,7 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { transcript, type TranscriptSource } from '../../../lib/stores/transcript.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
+  import { plural } from '../../../lib/plural';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { activity } from '../../../lib/stores/activity.svelte';
   import { toasts } from '../../../lib/toast.svelte';
@@ -70,7 +72,7 @@
   import { router } from '../../../lib/router.svelte';
   import { events } from '../../../lib/events.svelte';
   import { sessionState } from '../../../lib/status';
-  import { groupTurns, stableGroupTurns, activeQueued, changedDiff, changedFiles, countUnread, dayKey, fmtCost, fmtDay, fmtDuration, fmtTokens, pendingTool, providerName } from './format';
+  import { groupTurns, activeQueued, changedDiff, changedFiles, dayKey, fmtCost, fmtDay, fmtDuration, fmtTokens, pendingTool, providerName } from './format';
   import { registerFindProvider } from '../../../lib/findProviders';
   import { appModifier, isMacPlatform, keyContext } from '../../../lib/keys';
   import type { SessionStatus, TranscriptProvider, Turn } from '../../../lib/api/types';
@@ -84,10 +86,8 @@
   } from './conversationMenu';
   import { copyLoadedTranscriptMarkdown, downloadLoadedTranscriptMarkdown } from './exportMarkdown';
   import {
-    captureFirstTurnAnchor,
     findAdjacentUserTurn,
     flashUserTurnBubble,
-    restoreFirstTurnAnchor,
   } from './conversationScrollHelpers';
 
   let {
@@ -129,6 +129,7 @@
   let lastQueuedTurns: Turn[] | null = null;
   $effect(() => {
     ctx.conv = conv;
+    ctx.workspaceId = workspaceId;
     ctx.sessionId = sessionId ?? null;
     ctx.readonly = readonly || !sessionId;
     ctx.provider =
@@ -163,92 +164,19 @@
   });
 
   const t = $derived(conv.transcript);
-  // Mounted window: sized to the viewport height (bounded 24–80 turns) so long
-  // variable-height chats never mount 300+ Markdown trees into the DOM at once.
-  let listH = $state(0);
-  const mountedLimit = $derived(Math.max(24, Math.min(80, Math.ceil(((listH || 720) / 48) * 3))));
-  const stepSize = $derived(Math.max(12, Math.floor(mountedLimit / 2)));
-  const FIRST_MOUNT = 12;
-  let mountAll = $state(false);
-  let mountedFor = '';
-  let mountRaf = 0;
-  // Depend on "a transcript is here" and the conversation — NOT the
-  // transcript object: a live delta replaces it every append, and re-running
-  // (with a cleanup that cancelled the pending widen) left a working agent's
-  // chat stuck at the newest FIRST_MOUNT turns.
-  const hasTranscript = $derived(!!conv.transcript);
-  $effect(() => {
-    const key = conv.key;
-    if (!hasTranscript || mountedFor === key) return;
-    mountedFor = key;
-    mountAll = false;
-    cancelAnimationFrame(mountRaf); // a previous conversation's pending widen
-    mountRaf = requestAnimationFrame(() => {
-      mountRaf = requestAnimationFrame(() => {
-        mountRaf = 0;
-        const pinned = untrack(() => atBottom);
-        mountAll = true;
-        // The older turns land ABOVE the viewport (WebKit has no scroll
-        // anchoring, and re-lays them over the next frames with scroll events
-        // of its own): stay at the bottom until the reader scrolls.
-        if (pinned) {
-          settleUntil = performance.now() + SETTLE_MS;
-          void tick().then(scrollToBottom);
-        }
-      });
-    });
+  let listEl = $state<HTMLDivElement | null>(null);
+  let colEl = $state<HTMLDivElement | null>(null);
+  const reading = conversationWindow({
+    get conv() { return conv; },
+    get scope() { return [workspaceId, surface]; },
+    get listEl() { return listEl; },
+    get colEl() { return colEl; },
   });
-  $effect(() => () => cancelAnimationFrame(mountRaf));
-  let followTail = $state(true);
-  let manualStart = $state(0);
-  const winStart = $derived(
-    followTail
-      ? Math.max(0, conv.turns.length - (mountAll ? mountedLimit : FIRST_MOUNT))
-      : Math.min(manualStart, Math.max(0, conv.turns.length - mountedLimit)),
-  );
-  const winEnd = $derived(Math.min(conv.turns.length, winStart + mountedLimit));
-  const hasLater = $derived(winEnd < conv.turns.length);
-  // Stable items: unchanged responses keep their object across live deltas; clear on session switch.
-  const itemCache = new Map<string, RenderItem>();
-  let itemCacheSession = '';
-  $effect(() => {
-    if (sessionId !== itemCacheSession) {
-      itemCacheSession = sessionId;
-      itemCache.clear();
-    }
-  });
-  const items = $derived(stableGroupTurns(conv.turns.slice(winStart, winEnd), itemCache));
-  // The store drops the oldest turns of a very long live chat (TURN_CAP); keep
-  // a pinned window on the same turns when the head shifts under it.
-  let droppedSeen = { key: '', n: 0 };
-  $effect(() => {
-    const key = conv.key;
-    const n = conv.headDropped;
-    const prev = untrack(() => droppedSeen);
-    droppedSeen = { key, n };
-    if (prev.key !== key || n <= prev.n) return;
-    if (!untrack(() => followTail)) manualStart = Math.max(0, untrack(() => manualStart) - (n - prev.n));
-  });
-  async function loadLater(): Promise<void> {
-    if (steppingWindow || !hasLater) return;
-    steppingWindow = true;
-    const el = listEl, next = manualStart + stepSize, toTail = next + mountedLimit >= conv.turns.length;
-    const nextStart = toTail ? Math.max(0, conv.turns.length - mountedLimit) : next;
-    let anchorEl: HTMLElement | null = null, anchorOffset = 0;
-    if (el) {
-      const keepIds = new Set(conv.turns.slice(nextStart, winEnd).map((t) => t.id)), top = el.getBoundingClientRect().top;
-      for (const n of el.querySelectorAll<HTMLElement>('.turn[data-turn-id]')) {
-        if (!n.dataset.turnId || !keepIds.has(n.dataset.turnId)) continue;
-        anchorEl = n; anchorOffset = n.getBoundingClientRect().top - top;
-        if (n.getBoundingClientRect().bottom >= top) break;
-      }
-    }
-    try {
-      if (toTail) { conv.followLive(); followTail = true; } else manualStart = next;
-      await tick();
-      if (el?.isConnected && anchorEl?.isConnected) { const d = anchorEl.getBoundingClientRect().top - el.getBoundingClientRect().top - anchorOffset; if (Math.abs(d) >= 0.5) el.scrollTop += d; }
-    } finally { steppingWindow = false; }
-  }
+  ctx.detail = reading.detail;
+  ctx.setDetail = reading.setDetail;
+  const { loadLater, loadEarlier, scrollToBottomAll, bindScrollTouch } = reading;
+  const items = $derived(reading.items);
+  const hasLater = $derived(reading.hasLater);
   const status = $derived<SessionStatus>(sessionId ? (ws.statusMap[sessionId] ?? ws.getSession(sessionId)?.status ?? 'idle') : 'exited');
   const live = $derived(!!sessionId && (status === 'working' || status === 'running'));
   const canCompose = $derived(!!sessionId && !readonly && ws.myRole !== 'viewer');
@@ -467,16 +395,6 @@
     return '';
   });
   const draft = $derived(working ? conv.liveDraft : '');
-  // Follow the tail only when the draft gains LINES — a same-height text change
-  // must not scroll (it reads as a jump), and neither must it shrink away.
-  let draftLines = 0;
-  $effect(() => {
-    const n = draft ? draft.split('\n').length : 0;
-    const grew = n > draftLines;
-    draftLines = n;
-    if (grew && untrack(() => atBottom)) void tick().then(scrollToBottom);
-  });
-
   // ---- search within the loaded conversation ---------------------------------
   let searchOpen = $state(false);
   let query = $state('');
@@ -518,14 +436,11 @@
     const id = hits[hitIdx];
     ctx.revealId = id;
     const at = conv.turns.findIndex((turn) => turn.id === id);
-    if (at >= 0 && (at < winStart || at >= winEnd)) {
-      followTail = false;
-      manualStart = Math.max(0, at - Math.floor(mountedLimit / 2));
-    }
+    reading.reveal(at);
     void tick().then(() => {
       const el = listEl?.querySelector(`[data-turn-id="${CSS.escape(id)}"]`);
       el?.scrollIntoView({ block: 'center' });
-      atBottom = false;
+      reading.release();
     });
   }
 
@@ -539,7 +454,7 @@
       return;
     }
     flashUserTurnBubble(target);
-    atBottom = false;
+    reading.release();
   }
   // ⌘F over the whole loaded chat (lib/findProviders.ts). Only MAX_MOUNTED
   // turns are in the DOM, so a long chat's older turns were invisible to
@@ -556,7 +471,7 @@
   $effect(() =>
     registerFindProvider({
       root: () => listEl,
-      active: () => conv.turns.length > mountedLimit,
+      active: () => conv.turns.length > reading.limit,
       count: () => allGroups().length,
       text: (i) => allGroups()[i]?.turns.map(turnText).join('\n') ?? '',
       reveal: async (i) => {
@@ -564,12 +479,9 @@
         const at = head ? conv.turns.indexOf(head) : -1;
         // Its work may be folded: open that response's fold so the hit shows.
         ctx.revealId = allGroups()[i]?.id ?? null;
-        if (at >= 0 && (at < winStart || at >= winEnd)) {
-          followTail = false;
-          manualStart = Math.max(0, at - Math.floor(mountedLimit / 2));
-        }
+        reading.reveal(at);
         await tick();
-        atBottom = false;
+        reading.release();
       },
       rowElement: (i) => {
         const id = allGroups()[i]?.id;
@@ -635,143 +547,6 @@
     }
   }
   const currentHit = $derived(hits[hitIdx] ?? null);
-
-  // ---- scroll: follow the tail unless the reader scrolled up ------------------
-  let listEl = $state<HTMLDivElement | null>(null);
-  let colEl = $state<HTMLDivElement | null>(null);
-  let atBottom = $state(true);
-  /** Scrolled up by more than a screen — the pill offers the way back even
-   *  with nothing new. */
-  let farUp = $state(false);
-  let unseen = $state(0);
-  // Unread = render items that arrived after the last one seen at the bottom.
-  let lastSeenId = $state<string | null>(null);
-  $effect(() => {
-    if (atBottom && !hasLater) lastSeenId = items[items.length - 1]?.id ?? null;
-  });
-  const unread = $derived(atBottom ? 0 : countUnread(items.map((i) => i.id), lastSeenId));
-  const showPill = $derived(hasLater || (!atBottom && (unread > 0 || unseen > 0 || farUp)));
-  const pillText = $derived(
-    hasLater ? 'Jump to latest' : unread > 0 ? `${unread} new ${unread === 1 ? 'message' : 'messages'}` : unseen > 0 ? 'New activity' : 'Jump to latest',
-  );
-  // After the first-mount widen: layout-made scroll events must not unpin a
-  // reader who never touched the list.
-  const SETTLE_MS = 1000;
-  let settleUntil = 0;
-  let touchedAt = 0;
-  const touched = (): void => {
-    touchedAt = performance.now();
-  };
-  let scrollRaf = 0;
-  let bottomRaf = 0;
-  $effect(() => () => {
-    cancelAnimationFrame(scrollRaf);
-    cancelAnimationFrame(bottomRaf);
-  });
-  function handleScroll(): void {
-    const el = listEl;
-    if (!el) return;
-    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const now = performance.now();
-    if (gap >= 48 && now < settleUntil && touchedAt < settleUntil - SETTLE_MS) {
-      scrollToBottom();
-      return;
-    }
-    atBottom = gap < 48;
-    farUp = gap > el.clientHeight;
-    if (atBottom) {
-      unseen = 0;
-      if (!hasLater) conv.followLive();
-    }
-    if (mountAll && !atBottom && el.scrollTop < 220) {
-      if (winStart > 0) void stepEarlierWindow();
-      else if (t?.has_earlier && !conv.loadingEarlier) void loadEarlier();
-    } else if (mountAll && hasLater && gap < 220) {
-      void loadLater();
-    }
-  }
-  function onScroll(): void {
-    if (scrollRaf) return;
-    scrollRaf = requestAnimationFrame(() => {
-      scrollRaf = 0;
-      handleScroll();
-    });
-  }
-  function scrollToBottom(): void {
-    atBottom = true;
-    unseen = 0;
-    if (bottomRaf) return;
-    bottomRaf = requestAnimationFrame(() => {
-      bottomRaf = 0;
-      const el = listEl;
-      if (el) el.scrollTop = el.scrollHeight;
-    });
-  }
-  // First paint of a conversation → bottom.
-  let paintedFor = '';
-  $effect(() => {
-    if (conv.loading || !t || paintedFor === conv.key) return;
-    paintedFor = conv.key;
-    void tick().then(scrollToBottom);
-  });
-  // Live appends: follow when at the bottom, else count them for the pill.
-  // (`unseen += 1` would READ `unseen` inside the effect and re-trigger it —
-  // an effect loop the app answers with a reload, exactly when you had
-  // scrolled up to read while the agent streamed.)
-  $effect(() => {
-    void conv.tailTick;
-    if (untrack(() => atBottom)) void tick().then(scrollToBottom);
-    else unseen = untrack(() => unseen) + 1;
-  });
-  // Stay pinned while the tail grows for any other reason (a highlighted code
-  // block, an image loading, the live line appearing) — unless the reader just
-  // clicked something (expanding a step at the bottom must not yank the view).
-  let lastPointer = 0;
-  $effect(() => {
-    const col = colEl;
-    if (!col || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
-      if (untrack(() => atBottom) && performance.now() - lastPointer > 600) scrollToBottom();
-    });
-    ro.observe(col);
-    return () => ro.disconnect();
-  });
-  let steppingWindow = false;
-  async function stepEarlierWindow(): Promise<void> {
-    if (steppingWindow || winStart <= 0) return;
-    steppingWindow = true;
-    const el = listEl;
-    const beforeH = el?.scrollHeight ?? 0;
-    const beforeTop = el?.scrollTop ?? 0;
-    const anchor = captureFirstTurnAnchor(el);
-    try {
-      followTail = false;
-      manualStart = Math.max(0, winStart - stepSize);
-      await tick();
-      restoreFirstTurnAnchor(el, anchor, beforeH, beforeTop);
-    } finally {
-      steppingWindow = false;
-    }
-  }
-  async function loadEarlier(): Promise<void> {
-    const el = listEl;
-    const beforeH = el?.scrollHeight ?? 0;
-    const beforeTop = el?.scrollTop ?? 0;
-    const anchor = captureFirstTurnAnchor(el);
-    const key = conv.key;
-    await conv.loadEarlier();
-    if (conv.key !== key) return; // another conversation opened meanwhile
-    // Pin the window to the oldest loaded turns so the new page is what shows.
-    followTail = false;
-    manualStart = 0;
-    await tick();
-    restoreFirstTurnAnchor(el, anchor, beforeH, beforeTop);
-  }
-  function scrollToBottomAll(): void {
-    conv.followLive();
-    followTail = true;
-    void tick().then(scrollToBottom);
-  }
 
   async function resume(): Promise<void> {
     if (!sessionId) return;
@@ -850,7 +625,7 @@
   const statsText = $derived.by(() => {
     if (!t || t.unavailable_reason) return '';
     const st = t.stats;
-    const parts = [`${st.turns} turns`, `${st.tool_calls} tools`];
+    const parts = [plural(st.turns, 'turn'), plural(st.tool_calls, 'tool')];
     if (st.cost_usd != null) parts.push(fmtCost(st.cost_usd));
     if (st.input_tokens != null || st.output_tokens != null) parts.push(`${fmtTokens(st.input_tokens)}↑ ${fmtTokens(st.output_tokens)}↓`);
     if (st.duration_ms != null) parts.push(fmtDuration(st.duration_ms));
@@ -859,16 +634,6 @@
   function bindConvKeys(node: HTMLElement): { destroy(): void } {
     node.addEventListener('keydown', onConvKey);
     return { destroy: () => node.removeEventListener('keydown', onConvKey) };
-  }
-  function bindScrollTouch(node: HTMLElement): { destroy(): void } {
-    node.tabIndex = 0;
-    const onDown = () => { lastPointer = performance.now(); touched(); };
-    node.addEventListener('scroll', onScroll, { passive: true });
-    node.addEventListener('pointerdown', onDown);
-    node.addEventListener('wheel', touched, { passive: true });
-    node.addEventListener('touchstart', touched, { passive: true });
-    node.addEventListener('keydown', touched);
-    return { destroy: () => { node.removeEventListener('scroll', onScroll); node.removeEventListener('pointerdown', onDown); node.removeEventListener('wheel', touched); node.removeEventListener('touchstart', touched); node.removeEventListener('keydown', touched); } };
   }
 </script>
 
@@ -908,8 +673,8 @@
   <div class="conv-frame">
   <!-- The wheel/touch/key listeners only record that the reader scrolled (so
        the first-mount settle stops re-pinning); they never act on the input. -->
-  <div class="conv-list" bind:this={listEl} bind:clientHeight={listH} use:bindScrollTouch role="region" aria-label="Conversation with {agentName}">
-    <div class="conv-col" bind:this={colEl}>
+  <div class="conv-list" bind:this={listEl} use:bindScrollTouch role="region" aria-label="Conversation with {agentName}">
+    <div class="conv-col" class:chat-history={hasLater} bind:this={colEl}>
     {#if conv.error && !t && !displayItems.length}
       <LoadState what="the conversation" error={conv.error} empty onretry={() => void conv.load()} />
     {:else if conv.loading && !t && !displayItems.length}
@@ -948,7 +713,7 @@
     {:else if t && !displayItems.length && !working && !draft}
       <EmptyState icon="comment" title="No messages yet" body={canCompose ? `Send ${agentName} a message below — the conversation shows up here as it works.` : 'Nothing was recorded in this conversation.'} />
     {:else if t || displayItems.length > 0 || working}
-      {#if t?.has_earlier && winStart === 0}
+      {#if t?.has_earlier && reading.start === 0}
         <div class="earlier">
           <button class="btn small ghost" disabled={conv.loadingEarlier} onclick={() => void loadEarlier()}>
             {conv.loadingEarlier ? 'Loading earlier messages…' : 'Load earlier messages'}
@@ -980,8 +745,8 @@
       {/if}
       {#if hasLater}
         <div class="earlier">
-          <button class="btn small ghost" onclick={loadLater} data-later={conv.turns.length - winEnd}>
-            Load later ({conv.turns.length - winEnd} more)
+          <button class="btn small ghost" onclick={loadLater} data-later={conv.turns.length - reading.end}>
+            Load later ({conv.turns.length - reading.end} more)
           </button>
         </div>
       {/if}
@@ -1002,9 +767,9 @@
     </div>
   </div>
 
-  {#if showPill}
-    <button class="jump-pill new-pill" onclick={scrollToBottomAll} data-unread={unread} title="Jump to the latest message (⌘↓)">
-      <Icon name="arrowDown" size={12} /> {pillText}
+  {#if reading.showPill}
+    <button class="jump-pill new-pill" onmousedown={(e) => e.preventDefault()} onclick={scrollToBottomAll} data-unread={reading.unread} title="Jump to the latest message (⌘↓)">
+      <Icon name="arrowDown" size={12} /> {reading.pillText}
     </button>
   {/if}
   </div>
@@ -1100,6 +865,11 @@
     min-height: 0;
     display: flex;
     position: relative;
+  }
+  /* A phone in landscape can have less than 200px above the keyboard.
+     Keep the active search, approval and model controls available. */
+  :global(html[data-kb-short]) .conv > :global(.conv-head:not(:has(.search))) {
+    display: none;
   }
   .conv-chat {
     flex: 1;

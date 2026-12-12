@@ -28,8 +28,8 @@ use otto_core::auth::AuthContext;
 use otto_core::domain::User;
 use otto_core::Error;
 use otto_mcp::auto_approve::{
-    self as aa, default_name, validate_args_match, validate_target, AutoApproveCall, SCOPE_GLOBAL,
-    SCOPE_SESSION, SCOPE_WORKSPACE, TARGET_CATEGORY, TARGET_TOOL,
+    self as aa, default_name, validate_args_match, validate_target, SCOPE_GLOBAL, SCOPE_SESSION,
+    SCOPE_WORKSPACE, TARGET_CATEGORY, TARGET_TOOL,
 };
 use otto_state::{
     AutoApproveRulePatch, McpAutoApproveRepo, McpAutoApproveRule, NewAutoApproveRule,
@@ -41,45 +41,11 @@ use serde_json::{json, Value};
 
 use crate::auth::{CurrentAuthContext, CurrentUser};
 use crate::error::{ApiError, ApiResult};
-use crate::mcp_outward::{
-    mutating_categories, tool_category, tool_is_dangerous, tool_is_irreversible,
-};
+use crate::mcp_outward::{mutating_categories, tool_is_dangerous, tool_is_irreversible};
 use crate::state::ServerCtx;
 
 fn repo(ctx: &ServerCtx) -> McpAutoApproveRepo {
     McpAutoApproveRepo::new(ctx.pool.clone())
-}
-
-type RulesCache =
-    std::collections::HashMap<u64, (std::time::Instant, std::sync::Arc<Vec<McpAutoApproveRule>>)>;
-static RULES_CACHE: std::sync::OnceLock<std::sync::RwLock<RulesCache>> = std::sync::OnceLock::new();
-
-pub(crate) async fn cached_rules(
-    ctx: &ServerCtx,
-) -> otto_core::Result<std::sync::Arc<Vec<McpAutoApproveRule>>> {
-    let key = ctx.pool.id();
-    let cache = RULES_CACHE.get_or_init(Default::default);
-    if let Some((at, rules)) = cache.read().ok().and_then(|g| g.get(&key).cloned()) {
-        if at.elapsed() < std::time::Duration::from_secs(5) {
-            return Ok(rules);
-        }
-    }
-    let rules = std::sync::Arc::new(repo(ctx).list().await?);
-    if let Ok(mut g) = cache.write() {
-        g.insert(
-            key,
-            (std::time::Instant::now(), std::sync::Arc::clone(&rules)),
-        );
-    }
-    Ok(rules)
-}
-
-pub(crate) fn invalidate_rules_cache(ctx: &ServerCtx) {
-    if let Some(cache) = RULES_CACHE.get() {
-        if let Ok(mut g) = cache.write() {
-            g.remove(&ctx.pool.id());
-        }
-    }
 }
 
 /// Rule writes loosen the approval posture, so they need a PERSON's own Otto
@@ -96,60 +62,6 @@ pub(crate) fn require_human(auth: &AuthContext) -> Result<(), Error> {
          session's or MCP credential cannot approve its own calls"
             .into(),
     ))
-}
-
-/// The call facts for a bare tool name, minus the scope (filled per call).
-fn call_for<'a>(short: &'a str) -> AutoApproveCall<'a> {
-    AutoApproveCall {
-        tool: short,
-        category: tool_category(short),
-        irreversible: tool_is_irreversible(short),
-        workspace_id: None,
-        session_id: None,
-        args: None,
-    }
-}
-
-/// Would `rule` cover `short` in its own scope? (Scope-agnostic: the call is
-/// placed in the rule's own workspace / session.)
-fn rule_covers_tool(rule: &McpAutoApproveRule, short: &str) -> bool {
-    let mut call = call_for(short);
-    call.workspace_id = rule.workspace_id.as_deref();
-    call.session_id = rule.session_id.as_deref();
-    aa::covers(rule, &call)
-}
-
-/// The catalog's per-tool **Auto-approve** switch is exactly an enabled GLOBAL
-/// per-tool rule that actually covers its tool (an irreversible tool needs
-/// `allow_irreversible`).
-pub(crate) fn is_active_catalog_toggle(rule: &McpAutoApproveRule) -> bool {
-    rule.scope == SCOPE_GLOBAL
-        && rule.target_kind == TARGET_TOOL
-        && rule_covers_tool(rule, &rule.target)
-}
-
-/// The short reference to a rule carried by the governed envelope
-/// (`auto_approved_by`) and the status catalog.
-pub(crate) fn envelope_ref(rule: &McpAutoApproveRule) -> Value {
-    json!({
-        "id": rule.id,
-        "name": rule.name,
-        "scope": rule.scope,
-        "workspace_id": rule.workspace_id,
-        "session_id": rule.session_id,
-        "target_kind": rule.target_kind,
-        "target": rule.target,
-    })
-}
-
-/// Every enabled rule (any scope) that auto-approves `short` somewhere — the
-/// badges the MCP → Otto server catalog shows under a tool.
-pub(crate) fn rules_covering_tool(rules: &[McpAutoApproveRule], short: &str) -> Vec<Value> {
-    rules
-        .iter()
-        .filter(|r| rule_covers_tool(r, short))
-        .map(envelope_ref)
-        .collect()
 }
 
 /// The rule that auto-approves this governed call, if any. Scope facts: the
@@ -186,7 +98,7 @@ pub(crate) async fn resolve_for_call(
             None => crate::agent_refs::caller_session_ws(ctx, auth).await,
         }
     };
-    let rules = match cached_rules(ctx).await {
+    let rules = match repo(ctx).cached_list().await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(
@@ -196,7 +108,7 @@ pub(crate) async fn resolve_for_call(
             return None;
         }
     };
-    let mut call = call_for(short);
+    let mut call = aa::call_for(short);
     call.workspace_id = ws.as_deref();
     call.session_id = session;
     call.args = Some(args);
@@ -221,7 +133,7 @@ pub(crate) async fn sync_catalog_toggles(
             continue;
         }
         let stale = !enabled.contains(&rule.target);
-        let unlisted = is_active_catalog_toggle(rule) && !next.contains(&rule.target);
+        let unlisted = aa::is_active_catalog_toggle(rule) && !next.contains(&rule.target);
         if stale || unlisted {
             r.delete(&rule.id).await?;
             audit_change(ctx, user, "delete", rule).await;
@@ -270,7 +182,6 @@ pub(crate) async fn sync_catalog_toggles(
             }
         }
     }
-    invalidate_rules_cache(ctx);
     Ok(())
 }
 
@@ -399,6 +310,22 @@ fn workspace_rule_can_apply(kind: &str, target: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Rules can originate in a terminal or a structured thread. Both issue
+/// agent credentials bound to the id shown on the approval card.
+async fn session_labels(ctx: &ServerCtx, sid: &otto_core::Id) -> Result<(String, String), Error> {
+    match ctx.manager.get(sid).await {
+        Ok(s) => Ok((s.title, s.workspace_id)),
+        Err(Error::NotFound(_)) => {
+            let s = otto_state::AgentRuntimeRepo::new(ctx.pool.clone())
+                .get(sid)
+                .await?
+                .session;
+            Ok((s.title, s.workspace_id))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// A rule plus display labels (workspace name / session title) for the UI.
 async fn rule_view(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Value {
     let mut v = serde_json::to_value(rule).unwrap_or_else(|_| json!({}));
@@ -408,9 +335,9 @@ async fn rule_view(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Value {
         }
     }
     if let Some(sid) = &rule.session_id {
-        if let Ok(s) = ctx.manager.get(sid).await {
-            v["session_title"] = json!(s.title);
-            v["workspace_id_of_session"] = json!(s.workspace_id);
+        if let Ok((title, workspace_id)) = session_labels(ctx, sid).await {
+            v["session_title"] = json!(title);
+            v["workspace_id_of_session"] = json!(workspace_id);
         }
     }
     v["irreversible"] =
@@ -433,16 +360,22 @@ pub async fn list_rules(
     for r in &rules {
         views.push(rule_view(&ctx, r).await);
     }
-    let categories: Vec<Value> = mutating_categories()
-        .into_iter()
-        .map(|(category, tools)| {
-            let tools: Vec<Value> = tools
+    let categories: Vec<Value> =
+        mutating_categories()
+            .into_iter()
+            .map(|(category, tools)| {
+                let tools: Vec<Value> = tools
                 .iter()
-                .map(|t| json!({"name": format!("otto.{t}"), "irreversible": tool_is_irreversible(t)}))
+                .map(|t| json!({
+                    "name": format!("otto.{t}"),
+                    "irreversible": tool_is_irreversible(t),
+                    "workspace_eligible": !crate::mcp_outward::workspace_rules_never_apply(t),
+                    "person_only": otto_mcp::outward::call_is_person_only(t, &Value::Null),
+                }))
                 .collect();
-            json!({"category": category, "tools": tools})
-        })
-        .collect();
+                json!({"category": category, "tools": tools})
+            })
+            .collect();
     Ok(Json(json!({ "rules": views, "categories": categories })))
 }
 
@@ -503,7 +436,7 @@ pub async fn create_rule(
                     "a session rule takes no workspace_id".into(),
                 )));
             }
-            ctx.manager.get(sid).await.map_err(ApiError)?;
+            session_labels(&ctx, sid).await.map_err(ApiError)?;
         }
         other => {
             return Err(ApiError(Error::Invalid(format!(
@@ -530,7 +463,6 @@ pub async fn create_rule(
         })
         .await
         .map_err(ApiError)?;
-    invalidate_rules_cache(&ctx);
     audit_change(&ctx, &user, "create", &rule).await;
     Ok((StatusCode::CREATED, Json(rule_view(&ctx, &rule).await)))
 }
@@ -574,7 +506,6 @@ pub async fn update_rule(
         )
         .await
         .map_err(ApiError)?;
-    invalidate_rules_cache(&ctx);
     if rule != cur {
         audit_change(&ctx, &user, "update", &rule).await;
     }
@@ -591,7 +522,6 @@ pub async fn delete_rule(
     require_human(&auth).map_err(ApiError)?;
     let cur = repo(&ctx).get(&id).await.map_err(ApiError)?;
     repo(&ctx).delete(&id).await.map_err(ApiError)?;
-    invalidate_rules_cache(&ctx);
     audit_change(&ctx, &user, "delete", &cur).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -664,7 +594,10 @@ mod tests {
         ] {
             assert!(tool_is_irreversible(t), "{t}");
             assert!(tool_is_dangerous(t), "{t} must be approval-gated");
-            assert!(tool_category(t).is_some(), "{t} must be in the catalog");
+            assert!(
+                crate::mcp_outward::tool_category(t).is_some(),
+                "{t} must be in the catalog"
+            );
         }
         for t in [
             "create_pr",
@@ -677,48 +610,6 @@ mod tests {
         ] {
             assert!(!tool_is_irreversible(t), "{t}");
         }
-        assert_eq!(tool_category("create_pr"), Some("Git"));
-    }
-
-    fn rule(scope: &str, kind: &str, target: &str, allow_irreversible: bool) -> McpAutoApproveRule {
-        McpAutoApproveRule {
-            id: format!("{scope}-{target}"),
-            name: target.into(),
-            enabled: true,
-            scope: scope.into(),
-            workspace_id: (scope == SCOPE_WORKSPACE).then(|| "ws".into()),
-            session_id: (scope == SCOPE_SESSION).then(|| "s".into()),
-            target_kind: kind.into(),
-            target: target.into(),
-            allow_irreversible,
-            note: None,
-            args_match: None,
-            created_by: "u".into(),
-            created_at: "now".into(),
-            updated_at: "now".into(),
-        }
-    }
-
-    #[test]
-    fn catalog_badges_and_toggle_follow_the_guardrail() {
-        let rules = vec![
-            rule(SCOPE_GLOBAL, TARGET_CATEGORY, "Git", false),
-            rule(SCOPE_WORKSPACE, TARGET_TOOL, "create_pr", false),
-            rule(SCOPE_GLOBAL, TARGET_TOOL, "merge_pr", false), // inert without the ack
-        ];
-        assert_eq!(rules_covering_tool(&rules, "create_pr").len(), 2);
-        // The Git category does not reach merge_pr; the un-acked per-tool rule neither.
-        assert!(rules_covering_tool(&rules, "merge_pr").is_empty());
-        assert!(!is_active_catalog_toggle(&rules[2]));
-        assert!(is_active_catalog_toggle(&rule(
-            SCOPE_GLOBAL,
-            TARGET_TOOL,
-            "merge_pr",
-            true
-        )));
-        assert!(
-            !is_active_catalog_toggle(&rules[1]),
-            "a workspace rule is not the global switch"
-        );
+        assert_eq!(crate::mcp_outward::tool_category("create_pr"), Some("Git"));
     }
 }

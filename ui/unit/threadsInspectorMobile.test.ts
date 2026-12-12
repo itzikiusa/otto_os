@@ -4,6 +4,7 @@ import { loadSource } from './sourceHarness.ts';
 
 function store() {
   return loadSource(new URL('../src/modules/threads/threadsStore.svelte.ts', import.meta.url), {
+    '../../lib/win': { winKey: (key: string) => key },
     '../../lib/api/client': { api: {} }, '../../lib/live': { onLive: () => () => {} },
     '../../lib/plural': { plural: () => '' }, '../../lib/router.svelte': { router: {} },
     '../../lib/stores/openfile.svelte': { openFile: {} }, '../../lib/stores/workspace.svelte': { ws: {} },
@@ -29,6 +30,18 @@ test('compact inspector starts closed while preserving the desktop preference', 
   assert.equal(threads.inspectorVisible, true);
 });
 
+test('an active document stays open through rotation and a closed one stays closed', () => {
+  const threads = store();
+  threads.openFileTab('work', '/a.ts');
+  threads.setInspectorCompact(true, true);
+  assert.equal(threads.inspectorVisible, true);
+  threads.setInspectorCompact(false, true);
+  assert.equal(threads.inspectorVisible, true);
+  threads.setInspectorOpen(false);
+  threads.setInspectorCompact(true, true);
+  assert.equal(threads.inspectorVisible, false);
+});
+
 test('file links and side-chat requests open the mobile overlay without persisting it', () => {
   const threads = store();
   threads.setInspectorCompact(true);
@@ -43,4 +56,68 @@ test('file links and side-chat requests open the mobile overlay without persisti
   assert.equal(threads.sideAsk.mainId, 'A');
   threads.setInspectorCompact(false);
   assert.equal(threads.inspectorVisible, false);
+});
+
+test('a thread link has one owner, carries its location and never opens a second panel', () => {
+  const shells: string[] = [];
+  const { openFile } = loadSource(new URL('../src/lib/stores/openfile.svelte.ts', import.meta.url), {
+    './ui.svelte': { ui: { openRight: (tab: string) => shells.push(tab) } },
+  });
+  const threads = store();
+  const release = openFile.claim((req: unknown) => threads.consumeOpenFileRequest('work', req));
+  openFile.open('/tmp/out.html', 7, 4);
+  assert.deepEqual(shells, []);
+  assert.equal(openFile.request, null);
+  const file = threads.fileState('work').tabs[0];
+  assert.equal(file.path, '/tmp/out.html');
+  assert.equal(file.line, 7);
+  assert.equal(file.col, 4);
+  openFile.openDir('/tmp/docs');
+  assert.equal(threads.browseRequest.path, '/tmp/docs');
+  assert.deepEqual(shells, []);
+  release();
+  openFile.open('/tmp/next');
+  assert.deepEqual(shells, ['files']);
+  assert.equal(openFile.request.path, '/tmp/next');
+  const first = openFile.request.n;
+  assert.equal(openFile.take().n, first);
+  assert.equal(openFile.take(), null, 'a remounted tree does not replay the previous link');
+  openFile.openDir('/var');
+  assert.ok(openFile.request.n > first);
+  assert.equal(openFile.request.dir, true);
+});
+
+test('a preview never replaces a linked file or leaks to a different thread, project or daemon', () => {
+  const threads = store();
+  const { threadFileKey } = loadSource(new URL('../src/modules/threads/threadsStoreTypes.ts', import.meta.url), {});
+  const key = threadFileKey('https://otto.test', 'work', 'chat');
+  threads.consumeOpenFileRequest(key, { path: '/a.ts', line: 91, col: 2, n: 1 });
+  threads.openFileTab(key, '/b.ts');
+  threads.openFileTab(key, '/c.ts');
+  assert.equal(threads.fileState(key).tabs.length, 2);
+  assert.equal(threads.fileState(key).tabs[0].path, '/a.ts');
+  threads.closeFileTab(key, '/c.ts');
+  assert.equal(threads.fileState(key).activeFilePath, '/a.ts');
+  assert.equal(threads.fileState(key).tabs[0].line, 91);
+  threads.consumeOpenFileRequest(key, { path: '/a.ts', n: 2 });
+  assert.equal(threads.fileState(key).tabs[0].line, null, 'a plain link starts at the beginning');
+  assert.equal(threads.fileState(key).tabs[0].col, undefined);
+  for (const other of [
+    threadFileKey('https://otto.test', 'work', 'other'),
+    threadFileKey('https://otto.test', 'different', 'chat'),
+    threadFileKey('https://other.test', 'work', 'chat'),
+  ]) assert.equal(threads.fileState(other).tabs.length, 0);
+});
+
+test('Wrap persists the visible reader selection and respects the existing Git setting', () => {
+  let value: string | null = null;
+  const make = () => loadSource(new URL('../src/lib/stores/codeWrap.svelte.ts', import.meta.url), {
+    '../storage': { lsGet: () => value, lsSet: (key: string, val: string) => { assert.equal(key, 'otto_diff_wrap'); value = val; } },
+  }).codeWrap;
+  assert.equal(make().preference, null);
+  assert.equal(make().enabled, true);
+  make().toggle();
+  assert.equal(make().enabled, false);
+  make().toggle(false);
+  assert.equal(make().enabled, true);
 });

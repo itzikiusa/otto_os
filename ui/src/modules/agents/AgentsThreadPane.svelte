@@ -50,7 +50,8 @@
   const s = $derived(row ? asThreadSession(row) : null);
   /** The embed's own reading (a pending approval or question is "needs you" at once). */
   let embed = $state<RuntimeEmbedStatus>('idle');
-  const st = $derived(sessionState(s, s?.status ?? 'idle', embed === 'needs-you', { stale: events.state !== 'connected' }));
+  const status = $derived(s?.archived ? 'exited' : embed === 'working' ? 'working' : s?.status ?? 'idle');
+  const st = $derived(sessionState(s, status, embed === 'needs-you', { stale: events.state !== 'connected' }));
   const word = $derived(sessionWord(st));
   const where = $derived.by(() => {
     const m = s?.meta as Record<string, unknown> | undefined;
@@ -133,6 +134,7 @@
   const THREADS_ONLY = new Set(['Open beside', 'Terminal drawer', 'Pin thread', 'Unpin thread', 'Move to History', 'Move back to Active']);
   const narrow = $derived(paneW > 0 && paneW < 240);
   const tight = $derived(paneW > 0 && paneW < 180);
+  const showFolder = $derived(!viewport.isPhone && !compactMarkerWidth);
   function openMenu(e: MouseEvent): void {
     e.preventDefault();
     e.stopPropagation();
@@ -140,9 +142,11 @@
     const isContext = e.type === 'contextmenu' && (e.clientX !== 0 || e.clientY !== 0);
     void import('../threads/runtime/runtimeMenu').then((m) => { // ui-guards: allow — a thread's own menu
       const own = m.runtimeThreadMenu(threadId).filter((i) => !THREADS_ONLY.has(i.label ?? ''));
+      const cwd = s?.cwd;
       const sep = { separator: true } as MenuItem;
       const items: MenuItem[] = [
         { label: 'Open in Threads', icon: 'threads', action: () => router.go(`threads/${threadId}`) },
+        ...(!showFolder && cwd ? [{ label: 'Copy folder path', icon: 'copy' as const, action: () => void copyWithToast(cwd, 'folder path') }] : []),
         ...(showZoom ? [{ label: maximized ? 'Restore layout' : 'Zoom in on this thread', icon: (maximized ? 'minimize' : 'maximize') as MenuItem['icon'], action: () => ws.toggleMaximize(threadId) }] : []),
         ...own,
         // Always: a lone chat tab has no strip ✕ (only ⌘W).
@@ -173,8 +177,8 @@
 >
   <header class="tpane-head" class:touch={!viewport.isDesktop} bind:this={headEl}>
     <PanePhoneRow part="lead" />
-    <StatusDot state={st} />
-    {#if !tight}<span class="tpane-word {word.tone}" data-testid="pane-status" data-state={st.key} title={st.hint ?? st.label}>{word.word}</span>
+    {#if tight}<StatusDot state={st} />
+    {:else}<span class="tpane-word {word.tone}" data-testid="pane-status" data-state={st.key} title={st.hint ?? st.label}>{word.word}</span>
     {/if}
     {#if renaming}
       <input
@@ -209,7 +213,7 @@
         }}
       >{s?.title ?? 'Thread'}</button>
     {/if}
-    {#if where && !narrow}<button type="button" class="tpane-where mono" dir="ltr" title="Copy {s?.cwd ?? where}" onclick={() => void copyWithToast(s?.cwd ?? where, 'folder path')}>{where}</button>{/if}
+    {#if showFolder && where}<button type="button" class="tpane-where mono" dir="ltr" title="Copy {s?.cwd ?? where}" onclick={() => void copyWithToast(s?.cwd ?? where, 'folder path')}>{where}</button>{/if}
     <span class="grow"></span>
     {#if showZoom && !narrow}
       <button
@@ -270,9 +274,9 @@
     inline-size: 44px;
     block-size: 44px;
   }
-  /* As a terminal pane's word: a calm one gives way before the title (M7). */
+  /* Keep the status legible. Compact headers move the folder into ⋯. */
   .tpane-word {
-    flex: 0 100 auto;
+    flex: none;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -281,7 +285,6 @@
     white-space: nowrap;
   }
   .tpane-word:is(.warning, .danger, .success) {
-    flex-shrink: 0;
     font-weight: 600;
   }
   .tpane-word.warning {

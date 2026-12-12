@@ -346,6 +346,7 @@ test.describe('room parity, live', () => {
       // 1. Start the room from the session's own More menu.
       await page.goto(`/#/agents/${session.id}`);
       await page.getByRole('button', {name: /^More… —/}).first().click();
+      await page.getByRole('menuitem', {name: 'Share and hand over'}).click();
       await page.getByRole('menuitem', {name: 'Start room…'}).click();
       await page.getByLabel('Your display name').fill('Live host');
       await shot(page, 'start-room-dialog');

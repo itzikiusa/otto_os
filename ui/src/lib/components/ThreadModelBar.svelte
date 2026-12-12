@@ -19,12 +19,13 @@
     type EffortLevel,
     type InteractionMode,
   } from '../providerModels';
-  import { auth } from '../stores/auth.svelte';
+  import type { accountCatalog } from '../stores/providerAccounts.svelte';
   import { terminalTakesEffort } from '../providerRegistry';
   import Icon from './Icon.svelte';
 
   interface Props {
     provider: string;
+    account: ReturnType<typeof accountCatalog>;
     pinnedModel: string | null;
     effectiveModel?: string | null;
     effort: EffortLevel | null;
@@ -42,6 +43,7 @@
 
   let {
     provider,
+    account,
     pinnedModel,
     effectiveModel = null,
     effort,
@@ -58,11 +60,11 @@
   let effortBtnEl = $state<HTMLButtonElement | null>(null);
   let modeBtnEl = $state<HTMLButtonElement | null>(null);
 
-  const meta = $derived(auth.meta);
-  const catalog = $derived(modelsForProvider(provider, meta));
+  const meta = $derived(account.meta);
+  const catalog = $derived(account.unavailable ? [] : modelsForProvider(provider, meta));
   const shownModelId = $derived(pinnedModel ?? effectiveModel ?? null);
   const modelLabel = $derived(formatModelLabel(provider, shownModelId, meta));
-  const supportedEfforts = $derived(effortsForModel(provider, shownModelId, meta));
+  const supportedEfforts = $derived(account.unavailable ? [] : effortsForModel(provider, shownModelId, meta));
   const effortLabel = $derived(formatEffortShort(effort));
   const modeLabel = $derived(formatInteractionModeLabel(interactionMode));
 
@@ -113,12 +115,7 @@
           checked:
             canonicalModelId(provider, pinnedModel, meta) === m.id ||
             (pinnedModel === null && canonicalModelId(provider, effectiveModel, meta) === m.id),
-          action: () => {
-            onmodelchange(m.id);
-            if (effort !== null && !effortsForModel(provider, m.id, meta).includes(effort)) {
-              oneffortchange(null);
-            }
-          },
+          action: () => onmodelchange(m.id),
         }),
       ),
       { separator: true, pinned: true },

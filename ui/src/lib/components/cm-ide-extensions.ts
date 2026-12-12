@@ -35,7 +35,7 @@ import {
   toggleLineComment, wordAtCursor, type IdeEditorCallbacks,
 } from './cm-ide-keymap.ts';
 import {
-  buildPooledLspExtensions, createCmdHoverDiveExtension, createDirectLspExtension,
+  buildPooledLspExtensions, initialPooledLspExtensions, createCmdHoverDiveExtension, createDirectLspExtension,
   disposePooledLspClients, hasWarmPooledLspClient, lspUriToPath, notifyLspDidSave, requestIdeDiveAtPos,
   type AttachPooledLspOptions, type DirectLspOptions,
 } from './cm-ide-lsp.ts';
@@ -63,7 +63,7 @@ import { createIdeDebugHoverExtension, type IdeDebugEditorCallbacks } from './cm
 
 export {
   addCursorAbove, addCursorBelow, applyClientQuickFix, applyConcreteEditsToView,
-  applyLinePrefixSuffix, buildIdeKeymapSpecs, buildPooledLspExtensions,
+  applyLinePrefixSuffix, buildIdeKeymapSpecs, buildPooledLspExtensions, initialPooledLspExtensions,
   computeDeterministicQuickFixes, createDirectLspExtension, crosshairCursor,
   detectInlineRefactorHints, disposePooledLspClients, duplicateLineOrSelection,
   getIdeQuickFixesAtLine, hasWarmPooledLspClient, lintMessagesAtLine,

@@ -157,7 +157,11 @@ struct Dialog {
 struct Spent {
     input: u64,
     output: u64,
-    cached: u64,
+    cached: Option<u64>,
+    #[serde(default)]
+    missing_input: bool,
+    #[serde(default)]
+    missing_output: bool,
     cost: f64,
 }
 
@@ -425,9 +429,13 @@ impl PiDriver {
         let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
         let cached = n("cacheRead");
         let input = n("input") + cached + n("cacheWrite");
+        self.spent.missing_input |= u.get("input").and_then(Value::as_u64).is_none();
+        self.spent.missing_output |= u.get("output").and_then(Value::as_u64).is_none();
         self.spent.input += input;
         self.spent.output += n("output");
-        self.spent.cached += cached;
+        if u.get("cacheRead").and_then(Value::as_u64).is_some() {
+            *self.spent.cached.get_or_insert(0) += cached;
+        }
         if let Some(c) = u
             .pointer("/cost/total")
             .and_then(Value::as_f64)
@@ -439,7 +447,11 @@ impl PiDriver {
         step.push(DriverEvent::Usage(TurnTokenUsage {
             input_tokens: sp.input,
             output_tokens: sp.output,
-            cached_input_tokens: (sp.cached > 0).then_some(sp.cached),
+            unreported: TurnTokenUsage::missing_counts(
+                (!sp.missing_input).then_some(sp.input),
+                (!sp.missing_output).then_some(sp.output),
+            ),
+            cached_input_tokens: sp.cached,
             reasoning_tokens: None,
             cost_usd: (sp.cost > 0.0).then_some(sp.cost),
         }));

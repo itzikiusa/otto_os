@@ -49,9 +49,9 @@ pub enum Event {
         #[serde(default)]
         owner_id: Id,
     },
-    /// An agent session needs the operator: `reason` is `"turn_end"` (its turn
-    /// finished — confirmed idle, monitor.rs) or `"prompt"` (a permission /
-    /// question from claude's Notification hook). Sent whatever the
+    /// An agent changed its attention state: `"turn_end"` (confirmed idle),
+    /// `"prompt"` (a permission / question notice), or `"prompt_open"` /
+    /// `"prompt_closed"` (state of a visible PTY dialog). Sent whatever the
     /// notification settings say: it drives the SPA's "needs you" flag, while
     /// the `session_events` setting only gates the persisted notice.
     SessionAttention {

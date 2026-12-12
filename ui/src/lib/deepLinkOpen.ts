@@ -20,7 +20,8 @@ export interface DeepLinkStore {
   openSession(id: Id, kind?: 'thread'): void;
 }
 
-const inflight = new Set<string>();
+// A → B → A must let the last visit win even while the first A is pending.
+let latestLookup = 0;
 
 /**
  * Truthy once `id` is loadable in this window (already listed, or its workspace
@@ -30,30 +31,33 @@ const inflight = new Set<string>();
  * `forget`: the id came from memory (router.remembered), not a link someone
  * followed — when it no longer exists, `forget` drops it instead of a toast.
  */
-export async function prepareDeepLink(store: DeepLinkStore, id: Id, what: 'session' | 'thread', forget?: () => void): Promise<false | 'session' | 'thread'> {
+export async function prepareDeepLink(
+  store: DeepLinkStore, id: Id, what: 'session' | 'thread', forget?: () => void,
+  loadRuntime = (tid: Id) => api.get<{ workspace_id: Id }>(`/runtime-sessions/${encodeURIComponent(tid)}`),
+): Promise<false | 'session' | 'thread'> {
+  const lookup = ++latestLookup;
+  const workspace = store.currentId;
+  const current = () => lookup === latestLookup && router.module === (what === 'thread' ? 'threads' : 'agents') && router.parts[1] === id;
   if (store.sessionById.has(id)) return 'session';
-  if (inflight.has(id)) return false;
-  inflight.add(id);
-  try {
-    // The session lookup first; the runtime one answers only for a thread.
-    let found: 'session' | 'thread' = 'session';
-    const r = await resolveDeepLink(id, store.currentId, SCRATCH_WORKSPACE_ID, {
-      session: (sid) => api.get<Session>(`/sessions/${encodeURIComponent(sid)}`),
-      runtime: (tid) => api.get<{ workspace_id: Id }>(`/runtime-sessions/${encodeURIComponent(tid)}`).then((t) => ((found = 'thread'), t)),
-    });
-    if (r.kind === 'missing' && forget) {
-      forget();
-      return false;
-    }
-    if (r.kind !== 'ok') {
-      toasts.error(`Couldn’t open this ${what}`, deepLinkErrorText(r, what) ?? undefined);
-      return false;
-    }
-    if (r.switchTo && r.switchTo !== store.currentId && !(await store.select(r.switchTo))) return false;
-    return found;
-  } finally {
-    inflight.delete(id);
+  // The session lookup first; the runtime one answers only for a thread.
+  let found: 'session' | 'thread' = 'session';
+  const r = await resolveDeepLink(id, store.currentId, SCRATCH_WORKSPACE_ID, {
+    session: (sid) => api.get<Session>(`/sessions/${encodeURIComponent(sid)}`),
+    runtime: (tid) => loadRuntime(tid).then((t) => ((found = 'thread'), t)),
+  });
+  // Validate the intent BEFORE switching workspaces, forgetting a missing
+  // route or displaying an error. The initial boot may have filled in null.
+  if (!current() || (workspace !== null && store.currentId !== workspace)) return false;
+  if (r.kind === 'missing' && forget) {
+    forget();
+    return false;
   }
+  if (r.kind !== 'ok') {
+    toasts.error(`Couldn’t open this ${what}`, deepLinkErrorText(r, what) ?? undefined);
+    return false;
+  }
+  if (r.switchTo && r.switchTo !== store.currentId && !(await store.select(r.switchTo))) return false;
+  return current() && (!r.switchTo || r.switchTo === store.currentId) ? found : false;
 }
 
 /** The `#/agents/<id>` route → store sync: resolve, switch, then open. A

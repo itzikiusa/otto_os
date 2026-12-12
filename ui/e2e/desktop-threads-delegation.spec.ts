@@ -68,6 +68,7 @@ test('delegated sessions open from the sidebar and conversation, return to the p
   await expect(child).toBeVisible();
   await expect(codexRow).toBeVisible();
   await child.getByRole('button', { name: 'Back to Release lead' }).click();
+  await expect(codex).toContainText('Needs you');
   await done.click();
   const archived = page.getByTestId('thread-pane-rt_delegate_closed');
   await expect(archived.getByTestId('runtime-thread-rt_delegate_closed')).toBeVisible();

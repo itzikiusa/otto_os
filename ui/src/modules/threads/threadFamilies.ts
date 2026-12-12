@@ -36,7 +36,9 @@ export function inboxOrder(
   for (const s of sorted) {
     const parentId = parentOf(s);
     if (parentId && parentId !== s.id && present.has(parentId)) {
-      childrenOf.set(parentId, [...(childrenOf.get(parentId) ?? []), s]);
+      const siblings = childrenOf.get(parentId);
+      if (siblings) siblings.push(s);
+      else childrenOf.set(parentId, [s]);
     } else roots.push({ s, detached: !!parentId && parentId !== s.id });
   }
   // A family sorts by its most urgent member: a parent whose child waits on
@@ -54,10 +56,17 @@ export function inboxOrder(
   const fam = new Map(roots.map((r) => [r.s.id, famScore(r.s.id)] as const));
   roots.sort((a, b) => fam.get(a.s.id)! - fam.get(b.s.id)! || rank.get(a.s.id)! - rank.get(b.s.id)!);
   const out: FamilyRow[] = [];
+  const seat = (s: Session): number => {
+    const n = s.meta?.council_seat;
+    return typeof n === 'number' && n > 0 ? n : Number.MAX_SAFE_INTEGER;
+  };
   const visit = (s: Session, child: boolean, detached: boolean): void => {
     const kids = childrenOf.get(s.id) ?? [];
+    // The family still moves with its most urgent member. Keep the numbered
+    // comparisons in switcher order as approvals and answers arrive.
+    if (s.meta?.council_seat === 1 && kids.length > 1) kids.sort((a, b) => seat(a) - seat(b));
     out.push({ session: s, child, kids: kids.map((k) => k.id), detached });
-    if (folded(s.id)) return;
+    if (!kids.length || folded(s.id)) return;
     for (const kid of kids) visit(kid, true, false);
   };
   for (const r of roots) visit(r.s, false, r.detached);

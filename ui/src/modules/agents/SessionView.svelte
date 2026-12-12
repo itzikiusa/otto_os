@@ -1,6 +1,7 @@
 <script lang="ts">
   import { rowMenu } from '../../lib/rowMenu'; import PanePhoneRow from './PanePhoneRow.svelte';
   import { focusOnMount } from '../../lib/focusOnMount';
+  import { canAutoFocus } from '../../lib/dialogFocus';
   import { toastError } from '../../lib/toastError';
   // One pane: a compact, width-adaptive session header (status + title first;
   // everything secondary in the details chip or the ⋯ menu) + the terminal.
@@ -12,7 +13,6 @@
   import { loadPtyConversationView } from '../../lib/runtimeThreadPort';
   import { lsGet, lsRemove, lsSet } from '../../lib/storage';
   import Icon from '../../lib/components/Icon.svelte';
-  import StatusDot from '../../lib/components/StatusDot.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import SessionNetworkStatus from '../connections/SessionNetworkStatus.svelte';
@@ -188,8 +188,6 @@
   const tier = $derived<PaneTier>(paneTier(headW));
   /** Zoom, ✕ and the details chip are hidden inline (CSS `minimal`). */
   const foldedMinimal = $derived(tierAtMost(tier, 'minimal'));
-  /** Find folds into ⋯ from compact down (⌘F reaches the terminal anyway). */
-  const foldedFind = $derived(tierAtMost(tier, 'compact'));
   /** The drag grip is a mouse affordance — phones keep keyboard/palette moves. */
   const gripOn = $derived(showGrip && dragKey != null && !viewport.isPhone);
 
@@ -207,11 +205,12 @@
 
   let renaming = $state(false);
   let titleBtnEl = $state<HTMLButtonElement | null>(null);
-  const kbFocused = $derived(focused || ws.activeSessionId === sessionId);
+  // Split panes may show the same session. Only the focused leaf owns input.
+  const kbFocused = $derived(focused || (!showClose && ws.activeSessionId === sessionId));
   let termRef = $state<LazyTerminal | null>(null);
   $effect(() => {
-    // Breakpoint changes should not steal focus from a draft in another pane.
-    if (kbFocused && !readOnly && !untrack(() => viewport.isPhone)) termRef?.focus();
+    // A late terminal mount must not steal input from the command bar or a dialog.
+    if (kbFocused && !readOnly && !untrack(() => viewport.isPhone) && canAutoFocus(headEl)) termRef?.focus();
   });
   let draftTitle = $state('');
   let attachIssueOpen = $state(false);
@@ -316,10 +315,6 @@
       : '',
   );
 
-  // A session pane is always its terminal: the old Terminal · Chat switch
-  // (⌘⇧C) was removed in favour of Threads, which owns the structured chat.
-  // Nothing reads the old `otto_session_view:<id>` choices, so a saved 'chat'
-  // is harmless; main.ts sweeps them at boot (`transcript.sweepRetiredViewKeys`).
   // Find: the terminal's own bar (an xterm has no DOM text for the page find
   // to walk). ⌘F lands here too without a click: this pane's Terminal takes it
   // while active (findRank → keys.ts routeFind); the focused split pane
@@ -338,14 +333,8 @@
     dirsOpen = true;
   }
 
-  /** The size the terminal actually draws at: below the chosen size while the
-   *  pane is too narrow for 80 columns (Terminal's column floor). The header
-   *  shows it, so "13px" never labels 10px text. */
-
-  function onTermStatus(s: SessionStatus): void {
-    ws.statusMap[sessionId] = s;
-  }
-
+  // /ws/term only sends status on attach. Re-adopting a parked terminal can
+  // replay that old sample, so only /ws/events and session reads own the dot.
   function startRename(): void {
     if (readOnly) return;
     draftTitle = session?.title ?? '';
@@ -511,64 +500,73 @@
     ]);
   });
 
-  /** The pane ⋯ (and the title's right-click), grouped: Session · Share ·
-   *  Attach · the details · layout · Danger, then "Terminal settings…" —
-   *  the terminal font and copy-on-select live in Settings (⌘+ ⌘− ⌘0 still
-   *  work in the terminal). It is also the overflow menu: whatever a narrow
-   *  tier hides from the header (zoom, ✕) comes back as a row, so nothing is
-   *  unreachable — a 100 px pane is a word, a title and ⋯. */
+  /** Keep frequent actions and the controls folded out of a narrow header
+   *  within one click. The shared menu supports exactly one submenu level. */
   function sessionMenuItems(): MenuItem[] {
-    const sep = { separator: true } as MenuItem;
-    const session_: MenuItem[] = [
-      ...(view === 'terminal' ? [{ label: findLabel, icon: 'search', hint: '⌘F', action: openSessionFind } as MenuItem] : []),
-      ...(foldedMinimal && chatOk ? [{ label: view === 'chat' ? 'Show the terminal' : 'Show the chat', icon: view === 'chat' ? 'terminal' : 'threads', action: () => setView(view === 'chat' ? 'terminal' : 'chat') } as MenuItem] : []),
-      ...(foldedMinimal && showZoom
-        ? [{ label: maximized ? 'Restore layout' : 'Zoom in on this session', icon: maximized ? 'minimize' : 'maximize', action: () => ws.toggleMaximize(sessionId) } as MenuItem]
-        : []),
-      ...(onunpin ? [{ label: 'Release live tile', icon: 'pin', title: 'Unpin from live tiles so memory can be reclaimed off-screen', action: onunpin } as MenuItem] : []),
-      ...(readOnly ? [] : [{ label: 'Rename', icon: 'edit', action: startRename } as MenuItem]),
-      ...(viewport.isPhone || view !== 'terminal' ? [] : [{ label: 'Redraw terminal', icon: 'refresh', title: 'Rebuild the screen from the session — fixes a garbled or half-drawn pane', action: () => termRef?.redraw() } as MenuItem]),
-      ...(!readOnly && isAgent ? [{ label: 'Restart session', icon: 'refresh', title: status === 'working' ? 'Asks first — the agent is working' : undefined, action: () => void restart() } as MenuItem] : []),
-      ...(isAgent ? [{ label: 'Copy transcript (Markdown)', icon: 'copy', action: () => void import('./conversation/exportMarkdown').then((m) => m.copySessionTranscriptMarkdown(sessionId, { title: session?.title, provider: session?.provider, cwd: session?.cwd })) } as MenuItem] : []),
-      ...(readOnly
-        ? []
-        : [
-            ...(isAgent ? [{ label: 'Additional directories…', icon: 'folder', action: openDirs } as MenuItem] : []),
-            ...(mcpToolsShown ? [{ label: 'MCP tools…', icon: 'plug', hint: mcpProfiles.labelFor(sessionProfileIds(session?.meta)), title: 'Which Otto MCP tools this agent sees — applies when it restarts', action: () => (mcpOpen = true) } as MenuItem] : []),
-            ...(auth.can('connections', 'view') && !networkProfileId ? [{ label: netOpen ? 'Hide network profile' : 'Network profile…', icon: 'globe', action: () => (netOpen = !netOpen) } as MenuItem] : []),
-            ...(isAgent && uiToggleShown ? [{ label: 'Allow UI control', icon: 'cursor', checked: uiGranted, disabled: uiBusy, title: uiToggleTitle, action: toggleUiControl } as MenuItem] : []),
-            ...(isAgent ? [{ label: keepAlive ? 'Unpin (allow auto-suspend)' : 'Pin (keep alive)', icon: 'pin', action: () => void toggleKeepAlive() } as MenuItem] : []),
-          ]),
-    ];
-    const share: MenuItem[] = [
-      ...(viewport.isPhone ? [{ label: 'New session…', icon: 'plus', action: () => (ui.newSessionOpen = true) } as MenuItem] : []),
-      ...(ws.sessions.length > 1 ? [{ label: 'Broadcast to all sessions…', icon: 'send', hint: '⌘⇧B', action: () => ui.openBroadcast() } as MenuItem] : []),
-      ...(readOnly ? [] : [{ label: 'Share…', icon: 'share', action: () => void openShare() } as MenuItem]),
-      ...(!readOnly && isAgent ? [{ label: 'Hand over to…', icon: 'send', action: openHandover } as MenuItem] : []),
-      ...(!readOnly && session?.kind === 'agent' ? [{ label: 'Start room…', icon: 'people', action: () => (roomOpen = true) } as MenuItem] : []),
-      ...(readOnly ? [] : sessionHandoffItems(session)),
-      ...popoutItems(`agents/${sessionId}`, session?.title),
-    ];
-    const attach: MenuItem[] = readOnly
-      ? []
-      : [
-          { label: attachedIssue ? 'Change issue…' : 'Attach issue…', icon: 'ticket', action: openAttachIssue },
-          ...(attachedIssue ? [{ label: 'Detach issue', icon: 'link', action: detachIssue } as MenuItem] : []),
-          { label: 'Attach product story…', icon: 'file', action: openAttachProductStory },
-          { label: 'Canvas…', icon: 'shapes', action: openCanvas },
-        ];
-    const danger: MenuItem[] = [
-      // Same words as the header ✕ it replaces: in a split that closes the
-      // SESSION (archive/delete per Settings), not merely the pane.
-      ...(showClose && foldedMinimal ? [{ label: closeTitle.split(' (')[0], icon: 'x', action: onclosepane } as MenuItem] : []),
-      ...(readOnly ? [] : [{ label: 'Archive', icon: 'archive', action: () => void archive() } as MenuItem, { label: 'Delete…', icon: 'trash', danger: true, action: () => void del() } as MenuItem]),
-    ];
-    // The layout presets act on the canvas, not this pane: the tab bar's Arrange control has them.
-    const groups = [session_, share, attach, [{ label: 'Details', icon: 'info', children: detailItems() } as MenuItem], danger].filter((g) => g.length > 0);
-    return [
-      ...groups.flatMap((g, i) => (i === 0 ? g : [sep, ...g])),
-      ...(viewport.isPhone ? [] : [sep, { label: 'Terminal settings…', icon: 'gear', title: 'Font, size and copy on select (⌘+ ⌘− ⌘0 in the terminal)', action: () => router.go('settings/appearance') } as MenuItem]),
-    ];
+    const items: MenuItem[] = [];
+    const settings: MenuItem[] = [];
+    const share: MenuItem[] = [];
+    const manage: MenuItem[] = [];
+    if (viewport.isPhone) items.push({ label: 'New session…', icon: 'plus', action: () => (ui.newSessionOpen = true) });
+    if (view === 'terminal') items.push({ label: findLabel, icon: 'search', hint: '⌘F', action: openSessionFind });
+    if (foldedMinimal && chatOk) {
+      items.push({ label: view === 'chat' ? 'Show the terminal' : 'Show the chat', icon: view === 'chat' ? 'terminal' : 'threads', action: () => setView(view === 'chat' ? 'terminal' : 'chat') });
+    }
+    if (foldedMinimal && showZoom) {
+      items.push({ label: maximized ? 'Restore layout' : 'Zoom in on this session', icon: maximized ? 'minimize' : 'maximize', action: () => ws.toggleMaximize(sessionId) });
+    }
+    if (!readOnly) items.push({ label: 'Rename', icon: 'edit', action: startRename });
+    if (isAgent) {
+      items.push({ label: 'Copy transcript (Markdown)', icon: 'copy', action: () => void import('./conversation/exportMarkdown').then((m) => m.copySessionTranscriptMarkdown(sessionId, { title: session?.title, provider: session?.provider, cwd: session?.cwd })) });
+    }
+    if (!readOnly) {
+      items.push(...sessionHandoffItems(session));
+      share.push({ label: 'Share…', icon: 'share', action: () => void openShare() });
+      if (isAgent) {
+        share.push(
+          { label: 'Hand over to…', icon: 'send', action: openHandover },
+          { label: 'Start room…', icon: 'people', action: () => (roomOpen = true) },
+        );
+        settings.push({ label: 'Additional directories…', icon: 'folder', action: openDirs });
+        if (mcpToolsShown) settings.push({ label: 'MCP tools…', icon: 'plug', hint: mcpProfiles.labelFor(sessionProfileIds(session?.meta)), title: 'Which Otto MCP tools this agent sees — applies when it restarts', action: () => (mcpOpen = true) });
+        if (uiToggleShown) settings.push({ label: 'Allow UI control', icon: 'cursor', checked: uiGranted, disabled: uiBusy, title: uiToggleTitle, action: toggleUiControl });
+        manage.push(
+          { label: keepAlive ? 'Unpin (allow auto-suspend)' : 'Pin (keep alive)', icon: 'pin', action: () => void toggleKeepAlive() },
+          { label: 'Restart session', icon: 'refresh', title: status === 'working' ? 'Asks first — the agent is working' : undefined, action: () => void restart() },
+          { separator: true },
+        );
+      }
+      if (ws.sessions.length > 1) share.push({ label: 'Broadcast to all sessions…', icon: 'send', hint: '⌘⇧B', action: () => ui.openBroadcast() });
+      if (auth.can('connections', 'view') && !networkProfileId) settings.push({ label: netOpen ? 'Hide network profile' : 'Network profile…', icon: 'globe', action: () => (netOpen = !netOpen) });
+      manage.push(
+        { label: 'Archive', icon: 'archive', action: () => void archive() },
+        { label: 'Delete…', icon: 'trash', danger: true, action: () => void del() },
+      );
+    }
+    if (onunpin) manage.unshift({ label: 'Release live tile', icon: 'pin', title: 'Unpin from live tiles so memory can be reclaimed off-screen', action: onunpin });
+    if (!viewport.isPhone && view === 'terminal') {
+      settings.push(
+        { separator: true },
+        { label: 'Redraw terminal', icon: 'refresh', title: 'Rebuild the screen from the session — fixes a garbled or half-drawn pane', action: () => termRef?.redraw() },
+        { label: 'Terminal settings…', icon: 'gear', title: 'Font, size and copy on select (⌘+ ⌘− ⌘0 in the terminal)', action: () => router.go('settings/appearance') },
+      );
+    }
+    items.push(...popoutItems(`agents/${sessionId}`, session?.title), { separator: true });
+    if (share.length) items.push({ label: 'Share and hand over', icon: 'share', children: share });
+    if (!readOnly) {
+      items.push({ label: 'Attach', icon: 'link', children: [
+        { label: attachedIssue ? 'Change issue…' : 'Attach issue…', icon: 'ticket', action: openAttachIssue },
+        ...(attachedIssue ? [{ label: 'Detach issue', icon: 'link', action: detachIssue }] : []),
+        { label: 'Attach product story…', icon: 'file', action: openAttachProductStory },
+        { label: 'Canvas…', icon: 'shapes', action: openCanvas },
+      ] });
+    }
+    if (settings.length) items.push({ label: 'Session settings', icon: 'gear', children: settings });
+    items.push({ label: 'Details', icon: 'info', children: detailItems() });
+    if (manage.length) items.push({ label: 'Manage session', icon: 'archive', children: manage });
+    // A split closes the session (per Settings). An embedded viewer only hides the pane.
+    if (showClose && foldedMinimal) items.push({ separator: true }, { label: closeTitle.split(' (')[0], icon: 'x', action: onclosepane });
+    return items;
   }
   function openPaneMenu(e: MouseEvent | KeyboardEvent): void {
     // Usage shows under Details: read it now (once a minute at most, A7a),
@@ -615,7 +613,6 @@
       </button>
     {/if}
     <PanePhoneRow part="lead" /><!-- phone: ‹ Sessions (the session is pushed over #/agents) -->
-    <StatusDot state={paneState} />
     <span class="pane-word {word.tone}" data-testid="pane-status" data-state={paneState.key} title={suspendNote ?? paneState.hint ?? paneState.label}>{word.word}</span>
     {#if renaming}
       <input dir="auto"
@@ -758,7 +755,7 @@
       </div>
     {:else}
     <div class="pane-term">
-      <LazyTerminal bind:this={termRef} {sessionId} {readOnly} {resumable} restartable={isAgent} onrestart={restart} restartNonce={ws.restartNonces[sessionId] ?? 0} onstatus={onTermStatus} showToolbar={false} autoFocus={kbFocused} {findRank} preferDom={isAgent} claimOnAttach={!readOnly} keepAlive={true} {scrollback} {resumeOnOpen} />
+      <LazyTerminal bind:this={termRef} {sessionId} {readOnly} {resumable} restartable={isAgent} onrestart={restart} restartNonce={ws.restartNonces[sessionId] ?? 0} showToolbar={false} autoFocus={kbFocused} {findRank} preferDom={isAgent} claimOnAttach={!readOnly} keepAlive={true} {scrollback} {resumeOnOpen} />
     </div>
     {/if}
   </div>

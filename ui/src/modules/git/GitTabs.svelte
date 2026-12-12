@@ -226,8 +226,7 @@
   // ── Which tabs show, and their branch chips ──────────────────────────────
   // Pure JS overflow calculation (`computeTabFit` in repoTabFit.ts) driven by a
   // single batched ResizeObserver — zero flushSync() and zero forced DOM reflows.
-  let observedRowW = 0;
-  let observedOtherW = 0;
+  let stripWidth = 0;
 
   function fitTabs(): void {
     const el = listEl;
@@ -239,8 +238,7 @@
       activeId: untrack(() => selectedId),
       embedded,
       hasFocusBtn: Boolean(ontogglefocus && untrack(() => git.allRepos.length > 0)),
-      rowW: observedRowW,
-      otherW: observedOtherW,
+      stripWidth,
     });
     if (res.overflowIds.join() !== untrack(() => hiddenIds).join()) hiddenIds = res.overflowIds;
     if (res.focusIconOnly !== untrack(() => focusIcon)) focusIcon = res.focusIconOnly;
@@ -262,52 +260,16 @@
     const el = listEl;
     if (!el) return;
     syncTabMeasureFonts(el);
-    const row = el.closest('.ph-tabs-inline')?.parentElement ?? null;
-    if (!row) {
+    // Flex allocates this strip independently of its contents. Observing the
+    // allocation keeps the fit stable when labels, actions or sidebars change.
+    if (!stripEl) return;
+    const ro = new ResizeObserver(([entry]) => {
+      const width = Math.floor(entry.contentRect.width);
+      if (width === stripWidth) return;
+      stripWidth = width;
       scheduleFit();
-      return;
-    }
-    const siblingWidths = new Map<Element, number>();
-    const updateSiblings = (): void => {
-      let sum = 28; // header horizontal padding + gaps estimate
-      for (const [node, w] of siblingWidths) {
-        if (w > 0) sum += w + 8;
-        else if (node.classList.contains('ph-more')) sum += 36;
-      }
-      observedOtherW = sum;
-    };
-    const ro = new ResizeObserver((entries) => {
-      let changed = false;
-      for (const entry of entries) {
-        const w = Math.round(entry.contentRect.width);
-        if (entry.target === row) {
-          if (w !== observedRowW) {
-            observedRowW = w;
-            changed = true;
-          }
-        } else {
-          if (siblingWidths.get(entry.target) !== w) {
-            siblingWidths.set(entry.target, w);
-            changed = true;
-          }
-        }
-      }
-      if (changed) {
-        updateSiblings();
-        scheduleFit();
-      }
     });
-    ro.observe(row);
-    const views = stripEl?.previousElementSibling;
-    if (views) ro.observe(views);
-    for (const child of Array.from(row.children)) {
-      if (child.classList.contains('ph-tabs-inline')) continue;
-      if (child.classList.contains('ph-actions-wrap')) {
-        for (const part of Array.from(child.children)) ro.observe(part);
-      } else {
-        ro.observe(child);
-      }
-    }
+    ro.observe(stripEl);
     scheduleFit();
     return () => {
       ro.disconnect();
@@ -455,8 +417,8 @@
     gap: 6px;
     /* Natural widths on desktop (a fixed cap truncated identities even when
        the header had hundreds of unused pixels); a row too narrow shrinks
-       the others with an ellipsis, never the active one — below ~120 px
-       the tabs that don't fit go under the "+N" menu (fitTabs). */
+       the others with an ellipsis. The active tab keeps its name and
+       tabs that do not fit go under the "+N" menu (fitTabs). */
     flex-shrink: 1;
     min-width: 64px;
     max-width: none;
@@ -704,6 +666,7 @@
   /* Embedded in the PageHeader bar: pill tabs centred in the 46px row instead
      of folder tabs sitting on their own border. */
   .git-tabs.embedded {
+    flex: 1 1 0;
     align-items: center;
     padding: 0;
     border-bottom: none;

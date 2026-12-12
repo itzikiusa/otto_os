@@ -12,6 +12,8 @@
   import Modal from '../../../lib/components/Modal.svelte';
   import DetailPane from '../../../lib/components/side/DetailPane.svelte';
   import type { MenuItem } from '../../../lib/contextmenu.svelte';
+  import { codeWrap } from '../../../lib/stores/codeWrap.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
   import { openFile } from '../../../lib/stores/openfile.svelte';
   import PreviewBody, { forgetRead, type PreviewMode } from './PreviewBody.svelte';
   import { previewKind, previewKindForLang, requestKind, splitName } from './preview';
@@ -52,7 +54,7 @@
       mode = initialMode(req);
     }
   });
-  let wrap = $state(false);
+  const wrap = $derived(codeWrap.preference ?? (mode !== 'diff' && (viewport.isPhone || viewport.short)));
   let reloadKey = $state(0);
   let full = $state(false);
 
@@ -81,7 +83,7 @@
   const fullWidth = $derived(typeof window === 'undefined' ? 1100 : Math.max(480, Math.min(1400, window.innerWidth - 80)));
   function menu(): MenuItem[] {
     return [
-      { label: 'Wrap long lines', checked: wrap, action: () => (wrap = !wrap) },
+      { label: 'Wrap long lines', checked: wrap, action: () => codeWrap.toggle(wrap) },
       ...(req.kind === 'file' && req.content == null ? [{ label: 'Reload from disk', icon: 'refresh' as const, action: reload }] : []),
       ...(path ? [{ label: 'Copy path', icon: 'copy' as const, action: () => void copyPath() }] : []),
       ...(canFiles ? [{ label: 'Open in Files', icon: 'folder' as const, action: openInFiles }] : []),

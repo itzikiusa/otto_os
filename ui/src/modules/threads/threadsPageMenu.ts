@@ -76,15 +76,21 @@ export function threadsPageMenu(s: PageMenuState, act: PageMenuActions): MenuIte
   // open (then that one, checked, so it can be closed from here).
   const threadTerminal = s.threadItems.some(isTerminal);
   const pageTerminal = !threadTerminal || s.terminalOpen;
+  const locations = s.threadItems.filter((i) =>
+    i.label === 'Open in IDE' || i.label === 'Start another in same folder' || (!s.phone && i.label === PHONE_HANDOFF));
+  // Keep handoff directly reachable on touch layouts.
+  const group = !compact && !s.touch && locations.length >= 3;
   const thread = trimSeparators(
     s.threadItems.filter(
       (i) =>
+        !(group && locations.includes(i)) &&
         !(i.label && ROW_ONLY.has(i.label)) &&
         !(compact && i.label && NOT_COMPACT.has(i.label)) &&
         !(s.phone && i.label === PHONE_HANDOFF) &&
         !(pageTerminal && isTerminal(i)),
     ),
   );
+  if (group) thread.unshift({ label: 'Open…', icon: 'folder', children: locations });
   const page: MenuItem[] = [
     ...(compact || s.sidebarVisible === false ? [{ label: 'New thread', icon: 'edit', hint: '⌘T', action: () => act.newThread() }] : []),
     ...(!compact && s.sidebarVisible === false && act.toggleSidebar

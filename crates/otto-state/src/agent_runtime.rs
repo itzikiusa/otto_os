@@ -94,6 +94,8 @@ macro_rules! session_cols {
     };
 }
 
+pub mod paging;
+
 fn parse_turn_outcome(s: &str) -> Option<TurnOutcome> {
     match s {
         "completed" => Some(TurnOutcome::Completed),
@@ -274,17 +276,36 @@ fn listable(rows: &[sqlx::sqlite::SqliteRow]) -> Vec<RuntimeSessionRecord> {
         .collect()
 }
 
+fn linked_limit_error() -> Error {
+    Error::Conflict(
+        "This group reached its linked thread limit. Close a linked thread or raise the limit in Settings → Threads".into(),
+    )
+}
+
 impl AgentRuntimeRepo {
     pub fn new(pool: DbPool) -> Self {
         Self { pool }
     }
 
     pub async fn create(&self, new: NewRuntimeSession) -> Result<RuntimeSessionRecord> {
+        self.create_with_linked_limit(new, None).await
+    }
+
+    /// The earlier capacity check gives immediate feedback. Enforce the
+    /// same limit in the INSERT itself, so simultaneous requests for the
+    /// last linked slot cannot both take it. The root has no parent.
+    pub async fn create_with_linked_limit(
+        &self,
+        new: NewRuntimeSession,
+        limit: Option<usize>,
+    ) -> Result<RuntimeSessionRecord> {
         let now = fmt(Utc::now());
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO agent_runtime_sessions (id, workspace_id, provider, title, cwd, model, \
              access_mode, created_by, created_at, last_active_at, parent_id, meta) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+             WHERE ? IS NULL OR (SELECT COUNT(*) FROM agent_runtime_sessions \
+             WHERE parent_id = ? AND closed = 0) < ?",
         )
         .bind(&new.id)
         .bind(&new.workspace_id)
@@ -298,9 +319,15 @@ impl AgentRuntimeRepo {
         .bind(&now)
         .bind(&new.parent_id)
         .bind(new.meta.as_ref().map(|m| m.to_string()))
+        .bind(limit.map(|n| n as i64))
+        .bind(&new.parent_id)
+        .bind(limit.map(|n| n as i64))
         .execute(&self.pool)
         .await
         .map_err(dberr("create runtime session"))?;
+        if inserted.rows_affected() == 0 {
+            return Err(linked_limit_error());
+        }
         let now_ts = ts(&now)?;
         Ok(RuntimeSessionRecord {
             session: RuntimeSession {
@@ -618,7 +645,8 @@ impl AgentRuntimeRepo {
     }
 
     /// A provider switch: the provider, and the named account's slug merged
-    /// into `meta.provider_slug` (`None` removes it; other meta keys stay).
+    /// into `meta.provider_slug`. Remove the previous provider's subscription
+    /// profile in the same write so a resumed thread keeps the new login.
     pub async fn set_provider(
         &self,
         id: &Id,
@@ -630,7 +658,7 @@ impl AgentRuntimeRepo {
              meta = json_patch(COALESCE(meta, '{}'), ?) WHERE id = ?",
         )
         .bind(provider.as_str())
-        .bind(serde_json::json!({ "provider_slug": slug }).to_string())
+        .bind(serde_json::json!({ "provider_slug": slug, "account_id": null }).to_string())
         .bind(id)
         .execute(&self.pool)
         .await
@@ -717,6 +745,27 @@ impl AgentRuntimeRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("close runtime session"))?;
+        Ok(())
+    }
+
+    /// A retained worker or previously closed council seat must win the
+    /// same race as a newly created peer for the group's last free place.
+    pub async fn reopen_linked(&self, id: &Id, parent: &Id, limit: usize) -> Result<()> {
+        let res = sqlx::query(
+            "UPDATE agent_runtime_sessions SET closed = 0 WHERE id = ? AND parent_id = ? \
+             AND (closed = 0 OR (SELECT COUNT(*) FROM agent_runtime_sessions \
+             WHERE parent_id = ? AND closed = 0) < ?)",
+        )
+        .bind(id)
+        .bind(parent)
+        .bind(parent)
+        .bind(limit as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("reopen linked runtime session"))?;
+        if res.rows_affected() == 0 {
+            return Err(linked_limit_error());
+        }
         Ok(())
     }
 
@@ -810,6 +859,27 @@ impl AgentRuntimeRepo {
             .begin()
             .await
             .map_err(dberr("upsert raw entities"))?;
+        // A provider-session-only update also carries pins, titles and read
+        // receipts. Those must not move an old thread to the top on refresh.
+        // Compare tasks before overwriting the projection so both starting
+        // and finishing background work still count as activity.
+        let activity = match rows {
+            [row] if row.kind == "provider_session" => {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT COALESCE((SELECT CASE WHEN json_valid(payload_json) \
+                       THEN json_extract(payload_json,'$.background_tasks') END \
+                       FROM agent_runtime_entities WHERE session_id=? AND kind='provider_session' AND entity_id=?),'[]') \
+                       <> COALESCE(json_extract(?,'$.background_tasks'),'[]')",
+                )
+                .bind(session_id)
+                .bind(&row.entity_id)
+                .bind(&row.payload_json)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(dberr("compare background work"))?
+            }
+            _ => true,
+        };
         for chunk in rows.chunks(BATCH_ROWS) {
             let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "INSERT INTO agent_runtime_entities \
@@ -835,11 +905,11 @@ impl AgentRuntimeRepo {
         }
         sqlx::query(
             "UPDATE agent_runtime_sessions SET last_seq = MAX(last_seq, ?), \
-             seq_reserved = MAX(seq_reserved, ?), last_active_at = ? WHERE id = ?",
+             seq_reserved = MAX(seq_reserved, ?), last_active_at = COALESCE(?, last_active_at) WHERE id = ?",
         )
         .bind(i(max))
         .bind(i(max))
-        .bind(&now)
+        .bind(activity.then_some(&now))
         .bind(session_id)
         .execute(&mut *tx)
         .await
@@ -1132,6 +1202,76 @@ mod tests {
 
     fn ids(recs: &[RuntimeSessionRecord]) -> Vec<&str> {
         recs.iter().map(|r| r.session.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn read_receipts_preserve_activity_but_task_changes_advance_it() {
+        let pool = mem_pool().await;
+        seed(&pool).await;
+        let repo = AgentRuntimeRepo::new(pool.clone());
+        let id = "older".to_owned();
+        new_session(&repo, &id, "u1", json!(null)).await;
+        let old = Utc::now() - chrono::TimeDelta::days(3);
+        let seen = json!({"thread":{"thread_seen_at":"2026-12-12T12:00:00Z"}});
+        let task = json!({"background_tasks":[{"id":"task"}]});
+        for (seq, payload, active) in [
+            (1, seen.clone(), false),
+            (2, task.clone(), true),
+            (3, task, false),
+            (4, seen, true),
+        ] {
+            set_active(&pool, &id, old).await;
+            let old = repo.get(&id).await.unwrap().session.last_active_at;
+            repo.upsert_entities(&id, &[row("provider_session", "session", seq, payload)])
+                .await
+                .unwrap();
+            let updated = repo.get(&id).await.unwrap().session;
+            assert_eq!(updated.last_sequence, seq);
+            assert_eq!(updated.last_active_at > old, active);
+        }
+    }
+
+    #[tokio::test]
+    async fn browse_threads_respects_scopes_tied_cursors_and_literal_search() {
+        let pool = mem_pool().await;
+        seed(&pool).await;
+        let repo = AgentRuntimeRepo::new(pool.clone());
+        let at = Utc::now();
+        for id in ["A_1", "A_2", "A%3"] {
+            new_session(&repo, id, "u1", json!(null)).await;
+            set_active(&pool, id, at).await;
+        }
+        new_session(&repo, "engine", "u1", json!({"source":"workflow"})).await;
+        let allowed = ["w1".to_string()];
+        let user = "u1".to_string();
+        let scope = Some((&user, &allowed[..]));
+        // A new conversation's tail still needs the complete metadata.
+        assert!(repo
+            .history_window(&"A_1".into(), None, 41)
+            .await
+            .unwrap()
+            .is_none());
+        let rows = repo.browse_threads(scope, "", None).await.unwrap();
+        let ids = rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["A_2", "A_1", "A%3"]);
+        let cursor = (&*rows[0].last_active_at, &*rows[0].id);
+        let after = repo
+            .browse_threads(scope, "a_", Some(cursor))
+            .await
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, "A_1");
+        assert_eq!(repo.browse_threads(None, "%", None).await.unwrap().len(), 1);
+        for (owner, ws) in [("u2", "w1"), ("u1", "w2")] {
+            let user = owner.to_string();
+            let allowed = [ws.to_string()];
+            let scope = Some((&user, &allowed[..]));
+            assert!(repo
+                .browse_threads(scope, "", None)
+                .await
+                .unwrap()
+                .is_empty());
+        }
     }
 
     /// Engine threads never reach a person's lists, so 50 fresh step threads

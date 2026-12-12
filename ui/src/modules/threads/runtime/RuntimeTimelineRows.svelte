@@ -5,7 +5,7 @@
   // clickable badges so user bubbles stay clean in every surface.
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { REVIEW_HEADER, sentReview } from './reviewNotes';
-  import { setContext, type Snippet } from 'svelte';
+  import { setContext, untrack, type Snippet } from 'svelte';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { copyWithToast } from '../../../lib/clipboard';
   import type { ApprovalDecision, ProviderTurn, RuntimeRequest, TurnItem } from '../../../lib/api/types';
@@ -47,6 +47,7 @@
   import { threadPrefs } from './threadPrefs.svelte';
   import { turnUsageText } from './turnUsage';
   import { handoffSummary, handoffTitle } from './providerSwitch';
+  import { runtimeViews } from './runtimeView.svelte';
   import { tapMeta } from './tapMeta';
 
   // Memoized per-item/per-items helpers so 200-turn timelines avoid redundant scans per delta.
@@ -72,6 +73,7 @@
 
   interface Props {
     sessionId: string;
+    readingScope: string;
     projection: RuntimeProjection;
     rows?: TimelineRow[];
     /** Keyed streaming message overlay (`itemId -> TurnItem`) from `runtimeViews.liveItems.get(sessionId)`. */
@@ -95,7 +97,7 @@
   }
 
   let {
-    sessionId,
+    sessionId, readingScope,
     projection,
     rows: providedRows,
     liveItems,
@@ -121,9 +123,8 @@
     }
     return null;
   });
-  /** What the person opened or closed (ROW_CHOICES): their click wins over
-   *  every automatic fold for as long as this timeline is on screen. */
-  const choices = setContext(ROW_CHOICES, new SvelteMap<string, boolean>());
+  // Retain explicit work-fold choices when revisiting a parked pane.
+  const choices = setContext(ROW_CHOICES, untrack(() => runtimeViews.rowChoices(sessionId, readingScope)));
   const FOLD_ALL_CTX = Symbol.for('otto.runtime.foldAll');
   let foldAllState = $state<{ seq: number; open: boolean }>({ seq: 0, open: false });
   setContext(FOLD_ALL_CTX, {
@@ -150,7 +151,7 @@
     const out = new Map<string, string>();
     for (const [tid, rowId] of lastRow) {
       const t = turnById.get(tid);
-      const text = t && t !== latest ? turnUsageText(t) : '';
+      const text = t && t !== latest ? turnUsageText(t, projection.session?.provider) : '';
       if (text) out.set(rowId, text);
     }
     return (prevTokens = keepIfSame(prevTokens, out));
@@ -438,7 +439,7 @@
     {@const flat = workRowEntries(row)}
     {@const fold = shouldFold(flat, turns, pendingIds, turnById)}
     {@const earlier = fold ? 0 : earlierSteps(row.parts, pendingIds, !stretchDone(flat, turns, turnById), keptOpen)}
-    <div class="rt-work">
+    <div class="rt-work" data-rt-work={row.id}>
       <RuntimeWorkFold id={row.id} entries={flat} {fold} keepOpen={row.parts.some(keptOpen)} tokens={tokensByRow.get(row.id) ?? ''}>
         {#if earlier > 0}
           {@const earlierOpen = openedEarlier.has(row.id)}

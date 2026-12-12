@@ -44,7 +44,7 @@ export const INTERACTIVE_SLASH_COMMANDS: readonly ComposerSlashCommand[] = [
   },
   {
     name: 'effort',
-    description: 'Choose reasoning effort level (low, medium, high, xhigh, max)',
+    description: 'Choose a reasoning level supported by this model',
     source: 'interactive',
   },
   {

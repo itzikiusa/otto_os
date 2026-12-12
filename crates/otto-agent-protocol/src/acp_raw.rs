@@ -51,6 +51,7 @@ impl AcpDriver {
         self.state.turn_id = None;
         self.state.autonomous = false;
         self.state.closed_named.clear();
+        self.retire_requests();
         self.retire_tools();
         self.state.sideband.on_turn_settled();
         step.push(DriverEvent::Terminal {

@@ -582,9 +582,7 @@ class EventsClient {
       designBus.resync();
       designAssistBus.resync();
       void ws.refreshActiveWorkflowRuns();
-      void ws.refreshOtherSessions().then(() => {
-        for (const s of ws.otherWsSessions) ws.statusMap[s.id] = s.status;
-      });
+      void ws.refreshOtherSessions();
       void notifications.load();
       personalAgentsStore.peek()?.resyncRooms();
       resyncAutomation(ws.currentId);

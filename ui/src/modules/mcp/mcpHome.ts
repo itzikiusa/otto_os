@@ -67,7 +67,7 @@ export function summarySentences(input: {
   servers: readonly ServerLike[] | null;
   tools: readonly ToolLike[] | null;
   rules: number | null;
-  approvalsOn: boolean;
+  approvalsOn: boolean | null;
   approvals: readonly ApprovalLike[] | null;
   now: number;
 }): Sentence[] {
@@ -94,10 +94,12 @@ export function summarySentences(input: {
       testid: 'mcp-sum-tools',
     });
   }
-  if (rules !== null) {
+  if (rules !== null && input.approvalsOn === null) {
+    out.push({ text: 'Approval policy unavailable.', link: 'Review tools', to: 'mcp/otto', testid: 'mcp-sum-rules' });
+  } else if (rules !== null) {
     out.push({
       text: !input.approvalsOn
-        ? 'Approval prompts are turned off: calls that change things run without asking.'
+        ? 'Default approvals are turned off. Sensitive actions and agent rules can still require confirmation.'
         : rules === 0
           ? 'Every call that can change things asks a person first.'
           : `Calls that can change things ask a person first; ${n(rules, 'auto-approve rule')} let some run without asking.`,

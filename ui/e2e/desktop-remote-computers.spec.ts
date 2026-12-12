@@ -1,0 +1,121 @@
+import { expect, test } from '@playwright/test';
+import { expectFullyInViewport } from './helpers';
+
+test.use({ serviceWorkers: 'block' });
+
+test('another Otto signs in at its own origin and leaves this computer intact', async ({ page, context, request, baseURL }, info) => {
+  test.setTimeout(90_000);
+  const remote = 'https://studio.example.invalid:5173';
+  const peer = 'https://studio.tail42.ts.net';
+  let requests = 0;
+  let signIns = 0;
+  const user = { id: 'other-user', username: 'fixture', display_name: 'Other account', is_root: false };
+  // No network access to the fixture host. Serve the same UI under a second
+  // origin, with its own fake daemon. Block Vite HMR and app sockets there.
+  await context.routeWebSocket(/^wss:\/\/studio\.example\.invalid[:/]/, () => {});
+  // A regression of the 5173 special case must never hit an installed daemon.
+  await context.route(/^https?:\/\/(?:localhost|127\.0\.0\.1):7700\//, r => r.abort());
+  await context.routeWebSocket(/^wss?:\/\/(?:localhost|127\.0\.0\.1):7700\//, () => {});
+  await context.route(peer + '/**', async (route) => {
+    requests++;
+    await route.abort();
+  });
+  await context.route(remote + '/**', async (route) => {
+    requests++;
+    const req = route.request();
+    const { pathname, search } = new URL(req.url());
+    if (pathname === '/') {
+      expect(req.headers().referer).toBeUndefined();
+      expect(req.headers().authorization).toBeUndefined();
+    }
+    if (pathname.startsWith('/api/')) {
+      if (pathname === '/api/v1/meta') return route.fulfill({ json: { needs_onboarding: false, version: 'fixture', tools: [], providers: [] } });
+      if (pathname === '/api/v1/auth/login') {
+        signIns++;
+        expect(req.headers().authorization).toBeUndefined();
+        expect(req.postDataJSON()).toEqual({ username: 'fixture', password: 'fixture-only' });
+        return route.fulfill({ json: { user, token: 'other-fixture-token' } });
+      }
+      if (pathname === '/api/v1/auth/capabilities') {
+        expect(req.headers().authorization).toBe('Bearer other-fixture-token');
+        return route.fulfill({ json: { capabilities: {} } });
+      }
+      if (pathname === '/api/v1/auth/me') return route.fulfill({ json: { user, real_user: user } });
+      return route.fulfill({ json: [] });
+    }
+    const local = new URL(baseURL!);
+    local.pathname = pathname;
+    local.search = search;
+    const response = await request.get(local.href, { maxRedirects: 0 });
+    await route.fulfill({ response });
+    await response.dispose();
+  });
+  await page.route('**/api/v1/phone/device/me', (r) => r.fulfill({ json: { device: null } }));
+  await page.route('**/api/v1/phone/status', (r) => r.fulfill({ json: {
+    installed: true, logged_in: true, self_name: 'local.tail42.ts.net',
+    devices: [{ name: 'studio', dns_name: 'studio.tail42.ts.net', online: true, os: 'macOS' }],
+  } }));
+  await page.goto('/#/settings/remote-computers');
+  const address = page.getByLabel('Otto address', { exact: true });
+  await expect(address).toBeVisible({ timeout: 20_000 });
+  const localIdentity = () => page.evaluate(() => [localStorage.getItem('otto_base'), localStorage.getItem('otto_token')]);
+  const before = await localIdentity();
+  expect(before[1]).toBeTruthy();
+
+  await address.fill(remote + '/#/pair/never-store');
+  await address.press('Enter');
+  await expect(address).toHaveAttribute('aria-invalid', 'true');
+  await page.getByText('Find a Mac on Tailscale').click();
+  await page.getByLabel('Online Macs').selectOption(peer);
+  await expect(address).toHaveValue(peer);
+  await address.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Connect to another Otto?' });
+  await expect(dialog).toContainText(peer);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  expect(requests).toBe(0);
+
+  await address.fill(remote);
+  await address.press('Enter');
+  await dialog.getByRole('checkbox').check();
+  const opened = context.waitForEvent('page');
+  await dialog.getByRole('button', { name: 'Open in browser' }).click();
+  const other = await opened;
+  await expect(other.locator('.login-sub')).toContainText(remote, { timeout: 35_000 });
+  expect(await other.evaluate(() => [window.opener, localStorage.getItem('otto_base'), localStorage.getItem('otto_token')])).toEqual([null, null, null]);
+  await other.getByLabel('Username').fill('fixture');
+  await other.getByLabel('Password', { exact: true }).fill('fixture-only');
+  await other.getByLabel('Password', { exact: true }).press('Enter');
+  await expect(other.locator('.shell')).toBeVisible({ timeout: 25_000 });
+  expect(signIns).toBe(1);
+  expect(await other.evaluate(() => localStorage.getItem('otto_token'))).toBe('other-fixture-token');
+  await other.close();
+
+  expect(await localIdentity()).toEqual(before);
+  await expect(address).toHaveValue(remote);
+  await page.reload();
+  const list = page.getByRole('list', { name: 'Saved computers' });
+  await expect(list.getByRole('button', { name: remote, exact: true })).toBeVisible();
+  await page.screenshot({ path: info.outputPath('remote-computers.png') });
+  await list.getByRole('button', { name: 'Forget ' + remote }).click();
+  await page.getByRole('button', { name: 'Forget', exact: true }).click();
+  await expect(list).toBeHidden();
+  await expect(address).toBeFocused();
+});
+
+for (const state of ['offline', 'login']) {
+  test('connect without a local sign-in from ' + state, async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await page.addInitScript(() => localStorage.removeItem('otto_token'));
+    await page.route('**/api/v1/meta', r => state === 'offline' ? r.abort() : r.fulfill({ json: { needs_onboarding: false, tools: [], version: 'fixture' } }));
+    await page.goto('/#/home');
+    const trigger = page.getByRole('button', { name: 'Connect to another Otto…' });
+    await trigger.click();
+    const dialog = page.getByRole('dialog', { name: 'Connect to another Otto' });
+    await dialog.getByLabel('Otto address').fill('https://studio.example.invalid');
+    await expect(dialog).toContainText('Sign in separately at https://studio.example.invalid');
+    await expectFullyInViewport(page, dialog);
+    await page.keyboard.press('Escape');
+    await expect(trigger).toBeFocused();
+  });
+}

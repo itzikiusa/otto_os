@@ -8,6 +8,10 @@
   import Switch from '../../lib/components/Switch.svelte';
   import { formatCount as fmt, formatBytes, formatSeconds, type MetricChartPoint } from '../../lib/metric-format';
   import { ottoTelemetry as t } from './ottoTelemetryStore.svelte';
+  import { usage } from '../../lib/api/usage.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  import { operationTable } from './telemetryOperations';
   import { scrollFocus } from './scrollFocus';
   import { usageUi } from './usageUiState.svelte';
 
@@ -15,13 +19,8 @@
     usageUi.telemetryDirty = t.dirty;
   });
 
-  const operationPages = $derived(Math.max(1, Math.ceil((t.overview?.operations.length ?? 0) / 50)));
-  const operations = $derived(
-    (t.overview?.operations ?? []).slice(
-      Math.min(t.operationPage, operationPages - 1) * 50,
-      (Math.min(t.operationPage, operationPages - 1) + 1) * 50,
-    ),
-  );
+  const SystemLoad = lazyComponent(() => import('./SystemLoad.svelte'));
+  const table = $derived(operationTable(t.overview?.operations ?? [], t.operationModule, t.slowOnly ? t.slowThresholdMs : null, t.operationPage));
   const date = (n: number | null | undefined) => (n ? new Date(n * 1000).toLocaleString() : 'Not yet');
   const active = $derived(t.suggestions.filter((s) => !s.dismissed));
   const resources = $derived.by(() => {
@@ -32,35 +31,38 @@
         rss: number | null;
         peakCpu: number | null;
         peakRss: number | null;
-        load: number | null;
+        timestamp: number;
         points: MetricChartPoint[];
         memory: MetricChartPoint[];
       }
     >();
+    let hostLoad: number | null = null;
     for (const sample of t.overview?.resources ?? []) {
+      // The host only emits load average here. Its CPU and RAM are measured
+      // independently by /usage/metrics, alongside the daemon's CPU and RSS.
+      if (sample.process === 'host') {
+        hostLoad = sample.host_load;
+        continue;
+      }
       const group = groups.get(sample.process) ?? {
         cpu: null,
         rss: null,
         peakCpu: null,
         peakRss: null,
-        load: null,
+        timestamp: sample.timestamp,
         points: [],
         memory: [],
       };
-      if (sample.cpu_percent !== null) {
-        group.cpu = sample.cpu_percent;
-        group.peakCpu = Math.max(group.peakCpu ?? 0, sample.cpu_percent);
-      }
-      if (sample.rss_mb !== null) {
-        group.rss = sample.rss_mb;
-        group.peakRss = Math.max(group.peakRss ?? 0, sample.rss_mb);
-      }
-      if (sample.host_load !== null) group.load = sample.host_load;
+      group.timestamp = sample.timestamp;
+      group.cpu = sample.cpu_percent;
+      group.rss = sample.rss_mb;
+      if (group.cpu !== null) group.peakCpu = Math.max(group.peakCpu ?? 0, group.cpu);
+      if (group.rss !== null) group.peakRss = Math.max(group.peakRss ?? 0, group.rss);
       group.points.push({ t: sample.timestamp * 1000, v: sample.cpu_percent });
       group.memory.push({ t: sample.timestamp * 1000, v: sample.rss_mb === null ? null : sample.rss_mb * 1048576 });
       groups.set(sample.process, group);
     }
-    return Array.from(groups, ([name, data]) => ({ name, ...data }));
+    return { hostLoad, processes: Array.from(groups, ([name, data]) => ({ name, ...data })) };
   });
 
   let analyzeBtnEl = $state<HTMLButtonElement | null>(null);
@@ -87,6 +89,7 @@
     if (!Number.isFinite(next) || next <= 0) return;
     usageUi.telemetryHours = next;
     t.hours = next;
+    t.operationPage = 0;
     void t.load(false);
   }
 
@@ -102,7 +105,12 @@
 </script>
 
 <section class="otto-usage" aria-label="Otto application usage">
-  <p class="intro">Application performance on this Mac: page rendering, server operations, CPU and memory. Agent tokens and cost stay on the Usage page and its Report.</p>
+  {#if usage.status?.available}
+    <details class="system" bind:open={usageUi.systemOpen}>
+      <summary>System and Otto daemon CPU and memory</summary>
+      {#if usageUi.systemOpen}<LazyMount lazy={SystemLoad} what="system load" variant="compact" props={{ intervalSecs: usage.status.metrics_interval_secs }} />{/if}
+    </details>
+  {/if}
   <LoadState what="application telemetry" loading={t.loading} empty={!t.config} error={t.loadError} onretry={() => void t.load(true)}>
     {#if t.config}
       <form class="settings" onsubmit={(event) => { event.preventDefault(); void t.save(); }}>
@@ -158,12 +166,13 @@
   {/if}
   {#if t.overview}
     <div class="section-heading"><h2>Application health</h2><label class="toggle">Window <select class="input" value={usageUi.telemetryHours} onchange={handleHoursChange}><option value={1}>Last hour</option><option value={6}>Last 6 hours</option><option value={24}>Last day</option><option value={168}>Last week</option></select></label></div>
-    {#if resources.length}
+    {#if resources.processes.length}
+      <p class="hint">Last {plural(t.overview.hours, 'hour')} · Each point shows the peak in that interval.{#if resources.hostLoad !== null} Latest one-minute system load {fmt(resources.hostLoad)}.{/if}</p>
       <div class="resource-grid">
-        {#each resources as resource (resource.name)}
+        {#each resources.processes as resource (resource.name)}
           <article class="resource"><h3>{resource.name}</h3>
             <div class="num-inline">{resource.cpu === null ? 'CPU unavailable' : `${fmt(resource.cpu)}% CPU`} · {resource.rss === null ? 'Memory unavailable' : `${formatBytes(resource.rss * 1048576)} RAM`}</div>
-            {#if resource.load !== null}<p class="num-inline">Host load (1 minute): {fmt(resource.load)}</p>{/if}
+            <p class="hint num-inline">Latest interval · {date(resource.timestamp)}</p>
             {#if resource.peakCpu !== null}<MetricChart series={[{ label: `${resource.name} CPU`, points: resource.points }]} unit="percent" height={120} />{/if}
             {#if resource.peakRss !== null}<MetricChart series={[{ label: `${resource.name} RAM`, points: resource.memory }]} unit="bytes" height={120} />{/if}
             <p class="hint num-inline">{resource.peakCpu === null ? 'CPU peak unavailable' : `Peak CPU ${fmt(resource.peakCpu)}%`} · {resource.peakRss === null ? 'Memory peak unavailable' : `Peak RAM ${formatBytes(resource.peakRss * 1048576)}`}</p>
@@ -171,13 +180,14 @@
         {/each}
       </div>
     {:else}<p class="hint">No resource samples yet. Enable collection and use Otto to record activity.</p>{/if}
-    <p class="hint">CPU may exceed 100% across multiple cores. Durations measure wall time, including waiting; they are not CPU time.</p>
+    <p class="hint">Process CPU may exceed 100% across multiple cores. Durations include time spent waiting.</p>
     <div class="section-heading"><h2>Slow operations</h2><button class="btn small" bind:this={analyzeBtnEl} onclick={() => void t.analyze()} disabled={t.analyzing || !t.status?.collector_ready}>{t.analyzing ? 'Analyzing…' : 'Analyze now'}</button></div>
-    <p class="hint">Up to {t.config?.suggestion_limit ?? 100} slow-operation suggestions, plus resource alerts. Calls must exceed the per-call threshold; frequent fast calls alone do not qualify. Last analysis: {date(t.status?.last_analysis_at)}. Next: {date(t.status?.next_analysis_at)}.</p>
+    <p class="hint">Suggestions use the saved analysis window and minimum call count. Last analysis · {date(t.status?.last_analysis_at)}. Next · {date(t.status?.next_analysis_at)}.</p>
     {#if active.length}
       <div class="suggestions" bind:this={suggestionsEl} use:announceShown={`${plural(active.length, 'open performance suggestion')}.`}>
         {#each active as item, idx (item.id)}
           <article class="suggestion"><h3>{item.component} · {item.name}</h3><p>{item.action}</p>
+            <p class="hint">Window · {plural(item.window_hours, 'hour')}</p>
             {#if item.kind === 'resource'}<p class="hint num-inline">{fmt(item.count)} spikes · CPU {item.peak_cpu_percent === null ? 'unavailable' : `${fmt(item.peak_cpu_percent)}%`} · RAM {item.peak_rss_mb === null ? 'unavailable' : formatBytes(item.peak_rss_mb * 1048576)} · {date(item.observed_at)}</p>{:else}<p class="hint num-inline">{fmt(item.count)} calls · p95 {formatSeconds(item.p95_ms / 1000)} · max {formatSeconds(item.max_ms / 1000)} · {date(item.observed_at)}</p>{/if}
             <div class="actions">
               {#if item.trace_id}<button class="btn small" onclick={() => void t.openTrace(item.trace_id)}>View trace</button>{/if}
@@ -192,14 +202,26 @@
         {/each}
       </div>
     {:else}<p class="hint">No open performance suggestions. The next analysis needs enough slow calls or resource spikes to produce evidence.</p>{/if}
-    <h2>Measured operations</h2>
-    {#if t.overview.operations.length}
+    <div class="section-heading">
+      <h2>Measured operations · last {plural(t.operationHours, 'hour')}</h2>
+      <div class="actions">
+        <label class="toggle">Module
+          <select class="input" value={t.operationModule} onchange={(e) => { t.operationModule = e.currentTarget.value; t.operationPage = 0; }}>
+            <option value="">All modules</option>
+            {#each table.modules as name (name)}<option value={name}>{name}</option>{/each}
+          </select>
+        </label>
+        <label class="toggle"><input type="checkbox" bind:checked={t.slowOnly} onchange={() => (t.operationPage = 0)} /> p95 ≥ {formatSeconds(t.slowThresholdMs / 1000)}</label>
+      </div>
+    </div>
+    {#if table.rows.length}
       <div class="table-scroll" use:scrollFocus role="region" aria-label="Operation latency table">
         <table><thead><tr><th scope="col">Operation</th><th scope="col" class="num">Calls</th><th scope="col" class="num">p50</th><th scope="col" class="num">p95</th><th scope="col" class="num">Max</th><th scope="col" class="num">Errors</th><th scope="col">Evidence</th></tr></thead>
-          <tbody>{#each operations as op (`${op.component}:${op.name}`)}<tr><th scope="row"><span>{op.component}</span><code>{op.name}</code></th><td class="num">{fmt(op.count)}</td><td class="num">{formatSeconds(op.p50_ms / 1000)}</td><td class="num">{formatSeconds(op.p95_ms / 1000)}</td><td class="num">{formatSeconds(op.max_ms / 1000)}</td><td class="num">{fmt(op.errors)}</td><td>{#if op.trace_id}<button class="btn small" onclick={() => void t.openTrace(op.trace_id)}>Trace</button>{:else}—{/if}</td></tr>{/each}</tbody>
+          <tbody>{#each table.rows as op (`${op.component}:${op.name}`)}<tr><th scope="row"><span>{op.component}</span><code>{op.name}</code></th><td class="num">{fmt(op.count)}</td><td class="num">{formatSeconds(op.p50_ms / 1000)}</td><td class="num">{formatSeconds(op.p95_ms / 1000)}</td><td class="num">{formatSeconds(op.max_ms / 1000)}</td><td class="num">{fmt(op.errors)}</td><td>{#if op.trace_id}<button class="btn small" aria-label="Trace slowest {op.component} {op.name} call" onclick={() => void t.openTrace(op.trace_id)}>Trace</button>{:else}—{/if}</td></tr>{/each}</tbody>
         </table>
       </div>
-      {#if operationPages > 1}<nav class="actions" aria-label="Operation pages"><button class="btn small" disabled={t.operationPage === 0} onclick={() => t.operationPage--}>Previous</button><span class="num-inline">Page {Math.min(t.operationPage + 1, operationPages)} of {operationPages}</span><button class="btn small" disabled={t.operationPage >= operationPages - 1} onclick={() => t.operationPage++}>Next</button></nav>{/if}
+      {#if table.pages > 1}<nav class="actions" aria-label="Operation pages"><button class="btn small" disabled={table.page === 0} onclick={() => (t.operationPage = table.page - 1)}>Previous</button><span class="num-inline">Page {table.page + 1} of {table.pages}</span><button class="btn small" disabled={table.page >= table.pages - 1} onclick={() => (t.operationPage = table.page + 1)}>Next</button></nav>{/if}
+    {:else if t.overview.operations.length}<p class="hint">No matching operations. Choose another module or adjust the latency filter.</p>
     {:else}<p class="hint">No operations in this window. Open a page or run an operation after enabling collection.</p>{/if}
   {/if}
   <div class="section-heading"><h2>Native profiling</h2><button class="btn small" onclick={() => void t.viewLatestProfile()}>View latest profile</button><button class="btn small" onclick={() => void t.capture()} disabled={t.capturing || !t.status?.enabled || !t.config?.native_profiling || !t.status?.native_profiling_supported}>{t.capturing ? 'Capturing…' : 'Capture short profile'}</button></div>
@@ -210,7 +232,7 @@
   <Modal title="Trace detail" width={680} onclose={() => t.closeTrace()}>
     <LoadState what="trace" loading={t.traceBusy} empty={!t.trace.length} error={t.traceError} onretry={() => { if (t.traceId) void t.openTrace(t.traceId); }}>
       {#snippet emptyView()}<p>This trace has expired or has not reached local storage yet.</p>{/snippet}
-      <ol class="trace-list">{#each t.trace as span (span.span_id)}<li><code>{span.name}</code><span class="num-inline">{span.component} · {formatSeconds(span.duration_ms / 1000)} · {span.status}</span><small>Span {span.span_id}{span.parent_span_id ? ` · parent ${span.parent_span_id}` : ' · root'}</small></li>{/each}</ol>
+      <ol class="trace-list">{#each t.trace as span (span.span_id)}<li><code>{span.name}</code><span class="num-inline">{date(span.start_unix_nano / 1e9)} · {span.component} · {formatSeconds(span.duration_ms / 1000)} · {span.status}</span><small>Span {span.span_id}{span.parent_span_id ? ` · parent ${span.parent_span_id}` : ' · root'}</small></li>{/each}</ol>
     </LoadState>
   </Modal>
 {/if}
@@ -218,7 +240,8 @@
 
 <style>
   .otto-usage { display: flex; flex-direction: column; gap: 16px; min-inline-size: 0; }
-  .intro, .hint, .saved { color: var(--text-dim); margin: 0; font-size: var(--fs-s); line-height: 1.5; }
+  .system summary { cursor: pointer; font-weight: 600; padding-block: 10px; }
+  .hint, .saved { color: var(--text-dim); margin: 0; font-size: var(--fs-s); line-height: 1.5; }
   .saved { color: var(--success); }
   .settings { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; border: 1px solid var(--border); border-radius: var(--radius-l); padding: 16px; }
   .settings details { inline-size: 100%; }

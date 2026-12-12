@@ -274,6 +274,7 @@
     title="MCP Control Plane"
     more={hasMore ? headerMenu : undefined}
   >
+    {#snippet titleContent()}MCP<span class:sr-only={viewport.isPhone}>{' Control Plane'}</span>{/snippet}
     {#snippet badge()}
       {#if ws.current}
         <span class="workspace-badge">

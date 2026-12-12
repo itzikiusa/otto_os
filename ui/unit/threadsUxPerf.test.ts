@@ -137,6 +137,35 @@ test('RuntimeViews retains LRU cache of 10 parked projections + scrollTop and ca
   assert.equal(h.views.projections['s-11']?.lastSequence, 11, 'newest s-11 retained');
 });
 
+test('parked reading anchors and work choices stay with their connection, workspace and pane', async () => {
+  const h = makeRuntimeViewsHarness();
+  const close = h.views.open('same-id');
+  h.gates.shift()!.resolve(makeReplay('same-id', 7));
+  await flush();
+  const local = 'local/ws-a/left';
+  const remote = 'remote/ws-a/left';
+  const anchor = { attribute: 'data-rt-msg', id: 'm-7', rowTop: -34 };
+  h.views.saveScroll('same-id', 423, false, local, anchor);
+  h.views.rowChoices('same-id', local).set('fold:a', true);
+  h.views.saveScroll('same-id', 721, true, remote, anchor);
+  close();
+  assert.equal(h.views.getSavedScrollState('same-id', local)?.anchor, anchor);
+  assert.equal(h.views.getSavedScrollState('same-id', remote)?.anchor, null);
+  assert.equal(h.views.rowChoices('same-id', local).get('fold:a'), true);
+  for (const other of [remote, 'local/ws-b/left', 'local/ws-a/right']) {
+    assert.equal(h.views.rowChoices('same-id', other).get('fold:a'), undefined);
+    if (other !== remote) assert.equal(h.views.getSavedScrollState('same-id', other), null);
+  }
+  const toggles = h.views.rowChoices('same-id', local);
+  for (let n = 0; n < 300; n++) toggles.set('step-' + n, true);
+  h.views.saveScroll('same-id', 425, false, local, anchor);
+  assert.equal(toggles.size, 256);
+  assert.equal(toggles.get('step-299'), true);
+  h.views.evict('same-id');
+  assert.equal(h.views.getSavedScrollState('same-id', local), null);
+  assert.equal(h.views.rowChoices('same-id', local).size, 0);
+});
+
 test('runtimeThreads.loadAll coalesces concurrent calls, respects freshness TTL, and marks workspaces loaded', async () => {
   let calls = 0;
   const gate = deferred<RuntimeSession[]>();
@@ -193,9 +222,12 @@ test('runtimeThreads.loadAll coalesces concurrent calls, respects freshness TTL,
 
 test('threadsStore persists sidebarSearch, historyExpanded, workingExpanded, foldedFamilies, and clamped splitRatio', () => {
   const storage = new Map<string, string>();
-  const make = () => loadSource(
+  const make = (windowId = 'main') => loadSource(
     new URL('../src/modules/threads/threadsStore.svelte.ts', import.meta.url),
     {
+      '../../lib/win': loadSource(new URL('../src/lib/win.ts', import.meta.url), {}, {
+        URLSearchParams, window: { location: { search: '?win=' + windowId } },
+      }),
       '../../lib/api/client': { api: {} },
       '../../lib/live': { onLive: () => () => {} },
       '../../lib/router.svelte': { router: {} },
@@ -231,4 +263,9 @@ test('threadsStore persists sidebarSearch, historyExpanded, workingExpanded, fol
   assert.equal(t2.workingExpanded, false);
   assert.deepEqual(JSON.parse(JSON.stringify(t2.foldedFamilies)), { 'fam-1': false });
   assert.equal(t2.splitRatio, 75);
+  const secondWindow = make('second');
+  assert.equal(secondWindow.sidebarSearch, '');
+  secondWindow.setSidebarSearch('separate');
+  assert.equal(make('second').sidebarSearch, 'separate');
+  assert.equal(make().sidebarSearch, 'billing');
 });

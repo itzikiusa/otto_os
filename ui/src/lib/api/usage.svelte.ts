@@ -1,5 +1,5 @@
-// Usage & metrics API: types mirroring otto-usage's DTOs, plus a small reactive
-// store the Usage dashboard reads. Root sees every session; a non-root caller
+// Usage & metrics API and the reactive store the Usage dashboard reads.
+// Root sees every session; a non-root caller
 // holding Usage:View sees only the sessions they created (`scope: 'own'`).
 
 import { api } from './client';
@@ -7,292 +7,14 @@ import { pollWhileVisible, type Poller } from '../poll';
 import { toasts } from '../toast.svelte';
 import { loadErrorText } from '../loadError';
 import { exportCsv, downloadJson } from '../components/exporters';
-import type { Id } from './types';
+import type { MetricPoint, UsageSummary, UsageReport, CcusageCheck, UsageStatus, UsageConfigReq, UsageBudgetConfig, UsageBudgetStatus } from './types/usage';
+export type * from './types/usage';
 import { announceModule } from '../lazyModule';
 
 /** Sessions the report page loads first (one past the 100 it shows, so it
  *  knows whether "Show more" has anything to fetch) vs the full export. */
 const REPORT_PAGE_SESSIONS = 101;
 const REPORT_FULL_SESSIONS = 1000;
-
-export interface ProviderUsage {
-  provider: string;
-  events: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  total_tokens: number;
-  cost_usd: number;
-}
-
-export interface DailyUsage {
-  day: string;
-  events: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  total_tokens: number;
-  cost_usd: number;
-}
-
-export interface SessionUsage {
-  session_id: string;
-  workspace_id: string;
-  provider: string;
-  /** Most-common model used by this session (any(model) from ClickHouse). */
-  model: string;
-  events: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  total_tokens: number;
-  cost_usd: number;
-  last_active: string;
-  /** Otto session title (pane name) — null for external sessions. */
-  title: string | null;
-  /** "review" | "product" | "channel" | "agent" | … — null for external. */
-  kind: string | null;
-  /** Human-readable workspace name — null for external. */
-  workspace_name: string | null;
-  /** True when cost was estimated via the Opus-tier FALLBACK (unrecognised
-   *  model). The UI renders these as "estimated". */
-  fallback_priced?: boolean | null;
-}
-
-/** Per-feature (by-kind) rollup: usage grouped by the kind of Otto work
- *  (review / product / channel / agent / connection / external …) rather than by
- *  provider. Built server-side by classifying each session. */
-export interface FeatureUsage {
-  /** "review" | "product" | "channel" | "agent" | "connection" | "external" | … */
-  feature: string;
-  events: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  total_tokens: number;
-  cost_usd: number;
-  /** Distinct sessions that contributed to this bucket. */
-  sessions: number;
-}
-
-export interface MetricPoint {
-  ts: string;
-  cpu_pct: number;
-  mem_used_mb: number;
-  mem_total_mb: number;
-  mem_pct: number;
-  load_avg_1: number;
-  process_rss_mb: number;
-  process_cpu_pct: number;
-  active_sessions: number;
-}
-
-export interface UsageSummary {
-  days: number;
-  total_events: number;
-  total_input_tokens: number;
-  total_output_tokens: number;
-  total_cache_read_tokens: number;
-  total_cache_write_tokens: number;
-  total_tokens: number;
-  total_cost_usd: number;
-  providers: ProviderUsage[];
-  daily: DailyUsage[];
-  /** The biggest 50 sessions of the window. */
-  sessions: SessionUsage[];
-  /** Sessions with usage (tokens or cost) in the window and scope. */
-  session_count: number;
-  /** Per-feature (by-kind) rollup — review / product / channel / agent / … */
-  by_kind: FeatureUsage[];
-  /** Per-(provider, model) token rollup over the window, biggest first. */
-  models?: ModelUsage[];
-  /** Per-(day, provider, model) token rollup — feeds the model chart. */
-  daily_models?: DailyModelUsage[];
-  /** "all" (root: every session) | "own" (non-root: only sessions you created). */
-  scope?: 'all' | 'own';
-}
-
-/** Token rollup for one (provider, model) pair. */
-export interface ModelUsage {
-  provider: string;
-  model: string;
-  events: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  total_tokens: number;
-  cost_usd: number;
-}
-
-/** Token rollup for one (day, provider, model) triple. */
-export interface DailyModelUsage {
-  day: string;
-  provider: string;
-  model: string;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  total_tokens: number;
-  cost_usd: number;
-}
-
-/** Token rollup for one calendar month (`YYYY-MM`). */
-export interface MonthlyUsage {
-  month: string;
-  events: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  total_tokens: number;
-  cost_usd: number;
-}
-
-/** Four token buckets + their sum + the estimated cost. */
-export interface TokenTotals {
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  total_tokens: number;
-  cost_usd: number;
-}
-
-/** `GET /usage/report?days=N&otto_only=B` — ccusage-style report tables. */
-export interface UsageReport {
-  days: number;
-  generated_at: string;
-  priced_as_of: string;
-  scope: 'all' | 'own';
-  otto_only: boolean;
-  totals: TokenTotals;
-  daily: DailyUsage[];
-  monthly: MonthlyUsage[];
-  models: ModelUsage[];
-  /** Only with `include=daily_models` (the export); empty otherwise. */
-  daily_models: DailyModelUsage[];
-  /** Up to `sessions_limit` (default 100, max 1000) sessions, biggest
-   *  first (enriched like the summary's). */
-  sessions: SessionUsage[];
-}
-
-export interface CcusageDiffRow {
-  provider: string;
-  model: string;
-  ours: TokenTotals;
-  theirs: TokenTotals;
-}
-
-export interface CcusageDayRow {
-  day: string;
-  ours: TokenTotals;
-  theirs: TokenTotals;
-}
-
-/** `POST /usage/ccusage-check {days?}` (root) — runs `npx ccusage` on demand
- *  and compares it with Otto's numbers over the same dates (all sessions,
- *  external included). `ran=false` + `error` when npx is missing, ccusage
- *  failed / timed out, or its output didn't parse. */
-export interface CcusageCheck {
-  ran: boolean;
-  command: string;
-  duration_ms: number;
-  error?: string | null;
-  since: string;
-  until: string;
-  totals_ours: TokenTotals;
-  totals_theirs: TokenTotals;
-  rows: CcusageDiffRow[];
-  daily: CcusageDayRow[];
-}
-
-export interface UsageStatus {
-  available: boolean;
-  enabled: boolean;
-  binary: string | null;
-  version: string | null;
-  data_dir: string;
-  retention_days: number;
-  metrics_interval_secs: number;
-  usage_rows: number;
-  metric_rows: number;
-  disk_bytes: number;
-  /** Date the pricing rate table was last reconciled (YYYY-MM-DD). Used by the
-   *  UI to label cost estimates as "priced as of <date>". */
-  priced_as_of?: string | null;
-  /** The transcript tailer's ingestion state (PC-2). Absent until the daemon
-   *  starts one; `retrying` / `stopped` mean new usage isn't being recorded. */
-  tailer?: { state: 'running' | 'retrying' | 'stopped'; cause?: string | null };
-  /** When the usage database went down (RFC 3339); absent while it is up.
-   *  The daemon retries in the background. */
-  outage_since?: string | null;
-  /** How full the ingestion journal is (0–1). At 1 new usage stops being
-   *  recorded until the database is back. */
-  journal_fill?: number | null;
-}
-
-export interface UsageConfigReq {
-  enabled?: boolean;
-  retention_days?: number;
-  metrics_interval_secs?: number;
-  clickhouse_path?: string;
-}
-
-// --- Usage budgets (opt-in spend caps) ------------------------------------
-
-export interface WorkspaceBudget {
-  workspace_id: Id;
-  /** USD cap over the window; 0 = no cap. */
-  monthly_usd: number;
-}
-
-export interface ProviderBudget {
-  provider: string;
-  monthly_usd: number;
-}
-
-export interface UsageBudgetConfig {
-  /** Master opt-in; false = budgets are informational only (default). */
-  enforce: boolean;
-  /** When enforcing, true = hard block on exceed; false = warn only (default). */
-  block_on_exceed: boolean;
-  /** Window the caps apply to, in days (default 30). */
-  window_days: number;
-  workspaces: WorkspaceBudget[];
-  providers: ProviderBudget[];
-}
-
-export interface BudgetStatusRow {
-  /** "workspace" | "provider". */
-  scope: string;
-  /** Workspace id or provider name. */
-  key: string;
-  /** Workspace name / provider name when resolvable. */
-  label: string | null;
-  limit_usd: number;
-  spent_usd: number;
-  /** spent / limit (0 when no limit). */
-  used_fraction: number;
-  /** Spend crossed the 80% warn line. */
-  warning: boolean;
-  /** Spend met/exceeded the cap. */
-  exceeded: boolean;
-}
-
-export interface UsageBudgetStatus {
-  config: UsageBudgetConfig;
-  window_days: number;
-  rows: BudgetStatusRow[];
-  /** The usage engine couldn't report spend (error-handling-5-07): rows are
-   *  not a zero-spend reading. Absent/false on a normal answer. */
-  spend_unavailable?: boolean;
-}
 
 /** Maximum time between background metrics refreshes driven by `applyMetricsTick`
  *  (capped poll fallback). Even if WS events come faster, we only re-fetch once
@@ -307,6 +29,7 @@ class UsageStore {
   /** Server payload, replaced wholesale on every fetch — `$state.raw`, no
    *  deep proxy over 180 points (X2). */
   metrics: MetricPoint[] = $state.raw([]);
+  metricsError = $state<string | null>(null);
   /** Selected look-back window for usage rollups, in days. */
   days = $state(30);
   /** When true, show only sessions that ran inside Otto (exclude the user's own
@@ -347,9 +70,15 @@ class UsageStore {
   ccusageRunning = $state(false);
   ccusageError = $state<string | null>(null);
 
-  // --- Auto-refresh (opt-in) -----------------------------------------------
+  // --- Auto-refresh (visible Usage page only) -----------------------------------------------
   /** Whether the dashboard should auto-refresh the full summary on a timer. */
-  autoRefresh = $state(false);
+  autoRefresh = $state(true);
+  private readers = 0;
+  private reportReaders = 0;
+  private statusSeq = 0;
+  private loadSeq = 0;
+  summaryAt = $state<number | null>(null);
+  summaryOttoOnly = $state(true);
   private autoRefreshPoll: Poller | null = null;
   /** Default auto-refresh cadence in ms (mirrors the Brokers panel pattern). */
   static readonly AUTO_REFRESH_MS = 60_000;
@@ -361,11 +90,34 @@ class UsageStore {
   /** Summaries already loaded, by window + scope: a range click back to one
    *  shows it at once with no request. Emptied by `loadAll` (open, Refresh,
    *  auto-refresh), which reloads the current one. */
-  private summaries = new Map<string, UsageSummary>();
+  private summaries = new Map<string, { value: UsageSummary; at: number }>();
+
+  /** All ranges, reports and provider labels belong to one signed-in user.
+   *  Dropping the displayed rows alone lets an old response refill the cache. */
+  private authEpoch = 0;
+  resetAuthContext(): void {
+    ++this.authEpoch;
+    ++this.summarySeq;
+    ++this.statusSeq;
+    ++this.reportSeq;
+    ++this.loadSeq;
+    ++this.budgetsSeq;
+    this.summaries.clear();
+    this.status = this.summary = this.report = this.budgets = this.ccusage = null;
+    this.statusError = this.summaryError = this.reportError = this.budgetsError = this.ccusageError = null;
+    this.summaryAt = null;
+    this.loading = this.reportLoading = this.ccusageRunning = this.reportFull = false;
+    this.savingBudgets = this.installing = this.saving = false;
+    this.ottoOnly = true;
+    this.metrics = [];
+    this.metricsError = null;
+    this.metricsFetching = false;
+    this.lastMetricsFetch = 0;
+  }
 
   // --- Metrics-tick throttle -----------------------------------------------
   private lastMetricsFetch = 0;
-  private metricsFetching = false;
+  metricsFetching = $state(false);
   /** Mounted readers of `metrics` (the Usage page). The `usage_metrics_tick`
    *  refetch runs only while one is mounted — it used to refetch 180 minutes of
    *  points every minute for the app's lifetime after one visit (SF-10). */
@@ -388,11 +140,14 @@ class UsageStore {
   }
 
   async loadStatus(): Promise<void> {
+    const mine = ++this.statusSeq;
     try {
-      this.status = await api.get<UsageStatus>('/usage/status');
+      const status = await api.get<UsageStatus>('/usage/status');
+      if (mine !== this.statusSeq) return;
+      this.status = status;
       this.statusError = null;
     } catch (e) {
-      this.statusError = loadErrorText(e);
+      if (mine === this.statusSeq) this.statusError = loadErrorText(e);
     }
   }
 
@@ -400,60 +155,71 @@ class UsageStore {
    *  root-only system metrics load when the page shows System load
    *  (`loadMetrics`), never on open. */
   async loadAll(): Promise<void> {
+    const load = ++this.loadSeq;
+    const mine = ++this.summarySeq;
+    this.summaries.clear();
     this.loading = true;
-    const budgets = this.loadBudgets();
-    // Fire status and summary in parallel when status is unknown or available;
-    // skip the speculative summary only when the engine is already known off.
-    let mine: number | null = null;
-    let cache: Map<string, UsageSummary> | null = null;
-    let key = '';
-    const startSummary = () => {
-      mine = ++this.summarySeq;
-      // A new map, not clear(): an earlier response writes into the old one.
-      cache = this.summaries = new Map();
-      key = this.summaryQuery();
-      return api.get<UsageSummary>(`/usage/summary?${key}`);
-    };
-    const specSummary =
-      this.status === null || this.status.available
-        ? startSummary().then((v) => ({ ok: true as const, v }), (err: unknown) => ({ ok: false as const, err }))
-        : Promise.resolve(null);
+    const budgets = this.admin ? this.loadBudgets() : Promise.resolve();
+    // Keep status + summary concurrent. An early scope click while status
+    // is unknown cannot issue its own read, so re-check the query afterwards.
+    const key = this.summaryQuery();
+    const pending = this.status?.available !== false
+      ? api.get<UsageSummary>(`/usage/summary?${key}`, undefined, { noDedupe: true })
+          .then((value) => ({ ok: true as const, value }), (err: unknown) => ({ ok: false as const, err }))
+      : null;
     try {
-      const [, sumRes] = await Promise.all([this.loadStatus(), specSummary]);
+      await this.loadStatus();
+      if (load !== this.loadSeq) return;
       if (this.status?.available) {
-        const summary = sumRes ? (sumRes.ok ? sumRes.v : (() => { throw sumRes.err; })()) : await startSummary();
-        cache!.set(key, summary);
-        if (mine === this.summarySeq) {
-          this.summary = summary;
-          this.summaryError = null;
-        }
         if (this.metricsSubscribers > 0) void this.loadMetrics();
-        if (this.report) void this.loadReport();
+        if (this.reportReaders > 0 && !this.reportLoading) void this.loadReport(this.reportFull);
+        if (mine !== this.summarySeq) return;
+        if (!pending || this.summaryQuery() !== key) {
+          await this.refreshSummary();
+          return;
+        }
+        const result = await pending;
+        if (mine !== this.summarySeq) return;
+        if (!result.ok) throw result.err;
+        this.acceptSummary(key, result.value);
       } else if (this.status) {
+        ++this.summarySeq;
         this.summary = null;
+        this.summaryAt = null;
         this.metrics = [];
+        this.loading = false;
       }
     } catch (e) {
       if (mine === this.summarySeq) this.summaryError = loadErrorText(e);
-    }
-    try {
-      await budgets;
     } finally {
-      this.loading = false;
+      if (mine === this.summarySeq) this.loading = false;
+      await budgets;
     }
   }
 
+  private acceptSummary(key: string, value: UsageSummary, at = Date.now()): void {
+    this.summaries.set(key, { value, at });
+    this.summaryAt = at;
+    this.summaryOttoOnly = this.admin ? this.ottoOnly : true;
+    this.summary = value;
+    this.summaryError = null;
+  }
+
   /** System CPU/RAM samples (root-only) — loaded by the System load view. */
-  async loadMetrics(): Promise<void> {
+  async loadMetrics(background = false): Promise<void> {
     if (!this.admin || this.metricsFetching) return;
+    const epoch = this.authEpoch;
     this.metricsFetching = true;
     this.lastMetricsFetch = Date.now();
     try {
-      this.metrics = await api.get<MetricPoint[]>('/usage/metrics?minutes=180');
-    } catch {
-      /* the view keeps "Collecting samples…"; sparkline lag is benign */
+      const points = await (background ? api.bg : api).get<MetricPoint[]>('/usage/metrics?minutes=180');
+      if (epoch !== this.authEpoch) return;
+      this.metrics = points;
+      this.metricsError = null;
+    } catch (e) {
+      if (epoch === this.authEpoch) this.metricsError = loadErrorText(e);
     } finally {
-      this.metricsFetching = false;
+      if (epoch === this.authEpoch) this.metricsFetching = false;
     }
   }
 
@@ -476,31 +242,36 @@ class UsageStore {
 
   /** Persist the budget config and refresh the status. */
   async saveBudgets(cfg: UsageBudgetConfig): Promise<boolean> {
+    const epoch = this.authEpoch;
     this.savingBudgets = true;
     ++this.budgetsSeq;
     try {
-      this.budgets = await api.put<UsageBudgetStatus>('/usage/budgets', cfg);
+      const next = await api.put<UsageBudgetStatus>('/usage/budgets', cfg);
+      if (epoch !== this.authEpoch) return false;
+      this.budgets = next;
       toasts.success('Budgets saved');
       return true;
     } catch (e) {
       toasts.error('Couldn’t save budgets', loadErrorText(e));
       return false;
     } finally {
-      // Ignore refreshes begun before or during this mutation.
-      ++this.budgetsSeq;
-      this.savingBudgets = false;
+      if (epoch === this.authEpoch) {
+        // Ignore refreshes begun before or during this mutation.
+        ++this.budgetsSeq;
+        this.savingBudgets = false;
+      }
     }
   }
 
   async setDays(days: number): Promise<void> {
     this.days = days;
-    await Promise.all([this.refreshSummary(), this.report ? this.loadReport() : Promise.resolve()]);
+    await Promise.all([this.refreshSummary(), this.reportReaders > 0 ? this.loadReport() : Promise.resolve()]);
   }
 
   /** Toggle the Otto-only vs all-sessions view and reload. */
   async setOttoOnly(ottoOnly: boolean): Promise<void> {
     this.ottoOnly = ottoOnly;
-    await Promise.all([this.refreshSummary(), this.report ? this.loadReport() : Promise.resolve()]);
+    await Promise.all([this.refreshSummary(), this.reportReaders > 0 ? this.loadReport() : Promise.resolve()]);
   }
 
   /** Load the ccusage-style report for the current window + scope. Slim by
@@ -539,14 +310,16 @@ class UsageStore {
    *  request failure (timeout, 403…) lands in `ccusageError`. */
   async runCcusage(days: number): Promise<void> {
     if (this.ccusageRunning) return;
+    const epoch = this.authEpoch;
     this.ccusageRunning = true;
     this.ccusageError = null;
     try {
-      this.ccusage = await api.post<CcusageCheck>('/usage/ccusage-check', { days });
+      const check = await api.post<CcusageCheck>('/usage/ccusage-check', { days });
+      if (epoch === this.authEpoch) this.ccusage = check;
     } catch (e) {
-      this.ccusageError = loadErrorText(e);
+      if (epoch === this.authEpoch) this.ccusageError = loadErrorText(e);
     } finally {
-      this.ccusageRunning = false;
+      if (epoch === this.authEpoch) this.ccusageRunning = false;
     }
   }
 
@@ -572,12 +345,31 @@ class UsageStore {
 
   // --- Auto-refresh toggle (mirrors Brokers pattern) -----------------------
 
-  /** Turn opt-in auto-refresh on or off. When on, fires every `AUTO_REFRESH_MS`. */
+  /** A background dashboard may be unmounted without losing the person's
+   *  refresh choice. Never pull a whole report after its table is closed. */
+  watchPage(): () => void {
+    this.readers++;
+    this.setAutoRefresh(this.autoRefresh);
+    return () => {
+      if (--this.readers === 0) {
+        this.autoRefreshPoll?.stop();
+        this.autoRefreshPoll = null;
+      }
+    };
+  }
+
+  watchReport(): () => void {
+    this.reportReaders++;
+    void this.loadReport();
+    return () => { this.reportReaders--; };
+  }
+
+  /** Fire only while a reader is on screen. */
   setAutoRefresh(on: boolean): void {
     this.autoRefresh = on;
-    if (on) {
+    if (on && this.readers) {
       // Shared poll chain: no overlapping loadAll, paused while hidden.
-      this.autoRefreshPoll ??= pollWhileVisible(() => this.loadAll(), {
+      this.autoRefreshPoll ??= pollWhileVisible(() => this.loading ? undefined : this.loadAll(), {
         ms: UsageStore.AUTO_REFRESH_MS,
         immediate: false,
       });
@@ -598,20 +390,7 @@ class UsageStore {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     const now = Date.now();
     if (now - this.lastMetricsFetch < METRICS_REFRESH_THROTTLE_MS) return;
-    if (this.metricsFetching) return;
-    this.metricsFetching = true;
-    this.lastMetricsFetch = now;
-    api.bg
-      .get<MetricPoint[]>('/usage/metrics?minutes=180')
-      .then((m) => {
-        this.metrics = m;
-      })
-      .catch(() => {
-        /* silent — sparkline lag is benign */
-      })
-      .finally(() => {
-        this.metricsFetching = false;
-      });
+    void this.loadMetrics(true);
   }
 
   private async refreshSummary(): Promise<void> {
@@ -619,21 +398,15 @@ class UsageStore {
     const mine = ++this.summarySeq;
     const key = this.summaryQuery();
     const known = this.summaries.get(key);
-    if (known) {
-      this.summary = known;
-      this.summaryError = null;
+    if (known && Date.now() - known.at < UsageStore.AUTO_REFRESH_MS) {
+      this.acceptSummary(key, known.value, known.at);
       this.loading = false;
       return;
     }
-    const cache = this.summaries;
     this.loading = true;
     try {
       const summary = await api.get<UsageSummary>(`/usage/summary?${key}`);
-      cache.set(key, summary);
-      if (mine === this.summarySeq) {
-        this.summary = summary;
-        this.summaryError = null;
-      }
+      if (mine === this.summarySeq) this.acceptSummary(key, summary);
     } catch (e) {
       if (mine === this.summarySeq) this.summaryError = loadErrorText(e);
     } finally {
@@ -689,6 +462,7 @@ class UsageStore {
         kind: s.kind ?? '',
         workspace: s.workspace_name ?? '',
         provider: s.provider,
+        account: s.account_label ?? '',
         model: s.model,
         events: s.events,
         input_tokens: s.input_tokens,
@@ -732,10 +506,13 @@ class UsageStore {
   /** Install/update ClickHouse via the official installer (large download). */
   async install(): Promise<void> {
     if (this.installing) return;
+    const epoch = this.authEpoch;
     this.installing = true;
     toasts.info('Installing ClickHouse…', 'Downloading the engine — this can take a few minutes.');
     try {
-      this.status = await api.post<UsageStatus>('/usage/install', {});
+      const next = await api.post<UsageStatus>('/usage/install', {});
+      if (epoch !== this.authEpoch) return;
+      this.status = next;
       if (this.status.available) {
         toasts.success('ClickHouse ready', this.status.version ?? 'installed');
         await this.loadAll();
@@ -745,15 +522,18 @@ class UsageStore {
     } catch (e) {
       toasts.error('Couldn’t install', loadErrorText(e));
     } finally {
-      this.installing = false;
+      if (epoch === this.authEpoch) this.installing = false;
     }
   }
 
   /** False when the daemon refused (the sheet stays open with the edits). */
   async saveConfig(req: UsageConfigReq): Promise<boolean> {
+    const epoch = this.authEpoch;
     this.saving = true;
     try {
-      this.status = await api.put<UsageStatus>('/usage/config', req);
+      const next = await api.put<UsageStatus>('/usage/config', req);
+      if (epoch !== this.authEpoch) return false;
+      this.status = next;
       toasts.success('Usage settings saved');
       await this.loadAll();
       return true;
@@ -761,12 +541,13 @@ class UsageStore {
       toasts.error('Couldn’t save', loadErrorText(e));
       return false;
     } finally {
-      this.saving = false;
+      if (epoch === this.authEpoch) this.saving = false;
     }
   }
 }
 
 export const usage = new UsageStore();
+if (typeof window !== 'undefined') window.addEventListener('otto:auth-changed', () => usage.resetAuthContext());
 // Routed by `peek()` in lib/events.svelte.ts (perf G2): let it see this store
 // however it was first imported.
 announceModule('usage', usage);

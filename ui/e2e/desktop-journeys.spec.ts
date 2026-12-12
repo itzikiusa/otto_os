@@ -45,6 +45,7 @@ async function openShareFor(page: Page, title: string): Promise<void> {
   const pane = page.locator(`[data-pane-key][data-session="${id}"]`).first();
   await expect(pane).toBeVisible({ timeout: 15_000 });
   await pane.locator('button[title="More…"]').click();
+  await page.getByRole('menuitem', { name: 'Share and hand over' }).click();
   await page.locator('.ctx-item', { hasText: 'Share…' }).click();
   await expect(page.getByRole('button', { name: 'Generate link' })).toBeVisible({ timeout: 10_000 });
 }

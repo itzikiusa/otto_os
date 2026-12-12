@@ -4,6 +4,7 @@
 //   - E-22: Insights Action-to-Automation sessionStorage handoff (Goal Loop & Scheduled Task)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { componentFunctions } from './componentFunctions.ts';
 import type { PersonalAgent, PersonalAgentAutonomy, PersonalAgentSchedule, ScheduledTask } from '../src/lib/api/types.ts';
 import { buildFiresNext, countActiveAutomations } from '../src/modules/scheduled-tasks/firesNext.ts';
 import { agentCapabilityChips } from '../src/modules/personal-agents/agentCapabilities.ts';
@@ -44,6 +45,26 @@ test('E-15: buildFiresNext merges tasks & agent routines in chronological order 
 
   const counts = countActiveAutomations(tasks, agents, schedulesByAgent);
   assert.deepEqual(counts, { tasks: 2, agents: 1, routines: 1, total: 3 });
+});
+
+test('a failed routine read limits Pause to the tasks confirmed, even if a retry lands during confirmation', async () => {
+  const writes: string[] = [];
+  const record = async (id: string) => { writes.push(id); };
+  const radar = componentFunctions(new URL('../src/modules/scheduled-tasks/FiresNextRadar.svelte', import.meta.url), ['pauseAll'], {
+    wsId: 'one', agentsLoadError: 'offline', pausingAll: false, active: { tasks: 1, agents: 0, total: 1 },
+    tasks: [{ enabled: true, id: 'first' }], wsAgents: [{ enabled: true, id: 'cached' }],
+    scheduledTasksApi: { update: record }, personalAgents: { update: record }, scheduledTasks: { loadList() {} },
+    toasts: { success() {} },
+    confirmer: { ask: async (body: string) => {
+      assert.match(body, /1 scheduled task/);
+      assert.match(body, /Personal agents couldn’t be loaded and are not included/);
+      radar.agentsLoadError = null;
+      radar.tasks.push({ enabled: true, id: 'later' });
+      return true;
+    } },
+  });
+  await radar.pauseAll();
+  assert.deepEqual(writes, ['first']);
 });
 
 test('E-15: agentCapabilityChips surfaces Read-only/Autonomous, Slack-as-me, Browser, and rules', () => {

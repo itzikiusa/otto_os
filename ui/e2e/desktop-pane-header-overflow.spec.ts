@@ -54,7 +54,11 @@ const runCommand = runBarCommand;
 async function columnsUntil(page: Page, maxW: number): Promise<number> {
   await page.locator('[data-testid^="agents-row-"] .tr-main', { hasText: 'Baresi' }).first().click();
   await expect(page.locator('.pane').first()).toBeVisible({ timeout: 15_000 });
-  let w = await page.locator('.pane-head').first().evaluate((el) => el.clientWidth);
+  // A freshly mounted session can still be in its narrow opening frame.
+  // Measure the single pane only once it occupies the desktop workspace.
+  const header = page.locator('.pane-head').first();
+  await expect.poll(() => header.evaluate((el) => el.clientWidth)).toBeGreaterThan(maxW);
+  let w = await header.evaluate((el) => el.clientWidth);
   for (let i = 0; i < 14 && w > maxW; i++) {
     await page.keyboard.press('Meta+d');
     await expect(page.locator('[data-pane-key]')).toHaveCount(i + 2, { timeout: 15_000 });
@@ -96,7 +100,9 @@ test('minimal panes keep word + title + ⋯ and every button in the viewport', a
   await page.locator('button[title="More…"]').first().click();
   const menu = page.locator('.ctx-menu');
   await expectFullyInViewport(page, menu, 'pane overflow menu');
-  await expect(menu.getByRole('menuitem', { name: 'Restart session' })).toBeVisible();
+  await menu.getByRole('menuitem', { name: 'Manage session' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Restart session' })).toBeVisible();
+  await page.keyboard.press('Escape');
   await expect(menu.getByRole('menuitem', { name: 'Close session' })).toBeVisible();
   await menu.getByRole('menuitem', { name: 'Details' }).hover();
   await expect(page.getByRole('menuitem', { name: /^Agent: shell/ })).toBeDisabled();

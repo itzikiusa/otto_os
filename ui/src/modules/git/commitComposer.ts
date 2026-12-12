@@ -91,7 +91,8 @@ const inflight = new Map<string, Promise<DraftCommitMessageResp>>();
 const live = new Map<string, string>();
 const sinks = new Map<string, Set<(text: string) => void>>();
 const controllers = new Map<string, AbortController>();
-const watchers = new Map<string, number>();
+type CommitListener = (message: string, next: ComposerText) => void;
+const watchers = new Map<string, Set<CommitListener>>();
 
 /** Start (or join) the agent draft for `repoId` — on the person's press only.
  *  If no panel is watching the repo when it lands, the reply is parked for
@@ -147,9 +148,23 @@ export function cancelDraft(repoId: string): void {
   const s = read(repoId);
   if (s.pending) write(repoId, { ...s, pending: null });
 }
-// Its tab closed, a commit landed, or nothing is left to draft: the message
-// it was writing has no purpose any more.
-onWipEnd(cancelDraft);
+export function composerMessage(subject: string, body: string): string {
+  return subject.trim() + (body.trim() ? `\n\n${body.trim()}` : '');
+}
+
+// Status can unmount the panel before its reactive save runs. Retire the
+// submitted text synchronously on local success, before status or push, but
+// preserve a different draft typed while the request was in flight.
+onWipEnd((repoId, committed) => {
+  cancelDraft(repoId);
+  if (committed === undefined) return;
+  const saved = read(repoId);
+  const submitted = composerMessage(saved.subject, saved.body) === committed;
+  if (submitted) write(repoId, EMPTY);
+  // Another window may have saved a different draft in the meantime. A
+  // mounted panel must not overwrite it with its own reactive empty save.
+  for (const notify of watchers.get(repoId) ?? []) notify(committed, submitted ? EMPTY : saved);
+});
 
 /** The running draft for `repoId` streamed `text` so far: every panel showing it hears. */
 export function draftText(repoId: string, text: string): void {
@@ -176,23 +191,23 @@ export function draftInFlight(repoId: string): Promise<DraftCommitMessageResp> |
 }
 
 /** A panel shows `repoId`: replies land in it, not the parking slot. */
-export function watchComposer(repoId: string): () => void {
-  watchers.set(repoId, (watchers.get(repoId) ?? 0) + 1);
-  let done = false;
+export function watchComposer(repoId: string, oncommit: CommitListener = () => {}): () => void {
+  const set = watchers.get(repoId) ?? new Set<CommitListener>();
+  watchers.set(repoId, set.add(oncommit));
   return () => {
-    if (done) return;
-    done = true;
-    const n = (watchers.get(repoId) ?? 1) - 1;
-    if (n <= 0) watchers.delete(repoId);
-    else watchers.set(repoId, n);
+    if (set.delete(oncommit) && !set.size) watchers.delete(repoId);
   };
 }
 
 /** G-139: Undo of a commit just made — a soft reset to its parent that keeps
  *  the changes staged; the daemon refuses (409) once the commit is on a
  *  remote or when HEAD moved since. */
-export async function undoCommit(repoId: string, sha: string): Promise<RepoStatusResp> {
+export async function undoCommit(repoId: string, sha: string, submitted: ComposerText): Promise<RepoStatusResp> {
   const r = await api.post<ResetResp>(`/repos/${repoId}/reset`, { sha: `${sha}~1`, mode: 'soft', expected_head: sha, unpublished_only: true });
+  // The panel normally unmounted when History selected the new commit.
+  // A new message or a draft that started in the meantime takes precedence.
+  const saved = read(repoId);
+  if (!saved.subject && !saved.body && !saved.pending && !inflight.has(repoId)) write(repoId, submitted);
   toasts.info('Commit undone', 'Its changes are staged again.');
   return r.status;
 }

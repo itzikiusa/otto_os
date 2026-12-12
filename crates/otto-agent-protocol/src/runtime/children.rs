@@ -606,10 +606,7 @@ impl AgentRuntime {
             } else {
                 wake_text(&child, status, &answer)
             };
-            if let Err(e) = self
-                .queue_wake(&of.id, &child.id, &turn, text, !restarted)
-                .await
-            {
+            if let Err(e) = self.queue_wake(&of.id, &child.id, &turn, text).await {
                 tracing::warn!(session = %of.id, child = %child.id, "could not queue a reply: {e}");
             }
         }
@@ -659,7 +656,6 @@ impl AgentRuntime {
         child: &Id,
         turn: &Id,
         text: String,
-        respawn: bool,
     ) -> Result<()> {
         let live = self.live(parent).await?;
         let key = WakeKey {
@@ -683,6 +679,9 @@ impl AgentRuntime {
                 Some(loop_guard::paused_queued(limit))
             }
         };
+        // Do not replace an answer (or overwrite the durable retry guard
+        // of another message) while a queued delivery is in flight.
+        let _prompt = live.prompt_lock.lock().await;
         let kick = {
             let mut st = live.lock();
             if st.session.status == RuntimeSessionStatus::Closed {
@@ -710,19 +709,9 @@ impl AgentRuntime {
                 }),
             }
             emit_queue(&self.inner, &live, &mut st);
-            error.is_none() && st.turn.is_none()
+            error.is_none() && st.turn.is_none() && st.proc.is_some()
         };
-        // A dormant parent is woken: its agent resumes to read the reply
-        // (not on boot — a restart's cut-off replies wait for the person).
-        let dormant = live.lock().proc.is_none();
-        if kick && dormant && respawn {
-            let _prompt = live.prompt_lock.lock().await;
-            if let Err(e) = self.spawn_resuming(parent, &live).await {
-                tracing::warn!(session = %parent, "could not wake the thread for a reply: {e}");
-                return Ok(());
-            }
-        }
-        if kick && (!dormant || respawn) {
+        if kick {
             self.kick_queue(parent);
         }
         Ok(())

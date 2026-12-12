@@ -40,6 +40,7 @@ export function usageSummary(days = 30) {
     session_id: `sess-${String(i).padStart(4, '0')}-abcdef`,
     workspace_id: i % 5 === 0 ? 'external' : 'ws1',
     provider: i % 2 ? 'codex' : 'claude',
+    account_label: i === 1 ? 'Work' : i === 2 ? 'Team' : i === 3 ? 'Personal' : null,
     model: i % 2 ? 'gpt-5.5-codex' : 'claude-opus-5-5',
     ...tok(30_000_000 - i * 600_000, 40 - i * 0.9),
     last_active: `${localDay(now - i * 3_600_000)} 14:32:05.000`,

@@ -216,7 +216,7 @@ full provider list in `providers`.
    launcher could not attach (an env key that isn't a shell variable name, no
    free Codex-safe name, a failed env-file write) is listed in
    `meta.mcp_skipped: {server, reason}[]` (cleared on the next spawn where
-   everything attached) and shown in the session's ⋯ → MCP tools dialog. All
+   everything attached) and shown in the session's ⋯ → Session settings → MCP tools dialog. All
    opt-in, best-effort, never blocks the spawn.
 6. Runs the context pre-spawn hook (materializes skills/soul/context) — skipped
    for review sessions.
@@ -390,7 +390,7 @@ focused pane first); panes that are off-screen or in a hidden window compact
 when they come back into view. A pane parked by a tab switch is put back to the
 PTY's grid first, and while parked (or in a hidden window, unless focused) it
 stops acknowledging output: the daemon holds or drops what it would have sent
-and the pane catches up with one snapshot when it returns. If a pane still looks garbled, **⋯ → Redraw terminal** (or ⌘K
+and the pane catches up with one snapshot when it returns. If a pane still looks garbled, **⋯ → Session settings → Redraw terminal** (or ⌘K
 "Redraw terminal") rebuilds the screen from the session without reconnecting.
 
 **One session, several windows.** A session's PTY has ONE size, set by the
@@ -433,33 +433,19 @@ takes the size back too.
   newest first, and *Reset to recent* returns to the daemon's order.
   Telegram/Slack lists and other-workspace groups cannot be reordered, nor can a
   filtered list. Persisted as `otto_session_order_<ws>`.
-- **Pane header** — one 30 px row whose priority is *status dot + title*: the
-  title is the only item that grows, everything else shrinks or folds before it
-  does. Inline: the details chip, zoom (tiled) and ⋯ (+ ✕ in a split). A
-  session pane is always its terminal: the former Terminal · Chat toggle (and
-  `⌘⇧C`) was removed in favour of **Threads**, which hosts the chat view. The **details chip** is the provider icon (+ name, idle /
-  suspend countdown and folder on a wide pane); its tooltip and its click menu
-  hold the rest — themed full name, subscription account, state, tasks, the
-  full cwd (*Copy folder path*) and the handover source. The **⋯ menu** holds
-  the pane controls that used to be header buttons — *Terminal font larger /
-  smaller / Reset* (`⌘+` `⌘−` `⌘0` in the terminal still work), *Copy on
-  select*, *Restart session*, *Allow UI control* — plus every session action.
-  The UI-control toggle only shows inline while it is ON (or the agent asked
-  again). The active pane reads at full contrast; the others dim their title
-  and controls until hovered.
-- **Pane header at narrow widths** — CSS container queries on the pane
-  (`ui/src/lib/paneHeader.ts` holds the breakpoints and the script twin that
-  adds the hidden controls back into ⋯):
-
-  | Tier | Pane width | Header |
-  |---|---|---|
-  | full | ≥ 720 px | dot · title · task / now / handover chips · details chip with text · zoom · ⋯ · ✕ |
-  | compact | 420–719 | same, but the chips are icon-only, "Now: …" is hidden and find moves into ⋯ |
-  | minimal | 200–419 | dot · title · ⋯ — zoom, ✕ and the details move into ⋯ |
-  | micro | < 200 | dot · title · ⋯ (tighter padding) |
-
-  The header height never changes and nothing is ever clipped: the title
-  ellipsizes (full text in its tooltip) instead.
+- **Pane header** — The status word and title share one row with the folder,
+  task count and available controls. When a provider offers both views, use
+  **Terminal** or **Chat** to switch. In a narrow split the ⋯ menu picks up
+  controls that no longer fit, including the view switch and Close session.
+  The title keeps its full text in its tooltip.
+- **Session menu** — Open ⋯ or right-click the session title. Find, rename
+  and copy transcript are direct actions where available. **Details** shows
+  the provider, folder, usage and task information. **Session settings** holds
+  terminal options, network profiles, additional directories and MCP tools.
+  **Share and hand over** groups collaboration actions. **Attach** links an
+  issue, product story or canvas. **Manage session** contains pinning,
+  restart, archive and delete. Available actions depend on access and provider.
+  On a terminal, `⌘+`, `⌘−` and `⌘0` still change or reset font size.
 - **Tiled view** (`TiledView.svelte`) — see every session at once in a grid (1→2
   →3→4 columns by count). Drag a tile onto another to reorder; the order is
   remembered per workspace (`otto_tile_order_<ws>`). To preserve the idle-suspend
@@ -559,7 +545,7 @@ copy from — xterm only syncs its selection into the hidden textarea on
 | ⌥-drag (mouse-reporting sessions) | Forces a local selection. Without it, agent sessions cannot be selected at all on macOS. |
 | Drag-select + `⌘C` (or `⌥⌘C`, `Ctrl+Shift+C`) | Copies the terminal selection. Only claimed when a selection exists, so bare `Ctrl+C` remains SIGINT. |
 | Right-click → Copy | Native browser copy (xterm's own path). |
-| Copy-on-select | ⋯ → *Copy on select* in a session pane (the terminal toolbar `copy` toggle elsewhere) — any new selection is copied immediately. Off by default, and stored per-origin in `localStorage`, so enabling it locally does **not** enable it on a remote origin. |
+| Copy-on-select | **Settings → Appearance → Copy on select** (the terminal toolbar `copy` toggle elsewhere) — any new selection is copied immediately. Off by default, and stored per-origin in `localStorage`, so enabling it locally does **not** enable it on a remote origin. |
 | `⌘V` / `Ctrl+V` | Native paste, handled by xterm from the `paste` event. |
 | `Ctrl+Shift+V` | Programmatic paste via `navigator.clipboard.readText()` — the one clipboard call that needs a secure context *and* a permission grant; silently declines if refused (`⌘V` still works). |
 | Paste an **image** | Uploaded to the daemon via `POST /snips`, then the stored PNG's absolute path is typed into the PTY as a bracketed paste. |
@@ -599,12 +585,19 @@ ticks every **2 s** (`STATUS_TICK`):
 | Status | Meaning |
 |---|---|
 | `running` | Child alive; no recent output classified yet (initial state on spawn/resume). |
-| `working` | Output flowed within the last **5 s** (`WORKING_WINDOW`) — the agent is doing work. |
-| `idle` | No output for ≥5 s. |
+| `working` | An active turn or meaningful terminal activity indicates work. |
+| `idle` | No active work was detected, or an agent is waiting for a decision. |
 | `exited` | Child process exited. The terminal WS stays open so you can read the final output. |
 | `reconnectable` | The PTY is gone (idle-suspend, or a daemon restart of a session that was not kept running) but the conversation can be resumed on demand — **0 RAM**. |
 
 Status changes broadcast as `session_status` events on `/ws/events` (§9).
+Otto uses turn signals from hooks and transcripts when available, then falls
+back to changes on the terminal screen. A visible approval or question takes
+precedence over repaint activity. The session list and pane show **Needs you**
+until the dialog closes. The daemon reports these changes through
+`session_attention` and includes `prompt_waiting` on session list and detail
+reads. A normal turn ending can leave an unread dot. It does not count as a
+request for input. **Reconnecting…** means live updates are paused.
 
 ### Sessions survive daemon restarts
 
@@ -882,7 +875,7 @@ suspend is under **2 hours** away — further out it is noise, and false for any
 pane you are watching (a watched session is never suspended). The label updates
 once a minute (once a second only during the first minute).
 
-**Pin to keep alive:** the ⋯ menu offers *"Pin (keep alive)"* / *"Unpin (allow
+**Pin to keep alive:** the ⋯ → **Manage session** menu offers *"Pin (keep alive)"* / *"Unpin (allow
 auto-suspend)"* (agent sessions only), toggling `meta.keep_alive`. A pinned
 session is never auto-suspended, by the idle sweep or by the live-session cap.
 
@@ -907,7 +900,7 @@ already consumed the turn output, so nothing is lost. The user's own
 
 ### Restart
 
-`POST /api/v1/sessions/{id}/restart` (or the pane's ⋯ → *Restart session*) respawns the session: it kills any live PTY, rebuilds the
+`POST /api/v1/sessions/{id}/restart` (or the pane's ⋯ → **Manage session** → *Restart session*) respawns the session: it kills any live PTY, rebuilds the
 spec, **uses the resume args when `provider_session_id` is set** (so a claude
 restart resumes the same conversation; others start fresh), re-applies
 `--add-dir`/`--model` from `meta`, re-trusts the folder, re-wires the ingest env,
@@ -1105,7 +1098,7 @@ Activity is one tab of the desktop right panel (Git / Files / Notes / Activity /
 one, expand a row for an inline SVG preview, open the scene's Design Hall mirror
 ("Open in Design Hall"), or detach it. Live updates arrive over
 `canvas_refs_changed` when a scene is attached/detached from anywhere (this
-panel, the session ⋯ **Canvas…** item, or an MCP write tool). See **[Canvas §7a](./canvas.md#7a-session-references)** for the
+panel, the session ⋯ → **Attach** → **Canvas…** item, or an MCP write tool). See **[Canvas §7a](./canvas.md#7a-session-references)** for the
 full behavior and the `GET/POST/DELETE /sessions/{id}/canvas-refs` endpoints.
 
 ---
@@ -1381,7 +1374,7 @@ devices' sessions stay hidden here (they still run on the daemon)."* This is a
   each change as `pty resize A -> B` and each refused one as `terminal resize
   denied (not size owner)`.
 - **A TUI pane is garbled after switching tabs** (blank rows, fragments on the
-  wrong rows, stray characters at the right edge). Use **⋯ → Redraw terminal**
+  wrong rows, stray characters at the right edge). Use **⋯ → Session settings → Redraw terminal**
   (⌘K "Redraw terminal"). To see which layout step produced the stray grid,
   turn on the latency flag below: every local xterm resize is logged to the
   webview console as `local resize A → B (reason, pty C)`.

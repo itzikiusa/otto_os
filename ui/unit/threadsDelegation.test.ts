@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { Session, TurnItem } from '../src/lib/api/types';
 import { loadSource } from './sourceHarness.ts';
 
-const { nativeTaskKind, externalSessionKind, indexDelegatedSessions } = loadSource(
+const { nativeTaskKind, externalSessionKind, indexDelegatedSessions, delegatedTree } = loadSource(
   new URL('../src/modules/threads/threadDelegation.ts', import.meta.url), {}, {}, { relative: true },
 );
 const { nativeTaskRows } = loadSource(
@@ -44,4 +44,15 @@ test('Otto personal-agent delegation is an external call alongside native Agent 
     tool('delegated worker', 'mcp__otto__otto_personal_agent_delegate'),
   ], []);
   assert.deepEqual(Array.from(rows, (r: { label: string }) => r.label), ['native worker']);
+});
+
+test('the conversation roster includes descendants once and excludes flows and cyclic links to the root', () => {
+  const root = { id: 'lead', parent_id: 'nested' };
+  const parent = { title: 'Parent', id: 'parent', parent_id: 'lead' };
+  const nested = { id: 'nested', parent_id: 'parent' };
+  const flow = { id: 'flow', meta: { source: 'thread_flow', root_session_id: 'lead' } };
+  const groups = indexDelegatedSessions([root, parent, nested, flow, parent]);
+  const rows = delegatedTree(groups, 'lead');
+  assert.deepEqual(Array.from(rows, (entry: {child: Session}) => entry.child.id), ['parent', 'nested']);
+  assert.equal(rows[1].via, 'Parent');
 });

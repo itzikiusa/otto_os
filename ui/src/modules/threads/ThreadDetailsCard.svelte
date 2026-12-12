@@ -9,6 +9,7 @@
   // commit composer, the Create-PR sheet and push flow — both confirm where
   // things go first —, the Changes and Pull request surfaces, the subagent's
   // own thread).
+  import { backgroundTasks } from './runtime/backgroundTasks';
   import { api, isAbortError } from '../../lib/api/client';
   import type { DiffResp, Repo } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
@@ -221,7 +222,7 @@
     if (!rt || !relatives) return NO_TASKS;
     const p = taskProjection;
     const items = p?.items ?? [];
-    const tasks = sharedAgentTasks(rt.id, items, p?.session?.background_tasks ?? rt.background_tasks ?? [], { output: p?.output, childThreads: relatives.children });
+    const tasks = sharedAgentTasks(rt.id, items, backgroundTasks(p, rt), { output: p?.output, childThreads: relatives.children });
     return rt.provider === 'agy' ? withSwarm(tasks, swarmRoster(rt.id), items) : tasks;
   });
   // Recomputed only when the tasks or the relatives are new objects (a
@@ -241,7 +242,7 @@
     return value;
   });
   /** The header tallies like the timeline row, most urgent first ("1 needs you · 1 working"). */
-  const WORD_TONE: Record<SubagentWord, ChildTone> = { Working: 'working', 'Needs you': 'needs-you', Done: 'done', Failed: 'failed', Limited: 'failed', Stopped: 'stopped' };
+  const WORD_TONE: Record<SubagentWord, ChildTone> = { Queued: 'starting', Working: 'working', 'Needs you': 'needs-you', Done: 'done', Failed: 'failed', Limited: 'failed', Stopped: 'stopped' };
   /** "Subagents · 1 needs you · 1 working"; compared threads are counted as
    *  models, not subagents ("Compared with 2 models"). */
   function subagentsCap(s: { running: SubagentRow[]; previous: SubagentRow[] }): string {
@@ -259,6 +260,15 @@
   // surface below (Changes, a diff) keeps its height.
   const short = $derived(!floating && (viewport.isShort || summary));
   let expanded = $state(false);
+  // Revealing a file or diff should leave room for the selected content.
+  // Changes to a task's live progress must never collapse the card.
+  $effect(() => {
+    if (!agents && !floating) {
+      void threads.inspectorTab;
+      void threadId;
+      expanded = false;
+    }
+  });
   const nowMs = $derived(subagents?.running.length ? now() : Date.now());
 
   /** Opens a thread from the card; on a phone the details drawer gives way to it. */

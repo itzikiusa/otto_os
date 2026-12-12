@@ -152,7 +152,7 @@ test('Processes lists read-only and Kill asks first, naming the query', async ({
   await openConn(page);
   // Opening a connection folds the connection list away; its open tab in the
   // strip carries the same connection menu (right-click).
-  await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
+  await page.locator('.conn-tab.active .conn-tab-more').click();
   await page.getByRole('menuitem', { name: 'Processes…' }).click();
 
   const panel = page.getByRole('dialog', { name: `Processes · ${CONN}` });

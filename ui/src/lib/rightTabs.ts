@@ -32,24 +32,6 @@ export const RIGHT_TABS: readonly RightTabDef[] = [
   { id: 'api', icon: 'send', label: 'API', hiddenOn: ['api'] },
 ];
 
-/** Default comfortable width (px) per tab class: compact inspectors, medium
- *  file/git trees, wide interactive browser/API canvases. */
-const TAB_DEFAULT_WIDTHS: Record<string, number> = {
-  info: 320,
-  notes: 320,
-  activity: 320,
-  canvas: 320,
-  git: 380,
-  files: 380,
-  outputs: 380,
-  browser: 540,
-  api: 540,
-};
-
-export function defaultTabWidth(tabId: string | null | undefined): number {
-  return (tabId && TAB_DEFAULT_WIDTHS[tabId]) || 320;
-}
-
 /** Full-page route for shell tabs that also exist as a full module page. */
 export const FULL_PAGE_ROUTES: Readonly<Record<string, string>> = {
   git: 'git',
@@ -118,21 +100,6 @@ export function parseFolderPicks(raw: string | null): Record<string, string> {
     const out: Record<string, string> = {};
     for (const [k, p] of Object.entries(v as Record<string, unknown>)) {
       if (typeof p === 'string' && (p.startsWith('/') || p.startsWith('~'))) out[k] = p;
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-/** Per-tab persisted widths, `{ [tabId]: px }`. */
-export function parseTabWidths(raw: string | null): Record<string, number> {
-  try {
-    const v: unknown = JSON.parse(raw ?? '{}');
-    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
-    const out: Record<string, number> = {};
-    for (const [k, w] of Object.entries(v as Record<string, unknown>)) {
-      if (typeof w === 'number' && Number.isFinite(w) && w >= 200 && w <= 2000) out[k] = Math.round(w);
     }
     return out;
   } catch {

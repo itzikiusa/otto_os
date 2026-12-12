@@ -436,7 +436,7 @@ export class PathResolveCache {
   /** Verify a batch of candidates with LRU caching and in-flight deduplication. */
   async resolveBatch(
     candidates: readonly string[],
-    opts: { cwd?: string; roots?: readonly string[]; batchResolve: BatchResolveFn },
+    opts: { cwd?: string; roots?: readonly string[]; batchResolve: BatchResolveFn; retryMiss?: boolean },
   ): Promise<Map<string, BatchResolveResult>> {
     const cwd = (opts.cwd ?? '').replace(/\/+$/, '');
     const roots = orderRoots(opts.roots ?? []);
@@ -447,7 +447,7 @@ export class PathResolveCache {
 
     for (const cand of unique) {
       const cached = this.getCached(cwd, roots, cand);
-      if (cached) {
+      if (cached && (cached.exists || !opts.retryMiss)) {
         out.set(cand, cached);
         continue;
       }

@@ -25,4 +25,10 @@ export interface EditorBar {
   menu(trigger: HTMLElement | null): MenuItem[];
 }
 
-export const editorBar = $state<{ cur: EditorBar | null }>({ cur: null });
+class WorkbenchBar {
+  // QueryEditor withdraws only its own snapshot by identity on teardown.
+  // Keep replacement reactive without wrapping the snapshot in a proxy.
+  cur = $state.raw<EditorBar | null>(null);
+}
+
+export const editorBar = new WorkbenchBar();

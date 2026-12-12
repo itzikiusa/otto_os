@@ -22,6 +22,7 @@
   import { rel } from '../../lib/stores/now.svelte';
   import { setToken } from '../../lib/api/client';
   import { plural } from '../../lib/plural';
+  import { copyWithToast } from '../../lib/clipboard';
 
   let status = $state<PhoneAccessStatus | null>(null);
   let loading = $state(true);
@@ -230,6 +231,12 @@
                 <Badge tone="ok" label="On" />
                 <Badge tone={status.serving.https ? 'ok' : 'info'} label={status.serving.https ? 'HTTPS' : 'HTTP over Tailscale'} />
                 <a class="mono url" dir="ltr" href={status.serving.url} target="_blank" rel="noreferrer">{status.serving.url}</a>
+                {#if status.serving.https}
+                  {@const url = status.serving.url}
+                  <button class="icon-btn" aria-label="Copy Otto address" title="Copy Otto address" onclick={() => void copyWithToast(url, 'Otto address')}>
+                    <Icon name="copy" size={14} />
+                  </button>
+                {/if}
               {:else}
                 <Badge label="Off" /><span class="dim">Otto isn’t reachable from your phone.</span>
               {/if}

@@ -8,7 +8,7 @@
 export * from './types/activity';
 export * from './types/argocd';
 export * from './types/gha';
-export * from './types/agent-runtime';
+export * from './types/agent-runtime'; // Includes RuntimeThreadPage for paged browsing.
 export * from './types/api-client';
 export * from './types/auth';
 export * from './types/automation';
@@ -62,6 +62,7 @@ export * from './types/thread-flows';
 export * from './types/transcript';
 export * from './types/ui-control';
 export * from './types/usage-limits';
+export type { SessionUsage, UsageReport, UsageSummary } from './types/usage';
 export * from './types/worktree-ready';
 export * from './types/vault';
 export * from './types/workflows';

@@ -24,6 +24,8 @@ test('review conversations and selected diffs stack in the owning draft and send
     localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ surfaces: ['pr', 'changes'] }));
   }, { workspaceId });
   await page.route(`**/api/v1/workspaces/${workspaceId}/runtime-sessions`, (route) => route.fulfill({ json: sessions }));
+  // The inbox uses a cross-workspace list even when only one workspace is open.
+  await page.route('**/api/v1/runtime-sessions', (route) => route.fulfill({ json: sessions }));
   await page.route('**/api/v1/runtime-sessions/review-*/events**', (route) => route.fulfill({ json: { kind: 'snapshot', snapshot_sequence: 1, snapshot: { provider_session: { status: 'ready', cwd: repo.path, model: null, updated_at: ts, last_error: null }, provider_thread: null, turns: [], turn_items: [], runtime_requests: [], plans: [] } } }));
   await page.route('**/api/v1/workspaces/*/repos', (route) => route.fulfill({ json: [repo] }));
   // The PR panel reads pull requests only with a linked account of the repo's forge.

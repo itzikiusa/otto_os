@@ -6,6 +6,7 @@
 // (./installShell.svelte.ts) installs these once from App's onMount. Each
 // source is its own effect, so one source's reads never re-register another's.
 
+import { workspaceLooks } from '../lib/workspaceLooks';
 import { untrack } from 'svelte';
 import { slackSend } from '../lib/slackSend.svelte';
 import { registry } from '../lib/commands.svelte';
@@ -84,6 +85,11 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
         { id: 'core.theme-native', title: 'Use Native theme', group: 'View', run: () => ui.setTheme('native') },
         { id: 'core.theme-pro-dark', title: 'Use Pro Dark theme', group: 'View', run: () => ui.setTheme('pro-dark') },
         { id: 'core.theme-warm', title: 'Use Warm theme', group: 'View', run: () => ui.setTheme('warm') },
+        // Keep layout search available without replacing the initial keyboard shortcuts.
+        ...workspaceLooks.map((look) => ({
+          id: `look.${look.id}`, title: `Use ${look.name} layout`, group: 'Appearance',
+          keywords: `workspace layout theme design ${look.description}`, run: () => ui.setLook(look),
+        })),
         // One "Open <tab> panel" per Side-panel tab (lib/rightTabs.ts). A tab
         // that doesn't exist here (Activity off a session) says so instead.
         ...RIGHT_TABS.map((t) => ({

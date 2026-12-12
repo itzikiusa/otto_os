@@ -15,6 +15,7 @@
   import { agentProviders, harnessLabel, providerReadiness, runtimeBaselineCaps } from '../../../lib/providers';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { ASK_MAX_TARGETS, askableProviders, clampEffort } from './askAgents';
+  import { runtimeThreads } from './runtimeThreads.svelte';
   import { askTargets } from './askTargets.svelte';
   import { fileMentionContext, type ComposerContext } from './composerContext';
   import type { MentionAriaState, PickedAgentMention, PickedFileMention } from './RuntimeMentionMenu.svelte';
@@ -167,6 +168,7 @@
     anchor={btn}
     providers={allowedProviders}
     provider={pickProvider}
+    accountId={pickProvider === provider ? runtimeThreads.get(sessionId)?.meta?.account_id : undefined}
     model={null}
     effort={pickEffort}
     mode="full"

@@ -1,3 +1,5 @@
+import { backgroundTasks } from './runtime/backgroundTasks';
+import { getItemsTaskRev } from './runtime/projection';
 import { untrack } from 'svelte';
 import { lazyModule } from '../../lib/lazyModule';
 import { ws } from '../../lib/stores/workspace.svelte';
@@ -22,7 +24,7 @@ export const delegatedSessions = new DelegatedSessions();
 export function threadNativeTasks(sessionId: () => string, inPane: () => boolean) {
   const projection = $derived(runtimeViews.projections[sessionId()]);
   const runtime = $derived(runtimeThreads.get(sessionId()));
-  const background = $derived(projection?.session?.background_tasks ?? runtime?.background_tasks ?? []);
+  const background = $derived(backgroundTasks(projection, runtime));
   const agentWork = $derived(background.filter((t) => t.kind === 'agent' || t.kind === 'swarm'));
   let taskModule = $state.raw(sidebarTasksModule.peek());
   $effect(() => {
@@ -36,9 +38,14 @@ export function threadNativeTasks(sessionId: () => string, inPane: () => boolean
     const turnId = projection?.turns.at(-1)?.id;
     untrack(() => void module?.loadSwarmRoster(runtime, turnId));
   });
-  const tasks = $derived(taskModule?.sidebarTasks(
-    projection?.items ?? [], agentWork, sessionId(), runtime?.provider === 'agy' ? runtime.id : undefined,
-  ) ?? []);
+  // A streamed parent message does not change any worker. Keep the roster
+  // stable across those chunks, even with thousands of older tool calls.
+  const taskRevision = $derived(projection ? getItemsTaskRev(projection.items) : 0);
+  const agyId = $derived(runtime?.provider === 'agy' ? runtime.id : undefined);
+  const tasks = $derived.by(() => {
+    const items = taskRevision ? untrack(() => projection?.items ?? []) : [];
+    return taskModule?.sidebarTasks(items, agentWork, sessionId(), agyId) ?? [];
+  });
   return {
     get tasks() { return tasks; },
     get hasAgentWork() { return agentWork.length > 0; },

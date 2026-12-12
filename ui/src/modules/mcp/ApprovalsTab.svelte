@@ -26,6 +26,8 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { mcpCpApi } from '../../lib/api/mcp';
+  import { api, ApiError } from '../../lib/api/client';
+  import { openInThreads } from '../../lib/runtimeThreadPort';
   import { liveQuery, EVENT_COMPLETE_SAFETY_MS } from '../../lib/live';
   import { toasts } from '../../lib/toast.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -38,6 +40,7 @@
   import { userLabel } from '../../lib/userLabel';
   import { scrollBehavior } from '../../lib/motion';
   import { approvalTriageAction } from './approvalKeys';
+  import { canOfferRule } from '../../lib/mcpApprovals';
   import type { MemberEntry } from '../../lib/api/types';
 
   let {
@@ -133,7 +136,7 @@
   let allowLoading = $state<string | null>(null);
   /** Only governed `otto.*` tool calls can be covered by an auto-approve rule. */
   const canAlwaysAllow = (a: McpApproval): boolean =>
-    a.kind === 'tool_call' && !a.server_id && !!a.tool?.startsWith('otto.') && canDecide(a);
+    canOfferRule(a) && canDecide(a);
   const sessionTitle = (id: string): string | null =>
     ws.getSession(id)?.title ?? null;
   /** Members of every workspace an approval came from, fetched once per
@@ -170,7 +173,23 @@
     }
   }
 
-  function openSession(id: string): void {
+  async function openSession(id: string): Promise<void> {
+    // Structured threads aren't in the PTY list. Resolve an unfamiliar
+    // requester on click, never once per card on each queue refresh.
+    if (!ws.getSession(id)) {
+      const from = location.hash;
+      try {
+        const thread = await api.get<{ id: string }>(`/runtime-sessions/${encodeURIComponent(id)}`);
+        if (from !== location.hash) return;
+        if (thread?.id === id) return openInThreads(id);
+      } catch (e) {
+        if (from !== location.hash) return;
+        if (!(e instanceof ApiError && e.status === 404)) {
+          toastError('Couldn’t open the requesting session', e);
+          return;
+        }
+      }
+    }
     ws.navigateToSession(id);
   }
 
@@ -420,7 +439,7 @@
               {@const sid = a.requested_by_session_id}
               <span class="by" title={a.requested_by ?? undefined}>
                 from session
-                <button class="link" type="button" onclick={() => openSession(sid)} title="Open the requesting session" data-testid="mcp-approval-session">
+                <button class="link" type="button" onclick={() => void openSession(sid)} title="Open the requesting session" data-testid="mcp-approval-session">
                   {sessionTitle(sid) ?? `${sid.slice(0, 8)}…`}
                 </button>
                 ·

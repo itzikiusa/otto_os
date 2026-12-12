@@ -3,7 +3,7 @@
 // alone fits; the branch is always in the label.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { branchMode, repoTabLabel } from '../src/modules/git/repoTabFit.ts';
+import { branchMode, computeTabFit, repoTabLabel } from '../src/modules/git/repoTabFit.ts';
 
 const tab = (full: number, branch: number) => ({ full, branch });
 
@@ -32,4 +32,16 @@ test('it is measured, not counted: many short tabs keep branches, two long ones 
 test('label: repo — branch, or the name alone', () => {
   assert.equal(repoTabLabel('promotions', 'release/5.02.46'), 'promotions — release/5.02.46');
   assert.equal(repoTabLabel('promotions', null), 'promotions');
+});
+
+test('crowded repository strip accounts for the active name, close buttons and gaps at every width', () => {
+  const tabs = ['a', 'b', 'c', 'd', 'e', 'f', 'customer-onboarding-portal'].map((name) => ({ id: name, name, branch: 'main', dirty: false }));
+  const activeId = 'customer-onboarding-portal';
+  for (let stripWidth = 240; stripWidth <= 1000; stripWidth++) {
+    const fit = computeTabFit({ tabs, activeId, stripWidth, embedded: true, hasFocusBtn: true });
+    assert.ok(!fit.overflowIds.includes(activeId));
+    const inactive = tabs.length - fit.overflowIds.length - 1;
+    // Each inactive tab has a CSS minimum of 64px and a 2px gap.
+    assert.ok(fit.activeMin + inactive * 66 <= fit.tabsRoom, `tabs clipped at ${stripWidth}px`);
+  }
 });

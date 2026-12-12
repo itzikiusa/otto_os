@@ -30,9 +30,10 @@
    *  code a commit added or removed (`-S`, G-336). */
   type Mode = 'grep' | 'author' | 'path' | 'pickaxe';
   let mode = $state<Mode>('grep');
-  const byAuthor = $derived(mode === 'author');
   const MODE_TEXT: Record<Mode, string> = { grep: 'commit messages', author: 'commits by author', path: 'commits by changed path', pickaxe: 'code added or removed' };
-  let results = $state<CommitInfo[]>([]);
+  let results = $state.raw<CommitInfo[]>([]);
+  let nextOffset = 0;
+  let savedScroll = 0;
   /** The last page came back full: older matches exist (no 200-hit stop). */
   let moreHits = $state(false);
   let loadingMoreHits = $state(false);
@@ -54,15 +55,31 @@
   let listMaxH = $state(320);
   function measureListMaxH(): void {
     if (!rootEl) return;
-    listMaxH = Math.max(120, Math.min(480, window.innerHeight - rootEl.getBoundingClientRect().bottom - 12));
+    const vv = window.visualViewport;
+    const bottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
+    listMaxH = Math.max(0, Math.min(480, bottom - rootEl.getBoundingClientRect().bottom - 12));
   }
   $effect(() => {
     if (!listOpen || !rootEl) return;
-    void results.length;
-    void searching;
+    const root = rootEl;
+    const outside = (event: PointerEvent) => {
+      if (!event.composedPath().includes(root)) hideResults();
+    };
+    const observer = new ResizeObserver(measureListMaxH);
+    observer.observe(root);
     measureListMaxH();
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', measureListMaxH);
+    vv?.addEventListener('scroll', measureListMaxH);
     window.addEventListener('resize', measureListMaxH);
-    return () => window.removeEventListener('resize', measureListMaxH);
+    window.addEventListener('pointerdown', outside, true);
+    return () => {
+      observer.disconnect();
+      vv?.removeEventListener('resize', measureListMaxH);
+      vv?.removeEventListener('scroll', measureListMaxH);
+      window.removeEventListener('resize', measureListMaxH);
+      window.removeEventListener('pointerdown', outside, true);
+    };
   });
   const activeIndex = $derived(activeSha ? results.findIndex((c) => c.sha === activeSha) : -1);
   let inputEl: HTMLInputElement | null = null;
@@ -86,6 +103,7 @@
       if (ui.overlayOpen || !inputEl || inputEl.getClientRects().length === 0) return false;
       inputEl.focus();
       inputEl.select();
+      showResults();
       return true;
     };
     keyContext.pageFind = claim;
@@ -94,11 +112,30 @@
     };
   });
 
-  function clear(): void {
+  function hideResults(): void {
+    if (listEl) savedScroll = listEl.scrollTop;
+    listOpen = false;
+  }
+
+  function showResults(): void {
+    if (results.length || searching) listOpen = true;
+  }
+
+  $effect(() => {
+    if (listEl && savedScroll) listEl.scrollTop = savedScroll;
+  });
+
+  function cancelPending(): void {
     if (timer) clearTimeout(timer);
     timer = null;
     inflight?.abort();
     inflight = null;
+    loadingMoreHits = false;
+  }
+
+  function clear(): void {
+    cancelPending();
+    savedScroll = 0;
     q = '';
     ran = '';
     searchError = null;
@@ -109,30 +146,17 @@
   }
 
   function schedule(): void {
-    if (timer) clearTimeout(timer);
     const term = q.trim();
+    if (!term) return clear();
+    cancelPending();
     searchError = null;
-    if (!term) {
-      inflight?.abort();
-      inflight = null;
-      results = [];
-      ran = '';
-      activeSha = null;
-      searching = false;
-      listOpen = false;
-      return;
-    }
     searching = true;
     listOpen = true;
     timer = setTimeout(() => void run(term), 250);
   }
 
   async function run(term: string): Promise<void> {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    inflight?.abort();
+    cancelPending();
     const ac = new AbortController();
     inflight = ac;
     const field = mode;
@@ -144,14 +168,17 @@
         ac.signal,
       );
       if (ac !== inflight) return; // a newer query already won
+      savedScroll = 0;
+      if (listEl) listEl.scrollTop = 0;
       results = rows;
+      nextOffset = rows.length;
       moreHits = rows.length >= PAGE_HITS;
       ran = term;
       ranMode = field;
       searchError = null;
       activeSha = rows[0]?.sha ?? null;
     } catch (e) {
-      if (isAbortError(e)) return;
+      if (ac !== inflight || isAbortError(e)) return;
       results = [];
       ran = term;
       ranMode = field;
@@ -174,29 +201,26 @@
 
   /** The next 200 matches of the settled query, appended. */
   async function loadMoreHits(): Promise<void> {
-    if (!queryComplete || loadingMoreHits) return;
-    const term = ran;
-    const field = ranMode;
+    if (!queryComplete || !moreHits || loadingMoreHits) return;
+    const ac = new AbortController();
+    inflight = ac;
     loadingMoreHits = true;
     try {
-      const rows = await api.get<CommitInfo[]>(searchUrl(field, term, results.length));
-      if (term !== ran) return;
+      const rows = await api.get<CommitInfo[]>(searchUrl(ranMode, ran, nextOffset), ac.signal);
+      if (ac !== inflight) return;
+      // A ref can move between pages. Advance by raw rows, including overlaps.
+      nextOffset += rows.length;
       const seen = new Set(results.map((c) => c.sha));
       results = results.concat(rows.filter((c) => !seen.has(c.sha)));
       moreHits = rows.length >= PAGE_HITS;
     } catch (e) {
-      searchError = loadErrorText(e);
+      if (ac === inflight && !isAbortError(e)) searchError = loadErrorText(e);
     } finally {
-      loadingMoreHits = false;
+      if (ac === inflight) {
+        loadingMoreHits = false;
+        inflight = null;
+      }
     }
-  }
-
-  function toggleAuthor(): void {
-    toggleMode('author');
-  }
-  function toggleMode(m: Mode): void {
-    mode = mode === m ? 'grep' : m;
-    if (q.trim()) schedule();
   }
 
   function pick(c: CommitInfo): void {
@@ -204,12 +228,12 @@
     // row while the next search is debouncing/in-flight never jumps to it.
     if (!queryComplete) return;
     activeSha = c.sha;
-    listOpen = false;
+    hideResults();
     gitBridge.focusCommit(repoId, c.sha);
   }
 
   function moveActive(delta: 1 | -1): void {
-    if (results.length === 0) return;
+    if (!queryComplete || !results.length) return;
     listOpen = true;
     const idx = activeSha ? results.findIndex((c) => c.sha === activeSha) : -1;
     const nextIdx = idx < 0
@@ -223,9 +247,10 @@
   }
 
   function onInputKeydown(e: KeyboardEvent): void {
+    if (e.isComposing) return;
     if (e.key === 'Escape') {
       e.stopPropagation();
-      if (listOpen && results.length > 0) listOpen = false;
+      if (listOpen && results.length > 0) hideResults();
       else clear();
     } else if (e.key === 'ArrowDown') {
       if (results.length > 0) {
@@ -242,7 +267,7 @@
       if (!term) return;
       if (mode === 'grep' && SHA_RE.test(term)) {
         e.preventDefault();
-        listOpen = false;
+        clear();
         gitBridge.focusCommit(repoId, term.toLowerCase());
       } else if (queryComplete && results.length > 0) {
         e.preventDefault();
@@ -272,31 +297,32 @@
         bind:value={q}
         oninput={schedule}
         onkeydown={onInputKeydown}
-        onfocus={() => (listOpen = results.length > 0)}
+        onfocus={showResults}
+        onclick={showResults}
         role="combobox"
         aria-autocomplete="list"
         aria-expanded={listOpen && results.length > 0}
         aria-controls={listId}
         aria-activedescendant={listOpen && activeIndex >= 0 ? `${listId}-opt-${activeIndex}` : undefined}
-        placeholder={mode === 'grep' ? 'Search messages, or paste a SHA — ⌘F' : `Search ${MODE_TEXT[mode]} — ⌘F`}
+        placeholder={mode === 'grep' ? 'Search or paste SHA' : `Search ${MODE_TEXT[mode]}`}
         aria-label={`Search ${MODE_TEXT[mode]}`}
         spellcheck="false"
       />
-      <button
-        class="chip gsb-author-toggle"
-        aria-pressed={byAuthor}
-        onclick={toggleAuthor}
-        title={byAuthor ? 'Matching the author — click to search commit messages instead' : 'Match the author instead of the commit message'}
+      <select
+        class="gsb-mode"
+        aria-label="Search by"
+        title={`Search ${MODE_TEXT[mode]}`}
+        value={mode}
+        onchange={(e) => {
+          mode = e.currentTarget.value as Mode;
+          if (q.trim()) schedule();
+        }}
       >
-        Author
-      </button>
-      <button class="chip gsb-author-toggle" aria-pressed={mode === 'path'} onclick={() => toggleMode('path')} title="Match commits that changed this path (a file or a folder)">Path</button>
-      <button class="chip gsb-author-toggle" aria-pressed={mode === 'pickaxe'} onclick={() => toggleMode('pickaxe')} title="Match commits that added or removed this exact text">Code</button>
-      {#if q}
-        <button class="gsb-x" onclick={clear} aria-label="Clear search" title="Clear search">
-          <Icon name="x" size={12} />
-        </button>
-      {/if}
+        <option value="grep">Message</option>
+        <option value="author">Author</option>
+        <option value="path">Path</option>
+        <option value="pickaxe">Code</option>
+      </select>
     </div>
 
     {#if onscope}
@@ -381,7 +407,7 @@
     align-items: center;
     gap: 6px;
     flex: 1;
-    min-width: min(100%, 300px); /* room for the input beside Author · Path · Code */
+    min-width: min(100%, 210px);
     max-width: 460px;
     padding: 2px 8px;
     border: 1px solid var(--border);
@@ -410,13 +436,13 @@
     background: var(--surface-2);
     color: var(--text);
   }
-  .gsb-x {
+  .gsb-mode {
+    flex: none;
     border: none;
+    border-inline-start: 1px solid var(--separator);
+    color: var(--text);
     background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    display: inline-flex;
-    padding: 1px;
+    font-size: var(--fs-s);
   }
   .gsb-banner {
     display: inline-flex;
@@ -461,7 +487,7 @@
   }
   .gsb-result {
     display: grid;
-    grid-template-columns: 72px 1fr auto auto;
+    grid-template-columns: 72px minmax(0, 1fr) minmax(0, max-content) auto;
     gap: 8px;
     align-items: center;
     width: 100%;
@@ -490,6 +516,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .gsb-author { max-inline-size: 18ch; overflow: hidden; text-overflow: ellipsis; }
   .gsb-author,
   .gsb-date {
     color: var(--text-dim);
@@ -497,7 +524,9 @@
     white-space: nowrap;
   }
   @media (pointer: coarse) {
-    .gsb-author-toggle { min-block-size: var(--hit-min); }
+    .gsb-input { font-size: 16px; /* ui-guards: allow — avoid focus zoom on iOS */ }
+    .gsb-mode, .gsb-scope, .gsb-link, .gsb-result { min-block-size: 44px; }
+    .gsb-link { min-inline-size: 44px; }
   }
   @media (max-width: 640px) {
     .gsb-result {

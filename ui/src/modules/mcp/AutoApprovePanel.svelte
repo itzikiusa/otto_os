@@ -14,6 +14,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import type { McpAutoApproveList, McpAutoApproveRule } from '../../lib/api/types';
   import { mcpCpExtraApi } from './cp-api';
+  import { slackBotTool } from '../../lib/mcpApprovals';
   import AutoApproveForm from './AutoApproveForm.svelte';
 
   interface Props {
@@ -66,7 +67,7 @@
     if (
       enabled &&
       !(await confirmer.ask(
-        `Turn “${rule.name}” back on? ${targetLabel(rule)} will run without asking (${scopeLabel(rule).toLowerCase()}). Every call is still audited.`,
+        `Turn “${rule.name}” back on? Eligible calls to ${targetLabel(rule)} will run without asking (${scopeLabel(rule)}). Mandatory approvals still apply.`,
         { title: 'Auto-approve', confirmLabel: 'Turn on', danger: true },
       ))
     ) {
@@ -88,7 +89,7 @@
 
   async function remove(rule: McpAutoApproveRule): Promise<void> {
     if (
-      !(await confirmer.ask(`Delete “${rule.name}”? ${targetLabel(rule)} will ask before each call again.`, {
+      !(await confirmer.ask(`Delete “${rule.name}”? Other rules for ${targetLabel(rule)} stay in effect.`, {
         title: 'Delete auto-approve rule',
         confirmLabel: 'Delete',
         danger: true,
@@ -98,7 +99,7 @@
     busy = rule.id;
     try {
       await mcpCpExtraApi.deleteAutoApprove(rule.id);
-      toasts.success('Rule deleted', `${targetLabel(rule)} asks again`);
+      toasts.success('Rule deleted', rule.name);
       await load();
       onchange();
     } catch (e) {
@@ -126,11 +127,9 @@
     </button>
   </div>
   <p class="muted small intro">
-    Tools that can change things ask a person before each call. A rule lets one tool — or every such tool
-    in a category — run without asking, everywhere, in one workspace or for one agent session. Every
-    auto-approved call is still in <em>Activity → Audit</em> as “Auto approved”. Irreversible tools (merging
-    a PR, cluster actions, producing to a live queue, arbitrary HTTP, hard deletes) are never covered by a
-    category and need a second confirmation.
+    Rules let eligible calls run without asking. Sensitive actions still need your approval.
+    Irreversible tools need a separate rule with a second confirmation.
+    See which rule allowed a call in <em>Activity → Audit</em>.
   </p>
 
   <LoadState what="auto-approve rules" {loading} error={loadError} empty={!!data && rules.length === 0} rows={2} onretry={() => void load()}>
@@ -138,7 +137,7 @@
       <EmptyState
         icon="shield"
         title="No auto-approve rules"
-        body="Every call that can change things asks a person first."
+        body="Calls follow the default approval settings."
       />
     {/snippet}
     <ul class="rules">
@@ -146,7 +145,7 @@
         {@const target = targetLabel(rule)}
         {@const scope = scopeLabel(rule)}
         <li class="rule" class:off={!rule.enabled} data-testid={`mcp-auto-approve-rule-${rule.target}`}>
-          <label class="switch" title={rule.enabled ? 'On — runs without asking' : 'Off — asks before each call'}>
+          <label class="switch" title={rule.enabled ? 'Disable this rule' : 'Enable this rule'}>
             <input
               type="checkbox"
               checked={rule.enabled}
@@ -160,6 +159,7 @@
             <span class="chips">
               <span class="target mono"><Badge label={target} title={target} /></span>
               <Badge label={scope} title={scope} />
+              {#if slackBotTool(rule.target)}<Badge label="Bot only" title="Agents acting as you still need your approval" />{/if}
               {#if rule.allow_irreversible}<Badge tone="bad" label="Irreversible allowed" />{/if}
               {#if rule.irreversible && !rule.allow_irreversible}<Badge label="Inactive — irreversible not confirmed" />{/if}
               {#if rule.args_match && Object.keys(rule.args_match).length}

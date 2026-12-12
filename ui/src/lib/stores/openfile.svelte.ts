@@ -1,11 +1,3 @@
-// Open-file signal: a one-shot request to open a file (optionally at a
-// line/column) in the right-panel Files tab. The terminal's link provider
-// raises a request when a `path:line(:col)` reference is clicked; the primary
-// FileTree section listens for it (via the bumped `n` counter) and loads +
-// reveals the file — or, for a folder (`dir`), lists it. Kept tiny and
-// decoupled so any source can drive it without reaching into the FileTree
-// internals.
-
 import { ui } from './ui.svelte';
 
 export interface OpenFileRequest {
@@ -21,22 +13,42 @@ export interface OpenFileRequest {
   n: number;
 }
 
+// The page with its own file viewer (Threads) gets first and exclusive
+// delivery. Only the shell needs a pending request while its tab lazy-loads.
+type Viewer = (req: OpenFileRequest) => void;
 class OpenFileStore {
-  request: OpenFileRequest | null = $state(null);
+  request: OpenFileRequest | null = $state.raw(null);
+  private viewer: Viewer | null = null;
+  private serial = 0;
+  private delivered = 0;
 
-  /** Ask the Files panel to open `path` (absolute) at an optional line/col. */
-  open(path: string, line?: number, col?: number): void {
-    const prev = this.request?.n ?? 0;
-    this.request = { path, line, col, n: prev + 1 };
-    // Surface the Files tab so the reveal is visible even if it was collapsed
-    // or showing another tab.
+  /** Remounting Files or changing scope must never reopen a stale link. */
+  take(): OpenFileRequest | null {
+    const req = this.request;
+    if (!req || req.n <= this.delivered) return null;
+    this.delivered = req.n;
+    return req;
+  }
+
+  claim(viewer: Viewer): () => void {
+    this.delivered = this.serial;
+    this.viewer = viewer;
+    return () => { if (this.viewer === viewer) this.viewer = null; };
+  }
+
+  private reveal(target: Omit<OpenFileRequest, 'n'>): void {
+    const req = { ...target, n: ++this.serial };
+    if (this.viewer) return this.viewer(req);
+    this.request = req;
     ui.openRight('files');
   }
 
-  /** Ask the Files panel to list the folder `path` (absolute). */
+  open(path: string, line?: number, col?: number): void {
+    this.reveal({ path, line, col });
+  }
+
   openDir(path: string): void {
-    this.request = { path, dir: true, n: (this.request?.n ?? 0) + 1 };
-    ui.openRight('files');
+    this.reveal({ path, dir: true });
   }
 }
 

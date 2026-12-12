@@ -62,9 +62,9 @@
   // On-demand Side panel (⌘J), Threads-style tabbed inspector drawer:
   // zero edge chrome while closed; when opened, renders a single tabbed
   // header (open tabs + "+" picker + "⋯" actions + "✕" close), resizable width
-  // with per-tab memory and snap-to-collapse, and lazy-loaded tab bodies.
+  // with one saved width and snap-to-collapse, and lazy-loaded tab bodies.
   import Icon from '../lib/components/Icon.svelte';
-  import Badge from '../lib/components/Badge.svelte';
+  import Tabs from '../lib/components/Tabs.svelte';
   import Skeleton from '../lib/components/Skeleton.svelte';
   import LazyMount from '../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../lib/lazy-component.svelte';
@@ -82,7 +82,6 @@
   import { browser } from '../lib/stores/browser.svelte';
   import { ctxMenu } from '../lib/contextmenu.svelte';
   import { loadErrorText } from '../lib/loadError';
-  import { onTabKey } from '../lib/tabKeys';
   import { onDestroy, tick, untrack } from 'svelte';
   import { reloadForStaleChunk } from '../lib/staleChunk';
 
@@ -110,23 +109,15 @@
     }
   });
 
-  // Per-tab width memory: restore each tab's remembered width on switch.
+  // A single width for the whole panel. The conversation must not
+  // reflow each time a different tool takes focus.
   let resizing = $state(false);
   let snapCollapse = $state(false);
-  $effect(() => {
-    const tab = shown;
-    if (!tab || forceOpen) return;
-    untrack(() => {
-      if (!resizing) ui.setRightWidth(rightPanel.widthFor(tab), false);
-    });
-  });
-
   const panelWidth = $derived(Math.min(maxWidth, Math.max(RIGHT_MIN, ui.rightWidth)));
 
   function startResize(e: MouseEvent): void {
     resizing = true;
     snapCollapse = false;
-    const tab = shown;
     const startX = e.clientX;
     const startW = panelWidth;
     let rawW = startW;
@@ -137,18 +128,15 @@
         snapCollapse = rawW < SNAP_COLLAPSE_PX;
         const clamped = Math.min(maxWidth, Math.max(RIGHT_MIN, Math.round(rawW)));
         ui.setRightWidth(clamped, false);
-        rightPanel.setTabWidth(tab, clamped, false);
       },
       onEnd: () => {
         resizing = false;
         const shouldCollapse = snapCollapse;
         snapCollapse = false;
         if (shouldCollapse) {
-          rightPanel.setTabWidth(tab, startW, true);
           ui.setRightWidth(startW);
           collapse();
         } else {
-          rightPanel.setTabWidth(tab, ui.rightWidth, true);
           ui.setRightWidth(ui.rightWidth);
         }
       },
@@ -158,12 +146,10 @@
   function onWidthStep(w: number): void {
     const clamped = Math.min(maxWidth, Math.max(RIGHT_MIN, Math.round(w)));
     ui.setRightWidth(clamped);
-    rightPanel.setTabWidth(shown, clamped, true);
   }
 
   function resetCurrentWidth(): void {
-    const def = rightPanel.resetTabWidth(shown);
-    ui.setRightWidth(def);
+    ui.setRightWidth(440);
   }
 
   function selectTab(id: string): void {
@@ -172,7 +158,6 @@
     rightPanel.pageTabs.find((t) => t.id === id)?.onshow?.(true);
   }
 
-  let tabsEl = $state<HTMLDivElement | null>(null);
   let addBtnEl = $state<HTMLButtonElement | null>(null);
 
   function closeTab(id: string): void {
@@ -183,7 +168,7 @@
       ui.setRight(true, next as typeof ui.rightTab);
       rightPanel.pageTabs.find((t) => t.id === next)?.onshow?.(true);
       void tick().then(() => {
-        const btn = tabsEl?.querySelector<HTMLButtonElement>(`.rp-tab-btn[data-tab="${CSS.escape(next)}"]`);
+        const btn = asideEl?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]');
         (btn ?? addBtnEl)?.focus({ preventScroll: true });
       });
     } else {
@@ -202,28 +187,14 @@
     if (k && !panels.has(k)) void loadPanel(k);
   }
 
-  // Keep the active tab visible in the horizontal strip when switched via ⌘K or "+".
-  $effect(() => {
-    const id = open ? shown : null;
-    if (!id || !tabsEl) return;
-    tabsEl
-      .querySelector(`.rp-tab-btn[data-tab="${CSS.escape(id)}"]`)
-      ?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
-  });
-
-  // Return focus to main content on Escape inside the panel (when not consumed
-  // by an input/menu/dialog).
+  // Escape closes the innermost surface. A compact Drawer owns its own Escape.
   function onPanelKey(e: KeyboardEvent): void {
-    if (e.key !== 'Escape' || e.defaultPrevented || !open || ui.overlayOpen || ctxMenu.open) return;
+    if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || !open || forceOpen || ui.overlayOpen || ctxMenu.open) return;
     const t = e.target as HTMLElement | null;
     if (!t || !asideEl?.contains(t)) return;
     if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable) return;
     e.preventDefault();
-    const main = document.querySelector<HTMLElement>('main, [role="main"]');
-    if (main) {
-      if (!main.hasAttribute('tabindex')) main.tabIndex = -1;
-      main.focus({ preventScroll: true });
-    }
+    collapse();
   }
 
   // Closing the panel hands focus back to the header Side panel toggle.
@@ -318,23 +289,16 @@
 
   const browserTabCount = $derived(browser.tabs.length);
 
-  // Edge fade while the tab strip still hides tabs past its end.
-  let tabsFade = $state(false);
-  $effect(() => {
-    const el = tabsEl;
-    void openTabs.length;
-    void contextSub;
-    if (!el) return;
-    const update = () => (tabsFade = el.scrollWidth - el.clientWidth - Math.abs(el.scrollLeft) > 1);
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    el.addEventListener('scroll', update, { passive: true });
-    return () => {
-      ro.disconnect();
-      el.removeEventListener('scroll', update);
+  const panelTabs = $derived(openTabs.map((tab) => {
+    const badge = tabBadge(tab.id);
+    return {
+      id: tab.id, label: tab.label,
+      title: shown === tab.id && contextSub ? `${tab.label} · ${contextSub}` : tab.label,
+      testid: `rpanel-tab-${tab.id}`, closeTestid: `rpanel-tab-close-${tab.id}`,
+      count: badge?.kind === 'count' ? (badge.n > 99 ? '99+' : badge.n) : undefined,
+      signal: badge?.kind === 'dot' ? badge.tone : undefined,
     };
-  });
+  }));
 
   // ── notes ────────────────────────────────────────────────────────────────
   let notes = $state('');
@@ -434,6 +398,17 @@
     return null;
   }
 
+  // Keep a single open Files reader while consulting another tab. Releasing
+  // the tab, closing the drawer or changing context drops its tree and editor.
+  const filesScope = $derived(JSON.stringify([ws.currentId, rightPanel.session ? ws.activeSessionId : null, folder]));
+  let readScope = $state<string | null>(null);
+  const filesShown = $derived(open && shown === 'files');
+  const keepFiles = $derived(open && openTabs.some((t) => t.id === 'files') && readScope === filesScope);
+  $effect(() => {
+    if (filesShown) readScope = filesScope;
+    else if (!keepFiles) readScope = null;
+  });
+
   // Keep-alive for the v1 Browser.
   let browserKept = $state(false);
   $effect(() => {
@@ -467,6 +442,7 @@
   <aside
     bind:this={asideEl}
     class="rpanel"
+    data-preserve-focus
     id="side-panel-content"
     class:resizing
     class:snap-collapse={snapCollapse}
@@ -484,52 +460,15 @@
         use:paneResizer={{ value: panelWidth, min: RIGHT_MIN, max: maxWidth, invert: true, onChange: onWidthStep, onReset: resetCurrentWidth, onDragStart: startResize, text: pxWide }}
       ></div>
     {/if}
-    <header class="rpanel-head sidebar-material">
-      <div class="rp-tabs" class:fade={tabsFade} bind:this={tabsEl} role="tablist" aria-label="Open panels" data-testid="rpanel-tabs"><!-- ui-guards: allow — closable side panel tabs with sibling × buttons -->
-        {#each openTabs as t (t.id)}
-          {@const selected = shown === t.id}
-          {@const b = tabBadge(t.id)}
-          <div class="rp-tab" class:selected role="presentation">
-            <button
-              type="button"
-              role="tab"
-              id="rpanel-tab-{t.id}"
-              aria-selected={selected}
-              aria-controls="side-panel-tabpanel"
-              tabindex={selected ? 0 : -1}
-              class="rp-tab-btn"
-              data-tab={t.id}
-              data-testid="rpanel-tab-{t.id}"
-              onclick={() => selectTab(t.id)}
-              onkeydown={onTabKey}
-              onpointerenter={() => prefetchTab(t.id)}
-              oncontextmenu={(e) => tabMenu(e, t)}
-              onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); closeTab(t.id); } }}
-              title={selected && contextSub ? `${t.label} · ${contextSub}` : t.label}
-            >
-              <Icon name={t.icon} size={13} />
-              <span class="ellipsis">{t.label}</span>
-              {#if selected && contextSub}<span class="rp-sub ellipsis">{contextSub}</span>{/if}
-              {#if b?.kind === 'count'}
-                <span class="num" aria-hidden="true"><Badge tone={b.tone} label={b.n > 99 ? '99+' : String(b.n)} /></span>
-              {:else if b?.kind === 'dot'}
-                <span class="rp-dot tone-{b.tone}" aria-hidden="true"></span>
-              {/if}
-            </button>
-            <button
-              type="button"
-              class="icon-btn rp-tab-x"
-              aria-label="Close {t.label}"
-              title="Close {t.label}"
-              tabindex={selected ? 0 : -1}
-              data-testid="rpanel-tab-close-{t.id}"
-              onclick={() => closeTab(t.id)}
-            >
-              <Icon name="x" size={12} />
-            </button>
-          </div>
-        {/each}
-      </div>
+    <header class="rpanel-head">
+      {#if shown}
+        <Tabs tabs={panelTabs} value={shown} label="Open panels" idBase="rpanel" testid="rpanel-tabs"
+          onchange={selectTab} onclose={closeTab} onwarm={prefetchTab}
+          onmenu={(event, id) => {
+            const tab = openTabs.find((item) => item.id === id);
+            if (tab) tabMenu(event, tab);
+          }} />
+      {/if}
       <div class="rp-head-actions">
         <button
           bind:this={addBtnEl}
@@ -565,7 +504,7 @@
           aria-label="Hide {SIDE_PANEL}"
           data-testid="rpanel-close"
         >
-          <Icon name="panel" size={14} />
+          <Icon name="x" size={16} />
         </button>
       </div>
     </header>
@@ -574,12 +513,15 @@
       <LazyMount lazy={FolderBarLazy} what="folder bar" quiet />
     {/if}
 
-    <div class="rpanel-body" id="side-panel-tabpanel" role="tabpanel" aria-labelledby={shown ? `rpanel-tab-${shown}` : undefined}>
+    <div class="rpanel-body" id="rpanel-panel-{shown}" role="tabpanel" aria-labelledby={shown ? `rpanel-tab-${shown}` : undefined}>
       {#if pageTab}
         {@const PagePanel = pageTab.component}
         <PagePanel {...pageTab.props ?? {}} />
-      {:else if shown === 'git' || shown === 'files' || shown === 'activity' || shown === 'outputs' || shown === 'canvas' || shown === 'info'}
+      {:else if shown === 'git' || shown === 'activity' || shown === 'outputs' || shown === 'canvas' || shown === 'info'}
         {@render lazyPanel(shown as PanelKey)}
+      {/if}
+      {#if filesShown || keepFiles}
+        <div class="files-host" hidden={!filesShown}>{@render lazyPanel('files')}</div>
       {/if}
       {#if browserShown || (browserKept && ui.browserPanelVersion === 'v1')}
         <div class="browser-host" hidden={!browserShown}>
@@ -620,8 +562,7 @@
 
 <style>
   .rp-loading { padding: 12px; }
-  .rpanel { block-size: 100%; display: flex; flex-direction: column; border-inline-start: 1px solid var(--separator); background: var(--bg); flex-shrink: 0; min-inline-size: 0; position: relative; --slide-from: 18px; animation: otto-slide-in var(--dur-fast) var(--ease-out); }
-  :global([dir='rtl']) .rpanel { --slide-from: -18px; }
+  .rpanel { block-size: 100%; display: flex; flex-direction: column; border-inline-start: 1px solid var(--separator); background: var(--surface); flex-shrink: 0; min-inline-size: 0; position: relative; }
   .rpanel.snap-collapse { opacity: 0.72; }
   .rpanel[hidden], .browser-host[hidden] { display: none; }
   .rpanel.resizing { user-select: none; animation: none; }
@@ -629,33 +570,20 @@
   .resize-handle { position: absolute; inset-inline-start: -3px; inset-block: 0; inline-size: 7px; cursor: col-resize; z-index: 5; transition: background var(--dur-fast) var(--ease-out); transition-delay: 100ms; }
   .resize-handle:hover, .rpanel.resizing .resize-handle { background: linear-gradient(to right, transparent 0, var(--accent-line) 45%, var(--accent-line) 55%, transparent 100%); }
   .rpanel.resizing .resize-handle { transition-delay: 0ms; }
-  .rpanel-head { flex: none; display: flex; align-items: stretch; gap: 4px; block-size: var(--chrome-row-h); padding-inline: 8px 6px; border-block-end: 1px solid var(--separator); color: var(--text-dim); font-variant-numeric: tabular-nums; }
-  .rp-tabs { display: flex; align-items: center; gap: 2px; flex: 1; min-inline-size: 0; overflow-x: auto; scrollbar-width: none; }
-  .rp-tabs::-webkit-scrollbar { display: none; }
-  .rp-tab { display: inline-flex; align-items: center; flex: none; block-size: var(--chrome-control-h); max-inline-size: 156px; border-radius: var(--radius-s); transition: background var(--dur-fast) var(--ease-out); }
-  .rp-tab:hover { background: var(--hover); }
-  .rp-tab.selected { background: var(--sel-fill); box-shadow: var(--sel-edge); max-inline-size: 240px; }
-  .rp-sub { min-inline-size: 0; max-inline-size: 96px; color: var(--text-dim); font-size: var(--fs-xs); font-weight: 400; }
-  .rp-tabs.fade { mask-image: linear-gradient(to right, var(--bg) calc(100% - 24px), transparent); }
-  :global([dir='rtl']) .rp-tabs.fade { mask-image: linear-gradient(to left, var(--bg) calc(100% - 24px), transparent); }
-  .rp-tab-btn { display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; block-size: 100%; padding-block: 0; padding-inline: 8px 2px; border: 0; background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-s); font-weight: 500; cursor: pointer; white-space: nowrap; transition: color var(--dur-fast) var(--ease-out); }
-  .rp-tab.selected .rp-tab-btn, .rp-tab-btn:hover { color: var(--text); }
-  .rp-tab-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; border-radius: var(--radius-s); }
-  .rp-tab-x { flex: none; inline-size: 18px; block-size: 18px; margin-inline-end: 2px; color: var(--text-dim); }
-  .rp-tab-x:hover { color: var(--text); }
-  @media (pointer: coarse) { .rp-tab-x { inline-size: var(--hit-min); block-size: var(--hit-min); } }
+  .rpanel-head { flex: none; display: flex; align-items: stretch; gap: 4px; block-size: 44px; padding-inline: 10px 6px; box-shadow: inset 0 -1px 0 var(--separator); color: var(--text-dim); }
+  .rpanel-head :global(.otabs) { flex: 1; padding-inline: 0; border: 0; }
   .rp-head-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
-  .rp-head-actions > :global(.icon-btn) { inline-size: var(--chrome-control-h); block-size: var(--chrome-control-h); flex-shrink: 0; }
-  .rp-dot { inline-size: 6px; block-size: 6px; border-radius: 50%; flex-shrink: 0; }
-  .rp-dot.tone-working { background: var(--status-working); }
-  .rp-dot.tone-error { background: var(--badge-solid-fail); }
-  .rp-dot.tone-subtle { background: var(--accent); }
+  .rp-head-actions > :global(.icon-btn) { inline-size: 28px; block-size: 28px; flex-shrink: 0; }
+  @media (pointer: coarse) {
+    .rpanel-head { block-size: 52px; padding-inline: 6px 4px; }
+    .rp-head-actions > :global(.icon-btn) { inline-size: var(--hit-min); block-size: var(--hit-min); }
+  }
   .rpanel-body { flex: 1; overflow-y: auto; min-block-size: 0; background: var(--bg); }
+  .files-host { block-size: 100%; min-block-size: 0; }
   .browser-host { block-size: 100%; min-block-size: 0; display: flex; flex-direction: column; }
   .browser-host > :global(*) { flex: 1; min-block-size: 0; }
   .notes-wrap { display: flex; flex-direction: column; block-size: 100%; }
   .notes { flex: 1; border: none; resize: none; background: transparent; padding: 12px; font-family: var(--font-ui); font-size: var(--fs-m); line-height: 1.6; color: var(--text); outline: none; }
   .notes:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .notes-foot { padding-block: 4px 8px; padding-inline: 12px; font-size: var(--fs-xs); }
-  @media (prefers-reduced-motion: reduce) { .rpanel { animation: none; } }
 </style>

@@ -4,6 +4,7 @@
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';
   import PageBody from '../../lib/components/PageBody.svelte';
+  import WorkspaceLooks from './WorkspaceLooks.svelte';
   import SettingToggle from './SettingToggle.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -50,6 +51,7 @@
   let accentNow = $state('');
   $effect(() => {
     void ui.theme;
+    void ui.look;
     void ui.accent;
     void ui.resolvedScheme;
     accentNow = ui.accent || getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
@@ -133,6 +135,7 @@
   <PageHeader title={sectionLabel('appearance')} subtitle="Themes apply instantly and persist per device" />
   <PageBody width="readable">
 
+  <WorkspaceLooks />
   <section class="appearance-group" aria-labelledby="appearance-interface">
     <h2 class="appearance-heading" id="appearance-interface">Interface</h2>
     <div class="appearance-row">

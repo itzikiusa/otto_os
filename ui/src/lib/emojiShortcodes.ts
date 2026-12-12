@@ -27,6 +27,9 @@ export function loadEmojiTable(): Promise<void> {
     }
     table = map;
     order = list;
+  }).catch((error) => {
+    loading = null; // The picker and the next completion can retry offline failures.
+    throw error;
   });
   return loading;
 }
@@ -38,12 +41,13 @@ export function resolveEmojiShortcode(name: string): string | null {
 
 // Not after a word, `/` or `\` (URLs, ports, paths, escapes), not before one.
 // lib/agentEmojiRender.svelte.ts pre-checks with the same pattern.
-const SHORTCODE = /(?<![\\/\w]):([a-z0-9_+-]{1,40}):(?![/\w])/g;
+// Consume URLs whole, including queries and fragments with punctuation.
+const SHORTCODE = /\b(?:[a-zA-Z][a-zA-Z\d+.-]{0,31}:\/\/|www\.)[^\s<>]+|(?<![\\/\w]):([a-z0-9_+-]{1,40}):(?![/\w])/g;
 
 /** Expand known `:shortcode:`s in plain text; unknown names stay literal. */
 export function replaceEmojiShortcodes(text: string): string {
   if (!table || !text.includes(':')) return text;
-  return text.replace(SHORTCODE, (full, name: string) => resolveEmojiShortcode(name) ?? full);
+  return text.replace(SHORTCODE, (full, name?: string) => name ? resolveEmojiShortcode(name) ?? full : full);
 }
 
 /** Expand `:shortcode:`s in the TEXT of rendered (escaped) HTML — never inside
@@ -67,6 +71,21 @@ const POPULAR = [
   '+1', '-1', '100', 'bug', 'clap', 'eyes', 'fire', 'heart', 'joy', 'pray', 'rocket', 'sob',
   'smile', 'sparkles', 'tada', 'thinking', 'wave', 'warning', 'white_check_mark', 'x', 'zap',
 ];
+
+/** One searchable label per glyph. Alternate aliases (such as thumbs up
+ *  and +1) still match the shared menu's text filter. */
+export function emojiPickerRows(): EmojiSuggestion[] {
+  const labels = new Map<string, string>();
+  for (const name of POPULAR) {
+    const emoji = table?.get(name);
+    if (emoji) labels.set(emoji, '');
+  }
+  for (const { shortcode, emoji } of order) {
+    const previous = labels.get(emoji);
+    labels.set(emoji, previous ? `${previous} · ${shortcode}` : shortcode);
+  }
+  return Array.from(labels, ([emoji, shortcode]) => ({ emoji, shortcode }));
+}
 
 /** Composer completions for `:query` — popular prefix hits, then prefix hits, then substring
  *  hits; one row per emoji. */

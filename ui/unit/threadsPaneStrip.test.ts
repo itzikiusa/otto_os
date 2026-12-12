@@ -55,6 +55,14 @@ test('runtimeState: the projection decides; without one the row\'s last outcome'
   assert.equal(ps.legacyState('suspended'), 'stopped');
 });
 
+test('a denied follow-up with no reply does not reuse the previous answer for a comparison', () => {
+  const p = answered('Earlier reply');
+  p.items.push({ ...p.items[0], id: 'follow', ordinal: 2, type: 'user_message', text: 'New question' } as TurnItem);
+  const model = ps.stripModel(input(['s1'], [row('s1', { meta: seatMeta(1) })], { s1: p }));
+  assert.equal(model.chips[0].state, 'unanswered');
+  assert.equal(ps.synthGate(model.chips).enabled, false);
+});
+
 test('seat labels: meta.council.seat, else seat order; effort, model and the synthesis', () => {
   const s1 = row('s1', { meta: seatMeta(1, { provider: 'claude', effort: 'high' }) });
   const s2 = row('s2', { provider: 'codex', parent_id: 's1', meta: seatMeta(2, { model: 'sol' }) });
@@ -96,8 +104,28 @@ test('Synthesize waits for working seats and for a first answer, and says why', 
   assert.deepEqual(ps.synthGate([chip(1, 'answered'), chip(2, 'working')]), { enabled: false, reason: 'Waiting for model 2' });
   assert.deepEqual(ps.synthGate([chip(1, 'working'), chip(2, 'needs-you'), chip(3, 'working')]), { enabled: false, reason: 'Waiting for models 1, 2 and 3' });
   assert.deepEqual(ps.synthGate([chip(1, 'failed'), chip(2, 'idle')]), { enabled: false, reason: 'No model has answered yet' });
-  assert.deepEqual(ps.synthGate([chip(1, 'failed'), chip(2, 'answered'), { ...chip(0, 'working'), seat: 0 }]), { enabled: true, reason: '' }, 'a running judge does not block a new synthesis');
+  assert.deepEqual(ps.synthGate([chip(1, 'failed'), chip(2, 'answered'), { ...chip(0, 'working'), seat: 0 }]), { enabled: false, reason: 'Waiting for the last comparison' }, 'the daemon refuses a second synthesis while a judge is working');
   assert.deepEqual(ps.stoppable([chip(1, 'answered'), chip(2, 'working'), chip(3, 'needs-you')]).map((c) => c.id), ['s2', 's3']);
+});
+
+test('a ten-seat council keeps four panes, every seat and a separate comparison', () => {
+  const seats = Array.from({ length: 10 }, (_, i) => row('s' + (i + 1), {
+    parent_id: i ? 's1' : null, meta: seatMeta(i + 1), last_turn_status: 'completed', last_active_at: at(i),
+  }));
+  const ids = ps.sideBySideIds(seats, null);
+  assert.deepEqual(ids, ['s1', 's2', 's3', 's4']);
+  const hidden = { ...seats[9], status: 'awaiting_permission' as const };
+  const before = ps.stripModel(input(ids, [...seats.slice(0, 9), hidden]));
+  assert.equal(before.chips.length, 10);
+  assert.equal(before.chips.filter((chip) => chip.shown).length, 4);
+  assert.deepEqual(ps.synthGate(before.chips), { enabled: false, reason: 'Waiting for model 10' });
+  assert.deepEqual(ps.stoppable(before.chips).map((chip) => chip.id), ['s10']);
+  const judge = row('judge', { parent_id: 's1', meta: seatMeta(0, {}, 'synthesis'), status: 'working' });
+  const after = ps.stripModel(input(ps.sideBySideIds(seats, judge), [...seats, judge]));
+  assert.equal(after.council?.seats.length, 10);
+  assert.equal(after.chips.length, 11);
+  assert.deepEqual(after.chips.filter((chip) => chip.shown).map((chip) => chip.id), ['s8', 's9', 's10', 'judge']);
+  assert.equal(ps.synthGate(after.chips).enabled, false);
 });
 
 test('Ask every seat says how many and which restart', () => {

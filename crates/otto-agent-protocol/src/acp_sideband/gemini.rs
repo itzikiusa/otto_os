@@ -416,10 +416,14 @@ impl GeminiState {
         let thoughts = n("thoughts");
         if input > 0 || cached > 0 || output > 0 || thoughts > 0 {
             actions.push(SidebandAction::Usage(TurnTokenUsage {
+                unreported: TurnTokenUsage::missing_counts(
+                    tok.get("input").and_then(Value::as_u64),
+                    tok.get("output").and_then(Value::as_u64),
+                ),
                 input_tokens: input.saturating_add(cached),
                 output_tokens: output,
-                cached_input_tokens: (cached > 0).then_some(cached),
-                reasoning_tokens: (thoughts > 0).then_some(thoughts),
+                cached_input_tokens: tok.get("cached").and_then(Value::as_u64),
+                reasoning_tokens: tok.get("thoughts").and_then(Value::as_u64),
                 cost_usd: None,
             }));
         }

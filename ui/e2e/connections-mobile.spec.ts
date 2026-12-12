@@ -151,6 +151,13 @@ test.describe('connections list — responsive', () => {
     await gotoPage(page);
     await row(page, globalDbName).click();
     await expect(page.getByTestId('db-conn-state')).toBeVisible({ timeout: 20_000 });
+    const strip = page.getByRole('tablist', { name: 'Open connections' });
+    await expect(strip.getByRole('tab', { name: globalDbName })).toHaveAttribute('aria-selected', 'true');
+    for (const button of await strip.locator('button').all()) {
+      const box = (await button.boundingBox())!;
+      expect(Math.min(box.width, box.height), 'connection tab controls').toBeGreaterThanOrEqual(44);
+      await expectFullyInViewport(page, button, 'the open connection tab');
+    }
     const editor = page.locator('.qe-edit .cm-content');
     await editor.click();
     await page.keyboard.press('ControlOrMeta+A');

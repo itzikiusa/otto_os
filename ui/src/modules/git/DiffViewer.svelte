@@ -1,6 +1,7 @@
 <script lang="ts">
   import { loadErrorText } from '../../lib/loadError';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import DiffFileActions from './DiffFileActions.svelte';
   import DiffAiFindingCard from './DiffAiFindingCard.svelte';
   import { aiOverlayCountForFile, aiOverlayForFile, aiOverlayForLine, buildAiOverlayIndex, type AiOverlayItem, type DiffAiOverlayData } from './diffAiOverlay';
   import { plural } from '../../lib/plural';
@@ -35,7 +36,8 @@
   } from './diff-dom';
   import { buildBlockLayout, buildFileBlock, fileMatchesFast, hunkRowNear, type FileBlock } from './diffBlockLayout';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { PREF_HIDE_TESTS, PREF_SPLIT, PREF_WRAP, fileStatus, readPref, writePref } from './diff-pr';
+  import { codeWrap } from '../../lib/stores/codeWrap.svelte';
+  import { PREF_HIDE_TESTS, PREF_SPLIT, fileStatus, readPref, writePref } from './diff-pr';
   const DiffPrToolbarLazy = lazyComponent(() => import('./DiffPrToolbar.svelte'));
   import { viewport } from '../../lib/stores/viewport.svelte';
   import './diff-pr.css';
@@ -45,12 +47,10 @@
   import { api, isAbortError } from '../../lib/api/client';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { router } from '../../lib/router.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { focusFirstField } from '../../lib/inlineEdit';
-  import { git } from '../../lib/stores/git.svelte';
-  import { router } from '../../lib/router.svelte';
-  import { buildIdeRoute } from './gitQuickJump';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import CommentThread from './CommentThread.svelte';
@@ -79,7 +79,6 @@
   import { registerFindProvider } from '../../lib/findProviders';
   import { DeferredHighlighter } from '../../lib/diff/diff-highlight.svelte';
   import { SvelteSet } from 'svelte/reactivity';
-
   interface Props {
     diff: DiffResp;
     prMode?: boolean;
@@ -119,8 +118,7 @@
      *  re-fetched diff with the same key keeps viewed marks, expansions and
      *  the open composer for paths that still exist (a push re-fetches). */
     stateKey?: string;
-    /** PR mode: rendered at the very start of the diff toolbar (e.g. the
-     *  host's "All commits ▾" picker). */
+    /** Host actions before PR filters or after the local diff controls. */
     toolbarLead?: Snippet;
     /** PR mode: persist "Viewed" marks in localStorage under this key. A mark
      *  is pinned to the file's status + line counts (+ patch hash once loaded),
@@ -154,12 +152,11 @@
 
   const commentActions = prCommentActions();
 
-  // ── PR-mode view preferences (persisted; helpers in diff-pr.ts) ──────────
   /** Test files filtered out of rows, tree and counts — PR mode. */
   let hideTests = $state(readPref(PREF_HIDE_TESTS, false));
-  let wrapLines = $state(readPref(PREF_WRAP, true)); // soft-wrap long lines (desktop; ≤1024 always wraps)
+  const wrapLines = $derived(codeWrap.enabled); // soft-wrap long lines (desktop; ≤1024 always wraps)
   function toggleHideTests(): void { hideTests = !hideTests; writePref(PREF_HIDE_TESTS, hideTests); }
-  function toggleWrap(): void { wrapLines = !wrapLines; writePref(PREF_WRAP, wrapLines); }
+  function toggleWrap(): void { codeWrap.toggle(); }
   /** Whitespace-only changes left out (diff-load.ts; the host re-reads its diff). */
   let ignoreWs = $state(untrack(() => (prMode ? prIgnoreWhitespace() : localWs.get())));
   function toggleWs(): void { ignoreWs = !ignoreWs; (prMode ? setPrIgnoreWhitespace : localWs.set)(ignoreWs); }
@@ -888,9 +885,13 @@
   }
 
   /** File header ⋯ — History / Blame for the working-tree diff (`repoId` set; local HEAD is the revision). */
-  function fileToolsMenu(e: MouseEvent, file: FileDiff): void {
+  function fileToolsMenu(e: MouseEvent, file: FileDiff, ideRoute: string | null): void {
     if (!repoId) return;
     ctxMenu.show(e, [
+      ...(viewport.isMobile ? [
+        { label: 'Copy path', icon: 'copy' as const, action: () => void copyWithToast(file.path, 'Path') },
+        ...(ideRoute ? [{ label: 'Open in IDE', icon: 'ide' as const, action: () => router.go(ideRoute) }] : []),
+      ] : []),
       { label: 'History', icon: 'note', action: () => gitBridge.openFileTool({ kind: 'history', repoId, path: file.path }) },
       { label: 'Blame', icon: 'note', action: () => gitBridge.openFileTool({ kind: 'blame', repoId, path: file.path, line: readingLine(layout.rowAtIdx(layout.rowAt(view.top + 1)), file) }) },
       { label: 'Copy as patch', icon: 'copy', disabled: !(vs.loaded.get(file.path) ?? file).hunks.length, action: () => void copyWithToast(filePatch(vs.loaded.get(file.path) ?? file), 'Patch') },
@@ -1165,6 +1166,7 @@
       {@const aiFileItems = !r.collapsed && showAiOverlay && aiIdx ? aiOverlayForFile(aiIdx, r.file.path) : []}
       {@const isViewed = prMode && viewed.has(r.file.path)}
       {@const st = prMode ? fileStatus(r.file) : null}
+      {@const splitAt = r.file.path.lastIndexOf('/') + 1}
       <div
         class="drow drow-file"
         class:first={r.first}
@@ -1184,8 +1186,8 @@
             {#if st}
               <span class="fstat fstat-{st.kind}" data-find-skip role="img" aria-label={st.label} title={st.label}>{st.glyph}</span>
             {/if}
-            <span class="dfile-path mono" dir="ltr">
-              {#if r.file.old_path}{r.file.old_path}<span class="rename-arrow"> → </span>{/if}{r.file.path}
+            <span class="dfile-path mono" dir="ltr" title={r.file.path}>
+              <span class="dfile-parent">{#if r.file.old_path}{r.file.old_path}<span class="rename-arrow"> → </span>{/if}{r.file.path.slice(0, splitAt)}</span><span class="dfile-name">{r.file.path.slice(splitAt)}</span>
             </span>
             <span class="grow"></span>
             {#if prMode && aiFileCount > 0}
@@ -1211,30 +1213,7 @@
               <span>Viewed</span>
             </label>
           {/if}
-          <button type="button" class="dfile-tools" data-find-skip title="Copy file path ({r.file.path})" aria-label="Copy path {r.file.path}"
-            onclick={(e) => { e.stopPropagation(); void copyWithToast(r.file.path, 'Path'); }}><Icon name="copy" size={12} /></button>
-          {#if repoId}
-            {@const repoPath = git.allRepos.find((x) => x.id === repoId)?.path ?? git.repos.find((x) => x.id === repoId)?.path}
-            {@const ideRoute = buildIdeRoute(repoPath, r.file.path, r.file.hunks[0]?.lines.find((l) => l.new_line != null)?.new_line)}
-            {#if ideRoute}
-              <button
-                class="dfile-tools"
-                data-find-skip
-                title="Open in IDE"
-                aria-label="Open {r.file.path} in IDE"
-                onclick={(e) => { e.stopPropagation(); router.go(ideRoute); }}
-              ><Icon name="ide" size={13} /></button>
-            {/if}
-            <button
-              class="dfile-tools"
-              title="File history / blame"
-              aria-label="File tools for {r.file.path}"
-              onclick={(e) => {
-                e.stopPropagation();
-                fileToolsMenu(e, r.file);
-              }}
-            ><Icon name="more" size={13} /></button>
-          {/if}
+          <DiffFileActions {repoId} file={r.file} onmenu={(e, route) => fileToolsMenu(e, r.file, route)} />
         </div>
         {#if aiFileItems.length > 0}{@render aiCards(aiFileItems)}{/if}
       </div>
@@ -1400,6 +1379,7 @@
         <button class="icon-btn" aria-pressed={wrapLines} aria-label="Wrap long lines" title={wrapLines ? 'Long lines wrap (w) — click to scroll them sideways instead' : 'Long lines scroll sideways (w) — click to wrap them'} onclick={toggleWrap}><Icon name="wrap" size={14} /></button>
       {/if}
       {#if canIgnoreWs}<button class="icon-btn" aria-pressed={ignoreWs} aria-label="Hide whitespace changes" title={ignoreWs ? 'Whitespace-only changes hidden, hunk staging off (i) — click to show them' : 'Hide whitespace-only changes (i)'} onclick={toggleWs}><Icon name="format" size={14} /></button>{/if}
+      {@render toolbarLead?.()}
     </div>
 
     {/if}
@@ -1516,6 +1496,20 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  /* Drop the parent first so paths with a common prefix stay distinct. */
+  .dfile-path { display: flex; min-width: 0; }
+  .dfile-parent, .dfile-name { overflow: hidden; text-overflow: ellipsis; }
+  .dfile-parent { color: var(--text-dim); }
+  .dfile-name { flex-shrink: 0; max-inline-size: 100%; }
+  @media (max-width: 1024px) {
+    .dfile-headrow .dfile-head { gap: 6px; padding-inline: 8px; min-height: 44px; }
+    .dfile-headrow .dfile-path { display: block; flex: 1; font-size: var(--fs-s); }
+    .dfile-parent { display: block; font-size: var(--fs-xs); }
+    .dfile-name { white-space: normal; overflow-wrap: anywhere; text-wrap: balance; }
+    .dfile-viewed { justify-content: center; min-inline-size: 44px; }
+    .dfile-viewed span { display: none; }
+    .dfile-head .grow { display: none; }
+  }
   /* Direction-aware glyphs: the sidebar-collapse and file-collapse chevrons
      mirror under RTL via Icon's DIRECTIONAL set; the literal "→" of a
      "from → to" rename is text, so it is mirrored here. */
@@ -1567,21 +1561,6 @@
   }
   .dfile-headrow .dfile-head {
     min-width: 0;
-  }
-  .dfile-tools {
-    display: inline-flex;
-    align-items: center;
-    flex-shrink: 0;
-    padding: 0 10px;
-    border: none;
-    background: none;
-    color: var(--text-dim);
-    cursor: pointer;
-    font-size: var(--fs-m);
-    line-height: 1;
-  }
-  .dfile-tools:hover {
-    color: var(--accent-text);
   }
   .hunk-header {
     display: flex;

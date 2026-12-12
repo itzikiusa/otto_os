@@ -437,3 +437,110 @@ async fn a_governed_post_as_the_person_honours_the_agents_team_grant() {
         "{card}"
     );
 }
+
+/// A Threads session is not in the PTY sessions table. A rule scoped to it
+/// covers only its own Slack bot requests. An invalid thread timestamp stops
+/// the request before credential resolution even if every gate regresses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thread_rule_covers_its_bot_posts_but_never_personal_posts() {
+    let d = boot().await;
+    let sessions = otto_state::AgentRuntimeRepo::new(d.pool.clone());
+    let thread = otto_core::new_id();
+    sessions
+        .create(otto_state::NewRuntimeSession {
+            id: thread.clone(),
+            workspace_id: "ws1".into(),
+            provider: otto_core::agent_runtime::RuntimeProvider::Codex,
+            title: "Daily updates".into(),
+            cwd: d.tmp.path().to_string_lossy().into_owned(),
+            model: None,
+            access_mode: Default::default(),
+            created_by: "alice".into(),
+            parent_id: None,
+            meta: None,
+        })
+        .await
+        .unwrap();
+    let (token, _) = AuthRepo::new(d.pool.clone())
+        .issue_session_api_token(&"alice".into(), &thread)
+        .await
+        .unwrap();
+    let other = d.agent_session(json!({})).await;
+    let (st, rule) = d
+        .send(
+            "POST",
+            &d.human,
+            "/mcp/auto-approve",
+            Some(json!({
+                "scope":"session", "session_id":thread,
+                "target_kind":"tool", "target":"otto.slack_post_message"
+            })),
+        )
+        .await;
+    assert_eq!(st, 201, "{rule}");
+    assert_eq!(rule["session_title"], "Daily updates");
+    assert_eq!(rule["session_id"], thread);
+    let (_, catalog) = d.send("GET", &d.human, "/mcp/auto-approve", None).await;
+    let tool = |name: &str| {
+        catalog["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| group["tools"].as_array().unwrap())
+            .find(|t| t["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(tool("otto.slack_post_message")["person_only"], false);
+    assert_eq!(tool("otto.slack_mark_unread")["person_only"], true);
+    assert_eq!(tool("otto.vault_write")["workspace_eligible"], false);
+    assert_eq!(tool("otto.create_pr")["workspace_eligible"], true);
+    for (credential, identity, expected) in [
+        (&token, "bot", "error"),
+        (&other, "bot", "pending_approval"),
+        (&token, "user", "pending_approval"),
+        (&token, "me", "pending_approval"),
+    ] {
+        let (st, response) = d
+            .send(
+                "POST",
+                credential,
+                "/mcp/otto-tools/invoke",
+                Some(json!({
+                    "tool":"otto.slack_post_message",
+                    "arguments":{"workspace_id":"ws1", "channel":"#daily", "text":"fixture",
+                                 "as":identity, "team":"Acme", "thread_ts":"invalid"}
+                })),
+            )
+            .await;
+        assert_eq!(st, 200, "{response}");
+        assert_eq!(response["decision"], expected, "{identity} {response}");
+        if expected == "error" {
+            assert_eq!(response["auto_approved_by"]["id"], rule["id"]);
+            assert!(
+                response["content"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("thread_ts"),
+                "{response}"
+            );
+        } else {
+            assert_eq!(response["executed"], false, "{response}");
+        }
+    }
+    let (_, pending) = d
+        .send("GET", &d.human, "/mcp/approvals?status=pending", None)
+        .await;
+    let cards = pending.as_array().unwrap();
+    assert_eq!(cards.len(), 3, "{pending}");
+    for card in cards {
+        if card["requested_by_session_id"] == thread {
+            assert_eq!(card["risk_label"], "sensitive", "{card}");
+            assert!(card["detail"].as_str().unwrap().contains("as you in Slack"));
+        } else {
+            assert_eq!(card["risk_label"], "dangerous", "{card}");
+        }
+    }
+    sessions.delete(&thread).await.unwrap();
+    let (_, list) = d.send("GET", &d.human, "/mcp/auto-approve", None).await;
+    assert_eq!(list["rules"], json!([]));
+}

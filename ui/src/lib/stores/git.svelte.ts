@@ -737,7 +737,7 @@ class GitStore {
     const body: { message: string; amend: boolean; sign?: boolean } = { message: opts.message, amend: opts.amend ?? false };
     if (opts.sign !== undefined) body.sign = opts.sign;
     const r = await postCommit(repoId, body);
-    wipEnded(repoId);
+    wipEnded(repoId, body.message);
     const status = await gitApi.status(repoId).catch((e: unknown) => ({ ...this.statusById[repoId], status_error: String(e) }) as RepoStatusResp); // G-035: it landed
     this.setStatus(repoId, status); this.bumpRefs(repoId);
     return { sha: r.sha, status };

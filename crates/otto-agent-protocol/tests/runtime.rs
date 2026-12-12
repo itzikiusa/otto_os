@@ -40,6 +40,8 @@ const WAIT: Duration = Duration::from_secs(15);
 struct TestHost {
     root: String,
     refuse: bool,
+    linked_cap: std::sync::atomic::AtomicUsize,
+    fake_acp: bool,
     /// Refuse only this provider's spawns (a council seat that cannot start).
     refuse_provider: Mutex<Option<RuntimeProvider>>,
     prepared: Mutex<Vec<LaunchSpec>>,
@@ -51,6 +53,10 @@ struct TestHost {
 
 #[async_trait::async_trait]
 impl RuntimeHost for TestHost {
+    async fn max_linked_open(&self) -> usize {
+        self.linked_cap.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn teaches_delegation(&self) -> bool {
         self.teaches.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -82,6 +88,15 @@ impl RuntimeHost for TestHost {
         }
         // Prove the runtime spawns the PREPARED spec (the safety pipeline's).
         spec.env.push(("OTTO_PREPARED".into(), "1".into()));
+        // Exercise the production ACP adapters (including their launch flags)
+        // over an isolated stdio agent, never an installed CLI.
+        if self.fake_acp {
+            spec.program = fake_bin!("otto-fake-agent");
+            spec.env.push((
+                "OTTO_ACP_SIDEBAND_FILE".into(),
+                format!("{}/sideband.jsonl", self.root),
+            ));
+        }
         // otto-context's agy bundle (env, not `--add-dir`).
         if s.provider == RuntimeProvider::Agy {
             spec.env.push((
@@ -103,6 +118,10 @@ impl TestHost {
         Arc::new(Self {
             root: root.into(),
             refuse,
+            linked_cap: std::sync::atomic::AtomicUsize::new(
+                otto_agent_protocol::runtime::MAX_LINKED_OPEN,
+            ),
+            fake_acp: false,
             refuse_provider: Mutex::default(),
             prepared: Mutex::default(),
             events: Mutex::default(),
@@ -2048,6 +2067,9 @@ fn notices(host: &TestHost) -> Vec<String> {
         .collect()
 }
 
+#[path = "runtime/acp_queue.rs"]
+mod acp_queue;
+
 fn queued(mode: otto_core::agent_runtime::PromptDelivery, text: &str) -> RuntimePromptReq {
     RuntimePromptReq {
         delivery: Some(mode),
@@ -2145,7 +2167,15 @@ async fn claude_background_subagent_card_outlives_its_turn() {
 
 #[tokio::test]
 async fn a_message_sent_during_the_agents_own_turn_waits_in_the_queue() {
-    use otto_core::agent_runtime::PromptDelivery;
+    claude_own_turn_delivery(otto_core::agent_runtime::PromptDelivery::Queue).await;
+}
+
+#[tokio::test]
+async fn claude_steer_during_its_own_turn_waits_in_the_queue() {
+    claude_own_turn_delivery(otto_core::agent_runtime::PromptDelivery::Steer).await;
+}
+
+async fn claude_own_turn_delivery(delivery: otto_core::agent_runtime::PromptDelivery) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_str().unwrap();
     let pool = pool().await;
@@ -2160,10 +2190,10 @@ async fn a_message_sent_during_the_agents_own_turn_waits_in_the_queue() {
         Err(Error::Conflict(_))
     ));
     let r = rt
-        .prompt_with(&s.id, &queued(PromptDelivery::Queue, "after"))
+        .prompt_with(&s.id, &queued(delivery, "after"))
         .await
         .unwrap();
-    assert!(r.queued_id.is_some() && r.turn_id.is_empty());
+    assert!(r.queued_id.is_some() && r.turn_id.is_empty() && !r.steered);
     let q = host
         .wait(|e| matches!(&e.body, RuntimeEventBody::QueueUpdated { queued_prompts } if queued_prompts.len() == 1))
         .await;
@@ -3757,6 +3787,7 @@ fn seat(
     effort: Option<&str>,
 ) -> otto_core::agent_runtime::CouncilSeatReq {
     otto_core::agent_runtime::CouncilSeatReq {
+        account_id: None,
         provider,
         provider_slug: None,
         model: None,
@@ -3871,7 +3902,201 @@ async fn council_seats_form_one_read_only_group_and_the_judge_reads_every_answer
     ));
 }
 
-/// 2–4 seats and a prompt, else 400; a seat that cannot start removes the
+/// Each fake ACP process blocks on a real protocol approval. Nobody gets
+/// an answer until all ten requests are pending on ten distinct sessions.
+#[tokio::test]
+async fn council_ten_live_workers_then_one_separate_judge() {
+    use otto_core::agent_runtime::CouncilRole;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let db = pool().await;
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&db, &host, RuntimeConfig::default());
+    let u = "u1".into();
+    let w = "w1".into();
+    let req = serde_json::from_value(serde_json::json!({
+        "prompt": "ask",
+        "seats": (0..10).map(|i| serde_json::json!({
+            "provider":"gemini", "account_id": format!("login-{i}"),
+        })).collect::<Vec<_>>(),
+    }))
+    .unwrap();
+    let seats = rt.create_council(&u, &w, req).await.unwrap();
+    assert_eq!(seats.len(), 10);
+    let mut requests = Vec::new();
+    for seat in &seats {
+        let e = host
+            .wait(|e| e.session_id == seat.id && is_pending_request(e))
+            .await;
+        let RuntimeEventBody::RuntimeRequestUpdated { runtime_request } = e.body else {
+            unreachable!()
+        };
+        requests.push((seat.id.clone(), runtime_request.id));
+    }
+    assert_eq!(host.prepared.lock().unwrap().len(), 10);
+    for (id, _) in &requests {
+        assert_eq!(
+            rt.get(id).await.unwrap().status,
+            RuntimeSessionStatus::AwaitingPermission
+        );
+    }
+    assert!(!host.all().iter().any(is_terminal));
+    assert!(matches!(
+        rt.synthesize_council(&seats[0].id, gemini_judge()).await,
+        Err(Error::Conflict(_))
+    ));
+    // One worker is interrupted and another refused. Neither can erase
+    // successful answers or cause any other worker to run twice.
+    assert!(rt.interrupt(&seats[9].id).await.unwrap());
+    for (i, (id, key)) in requests[..9].iter().enumerate() {
+        let decision = if i == 8 {
+            ApprovalDecision::Decline
+        } else {
+            ApprovalDecision::Accept
+        };
+        rt.respond(id, key, decision).await.unwrap();
+    }
+    for seat in &seats {
+        host.wait(|e| e.session_id == seat.id && is_terminal(e))
+            .await;
+    }
+    assert_eq!(host.all().iter().filter(|e| is_terminal(e)).count(), 10);
+    rt.shutdown().await;
+    // A new daemon synthesizes from the persisted replies, including
+    // explicit missing answers. It must not reopen the original ten.
+    let next_host = TestHost::new(cwd, false);
+    let next = runtime(&db, &next_host, RuntimeConfig::default());
+    next.recover().await.unwrap();
+    for (i, seat) in seats.iter().enumerate() {
+        assert_eq!(
+            next.get(&seat.id).await.unwrap().meta.unwrap()["account_id"],
+            format!("login-{i}"),
+        );
+    }
+    let (a, b) = tokio::join!(
+        next.synthesize_council(&seats[4].id, gemini_judge()),
+        next.synthesize_council(&seats[7].id, gemini_judge())
+    );
+    assert!(matches!(
+        (&a, &b),
+        (Ok(_), Err(Error::Conflict(_))) | (Err(Error::Conflict(_)), Ok(_))
+    ));
+    let judge = a.or(b).unwrap();
+    assert_eq!(judge.council().unwrap().role, CouncilRole::Synthesis);
+    assert_eq!(judge.meta.as_ref().unwrap()["account_id"], "login-0");
+    let verdict = next.latest_reply(&judge.id, WAIT).await.unwrap();
+    assert_eq!(
+        verdict.text.matches("## Answer ").count(),
+        10,
+        "{}",
+        verdict.text
+    );
+    assert_eq!(
+        verdict.text.matches("allowed").count(),
+        8,
+        "{}",
+        verdict.text
+    );
+    assert!(verdict.text.contains("No answer from: seat 9") && verdict.text.contains("seat 10"));
+    assert_eq!(next_host.prepared.lock().unwrap().len(), 1);
+    next.shutdown().await;
+}
+
+#[tokio::test]
+async fn council_obeys_the_configured_linked_cap_before_spawning() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = pool().await;
+    let host = TestHost::new(dir.path().to_str().unwrap(), false);
+    host.linked_cap
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    let rt = runtime(&db, &host, RuntimeConfig::default());
+    let (u, w): (Id, Id) = ("u1".into(), "w1".into());
+    let req = |n| council_req("q", vec![seat(RuntimeProvider::Gemini, None); n]);
+    assert!(
+        matches!(rt.create_council(&u, &w, req(3)).await, Err(Error::Conflict(reason)) if reason.contains("Settings"))
+    );
+    assert!(host.prepared.lock().unwrap().is_empty());
+    assert!(rt.list(&w, None).await.unwrap().is_empty());
+    let seats = rt.create_council(&u, &w, req(2)).await.unwrap();
+    for s in &seats {
+        assert!(!rt.latest_reply(&s.id, WAIT).await.unwrap().busy);
+    }
+    assert!(
+        matches!(rt.synthesize_council(&seats[0].id, gemini_judge()).await, Err(Error::Conflict(reason)) if reason.contains("linked threads"))
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_peers_cannot_both_take_the_last_linked_slot() {
+    use otto_core::agent_runtime::OpenPeerReq;
+    let dir = tempfile::tempdir().unwrap();
+    let db = pool().await;
+    let host = TestHost::new(dir.path().to_str().unwrap(), false);
+    host.linked_cap
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    let rt = runtime(&db, &host, RuntimeConfig::default());
+    let parent = create(&rt, dir.path().to_str().unwrap()).await;
+    let req = OpenPeerReq {
+        provider: RuntimeProvider::Gemini,
+        prompt: None,
+        title: None,
+        model: None,
+        effort: None,
+        cwd: None,
+        meta: None,
+    };
+    let (a, b) = tokio::join!(
+        rt.open_peer(&parent.id, req.clone()),
+        rt.open_peer(&parent.id, req.clone())
+    );
+    assert!(matches!(
+        (&a, &b),
+        (Ok(_), Err(Error::Conflict(_))) | (Err(Error::Conflict(_)), Ok(_))
+    ));
+    assert_eq!(
+        host.prepared.lock().unwrap().len(),
+        2,
+        "one parent and only one child"
+    );
+    let first = a.or(b).unwrap();
+    rt.close(&first.id).await.unwrap();
+    let second = rt.open_peer(&parent.id, req).await.unwrap();
+    let fresh = RuntimePromptReq {
+        fresh_context: true,
+        ..RuntimePromptReq::of("start again")
+    };
+    assert!(matches!(
+        rt.prompt_with(&first.id, &fresh).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        rt.reopen_fast(&first.id).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        rt.reopen_dormant(&first.id).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        rt.reopen(&first.id).await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        rt.get(&first.id).await.unwrap().status,
+        RuntimeSessionStatus::Closed
+    );
+    assert_eq!(host.prepared.lock().unwrap().len(), 3);
+    rt.close(&second.id).await.unwrap();
+    let (a, b) = tokio::join!(rt.reopen_dormant(&first.id), rt.reopen_dormant(&second.id));
+    assert!(matches!(
+        (a, b),
+        (Ok(_), Err(Error::Conflict(_))) | (Err(Error::Conflict(_)), Ok(_))
+    ));
+    rt.shutdown().await;
+}
+
+/// 2–10 seats and a prompt, else 400; a seat that cannot start removes the
 /// seats already made (all or none) and the error names it.
 #[tokio::test]
 async fn council_is_created_all_or_none() {
@@ -3884,7 +4109,7 @@ async fn council_is_created_all_or_none() {
     let g = || seat(RuntimeProvider::Gemini, None);
     for bad in [
         council_req("q", vec![g()]),
-        council_req("q", vec![g(), g(), g(), g(), g()]),
+        council_req("q", vec![g(); 11]),
         council_req("   ", vec![g(), g()]),
     ] {
         assert!(matches!(

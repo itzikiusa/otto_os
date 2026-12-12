@@ -15,12 +15,14 @@
     type SessionThreadConfig,
   } from '../../../lib/providerModels';
   import { agentProviders, harnessLabel } from '../../../lib/providers';
+  import type { accountCatalog } from '../../../lib/stores/providerAccounts.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
 
   interface Props {
     /** Show the model · effort chip in the box (Threads). */
     chip: boolean;
     provider: string;
+    catalog: ReturnType<typeof accountCatalog>;
     cfg: SessionThreadConfig;
     configBusy: boolean;
     busy: boolean;
@@ -39,6 +41,7 @@
   let {
     chip,
     provider,
+    catalog,
     cfg,
     configBusy,
     busy,
@@ -95,6 +98,7 @@
     providers={agentProviders().includes(provider) ? agentProviders() : [provider, ...agentProviders()]}
     {provider}
     lockProvider
+    terminalCatalog={catalog}
     model={cfg.pinnedModel}
     effectiveModel={cfg.effectiveModel}
     effort={cfg.effort}

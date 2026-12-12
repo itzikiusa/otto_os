@@ -5,7 +5,7 @@
 
 import { loadErrorText } from '../../../lib/loadError';
 import { installRuntimeDraftRecovery } from '../../../lib/stores/runtimeDraftRecovery.svelte';
-import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
+import { runtimeDrafts, type ComposerFile } from '../../../lib/stores/runtimeDrafts.svelte';
 import { api } from '../../../lib/api/client';
 import { appLive, onLive } from '../../../lib/live';
 import { router } from '../../../lib/router.svelte';
@@ -22,7 +22,6 @@ import type {
   QuestionAnswer,
   PromptDelivery,
   ProviderSessionStatus,
-  QueuedPrompt,
   RuntimeInterruptResp,
   RuntimeEvent,
   RuntimePromptReq,
@@ -38,12 +37,10 @@ import { isRuntimeProvider, RUNTIME_PROVIDERS, sessionProviderSlug } from '../..
 import { threads } from '../threadsStore.svelte';
 import { childOf, inWatchedFamily, isEngineThread } from './childThreads';
 
+import { rememberQueuedDraft, releaseQueuedDrafts, restoreQueuedDraft, type QueuedDraft } from './queuedDrafts';
+export type { QueuedExecutionSettings } from './queuedDrafts';
 export { isEngineThread, isRuntimeProvider, RUNTIME_PROVIDERS };
 
-type QueuedAttachment = { name: string; mime: string; data_base64: string };
-export type QueuedExecutionSettings = Partial<
-  Pick<RuntimePromptReq, 'model' | 'effort' | 'access_mode' | 'plan' | 'fresh_context' | 'provider' | 'stop_background'>
->;
 const SESSION_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
   starting: 'starting', ready: 'idle', running: 'working', waiting: 'awaiting_permission', stopped: 'dormant', error: 'dormant',
 };
@@ -66,6 +63,7 @@ export function asThreadSession(r: RuntimeSession): Session {
     meta: {
       ...kept, surface: 'threads', runtime: 'structured',
       parent_session_id: childOf(r)?.id ?? r.parent_id ?? kept.parent_session_id,
+      ...(r.meta?.council ? { council_seat: r.meta.council.seat } : {}),
       ...(r.status === 'awaiting_permission' ? { runtime_waiting: true } : {}),
       ...(r.last_turn_status ? { last_turn_status: r.last_turn_status } : {}),
       ...(r.last_error_class ? { last_error_class: r.last_error_class } : {}),
@@ -96,13 +94,14 @@ export function isRuntimeThread(s: Session | null | undefined): boolean {
   return s?.meta?.runtime === 'structured';
 }
 
-function providerPatch(row: Pick<RuntimeSession, 'provider' | 'meta' | 'model'>, provider: RuntimeProvider, slug: string | undefined, model: string | null): Partial<Pick<RuntimeSession, 'provider' | 'meta' | 'model'>> {
+function providerPatch(row: Pick<RuntimeSession, 'provider' | 'meta' | 'model'>, provider: RuntimeProvider, slug: string | undefined, model: string | null): Partial<Pick<RuntimeSession, 'provider' | 'meta' | 'model' | 'effort'>> {
   const to = slug || provider;
   if (row.provider === provider && sessionProviderSlug(row) === to) return {};
   const meta: Record<string, unknown> = { ...(row.meta ?? {}) };
   if (to !== provider) meta.provider_slug = to;
   else delete meta.provider_slug;
-  return { provider, meta, model: model ?? undefined };
+  delete meta.account_id;
+  return { provider, meta, model: model ?? undefined, effort: null };
 }
 
 class RuntimeThreads {
@@ -137,12 +136,7 @@ class RuntimeThreads {
   private loadAllInFlight: Promise<void> | null = null;
   private loadAllPendingWs = new Set<string>();
   private loadedAllAt = 0;
-  /** Original composer attachments keyed by `queued_id` so Edit preserves filenames even before server hydration. */
-  private queuedAttachments = new Map<string, { name: string; mime: string; data_base64: string }[]>();
-  /** Original per-prompt execution settings keyed by `queued_id` so Undo restores them faithfully. */
-  private queuedSettings = new Map<string, QueuedExecutionSettings>();
-  /** The thread each cached `queued_id` belongs to (to release them per thread). */
-  private queuedOwner = new Map<string, string>();
+  private queuedDrafts = new Map<string, QueuedDraft>();
   private seqListeners = new Set<(id: string, seq: number | null | undefined) => void>();
   private liveRefs = 0;
   private stopLive: (() => void) | null = null;
@@ -217,8 +211,16 @@ class RuntimeThreads {
   childrenOf(parentId: string | null | undefined): RuntimeSession[] { return parentId ? (this.childrenByParentId[parentId] ?? []).filter((s) => s.status !== 'closed') : []; }
   patchUiControl(id: string, grant: RuntimeSession['ui_control']): void { const cur = this.allById[id]; if (cur) this.setRow({ ...cur, ui_control: grant }); }
   patchMeta(id: string, meta: RuntimeSession['meta']): void { const cur = this.allById[id]; if (cur) this.setRow({ ...cur, meta }); }
-  constructor() { if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('otto:auth-changed', () => this.unreadable.clear()); }
-  markGone(id: string): void { this.gone.add(id); this.unreadable.delete(id); this.releaseQueued(id, null); this.markRead(id); noteRuntimeWaiting(id, false); delete this.seen[id]; this.deleteRow(id); }
+  constructor() {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('otto:auth-changed', () => {
+        this.unreadable.clear();
+        this.queuedDrafts.clear();
+        this.planIds = {};
+      });
+    }
+  }
+  markGone(id: string): void { this.gone.add(id); this.unreadable.delete(id); releaseQueuedDrafts(this.queuedDrafts, id); this.markRead(id); noteRuntimeWaiting(id, false); delete this.seen[id]; this.deleteRow(id); }
   markUnreadable(id: string): void { this.unreadable.add(id); }
   clearUnreadable(): void { this.unreadable.clear(); }
   removed(id: string): boolean { return this.gone.has(id); }
@@ -247,6 +249,8 @@ class RuntimeThreads {
         // Engine threads aren't returned by `/workspaces/{id}/runtime-sessions`:
         // keep ones actively viewed or belonging to a watched step family.
         if (isEngineThread(cur.meta) && inWatchedFamily(cur, prev, keptRoots)) continue;
+        // A full page can omit an older deep link that's open in a pane.
+        if (rows.length === 500 && (threads.paneIds.includes(id) || (router.module === 'threads' && router.parts[1] === id))) continue;
         delete next[id];
       }
       for (const r of rows) {
@@ -327,7 +331,7 @@ class RuntimeThreads {
     if (this.gone.has(id)) throw Object.assign(new Error('Thread not found'), { status: 404 });
     if (this.unreadable.has(id)) throw Object.assign(new Error('Thread forbidden'), { status: 403 });
     try {
-      const r = keepOutcome(await api.get<RuntimeSession>(`/runtime-sessions/${id}`), this.rawGet(id));
+      const r = keepOutcome(await api.get<RuntimeSession>(`/runtime-sessions/${encodeURIComponent(id)}`), this.rawGet(id));
       this.setRow(r); this.readAt.set(r.id, Date.now());
       noteRuntimeWaiting(r.id, r.status === 'awaiting_permission', r.title); this.emitSequence(r.id, r.last_sequence);
       return r;
@@ -440,18 +444,6 @@ class RuntimeThreads {
     ]);
   }
 
-  /** Release cached attachments of `id`'s queued messages that left its
-   *  queue (the daemon delivered them), or all of them (`keep` null). */
-  private releaseQueued(id: string, keep: readonly QueuedPrompt[] | null): void {
-    const still = new Set((keep ?? []).map((q) => q.id));
-    for (const [qid, owner] of this.queuedOwner) {
-      if (owner !== id || still.has(qid)) continue;
-      this.queuedOwner.delete(qid);
-      this.queuedAttachments.delete(qid);
-      this.queuedSettings.delete(qid);
-    }
-  }
-
   /** Ids being fetched because an event named a thread we don't hold yet. */
   private fetching = new Set<string>();
 
@@ -526,7 +518,7 @@ class RuntimeThreads {
       this.seen[ev.session_id] = { status: nextStatus, ts: ev.ts, outcome };
     }
     if (!this.rawGet(ev.session_id)) this.adopt(ev.session_id);
-    if (ev.type === 'queue.updated') this.releaseQueued(ev.session_id, ev.queued_prompts ?? []);
+    if (ev.type === 'queue.updated') releaseQueuedDrafts(this.queuedDrafts, ev.session_id, ev.queued_prompts ?? []);
     // A model / access switch was recorded — the agent's own too (ACP
     // `current_mode_update`): the row, and so the chips, re-read it.
     // (`selection:` notices — the shape settingsChange.ts reads.)
@@ -615,8 +607,12 @@ class RuntimeThreads {
       // An older daemon refuses the newer fields (400 / 422): a plain thread
       // still works — the host remembers its id, the prompt carries the effort.
       const status = (e as { status?: unknown } | null)?.status;
-      const extra = !!req.source || !!req.effort;
-      const refused = extra && (status === 400 || status === 422) && /source|origin|effort|unknown field/i.test(String((e as Error)?.message ?? ''));
+      // A validation failure (especially a rejected reasoning level) must
+      // never start a second thread without the user's selection.
+      const unknown = /unknown field\s+[`'"]?(source|origin|effort)\b/i.exec(String((e as Error)?.message ?? ''))?.[1];
+      const refused = (status === 400 || status === 422) && unknown &&
+        (unknown === 'effort' ? !!req.effort : !!req.source) &&
+        (!req.effort || !!req.prompt || !!req.attachments?.length);
       if (!refused) throw e;
       created = await api.post<RuntimeSession>(path, body);
     }
@@ -690,30 +686,17 @@ class RuntimeThreads {
     return children;
   }
 
-  async prompt(id: string, req: RuntimePromptReq, localAttachments?: readonly QueuedAttachment[]): Promise<RuntimePromptResp> {
+  async prompt(id: string, req: RuntimePromptReq, localAttachments?: readonly ComposerFile[]): Promise<RuntimePromptResp> {
     if (this.planIds[id] && req.plan === undefined) req = { ...req, plan: true };
-    const resp = await api.post<RuntimePromptResp>(`/runtime-sessions/${id}/prompt`, req);
-    if (resp.queued_id) {
-      const cached: QueuedAttachment[] = localAttachments?.length
-        ? localAttachments.map((a) => ({ ...a }))
-        : [
-            ...(req.images ?? []).map((img, i) => ({ name: img.name?.trim() || ((req.images?.length ?? 0) > 1 ? `Screenshot ${i + 1}` : 'Screenshot'), mime: img.mime, data_base64: img.data_base64 })),
-            ...(req.files ?? []).map((f) => ({ ...f })),
-          ];
-      const settings: QueuedExecutionSettings = {
-        ...(req.model !== undefined ? { model: req.model } : {}), ...(req.effort !== undefined ? { effort: req.effort } : {}),
-        ...(req.access_mode !== undefined ? { access_mode: req.access_mode } : {}), ...(req.plan !== undefined ? { plan: req.plan } : {}),
-        ...(req.fresh_context !== undefined ? { fresh_context: req.fresh_context } : {}), ...(req.provider !== undefined ? { provider: req.provider } : {}),
-        ...(req.stop_background !== undefined ? { stop_background: req.stop_background } : {}),
-      };
-      if (this.queuedOwner.size >= 64) {
-        const oldest = this.queuedOwner.keys().next().value;
-        if (oldest) { this.queuedAttachments.delete(oldest); this.queuedSettings.delete(oldest); this.queuedOwner.delete(oldest); }
-      }
-      if (cached.length > 0) this.queuedAttachments.set(resp.queued_id, cached);
-      if (Object.keys(settings).length > 0) this.queuedSettings.set(resp.queued_id, settings);
-      this.queuedOwner.set(resp.queued_id, id);
-    }
+    const epoch = runtimeDrafts.epoch;
+    const resp = await api.post<RuntimePromptResp>(`/runtime-sessions/${id}/prompt`, req).catch((e) => {
+      // A failed handoff restores the previous login and reasoning level.
+      // Both belong to the HTTP row, outside provider_session events.
+      if (req.provider && epoch === runtimeDrafts.epoch) void this.loadOne(id).catch(() => {});
+      throw e;
+    });
+    if (epoch !== runtimeDrafts.epoch) return resp;
+    if (resp.queued_id) rememberQueuedDraft(this.queuedDrafts, id, resp.queued_id, req, localAttachments);
     this.emitSequence(id, resp.sequence);
     let row = resp.queued_id ? undefined : this.rawGet(id);
     if (row) {
@@ -726,6 +709,13 @@ class RuntimeThreads {
         const nextModel = req.model.trim() || undefined;
         if (row.model !== nextModel) {
           row = { ...row, model: nextModel };
+          changed = true;
+        }
+      }
+      if (req.effort !== undefined && (!req.effort || row.capabilities?.efforts?.includes(req.effort))) {
+        const nextEffort = req.effort || null;
+        if (row.effort !== nextEffort) {
+          row = { ...row, effort: nextEffort };
           changed = true;
         }
       }
@@ -758,55 +748,29 @@ class RuntimeThreads {
       throw e;
     }
     settle(true);
-    this.releaseQueued(id, null);
+    releaseQueuedDrafts(this.queuedDrafts, id);
     this.markRead(id);
     this.deleteRow(id);
   }
 
   /** Drop a queued message and return its text, attachments, and execution settings so Edit/Undo can restore them. */
-  async unqueue(
-    id: string,
-    queuedId: string,
-  ): Promise<{
-    text?: string;
-    attachments: { name: string; mime: string; data_base64: string }[];
-    settings: QueuedExecutionSettings;
-  }> {
-    const cached = this.queuedAttachments.get(queuedId);
-    const settings = this.queuedSettings.get(queuedId) ?? {};
+  async unqueue(id: string, queuedId: string) {
+    const epoch = runtimeDrafts.epoch;
+    const cached = this.queuedDrafts.get(queuedId);
     const resp = await api.del<UnqueuePromptResp | void>(`/runtime-sessions/${id}/queue/${queuedId}`);
-    this.queuedAttachments.delete(queuedId);
-    this.queuedSettings.delete(queuedId);
-    this.queuedOwner.delete(queuedId);
-    if (cached && cached.length > 0) {
-      return { text: resp && typeof resp === 'object' ? resp.text : undefined, attachments: cached, settings };
-    }
-    if (resp && typeof resp === 'object') {
-      const imgs = resp.images ?? [];
-      const docs = resp.files ?? [];
-      const reconstructed = [
-        ...imgs.map((img, idx) => ({
-          name: img.name?.trim() || (imgs.length > 1 ? `Screenshot ${idx + 1}` : 'Screenshot'),
-          mime: img.mime,
-          data_base64: img.data_base64,
-        })),
-        ...docs.map((f) => ({ name: f.name || 'Attachment', mime: f.mime, data_base64: f.data_base64 })),
-      ];
-      return { text: resp.text, attachments: reconstructed, settings };
-    }
-    return { attachments: [], settings };
+    if (epoch !== runtimeDrafts.epoch) throw new Error('The active account changed during the edit.');
+    this.queuedDrafts.delete(queuedId);
+    return restoreQueuedDraft(id, resp, cached);
   }
 
   /** Deliver a queued message now (steer it in, or stop the turn and send it), or retry a failed one (`queue`). */
   async deliverQueued(id: string, queuedId: string, delivery: PromptDelivery): Promise<RuntimePromptResp> {
     // A retry (`queue`) keeps the message queued: its attachments stay cached
     // for Edit until the daemon delivers it (`queue.updated` releases them).
-    if (delivery !== 'queue') {
-      this.queuedAttachments.delete(queuedId);
-      this.queuedSettings.delete(queuedId);
-      this.queuedOwner.delete(queuedId);
-    }
-    return api.post<RuntimePromptResp>(`/runtime-sessions/${id}/queue/${queuedId}`, { delivery });
+    const epoch = runtimeDrafts.epoch;
+    const resp = await api.post<RuntimePromptResp>(`/runtime-sessions/${id}/queue/${queuedId}`, { delivery });
+    if (epoch === runtimeDrafts.epoch && delivery !== 'queue' && !resp.queued_id) this.queuedDrafts.delete(queuedId);
+    return resp;
   }
 }
 

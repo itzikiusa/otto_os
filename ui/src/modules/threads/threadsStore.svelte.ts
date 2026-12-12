@@ -1,8 +1,9 @@
 import { api } from '../../lib/api/client';
 import { onLive } from '../../lib/live';
+import { winKey } from '../../lib/win';
 import { worktreeProjects } from './worktreeProjects.svelte';
 import { router } from '../../lib/router.svelte';
-import { openFile } from '../../lib/stores/openfile.svelte';
+import type { OpenFileRequest } from '../../lib/stores/openfile.svelte';
 import { ws } from '../../lib/stores/workspace.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
@@ -13,7 +14,7 @@ import { threadMeta } from './threadMeta.svelte';
 import type { McpDbActivity, OpenFileTab, PeerTimelineItem, PersistedThreadsPrefs, ProjectScript, ThreadsInspectorTab, ThreadsLayoutMode, WorkspaceFileTabs } from './threadsStoreTypes';
 export type { McpDbActivity, OpenFileTab, PeerTimelineItem, ProjectScript, ThreadsInspectorTab, ThreadsLayoutMode, WorkspaceFileTabs };
 
-const THREADS_STORAGE_KEY = 'otto_threads_v1';
+const THREADS_STORAGE_KEY = winKey('otto_threads_v1');
 const MAX_PANES = 4;
 const MAX_MCP_ACTIVITIES = 60;
 const MAX_PEER_EVENTS = 80;
@@ -32,6 +33,7 @@ class ThreadsStore {
   /** This browser's old local pins / History, kept only until `migrateLocal` moves them. */
   private legacyPins: string[] = [];
   private legacyHistory: string[] = [];
+  inbox: PersistedThreadsPrefs['inbox'];
   paneIds = $state<string[]>([]);
   focusedSessionId = $state<string | null>(null);
   layoutMode = $state<ThreadsLayoutMode>('single');
@@ -51,10 +53,12 @@ class ThreadsStore {
   get inspectorVisible(): boolean {
     return this.inspectorCompact ? this.inspectorOverlayOpen : this.inspectorOpen;
   }
-  setInspectorCompact(compact: boolean): void {
+  setInspectorCompact(compact: boolean, reading = false): void {
     if (this.inspectorCompact === compact) return;
+    const carry = reading && this.inspectorVisible;
     this.inspectorCompact = compact;
-    this.inspectorOverlayOpen = false;
+    this.inspectorOverlayOpen = compact && carry;
+    if (!compact && carry) this.inspectorOpen = true;
   }
   setInspectorOpen(open: boolean): void {
     if (this.inspectorCompact) this.inspectorOverlayOpen = open;
@@ -119,6 +123,7 @@ class ThreadsStore {
 
   constructor() {
     const p = readThreadsPrefs();
+    this.inbox = p.inbox;
     if (Array.isArray(p.pinnedIds)) this.legacyPins = p.pinnedIds.filter((x): x is string => typeof x === 'string');
     if (Array.isArray(p.settledIds)) this.legacyHistory = p.settledIds.filter((x): x is string => typeof x === 'string');
     if (Array.isArray(p.paneIds)) {
@@ -136,7 +141,7 @@ class ThreadsStore {
       p.inspectorTab === 'changes' ||
       p.inspectorTab === 'side' ||
       p.inspectorTab === 'pr' ||
-      p.inspectorTab === 'connections'
+      p.inspectorTab === 'browser' || p.inspectorTab === 'flow' || p.inspectorTab === 'connections'
     ) {
       this.inspectorTab = p.inspectorTab;
     }
@@ -199,7 +204,7 @@ class ThreadsStore {
     try {
       const payload: PersistedThreadsPrefs = {
         ...(this.legacyPins.length || this.legacyHistory.length ? { pinnedIds: this.legacyPins, settledIds: this.legacyHistory } : {}),
-        paneIds: this.paneIds, focusedSessionId: this.focusedSessionId, layoutMode: this.layoutMode,
+        inbox: this.inbox, paneIds: this.paneIds, focusedSessionId: this.focusedSessionId, layoutMode: this.layoutMode,
         sidebarOpen: this.sidebarOpen, rightOpen: this.inspectorOpen, collapseNav: this.collapseNav,
         inspectorTab: this.inspectorTab, openFilesByWorkspace: this.openFilesByWorkspace,
         extraProjects: this.extraProjects, scriptsByProject: this.scriptsByProject, pinnedProjects: this.pinnedProjects,
@@ -646,21 +651,23 @@ class ThreadsStore {
     return this.openFilesByWorkspace[wsKey] ?? { tabs: [], activeFilePath: null };
   }
 
-  openFileTab(wsKey: string, path: string, opts: { line?: number | null; pin?: boolean } = {}): void {
+  openFileTab(wsKey: string, path: string, opts: { line?: number | null; col?: number | null; pin?: boolean } = {}): void {
     const cur = this.fileState(wsKey);
     const existingIdx = cur.tabs.findIndex((t) => t.path === path);
     const tabs = [...cur.tabs];
     if (existingIdx >= 0) {
       tabs[existingIdx] = {
         ...tabs[existingIdx],
-        line: opts.line ?? tabs[existingIdx].line ?? null,
+        line: opts.line === undefined ? tabs[existingIdx].line : opts.line,
+        col: opts.line === undefined ? tabs[existingIdx].col : opts.col,
+        source: opts.line === undefined ? tabs[existingIdx].source : undefined,
         pinned: opts.pin ? true : tabs[existingIdx].pinned,
       };
     } else if (opts.pin) {
-      tabs.push({ path, line: opts.line ?? null, pinned: true });
+      tabs.push({ path, line: opts.line ?? null, col: opts.col, pinned: true });
     } else {
       const previewIdx = tabs.findIndex((t) => !t.pinned);
-      const nextTab: OpenFileTab = { path, line: opts.line ?? null, pinned: false };
+      const nextTab: OpenFileTab = { path, line: opts.line ?? null, col: opts.col, pinned: false };
       if (previewIdx >= 0) tabs[previewIdx] = nextTab;
       else tabs.push(nextTab);
     }
@@ -705,20 +712,19 @@ class ThreadsStore {
   }
 
   /** A folder link's request to list it in the Files tab (ThreadFileTabs takes it). */
-  browseRequest = $state<{ path: string; n: number } | null>(null);
+  browseRequest = $state<{ path: string; wsKey: string } | null>(null);
 
-  /** Consume global `openFile.request` while inside `#/threads`: a file opens
-   *  as a tab, a folder (`dir`) is listed in the Files tab's tree. */
-  consumeOpenFileRequest(wsKey: string): void {
-    const req = openFile.request;
-    if (!req) return;
-    openFile.request = null;
+  fileReveal = $state<{ wsKey: string } | null>(null);
+  consumeOpenFileRequest(wsKey: string, req: OpenFileRequest): void {
     if (req.dir) {
-      this.browseRequest = { path: req.path, n: req.n };
+      this.fileReveal = null;
+      this.browseRequest = { path: req.path, wsKey };
       this.setInspectorTab('files');
       return;
     }
-    this.openFileTab(wsKey, req.path, { line: req.line, pin: true });
+    this.browseRequest = null;
+    this.fileReveal = { wsKey };
+    this.openFileTab(wsKey, req.path, { line: req.line ?? null, col: req.col, pin: true });
   }
 
   // ── Session-to-Session Relay ────────────────────────────────────────────────

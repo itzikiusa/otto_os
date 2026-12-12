@@ -319,10 +319,14 @@ impl AgyState {
         let thought = n("thinking_tokens");
         if input > 0 || cached > 0 || output > 0 || thought > 0 {
             actions.push(SidebandAction::Usage(TurnTokenUsage {
+                unreported: TurnTokenUsage::missing_counts(
+                    v.get("input_tokens").and_then(Value::as_u64),
+                    v.get("output_tokens").and_then(Value::as_u64),
+                ),
                 input_tokens: input.saturating_add(cached),
                 output_tokens: output,
-                cached_input_tokens: (cached > 0).then_some(cached),
-                reasoning_tokens: (thought > 0).then_some(thought),
+                cached_input_tokens: v.get("cache_read_tokens").and_then(Value::as_u64),
+                reasoning_tokens: v.get("thinking_tokens").and_then(Value::as_u64),
                 cost_usd: None,
             }));
         }

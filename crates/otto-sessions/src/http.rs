@@ -162,6 +162,7 @@ struct SessionOut {
     /// daemon restart (deploy) leaves it running. `false` for every other
     /// row — those die with the daemon (deploy.sh's session-loss prompt).
     held: bool,
+    prompt_waiting: bool,
 }
 
 impl serde::Serialize for SessionOut {
@@ -183,7 +184,7 @@ impl serde::Serialize for SessionOut {
             archived,
             meta,
         } = &self.session;
-        let mut s = serializer.serialize_struct("SessionOut", 17)?;
+        let mut s = serializer.serialize_struct("SessionOut", 18)?;
         s.serialize_field("id", id)?;
         s.serialize_field("workspace_id", workspace_id)?;
         s.serialize_field("kind", kind)?;
@@ -201,6 +202,7 @@ impl serde::Serialize for SessionOut {
         s.serialize_field("live", &self.live)?;
         s.serialize_field("viewers", &self.viewers)?;
         s.serialize_field("held", &self.held)?;
+        s.serialize_field("prompt_waiting", &self.prompt_waiting)?;
         s.end()
     }
 }
@@ -429,6 +431,7 @@ async fn visible_out(
         .map(|(session, live, in_holder)| {
             let viewers = mgr.attached_count(&session.id) as u32;
             SessionOut {
+                prompt_waiting: live && mgr.prompt_waiting(&session.id),
                 session,
                 live,
                 viewers,
@@ -520,6 +523,7 @@ async fn get_session(
     let held = in_holder && mgr.persistence_enabled().await;
     let viewers = mgr.attached_count(&session.id) as u32;
     Ok(Json(SessionOut {
+        prompt_waiting: live && mgr.prompt_waiting(&session.id),
         session,
         live,
         viewers,

@@ -13,7 +13,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import type { IconName } from '../../lib/components/Icon.svelte';
-  import { onTabKey } from '../../lib/tabKeys';
+  import Tabs from '../../lib/components/Tabs.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { git } from '../../lib/stores/git.svelte';
@@ -22,7 +22,6 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import ThreadDetailsCard from './ThreadDetailsCard.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
-  import { DETAIL_PANE } from '../../lib/components/side/paneKeys';
   import { MIN_CONVERSATION_W, SURFACE_W } from './threadsLayout';
   import { PrSurfaceView, SideChatView } from './threadLazy.svelte';
   import { branchPrs as threadPrs } from '../../lib/stores/branchPrs.svelte';
@@ -47,13 +46,13 @@
   const focusedSession = $derived.by(() => {
     const id = threads.newDraftMode ? null : threads.focusedSessionId;
     const rt = runtimeThreads.get(id);
-    return id ? (ws.getSession(id) ?? (rt ? asThreadSession(rt) : null)) : null;
+    return id ? (ws.getAnySession(id) ?? (rt ? asThreadSession(rt) : null)) : null;
   });
   const contextCwd = $derived(
     focusedSession?.cwd ?? (threads.newDraftMode ? threads.stageCwd : null) ?? ws.current?.root_path ?? null,
   );
   const workspaceId = $derived(focusedSession?.workspace_id ?? ws.currentId ?? null);
-  const wsKey = $derived(workspaceId ?? 'scratch');
+  let { wsKey }: { wsKey: string } = $props();
   const rootPath = $derived(contextCwd ?? ws.scratch?.root_path ?? '');
   const repo = $derived(threadRepos.repoFor(contextCwd, workspaceId));
   const branch = $derived(repo ? (git.statusById[repo.id]?.branch ?? null) : null);
@@ -117,7 +116,18 @@
   ]);
 
   const open = $derived(threadsChrome.surfaces);
-  const active = $derived(open.includes(threads.inspectorTab) ? threads.inspectorTab : null);
+  const active = $derived(open.includes(threads.inspectorTab) ? threads.inspectorTab : open[0] ?? null);
+  // Restored tabs are labels until selected. Retain visited views for instant
+  // return, but never prefetch a different thread's files, changes or browser.
+  let visited = $state<ThreadsInspectorTab[]>([]);
+  let lastKey = '';
+  $effect.pre(() => {
+    const scope = wsKey, shown = active, ids = open, visible = threads.inspectorVisible;
+    const keep = visible && scope === lastKey ? untrack(() => visited.filter((id) => ids.includes(id))) : [];
+    lastKey = scope;
+    if (visible && shown && !keep.includes(shown)) keep.push(shown);
+    visited = keep;
+  });
   const filesCount = $derived(threads.fileState(wsKey).tabs.length);
   const changesCount = $derived(repo ? (git.statusById[repo.id]?.changes.length ?? 0) : 0);
   const connCount = $derived(
@@ -129,7 +139,8 @@
     open.map((id) => ({
       id,
       label: id === 'subagent' ? (threadsChrome.subagentTask?.title ?? runtimeThreads.get(threadsChrome.subagentId)?.title ?? 'Subagent') : SURFACE_LABEL[id],
-      count: tabCount(id),
+      count: tabCount(id) || undefined,
+      closeTestid: `threads-tab-close-${id}`,
       testid: `threads-tab-${id}`,
     })),
   );
@@ -142,15 +153,30 @@
     open.includes('connections') || threads.mcpActivities.some((a) => a.session_id === focusedSession?.id),
   );
 
-  // A surface opens wider, at its own remembered width; Widen gives it all but the conversation's floor.
-  const surfaceOpen = $derived(open.includes(threads.inspectorTab));
+  // One remembered width from the launcher through every tab. A changing
+  // task list belongs to the overview, never above the document being read.
+  let tasksVisible = $state(false);
+  let lastReveal = 0;
+  $effect(() => {
+    void active;
+    void contextThreadId;
+    tasksVisible = false;
+  });
+  $effect(() => {
+    const reveal = threads.agentsTasksReveal;
+    if (reveal > lastReveal) tasksVisible = true;
+    lastReveal = reveal;
+  });
   const SURFACE_RANGE = { default: SURFACE_W, min: 300, max: 1200 };
   // svelte-ignore state_referenced_locally
   let sheet = $state(threads.inspectorCompact);
-  $effect(() => threads.setInspectorCompact(sheet));
+  $effect(() => threads.setInspectorCompact(sheet, active === 'files' && filesCount > 0));
 
   function paneMenu(): MenuItem[] {
     const items: MenuItem[] = [];
+    if (active && contextThreadId) items.push({
+      label: 'Background tasks', icon: 'terminal', checked: tasksVisible, action: () => (tasksVisible = !tasksVisible),
+    });
     if (active) items.push({ label: `Close ${SURFACE_LABEL[active]}`, icon: 'x', action: closeActive });
     if (active && open.length > 1) {
       items.push({ label: 'Close other panels', icon: 'x', action: () => closeOtherSurfaces(active) });
@@ -247,13 +273,13 @@
 
 <DetailPane
   module="threads"
-  pane={surfaceOpen ? 'surface' : 'inspector'}
-  legacy={{ w: surfaceOpen ? 'threads.surfaceW' : 'threads.inspectorW' }}
+  pane="surface"
+  legacy={{ w: 'threads.surfaceW' }}
   title="Thread details"
   open={threads.inspectorVisible}
   onclose={() => threads.setInspectorOpen(false)}
   ontoggle={() => threads.toggleInspector()}
-  range={surfaceOpen ? SURFACE_RANGE : DETAIL_PANE}
+  range={SURFACE_RANGE}
   minContent={MIN_CONVERSATION_W}
   maximized={threadsChrome.maximized}
   bind:sheet
@@ -261,43 +287,11 @@
   testid="threads-inspector"
 >
   {#snippet views()}
-    {#if tabs.length > 0}
-      <div class="ti-tabs" role="tablist" aria-label="Open panels" data-testid="threads-inspector-tabs"><!-- ui-guards: allow — closable inspector surface tabs with sibling × buttons -->
-        {#each tabs as t (t.id)}
-          {@const selected = (active ?? tabs[0].id) === t.id}
-          <div class="ti-tab" class:selected role="presentation">
-            <button
-              type="button"
-              role="tab"
-              id="threads-insp-tab-{t.id}"
-              aria-selected={selected}
-              aria-controls="threads-insp-panel-{t.id}"
-              tabindex={selected ? 0 : -1}
-              class="ti-tab-btn"
-              data-testid={t.testid}
-              onclick={() => threads.setInspectorTab(t.id)}
-              onkeydown={onTabKey}
-              oncontextmenu={(e) => openTabMenu(e, t.id)}
-              onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); closeSurface(t.id); } }}
-            >
-              <span class="ellipsis">{t.label}</span>
-              {#if t.count > 0}<span class="ti-badge">{t.count}</span>{/if}
-            </button>
-            <button
-              type="button"
-              class="icon-btn ti-tab-x"
-              aria-label="Close {t.label}"
-              title="Close {t.label}"
-              data-testid="threads-tab-close-{t.id}"
-              onclick={() => closeSurface(t.id)}
-            >
-              <Icon name="x" size={12} />
-            </button>
-          </div>
-        {/each}
-      </div>
+    {#if active}
+      <Tabs {tabs} value={active} label="Open panels" idBase="threads-insp" testid="threads-inspector-tabs"
+        onchange={(id) => threads.setInspectorTab(id)} onclose={closeSurface} onmenu={openTabMenu} />
     {:else}
-      <span class="ti-title">Open a panel</span>
+      <span class="ti-title">Thread details</span>
     {/if}
   {/snippet}
   {#snippet action()}
@@ -317,49 +311,51 @@
 <div class="ti" use:surfaceKeys>
   <!-- Thread details head the panel (they float beside the conversation
        only while this panel is closed). -->
-  <!-- On a phone a subagent's tab is a full-height sheet: the card gives way. -->
-  {#if !(threads.inspectorCompact && active === 'subagent') && (contextCwd || contextThreadId)}
+  <!-- Compact file and worker readers get the full height unless tasks are requested. -->
+  {#if (!threads.inspectorCompact || (active !== 'files' && active !== 'subagent') || tasksVisible) && (contextCwd || contextThreadId)}
     <div class="ti-overview">
       {#if contextCwd}
         <div class="ti-card"><ThreadDetailsCard cwd={contextCwd} threadId={focusedSession?.id ?? null} summary={active !== null} /></div>
       {/if}
-      {#if contextThreadId}<LazyMount lazy={ThreadAgentsTasksView} what="background tasks" variant="compact" quiet props={{ sessionId: contextThreadId }} />{/if}
+      {#if contextThreadId && (!active || tasksVisible)}<LazyMount lazy={ThreadAgentsTasksView} what="background tasks" variant="compact" quiet props={{ sessionId: contextThreadId }} />{/if}
     </div>
   {/if}
 
   <div class="ti-panel">
     {#if open.length > 0}
-      {#if open.includes('files')}
+      {#if visited.includes('files')}
         <div class="ti-surface" hidden={active !== 'files'} role="tabpanel" id="threads-insp-panel-files" aria-labelledby="threads-insp-tab-files">
-          <LazyMount lazy={FilesView} what="files" variant="panel" props={{ rootPath, wsKey }} />
+          {#key wsKey}
+            <LazyMount lazy={FilesView} what="files" variant="panel" props={{ rootPath, wsKey, visible: active === 'files' }} />
+          {/key}
         </div>
       {/if}
-      {#if open.includes('changes')}
+      {#if visited.includes('changes')}
         <div class="ti-surface" hidden={active !== 'changes'} role="tabpanel" id="threads-insp-panel-changes" aria-labelledby="threads-insp-tab-changes">
           <LazyMount lazy={ChangesView} what="changes" variant="panel" props={{ workspaceId, sessionCwd: contextCwd, wsKey, threadId: contextThreadId, oncontext: addContext }} />
         </div>
       {/if}
-      {#if open.includes('pr')}
+      {#if visited.includes('pr')}
         <div class="ti-surface" hidden={active !== 'pr'} role="tabpanel" id="threads-insp-panel-pr" aria-labelledby="threads-insp-tab-pr">
           <LazyMount lazy={PrSurfaceView} what="the pull request" variant="panel" props={{ repo, branch, threadId: contextThreadId, oncontext: addContext }} />
         </div>
       {/if}
-      {#if open.includes('side')}
+      {#if visited.includes('side')}
         <div class="ti-surface" hidden={active !== 'side'} role="tabpanel" id="threads-insp-panel-side" aria-labelledby="threads-insp-tab-side">
           <LazyMount lazy={SideChatView} what="the side chat" variant="panel" props={{ mainId: focusedSession?.id ?? null }} />
         </div>
       {/if}
-      {#if open.includes('connections')}
+      {#if visited.includes('connections')}
         <div class="ti-surface" hidden={active !== 'connections'} role="tabpanel" id="threads-insp-panel-connections" aria-labelledby="threads-insp-tab-connections">
           <LazyMount lazy={ConnectionsView} what="connections" variant="panel" props={{ workspaceId, focusedSessionId: threads.focusedSessionId }} />
         </div>
       {/if}
-      {#if open.includes('flow')}
+      {#if visited.includes('flow')}
         <div class="ti-surface" hidden={active !== 'flow'} role="tabpanel" id="threads-insp-panel-flow" aria-labelledby="threads-insp-tab-flow">
           <LazyMount lazy={FlowMonitorView} what="the flow monitor" variant="panel" props={{ sessionId: contextThreadId, workspaceId, visible: active === 'flow' && threads.inspectorVisible }} />
         </div>
       {/if}
-      {#if open.includes('subagent') && (threadsChrome.subagentId || threadsChrome.subagentTask)}
+      {#if visited.includes('subagent') && (threadsChrome.subagentId || threadsChrome.subagentTask)}
         <div class="ti-surface" hidden={active !== 'subagent'} role="tabpanel" id="threads-insp-panel-subagent" aria-labelledby="threads-insp-tab-subagent">
           {#if threadsChrome.subagentId}
             <LazyMount lazy={RuntimeSubagentPaneView} what="subagent" variant="panel" props={{ id: threadsChrome.subagentId }} />
@@ -368,7 +364,7 @@
           {/if}
         </div>
       {/if}
-      {#if open.includes('browser')}
+      {#if visited.includes('browser')}
         <div class="ti-surface" hidden={active !== 'browser'} role="tabpanel" id="threads-insp-panel-browser" aria-labelledby="threads-insp-tab-browser">
           <!-- The ask bar submits to the focused terminal thread; a structured
                thread has no PTY to type into, so it gets the unbound hint. -->
@@ -426,74 +422,12 @@
     font-weight: 600;
     color: var(--text);
   }
-  .ti-tabs {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    flex: 1;
-    min-width: 0;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .ti-tabs::-webkit-scrollbar {
-    display: none;
-  }
-  .ti-tab {
-    display: inline-flex;
-    align-items: center;
-    flex: none;
-    max-inline-size: 160px;
-    border-radius: var(--radius-s);
-  }
-  .ti-tab.selected {
-    background: var(--sel-fill);
-  }
-  .ti-tab-btn {
-    display: inline-flex;
-    align-items: center;
-    min-width: 0;
-    padding-block: 4px;
-    padding-inline: 8px 2px;
-    border: 0;
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-s);
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .ti-tab.selected .ti-tab-btn,
-  .ti-tab-btn:hover {
-    color: var(--text);
-  }
-  .ti-badge {
-    margin-inline-start: 4px;
-    padding: 0 6px;
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    font-variant-numeric: tabular-nums;
-  }
-  .ti-tab-x {
-    flex: none;
-    inline-size: 18px;
-    block-size: 18px;
-    margin-inline-end: 2px;
-    color: var(--text-dim);
-  }
-  .ti-tab-x:hover {
-    color: var(--text);
-  }
   .ti-panel {
     flex: 1;
     display: flex;
     flex-direction: column;
     min-width: 0;
     min-height: 0;
-    display: flex;
-    flex-direction: column;
     overflow: hidden;
   }
   .ti-surface {
@@ -522,10 +456,10 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    block-size: 34px;
+    block-size: 40px;
     padding-inline: 10px;
     border: 0;
-    border-radius: var(--radius-m);
+    border-radius: var(--radius-s);
     background: transparent;
     color: var(--text);
     font: inherit;
@@ -558,6 +492,7 @@
   }
   /* Touch: no keyboard to press the key with. */
   @media (hover: none) {
+    .ti-row { block-size: 44px; }
     .ti-key {
       display: none;
     }

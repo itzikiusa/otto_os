@@ -1,7 +1,9 @@
 <script lang="ts">
   import { announceShown } from '../../lib/announce.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
-  import { ApiError } from '../../lib/api/client';
+  import { ApiError, daemonOrigin } from '../../lib/api/client';
+
+  let { onremote }: { onremote: () => void } = $props();
 
   let username = $state('');
   let password = $state('');
@@ -36,7 +38,7 @@
 <div class="login-wrap">
   <form class="login-card card" onsubmit={submit}>
     <div class="login-mark">Otto</div>
-    <p class="login-sub">Sign in to your development environment</p>
+    <p class="login-sub">Sign in to <bdi dir="ltr">{daemonOrigin()}</bdi></p>
 
     <div class="field">
       <label for="login-user">Username</label>
@@ -58,6 +60,7 @@
     <button class="btn primary login-btn" type="submit" disabled={busy || !username || !password}>
       {busy ? 'Signing in…' : 'Sign In'}
     </button>
+    <button class="btn login-btn" type="button" disabled={busy} onclick={onremote}>Connect to another Otto…</button>
   </form>
 </div>
 
@@ -67,6 +70,7 @@
     display: grid;
     place-items: center;
     background: var(--bg);
+    overflow-y: auto;
   }
   .login-card {
     width: 320px;
@@ -82,6 +86,7 @@
     text-align: center;
   }
   .login-sub {
+    overflow-wrap: anywhere;
     margin: 4px 0 20px;
     text-align: center;
     font-size: var(--fs-s);

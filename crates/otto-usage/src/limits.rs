@@ -2,9 +2,8 @@
 //!
 //! One row per login Otto knows: the CLI's own default home (`~/.codex`,
 //! `~/.claude`, every `~/.claude-*`) for root, and each Otto subscription
-//! profile (`<data_dir>/provider-accounts/<id>`) for its owner. Only the newest
-//! snapshot is served — no history — and only from files the CLIs already
-//! write:
+//! profile (`<data_dir>/provider-accounts/<id>`) for its owner. Keep one
+//! normalized reading for stale fallback, excluding opt-in checks (snapshots).
 //!   * Codex: live limits from `codex app-server` (`account/rateLimits/read`,
 //!     cached for five minutes per `CODEX_HOME` in [`codex`], spending zero
 //!     tokens and never reading `auth.json`), falling back seamlessly to the
@@ -29,6 +28,7 @@ mod codex;
 mod logins;
 mod probes;
 mod scan;
+mod snapshots;
 
 pub use claude::claude_config_dir;
 pub use logins::{
@@ -126,11 +126,24 @@ pub fn store_cached_response(
     resp: &LimitsResp,
 ) {
     let mut guard = response_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let key = (user_id.to_string(), is_root);
+    if write_gen != write_generation()
+        || guard
+            .get(&key)
+            .is_some_and(|(_, dir, rev, generation, current)| {
+                dir == data_dir
+                    && *rev == provider_rev
+                    && *generation == write_gen
+                    && current.generated_at > resp.generated_at
+            })
+    {
+        return;
+    }
     if guard.len() > 64 {
         guard.retain(|_, (at, ..)| at.elapsed() < RESPONSE_CACHE_TTL);
     }
     guard.insert(
-        (user_id.to_string(), is_root),
+        key,
         (
             std::time::Instant::now(),
             data_dir.to_path_buf(),
@@ -238,7 +251,7 @@ pub struct ClaudeCheck {
 }
 
 /// One window of a login's allowance.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct WindowLimit {
     /// `primary` / `secondary`; `<limit_id>:<slot>` for a model-specific bucket.
     pub id: String,
@@ -680,17 +693,18 @@ pub fn reset_for(
     account_id: Option<&str>,
     claude_dir: Option<&str>,
 ) -> Option<DateTime<Utc>> {
-    let keys = [
-        account_id.map(|a| format!("{provider}:account:{a}")),
-        claude_dir.map(|d| format!("claude:{d}")),
-        Some(format!("{provider}:default")),
-    ];
-    let row = keys
-        .iter()
-        .flatten()
-        .find_map(|k| resp.accounts.iter().find(|a| &a.key == k))?;
+    let row = resp.accounts.iter().find(|a| {
+        if let Some(id) = account_id {
+            a.key == format!("{provider}:account:{id}")
+        } else if let Some(dir) = claude_dir {
+            a.key == format!("claude:{dir}")
+        } else {
+            a.provider == provider && a.source == "default"
+        }
+    })?;
     row.windows
         .iter()
+        .filter(|w| w.active && !w.reset_since_snapshot)
         .filter(|w| w.left_percent == Some(0.0) || row.limit_reached.as_deref() == Some(&w.id))
         .filter_map(|w| w.resets_at)
         .max()
@@ -730,7 +744,12 @@ pub async fn remaining_limits_filtered(
     let readings = probes::readings();
     let codex_readings = codex::readings();
     let now = Utc::now();
-    let rows = tokio::task::spawn_blocking(move || {
+    // Isolated and custom transcript fixtures must never see default-home data.
+    let homes = (!env.is_overridden(Some(&data_dir))).then(|| {
+        let home = home_dir();
+        (env.default_codex_root(&home), home)
+    });
+    let mut rows = tokio::task::spawn_blocking(move || {
         build_filtered(
             &accounts,
             is_root,
@@ -746,6 +765,12 @@ pub async fn remaining_limits_filtered(
     })
     .await
     .map_err(|e| otto_core::Error::Internal(format!("read provider limits: {e}")))?;
+    if let Some((codex, home)) = homes {
+        if let Err(error) = snapshots::reconcile(pool, user_id, &codex, &home, &mut rows, now).await
+        {
+            tracing::warn!(%error, "could not retain plan readings");
+        }
+    }
     Ok(LimitsResp {
         accounts: rows,
         generated_at: now,
@@ -1851,6 +1876,11 @@ mod tests {
             "the account's latest exhausted window"
         );
         assert_eq!(reset_for(&resp, "claude", None, None), None);
+        assert_eq!(
+            r(Some("missing")),
+            None,
+            "never borrow the default login's reset"
+        );
     }
 
     #[test]

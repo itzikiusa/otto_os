@@ -1,5 +1,5 @@
 <!--
-  "Ask several" in the new-thread stage (a council: one prompt to 2–4
+  "Ask several" in the new-thread stage (a council: one prompt to 2–10
   agents). `part="toggle"` is the switch beside the agent chip; with it on,
   every model picked in the agent menu (or ⌘ / Shift-clicked with it off)
   becomes a seat. `part="seats"` lists the picked seats above the composer
@@ -11,18 +11,19 @@
   import type { EffortLevel } from '../../../lib/providerModels';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { COUNCIL_MAX_SEATS, COUNCIL_MIN_SEATS } from './council';
-  import { council, seatLabel } from './councilStore.svelte';
+  import { council, seatLabel } from './councilStage.svelte';
   import { isRuntimeProvider } from './runtimeThreads.svelte';
 
   interface Props {
     part: 'toggle' | 'seats';
     provider: string;
+    accountId?: string;
     model: string | null;
     effort: EffortLevel | null;
     disabled?: boolean;
     onadd?: () => void;
   }
-  let { part, provider, model, effort, disabled = false, onadd }: Props = $props();
+  let { part, provider, accountId, model, effort, disabled = false, onadd }: Props = $props();
 
   const runtime = $derived(isRuntimeProvider(provider));
 </script>
@@ -37,23 +38,24 @@
     disabled={disabled || (!runtime && !council.on)}
     title={!runtime && !council.on
       ? 'Comparing models works with Claude Code, Codex, Antigravity, Gemini, Grok, OpenCode, Pi and Muse'
-      : 'Compare models: send this prompt to 2–4 models and compare their answers (⌘ or ⇧-click models to add them)'}
+      : 'Compare models: send this prompt to 2–10 models and compare their answers (⌘ or ⇧-click models to add them)'}
     data-testid="new-thread-ask-several"
-    onclick={() => council.toggle({ provider, model, effort })}
+    onclick={() => council.toggle({ provider, accountId, model, effort })}
   >
     <Icon name="people" size={14} />
     <span class="cp-toggle-label">Compare models</span>
   </button>
 {:else if council.on}
   <div class="cp-seats" role="group" aria-label="Agents to ask" data-testid="new-thread-council-seats">
-    {#each council.seats as seat, i (`${seat.provider}:${seat.model}:${seat.effort}`)}
+    {#each council.seats as seat, i (i)}
       <span class="cp-seat">
         {#if hasProviderIcon(seat.provider)}<ProviderIcon provider={seat.provider} size={12} />{/if}
         <span class="ellipsis"><span class="cp-no">{i + 1} ·</span> {seatLabel(seat, auth.meta)}</span>
         <button
           type="button"
           class="icon-btn cp-remove"
-          aria-label="Remove {seatLabel(seat, auth.meta)}"
+          {disabled}
+          aria-label="Remove {i + 1} · {seatLabel(seat, auth.meta)}"
           title="Remove this agent"
           onclick={() => council.remove(i)}
         >
@@ -62,16 +64,19 @@
       </span>
     {/each}
     {#if !council.full && onadd}
-      <button type="button" class="cp-add" data-testid="new-thread-council-add" onclick={onadd}>
+      <button type="button" {disabled} class="cp-add" data-testid="new-thread-council-add" onclick={onadd}>
         <Icon name="plus" size={12} />Add model
       </button>
     {/if}
-    <span class="cp-hint">
+    {#if !council.full && council.seats.length}
+      <button type="button" {disabled} class="cp-add" data-testid="new-thread-council-repeat" onclick={() => council.repeatLast()}>
+        <Icon name="copy" size={12} />Repeat last
+      </button>
+    {/if}
+    <span class="cp-hint" aria-live="polite">
       {council.seats.length < COUNCIL_MIN_SEATS
-        ? 'Pick another model in the agent menu — the same provider can sit twice.'
-        : council.full
-          ? `${COUNCIL_MAX_SEATS} agents is the most.`
-          : 'Pick more models in the agent menu, or send.'}
+        ? 'Pick another model or repeat the last one.'
+        : `${council.seats.length} of ${COUNCIL_MAX_SEATS} agents · up to four panes · optional comparison runs separately`}
     </span>
   </div>
 {/if}
@@ -107,6 +112,8 @@
   .cp-seats {
     display: flex;
     flex-wrap: wrap;
+    max-block-size: min(180px, 25dvh);
+    overflow-y: auto;
     align-items: center;
     gap: 6px;
     min-inline-size: 0;
@@ -157,8 +164,10 @@
   }
   /* Touch: the seat chips and their remove buttons are finger-sized. */
   @media (pointer: coarse) {
-    .cp-seat {
+    .cp-add, .cp-seat {
       block-size: 36px;
+    }
+    .cp-seat {
       padding-inline: 10px 0;
     }
     .cp-remove {

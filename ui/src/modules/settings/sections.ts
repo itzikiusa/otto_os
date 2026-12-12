@@ -6,6 +6,7 @@
 // themselves are mapped in Settings.svelte (this file must stay importable
 // from plain Node).
 
+import { workspaceLooks } from '../../lib/workspaceLooks.ts';
 import type { Capability, Feature } from '../../lib/api/types';
 
 /** Nav groups, in display order (macOS source-list style). */
@@ -66,7 +67,7 @@ const USERS_ADMIN: SettingsGate = { feature: 'users', level: 'admin' };
  */
 export const SETTINGS_SECTIONS = [
   // ── General ──
-  { id: 'appearance', label: 'Appearance', group: 'general', keywords: 'theme scheme dark light accent colour color backdrop wallpaper transparency direction rtl right-to-left terminal font size copy select emoji shortcode agent replies floating bar isolate device close tab archive delete database vertical columns sidebar customize hide reorder favorites favourites star pin sections order', scope: 'device', settings: ['Theme', 'Scheme', 'Accent color', 'Backdrop', 'Transparency', 'Direction', 'Right-to-left text', 'Terminal font', 'Terminal font size', 'Copy on select', 'Agent replies', 'Floating bar', 'Sessions on this device', 'Closing a session tab', 'Database Explorer', 'Sidebar'] }, // UK search synonyms (colour, favourites); ui-guards: allow
+  { id: 'appearance', label: 'Appearance', group: 'general', keywords: 'theme scheme dark light accent colour color backdrop wallpaper transparency direction rtl right-to-left terminal font size copy select emoji shortcode agent replies floating bar isolate device close tab archive delete database vertical columns sidebar customize hide reorder favorites favourites star pin sections order', scope: 'device', settings: ['Workspace layout', ...workspaceLooks.map((look) => look.name), 'Theme', 'Scheme', 'Accent color', 'Backdrop', 'Transparency', 'Direction', 'Right-to-left text', 'Terminal font', 'Terminal font size', 'Copy on select', 'Agent replies', 'Floating bar', 'Sessions on this device', 'Closing a session tab', 'Database Explorer', 'Sidebar'] }, // UK search synonyms (colour, favourites); ui-guards: allow
   { id: 'threads', label: 'Threads', group: 'general', keywords: 'threads queue steer enter while working tool calls hide successful sidebar group project subagent side panel details card sub-threads concurrency limit max open parallel workflow steps agent-to-agent messages loop guard hops pause', scope: 'device', settings: ['While the agent works, Enter', 'Tool calls', 'Open a subagent in', 'Group the sidebar by project', 'Show the thread details card', 'Open sub-threads per group', 'Parallel workflow steps per run', 'Agent-to-agent messages before pause'] },
   { id: 'session-names', label: 'Session names', group: 'general', keywords: 'theme auto name rename agent session', scope: 'me', settings: ['Active theme', 'Custom themes', 'Theme name'] },
   { id: 'notifications', label: 'Notifications', group: 'general', keywords: 'alerts credential expiry warnings native macos session finished waiting banner', scope: 'everyone', settings: ['Alerts', 'Channel notifications', 'Credential expiry', 'Warn before a credential expires'] },
@@ -76,6 +77,7 @@ export const SETTINGS_SECTIONS = [
   { id: 'browser', label: 'Browser', group: 'general', keywords: 'live tabs engine lightpanda web view reader', gate: { feature: 'browser', level: 'view' }, scope: 'device', scopeNote: 'The renderer is per device; the browser engine and downloads are daemon-wide.', settings: ['Live tabs on this device', 'Browser beside a session', 'Browser engine', 'Downloads from web pages'] },
   { id: 'tokens', label: 'Personal access tokens', group: 'general', keywords: 'api token pat key cli script ci', scope: 'me', settings: ['New token', 'Your tokens', 'Using a token'] },
   // ── Integrations ──
+  { id: 'remote-computers', label: 'Remote computers', group: 'integrations', keywords: 'connect remote otto machine mac host server https', scope: 'device', settings: ['Otto address', 'Saved computers'] },
   { id: 'git-accounts', label: 'Git accounts', group: 'integrations', keywords: 'github gitlab bitbucket token pr push https credentials', scope: 'me', settings: ['GitHub token', 'GitLab token', 'Bitbucket token'] },
   { id: 'jira', label: 'Jira & Linear accounts', group: 'integrations', keywords: 'atlassian confluence linear issues tickets token api key', scope: 'me', settings: ['Email', 'Label', 'Token expiry'] },
   { id: 'channels', label: 'Slack, Telegram & webhooks', group: 'integrations', keywords: 'slack telegram webhook bridge inbound bot', scope: 'workspace', scopeNote: 'Slack act-as-me at the bottom is per user.', settings: ['Bot token', 'App token', 'Default channel ID', 'Default chat ID', 'Allowed users', 'Open to everyone', 'Preferred CLI', 'Reply instructions', 'Webhook key', 'Inbound URL', 'Act as me'] },
@@ -87,6 +89,7 @@ export const SETTINGS_SECTIONS = [
   // ── Agents ──
   // Settings admins reach Update all CLIs (ws editor) and the model catalog
   // (Agents); the daemon-wide settings on the page stay root-only in the page.
+  { id: 'agent-accounts', label: 'Agent accounts', group: 'agents', keywords: 'provider login work personal subscription claude codex account capability reasoning effort model sign in', scope: 'me', settings: ['Add account', 'Check sign-in', 'Models and reasoning'] },
   { id: 'providers', label: 'Providers', group: 'agents', keywords: 'agent cli claude codex agy opencode pi gemini grok muse custom model update', gate: ADMIN, scope: 'everyone', settings: ['Default agent', 'Automatic updates', 'Update all CLIs', 'Models catalog', 'PR & commit draft model', 'Permissions', 'Custom provider', 'Command', 'Resume arguments', 'Model flag template'] },
   { id: 'context-soul', label: 'Workspace context', group: 'agents', keywords: 'soul goals instructions memory references project', scope: 'workspace', settings: ['Goal', 'Shared instructions', 'Workspace memory', 'References', 'Project context', 'Decisions', 'Artifacts', 'Soul', 'Materialize now'] },
   { id: 'self-improvement', label: 'Self-improvement', group: 'agents', keywords: 'improve review memory skills edits approval suggestions turn off disable reject all', scope: 'workspace', settings: ['Schedule', 'Run every (minutes)', 'Look back (hours)', 'Autonomy', 'What may change', 'Skill allow-list', 'Pending approvals', 'Recent runs'] },

@@ -111,3 +111,33 @@ test('saving an edit to a connection that could not connect connects again (R1-0
   await page.getByRole('button', { name: 'All connections', exact: true }).click();
   await expect(page.locator('.conn-row', { hasText: name })).not.toContainText(/Can’t connect|Needs sign-in/);
 });
+
+test('open connection tabs stay in place from one to two and back', async ({ page }) => {
+  const { ctx, base } = await apiCtx();
+  const names = ['Oak', 'Elm'].map((n) => `${n}-${Date.now()}`);
+  const ids = await Promise.all(names.map((n) => seedMockDbConnection(ctx, base, wsId, n)));
+  await ctx.dispose();
+  for (const id of ids) await mockDbRoutes(page, id);
+  await page.goto(`/#/database/${ids[0]}`);
+  const strip = page.getByRole('tablist', { name: 'Open connections' });
+  const first = strip.getByRole('tab', { name: names[0] });
+  const ready = page.getByTestId('db-conn-state');
+  await expect(ready).toContainText('Connected');
+  await expect(first).toHaveAttribute('aria-selected', 'true');
+  for (const control of [strip.locator('.conn-tab-more'), strip.locator('.conn-tab-close')]) {
+    const box = await control.boundingBox();
+    expect(Math.min(box!.width, box!.height)).toBeGreaterThanOrEqual(24);
+  }
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/connections-one.png`, animations: 'disabled' });
+  const top = await strip.evaluate((el) => el.getBoundingClientRect().top);
+  await page.evaluate((id) => (location.hash = `#/database/${id}`), ids[1]);
+  await expect(strip.getByRole('tab', { name: names[1] })).toHaveAttribute('aria-selected', 'true');
+  await expect(ready).toContainText('Connected');
+  expect(await strip.evaluate((el) => el.getBoundingClientRect().top)).toBe(top);
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/connections-two.png`, animations: 'disabled' });
+  await strip.locator('.conn-tab.active').getByRole('button', { name: 'Close connection tab' }).click();
+  await expect(first).toHaveAttribute('aria-selected', 'true');
+  await expect(strip.getByRole('tab')).toHaveCount(1);
+  await expect(strip.getByRole('button', { name: 'Close connection tab' })).toBeVisible();
+  expect(await strip.evaluate((el) => el.getBoundingClientRect().top)).toBe(top);
+});

@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ten ways to work in Otto</title>
+<style>
+  :root { color-scheme:light dark; font:16px/1.45 system-ui,sans-serif; background:light-dark(#f4f4f2,#151617); color:light-dark(#1b1c22,#f6f6f2); }
+  body { margin:auto; padding:clamp(12px,3vw,50px); max-width:1550px; }
+  header { max-width:46em; }
+  h1 { margin:8px 0; font-size:clamp(30px,4vw,56px); line-height:1.08; letter-spacing:-.04em; }
+  p { margin:12px 0 18px; }
+  nav { display:flex; flex-wrap:wrap; padding:10px 0; gap:4px; position:sticky; top:0; background:inherit; }
+  body { background:inherit; }
+  button { font:inherit; border:0; border-radius:9px; padding:10px clamp(6px,2vw,24px); cursor:pointer; background:none; }
+  button:hover { background:light-dark(#e3e4e6,#32363a); }
+  button[aria-pressed=true] { background:light-dark(#222328,#f0f1f1); color:light-dark(white,#191919); }
+  main { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,540px),1fr)); gap:32px 24px; margin:12px 0 32px; }
+  figure { margin:0; }
+  img { width:100%; height:auto; display:block; border-radius:9px; box-shadow:0 1px 3px #0002,0 8px 25px #0001; }
+  figcaption { margin-block-start:12px; font-size:14px; }
+  b { margin-inline-end:10px; font-size:17px; }
+</style>
+<header>
+<h1>Ten ways to work in Otto</h1>
+<p>Choose a page to compare all ten layouts. Open any preview at full size. These are captures of Otto with sample conversations, repositories and account data.</p>
+<p>In Otto, choose <strong>Settings → Appearance → Workspace layout</strong> or search for a layout by name with ⌘K. Each works in light and dark.</p>
+</header>
+<nav aria-label="Compare a page">
+  <button aria-pressed="true">Threads</button>
+  <button aria-pressed="false">Files</button>
+  <button aria-pressed="false">Git</button>
+  <button aria-pressed="false">Usage</button>
+</nav>
+<main></main>
+<script>
+  const layouts = [
+    ['Atlas', 'Grouped sidebar and balanced spacing'],
+    ['Horizon', 'Top tabs leave more room for diffs'],
+    ['Paper', 'Text navigation and a serif reading column'],
+    ['Signal', 'Labeled tools with taller buttons'],
+    ['Focus', 'Command search and a narrow reading column'],
+    ['Grid', 'Two columns of tools and square controls'],
+    ['Prism', 'Inset workspace with translucent navigation'],
+    ['Relay', 'Compact strip of centered shortcuts'],
+    ['Index', 'Side index and a wide reading column'],
+    ['Studio', 'Tools with captions above an inset workspace']
+  ];
+  const buttons = document.querySelectorAll('button');
+  function show(button) {
+    for (const other of buttons) other.setAttribute('aria-pressed', String(button === other));
+    document.querySelector('main').replaceChildren(...layouts.map(([name, note]) => {
+      const figure = document.createElement('figure');
+      const link = document.createElement('a');
+      const shot = new Image(1200,750);
+      shot.alt = name + ' layout in ' + button.textContent;
+      shot.src = link.href = '../../../ui/public/looks/' + name.toLowerCase() + '-' + button.textContent.toLowerCase() + '.webp';
+      const caption = document.createElement('figcaption');
+      const heading = document.createElement('b');
+      heading.textContent = name;
+      caption.append(heading, note);
+      link.append(shot);
+      figure.append(link, caption);
+      return figure;
+    }));
+  }
+  buttons.forEach(b => b.addEventListener('click', () => show(b)));
+  show(buttons[0]);
+</script>
+</html>

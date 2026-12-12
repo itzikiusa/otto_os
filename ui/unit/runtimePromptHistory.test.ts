@@ -49,3 +49,15 @@ test('never hijacks ↑: a draft, an edit, modifiers, IME, a multi-line recall o
   assert.equal(recallPrompt(key('ArrowDown'), box('older!'), p, st), null);
   assert.equal(st.at, null);
 });
+
+test('ordinary cursor movement never scans the transcript for prompt history', () => {
+  let reads = 0;
+  const prompts = () => { reads++; return ['hello']; };
+  const st: HistoryState = { at: null, shown: '' };
+  for (const k of ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']) {
+    assert.equal(recallPrompt(key(k), box('typing'), prompts, st), null);
+  }
+  assert.equal(reads, 0);
+  assert.equal(recallPrompt(key('ArrowUp'), box(''), prompts, st), 'hello');
+  assert.equal(reads, 1);
+});

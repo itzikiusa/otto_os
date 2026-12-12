@@ -227,12 +227,28 @@ pub struct ThreadTokenUsage {
     pub output_tokens: Option<u64>,
 }
 
+/// Provider-reported goal for one native thread, independent of the plan
+/// of any particular turn and of Otto's workflows and flows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderGoal {
+    pub objective: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_used_seconds: Option<u64>,
+}
+
 /// The provider's own conversation (`OrchestrationV2ProviderThread`): its
 /// native id is the resume key (Claude session id, Codex thread id, ACP
 /// session id).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderThread {
     pub native_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<ProviderGoal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ThreadTokenUsage>,
     pub updated_at: DateTime<Utc>,
@@ -256,11 +272,23 @@ impl ProviderTurnStatus {
     }
 }
 
+/// Counts absent from a partial provider packet. The numeric fields stay
+/// compatible with existing readers and can still carry a known lower bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreportedTokens {
+    Input,
+    Output,
+    Both,
+}
+
 /// `TurnTokenUsage` (the turn's own usage; input includes cache reads).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnTokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreported: Option<UnreportedTokens>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1147,8 +1175,16 @@ impl ProviderCommand {
 
 /// Every effort name a driver may offer, low → high (agents list theirs in
 /// either order: grok advertises `xhigh, high, medium, low`).
-pub const EFFORT_RANK: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+pub const EFFORT_RANK: [&str; 9] = [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
 ];
 
 impl RuntimeCapabilities {
@@ -1169,7 +1205,9 @@ impl RuntimeCapabilities {
                 steer: true,
                 images: true,
                 files: true,
-                efforts: levels(&["minimal", "low", "medium", "high", "xhigh"]),
+                // The wire vocabulary. An individual model takes a subset
+                // advertised by the selected account's model catalog.
+                efforts: levels(&EFFORT_RANK[1..]),
                 plan: true,
             },
             RuntimeProvider::Pi => Self {
@@ -1947,9 +1985,9 @@ pub struct AskChildResp {
 
 // ---- council: one prompt, several agents, then a synthesis ------------------
 
-/// Seats one council holds (a person compares 2–4 answers side by side).
+/// Seats one council holds (a person compares 2–10 answers).
 pub const COUNCIL_MIN_SEATS: usize = 2;
-pub const COUNCIL_MAX_SEATS: usize = 4;
+pub const COUNCIL_MAX_SEATS: usize = 10;
 /// The [`RuntimeSession::meta`] key every council thread carries
 /// ([`CouncilMeta`]).
 pub const COUNCIL_META_KEY: &str = "council";
@@ -1966,6 +2004,9 @@ pub struct CouncilSeatReq {
     /// Reasoning effort for the seat's first turn; omitted = the model's default.
     #[serde(default)]
     pub effort: Option<String>,
+    /// Opaque identifier of this person's login for the selected provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<Id>,
 }
 
 impl<'de> Deserialize<'de> for CouncilSeatReq {
@@ -1982,6 +2023,8 @@ impl<'de> Deserialize<'de> for CouncilSeatReq {
             model: Option<String>,
             #[serde(default)]
             effort: Option<String>,
+            #[serde(default)]
+            account_id: Option<Id>,
         }
         let w = Wire::deserialize(deserializer)?;
         if w.provider.trim().is_empty() {
@@ -1993,11 +2036,12 @@ impl<'de> Deserialize<'de> for CouncilSeatReq {
             provider_slug,
             model: w.model,
             effort: w.effort,
+            account_id: w.account_id,
         })
     }
 }
 
-/// `POST /workspaces/{id}/runtime-sessions/council` — one prompt to 2–4 agents.
+/// `POST /workspaces/{id}/runtime-sessions/council` — one prompt to 2–10 agents.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateCouncilReq {
     pub prompt: String,
@@ -2276,7 +2320,7 @@ pub struct QueuedDeliverReq {
 }
 
 /// `DELETE /runtime-sessions/{id}/queue/{queued_id}` — pop a queued message
-/// and return its original payload so "Edit" restores text and attachments.
+/// and return its payload so Edit and Undo also work on a second device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnqueuePromptResp {
     pub ok: bool,
@@ -2286,6 +2330,30 @@ pub struct UnqueuePromptResp {
     pub images: Vec<PromptImage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<PromptFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<RuntimeAccessMode>,
+    /// Explicit false matters if Plan mode was enabled after queueing.
+    #[serde(default)]
+    pub plan: bool,
+}
+
+impl From<RuntimePromptReq> for UnqueuePromptResp {
+    fn from(req: RuntimePromptReq) -> Self {
+        Self {
+            ok: true,
+            text: Some(req.text),
+            images: req.images,
+            files: req.files,
+            model: req.model,
+            effort: req.effort,
+            access_mode: req.access_mode,
+            plan: req.plan,
+        }
+    }
 }
 
 impl RuntimePromptReq {
@@ -2395,6 +2463,23 @@ mod tests {
     }
 
     #[test]
+    fn unqueue_preserves_explicit_defaults_and_turn_settings_on_the_wire() {
+        let payload = json!({
+            "text": "בדיקה 👩🏽‍💻",
+            "images": [{"name": "نتيجة.png", "mime": "image/png", "data_base64": "AQ=="}],
+            "model": "",
+            "effort": "",
+            "access_mode": "approval-required",
+            "plan": false
+        });
+        let req: RuntimePromptReq = serde_json::from_value(payload.clone()).unwrap();
+        let response = serde_json::to_value(UnqueuePromptResp::from(req)).unwrap();
+        let mut expected = payload;
+        expected["ok"] = json!(true);
+        assert_eq!(response, expected);
+    }
+
+    #[test]
     fn events_keep_t3_type_tags_and_flatten_the_envelope() {
         let item = TurnItem {
             id: "i1".into(),
@@ -2484,6 +2569,13 @@ mod tests {
             RuntimeEventBody::ProviderThreadUpdated {
                 provider_thread: ProviderThread {
                     native_thread_id: Some("n".into()),
+                    goal: Some(ProviderGoal {
+                        objective: "Run checks".into(),
+                        status: "active".into(),
+                        tokens_used: Some(0),
+                        token_budget: None,
+                        time_used_seconds: None,
+                    }),
                     context_usage: Some(ThreadTokenUsage {
                         used_tokens: 5,
                         ..Default::default()

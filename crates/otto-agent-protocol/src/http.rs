@@ -26,6 +26,7 @@ use serde::Deserialize;
 
 use crate::RuntimeCtx;
 
+mod browse;
 pub(crate) mod drafts;
 mod tasks;
 
@@ -72,9 +73,9 @@ pub fn api_router(ctx: Arc<dyn RuntimeCtx>) -> Router {
     Router::new()
         // The caller's threads across every workspace (a thread started on
         // another device lands in whatever workspace that device had open).
-        .route("/runtime-sessions", get(list_all))
+        .route("/runtime-sessions", get(browse::index))
         .route("/workspaces/{id}/runtime-sessions", get(list).post(create))
-        // One prompt to 2–4 agents; inline images ride in the body.
+        // One prompt to 2–10 agents; inline images ride in the body.
         .route(
             "/workspaces/{id}/runtime-sessions/council",
             post(create_council).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
@@ -484,6 +485,10 @@ async fn create(
     if let (Some(e), Some(p)) = (effort, req.provider) {
         let caps = otto_core::agent_runtime::RuntimeCapabilities::for_provider(p);
         crate::runtime::check_effort(&caps, p.as_str(), e)?;
+        if p == otto_core::agent_runtime::RuntimeProvider::Codex {
+            rt.check_codex_selection(&user.id, req.meta.as_ref(), req.model.as_deref(), e, false)
+                .await?;
+        }
     }
     let mut s = rt.create(&user.id, &ws, req).await?;
     if effort.is_some() {
@@ -492,7 +497,7 @@ async fn create(
     Ok((StatusCode::CREATED, Json(s)))
 }
 
-/// POST /workspaces/{id}/runtime-sessions/council — 2–4 seats, created all
+/// POST /workspaces/{id}/runtime-sessions/council — 2–10 seats, created all
 /// or none, each sent the prompt (editor+, a person).
 async fn create_council(
     State(ctx): State<Arc<dyn RuntimeCtx>>,
@@ -723,7 +728,8 @@ async fn deliver_queued(
 }
 
 /// DELETE /runtime-sessions/{id}/queue/{queued_id} — drop a queued message
-/// and return its text + attachments so Edit can restore them into the composer.
+/// and return its draft and turn overrides. Provider switches and fresh
+/// context cannot queue, and the account belongs to the session.
 async fn unqueue(
     State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -733,12 +739,7 @@ async fn unqueue(
     require_human(&ctx, &auth)?;
     authorized(&ctx, &user, &id).await?;
     if let Some(req) = ctx.agent_runtime().unqueue_prompt(&id, &queued_id).await? {
-        Ok(Json(UnqueuePromptResp {
-            ok: true,
-            text: Some(req.text),
-            images: req.images,
-            files: req.files,
-        }))
+        Ok(Json(req.into()))
     } else {
         Err(ApiErr(Error::NotFound(
             "that message is no longer queued".into(),

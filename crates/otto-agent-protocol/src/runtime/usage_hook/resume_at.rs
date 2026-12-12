@@ -116,7 +116,7 @@ impl AgentRuntime {
                 // could cancel a newer arm the person just set.
                 let _ = otto_telemetry::context::measure_result(
                     "threads.prompt",
-                    otto_core::heap(|| rt.prompt_locked(&id, &live, &req)),
+                    otto_core::heap(|| rt.prompt_locked(&id, &live, &req, None)),
                 )
                 .await;
             }

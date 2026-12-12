@@ -120,4 +120,22 @@ test('+ stays fully visible when many repo tabs are open', async ({ page }) => {
       : row.getBoundingClientRect().right;
     return end - btn.getBoundingClientRect().right;
   })).toBeLessThan(80);
+
+  // Check the actual clipping ancestors. An active tab can have a nonzero
+  // bounding box even when the list around it shrinks to zero pixels.
+  for (const dir of ['ltr', 'rtl']) {
+    await page.evaluate((direction) => { document.documentElement.dir = direction; }, dir);
+    for (const width of [1025, 1100, 1280, 1440]) {
+      await page.setViewportSize({ width, height: 800 });
+      await expect.poll(() => page.locator('.git-tabs').evaluate((strip) => {
+        const slot = strip.closest('.ph-tabs-inline')!.getBoundingClientRect();
+        const list = strip.querySelector('.git-tablist')!.getBoundingClientRect();
+        const active = strip.querySelector('.git-tab.active')!.getBoundingClientRect();
+        const add = strip.querySelector('.git-tab-new')!.getBoundingClientRect();
+        return active.width >= 20 && active.left >= Math.max(slot.left, list.left) - 0.5
+          && active.right <= Math.min(slot.right, list.right) + 0.5
+          && add.width >= 20 && add.left >= slot.left - 0.5 && add.right <= slot.right + 0.5;
+      }), { message: `active repository and add button at ${width}px (${dir})` }).toBe(true);
+    }
+  }
 });

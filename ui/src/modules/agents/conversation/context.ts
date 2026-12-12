@@ -21,6 +21,9 @@ export interface ConvContext {
   conv: Conversation;
   /** Null in `transcriptPath` (History on-disk) mode — no images / file opens. */
   sessionId: string | null;
+  workspaceId?: string;
+  detail?: (id: string) => boolean | undefined;
+  setDetail?: (id: string, open: boolean) => void;
   readonly: boolean;
   provider: TranscriptProvider;
   /** Texts of `enqueue` items no later `dequeue`/`remove` cancelled. */

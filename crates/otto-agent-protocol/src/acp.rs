@@ -2606,6 +2606,15 @@ impl AcpDriver {
         }
     }
 
+    // finish_turn cancels outstanding requests in the projection. Retire
+    // their driver handles too, or a withdrawn permission keeps every
+    // later autonomous turn (and the queue behind it) waiting forever.
+    fn retire_requests(&mut self) {
+        self.state.pending.clear();
+        self.state.questions.clear();
+        self.state.client_held.clear();
+    }
+
     fn on_prompt_response(
         &mut self,
         step: &mut DriverStep,
@@ -2626,6 +2635,7 @@ impl AcpDriver {
         self.state.prompt_fallback = None;
         self.state.pending_steer_ids.clear();
         self.state.superseded_prompt_ids.clear();
+        self.retire_requests();
         self.state.sideband.finish_prompted_turn();
         let quota = self
             .state
@@ -2647,13 +2657,26 @@ impl AcpDriver {
             (Some(r), None) => {
                 // The draft `usage` of a prompt response (agy, gemini):
                 // input excludes the cache reads.
-                if let Some(u) = r.get("usage").filter(|u| u.is_object()) {
+                if let Some(u) = r.get("usage").filter(|u| {
+                    [
+                        "inputTokens",
+                        "outputTokens",
+                        "cachedReadTokens",
+                        "thoughtTokens",
+                    ]
+                    .iter()
+                    .any(|k| u.get(*k).and_then(Value::as_u64).is_some())
+                }) {
                     let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
                     step.push(DriverEvent::Usage(TurnTokenUsage {
+                        unreported: TurnTokenUsage::missing_counts(
+                            u.get("inputTokens").and_then(Value::as_u64),
+                            u.get("outputTokens").and_then(Value::as_u64),
+                        ),
                         input_tokens: n("inputTokens") + n("cachedReadTokens"),
                         output_tokens: n("outputTokens"),
-                        cached_input_tokens: Some(n("cachedReadTokens")),
-                        reasoning_tokens: Some(n("thoughtTokens")),
+                        cached_input_tokens: u.get("cachedReadTokens").and_then(Value::as_u64),
+                        reasoning_tokens: u.get("thoughtTokens").and_then(Value::as_u64),
                         cost_usd: None,
                     }));
                 }
@@ -3108,7 +3131,16 @@ impl AcpDriver {
                 );
             }
             (None, Some(id_r)) => {
-                if let Ok(n) = serde_json::from_str::<u64>(id_r.get()) {
+                // Otto sends decimal IDs. Accept the same decimal echoed as
+                // a string by a bridge, but never coerce a provider's own
+                // request IDs (permissions, questions, client calls above).
+                let raw = id_r.get();
+                let id = raw
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .filter(|s| !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+                    .unwrap_or(raw);
+                if let Ok(n) = serde_json::from_str::<u64>(id) {
                     let result = env
                         .result
                         .and_then(|r| serde_json::from_str::<Value>(r.get()).ok());
@@ -3154,20 +3186,20 @@ impl StructuredDriver for AcpDriver {
     /// flavor's `interject` method (Grok `_x.ai/interject`). The running tool
     /// keeps going and post-steer assistant text starts a fresh segment.
     fn steer(&mut self, req: &RuntimePromptReq) -> Result<DriverStep, DriverError> {
+        if self.state.cancelling {
+            return Err(DriverError("prompt is cancelling".into()));
+        }
+        if !self.state.pending.is_empty() || !self.state.questions.is_empty() {
+            return Err(DriverError(
+                "the running turn is waiting for approval or input".into(),
+            ));
+        }
+        if req.plan != self.state.plan_active {
+            return Err(DriverError(
+                "plan mode changes wait for the next turn".into(),
+            ));
+        }
         if self.flavor.steer_via_prompt {
-            if self.state.cancelling {
-                return Err(DriverError("prompt is cancelling".into()));
-            }
-            if !self.state.pending.is_empty() || !self.state.questions.is_empty() {
-                return Err(DriverError(
-                    "the running turn is waiting for approval or input".into(),
-                ));
-            }
-            if req.plan != self.state.plan_active {
-                return Err(DriverError(
-                    "plan mode changes wait for the next turn".into(),
-                ));
-            }
             let Some(sid) = self
                 .state
                 .session_id
@@ -3533,8 +3565,7 @@ impl StructuredDriver for AcpDriver {
             self.state.pending_steer_ids.clear();
             self.on_prompt_response(&mut step, result, error);
         }
-        self.state.pending.clear();
-        self.state.questions.clear();
+        self.retire_requests();
         self.state.tools.clear();
         self.state.retired_tool_ids.clear();
         self.state.bg_tasks.clear();
@@ -5714,24 +5745,26 @@ mod tests {
     }
 
     #[test]
-    fn agy_steer_declines_pending_elicitation_and_plan_mode_changes() {
-        let mut d = AcpDriver::agy("agy");
-        d.start(&ctx(None));
-        d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan"}]}}}"#);
-        let plan = RuntimePromptReq {
-            plan: true,
-            ..RuntimePromptReq::of("plan")
-        };
-        d.prompt("t1", &plan).unwrap();
-        assert!(d.steer(&RuntimePromptReq::of("leave plan")).is_err());
-        let ask = d.on_line(r#"{"jsonrpc":"2.0","id":99,"method":"elicitation/create","params":{"sessionId":"s1","mode":"form","message":"Which name?","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"#);
-        assert!(ask
-            .events
-            .iter()
-            .any(|e| matches!(e, DriverEvent::Question { .. })));
-        assert!(d.steer(&plan).is_err());
-        assert!(d.state.pending_steer_ids.is_empty());
+    fn acp_steer_declines_pending_elicitation_and_plan_mode_changes() {
+        for mut d in [AcpDriver::agy("agy"), AcpDriver::grok()] {
+            d.start(&ctx(None));
+            d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+            d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan"}]}}}"#);
+            let plan = RuntimePromptReq {
+                plan: true,
+                ..RuntimePromptReq::of("plan")
+            };
+            d.prompt("t1", &plan).unwrap();
+            assert!(d.steer(&RuntimePromptReq::of("leave plan")).is_err());
+            let ask = d.on_line(r#"{"jsonrpc":"2.0","id":99,"method":"elicitation/create","params":{"sessionId":"s1","mode":"form","message":"Which name?","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"#);
+            assert!(ask
+                .events
+                .iter()
+                .any(|e| matches!(e, DriverEvent::Question { .. })));
+            assert!(d.steer(&plan).is_err());
+            assert!(d.state.pending_steer_ids.is_empty());
+            assert!(d.state.interject_reqs.is_empty());
+        }
     }
 
     /// The answer after a steer is a new segment: it is not appended to the

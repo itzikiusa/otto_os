@@ -7,6 +7,7 @@
   // cache runs when the page opens and again on the page's 60 s poll once it
   // is due (never while the tab is hidden, never more than once per 5 min);
   // "Check now" runs one on demand.
+  import { onDestroy } from 'svelte';
   import { api } from '../../lib/api/client';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -26,6 +27,10 @@
   let { row, check, now, onresp }: Props = $props();
 
   let busy = $state(false);
+  // A sign-out removes the row. A check from the old user must not repopulate
+  // the shared limits store (or start another check after confirmation).
+  let closed = false;
+  onDestroy(() => { closed = true; });
   /** The page clock at our last automatic run (not reactive: bookkeeping). */
   let lastAutoAt: number | null = null;
 
@@ -33,7 +38,8 @@
     if (busy) return;
     busy = true;
     try {
-      onresp(await api.post<LimitsResp>('/usage/limits/claude-check/run', { key: row.key }));
+      const nextRows = await api.post<LimitsResp>('/usage/limits/claude-check/run', { key: row.key });
+      if (!closed) onresp(nextRows);
     } catch (e) {
       toasts.error('Couldn’t check with Anthropic', loadErrorText(e));
     } finally {
@@ -44,16 +50,18 @@
   async function toggle(next: boolean): Promise<void> {
     if (busy) return;
     if (next && !(await confirmer.ask(CHECK_CONFIRM, { title: `Check ${row.label} with Anthropic?`, confirmLabel: 'Turn on', danger: false }))) return;
+    if (closed) return;
     busy = true;
     try {
-      onresp(await api.put<LimitsResp>('/usage/limits/claude-check', { key: row.key, enabled: next }));
+      const nextRows = await api.put<LimitsResp>('/usage/limits/claude-check', { key: row.key, enabled: next });
+      if (!closed) onresp(nextRows);
     } catch (e) {
       toasts.error(next ? 'Couldn’t turn on the check' : 'Couldn’t turn off the check', loadErrorText(e));
       return;
     } finally {
       busy = false;
     }
-    if (next) await run();
+    if (!closed && next) await run();
   }
 
   // Re-evaluated whenever `now` moves (the parent's poll, which pauses while

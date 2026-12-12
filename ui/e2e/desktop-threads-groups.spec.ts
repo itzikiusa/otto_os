@@ -168,3 +168,28 @@ test('Edit on a queued message keeps what is being typed', async ({ page }) => {
   await expect(composer).toHaveValue('half a thought\nqueued one');
   await expect(queuedRow).toHaveCount(0);
 });
+
+test('a long queue stays reachable at phone width and previews the full mixed-direction message', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 660 });
+  await openThreads(page, [{ id: 'rt_a', title: 'Queue thread', last_active_at: at(9) }]);
+  await page.getByTestId('threads-sidebar').getByText('Queue thread', { exact: true }).click();
+  const thread = page.getByTestId('runtime-thread-rt_a');
+  const composer = thread.getByTestId('runtime-composer');
+  await expect(composer).toBeVisible();
+  const text = 'שלום 👩🏽‍💻 مرحبا 👨‍👩‍👧‍👦 🇦🇪 ❤️ ' + 'a'.repeat(700);
+  for (let i = 0; i < 20; i++) await hooks(page, 'queue', 'rt_a', i === 19 ? text : `queued ${i}`);
+  const fold = thread.getByTestId('runtime-queued-fold');
+  await expect(fold).toContainText('20 queued messages');
+  await fold.click();
+  const rows = thread.getByTestId('runtime-queued');
+  await expect(rows).toHaveCount(20);
+  await expect(composer).toBeInViewport({ ratio: 1 });
+  await rows.last().getByRole('button', { name: /שלום/ }).click();
+  const preview = page.getByRole('dialog', { name: 'Queued message' });
+  await expect(preview.locator('pre')).toHaveText(text);
+  await expect(preview.locator('pre')).toHaveCSS('direction', 'rtl');
+  await preview.getByRole('button', { name: 'Edit in composer' }).click();
+  await expect(preview).toHaveCount(0);
+  await expect(composer).toHaveValue(text);
+  await expect(rows).toHaveCount(19);
+});

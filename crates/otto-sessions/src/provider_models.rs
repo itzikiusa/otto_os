@@ -591,6 +591,31 @@ fn fallback_claude_models() -> Vec<ProviderModelOption> {
     ]
 }
 
+/// A named login has its own model list. An empty or missing cache means
+/// unknown, never the default login's list. Parse the large cache off-runtime.
+pub(crate) async fn account_codex_models(home: PathBuf) -> Vec<ProviderModelOption> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        const MAX: u64 = 8 * 1024 * 1024;
+        let path = home.join("models_cache.json");
+        if !std::fs::symlink_metadata(&home).is_ok_and(|m| m.is_dir())
+            || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX)
+        {
+            return Vec::new();
+        }
+        let mut raw = String::new();
+        let Ok(file) = std::fs::File::open(path) else {
+            return Vec::new();
+        };
+        if file.take(MAX + 1).read_to_string(&mut raw).is_err() || raw.len() as u64 > MAX {
+            return Vec::new();
+        }
+        parse_codex_models_cache_json(&raw)
+    })
+    .await
+    .unwrap_or_default()
+}
+
 async fn discover_codex_models(codex_home: &Path) -> Vec<ProviderModelOption> {
     let cache = codex_home.join("models_cache.json");
     if let Ok(raw) = tokio::fs::read_to_string(&cache).await {
@@ -662,13 +687,7 @@ pub fn parse_codex_models_cache_json(raw: &str) -> Vec<ProviderModelOption> {
 }
 
 fn fallback_codex_models() -> Vec<ProviderModelOption> {
-    let efforts = vec![
-        "low".into(),
-        "medium".into(),
-        "high".into(),
-        "xhigh".into(),
-        "max".into(),
-    ];
+    let efforts = vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()];
     vec![
         ProviderModelOption {
             id: "gpt-5.4".into(),

@@ -1,9 +1,6 @@
 <script lang="ts" module>
-  // Sanitized markdown for prose + tool text. Goes through the vault renderer
-  // (marked + allowlist sanitizer) — NOT lib/md.ts, which is unsanitized —
-  // with the chat's own extensions (chatMarkdown.ts): file references that
-  // open the side panel, PR / issue chips, IDE-style code blocks (line
-  // numbers, whole-block highlighting, Wrap · Open · Copy, fold).
+  // Chat Markdown uses the vault's allowlist sanitizer, plus file references,
+  // PR / issue chips and code blocks with whole-block syntax highlighting.
   import { ensureHljs, onHljsLanguageLoaded } from '../../../lib/hl';
   import { createMdCache } from './mdCache';
   import { renderChatMarkdown } from './chatMarkdown';
@@ -29,8 +26,7 @@
     if (probe) probe.cache = cache;
   }
   // hljs loads lazily; until it lands, fenced code renders escaped. Such
-  // output is not cached, and the block re-renders once when hljs arrives
-  // (this used to ride on the next live delta re-rendering everything).
+  // output is not cached, and the block re-renders once when hljs arrives.
   let hlLoaded = false;
   // Drawn diagrams by kind + scheme + source, bounded by both count and total SVG bytes (4 MiB).
   const MAX_SVG_ENTRIES = 64;
@@ -75,6 +71,7 @@
   import { announce } from '../../../lib/announce.svelte';
   import { copyText } from '../../../lib/clipboard';
   import { openExternal } from '../../../lib/external';
+  import { codeReader } from './codeReader.svelte';
   import { runCodeAction, type CodeActionHost } from './codeBlocks';
   import { splitLocation } from './chatMarkdown';
   import { resolvePath } from './format';
@@ -99,7 +96,7 @@
   // File references resolve against the session's folders (lib/pathLinks): the
   // conversation view's session, or the Threads runtime thread hosting us.
   const linkHost = getContext<(() => PathLinkTarget) | undefined>(PATH_LINK_CTX);
-  const linkTarget = (): PathLinkTarget => linkHost?.() ?? { sessionId: ctx?.sessionId, cwd: ctx?.cwd };
+  const linkTarget = (): PathLinkTarget => linkHost?.() ?? { sessionId: ctx?.sessionId, workspaceId: ctx?.workspaceId, cwd: ctx?.cwd };
   const linkOpts = { openFile: ctx?.openPreview ? (path: string, line?: number) => ctx?.openPreview?.({ kind: 'file', path, line: line ?? null }) : undefined };
   const fileRef = (a: HTMLAnchorElement) => {
     const loc = a.dataset.anchor ? splitLocation(`x:${a.dataset.anchor}`) : null;
@@ -262,15 +259,16 @@
           a.title = `${res.path}${a.dataset.anchor ? `:${a.dataset.anchor}` : ''}`;
         } else {
           a.classList.add('file-ref-missing');
-          a.removeAttribute('tabindex');
-          a.removeAttribute('role');
-          a.removeAttribute('title');
+          delete a.dataset.resolvedPath;
+          delete a.dataset.isDir;
+          a.title = `${raw} — check again or copy path`;
         }
       }
     });
   });
 
   const host: CodeActionHost = {
+    ...codeReader(() => rootEl, () => parts, linkTarget),
     onCopied: () => announce('Copied code'),
     openCode: ({ text, lang, file }) =>
       ctx?.openPreview?.({ kind: 'code', title: file ?? (lang ? `${lang} snippet` : 'Snippet'), text, lang, file }),
@@ -293,7 +291,6 @@
   /** A file reference, an issue chip or an external link — what it opens. */
   function activate(a: HTMLAnchorElement, alt: boolean): boolean {
     if (a.classList.contains('file-ref')) {
-      if (a.classList.contains('file-ref-missing')) return false;
       if (a.dataset.path) void activatePathLink(fileRef(a), linkTarget(), linkOpts);
       return true;
     }
@@ -333,7 +330,7 @@
     if (a && activate(a, e.altKey)) e.preventDefault();
   }
   function onKey(e: KeyboardEvent): void {
-    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.isComposing || e.defaultPrevented || (e.key !== 'Enter' && e.key !== ' ')) return;
     // Anchors WITH an href already turn ⏎ into a click.
     const a = e.target instanceof HTMLAnchorElement && !e.target.hasAttribute('href') ? e.target : null;
     if (a && activate(a, e.altKey)) e.preventDefault();
@@ -343,7 +340,6 @@
     const a = e.target instanceof Element ? e.target.closest('a') : null;
     if (!a) return;
     if (a.classList.contains('file-ref')) {
-      if (a.classList.contains('file-ref-missing')) return;
       showPathLinkMenu(e, fileRef(a), linkTarget(), linkOpts, a);
       return;
     }
@@ -639,8 +635,7 @@
     font-family: inherit;
     font-size: inherit;
     border-bottom: 0;
-    cursor: text;
-    pointer-events: none;
+    cursor: pointer;
   }
   .md :global(a.file-ref.code.file-ref-missing code) {
     color: inherit;

@@ -79,7 +79,11 @@ const sessionCount = async (): Promise<number> =>
 async function showPanes(page: Page, ids: string[]): Promise<void> {
   await page.goto(`/#/threads/${ids[0]}`);
   await expect(page.getByTestId(`runtime-thread-${ids[0]}`)).toBeVisible({ timeout: 30_000 });
-  await page.evaluate((p) => {
+  // Install the fixture at the next document start. A write in the old
+  // document races the store's debounced beforeunload/pagehide flush.
+  await page.addInitScript((p) => {
+    if (sessionStorage.getItem('seeded-council-panes')) return;
+    sessionStorage.setItem('seeded-council-panes', '1');
     const prev = JSON.parse(localStorage.getItem('otto_threads_v1') ?? '{}');
     localStorage.setItem('otto_threads_v1', JSON.stringify({ ...prev, paneIds: p, focusedSessionId: p[0], layoutMode: p.length > 2 ? 'grid' : 'split' }));
   }, ids);
@@ -214,4 +218,57 @@ test('three threads in Grid: the pane strip, broadcast from ⋯, and the add slo
   }
   await expect(page.locator('[data-testid^="thread-pane-"][aria-current="true"]')).toHaveCount(1);
   await shot(page, 'grid-four');
+});
+
+test('ten real fake ACP workers all need approval before any answer, then one comparison', async ({ page }) => {
+  test.setTimeout(120_000);
+  const created = await ctx.post(`${base}/api/v1/workspaces/${wsId}/runtime-sessions/council`, {
+    data: {
+      prompt: 'ask', title: 'Ten choices', cwd: dir,
+      seats: Array.from({ length: 10 }, () => ({ provider: 'gemini' })),
+    },
+  });
+  expect(created.status(), await created.text()).toBe(201);
+  const seats = ((await created.json()).seats as { id: string }[]).map((s) => s.id);
+  expect(new Set(seats).size).toBe(10);
+  const status = async (id: string) => (await (await ctx.get(`${base}/api/v1/runtime-sessions/${id}`)).json()).status;
+  // The approval protocol is the barrier. Release nobody until all ten
+  // processes have reported their own pending permission request.
+  await expect.poll(() => Promise.all(seats.map(status)), { timeout: 30_000 }).toEqual(Array(10).fill('awaiting_permission'));
+  await showPanes(page, seats.slice(0, 4));
+  const strip = page.getByTestId('threads-pane-strip');
+  await expect(strip.locator('[data-state="needs-you"]')).toHaveCount(10);
+  await expect(strip.getByTestId('pane-strip-title')).toContainText('10 workers');
+  await expect(page.getByTestId('runtime-attention')).toHaveCount(4);
+  await expect(page.getByTestId('runtime-child-approval')).toHaveCount(0);
+  await expect(page.getByTestId('threads-back-to-parent')).toHaveCount(0);
+  const family = page.getByTestId(`thread-family-fold-${seats[0]}`);
+  if (await family.getAttribute('aria-expanded') === 'false') await family.click();
+  await expect(page.getByTestId(`thread-row-${seats[9]}`)).toContainText(/10 · gemini/i);
+  await shot(page, 'ten-pending');
+  for (const [i, id] of seats.entries()) {
+    const chip = strip.getByTestId(`pane-chip-${id}`);
+    await chip.click();
+    const thread = page.getByTestId(`runtime-thread-${id}`);
+    const approval = thread.getByTestId('runtime-attention');
+    await expect(approval).toBeVisible();
+    if (i === 9) {
+      const stop = await ctx.post(`${base}/api/v1/runtime-sessions/${id}/interrupt`);
+      expect((await stop.json()).interrupted).toBe(true);
+    } else {
+      await approval.getByRole('button', { name: i === 8 ? /^Deny$/ : /^Allow( once)?$/ }).click();
+    }
+    await expect(approval).toHaveCount(0);
+  }
+  await expect(strip.locator('[data-state="needs-you"]')).toHaveCount(0);
+  await expect(strip.getByTestId(`pane-chip-${seats[8]}`)).toHaveAttribute('data-state', 'unanswered');
+  await expect(strip.getByTestId(`pane-chip-${seats[9]}`)).toHaveAttribute('data-state', 'stopped');
+  const judge = await ctx.post(`${base}/api/v1/runtime-sessions/${seats[0]}/council/synthesize`, { data: { provider: 'gemini' } });
+  expect(judge.status(), await judge.text()).toBe(201);
+  const judgeId = (await judge.json()).id;
+  await expect(strip.getByTestId(`pane-chip-${judgeId}`)).toHaveAttribute('data-state', 'answered', { timeout: 30_000 });
+  await expect(strip.locator('[data-testid^="pane-chip-"]')).toHaveCount(11);
+  await strip.getByTestId(`pane-chip-${judgeId}`).click();
+  await expect(page.getByTestId(`runtime-thread-${judgeId}`)).toContainText('No answer from: seat 9');
+  await shot(page, 'ten-compared');
 });

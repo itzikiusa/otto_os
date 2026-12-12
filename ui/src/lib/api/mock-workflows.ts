@@ -132,6 +132,10 @@ export const workflowsMockRoutes: MockRoute[] = [
   // it say "Some items couldn't load". Nothing pending / no designs / no tasks.
   // e2e may seed pending cards (`window.__mockMcpAsks`) for a thread's dock.
   { method: 'GET', re: /^\/mcp\/approvals$/, handle: () => ({ json: (globalThis as { __mockMcpAsks?: unknown[] }).__mockMcpAsks ?? [] }) },
+  { method: 'GET', re: /^\/mcp\/auto-approve$/, handle: () => ({ json: { rules: [], categories: [
+    { category: 'Git', tools: [{ name: 'otto.create_pr', irreversible: false }, { name: 'otto.merge_pr', irreversible: true }] },
+    { category: 'Channels', tools: [{ name: 'otto.slack_post_message', irreversible: false }] },
+  ] } }) },
   { method: 'GET', re: /^\/design\/artifacts$/, handle: () => ({ json: [] }) },
   { method: 'GET', re: /^\/workspaces\/([^/]+)\/scheduled-tasks$/, handle: () => ({ json: [] }) },
   // Home's Usage box: the embedded ClickHouse engine does not run in mock mode.

@@ -1,5 +1,5 @@
 // A pull request in words (G3): the ONE status line its page leads with and
-// the ONE next step its primary offers (Fix checks → Review → Merge), plus
+// the ONE next step its primary offers (Open failed check → Review → Merge), plus
 // the list row's word. Pure (types only) — unit/gitPrStatus.test.ts.
 import type { PrChecksResp, PrDetail, PrSummary } from '../../lib/api/types';
 import { isCiCheck } from './pr-merge-checks.ts';
@@ -11,7 +11,7 @@ export interface PrStatusLine {
   words: string;
   tone: PrTone;
   next: PrNext;
-  /** "Fix checks" opens this (the first failing check's page). */
+  /** "Open failed check" opens this (the first failing check's page). */
   failingUrl: string | null;
   /** Why Merge is not the next step (the ⋯ menu's Merge says it); null when it is. */
   blocked: string | null;
@@ -59,7 +59,7 @@ export function reviewPlacement(pr: PrDetail, status: PrStatusLine, mine: 'appro
   return status.next === 'review' && mine === null ? 'primary' : 'secondary';
 }
 
-export const NEXT_LABEL: Record<Exclude<PrNext, 'none'>, string> = { 'fix-checks': 'Fix checks', review: 'Review', merge: 'Merge' };
+export const NEXT_LABEL: Record<Exclude<PrNext, 'none'>, string> = { 'fix-checks': 'Open failed check', review: 'Review', merge: 'Merge' };
 
 /** The list row's word: what the PR needs, in the shared vocabulary. */
 export function prRowWord(pr: PrSummary): { word: string; tone: PrTone } {

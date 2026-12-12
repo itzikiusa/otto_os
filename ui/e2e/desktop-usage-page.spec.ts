@@ -47,6 +47,9 @@ test('each view fetches its own data only when it opens, and Export saves what i
 
   await page.getByTestId('usage-where-session').click();
   await expect(page.getByRole('button', { name: 'Open session Fix flaky clipboard tests 1', exact: true })).toBeVisible();
+  for (const [i, text] of [[1, 'codex · Work'], [2, 'claude · Team'], [3, 'codex · Personal']] as const) {
+    await expect(page.locator('.sess-row').filter({ hasText: `clipboard tests ${i}` }).first()).toContainText(text);
+  }
   download = page.waitForEvent('download');
   await page.getByTestId('usage-export').click();
   expect((await download).suggestedFilename()).toBe('otto-usage-sessions-30d.csv');
@@ -116,4 +119,67 @@ test('a provider that records thousands of model names renders the biggest 50 ro
   await page.getByTestId('usage-where-model').click();
   await expect(page.getByTestId('usage-models-more')).toContainText('3k smaller models');
   await expect(page.getByTestId('usage-models').locator('.cost-row')).toHaveCount(50);
+});
+
+test('the visible allowance matches the label, refresh and exact account', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await routeUsage(page);
+  let refreshed = false;
+  await page.route('**/api/v1/usage/limits**', async (route) => {
+    const now = Date.now();
+    if (new URL(route.request().url()).searchParams.get('refresh') === '1') refreshed = true;
+    const account = (provider: string, id: string, label: string, left: number) => ({
+      provider, key: provider + ':account:' + id, account_id: id, label, source: 'account',
+      plan: 'pro', status: 'ok', taken_at: new Date(now - 50_000).toISOString(),
+      windows: [{ id: 'primary', name: '5-hour', used_percent: 100 - left, left_percent: left,
+        window_minutes: 300, resets_at: new Date(now + 7_000_000).toISOString(), reset_since_snapshot: false }],
+    });
+    await route.fulfill({ json: {
+      generated_at: new Date(now).toISOString(), stale_after_secs: 1800, accounts: [
+        account('codex', 'work', 'Work', refreshed ? 21 : 87),
+        account('codex', 'home', 'Personal', 67),
+        account('claude', 'team', 'Team', 44),
+      ],
+    } });
+  });
+  await page.goto('/#/usage');
+  const work = page.getByTestId('limits-row-codex:account:work').getByRole('meter');
+  const fill = () => work.evaluate((el) => Math.round(100 * el.firstElementChild!.getBoundingClientRect().width / el.getBoundingClientRect().width));
+  await expect(work).toHaveAttribute('aria-valuenow', '87');
+  expect(await fill()).toBe(87);
+  await expect(page.getByTestId('usage-refreshed')).toContainText('Updated');
+  await page.getByRole('button', { name: 'Refresh remaining limits' }).click();
+  await expect(work).toHaveAttribute('aria-valuenow', '21');
+  expect(await fill()).toBe(21);
+  await expect(page.getByTestId('limits-row-codex:account:home')).toContainText('67% left');
+  await expect(page.getByTestId('limits-row-claude:account:team')).toContainText('44% left');
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    await expect(page.locator('html')).toHaveAttribute('data-scheme', colorScheme);
+    await expectNoHorizontalOverflow(page);
+    await page.screenshot({ animations: 'disabled', path: info.outputPath(`usage-${colorScheme}.png`) });
+  }
+  await page.getByText('Token breakdown', { exact: true }).click();
+  await expect(page.getByTestId('usage-spend')).toContainText('Cache read');
+});
+
+test('budget says how far over the limit, with the full fraction in the accessible meter', async ({ page }) => {
+  await routeUsage(page, { budgetRows: [
+    { scope: 'provider', key: 'codex', label: 'Codex', spent_usd: 120, limit_usd: 100, used_fraction: 1.2, exceeded: true, warning: true },
+  ] });
+  await page.goto('/#/usage');
+  const details = page.getByTestId('usage-details');
+  await expect(details).toContainText('· 20% over');
+  await expect(details.getByRole('meter', { name: 'Codex spend' })).toHaveAttribute('aria-valuetext', /120% of budget/);
+});
+
+test('opening Report fetches its tables once and keeps the summary warm', async ({ page }) => {
+  const { calls } = await routeUsage(page);
+  await page.goto('/#/usage');
+  await expect(page.getByTestId('usage-spend')).toBeVisible();
+  await page.locator('[data-testid="page-header"] .ph-more').click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Report…' }).click();
+  await expect(page.getByTestId('usage-report')).toContainText('No usage in this window');
+  expect(calls.filter((c) => c.endsWith('/usage/summary'))).toHaveLength(1);
+  expect(calls.filter((c) => c.endsWith('/usage/report'))).toHaveLength(1);
 });

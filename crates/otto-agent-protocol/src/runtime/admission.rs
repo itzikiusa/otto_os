@@ -13,7 +13,23 @@ pub const MAX_QUEUED_PROMPTS: usize = 20;
 /// … holding at most this much attachment data (base64) together.
 pub const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 
-fn attachment_bytes(req: &RuntimePromptReq) -> usize {
+/// Most requests already contain clean picks. Avoid copying their text
+/// and base64 attachments just to trim two optional strings. Keep `""` as
+/// an explicit request to clear the pin (`selection::Pick::Clear`).
+pub(super) fn normalize(req: &RuntimePromptReq) -> std::borrow::Cow<'_, RuntimePromptReq> {
+    let model = req.model.as_deref().map(str::trim);
+    let effort = req.effort.as_deref().map(str::trim);
+    if model == req.model.as_deref() && effort == req.effort.as_deref() {
+        return std::borrow::Cow::Borrowed(req);
+    }
+    std::borrow::Cow::Owned(RuntimePromptReq {
+        model: model.map(str::to_owned),
+        effort: effort.map(str::to_owned),
+        ..req.clone()
+    })
+}
+
+pub(super) fn attachment_bytes(req: &RuntimePromptReq) -> usize {
     req.images
         .iter()
         .map(|i| i.data_base64.len())
@@ -109,5 +125,25 @@ pub(super) fn handshake_timeout_failure(cli: &str, after: Duration) -> ProviderF
         ),
         code: None,
         retryable: Some(true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_admission_borrows_clean_input_and_preserves_explicit_clears() {
+        let mut req = RuntimePromptReq {
+            model: Some("one".into()),
+            effort: Some("".into()),
+            ..RuntimePromptReq::of("follow up")
+        };
+        assert!(matches!(normalize(&req), std::borrow::Cow::Borrowed(_)));
+        req.model = Some("  one  ".into());
+        req.effort = Some("  ".into());
+        let normalized = normalize(&req);
+        assert_eq!(normalized.model.as_deref(), Some("one"));
+        assert_eq!(normalized.effort.as_deref(), Some(""));
     }
 }

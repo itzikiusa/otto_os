@@ -830,7 +830,7 @@
     position: relative;
     gap: 10px;
     inline-size: 100%;
-    block-size: 28px;
+    block-size: 32px;
     padding-block: 0;
     padding-inline: 10px 8px;
     border: none;
@@ -845,12 +845,12 @@
   .nav-item:hover { background: var(--hover); }
   .nav-item:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .nav-search > :global(svg) { flex-shrink: 0; color: var(--text-dim); }
-  .nav-item > :global(svg), .edit-row > :global(svg) { flex-shrink: 0; color: var(--t, var(--text-dim)); }
+  .nav-item > :global(svg), .edit-row > :global(svg) { flex-shrink: 0; color: currentColor; }
   .t-work { --t: var(--tint-work); } .t-automate { --t: var(--tint-automate); } .t-build { --t: var(--tint-build); } .t-infra { --t: var(--tint-infra); } .t-insight { --t: var(--tint-insight); }
   .nav-item.active {
     background: var(--accent-soft);
     color: var(--accent-text);
-    box-shadow: inset 0 0 0 1px var(--accent-line);
+    box-shadow: none;
     font-weight: 600;
   }
   .side-mark { display: inline-flex; flex-shrink: 0; color: var(--text-dim); }
@@ -881,7 +881,7 @@
   .group-head {
     gap: 6px;
     inline-size: 100%;
-    block-size: 28px;
+    block-size: 32px;
     padding-block: 0;
     padding-inline: var(--nav-label-inset) 6px;
     border: none;

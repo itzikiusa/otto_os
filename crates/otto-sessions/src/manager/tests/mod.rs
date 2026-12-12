@@ -765,6 +765,36 @@ async fn test_manager() -> (Arc<SessionManager>, SessionsRepo, Workspace, Id) {
 }
 
 #[tokio::test]
+async fn named_codex_effort_catalog_requires_its_owner_and_provider() {
+    let (mut manager, repo, _, owner) = test_manager().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = otto_state::provider_accounts::ProviderAccountsRepo::new(repo.pool());
+    let work = profiles.create(&owner, "codex", "Work").await.unwrap();
+    let other = profiles.create(&owner, "claude", "Work").await.unwrap();
+    let home = crate::accounts::account_home(dir.path(), &work.id).unwrap();
+    crate::accounts::prepare_home(&home).unwrap();
+    std::fs::write(
+        home.join("models_cache.json"),
+        r#"{"models":[{"slug":"astra","supported_reasoning_levels":[{"effort":"persistent"}]}]}"#,
+    )
+    .unwrap();
+    Arc::get_mut(&mut manager).unwrap().provider_accounts = Some((profiles, dir.path().to_owned()));
+    assert!(matches!(
+        manager.codex_account_models(&new_id(), &work.id).await,
+        Err(otto_core::Error::NotFound(_))
+    ));
+    assert!(matches!(
+        manager.codex_account_models(&owner, &other.id).await,
+        Err(otto_core::Error::Invalid(_))
+    ));
+    let rows = manager
+        .codex_account_models(&owner, &work.id)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].supported_efforts, ["persistent"]);
+}
+
+#[tokio::test]
 async fn capture_waiting_for_lifecycle_preserves_late_assigned_id() {
     let (mut manager, repo, workspace, user) = test_manager().await;
     let dir = tempfile::tempdir().unwrap();
@@ -2597,6 +2627,48 @@ fn slow_hup_spec() -> CommandSpec {
     }
 }
 
+/// Launch directly into a prompt, then dismiss it back to idle. Neither
+/// edge needs a prior Working tick or a configured notification monitor.
+#[tokio::test]
+async fn status_task_reports_prompt_edges_even_while_idle() {
+    let (mgr, repo, ws, user) = test_manager().await;
+    let id = seed_session(&repo, &ws, &user, None).await;
+    let mut row = repo.get(&id).await.unwrap();
+    row.provider = "test-agent".into();
+    let spec = CommandSpec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), r"printf 'Press Enter to confirm or Esc to cancel\n'; read -r _reply; printf '\033[2J\033[Hready\n'; read -r _end".into()],
+        cwd: Some("/tmp".into()),
+        env: vec![],
+    };
+    let handle = Arc::new(PtyHandle::spawn(&spec).expect("spawn"));
+    mgr.live.insert(id.clone(), Arc::clone(&handle));
+    let mut events = mgr.events.subscribe();
+    mgr.start_status_task(&row, Arc::clone(&handle), false);
+    for (reason, expected) in [("prompt_open", true), ("prompt_closed", false)] {
+        let seen = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Event::SessionAttention {
+                    session_id, reason, ..
+                } = events.recv().await.unwrap()
+                {
+                    assert_eq!(session_id, id);
+                    break reason;
+                }
+            }
+        })
+        .await
+        .expect("prompt edge");
+        assert_eq!(seen, reason);
+        assert_eq!(mgr.prompt_waiting(&id), expected);
+        if expected {
+            assert_eq!(repo.get(&id).await.unwrap().status, SessionStatus::Idle);
+        }
+        handle.write(b"\r").unwrap();
+    }
+    wait_child_exit_and_settle(&handle).await;
+}
+
 /// Root-cause regression (A1, 334 of 337 idle suspends ended `exited`):
 /// the status task's exit arm fires AFTER `suspend()` returned, and must
 /// leave the session `Reconnectable` — resumable by the chat view and
@@ -3865,6 +3937,14 @@ fn effort_args_maps_per_provider_and_rejects_unknown() {
         effort_args("codex", &high),
         vec!["-c", "model_reasoning_effort=\"high\""]
     );
+    let persistent = serde_json::json!({ "effort": "persistent" });
+    assert_eq!(
+        effort_args("codex", &persistent),
+        vec!["-c", r#"model_reasoning_effort="persistent""#]
+    );
+    for provider in ["claude", "pi", "agy"] {
+        assert!(effort_args(provider, &persistent).is_empty());
+    }
     let ultra = serde_json::json!({ "effort": "ultra" });
     assert_eq!(effort_args("claude", &ultra), vec!["--effort", "max"]);
     assert_eq!(effort_args("agy", &ultra), vec!["--effort", "max"]);

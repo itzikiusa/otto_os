@@ -50,12 +50,12 @@ export async function steerComposerTurn(opts: {
   }
 }
 
-export async function patchComposerModel(sessionId: string, provider: string, nextModel: string | null): Promise<boolean> {
+export async function patchComposerModel(sessionId: string, provider: string, nextModel: string | null, clearEffort = false): Promise<boolean> {
   try {
     const label = formatModelLabel(provider, nextModel, auth.meta);
     await ws.updateSessionConfig(
       sessionId,
-      { model: nextModel },
+      { model: nextModel, ...(clearEffort ? { effort: null } : {}) },
       { toastTitle: nextModel ? `Model set to ${label}` : 'Using default model' },
     );
     return true;

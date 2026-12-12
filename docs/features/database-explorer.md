@@ -36,9 +36,8 @@ and opens the statement in a new tab — it never runs (`HistoryAll.svelte`,
 tab is edited as **SQL** or **Visual** (the switch beside Run, §6).
 The workbench **restores itself on reload** (open connection tabs, the selected
 connection, each connection's active view, its open query tabs — pinned ones
-first — and the **result view** each tab was left in come back), and a
-connection tab shows a green **health dot** with server version + connect
-latency once ready. Results render in one of three views — **Grid**, **Vertical**
+first — and the **result view** each tab was left in come back). The page
+header shows the active connection’s status and connection details. Results render in one of three views — **Grid**, **Vertical**
 (one record per block) or **JSON** — and the view is chosen for you unless you
 pick one: **MongoDB opens in Vertical**, the SQL engines and Redis in Grid, and
 a MongoDB result **wider than N columns** (a per-engine user setting: MongoDB on
@@ -68,9 +67,11 @@ agent and a live DB sit side by side.
 
 ### Working across connections
 
-Open additional connections from the connection picker; each stays in the
-**Open connections** tab strip with its own query tabs, drafts and loaded
-results. An agent alongside the Explorer can work with all of them. Keep each
+The **Open connections** strip appears with the first open connection.
+Opening and closing more connections keeps it in place. Each connection keeps
+its query tabs, drafts and loaded results. Use the tab’s **⋯** menu or
+right-click it to edit the connection, inspect processes or open it beside
+Agents. The page’s **⋯** menu holds query tools and **Test connection**. An agent alongside the Explorer can work with all of them. Keep each
 query's returned `tab_id` to address its original connection after switching.
 
 In the Query workspace, **Compare results** pins a live result beside the
@@ -863,7 +864,7 @@ different connection, is always a benign `204` — never an error.
 
 ### Processes (what is running on the server)
 
-Connection right-click → **Processes…** (MySQL, PostgreSQL, ClickHouse and
+Connection tab → **⋯** → **Processes…** (MySQL, PostgreSQL, ClickHouse and
 MongoDB) opens a small panel listing what runs on the server now — id, user,
 database / namespace (PostgreSQL / MongoDB), time, state and the statement —
 with **Refresh** (`ProcessList.svelte`, `process-list.ts`). Redis has no list.

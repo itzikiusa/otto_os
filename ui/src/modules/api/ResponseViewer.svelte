@@ -64,6 +64,7 @@
   import { snapshotFromResponse } from './responseDiff';
   import { looksBinary, mimeOf } from './responseKind';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
+  import { isTouchFirst } from '../../lib/enterSends';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -453,8 +454,7 @@
     return lastEditorResp === resp ? lastEditorText : '';
   });
 
-  /** Append this response to the request's Docs as an example (a draft edit;
-   *  it is kept once the request is saved). */
+  /** Append an example to the draft's Docs. Saving the request keeps it. */
   function addAsExample(): void {
     if (!resp) return;
     const MAX = 20_000;
@@ -470,7 +470,7 @@
     const block = `\n\n## Example response\n\n\`${resp.status}${resp.status_text ? ` ${resp.status_text}` : ''}\`${resp.content_type ? ` · ${resp.content_type}` : ''}\n\n\`\`\`${lang === 'txt' ? '' : lang}\n${body}\n\`\`\`\n`;
     const d = apiClient.draft;
     apiClient.draft = { ...d, docs: `${(d.docs ?? '').trimEnd()}${block}`.trimStart() };
-    toasts.success('Added to the request’s Docs', 'Save the request (⌘S) to keep it.');
+    toasts.success('Added to the request’s Docs', 'Save the request to keep it.');
   }
 
   function moreMenu(e: MouseEvent): void {
@@ -559,7 +559,7 @@
         <p use:announceShown={'Sending…'}>Sending… <span class="meta mono num">{(sendingElapsedMs / 1000).toFixed(1)}s</span></p>
       {:else}
         <EmptyState variant="panel" icon="send" title="Send the request to see the response here"
-          body={compact ? undefined : 'Press ⌘↵ or click Send. You’ll see the status, timing, headers and body.'} />
+          body={compact ? undefined : isTouchFirst() ? 'Tap Send to see the status, timing, headers and body.' : 'Press ⌘↵ or click Send. You’ll see the status, timing, headers and body.'} />
       {/if}
     </div>
   {:else}

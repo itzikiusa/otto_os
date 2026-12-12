@@ -72,10 +72,10 @@ export type OttoEvent =
   /** `owner_id` is the removed session's `created_by` (the row is gone, so the
    *  daemon's event filter reads the owner from the event itself). */
   | { type: 'session_removed'; session_id: Id; workspace_id: Id; owner_id: Id }
-  /** An agent session needs the operator: its turn ended (confirmed idle) or
-   *  it raised a prompt / permission request. Sent whatever the notification
+  /** Confirmed turn end, prompt notice or a change in a visible PTY
+   *  prompt (independent of notices). Sent whatever the notification
    *  settings say — it drives the session list's "needs you" flag. */
-  | { type: 'session_attention'; session_id: Id; workspace_id: Id; reason: 'turn_end' | 'prompt' }
+  | { type: 'session_attention'; session_id: Id; workspace_id: Id; reason: 'turn_end' | 'prompt' | 'prompt_open' | 'prompt_closed' }
   | { type: 'notice'; level: 'info' | 'warn' | 'error'; title: string; body: string }
   | { type: 'notification'; notice: Notice; user_id?: string | null }
   // Self-improvement engine (otto-improve) — see docs/contracts/ws.md.

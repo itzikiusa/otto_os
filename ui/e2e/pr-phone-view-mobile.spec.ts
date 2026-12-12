@@ -83,9 +83,10 @@ test("the PR's commits are one tap away, and a commit shows its changes", async 
   await expect(page.locator('.prd-title')).toBeVisible({ timeout: 15_000 });
   const tab = page.getByRole('tab', { name: 'Commits', exact: true });
   await expect(tab).toBeVisible();
-  await expect(tab).toContainText('6');
   await expectFingerSized(tab);
   await tab.click();
+  // Commit data is requested on first opening this tab.
+  await expect(tab).toContainText('6');
   await expect(page.locator('.tlw')).toContainText('active pins page');
   await page.locator('.tlw .commits li', { hasText: 'active pins page' }).locator('.sha').click();
   await expect(page.getByRole('tab', { name: 'Files', exact: true })).toHaveAttribute('aria-selected', 'true');

@@ -88,7 +88,7 @@ test('Full access always shows its amber chip, in a thread and on the stage; Sup
   await shot(page, 'access-stage');
 });
 
-test('working with a draft: the primary says Queue (the word beside its icon)', async ({ page }) => {
+test('working with a draft: Steer and Queue show their words beside their icons', async ({ page }) => {
   const { thread } = await open(page, 'codex', 'Queue word');
   const composer = thread.getByTestId('runtime-composer');
   await composer.fill('slow 8');
@@ -96,8 +96,9 @@ test('working with a draft: the primary says Queue (the word beside its icon)', 
   await expect(thread.getByTestId('runtime-stop')).toBeVisible({ timeout: 20_000 });
   await composer.fill('and then this');
   const primary = thread.getByTestId('runtime-send');
-  await expect(primary).toHaveAttribute('data-delivery', 'queue');
-  await expect(primary).toContainText('Queue');
+  await expect(primary).toHaveAttribute('data-delivery', 'steer');
+  await expect(primary).toContainText('Steer');
+  await expect(thread.getByRole('button', { name: 'Queue after turn' })).toContainText('Queue');
   await shot(page, 'queue-word');
   await thread.getByTestId('runtime-stop').click();
 });

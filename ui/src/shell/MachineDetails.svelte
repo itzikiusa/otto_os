@@ -5,6 +5,7 @@
   import Icon from '../lib/components/Icon.svelte';
   import Modal from '../lib/components/Modal.svelte';
   import { auth } from '../lib/stores/auth.svelte';
+  import { daemonOrigin } from '../lib/api/client';
   import { router } from '../lib/router.svelte';
   import { machineStatus } from '../modules/settings/machineStatus.svelte';
   import { busyNote, detailRows, queuedLine } from '../modules/settings/machineStatusText';
@@ -14,9 +15,9 @@
   }
   let { onclose }: Props = $props();
 
-  function openSettings(): void {
+  function openSettings(section: 'daemon' | 'remote-computers'): void {
     onclose();
-    router.go('settings/daemon');
+    router.go(`settings/${section}`);
   }
 </script>
 
@@ -31,6 +32,8 @@
         <p class="mc-note warn"><Icon name="warning" size={12} /> Low disk space. Otto deletes nothing on its own.</p>
       {/if}
       <dl class="mc-rows">
+        <dt>Otto address</dt>
+        <dd><bdi dir="ltr">{daemonOrigin()}</bdi></dd>
         {#each detailRows(s) as row (row.label)}
           <dt>{row.label}</dt>
           <dd>{row.value}</dd>
@@ -46,10 +49,11 @@
       {:else}
         <p class="mc-dim">Nothing is waiting.</p>
       {/if}
+      <button class="btn small mc-remote" onclick={() => openSettings('remote-computers')}>Connect to another Otto…</button>
     </div>
     {#snippet footer()}
       {#if auth.isRoot}
-        <button class="btn small" onclick={openSettings}>Machine resource settings</button>
+        <button class="btn small" onclick={() => openSettings('daemon')}>Machine resource settings</button>
       {/if}
       <button class="btn small primary" onclick={onclose}>Done</button>
     {/snippet}
@@ -100,5 +104,8 @@
   .mc-dim {
     margin: 0;
     color: var(--text-dim);
+  }
+  .mc-remote {
+    align-self: flex-start;
   }
 </style>

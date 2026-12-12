@@ -22,7 +22,7 @@ import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 const TITLE = 'i have some performance issues with the tiled grid when many agents run';
 /** Characters of the title that must be visible (not behind the ellipsis). */
 const TITLE_CHARS = 24;
-const HEADER_H = 30;
+const HEADER_H = 46; // shared --chrome-row-h
 const SHOTS = process.env.OTTO_HEADER_SHOTS_DIR;
 
 let ctx: APIRequestContext;
@@ -165,17 +165,21 @@ for (const scheme of ['light', 'dark'] as const) {
 
       // ⋯ carries the actions that moved out of the header.
       await heads.first().locator('button[title="More…"]').click();
-      const menu = page.locator('.ctx-menu');
+      const menu = page.locator('.ctx-menu:not(.ctx-submenu)');
       await expect(menu).toBeVisible();
       await expectFullyInViewport(page, menu, 'pane ⋯ menu');
-      // The terminal font and copy-on-select live in Settings, one row away.
-      await expect(menu.getByRole('menuitem', { name: 'Terminal settings…' })).toBeVisible();
-      await expect(menu.getByRole('menuitem', { name: 'Redraw terminal' })).toBeVisible();
-      await expect(menu.getByRole('menuitem', { name: 'Restart session' })).toBeVisible();
+      expect(await menu.locator('.ctx-item').count()).toBeLessThanOrEqual(12);
       await expect(menu.getByRole('menuitem', { name: /^Terminal font/ })).toHaveCount(0);
       if (count === 1) {
         await page.screenshot({ path: SHOTS ? `${SHOTS}/1-pane-menu-${scheme}.png` : info.outputPath(`1-pane-menu-${scheme}.png`), animations: 'disabled' });
       }
+      await menu.getByRole('menuitem', { name: 'Session settings' }).click();
+      await expect(page.getByRole('menuitem', { name: 'Terminal settings…' })).toBeVisible();
+      await expect(page.getByRole('menuitem', { name: 'Redraw terminal' })).toBeVisible();
+      await page.keyboard.press('Escape');
+      await menu.getByRole('menuitem', { name: 'Manage session' }).click();
+      await expect(page.getByRole('menuitem', { name: 'Restart session' })).toBeVisible();
+      await page.keyboard.press('Escape');
       await page.keyboard.press('Escape');
       await expect(menu).toBeHidden();
 

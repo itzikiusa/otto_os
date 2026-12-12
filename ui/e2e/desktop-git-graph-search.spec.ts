@@ -121,3 +121,25 @@ test('clicking a search result selects that commit in the graph', async ({ page 
     .toBe(true);
   await expect(page.locator('.detail-subject')).toHaveText(NEEDLE);
 });
+
+test('reopening results returns to the picked row and changing the field runs a fresh search', async ({ page }) => {
+  await openRepo(page);
+  const box = page.locator('.gsb-input');
+  await box.fill('routine');
+  const rows = page.locator('.gsb-result');
+  await expect(rows).toHaveCount(59);
+  const pick = rows.nth(51);
+  await pick.scrollIntoViewIfNeeded();
+  const y = (await pick.boundingBox())!.y;
+  const label = await pick.locator('.gsb-subject').innerText();
+  await pick.click();
+  await expect(page.locator('.detail-subject')).toHaveText(label);
+  await box.click();
+  await expect(pick).toBeInViewport();
+  expect(Math.abs((await pick.boundingBox())!.y - y)).toBeLessThan(2);
+  await page.getByRole('combobox', { name: 'Search by' }).selectOption('author');
+  await expect(page.locator('.gsb-banner')).toContainText('0 matches');
+  await box.fill('E2E');
+  await expect(rows).toHaveCount(60);
+  await expectFullyInViewport(page, page.locator('.gsb-results'), 'author matches');
+});

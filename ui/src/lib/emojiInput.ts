@@ -27,16 +27,26 @@ export const EMOTICONS: Readonly<Record<string, string>> = {
 };
 const BY_LENGTH = Object.keys(EMOTICONS).sort((a, b) => b.length - a.length);
 
-/** Is `pos` inside a code fence or an inline code span (an odd number of
- *  backticks earlier on its line)? */
+/** Match the opening delimiter, including long fences containing examples
+ *  of shorter ones and inline spans whose contents include a backtick. */
 export function inCode(text: string, pos: number): boolean {
   const before = text.slice(0, pos);
   const lines = before.split('\n');
   const current = lines.pop() ?? '';
-  let fence = false;
-  for (const l of lines) if (/^\s*(```|~~~)/.test(l)) fence = !fence;
+  let fence = '';
+  for (const line of lines) {
+    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!marker) continue;
+    if (!fence) fence = marker[1];
+    else if (marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
+  }
   if (fence || /^\s*(```|~~~)/.test(current)) return true;
-  return (current.match(/`/g)?.length ?? 0) % 2 === 1;
+  let ticks = 0;
+  for (const marker of current.matchAll(/`+/g)) {
+    if (!ticks) ticks = marker[0].length;
+    else if (marker[0].length === ticks) ticks = 0;
+  }
+  return ticks > 0;
 }
 
 /** The emoticon ending at `caret`, standing on its own (line start or after
@@ -98,5 +108,10 @@ export function shortcodeQuery(text: string, caret: number): { start: number; qu
   const m = /(?:^|[\s(]):([a-z0-9_+-]{2,40})$/i.exec(text.slice(Math.max(0, caret - 48), caret));
   if (!m) return null;
   const start = caret - m[1].length - 1;
+  if (text[start - 1] === '(') {
+    let token = start - 1;
+    while (token > 0 && !/\s/.test(text[token - 1])) token--;
+    if (/:\/\/|www\./i.test(text.slice(token, start))) return null;
+  }
   return inCode(text, start) ? null : { start, query: m[1].toLowerCase() };
 }

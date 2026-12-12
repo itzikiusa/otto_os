@@ -16,7 +16,7 @@
   import { accessCaution, canonicalPath, defaultStageFolder, folderLabel, stageAccess, threadsInCheckout } from './newThreadDefaults';
   import { buildFolderMenuItems, buildWorkspaceMenuItems } from './newThreadMenus';
   import NewThreadMetaRow from './NewThreadMetaRow.svelte';
-  import { council } from './runtime/councilStore.svelte';
+  import { council } from './runtime/councilStage.svelte';
   import { isRuntimeProvider, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import RuntimeStartComposer from './RuntimeStartComposer.svelte';
   import type { StartLaunch } from './startComposer';
@@ -334,6 +334,7 @@
     const launchWs = targetWs;
     const launchScratch = scratchActive;
     const submittedDraftKey = stageDraftKey;
+    const submittedSeats = req.council ? council.seats : undefined;
     // A picked flow preset takes this send (composer Enter and its own Launch alike).
     // Capture its workspace, preset, and quick overrides BEFORE any await so
     // switching workspaces during worktree/folder checks cannot retarget the flow.
@@ -371,6 +372,9 @@
       started(launchWs, launchScratch, dir);
       return true;
     }
+    // A foreground council may already have unmounted the stage by the
+    // time the request settles. Read its derived draft key while still here.
+    const draftMoved = stageDraftKey !== submittedDraftKey;
     const firstMsg = req.message;
     try {
       const meta: Record<string, unknown> = {
@@ -383,7 +387,7 @@
       const title = placeholderTitle(req.titleSeed, `${harnessLabel(provider)} thread`);
       const opts = { scratch: launchScratch };
       const created = req.council
-        ? (await council.start(launchWs, { prompt: firstMsg, title, cwd: dir || null }, req.background ? 'background' : 'panes'))[0]
+        ? (await council.start(launchWs, { prompt: firstMsg, title, cwd: dir || null }, req.background ? 'background' : 'panes', submittedSeats))[0]
         : req.runtime && isRuntimeProvider(provider, auth.meta)
           ? await runtimeThreads.start(launchWs, {
               provider,
@@ -409,7 +413,7 @@
       started(launchWs, launchScratch, dir);
       if (openInBeside && threads.paneIds.length > 0 && !req.council) threads.openBeside(created.id);
       else if (!req.council) threads.selectThread(created.id);
-      if (stageDraftKey !== submittedDraftKey) saveTransientComposerDraft(submittedDraftKey, '');
+      if (draftMoved && !req.raw) saveTransientComposerDraft(submittedDraftKey, '', text);
       return true;
     } catch (e) {
       toastError('Couldn’t start thread', e);
@@ -565,17 +569,13 @@
   </div>
 </div>
 
-{#if folderPicker && FolderPickerModal.component}
-  <FolderPickerModal.component
-    title="Choose project folder"
-    files={false}
-    start={cleanCwd || homePath || ''}
-    onpick={(picked) => {
-      setCwd(picked);
-      folderPicker = false;
-    }}
-    onclose={() => (folderPicker = false)}
-  />
+{#if folderPicker}
+  <LazyMount lazy={FolderPickerModal} what="the folder picker" quiet onerror={() => (folderPicker = false)}
+    props={{
+      title: 'Choose project folder', start: cleanCwd || homePath || '',
+      onpick: (picked: string) => { setCwd(picked); folderPicker = false; },
+      onclose: () => (folderPicker = false),
+    }} />
 {/if}
 
 <style>

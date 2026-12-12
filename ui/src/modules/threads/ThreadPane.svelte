@@ -1,3 +1,16 @@
+<script module lang="ts">
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+
+  // Share component loads across concurrent panes and quick remounts.
+  // The structured-runtime conversation loads with the first runtime thread.
+  const RuntimeThread = lazyComponent(() => import('./runtime/RuntimeThread.svelte'));
+  // A plain shell thread's terminal (and its wrapper) loads with the first one.
+  const ShellTerminal = lazyComponent(() => import('../../lib/components/LazyTerminal.svelte'));
+  // Thread Flows: the live flow bar (renders nothing for a thread with no flow).
+  const FlowBanner = lazyComponent(() => import('./flows/ThreadFlowBanner.svelte'));
+  const LegacyConversation = lazyComponent(() => import('../agents/conversation/ConversationView.svelte')); // ui-guards: allow — experimental threads embeds shared ConversationView
+</script>
+
 <script lang="ts">
   import { tick } from 'svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -15,12 +28,11 @@
   import { transcript } from '../../lib/stores/transcript.svelte';
   import { SCRATCH_WORKSPACE_ID, ws } from '../../lib/stores/workspace.svelte';
   import { toastError } from '../../lib/toastError';
-  import { buildThreadMenu, relatedThreadsItem } from './threadMenu';
+  import { buildThreadMenu, relatedThreadsItem, reviveLegacyThread } from './threadMenu';
   import { TerminalDrawerView } from './threadLazy.svelte';
   import { harnessLabel, isPlainShellSession, sessionBranch } from './threadsHelpers';
   import { threadRepos } from './threadRepos.svelte';
   import { threads } from './threadsStore.svelte';
-  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { startThreadTerminal } from './runtime/threadTerminalStart';
   import { threadsHostCommands } from './runtime/threadsHost';
@@ -28,14 +40,6 @@
   import { paneSeatLabel } from './runtime/paneSeatLabel';
   import { runtimeViews } from './runtime/runtimeView.svelte';
   import { formatTokens, threadTokenTotal } from './runtime/turnUsage';
-  // The structured-runtime conversation loads with the first runtime thread.
-  const RuntimeThread = lazyComponent(() => import('./runtime/RuntimeThread.svelte'));
-  // A plain shell thread's terminal (and its wrapper) loads with the first one.
-  const ShellTerminal = lazyComponent(() => import('../../lib/components/LazyTerminal.svelte'));
-  // Thread Flows: the live flow bar (renders nothing for a thread with no flow).
-  const FlowBanner = lazyComponent(() => import('./flows/ThreadFlowBanner.svelte'));
-  const LegacyConversation = lazyComponent(() => import('../agents/conversation/ConversationView.svelte')); // ui-guards: allow — experimental threads embeds shared ConversationView
-
   interface Props {
     paneId: string;
     focused: boolean;
@@ -64,7 +68,14 @@
   }: Props = $props();
 
   const runtime = $derived(runtimeThreads.get(paneId));
-  const session = $derived(ws.getSession(paneId) ?? (runtime ? asThreadSession(runtime) : null));
+  const session = $derived(ws.getSession(paneId) ?? (runtime ? asThreadSession(runtime) : ws.archivedSessions.find(s => s.id === paneId) ?? null));
+  const archived = $derived(!runtime && !!session?.archived);
+  let reopening = $state(false);
+  async function reopen(): Promise<void> {
+    if (!session || !archived || reopening) return;
+    reopening = true;
+    try { await reviveLegacyThread(session, false); } finally { reopening = false; }
+  }
   const rawStatus = $derived(ws.statusMap[paneId] ?? session?.status ?? 'idle');
   const needsYou = $derived(ws.needsYou[paneId] === true);
   const paneState = $derived(sessionState(session, rawStatus, needsYou, { stale: events.state !== 'connected' }));
@@ -95,7 +106,7 @@
     lastTurnsForTokens = turns;
     if (sameUsage) return lastTokensText;
     lastTurnUsages = turns.map((t) => t.turn_token_usage);
-    lastTokensText = formatTokens(threadTokenTotal(turns));
+    lastTokensText = formatTokens(threadTokenTotal(turns, runtime?.provider));
     return lastTokensText;
   });
   // A narrow pane (Grid at 1280) keeps its composer: secondary header
@@ -129,7 +140,7 @@
   );
   // The terminal drawer lives in the store so the page's top bar can drive
   // the focused pane (single view has no pane header of its own).
-  const showTerminal = $derived(threads.isTerminalOpen(paneId));
+  const showTerminal = $derived(!archived && threads.isTerminalOpen(paneId));
   // A runtime thread has no terminal of its own: its drawer is a plain shell in
   // the thread's folder (`meta.terminal_of`, out of the thread lists like the
   // dock's shells), started on first open — once; a failure toasts.
@@ -267,7 +278,7 @@
       ? [{ label: zoomed ? 'Restore split' : 'Zoom pane', icon: zoomed ? 'minimize' : 'maximize', action: ontogglezoom }]
       : [];
     const term: MenuItem[] =
-      narrow && !isPlainShellSession(session)
+      !archived && narrow && !isPlainShellSession(session)
         ? [{ label: showTerminal ? 'Hide terminal drawer' : 'Terminal drawer', icon: 'terminal', action: toggleTerminal }]
         : [];
     const prefix = [...zoomItem, ...swapItems, ...term];
@@ -378,7 +389,7 @@
         {/if}
       </div>
       <div class="tp-actions">
-        {#if !isPlainShellSession(session) && !narrow}
+        {#if !archived && !isPlainShellSession(session) && !narrow}
           <button
             type="button"
             class="icon-btn"
@@ -449,6 +460,8 @@
       {#key paneId}
         <LazyMount lazy={RuntimeThread} what="conversation" variant="panel" props={{ sessionId: paneId, focused, hostCommands: threadsHostCommands }} />
       {/key}
+    {:else if archived && isPlainShellSession(session)}
+      <EmptyState variant="panel" icon="terminal" title="Closed terminal" body="Reopen this thread to use the terminal." />
     {:else if isPlainShellSession(session)}
       <div class="tp-shell-wrap otto-force-dark">
         <LazyMount lazy={ShellTerminal} what="the terminal" variant="panel" props={{ sessionId: paneId, forceDark: true, autoFocus: focused, resumeOnOpen: focused }} />
@@ -458,7 +471,8 @@
         bind:this={convRef}
         sessionId={paneId}
         workspaceId={session.workspace_id}
-        resumeOnOpen={focused}
+        readonly={archived}
+        resumeOnOpen={focused && !archived}
         surface="threads"
         ontoggleterminal={toggleTerminal}
         onopeninspector={(tab) => threads.setInspectorTab(tab)}
@@ -470,6 +484,15 @@
       <LazyMount lazy={LegacyConversation} what="conversation" variant="panel" />
     {/if}
   </div>
+
+  {#if archived}
+    <div class="tp-closed" data-testid="archived-thread">
+      <span>Closed · Read only</span>
+      {#if ws.myRole !== 'viewer'}
+        <button type="button" class="btn small" disabled={reopening} onclick={reopen}>{reopening ? 'Reopening…' : 'Reopen thread'}</button>
+      {/if}
+    </div>
+  {/if}
 
   {#if showTerminal && runtime && TerminalDrawerView.component}
     {#if runtimeShell}<TerminalDrawerView.component sessionId={runtimeShell.id} title={runtime.title} onclose={toggleTerminal} threadId={runtime.id} />{/if}
@@ -589,6 +612,11 @@
   .tp-actions :global(.icon-btn.active) {
     background: var(--sel-fill);
     color: var(--text);
+  }
+  .tp-closed {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2);
+    padding: var(--sp-3); border-block-start: 1px solid var(--separator);
+    color: var(--text-dim); font-size: var(--fs-m);
   }
   .tp-body {
     flex: 1;

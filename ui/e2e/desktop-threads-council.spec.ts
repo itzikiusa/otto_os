@@ -177,3 +177,36 @@ test('a council is a group of threads: nested rows, side by side, synthesize and
   expect(prompts.map((p) => p.id).sort()).toEqual(['rt_s1', 'rt_s2', 'rt_s3']);
   expect(prompts.every((p) => p.delivery === 'queue')).toBe(true);
 });
+
+test('ten repeated workers keep four readable panes and every answer reachable', async ({ page }) => {
+  const stale: string[] = [];
+  page.on('console', (msg) => { if (/derived_inert/.test(msg.text())) stale.push(msg.text()); });
+  await waitForMock(page);
+  await page.evaluate(() => { location.hash = '#/threads'; });
+  const stage = page.getByTestId('new-thread-stage');
+  await stage.getByTestId('new-thread-ask-several').click();
+  const repeat = stage.getByTestId('new-thread-council-repeat');
+  for (let i = 1; i < 10; i++) await repeat.click();
+  await expect(repeat).toHaveCount(0);
+  await expect(stage.getByTestId('new-thread-council-seats')).toContainText('10 of 10 agents');
+  await stage.getByTestId('new-thread-input').fill('Compare approaches');
+  const send = stage.getByTestId('new-thread-send-btn');
+  await expect(send).toHaveText(/Ask 10/);
+  await send.click();
+  const canvas = page.getByTestId('threads-canvas');
+  const panes = canvas.locator('[data-testid^="thread-pane-"]');
+  const chips = page.getByTestId('threads-pane-strip').locator('[data-testid^="pane-chip-"]');
+  await expect(panes).toHaveCount(4);
+  await expect(chips).toHaveCount(10);
+  // Every chip is reachable with the keyboard, including the offscreen ones.
+  await chips.first().focus();
+  for (let i = 1; i < 10; i++) await page.keyboard.press('Tab');
+  await expect(chips.last()).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(chips.last()).toHaveAttribute('aria-pressed', 'true');
+  await expect(panes).toHaveCount(4);
+  await expect(canvas).toContainText('(seat 10)');
+  await page.getByTestId('pane-strip-council-menu').click();
+  await expect(page.getByRole('menuitem', { name: /Compare answers with/ }).first()).toBeEnabled();
+  expect(stale).toEqual([]);
+});

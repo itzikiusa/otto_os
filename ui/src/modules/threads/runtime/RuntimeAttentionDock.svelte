@@ -27,6 +27,7 @@
 
   interface Props {
     sessionId: string;
+    cwd?: string | null;
     requests: RuntimeRequest[];
     approvals: ReadonlyMap<string, PendingApproval>;
     secret: SecretRequest | null;
@@ -41,7 +42,7 @@
      *  also uses it for the follow pill, the placeholder and Stop's weight). */
     items: AttentionItem[];
   }
-  let { sessionId, requests, approvals, secret, agent, onrespond, onanswered, onjump, items: list }: Props = $props();
+  let { sessionId, cwd, requests, approvals, secret, agent, onrespond, onanswered, onjump, items: list }: Props = $props();
   let picked = $state<string | null>(null);
   const idx = $derived(currentIndex(list, picked));
   const cur = $derived(idx >= 0 ? list[idx] : null);
@@ -189,6 +190,9 @@
       <Icon name={cur.kind === 'approval' ? 'shield' : cur.kind === 'secret' ? 'lock' : 'comment'} size={13} />
       <span class="ad-title ellipsis" dir="auto">
         <strong>{headline}</strong>{#if question}{@const q = question.question_title ?? question.questions?.[0]?.header}{#if q}<span class="ad-what"> · {q}</span>{/if}{/if}
+        {#if cwd && approval?.kind === 'command'}
+          <span class="ad-folder ellipsis" data-testid="approval-folder" title="Thread folder · {cwd}" dir="rtl"><bdi dir="ltr">{cwd}</bdi></span>
+        {/if}
       </span>
       {#if cur.at}<time class="ad-when" datetime={cur.at}>{rel(cur.at)}</time>{/if}
       {#if list.length > 1}
@@ -263,6 +267,15 @@
   }
   .ad-what {
     color: var(--text-dim);
+  }
+  /* Preserve the end of a long path, isolating its text from the truncation
+     direction so separators and numbers still read in filesystem order. */
+  .ad-folder {
+    display: block;
+    text-align: end;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-weight: 400;
   }
   .ad-when,
   .ad-count {

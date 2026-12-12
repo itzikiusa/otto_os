@@ -8,6 +8,7 @@
   (EmbeddedRuntimeDraft); `onhandle` gives the host one send for its own asks.
 -->
 <script lang="ts">
+  import { backgroundTasks } from './backgroundTasks';
   import { onMount, untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
@@ -82,7 +83,7 @@
     const e = current.effort ? formatEffortShort(current.effort) : '';
     return [m, e].filter(Boolean).join(' · ');
   });
-  const headerTokens = $derived(shown ? formatTokens(threadTokenTotal(runtimeViews.projections[shown]?.turns ?? [])) : '');
+  const headerTokens = $derived(shown ? formatTokens(threadTokenTotal(runtimeViews.projections[shown]?.turns ?? [], current?.provider)) : '');
   const isSubagent = $derived(!!childOf(current));
   function switchTo(id: string): void {
     if (onselectthread) onselectthread(id);
@@ -164,7 +165,7 @@
     const p = runtimeViews.projections[sessionId] ?? null;
     return embedStatus({
       status: row?.status,
-      backgroundTasks: p?.session?.background_tasks?.length ?? row?.background_tasks?.length ?? 0,
+      backgroundTasks: backgroundTasks(p, row).length,
       turnRunning: p ? isRunning(p) : false,
       pendingRequests: p ? p.requests.filter((r) => r.status === 'pending').length : 0,
     });

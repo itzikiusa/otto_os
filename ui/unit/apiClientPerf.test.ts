@@ -125,6 +125,18 @@ test('noDedupe bypasses coalescing and POST requests never coalesce', async () =
   await Promise.all([g1, g2, m1, m2]);
 });
 
+test('port 5173 targets a local development daemon only on a loopback dev page', () => {
+  for (const origin of ['https://studio.example:5173', 'https://192.168.1.2:5173', 'http://remote.local:5173']) {
+    const client = loadClient(async () => new Response('{}'), { location: new URL(origin) });
+    assert.equal(client.baseUrl(), origin);
+    assert.equal(client.wsUrl('/ws'), origin.replace(/^http/, 'ws') + '/ws');
+  }
+  for (const origin of ['http://localhost:5173', 'http://127.0.0.1:5173', 'http://[::1]:5173']) {
+    const client = loadClient(async () => new Response('{}'), { location: new URL(origin) });
+    assert.equal(client.baseUrl(), 'http://127.0.0.1:7700');
+  }
+});
+
 test('baseUrl and getToken are memoized and invalidated by setters and cross-tab storage events', () => {
   const store = new Map<string, string>([
     ['otto_base', 'http://127.0.0.1:7700'],

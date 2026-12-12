@@ -100,11 +100,9 @@ fn validate(draft: &RuntimeDraftContent) -> otto_core::Result<()> {
     if let Some(m) = draft.model.as_deref() {
         validate_model_name(m)?;
     }
-    if draft
-        .effort
-        .as_ref()
-        .is_some_and(|v| !otto_core::agent_runtime::EFFORT_RANK.contains(&v.as_str()))
-    {
+    if draft.effort.as_ref().is_some_and(|v| {
+        !v.is_empty() && !otto_core::agent_runtime::EFFORT_RANK.contains(&v.as_str())
+    }) {
         return Err(Error::Invalid("Invalid model or effort selection.".into()));
     }
     for item in &draft.context {
@@ -155,7 +153,7 @@ mod tests {
 
     #[test]
     fn drafts_accept_every_effort_a_driver_offers() {
-        for effort in ["none", "minimal", "low", "ultra"] {
+        for effort in ["", "none", "minimal", "low", "ultra", "persistent"] {
             let draft = RuntimeDraftContent {
                 effort: Some(effort.into()),
                 ..Default::default()

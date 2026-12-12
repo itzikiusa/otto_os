@@ -3,11 +3,11 @@
   // long and what was done — "Worked for 2m 14s · ran 2 commands and edited
   // 3 files" — and opens to every call (T3 Code's collapsed work log). A stretch that is still running, or holds a failure or an approval
   // waiting on you, is never folded: it renders as is (workLog.ts shouldFold).
-  import { getContext, tick, type Snippet } from 'svelte';
+  import { getContext, tick, untrack, type Snippet } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { foldScrollCompensation } from './follow';
   import type { WorkEntry } from './timeline';
-  import { foldLine } from './workLog';
+  import { foldLine, ROW_CHOICES } from './workLog';
 
   interface FoldAllCtx {
     readonly seq: number;
@@ -29,9 +29,11 @@
   let { id, entries, fold, tokens = '', keepOpen = false, children }: Props = $props();
 
   let anchorEl = $state<HTMLDivElement | null>(null);
-  let userOpen = $state(false);
+  const choices = getContext<Map<string, boolean> | undefined>(ROW_CHOICES);
+  const foldKey = $derived('fold:' + id);
+  let userOpen = $state(untrack(() => choices?.get(foldKey) ?? false));
   $effect.pre(() => {
-    if (keepOpen) userOpen = true;
+    if (keepOpen && !untrack(() => choices?.has(foldKey))) userOpen = true;
   });
   let prevFold: boolean | null = null;
 
@@ -86,7 +88,7 @@
 
 <div class="rf-wrap" class:folded={fold} bind:this={anchorEl}>
   {#if fold}
-    <details class="rf" bind:open={userOpen} data-testid="runtime-fold-{id}">
+    <details class="rf" bind:open={userOpen} ontoggle={(e) => choices?.set(foldKey, e.currentTarget.open)} data-testid="runtime-fold-{id}">
       <summary onclick={onSummaryClick} title="Click to toggle · ⌥-click to expand or collapse all work in this thread">
         <span class="ellipsis">{foldLine(entries)}{tokens ? ` · ${tokens}` : ''}</span>
         <Icon name="chevronRight" size={12} />

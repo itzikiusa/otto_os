@@ -2,6 +2,7 @@
   import { onMount, untrack } from 'svelte';
   // Boot flow: GET /meta → onboarding wizard | login | main shell.
   import Toasts from './lib/components/Toasts.svelte';
+  import { toasts } from './lib/toast.svelte';
   import Announcer from './lib/components/Announcer.svelte';
   import { announce, announceShown } from './lib/announce.svelte';
   // The tray / bar pages are their own chunks (below); the stores they share
@@ -14,7 +15,7 @@
   import './lib/components/Icon.svelte';
   import './lib/components/StatusDot.svelte';
   import './lib/components/Badge.svelte';
-  import { getToken } from './lib/api/client';
+  import { daemonOrigin, getToken } from './lib/api/client';
   import { auth } from './lib/stores/auth.svelte';
   import { appLive } from './lib/live';
   import { router } from './lib/router.svelte';
@@ -33,6 +34,14 @@
   let shellChunk: Promise<typeof import('./shell/App.svelte')> | null = null;
   let onboardingChunk: Promise<typeof import('./modules/settings/Onboarding.svelte')> | null = null;
   let loginChunk: Promise<typeof import('./modules/settings/Login.svelte')> | null = null;
+  let Remote = $state.raw<typeof import('./modules/settings/RemoteComputers.svelte').default | null>(null);
+  async function openRemote(): Promise<void> {
+    try {
+      Remote = (await import('./modules/settings/RemoteComputers.svelte')).default;
+    } catch {
+      toasts.error('Couldn’t load remote computers', 'Check your connection and try again.');
+    }
+  }
   let roomChunk: Promise<typeof import('./modules/rooms/RoomGuest.svelte')> | null = null;
   let hostRoomChunk: Promise<typeof import('./modules/rooms/RoomHost.svelte')> | null = null;
   let shareChunk: Promise<[
@@ -306,8 +315,11 @@
 {:else if auth.phase === 'offline'}
   <div class="boot">
     <div class="boot-mark">Otto</div>
-    {#if offlineLong}
-      <div class="boot-sub">Otto can’t reach the daemon on 127.0.0.1:7700.</div>
+    {#if !isTauri}
+      <div class="boot-sub">Can’t reach Otto at <bdi dir="ltr">{daemonOrigin()}</bdi>.</div>
+      <div class="boot-hint">Check the connection to that computer. Otto keeps trying in the background.</div>
+    {:else if offlineLong}
+      <div class="boot-sub">Otto can’t reach the daemon at <bdi dir="ltr">{daemonOrigin()}</bdi>.</div>
       <div class="boot-hint">
         Check the daemon log at <span class="mono">~/Library/Logs/Otto/ottod.log.YYYY-MM-DD</span>, then retry. Otto keeps trying in the background.
       </div>
@@ -324,6 +336,7 @@
     {/if}
     <div class="boot-actions">
       <button class="btn primary" onclick={retryNow} disabled={retrying}>{retrying ? 'Retrying…' : 'Retry now'}</button>
+      <button class="btn" onclick={openRemote}>Connect to another Otto…</button>
       {#if isTauri}
         <button class="btn" onclick={() => void runDaemonAction('restart')} disabled={daemonAction !== null}>
           {daemonAction === 'restart' ? 'Restarting…' : 'Restart daemon'}
@@ -339,7 +352,7 @@
 {:else if auth.phase === 'onboarding'}
   {#await onboarding()}{@render chunkWait()}{:then m}<m.default />{:catch}{@render chunkError()}{/await}
 {:else if auth.phase === 'login'}
-  {#await login()}{@render chunkWait()}{:then m}<m.default />{:catch}{@render chunkError()}{/await}
+  {#await login()}{@render chunkWait()}{:then m}<m.default onremote={openRemote} />{:catch}{@render chunkError()}{/await}
 {:else if router.module === 'room-host'}
   <!-- Local authenticated host windows own their room lifecycle independently
        of the workspace shell. Remote guests still use the unprivileged route. -->
@@ -362,6 +375,10 @@
   </div>
 {/snippet}
 
+{#if Remote}
+  <Remote onclose={() => (Remote = null)} />
+{/if}
+
 <Toasts />
 <Announcer />
 
@@ -379,14 +396,15 @@
     font-size: var(--fs-hero);
     font-weight: 600;
     letter-spacing: -0.01em;
-    background: linear-gradient(120deg, var(--accent), color-mix(in srgb, var(--accent) 50%, var(--text)));
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
+    color: var(--text);
   }
   .boot-sub {
     font-size: var(--fs-m);
     color: var(--text-dim);
+    max-inline-size: 100%;
+    padding-inline: 16px;
+    text-align: center;
+    overflow-wrap: anywhere;
   }
   .boot-hint {
     max-width: 420px;

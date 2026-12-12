@@ -3,6 +3,8 @@
 // and Direct JSON-RPC WS Fallback.
 
 import { EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view';
+import { linter } from '@codemirror/lint';
+import { marimoExtensions, type MarimoMod } from './cm-ide-marimo.ts';
 import type { Extension } from '@codemirror/state';
 import type { IdeDiagnostic } from '../api/types';
 import { pathToFileUri } from '../fileUri.ts';
@@ -105,7 +107,6 @@ export {
 
 // ── Pooled LanguageServerClient Registry (Refcounted + <=3 LRU Cap) ──────────
 
-type MarimoMod = typeof import('@marimo-team/codemirror-languageserver');
 
 interface PooledClientEntry {
   key: string;
@@ -695,6 +696,15 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
 }
 
 export async function buildPooledLspExtensions(opts: AttachPooledLspOptions): Promise<Extension[]> {
+  return buildLoadedPooledLspExtensions(opts, await loadMarimo());
+}
+
+/** Use an already-loaded module on mount, without starting a cold import. */
+export function initialPooledLspExtensions(opts: AttachPooledLspOptions): Extension[] | null {
+  return marimoCache && buildLoadedPooledLspExtensions(opts, marimoCache);
+}
+
+function buildLoadedPooledLspExtensions(opts: AttachPooledLspOptions, mod: MarimoMod): Extension[] {
   if (!shouldAttachIdeLsp(opts.filePath, opts.languageId, opts.rootPath)) return [];
   const serverLang = normalizeIdeLspLanguage(opts.languageId) ?? opts.languageId;
   const resolvedRoot = resolveIdeLspModuleRoot(opts.rootPath, opts.filePath, opts.projectFolders);
@@ -708,7 +718,6 @@ export async function buildPooledLspExtensions(opts: AttachPooledLspOptions): Pr
   const absFile = toAbsoluteIdeFilePath(resolvedRoot, opts.filePath);
   if (!absFile || isSecretIdePath(absFile)) return [];
 
-  const mod = await loadMarimo();
   const pooled = acquirePooledClient(mod, opts, resolvedRoot);
   const documentUri = opts.filePath.includes('://') ? opts.filePath : pathToFileUri(absFile);
 
@@ -759,26 +768,7 @@ export async function buildPooledLspExtensions(opts: AttachPooledLspOptions): Pr
     }
   });
 
-  const exts = mod.languageServerWithClient({
-    client: pooled.client,
-    documentUri,
-    languageId: lspDocumentLanguageIdFor(opts.languageId, opts.filePath),
-    hoverEnabled: false,
-    completionEnabled: false,
-    signatureHelpEnabled: true,
-    signatureActivateOnTyping: true,
-    useSnippetOnCompletion: true,
-    clientSideFiltering: true,
-    renameEnabled: false,
-    keyboardShortcuts: {
-      goToDefinition: 'F13',
-      rename: 'F13',
-      codeActions: 'F13',
-      signatureHelp: 'Mod-Shift-Space',
-    },
-    onGoToDefinition: (res) => opts.onLocationJump(res.uri, res.range.start.line + 1, res.range.start.character + 1),
-    onShowLocation: (res) => opts.onLocationJump(res.uri, res.range.start.line + 1, res.range.start.character + 1),
-  });
+  const exts = marimoExtensions(mod, pooled.client, documentUri, lspDocumentLanguageIdFor(opts.languageId, opts.filePath), opts.onLocationJump);
 
   // Split views of one file all see every edit (the store mirrors it): only the URI's first
   // view sends `didChange`; the others render diagnostics and keep their version in step.
@@ -935,7 +925,9 @@ export async function buildPooledLspExtensions(opts: AttachPooledLspOptions): Pr
     onProgressIdle,
   });
 
-  return [lspTooltipTheme, lifecycleCleanup, ...exts, syncGate, completionExt, semanticExt, inlayExt];
+  // Install the diagnostics field alongside the client. Otherwise the first
+  // publishDiagnostics (even an empty list) appends it and rebuilds the view.
+  return [linter(null), lspTooltipTheme, lifecycleCleanup, ...exts, syncGate, completionExt, semanticExt, inlayExt];
 }
 
 export interface PooledLspHoverResult {

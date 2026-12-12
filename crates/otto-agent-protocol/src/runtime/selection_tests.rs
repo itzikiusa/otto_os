@@ -21,6 +21,7 @@ struct Rec {
 }
 
 struct ScriptDriver {
+    provider: RuntimeProvider,
     rec: Arc<StdMutex<Rec>>,
     live_model: bool,
     /// Never answers its handshake.
@@ -41,7 +42,7 @@ done
 
 impl StructuredDriver for ScriptDriver {
     fn provider(&self) -> RuntimeProvider {
-        RuntimeProvider::Claude
+        self.provider
     }
 
     fn launch(&self, ctx: &LaunchContext) -> LaunchSpec {
@@ -121,6 +122,21 @@ struct Host {
 
 #[async_trait::async_trait]
 impl RuntimeHost for Host {
+    async fn codex_takes_effort(
+        &self,
+        owner: &Id,
+        account: Option<&str>,
+        model: &str,
+        effort: &str,
+    ) -> Result<bool> {
+        Ok(owner == "u1"
+            && account == Some("work")
+            && matches!(
+                (model, effort),
+                ("astra", "persistent" | "ultra" | "max") | ("sol", "max")
+            ))
+    }
+
     async fn workspace(&self, id: &Id) -> Result<Workspace> {
         Ok(Workspace {
             id: id.clone(),
@@ -186,8 +202,9 @@ async fn fixture(live_model: bool, silent: bool, config: RuntimeConfig) -> (Fixt
     let root = dir.path().to_str().unwrap().to_string();
     let rec = Arc::new(StdMutex::new(Rec::default()));
     let r = Arc::clone(&rec);
-    let drivers: Arc<dyn DriverFactory> = Arc::new(move |_| -> Option<Box<dyn StructuredDriver>> {
+    let drivers: Arc<dyn DriverFactory> = Arc::new(move |p| -> Option<Box<dyn StructuredDriver>> {
         Some(Box::new(ScriptDriver {
+            provider: p,
             rec: Arc::clone(&r),
             live_model,
             silent,
@@ -572,6 +589,7 @@ async fn silent_codex() -> (Fixture, Id) {
     // Codex never answers its handshake.
     let drivers: Arc<dyn DriverFactory> = Arc::new(move |p| -> Option<Box<dyn StructuredDriver>> {
         Some(Box::new(ScriptDriver {
+            provider: p,
             rec: Arc::clone(&r),
             live_model: false,
             silent: p == RuntimeProvider::Codex,
@@ -726,6 +744,46 @@ fn seed_commands(f: &Fixture, id: &Id) {
     }];
 }
 
+#[tokio::test]
+async fn switch_clears_the_old_login_and_effort_in_memory_and_on_disk() {
+    let (f, id) = fixture(false, false, RuntimeConfig::default()).await;
+    let s = f.rt.get(&id).await.unwrap();
+    let named =
+        f.rt.create(
+            &s.created_by,
+            &s.workspace_id,
+            CreateRuntimeSessionReq {
+                provider: Some(RuntimeProvider::Claude),
+                cwd: Some(s.cwd),
+                meta: Some(serde_json::json!({"account_id": "work", "thread_pinned": true})),
+                ..CreateRuntimeSessionReq::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    f.rt.set_effort(&named, Some("high")).await.unwrap();
+    f.send(
+        &named,
+        RuntimePromptReq {
+            provider: Some("codex".into()),
+            ..RuntimePromptReq::of("go")
+        },
+    )
+    .await;
+    f.rt.flush(&named).await;
+    for row in [
+        f.rt.get(&named).await.unwrap(),
+        f.rt.repo().get(&named).await.unwrap().session,
+    ] {
+        assert_eq!(row.provider, RuntimeProvider::Codex);
+        assert!(row.effort.is_none());
+        let meta = row.meta.unwrap();
+        assert_eq!(meta["thread_pinned"], true);
+        assert!(meta.get("account_id").is_none());
+    }
+}
+
 /// Review 10: after a switch the old agent's slash commands are gone, even
 /// when the new agent lists none of its own.
 #[tokio::test]
@@ -749,6 +807,7 @@ async fn a_switch_drops_the_old_agents_commands() {
 #[tokio::test]
 async fn a_failed_switch_keeps_meta_patched_meanwhile() {
     let (f, id) = silent_codex().await;
+    f.live(&id).lock().session.meta = Some(serde_json::json!({"account_id":"work"}));
     f.send(&id, RuntimePromptReq::of("hi")).await;
     let rt = f.rt.clone();
     let sid = id.clone();
@@ -769,6 +828,7 @@ async fn a_failed_switch_keeps_meta_patched_meanwhile() {
     let s = f.rt.get(&id).await.unwrap();
     assert_eq!(s.provider, RuntimeProvider::Claude);
     let meta = s.meta.unwrap_or_default();
+    assert_eq!(meta["account_id"], "work");
     assert_eq!(
         meta.get("thread_pinned"),
         Some(&serde_json::json!(true)),
@@ -802,4 +862,78 @@ async fn otto_preamble_never_becomes_the_title() {
     f.send(&id, RuntimePromptReq::of("TITLE Login bug fix"))
         .await;
     assert_eq!(f.rt.get(&id).await.unwrap().title, "Login bug fix");
+}
+
+#[tokio::test]
+async fn codex_effort_survives_queue_and_resume_and_clears_at_default() {
+    let (f, _) = fixture(true, false, RuntimeConfig::default()).await;
+    let id =
+        f.rt.create(
+            &"u1".into(),
+            &"w1".into(),
+            CreateRuntimeSessionReq {
+                provider: Some(RuntimeProvider::Codex),
+                model: Some("astra".into()),
+                meta: Some(serde_json::json!({"account_id": "work"})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let prompt = |text, model: &str, level: &str| RuntimePromptReq {
+        effort: Some(level.into()),
+        delivery: Some(PromptDelivery::Queue),
+        ..with_model(text, model)
+    };
+    f.rt.prompt_with(&id, &prompt("SLOW", "astra", "persistent"))
+        .await
+        .unwrap();
+    let queued =
+        f.rt.prompt_with(&id, &prompt("second", "sol", "max"))
+            .await
+            .unwrap();
+    assert!(queued.queued_id.is_some());
+    f.until(&id, "Sol to finish", |st| {
+        st.turn.is_none() && st.proj.queue.is_empty()
+    })
+    .await;
+    assert_eq!(f.rt.get(&id).await.unwrap().effort.as_deref(), Some("max"));
+    f.send(&id, prompt("third", "astra", "ultra")).await;
+    f.rt.prompt(&id, "EXIT").await.unwrap();
+    f.until(&id, "agent exit", |st| {
+        st.turn.is_none() && st.proc.is_none()
+    })
+    .await;
+    f.send(&id, RuntimePromptReq::of("resumed")).await;
+    f.send(&id, prompt("profile", "", "")).await;
+    f.send(&id, with_model("default effort", "sol")).await;
+    assert!(f
+        .rt
+        .prompt_with(&id, &prompt("invalid", "sol", "persistent"))
+        .await
+        .is_err());
+    f.send(&id, prompt("again", "astra", "persistent")).await;
+    f.send(&id, with_model("incompatible inherited", "sol"))
+        .await;
+    f.rt.flush(&id).await;
+    assert_eq!(f.rt.repo().get(&id).await.unwrap().session.effort, None);
+    let rec = f.rec.lock().unwrap();
+    assert_eq!(
+        rec.prompts
+            .iter()
+            .map(|r| (r.text.as_str(), r.model.as_deref(), r.effort.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            ("SLOW", Some("astra"), Some("persistent")),
+            ("second", Some("sol"), Some("max")),
+            ("third", Some("astra"), Some("ultra")),
+            ("EXIT", None, Some("ultra")),
+            ("resumed", None, Some("ultra")),
+            ("profile", None, None),
+            ("default effort", Some("sol"), None),
+            ("again", Some("astra"), Some("persistent")),
+            ("incompatible inherited", Some("sol"), None),
+        ]
+    );
 }

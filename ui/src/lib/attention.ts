@@ -1,12 +1,6 @@
-// The "needs you" flag as a raise/lower flag (the bell beside a session in
-// the sidebar, Home's "Needs you", the dock badge):
-//   • RAISED when the agent just finished a turn, or a prompt / permission
-//     request is waiting on the operator — the daemon's `session_attention`
-//     event (sent whatever the notification settings say; monitor.rs
-//     debounces the turn end) or its `:waiting` notice;
-//   • LOWERED as soon as the operator enters / focuses that session — even if
-//     they do nothing there — or the agent resumes work, exits or is removed;
-//   • it stays lowered until the NEXT turn end or prompt.
+// Unread permission and question notices are acknowledged on focus or
+// resolution. An ordinary turn ending does not raise a notice. A live PTY
+// prompt stays visible until answered independently of these read receipts.
 //
 // Clocks never mix. `raised` / `seen` are THIS client's clock (a raise is
 // stamped when it is received, a lower when it happens), so a skewed remote
@@ -111,5 +105,106 @@ export function parseAttention(raw: string | null): Attention {
     return { raised: nums(v?.raised), seen: nums(v?.seen), notice: nums(v?.notice) };
   } catch {
     return emptyAttention();
+  }
+}
+
+/** Combine the acknowledged/unread notice history with the last sampled
+ *  screen. Reading a notice never answers a dialog still on the screen.
+ *  Only history is persisted. Storage and the reactive UI stay with the caller. */
+export class SessionAttention {
+  private history: Attention;
+  private prompts = new Set<string>();
+  private pendingNoticeAt = new Map<string, number>();
+  readonly restored: Set<string>;
+  flags: Record<string, boolean>;
+
+  private readonly read: () => string | null;
+  private readonly write: (serialized: string) => void;
+  private readonly publish: (flags: Record<string, boolean>) => void;
+
+  constructor(read: () => string | null, write: (serialized: string) => void, publish: (flags: Record<string, boolean>) => void) {
+    this.read = read;
+    this.write = write;
+    this.publish = publish;
+    this.history = parseAttention(read());
+    this.restored = new Set(flaggedIds(this.history));
+    this.flags = Object.fromEntries([...this.restored].map(id => [id, true]));
+  }
+
+  private updateFlags(): void {
+    const flags: Record<string, boolean> = {};
+    for (const id of flaggedIds(this.history)) flags[id] = true;
+    for (const id of this.prompts) flags[id] = true;
+    const ids = Object.keys(flags);
+    if (ids.length === Object.keys(this.flags).length && ids.every(id => this.flags[id])) return;
+    this.flags = flags;
+    this.publish(flags);
+  }
+
+  /** Merge another window's raises and acknowledgements before writing.
+   *  Forgetting a removed session is the only intentional replacement. */
+  private save(next: Attention, replace = false): void {
+    if (next !== this.history) {
+      this.history = replace ? next : mergeAttention(parseAttention(this.read()), next);
+      this.write(serializeAttention(this.history));
+    }
+    this.updateFlags();
+  }
+
+  reload(): void {
+    this.history = mergeAttention(this.history, parseAttention(this.read()));
+    this.updateFlags();
+  }
+
+  resetLive(): void {
+    this.prompts.clear();
+    this.pendingNoticeAt.clear();
+    this.updateFlags();
+  }
+
+  isPrompting(id: string): boolean { return this.prompts.has(id); }
+
+  setPrompt(id: string, waiting: boolean): void {
+    if (waiting === this.prompts.has(id)) return;
+    if (waiting) {
+      this.prompts.add(id);
+      this.updateFlags();
+    } else {
+      this.resolve(id);
+    }
+  }
+
+  mark(id: string, watching: boolean, opts: { noticeAt?: number; restore?: boolean }): void {
+    if (opts.restore && opts.noticeAt !== undefined && !noticeIsNew(this.history, id, opts.noticeAt)) return;
+    if (opts.noticeAt !== undefined) {
+      this.pendingNoticeAt.set(id, Math.max(opts.noticeAt, this.pendingNoticeAt.get(id) ?? -Infinity));
+    }
+    // A live raise after a lower in the same millisecond still wins.
+    const at = Math.max(Date.now(), (this.history.seen[id] ?? -Infinity) + 1);
+    this.save(raise(this.history, id, at, watching, opts.noticeAt));
+  }
+
+  acknowledge(id: string, noticeAt?: number): void {
+    this.restored.delete(id);
+    // A prompt may resolve in another client, without this window ever
+    // focusing it. Record which notice it answered to avoid reviving it.
+    const pending = this.pendingNoticeAt.get(id);
+    if (pending !== undefined) noticeAt = Math.max(pending, noticeAt ?? -Infinity);
+    this.pendingNoticeAt.delete(id);
+    this.save(see(this.history, id, Math.max(Date.now(), this.history.raised[id] ?? -Infinity), noticeAt));
+  }
+
+  /** Most status transitions have no pending requests. Avoid a storage
+   *  read, merge, sort and write per event for those sessions. */
+  resolve(id: string): void {
+    this.prompts.delete(id);
+    if (this.flags[id] || this.pendingNoticeAt.has(id)) this.acknowledge(id);
+  }
+
+  forget(id: string): void {
+    this.restored.delete(id);
+    this.pendingNoticeAt.delete(id);
+    this.prompts.delete(id);
+    this.save(forget(this.history, id), true);
   }
 }

@@ -10,6 +10,7 @@ import {
   formatNum,
   formatRatio,
   graphCriteria,
+  goalWorkPrompt,
   latestCheck,
   metCount,
   newestCheckpoint,
@@ -26,6 +27,15 @@ const criteria: Criterion[] = [
   { id: 'docs', text: 'Docs updated', verify: 'agent', how: 'read docs/' },
   { id: 'ui', text: 'Looks right', verify: 'human', how: 'open the page' },
 ];
+
+test('the goal summary can show the entire pinned assignment, without guessing a goal from arbitrary workflow steps', () => {
+  const prompt = 'Verify the release.\nKeep the artifacts local.';
+  const node = { id: 'goal', name: 'Work toward the goal', x: 0, y: 0, kind: 'loop',
+    params: { steps: [{ kind: 'agent_prompt', params: { prompt } }] } };
+  assert.equal(goalWorkPrompt({ nodes: [node] }), prompt);
+  assert.equal(goalWorkPrompt({ nodes: [{ ...node, id: 'other' }] }), null);
+  assert.equal(goalWorkPrompt({ nodes: [{ ...node, params: {} }] }), null);
+});
 
 function out(met: Record<string, [boolean, string]>): CheckOutput {
   const rows = Object.entries(met).map(([id, [m, evidence]]) => ({ id, text: id, verify: 'agent' as const, met: m, evidence, verified_by: 'agent' }));

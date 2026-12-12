@@ -11,7 +11,7 @@ import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 // both answer `slow <s>` with "Working…" and take a steer meanwhile
 // ("steered: <text>"). Needs OTTO_E2E_BIN on a build with the fakes beside it.
 //   • ONE primary button that says what it will do: Send idle, Stop while the
-//     agent works with nothing typed, Queue (default) / Steer with a draft;
+//     agent works with nothing typed, Steer (default) / Queue with a draft;
 //     ⌘↵ the other one; the choice in the toolbar ⋯ › View (composerSend.ts).
 //   • The / popup lists the agent's own commands (hostCommands.ts).
 //   • ↑ / ↓ recall sent prompts (promptHistory.ts).
@@ -99,7 +99,13 @@ for (const provider of ['codex', 'claude'] as const) {
     await startSlow(thread, 12);
     await expect(stop).toBeVisible();
     await expect(primary).toHaveCount(0);
-    // A draft: the primary names the default delivery, Stop steps back.
+    // New devices steer into the live turn where supported.
+    await composer.fill('default steer');
+    await expect(primary).toHaveAttribute('data-delivery', 'steer');
+    await composer.press('Enter');
+    await expect(thread.getByText('steered: default steer').last()).toBeVisible();
+    // Explicitly switch to Queue. Stop steps back and ⌘↵ still steers.
+    await pickView(page, 'While working, messages queue');
     await composer.fill('queued one');
     await expect(primary).toHaveAttribute('data-delivery', 'queue');
     await expect(primary).toHaveAttribute('aria-label', 'Queue — sends when this turn ends');
@@ -306,6 +312,7 @@ test('gemini (ACP, otto-fake-agent): Queue only — the button and ⌘↵ say it
   const primary = thread.getByTestId('runtime-send');
   const stop = thread.getByTestId('runtime-stop');
   await expect(stop).toBeVisible({ timeout: 20_000 });
+  await pickView(page, 'While working, messages queue');
   await composer.fill('after the hang');
   await expect(primary).toHaveAttribute('data-delivery', 'queue');
   await expect(primary).toHaveAttribute('title', /can’t take a message mid-turn/);
@@ -347,6 +354,20 @@ test('gemini (ACP): gated tool calls never fold or hide; ↑ recalls the prompt'
 
 test('the Threads terminal dock: a selection → “Add to chat” goes to the focused thread’s draft', async ({ page }) => {
   test.setTimeout(120_000);
+  // A thread drawer and the workspace dock share the threads_terminal flag.
+  // The drawer may still be running from the preceding case. Never target it.
+  const terminals = async () => {
+    const response = await ctx.get(`${base}/api/v1/workspaces/${wsId}/sessions`);
+    expect(response.ok()).toBeTruthy();
+    const rows = await response.json() as { id: string; archived?: boolean; meta?: { threads_terminal?: boolean; terminal_of?: string } }[];
+    const live = rows.filter((s) => s.meta?.threads_terminal && !s.archived);
+    return {
+      dock: live.filter((s) => !s.meta?.terminal_of).map((s) => s.id),
+      drawers: live.filter((s) => s.meta?.terminal_of).map((s) => s.id).sort(),
+    };
+  };
+  const before = await terminals();
+  expect(before.dock).toHaveLength(0);
   // The page's bottom terminal dock, open from the start (threadsChrome, per device).
   await page.addInitScript(() => localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ terminalOpen: true })));
   const { thread } = await open(page, 'codex', 'Dock chip');
@@ -379,6 +400,8 @@ test('the Threads terminal dock: a selection → “Add to chat” goes to the f
   await expect(add).toBeVisible();
   await dock.getByRole('button', { name: 'New terminal' }).click();
   await expect(dock.locator('.ttd-tabs button')).toHaveCount(2, { timeout: 15_000 });
+  const both = await terminals();
+  expect(both.dock).toHaveLength(2);
   await expect(add).toHaveCount(0);
   // …nor after switching back to it, or killing the one it was made in.
   await dock.getByRole('button', { name: 'Terminal 1' }).click();
@@ -393,6 +416,12 @@ test('the Threads terminal dock: a selection → “Add to chat” goes to the f
     await page.mouse.up();
     await expect(add).toBeVisible();
     await dock.getByRole('button', { name: leave }).click();
+    if (leave === 'Kill the active terminal') {
+      const confirm = page.getByRole('dialog', { name: 'Kill terminal' });
+      await expect(confirm).toContainText('Terminal 1');
+      await confirm.getByRole('button', { name: 'Kill', exact: true }).click();
+      await expect(dock.locator('.ttd-tabs button')).toHaveCount(1);
+    }
     await expect(add, leave).toHaveCount(0);
     if (leave === 'Terminal 2') await dock.getByRole('button', { name: 'Terminal 1' }).click();
   }
@@ -407,12 +436,13 @@ test('the Threads terminal dock: a selection → “Add to chat” goes to the f
   await page.mouse.move(box2.x + box2.width * 0.6, box2.y + 60, { steps: 8 });
   await page.mouse.up();
   await expect(add).toBeVisible();
-  const rows = (await (await ctx.get(`${base}/api/v1/workspaces/${wsId}/sessions`)).json()) as { id: string; archived?: boolean; meta?: { threads_terminal?: boolean } }[];
-  const left = rows.filter((s) => s.meta?.threads_terminal && !s.archived);
-  expect(left).toHaveLength(1);
-  expect((await ctx.delete(`${base}/api/v1/sessions/${left[0].id}`)).ok()).toBeTruthy();
+  const left = await terminals();
+  expect(left.dock).toHaveLength(1);
+  expect(both.dock).toContain(left.dock[0]);
+  expect((await ctx.delete(`${base}/api/v1/sessions/${left.dock[0]}`)).ok()).toBeTruthy();
   await expect(dock.locator('.ttd-tabs button')).toHaveCount(0, { timeout: 15_000 });
   await expect(add, 'removed elsewhere').toHaveCount(0);
+  expect(await terminals()).toEqual(before);
 });
 
 test('context meter: codex reports its window (fake: 7 of 1000 → 1 %); the details card has the same row', async ({ page }) => {

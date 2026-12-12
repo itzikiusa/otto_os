@@ -841,23 +841,31 @@ impl AgentRuntime {
         let permit = meta
             .as_mut()
             .and_then(otto_sessions::admission::take_permit_key);
+        let linked_limit = if parent_id.is_some() {
+            Some(self.inner.host.max_linked_open().await)
+        } else {
+            None
+        };
         let rec = self
             .inner
             .repo
-            .create(NewRuntimeSession {
-                id: new_id(),
-                workspace_id: ws.id.clone(),
-                provider,
-                title,
-                cwd,
-                model,
-                access_mode: req
-                    .access_mode
-                    .unwrap_or_else(|| self.inner.host.default_access_mode()),
-                created_by: user.clone(),
-                parent_id,
-                meta: meta.filter(|m| m.as_object().is_some_and(|o| !o.is_empty())),
-            })
+            .create_with_linked_limit(
+                NewRuntimeSession {
+                    id: new_id(),
+                    workspace_id: ws.id.clone(),
+                    provider,
+                    title,
+                    cwd,
+                    model,
+                    access_mode: req
+                        .access_mode
+                        .unwrap_or_else(|| self.inner.host.default_access_mode()),
+                    created_by: user.clone(),
+                    parent_id,
+                    meta: meta.filter(|m| m.as_object().is_some_and(|o| !o.is_empty())),
+                },
+                linked_limit,
+            )
             .await?;
         let id = rec.session.id.clone();
         if req.title_auto {
@@ -1247,7 +1255,7 @@ impl AgentRuntime {
         self.cancel_resume(id).await; // new input (a switch, a fresh start) takes over
         otto_telemetry::context::measure_result(
             "threads.prompt",
-            otto_core::heap(|| self.prompt_locked(id, &live, req)),
+            otto_core::heap(|| self.prompt_locked(id, &live, req, None)),
         )
         .await
     }
@@ -1257,14 +1265,12 @@ impl AgentRuntime {
         id: &Id,
         live: &Arc<Live>,
         raw_req: &RuntimePromptReq,
+        queued: Option<(usize, PromptDelivery)>,
     ) -> Result<RuntimePromptResp> {
-        // `""` stays: it clears the thread's pin (`selection::Pick::Clear`).
-        let normalized_req = RuntimePromptReq {
-            model: raw_req.model.as_deref().map(|m| m.trim().to_string()),
-            effort: raw_req.effort.as_deref().map(|e| e.trim().to_string()),
-            ..raw_req.clone()
-        };
-        let req = &normalized_req;
+        let normalized = admission::normalize(raw_req);
+        let req = normalized.as_ref();
+        let delivery = queued.map(|(_, d)| d).or(req.delivery);
+        let requeue = queued.map(|(slot, _)| slot);
         if let Some(m) = req.model.as_deref().filter(|m| !m.is_empty()) {
             crate::http::drafts::validate_model_name(m)?;
         }
@@ -1322,18 +1328,18 @@ impl AgentRuntime {
             }
         }
         let first = check_can_prompt(&live.lock());
-        match (first, req.delivery) {
+        match (first, delivery) {
             (Err(Error::Conflict(m)), Some(d)) if m == TURN_RUNNING => {
                 return self
-                    .deliver_busy_decoded(id, live, req, d, Some(decoded))
+                    .deliver_busy(id, live, req, d, Some(decoded), requeue)
                     .await;
             }
             (r, _) => r?,
         }
         match otto_core::heap(|| self.prompt_now_decoded(id, live, req, Some(decoded))).await {
-            Err(Error::Conflict(m)) if m == TURN_RUNNING && req.delivery.is_some() => {
-                let d = req.delivery.unwrap_or(PromptDelivery::Queue);
-                self.deliver_busy(id, live, req, d).await
+            Err(Error::Conflict(m)) if m == TURN_RUNNING && delivery.is_some() => {
+                let d = delivery.unwrap_or(PromptDelivery::Queue);
+                self.deliver_busy(id, live, req, d, None, requeue).await
             }
             other => other,
         }
@@ -1477,179 +1483,6 @@ impl AgentRuntime {
             queued_id: None,
             steered: false,
         })
-    }
-
-    /// A message for a session whose turn is running: steer it into the
-    /// turn (when the driver can), or queue it — first and stop the turn
-    /// for `interrupt`.
-    async fn deliver_busy(
-        &self,
-        id: &Id,
-        live: &Arc<Live>,
-        req: &RuntimePromptReq,
-        delivery: PromptDelivery,
-    ) -> Result<RuntimePromptResp> {
-        self.deliver_busy_decoded(id, live, req, delivery, None)
-            .await
-    }
-
-    async fn deliver_busy_decoded(
-        &self,
-        id: &Id,
-        live: &Arc<Live>,
-        req: &RuntimePromptReq,
-        delivery: PromptDelivery,
-        predecoded: Option<Vec<DecodedAttachment>>,
-    ) -> Result<RuntimePromptResp> {
-        // Dropping a pin needs a restart: such a message waits its turn.
-        let clears = selection::clear_needs_restart(&live.lock(), req);
-        if delivery == PromptDelivery::Steer && !clears {
-            let attachments = self.store_attachments_from(id, req, predecoded).await?;
-            let for_driver = selection::for_driver(req);
-            let stored = self.with_paths(id, &for_driver, &attachments);
-            let send_error =
-                match steer_turn(&self.inner, id, live, stored.as_ref(), attachments.clone()).await
-                {
-                    Ok(Some(resp)) => return Ok(resp),
-                    fallback => fallback.err(),
-                };
-            for a in &attachments {
-                let _ = tokio::fs::remove_file(self.attachments(id).join(&a.id)).await;
-            }
-            if let Some(err) = send_error {
-                return Err(err);
-            }
-        }
-        let front = delivery == PromptDelivery::Interrupt;
-        let (queued_id, sequence) = {
-            let mut st = live.lock();
-            if st.session.status == RuntimeSessionStatus::Closed {
-                return Err(Error::Conflict("the session is closed".into()));
-            }
-            admission::check_queue_room(&st.proj.queue, req)?;
-            let rec = QueuedRecord {
-                id: new_id(),
-                created_at: Utc::now(),
-                req: Arc::new(RuntimePromptReq {
-                    delivery: None,
-                    ..req.clone()
-                }),
-                wake: None,
-                error: None,
-            };
-            let qid = rec.id.clone();
-            if front {
-                st.proj.queue.insert(0, rec);
-            } else {
-                st.proj.queue.push(rec);
-            }
-            (qid, emit_queue(&self.inner, live, &mut st))
-        };
-        if front {
-            self.interrupt(id).await?;
-        }
-        // The turn may have ended meanwhile: nothing would drain it then.
-        self.kick_queue(id);
-        Ok(RuntimePromptResp {
-            turn_id: String::new(),
-            sequence,
-            queued_id: Some(queued_id),
-            steered: false,
-        })
-    }
-
-    /// Drop a queued message and return its original prompt payload (`None`
-    /// when it is not queued any more).
-    pub async fn unqueue_prompt(
-        &self,
-        id: &Id,
-        queued_id: &str,
-    ) -> Result<Option<RuntimePromptReq>> {
-        let live = self.live(id).await?;
-        // Serialized with delivery: a message the drain is sending right now
-        // is not also handed back for Edit (a second send) or "removed".
-        let _prompt = live.prompt_lock.lock().await;
-        let mut st = live.lock();
-        let Some(idx) = st.proj.queue.iter().position(|q| q.id == queued_id) else {
-            return Ok(None);
-        };
-        let rec = st.proj.queue.remove(idx);
-        emit_queue(&self.inner, &live, &mut st);
-        Ok(Some(Arc::unwrap_or_clone(rec.req)))
-    }
-
-    /// Drop a queued message (`false` when it is not queued any more).
-    pub async fn unqueue(&self, id: &Id, queued_id: &str) -> Result<bool> {
-        Ok(self.unqueue_prompt(id, queued_id).await?.is_some())
-    }
-
-    /// Deliver a queued message now: steer it into the running turn, or
-    /// (`interrupt`) stop the turn and send it next. With no turn running
-    /// it simply goes out.
-    pub async fn deliver_queued(
-        &self,
-        id: &Id,
-        queued_id: &str,
-        delivery: PromptDelivery,
-    ) -> Result<RuntimePromptResp> {
-        let live = self.live(id).await?;
-        let _prompt = live.prompt_lock.lock().await;
-        let rec = {
-            let mut st = live.lock();
-            let Some(n) = st.proj.queue.iter().position(|q| q.id == queued_id) else {
-                return Err(Error::NotFound("that message is no longer queued".into()));
-            };
-            if delivery == PromptDelivery::Queue && st.proj.queue[n].error.is_some() {
-                // Retry a failed one in its place in line.
-                st.proj.queue[n].error = None;
-                let sequence = emit_queue(&self.inner, &live, &mut st);
-                drop(st);
-                self.kick_queue(id);
-                return Ok(RuntimePromptResp {
-                    turn_id: String::new(),
-                    sequence,
-                    queued_id: Some(queued_id.to_string()),
-                    steered: false,
-                });
-            }
-            if delivery == PromptDelivery::Queue {
-                return Ok(RuntimePromptResp {
-                    turn_id: String::new(),
-                    sequence: st.session.last_sequence,
-                    queued_id: Some(queued_id.to_string()),
-                    steered: false,
-                });
-            }
-            let rec = st.proj.queue.remove(n);
-            emit_queue(&self.inner, &live, &mut st);
-            rec
-        };
-        let req = RuntimePromptReq {
-            delivery: Some(delivery),
-            ..(*rec.req).clone()
-        };
-        let res = self.prompt_locked(id, &live, &req).await;
-        if let Err(e) = &res {
-            // Back where it was, so nothing is lost.
-            let mut st = live.lock();
-            if !st.proj.queue.iter().any(|q| q.id == rec.id) {
-                st.proj.queue.insert(
-                    0,
-                    QueuedRecord {
-                        error: Some(e.to_string()),
-                        ..rec
-                    },
-                );
-                emit_queue(&self.inner, &live, &mut st);
-            }
-        }
-        res
-    }
-
-    /// Send the next queued message once no turn runs (spawned off the
-    /// sync paths that end a turn).
-    fn kick_queue(&self, id: &Id) {
-        kick_queue(&self.inner, id);
     }
 
     /// Image `n` a tool of item `item_id` left on disk (Codex `imageView` /
@@ -3346,13 +3179,16 @@ fn apply_step_with_activity(
                 if let Some(p) = st.proc.as_ref() {
                     st.session.capabilities = p.driver.capabilities();
                 }
+                // A failed resume can fall back to a brand new native thread.
+                let previous = st
+                    .proj
+                    .thread
+                    .as_ref()
+                    .filter(|t| t.native_thread_id == st.session.native_thread_id);
                 let provider_thread = ProviderThread {
                     native_thread_id: st.session.native_thread_id.clone(),
-                    context_usage: st
-                        .proj
-                        .thread
-                        .as_ref()
-                        .and_then(|t| t.context_usage.clone()),
+                    goal: previous.and_then(|t| t.goal.clone()),
+                    context_usage: previous.and_then(|t| t.context_usage.clone()),
                     updated_at: Utc::now(),
                 };
                 emit(
@@ -3551,7 +3387,13 @@ fn apply_step_with_activity(
                     .and_then(|t| st.proj.turns.get(&t.id))
                     .cloned();
                 if let Some(mut turn) = turn.filter(|_| cost.is_finite() && cost >= 0.0) {
-                    let mut usage = turn.turn_token_usage.take().unwrap_or_default();
+                    let mut usage =
+                        turn.turn_token_usage
+                            .take()
+                            .unwrap_or_else(|| TurnTokenUsage {
+                                unreported: TurnTokenUsage::missing_counts(None, None),
+                                ..Default::default()
+                            });
                     usage.cost_usd = Some(cost);
                     turn.turn_token_usage = Some(usage);
                     emit(
@@ -3579,6 +3421,21 @@ fn apply_step_with_activity(
             DriverEvent::McpServers { servers, spawn } => {
                 provider_lists::on_mcp(inner, live, st, servers, spawn)
             }
+            DriverEvent::Goal(goal) => {
+                if let Some(thread) = st.proj.thread.as_ref().filter(|t| t.goal != goal) {
+                    let provider_thread = ProviderThread {
+                        goal,
+                        updated_at: Utc::now(),
+                        ..thread.clone()
+                    };
+                    emit(
+                        inner,
+                        live,
+                        st,
+                        RuntimeEventBody::ProviderThreadUpdated { provider_thread },
+                    );
+                }
+            }
             DriverEvent::ContextUsage(usage)
                 if st
                     .proj
@@ -3589,6 +3446,7 @@ fn apply_step_with_activity(
             DriverEvent::ContextUsage(usage) => {
                 let provider_thread = ProviderThread {
                     native_thread_id: st.session.native_thread_id.clone(),
+                    goal: st.proj.thread.as_ref().and_then(|t| t.goal.clone()),
                     context_usage: Some(usage),
                     updated_at: Utc::now(),
                 };

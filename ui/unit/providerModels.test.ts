@@ -160,3 +160,36 @@ describe('providerModels', () => {
     assert.equal(supportsModelSelection('codex', null), true);
   });
 });
+
+describe('per-model Codex reasoning', () => {
+  const astra = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+  const sol = astra.slice(0, -1);
+  const meta = {
+    provider_models: {
+      codex: [
+        { id: 'astra', label: 'Astra', description: '', default_effort: 'medium', supported_efforts: astra },
+        { id: 'sol', label: 'Sol', description: '', default_effort: 'low', supported_efforts: sol },
+        { id: 'plain', label: 'Plain', description: '', default_effort: null, supported_efforts: [] },
+      ],
+    },
+  };
+  it('round trips advertised Persistent through the picker, keyboard and restored session', async () => {
+    const { formatEffortShort, normalizeEffort, pickerEfforts } = await import('../src/lib/providerModels.ts');
+    const { parseInteractiveSlashInput } = await import('../src/lib/slashActions.ts');
+    assert.deepEqual(effortsForModel('codex', 'astra', meta), astra);
+    assert.deepEqual(pickerEfforts('codex', 'astra', meta, ['high', 'xhigh']), ['high', 'xhigh']);
+    assert.deepEqual(pickerEfforts('codex', 'plain', meta, astra), []);
+    assert.equal(normalizeEffort(' Persistent '), 'persistent');
+    assert.equal(formatEffortLabel('persistent'), 'Persistent');
+    assert.equal(formatEffortShort('persistent'), 'Persistent');
+    assert.deepEqual(parseInteractiveSlashInput('/effort persistent'), { kind: 'set-effort', effort: 'persistent' });
+    assert.equal(resolveSessionThreadConfig({ provider: 'codex', meta: { model: 'astra', effort: 'persistent' } }).effort, 'persistent');
+  });
+  it('never assumes the default login runs the first model, or invents levels on a custom ID', () => {
+    assert.deepEqual(effortsForModel('codex', 'sol', meta), sol);
+    assert.deepEqual(effortsForModel('codex', 'plain', meta), []);
+    for (const id of [null, 'custom', 'sol']) {
+      assert.equal(effortsForModel('codex', id, meta).some(e => String(e) === 'persistent'), false);
+    }
+  });
+});

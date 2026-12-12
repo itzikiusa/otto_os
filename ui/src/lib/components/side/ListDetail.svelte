@@ -35,6 +35,7 @@
   //     <ReportView id={selectedId} />
   //   </ListDetail>
   import { getContext, setContext, tick, untrack, type Snippet } from 'svelte';
+  import { canAutoFocus } from '../../dialogFocus';
   import PaneDivider from '../PaneDivider.svelte';
   import { viewport } from '../../stores/viewport.svelte';
   import { pageNav } from './pageNav.svelte';
@@ -109,7 +110,7 @@
     if (isPhoneOpen) {
       void tick().then(() => {
         const active = document.activeElement as HTMLElement | null;
-        if (active && mainEl?.contains(active)) return;
+        if (!canAutoFocus(mainEl) || mainEl?.contains(active)) return;
         const heading = mainEl?.querySelector<HTMLElement>('h1, h2, h3');
         if (heading) {
           if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
@@ -121,7 +122,7 @@
     } else {
       void tick().then(() => {
         const active = document.activeElement as HTMLElement | null;
-        if (active && listEl?.contains(active)) return;
+        if (!canAutoFocus(listEl) || listEl?.contains(active)) return;
         const target =
           (lastListFocus && listEl?.contains(lastListFocus) ? lastListFocus : null) ??
           listEl?.querySelector<HTMLElement>('[aria-selected="true"], [aria-current="true"], button:not([disabled]), [tabindex="0"]') ??

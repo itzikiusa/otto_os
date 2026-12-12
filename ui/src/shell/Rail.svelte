@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isTopNavigation } from '../lib/workspaceLooks';
   import { rowMenu } from '../lib/rowMenu';
   // Collapsed 44px icon rail (⌘1 expands to the Navigator), in the
   // Navigator's language: workspace tile, Back/Forward, Bell, Now button,
@@ -34,6 +35,10 @@
   import UpdateRow from './UpdateRow.svelte';
   import UpdateRestart from './UpdateRestart.svelte';
   import { navUsage } from '../lib/stores/navUsage.svelte';
+
+  const kind = $derived(viewport.isDesktop ? ui.look.rail : 'icons');
+  const horizontal = $derived(viewport.isDesktop && isTopNavigation(ui.look));
+  const labeled = $derived(['labels', 'tabs', 'text', 'index', 'captions'].includes(kind));
 
   const EXPAND_DRAG_PX = 48;
 
@@ -76,10 +81,11 @@
   });
   $effect(() => {
     void router.parts.join('/');
+    void kind;
     const el = listEl;
     if (!el) return;
     void tick().then(() => {
-      el.querySelector<HTMLElement>('.rail-btn.active')?.scrollIntoView({ block: 'nearest' });
+      el.querySelector<HTMLElement>('.rail-btn.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       syncScrollMasks();
     });
   });
@@ -109,6 +115,16 @@
   const activeId = $derived(activeNavId(router.parts));
   const isActive = (id: string): boolean => activeId === id;
   const split = $derived(navUsage.split(sections));
+  // Bound horizontal navigation. Unshown modules stay in the searchable
+  // More menu even on accounts that visited every module in the last month.
+  let stripWidth = $state(0);
+  const strip = $derived.by(() => {
+    if (!horizontal) return null;
+    const modules = split.sections.flatMap((section) => section.modules);
+    const slot = kind === 'strip' ? 38 : kind === 'captions' ? 88 : 116;
+    const count = kind === 'search' ? 0 : Math.max(1, Math.floor((stripWidth - 56) / slot));
+    return { shown: modules.slice(0, count), more: [...modules.slice(count), ...split.more] };
+  });
 
   function openCustomizeSidebar(): void {
     ui.sidebarEditMode = true;
@@ -194,7 +210,8 @@
     data-nav-id={m.id}
     aria-busy={navPending.id === m.id || undefined}
   >
-    <Icon name={m.icon} size={16} />
+    {#if kind !== 'text'}<Icon name={m.icon} size={16} />{/if}
+    {#if labeled}<span class="rail-label ellipsis">{m.label}</span>{/if}
     {#if b?.tone === 'needs'}
       <span class="rail-badge" aria-hidden="true">{b.count}</span>
     {:else if b}
@@ -203,8 +220,8 @@
   </button>
 {/snippet}
 
-<nav class="rail sidebar-material" class:expanding aria-label="Modules" use:listNav={{ rows: '.rail-btn, .ws-switch, .sm-toggle, .bell-btn' }}>
-  {#if viewport.isDesktop}
+<nav class="rail sidebar-material" class:expanding class:horizontal data-rail={kind} aria-label="Modules" use:listNav={{ horizontal, rows: '.rail-btn, .ws-switch, .sm-toggle, .bell-btn' }}>
+  {#if viewport.isDesktop && !horizontal}
     <div
       class="rail-expand-handle"
       role="presentation"
@@ -270,8 +287,18 @@
     class:fade-top={canScrollTop}
     class:fade-bottom={canScrollBottom}
     bind:this={listEl}
+    bind:clientWidth={stripWidth}
     onscroll={syncScrollMasks}
   >
+    {#if strip}
+      {#if kind === 'search'}
+        <button type="button" class="rail-search rail-btn" onclick={() => ui.openPalette('commands')} aria-keyshortcuts="Meta+K">
+          <Icon name="search" size={16} /> Quick jump… <kbd>⌘K</kbd>
+        </button>
+      {/if}
+      {#each strip.shown as m (m.id)}{@render railRow(m)}{/each}
+      <SidebarMore modules={strip.more} row={railRow} active={activeId} rail />
+    {:else}
     {#each split.sections as sec, si (sec.group.id)}
       {#if si > 0}
         <div class="rail-sep" role="separator" aria-label={sec.group.label} data-testid="rail-sep"></div>
@@ -281,6 +308,7 @@
       {/each}
     {/each}
     <SidebarMore modules={split.more} row={railRow} active={activeId} rail />
+    {/if}
   </div>
 
   <div class="rail-bottom">
@@ -486,4 +514,92 @@
     display: grid;
     place-items: center;
   }
+  .rail .rail-label {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    font-size: var(--fs-s);
+    font-weight: 500;
+  }
+  .rail .rail-modules .rail-btn > :global(svg) { color: currentColor; flex-shrink: 0; }
+  .rail .rail-modules .rail-btn.active { box-shadow: none; }
+  .rail.horizontal {
+    flex-direction: row;
+    inline-size: 100%;
+    block-size: auto;
+    min-inline-size: 0;
+    padding: 6px 12px;
+    gap: 4px;
+    border: none;
+    border-block-end: 1px solid var(--separator);
+  }
+  .horizontal .rail-modules, .horizontal .rail-bottom {
+    flex-direction: row;
+    align-items: center;
+    margin: 0;
+    padding: 0;
+    inline-size: auto;
+    border: none;
+  }
+  .horizontal .rail-modules {
+    min-inline-size: 0;
+    justify-content: safe center;
+    overflow-x: auto;
+    padding-block: 2px;
+    mask-image: none;
+  }
+  .horizontal .rail-modules :global(.sm) { flex-shrink: 0; padding: 0; margin: 0; border: none; }
+  .horizontal .rail-now { margin: 0; }
+  .rail:is([data-rail="tabs"], [data-rail="text"], [data-rail="index"]) .rail-modules .rail-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    inline-size: auto;
+    max-inline-size: 114px;
+    padding-inline: 10px;
+  }
+  .rail[data-rail="tabs"] .rail-modules { justify-content: start; padding-inline-start: 12px; }
+  .rail[data-rail="tabs"] .rail-btn.active { background: var(--accent-solid); color: var(--accent-contrast); }
+  .rail[data-rail="text"] .rail-label { font-size: var(--fs-m); }
+  .rail[data-rail="text"] .rail-btn.active .rail-label { text-decoration: underline; text-underline-offset: 4px; }
+  .rail[data-rail="index"] { inline-size: 152px; }
+  .rail[data-rail="index"] .rail-modules .rail-btn { inline-size: calc(100% - 12px); max-inline-size: none; justify-content: start; }
+  .rail:is([data-rail="index"], [data-rail="grid"], [data-rail="labels"]) .rail-bottom {
+    inline-size: 100%;
+    flex-direction: row;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .rail[data-rail="labels"] { inline-size: 88px; }
+  .rail:is([data-rail="labels"], [data-rail="captions"]) .rail-modules .rail-btn {
+    inline-size: 84px;
+    block-size: 46px;
+    gap: 2px;
+    align-content: center;
+    padding-inline: 4px;
+  }
+  .rail:is([data-rail="labels"], [data-rail="captions"]) .rail-label { font-size: var(--fs-xs); }
+  .rail[data-rail="grid"] { inline-size: 92px; }
+  .rail[data-rail="grid"] .rail-modules {
+    display: grid;
+    grid-template-columns: repeat(2, 38px);
+    justify-content: center;
+    align-content: start;
+    gap: 4px;
+  }
+  .rail[data-rail="grid"] .rail-sep { grid-column: span 2; inline-size: 100%; }
+  .rail[data-rail="grid"] .rail-modules .rail-btn {
+    inline-size: 38px;
+    block-size: 38px;
+    border: 1px solid var(--border);
+  }
+  .rail.horizontal .rail-search {
+    display: flex;
+    inline-size: min(70%, 440px);
+    gap: 10px;
+    padding-inline: 12px;
+    background: var(--field-fill);
+    font-size: var(--fs-m);
+  }
+  .rail-search kbd { margin-inline-start: auto; font-size: var(--fs-s); }
 </style>

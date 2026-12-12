@@ -31,6 +31,7 @@
     /** Why the last draft failed — one line, with Retry. */
     draftError: string | null;
     committing: boolean;
+    staging: boolean;
     canCommit: boolean;
     commitHint: string;
     stagedCount: number;
@@ -55,9 +56,10 @@
   }
   let {
     subject = $bindable(), body = $bindable(), amend = $bindable(), signOn = $bindable(),
-    amendSubject, amendPublished, drafting, draftElapsed, draftable, draftedAt, draftPreview, draftError, committing, canCommit,
+    amendSubject, amendPublished, drafting, draftElapsed, draftable, draftedAt, draftPreview, draftError, committing, staging, canCommit,
     commitHint, stagedCount, totalCount, pushTo, signCfg, signError, repoId, commitError = null, ondismisserror, onkey, ondraft, onstopdraft, oncommit, onoptions,
   }: Props = $props();
+  const hintId = $props.id();
   /** An identity saved from ⋯ here, newer than the panel's `signCfg`. */
   let identity = $state<CommitConfig | null>(null);
   const who = $derived(identity ?? signCfg);
@@ -82,8 +84,8 @@
   const verb = $derived(amend ? 'Amend' : 'Commit');
   /** Why "Draft with agent" is off ('' when it can run). */
   const draftOff = $derived(
-    stagedCount === 0
-      ? 'Include a file to draft a message'
+    staging ? commitHint
+      : stagedCount === 0 ? 'Include a file to draft a message'
       : !draftable
         ? 'New files aren’t in the diff yet — stage them to draft a message'
         : committing
@@ -101,7 +103,9 @@
   async function moreMenu(e: MouseEvent): Promise<void> {
     const target = e.currentTarget as HTMLElement;
     await onoptions?.();
+    if (!target.isConnected) return;
     const recent = await recentItems(); // after onoptions: `who` names the author
+    if (!target.isConnected) return;
     ctxMenu.showAt(target, [
       { label: 'Amend the last commit', checked: amend, action: () => (amend = !amend) },
       {
@@ -120,62 +124,61 @@
 </script>
 
 <div class="wp-composer" data-testid="commit-card">
-  <div class="wc-row">
-    <div class="wc-text">
-      <div class="wc-subject">
-        <input dir="auto"
-          class="input subject-input"
-          bind:value={subject}
-          placeholder={amend
-            ? amendSubject
-              ? `Keep “${amendSubject}” — or type a new message`
-              : 'Keep the previous message — or type a new one'
-            : drafting
-              ? 'Drafting the message from the diff…'
-              : 'Commit message'}
-          aria-label="Commit summary"
-          spellcheck="false"
-          onkeydown={onkey}
-        />
-        {#if len > 50}
-          <span class="wc-len" class:over={len > 72} title="Summaries read best under 72 characters">{len}</span>
-        {/if}
-      </div>
-      <p class="wc-sub">
-        {#if drafting}
-          <span class="spinner" style="--spinner-size: 10px" aria-hidden="true"></span>
-          <span data-testid="commit-card-drafting">Agent drafting…{draftElapsed > 0 ? ` · ${draftElapsed}s` : ''}</span>
-          {#if onstopdraft}<button type="button" class="wc-link" onclick={onstopdraft} title="Stop the agent; keep what it wrote so far">Cancel</button>{/if}
-          <span aria-hidden="true">·</span>
-        {:else if draftedAt && (subject.trim() || body.trim())}
-          <span title="Drafted by the agent from the diff — edit it before you commit">Drafted from the diff ·</span>
-        {/if}
-        <span data-testid="commit-card-included">{included}</span>
-        {#if pushTo}<span>· pushes to <span class="mono" dir="ltr">{pushTo}</span></span>{/if}
-        {#if amend}<span class="chip wc-chip">Amend</span>{/if}
-        {#if signOn}<span class="chip wc-chip">Signed</span>{/if}
-        {#if !drafting && !draftError}
-          <!-- The one way to get a drafted message: an agent turn, on request only. -->
-          <button type="button" class="wc-link draft-btn" data-testid="commit-card-draft" aria-disabled={draftOff ? 'true' : undefined}
-            title={draftOff || 'An agent writes a draft message from the included changes — you edit it before committing'}
-            onclick={() => { if (!draftOff) ondraft(); }}><Icon name="sparkle" size={12} /> Draft with agent</button>
-        {/if}
-      </p>
-      {#if draftError && !drafting}
-        <LoadState variant="compact" what="the message" errorTitle="Couldn’t draft the message" error={draftError} empty onretry={ondraft} />
-      {/if}
-      <!-- The description belongs to the message: under it, before the actions. -->
-      <textarea dir="auto"
-        class="input body-input"
-        rows="2"
-        bind:value={body}
-        placeholder="Description (optional) — why this change"
-        aria-label="Commit description (optional)"
+  <div class="wc-text">
+    <div class="wc-subject">
+      <input dir="auto"
+        class="input subject-input"
+        bind:value={subject}
+        placeholder={amend
+          ? amendSubject
+            ? `Keep “${amendSubject}” — or type a new message`
+            : 'Keep the previous message — or type a new one'
+          : drafting
+            ? 'Drafting the message from the diff…'
+            : 'Commit message'}
+        aria-label="Commit summary"
         spellcheck="false"
         onkeydown={onkey}
-      ></textarea>
+      />
+      {#if len > 50}
+        <span class="wc-len" class:over={len > 72} title="Summaries read best under 72 characters">{len}</span>
+      {/if}
     </div>
-    <div class="wc-actions">
+    <textarea dir="auto"
+      class="input body-input"
+      rows="1"
+      bind:value={body}
+      placeholder="Description (optional)"
+      aria-label="Commit description (optional)"
+      spellcheck="false"
+      onkeydown={onkey}
+    ></textarea>
+  </div>
+  <p class="wc-sub">
+    {#if drafting}
+      <span class="spinner" style="--spinner-size: 10px" aria-hidden="true"></span>
+      <span data-testid="commit-card-drafting">Agent drafting…{draftElapsed > 0 ? ` · ${draftElapsed}s` : ''}</span>
+      {#if onstopdraft}<button type="button" class="wc-link" onclick={onstopdraft} title="Stop the agent; keep what it wrote so far">Cancel</button>{/if}
+      <span aria-hidden="true">·</span>
+    {:else if draftedAt && (subject.trim() || body.trim())}
+      <span use:announceShown={{ text: 'Draft ready. Review the message before committing.' }} title="Drafted by the agent from the diff — edit it before you commit">Drafted from the diff ·</span>
+    {/if}
+    <span data-testid="commit-card-included">{included}</span>
+    {#if pushTo}<span class="wc-destination" title="Push to {pushTo}">· Push to <bdi class="mono" dir="ltr">{pushTo}</bdi></span>{/if}
+    {#if amend}<span class="chip wc-chip">Amend</span>{/if}
+    {#if signOn}<span class="chip wc-chip">Signed</span>{/if}
+  </p>
+  {#if draftError && !drafting}
+    <LoadState variant="compact" what="the message" errorTitle="Couldn’t draft the message" error={draftError} empty onretry={ondraft} />
+  {/if}
+  <div class="wc-actions">
+    {#if !drafting && !draftError}
+      <!-- The one way to get a drafted message: an agent turn, on request only. -->
+      <button type="button" class="wc-link draft-btn" data-testid="commit-card-draft" aria-disabled={draftOff ? 'true' : undefined}
+        title={draftOff || 'An agent writes a draft message from the included changes — you edit it before committing'}
+        onclick={() => { if (!draftOff) ondraft(); }}><Icon name="sparkle" size={12} /> Draft with agent</button>
+    {/if}
+    <div class="wc-commit-group">
       <button type="button" class="icon-btn wc-more" aria-haspopup="menu" aria-label="Commit options" title="Amend, sign, recent messages" onclick={(e) => void moreMenu(e)}>
         <Icon name="more" size={16} />
       </button>
@@ -189,7 +192,7 @@
         disabled={!canCommit}
         onclick={() => oncommit(!!pushTo)}
         title={commitHint || (pushTo ? `${verb}, then push to ${pushTo} (⌘↵)` : `${verb} (⌘↵)`)}
-        aria-describedby={commitHint ? 'wp-commit-hint' : undefined}
+        aria-describedby={commitHint ? hintId : undefined}
       >
         <Icon name={pushTo ? 'arrowUp' : 'commit'} size={14} />
         {committing
@@ -222,42 +225,48 @@
       <pre class="wc-fail-out mono" dir="ltr">{commitError}</pre>
     </div>
   {/if}
-  {#if commitHint}<span id="wp-commit-hint" class="wp-commit-hint">{commitHint}</span>{/if}
+  {#if commitHint}<span id={hintId} class="sr-only">{commitHint}</span>{/if}
 </div>
 
 <style>
-  /* The card: pinned above the file list, the message reads as the page's
-     title, the one primary at its end. */
+  /* Files and diff keep the available height. On very short screens and
+     long hook failures the footer scrolls independently. */
   .wp-composer {
-    container: wc / inline-size;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin: 12px;
-    padding: 12px 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-l);
-    background: var(--surface-2);
+    flex: none;
+    max-block-size: 52%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 10px 12px;
+    border-block-start: 1px solid var(--separator);
+    background: var(--surface);
+    font-size: var(--fs-s);
   }
-  .wc-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-  }
+  .wp-composer > * + * { margin-block-start: 8px; }
   .wc-text {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
+    background: var(--surface-2);
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-m);
   }
+  .wc-text:focus-within {
+    border-color: var(--accent-text);
+    box-shadow: 0 0 0 3px var(--accent-soft-strong);
+  }
+  .wc-text :is(.subject-input, .body-input) {
+    display: block;
+    width: 100%;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+  }
+  .wc-text :is(.subject-input, .body-input):focus { background: var(--surface); }
+  .wc-text .body-input { border-block-start: 1px solid var(--separator); }
   .wc-subject {
     position: relative;
   }
   .subject-input {
     width: 100%;
-    height: 34px;
-    font-size: var(--fs-l);
+    height: 32px;
+    font-size: var(--fs-m);
     font-weight: 600;
   }
   .wc-subject:has(.wc-len) .subject-input {
@@ -282,9 +291,13 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 4px 6px;
-    margin: 0;
+    margin-block-end: 0;
     font-size: var(--fs-s);
     color: var(--text-dim);
+  }
+  .wc-destination {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .wc-chip {
     font-size: var(--fs-xs);
@@ -307,22 +320,30 @@
     color: var(--text-dim);
     cursor: default;
   }
-  .wc-actions {
+  .wc-actions,
+  .wc-commit-group {
     display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
   }
+  .wc-commit-group { margin-inline-start: auto; }
   .wc-commit {
     gap: 6px;
   }
   .body-input {
     width: 100%;
-    min-height: 40px;
+    min-height: 32px;
+    max-height: 18dvh;
     resize: vertical;
   }
   .wc-preview {
-    margin: 0;
+    max-height: 6em;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    margin-block-end: 0;
     white-space: pre-wrap;
     font-size: var(--fs-s);
     color: var(--text-dim);
@@ -370,30 +391,7 @@
     white-space: pre;
     font-size: var(--fs-xs);
   }
-  .wp-commit-hint {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  /* A narrow card (the side panel, the graph's detail pane, a phone): the
-     primary takes its own full-width row under the message, ⋯ and "Commit
-     only" the row under it — on one row they overflowed the card and clipped
-     ⋯ to a stray dot. */
-  @container wc (max-width: 520px) {
-    .wc-row {
-      flex-direction: column;
-      align-items: stretch;
-    }
-    .wc-actions {
-      flex-wrap: wrap;
-      justify-content: flex-end;
-    }
-    .wc-commit {
-      flex: 1 1 100%;
-      order: -1;
-      justify-content: center;
-    }
-  }
-
+  .wc-actions .draft-btn { margin-inline-end: auto; }
   @media (max-width: 1024px) {
     .subject-input {
       font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */
@@ -404,6 +402,7 @@
       line-height: 1.45;
     }
     .wc-btn,
+    .wc-link,
     .wc-more {
       min-height: 44px;
     }

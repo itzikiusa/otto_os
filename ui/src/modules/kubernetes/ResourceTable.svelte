@@ -261,6 +261,9 @@
                 {#if c.status}
                   {@const tone = healthTone(r.health, r.status)}
                   <Badge {tone} dot live={tone === 'info'}><span class="st-txt">{v}</span></Badge>
+                {:else if c.key === 'name' && v.length > 6}
+                  <!-- Preserve the generated pod suffix without changing the virtual row height. -->
+                  <span class="name-start">{v.slice(0, -6)}</span><span class="name-suffix">{v.slice(-6)}</span>
                 {:else}
                   {v}
                 {/if}
@@ -359,7 +362,9 @@
     white-space: nowrap;
     min-width: 0;
   }
-  .resource-name { color: var(--text); font-weight: 600; }
+  .resource-name { display: flex; direction: ltr; color: var(--text); font-weight: 600; }
+  .name-start { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; }
+  .name-suffix { flex: none; }
   .selected .resource-name { color: var(--accent-text); }
   .rt-sort {
     display: inline-flex;

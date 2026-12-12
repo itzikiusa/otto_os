@@ -35,6 +35,7 @@ use otto_core::domain::{
 use otto_core::event::Event;
 use otto_core::Id;
 use otto_git::make_provider;
+use otto_sessions::attention::{attention_wanted, is_background};
 use otto_sessions::OutputScanner;
 use otto_state::NewNotice;
 
@@ -563,40 +564,6 @@ pub fn spawn_session_event_listener(ctx: ServerCtx) {
     });
 }
 
-/// Session `meta.source` values that mark BACKGROUND sessions — spawned by a
-/// scheduler / runner, not driven by the user. They idle and end constantly by
-/// design, so "awaiting input"/"ended" notices for them are pure noise (a
-/// scheduled Insights run nagging "Claude is waiting for your input" was the
-/// canonical false alarm). Mirrors the UI's sidebar blacklist.
-const BACKGROUND_SOURCES: &[&str] = &[
-    "channel",
-    "insights",
-    "workflow",
-    "review",
-    "skilleval",
-    "skillreview",
-    "product-analysis",
-    "swarm",
-    "canvas_assist",
-    "mockup_assist",
-    "db_assist",
-    "browser_summarize",
-    // Assistant replies surface as `assistant_turn` events + the needs-you
-    // queue; a "waiting for your input" notice per reply would be noise.
-    "assistant",
-];
-
-/// True when the session was spawned by a background runner (see
-/// [`BACKGROUND_SOURCES`]) — such sessions never produce session notices.
-/// Shared with the activity ingest (Claude's Notification hook), which fires
-/// "Agent needs attention" and must stay quiet for background runs too.
-pub(crate) fn is_background(s: &otto_core::domain::Session) -> bool {
-    s.meta
-        .get("source")
-        .and_then(|v| v.as_str())
-        .is_some_and(|src| BACKGROUND_SOURCES.contains(&src))
-}
-
 /// How long a session must STAY idle before the "awaiting input" notice fires.
 /// The raw status flips to Idle after only ~5s of PTY silence — an agent
 /// mid-thought or inside a quiet tool call trips that constantly, so the idle
@@ -696,13 +663,6 @@ async fn handle_session_transition(
         }
         _ => {}
     }
-}
-
-/// Whether a confirmed turn end / prompt of `s` applies to interactive agent
-/// sessions only — not a plain shell (`shell`) or connection terminal, and not
-/// background sessions (they run unattended).
-pub(crate) fn attention_wanted(s: &otto_core::domain::Session) -> bool {
-    s.kind == otto_core::domain::SessionKind::Agent && s.provider != "shell" && !is_background(s)
 }
 
 /// Broadcast [`Event::SessionAttention`] for `s` — independent of the
@@ -1117,31 +1077,5 @@ mod tests {
         scanner.on_session_end(&flagged);
         assert!(scanner.tails.lock().unwrap().is_empty());
         assert!(scanner.flagged.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn screen_awaits_approval_distinguishes_prompts_from_idle_composer() {
-        let idle_codex = vec![
-            "› and in israel".to_string(),
-            "• Israel's first president was Chaim Weizmann.".to_string(),
-            "› ".to_string(),
-            "  GPT-6.1 Terra medium · ~/claude_ade".to_string(),
-            "  ? for shortcuts              ⚠ 4 warnings · f2 to view".to_string(),
-        ];
-        assert!(!super::screen_awaits_approval(&idle_codex));
-
-        let codex_approval = vec![
-            "Would you like to run the following command?".to_string(),
-            "  $ rm -rf dist".to_string(),
-            "Press enter to confirm or esc to cancel".to_string(),
-        ];
-        assert!(super::screen_awaits_approval(&codex_approval));
-
-        let claude_permission = vec![
-            "Do you want to proceed?".to_string(),
-            " ❯ 1. Yes".to_string(),
-            "   2. No".to_string(),
-        ];
-        assert!(super::screen_awaits_approval(&claude_permission));
     }
 }

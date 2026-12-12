@@ -400,7 +400,7 @@ class NotificationStore {
     for (const [sid, n] of latest) {
       if (n.read || n.severity === 'info' || !n.source_key?.endsWith(':waiting') || n.action?.type !== 'open_session') continue;
       const st = ws.statusMap[sid];
-      if (st === 'working' || st === 'exited') continue;
+      if (st && st !== 'idle') continue;
       // Only a notice newer than the last one the operator answered for this
       // session (persisted, daemon clock) re-raises — no re-raise on reload.
       const at = Date.parse(n.created_at);

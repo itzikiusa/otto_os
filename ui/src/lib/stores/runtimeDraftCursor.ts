@@ -81,9 +81,10 @@ export function clearComposerCursorStates(): void {
   cursorStates.clear();
 }
 
-export function saveTransientComposerDraft(key: string, text: string): void {
+export function saveTransientComposerDraft(key: string, text: string, expected?: string): void {
   const k = normalizeKey(key);
-  if (!k) return;
+  // Late launch completion must not erase a newer draft in a remounted stage.
+  if (!k || (expected !== undefined && (transientDrafts.get(k) ?? '') !== expected)) return;
   if (!text) {
     transientDrafts.delete(k);
     return;

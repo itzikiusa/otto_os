@@ -17,6 +17,9 @@
   import RuntimeWorkRow from './RuntimeWorkRow.svelte';
   import RuntimeSwarmWork from './RuntimeSwarmWork.svelte';
   import { runtimeViews } from './runtimeView.svelte';
+  import { workerDisclosure } from './workerDisclosure.svelte';
+  import { backgroundTasks } from './backgroundTasks';
+  import { runtimeThreads } from './runtimeThreads.svelte';
 
   type SubagentItem = Extract<TurnItem, { type: 'subagent' }>;
   interface Props {
@@ -30,7 +33,8 @@
   }
   let { sessionId = '', item, activity, output = {} }: Props = $props();
 
-  let open = $state(false);
+  const disclosure = workerDisclosure(() => `native:${sessionId}:${item.id}`, () => false);
+  const open = $derived(disclosure.open);
   let attemptedForceKey = '';
   /** agy's swarm member: its work is on disk, not in the item stream. */
   const swarm = $derived(item.tool_name === 'swarm' && !!sessionId);
@@ -47,8 +51,11 @@
       void runtimeViews.ensureItemDetail(sessionId, item.id, { force: true });
     }
   });
+  const queued = $derived(item.status === 'pending' || (item.tool_name === 'spawn_agent' && item.status === 'running' &&
+    !backgroundTasks(runtimeViews.projections[sessionId], runtimeThreads.get(sessionId)).some((bg) => (bg.item_id ?? bg.id) === item.id)));
   const statusText = $derived(
-    running ? 'Working' : item.status === 'completed' ? 'Done' : item.status === 'failed' ? 'Failed' : 'Stopped',
+    item.status === 'waiting' ? 'Needs you' : queued ? 'Queued' :
+      running ? 'Working' : item.status === 'completed' ? 'Done' : item.status === 'failed' ? 'Failed' : 'Stopped',
   );
   const name = $derived(item.description ?? item.title ?? item.subagent_type ?? 'Subagent');
   const elapsed = $derived.by(() => {
@@ -65,7 +72,7 @@
   const steps = $derived(item.tool_uses > 0 ? plural(item.tool_uses, 'step') : null);
   const detailLoading = $derived(Boolean(sessionId && runtimeViews.loadingItem[`${sessionId}:${item.id}`]));
   const itemDetailError = $derived(sessionId ? (runtimeViews.itemError[`${sessionId}:${item.id}`] ?? null) : null);
-  const tone = $derived<'live' | 'done' | 'failed' | 'off'>(running ? 'live' : item.status === 'completed' ? 'done' : item.status === 'failed' ? 'failed' : 'off');
+  const tone = $derived<'live' | 'done' | 'failed' | 'off' | 'ask'>(item.status === 'waiting' ? 'ask' : running ? 'live' : item.status === 'completed' ? 'done' : item.status === 'failed' ? 'failed' : 'off');
   const sub = $derived(item.subagent_type && item.subagent_type !== name ? item.subagent_type : null);
   /** One line: the live step, else the error or the answer's first line. */
   const result = $derived(
@@ -76,7 +83,7 @@
 </script>
 
 <div class="sa" class:failed={item.status === 'failed'} data-testid="runtime-subagent-{item.id}" data-status={item.status}>
-  <RuntimeAgentRow {name} {sub} {tone} status={statusText} {elapsed} {result} expanded={open} ontoggle={() => (open = !open)} />
+  <RuntimeAgentRow {name} {sub} {tone} status={statusText} {elapsed} {result} expanded={open} ontoggle={() => (disclosure.open = !open)} />
   {#if open}
     <div class="sa-body">
       {#if detailLoading || (itemDetailError && sessionId)}

@@ -9,6 +9,7 @@
   import { router } from '../../lib/router.svelte';
   import { limits } from '../../lib/stores/usageLimits.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -40,10 +41,10 @@
   }
 </script>
 
-<section class="card limits" aria-labelledby="usage-limits-title" data-testid="usage-remaining">
+<section class="limits" aria-labelledby="usage-limits-title" data-testid="usage-remaining">
   <div class="limits-head">
     <h3 id="usage-limits-title">Remaining</h3>
-    <span class="dim small sub">Plan limits per login, from the CLIs’ own files</span>
+
     <button
       class="icon-btn refresh-btn"
       aria-label="Refresh remaining limits"
@@ -73,16 +74,19 @@
           {@const stale = isStale(a, staleAfter, now)}
           <li class="acct" data-testid="limits-row-{a.key}" data-status={stale ? 'stale' : a.status}>
             <div class="acct-head">
-              <span class="acct-name">{a.label}</span>
-              <span class="dim small">{providerName(a.provider)}</span>
+              {#if hasProviderIcon(a.provider)}<ProviderIcon provider={a.provider} size={14} />{/if}
+              <bdi class="acct-name">{a.label}</bdi>
+              {#if !a.label.toLowerCase().includes(providerName(a.provider).toLowerCase())}
+                <span class="dim small">{providerName(a.provider)}</span>
+              {/if}
               {#if a.plan}<Badge tone="neutral" variant="outline" label={planLabel(a.plan)} />{/if}
               <span class="acct-age small">
                 <!-- No reading: the line below says why, in words (never an "Unknown" pill). -->
                 {#if a.status !== 'unknown' && stale}
-                  <Badge tone="warn" label="Stale" testid="limits-stale" title="This reading is older than {Math.round(staleAfter / 60)} min; use since then is not counted" />
+                  <Badge tone="warn" label="Stale" testid="limits-stale" title="This is a saved reading. Usage since then may have changed." />
                   <span class="dim">read {ageText(a.taken_at, now)}</span>
                 {:else if a.status !== 'unknown'}
-                  <span class="dim">updated {ageText(a.taken_at, now)}</span>
+                  {#if a.taken_at}<span class="dim">updated {ageText(a.taken_at, now)}</span>{/if}
                 {/if}
               </span>
             </div>
@@ -93,7 +97,7 @@
             {:else}
               {@const summary = limitSummary(a, stale, now)}
               {@const credits = creditsLine(a, stale, now)}
-              {@const onCredits = usingCredits(a, now)}
+              {@const onCredits = !stale && usingCredits(a, now)}
               <!-- Old numbers say why (the daemon's words), so they never read as the state now. -->
               {#if stale && a.reason}<p class="reason small dim" data-testid="limits-stale-reason">{a.reason}</p>{/if}
               {#if onCredits}
@@ -123,7 +127,7 @@
                       aria-valuetext={left === null ? undefined : text}
                       aria-label={meterLabel(a, w, text)}
                     >
-                      {#if left !== null}<div class="used" style="inline-size: {Math.max(0, Math.min(100, 100 - left))}%"></div>{/if}
+                      {#if left !== null}<div class="left" style:inline-size="{Math.max(0, Math.min(100, left))}%"></div>{/if}
                     </div>
                     <span class="win-text small num" class:dim={stale || reset}>{text}</span>
                   </div>
@@ -146,10 +150,6 @@
 <style>
   .limits {
     font-variant-numeric: tabular-nums;
-    box-shadow: none;
-    background: var(--surface);
-    border: 1px solid var(--separator);
-    padding: 14px 16px;
     min-width: 0;
   }
   .limits-head {
@@ -165,11 +165,7 @@
     margin: 0;
     color: var(--text);
   }
-  /* The subtitle wraps in place, so Refresh stays on the title's row on a phone. */
-  .sub {
-    flex: 1 1 0;
-    min-inline-size: 0;
-  }
+  .refresh-btn { margin-inline-start: auto; }
   @media (pointer: coarse) {
     .refresh-btn {
       min-block-size: 44px;
@@ -190,7 +186,7 @@
     flex-direction: column;
   }
   .acct {
-    padding-block: 10px;
+    padding-block: var(--sp-5);
     border-block-start: 1px solid var(--separator);
     min-width: 0;
   }
@@ -220,7 +216,8 @@
   .reason,
   .credits,
   .reached {
-    margin: 4px 0 0;
+    margin: var(--sp-2) 0 0;
+    overflow-wrap: anywhere;
   }
   .reached {
     color: var(--danger);
@@ -239,49 +236,46 @@
     display: flex;
     flex-direction: column;
   }
-  .win + .win { border-block-start: 1px solid var(--separator); }
-  /* Name · bar · text on one line on desktop; on a phone the text wraps to a
-     line of its own under the bar (grid areas, no horizontal scroll). */
   .win {
     display: grid;
-    grid-template-columns: minmax(64px, max-content) minmax(80px, 1fr) minmax(0, auto);
-    align-items: center;
-    gap: 4px 10px;
-    padding-block: var(--sp-2);
-    min-width: 0;
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+    align-items: baseline;
+    gap: var(--sp-2) var(--sp-4);
+    padding-block: var(--sp-3);
+    min-inline-size: 0;
   }
-  .win-name {
+  .win-name, .win-text {
     font-size: var(--fs-s);
-    color: var(--text);
-    white-space: nowrap;
-  }
-  .win-text {
-    min-width: 0;
+    min-inline-size: 0;
     overflow-wrap: anywhere;
   }
+  .win-name { color: var(--text-dim); }
+  .win-text { text-align: end; }
   .bar {
-    block-size: 4px;
+    grid-row: 2;
+    grid-column: 1 / -1;
+    block-size: 5px;
     border-radius: var(--radius-s);
     background: var(--separator);
     overflow: hidden;
     min-width: 0;
   }
-  .bar .used {
+  .bar .left {
     block-size: 100%;
     background: var(--accent-solid);
   }
-  .bar.warning .used {
+  .bar.warning .left {
     background: var(--warning);
   }
-  .bar.danger .used {
+  .bar.danger .left {
     background: var(--danger);
   }
   /* An old reading is visibly not live: the fill fades. */
-  .win.stale .bar .used {
+  .win.stale .bar .left {
     opacity: 0.45;
   }
   /* Listed by the provider but not enforced now (Claude `is_active: false`). */
-  .win.inactive .bar .used {
+  .win.inactive .bar .left {
     opacity: 0.45;
   }
   .win.inactive .win-name {
@@ -291,16 +285,9 @@
     background: var(--surface-3);
   }
   .limits { container-type: inline-size; }
-  @container (max-width: 360px) {
-    .win {
-      grid-template-columns: minmax(56px, max-content) minmax(0, 1fr);
-    }
-    .win-text {
-      grid-column: 1 / -1;
-    }
-    .acct-age {
-      margin-inline-start: 0;
-      inline-size: 100%;
-    }
+  @container (max-width: 300px) {
+    .win { grid-template-columns: minmax(0, 1fr); }
+    .win-text { text-align: start; }
+    .acct-age { margin-inline-start: 0; }
   }
 </style>

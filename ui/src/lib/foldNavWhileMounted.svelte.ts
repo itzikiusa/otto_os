@@ -4,7 +4,6 @@
 // leaving. Expanding the rail there is remembered as "don't fold" (`pref`),
 // folding it again as "fold". A phone has no rail: nothing happens.
 // Call from `onMount`; returns the cleanup.
-import { untrack } from 'svelte';
 import { ui } from './stores/ui.svelte';
 import { viewport } from './stores/viewport.svelte';
 
@@ -14,28 +13,25 @@ export interface FoldPref {
   set(on: boolean): void;
 }
 
+// A split can host both pages. Releasing either must leave the other
+// override intact, even if the pages unmount in a different order.
+const pages = new Set<FoldPref>();
+
+function applyLastPage(): void {
+  const active = [...pages].at(-1);
+  ui.railOverride = active ? { folded: active.get(), set: (value) => active.set(value) } : null;
+}
+
 export function foldNavWhileMounted(pref: FoldPref): () => void {
-  if (viewport.isPhone) return () => {};
-  let folded = false;
-  if (pref.get() && ui.railExpanded) {
-    ui.railExpanded = false;
-    folded = true;
-  }
-  const stop = $effect.root(() => {
+  return $effect.root(() => {
     $effect(() => {
-      const expanded = ui.railExpanded;
-      untrack(() => {
-        if (expanded && folded) {
-          folded = false;
-          pref.set(false);
-        } else if (!expanded && !folded && !pref.get()) {
-          pref.set(true);
-        }
-      });
+      if (!viewport.isDesktop) return;
+      pages.add(pref);
+      applyLastPage();
+      return () => {
+        pages.delete(pref);
+        applyLastPage();
+      };
     });
   });
-  return () => {
-    stop();
-    if (folded && !ui.railExpanded) ui.railExpanded = true;
-  };
 }

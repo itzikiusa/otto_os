@@ -175,6 +175,7 @@ mod tests {
                 input_tokens: 7,
                 output_tokens: 3,
                 cached_input_tokens: Some(2),
+                unreported: None,
                 reasoning_tokens: Some(1),
                 cost_usd: None,
             },

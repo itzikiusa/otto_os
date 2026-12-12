@@ -45,6 +45,8 @@
     onOpenLink?: ((absPath: string, anchor: string | null) => void) | null;
     /** Markdown Split sync: keep this heading (0-based, -1 = top) in view. */
     headingOrdinal?: number | null;
+    /** Untrusted agent output never opts into an IDE preview's script permission. */
+    htmlControls?: boolean;
   }
   let {
     path,
@@ -55,6 +57,7 @@
     mediaUnavailable = 'This file’s bytes can’t be fetched here.',
     onOpenLink = null,
     headingOrdinal = null,
+    htmlControls = true,
   }: Props = $props();
 
   const k = $derived(kind === undefined ? filePreviewKind(path) : kind);
@@ -138,7 +141,7 @@
   {:else if k === 'markdown'}
     <MarkdownView {path} content={text} {root} {mediaUrl} {onOpenLink} {headingOrdinal} />
   {:else if k === 'html'}
-    <HtmlFrame {path} content={text} {name} />
+    <HtmlFrame {path} content={text} {name} controls={htmlControls} />
   {:else if k === 'svg'}
     <ImageView src={svgDataUrl(text)} {name} />
   {:else if k === 'json' && jsonPaused}

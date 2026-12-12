@@ -2,7 +2,7 @@
 // (split by size; see that file's header). Change with docs/contracts/api.md + ws.md.
 
 import type { Id } from '../core';
-import type { ThreadMetaPatch, PromptFile, PromptImage, ToolOutputImage } from './sessions';
+import type { ThreadMetaPatch, PromptFile, PromptImage, RuntimeAccessMode, ToolOutputImage } from './sessions';
 
 export type RuntimeProvider = 'claude' | 'codex' | 'gemini' | 'grok' | 'agy' | 'opencode' | 'pi' | 'muse';
 
@@ -164,9 +164,19 @@ export interface ThreadTokenUsage {
   output_tokens?: number;
 }
 
+/** The native thread's objective, separate from a turn plan or Otto flow. */
+export interface ProviderGoal {
+  objective: string;
+  status: string;
+  tokens_used?: number;
+  token_budget?: number;
+  time_used_seconds?: number;
+}
+
 export interface ProviderThread {
   /** The provider's own session / thread id (resume key). */
   native_thread_id: string | null;
+  goal?: ProviderGoal;
   context_usage?: ThreadTokenUsage;
   updated_at: string;
 }
@@ -174,8 +184,14 @@ export interface ProviderThread {
 export type ProviderTurnStatus = 'pending' | 'running' | 'completed' | 'interrupted' | 'failed' | 'cancelled';
 
 export interface TurnTokenUsage {
+  /** Includes cache reads. */
   input_tokens: number;
+  /** Add reasoning for Gemini, OpenCode and Antigravity only. */
   output_tokens: number;
+  /** Input or output omitted by the provider. Numeric fields stay
+   *  backward-compatible and may contain partial counts. */
+  unreported?: 'input' | 'output' | 'both';
+  /** Optional counters distinguish missing from explicitly reported zero. */
   cached_input_tokens?: number;
   reasoning_tokens?: number;
   /** What the turn cost in USD, where the provider says. */
@@ -415,7 +431,7 @@ export interface QueuedPrompt {
   /** Images / files riding with it. */
   attachments: number;
   created_at: string;
-  /** Its last delivery failed: kept, skipped by the automatic drain until a
+  /** Delivery failed or was interrupted by a restart. Kept until a
    *  person retries (`POST …/queue/{id}` `{delivery: "queue"}`), edits or removes it. */
   error?: string;
 }
@@ -436,6 +452,11 @@ export interface UnqueuePromptResp {
   text?: string;
   images?: PromptImage[];
   files?: PromptFile[];
+  model?: string;
+  effort?: string;
+  access_mode?: RuntimeAccessMode;
+  /** Older daemons omit all turn overrides, including Plan. */
+  plan?: boolean;
 }
 
 /** Response of GET /runtime-sessions/{id}/events?after_sequence=. */

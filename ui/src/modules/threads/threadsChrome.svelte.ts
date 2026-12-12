@@ -3,6 +3,7 @@
 // the page, the stage's alternate view, the bottom terminal drawer and the
 // floating project card. Per-viewer prefs in localStorage; sheets and the
 // stage view are never persisted.
+import { ui } from '../../lib/stores/ui.svelte';
 import type { ThreadsInspectorTab } from './threadsStore.svelte';
 import { threadPrefs } from './runtime/threadPrefs.svelte';
 
@@ -47,7 +48,10 @@ class ThreadsChrome {
   /** Explicit sidebar navigation, separate from changes in pane focus. */
   threadReveal = $state.raw<{ id: string; filters: string } | null>(null);
   /** Floating project card on the stage (top-bar toggle, remembered). */
-  cardVisible = $state(true);
+  private cardChoice = $state<boolean | undefined>();
+  get cardVisible(): boolean {
+    return this.cardChoice ?? !['paper', 'focus', 'grid', 'index'].includes(ui.look.id);
+  }
   /** Bottom terminal drawer under the stage. */
   terminalOpen = $state(false);
   terminalIds = $state<string[]>([]);
@@ -82,7 +86,7 @@ class ThreadsChrome {
   constructor() {
     const p = read();
     if (Array.isArray(p.surfaces)) this.surfaces = p.surfaces.filter((s) => SURFACES.includes(s));
-    if (typeof p.cardVisible === 'boolean') this.cardVisible = p.cardVisible;
+    if (typeof p.cardVisible === 'boolean') this.cardChoice = p.cardVisible;
     if (typeof p.terminalOpen === 'boolean') this.terminalOpen = p.terminalOpen;
     if (Array.isArray(p.terminalIds)) this.terminalIds = p.terminalIds.filter((x) => typeof x === 'string');
     if (typeof p.terminalSplit === 'boolean') this.terminalSplit = p.terminalSplit;
@@ -112,7 +116,7 @@ class ThreadsChrome {
     try {
       const v: Persisted = {
         surfaces: this.surfaces,
-        cardVisible: this.cardVisible,
+        cardVisible: this.cardChoice,
         terminalOpen: this.terminalOpen,
         terminalIds: this.terminalIds,
         terminalSplit: this.terminalSplit,
@@ -179,7 +183,7 @@ class ThreadsChrome {
   }
 
   toggleCard(): void {
-    this.cardVisible = !this.cardVisible;
+    this.cardChoice = !this.cardVisible;
     this.save();
   }
 

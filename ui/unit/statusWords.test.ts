@@ -39,3 +39,7 @@ test('resources: Connected, Reachable, Can’t connect, Needs sign-in, anything 
   assert.deepEqual(resourceWord('unauthorized'), { word: 'Needs sign-in', tone: 'warning' });
   for (const raw of ['unknown', '', null, undefined, 'weird']) assert.deepEqual(resourceWord(raw), { word: 'Not checked', tone: '' });
 });
+
+test('a disconnected session never claims to be working', () => {
+  assert.deepEqual(sessionWord({ key: 'stale', label: 'Reconnecting…' }), { word: 'Reconnecting…', tone: '' });
+});

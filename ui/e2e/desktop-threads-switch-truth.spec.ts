@@ -137,3 +137,44 @@ test('a model switch shows in the timeline and the turn names what ran; a person
   }
   await page.emulateMedia({ colorScheme: 'light' });
 });
+
+test('the turn disclosure separates missing reasoning from a reported zero and opens by keyboard', async ({ page }) => {
+  const id = 'usage-counters';
+  await mock(page, [row(id, 'Counter test')], {
+    [id]: {
+      turns: [{ id: 't1', ordinal: 1, status: 'completed', started_at: ts, completed_at: ts,
+        model: 'claude-sonnet-4-5', turn_token_usage: { input_tokens: 100, output_tokens: 40, cached_input_tokens: 0 } }],
+      turn_items: [
+        item('u1', 1, 't1', { type: 'user_message', text: 'review the plan' }),
+        item('a1', 2, 't1', { type: 'assistant_message', message_id: 'a1', text: 'Done reviewing.', streaming: false }),
+      ],
+    },
+  });
+  await page.goto(`/#/threads/${id}`);
+  const disclosure = page.getByTestId(`runtime-thread-${id}`).locator('details').filter({ has: page.getByTestId('runtime-ran-on') });
+  const toggle = disclosure.locator('summary');
+  await expect(toggle).toContainText('140 tokens');
+  await toggle.focus();
+  await page.keyboard.press('Enter');
+  await expect(disclosure.locator('dl')).toBeVisible();
+  await expect(disclosure.locator('dd')).toHaveText(['100', '0', '40', 'Not reported']);
+});
+
+test('an output-only packet reports a lower bound with the missing input disclosed', async ({ page }) => {
+  const id = 'usage-partial';
+  await mock(page, [row(id, 'Partial usage', { provider: 'codex' })], {
+    [id]: {
+      turns: [{ id: 't', ordinal: 1, status: 'completed', started_at: ts, completed_at: ts,
+        model: 'gpt-test', turn_token_usage: { input_tokens: 0, output_tokens: 15, unreported: 'input' } }],
+      turn_items: [
+        item('u', 1, 't', { type: 'user_message', text: 'review' }),
+        item('a', 2, 't', { type: 'assistant_message', message_id: 'a', text: 'Reviewed.', streaming: false }),
+      ],
+    },
+  });
+  await page.goto(`/#/threads/${id}`);
+  const disclosure = page.getByTestId(`runtime-thread-${id}`).locator('details').filter({ has: page.getByTestId('runtime-ran-on') });
+  await expect(disclosure.locator('summary')).toContainText('At least 15 tokens');
+  await disclosure.locator('summary').click();
+  await expect(disclosure.locator('dd')).toHaveText(['Not reported', 'Not reported', '15', 'Not reported']);
+});

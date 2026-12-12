@@ -63,6 +63,9 @@ test('desktop: note a range, it survives a reload, goes to the agent as one mess
   await bar.getByTestId('diff-note-resolve').click();
   await expect(bar.getByTestId('diff-note-state')).toHaveText('Resolved');
   await bar.getByTestId('diff-review-clear').click();
+  const confirm = page.getByRole('dialog').filter({ hasText: 'Clear 1 review note?' });
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole('button', { name: 'Clear', exact: true }).click();
   await expect(bar).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
 });
@@ -93,4 +96,35 @@ test('desktop: a note put in the composer goes back to Draft when its chip is re
   await tab.getByTestId('diff-note-input').press('ControlOrMeta+Enter');
   await expect(note.getByTestId('diff-note-state')).toHaveText('Draft');
   await expect(bar.getByTestId('diff-review-send')).toBeEnabled();
+});
+
+test('Changes and Files share wrapping, preserve review text and hold the same width', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setup(page, { inspector: true });
+  await page.route('**/api/v1/fs/read?*', r => r.fulfill({ json: {
+    path: '/private/tmp/review-notes/src/a.ts', content: 'queue.push(note);', language: 'typescript', truncated: false,
+  } }));
+  await page.goto('/#/threads/notes-alpha');
+  const panel = page.getByTestId('threads-inspector');
+  const changes = panel.getByTestId('inspector-changes-tab');
+  const line = changes.getByRole('button', { name: 'Note on src/a.ts new line 9', exact: true });
+  await expect(line).toBeVisible({ timeout: 30_000 });
+  const initial = (await panel.boundingBox())!;
+  const wrap = changes.getByRole('button', { name: 'Wrap lines' });
+  await expect(wrap).toHaveAttribute('aria-pressed', 'true');
+  await wrap.click();
+  await line.click();
+  const draft = changes.getByTestId('diff-note-input');
+  await draft.fill('Check offline behavior');
+  await changes.getByRole('button', { name: 'Open src/a.ts in Files' }).click();
+  const files = panel.getByTestId('inspector-files-tab');
+  await expect(files.locator('.cm-content')).toContainText('queue.push(note)');
+  const fileWrap = files.getByRole('button', { name: 'Wrap lines' });
+  await expect(fileWrap).toHaveAttribute('aria-pressed', 'false');
+  expect((await panel.boundingBox())!.width).toBeCloseTo(initial.width, 2);
+  await fileWrap.click();
+  await page.getByTestId('threads-tab-changes').click();
+  await expect(wrap).toHaveAttribute('aria-pressed', 'true');
+  await expect(draft).toHaveValue('Check offline behavior');
+  expect((await panel.boundingBox())!.width).toBeCloseTo(initial.width, 2);
 });

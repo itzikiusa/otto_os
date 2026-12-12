@@ -9,9 +9,35 @@ use otto_core::{Id, Result};
 use super::{set_session_status, AgentRuntime, Live, PersistOp};
 
 impl AgentRuntime {
-    /// An older daemon could close the thread and leave its dead timer in meta.
-    /// Clear that legacy arm before reopening while the prompt lock is held.
-    async fn clear_closed_resume(&self, id: &Id, live: &Live) -> Result<()> {
+    /// Under prompt_lock, settle the previous close before competing with
+    /// other peers for a slot. A refused reopen leaves the session closed.
+    pub(super) async fn reserve_linked_reopen(&self, id: &Id, live: &Live) -> Result<()> {
+        let parent = {
+            let st = live.lock();
+            if st.session.status != RuntimeSessionStatus::Closed {
+                return Ok(());
+            }
+            st.session.parent_id.clone()
+        };
+        if let Some(parent) = parent {
+            let cap = self.inner.host.max_linked_open().await;
+            self.flush_result(id).await?;
+            self.inner.repo.reopen_linked(id, &parent, cap).await?;
+        }
+        Ok(())
+    }
+
+    /// The linked reservation already persisted the open. A root keeps
+    /// using its ordered persister so it never pays for a slot check.
+    pub(super) fn mark_reopened(live: &Live, st: &mut super::State) {
+        st.session.status = RuntimeSessionStatus::Dormant;
+        if st.session.parent_id.is_none() {
+            let _ = live.persist.send(PersistOp::Opened);
+        }
+    }
+
+    /// Clear the legacy arm left by an older daemon before reopening.
+    async fn prepare_reopen(&self, id: &Id, live: &Live) -> Result<()> {
         let armed = {
             let st = live.lock();
             st.session.status == RuntimeSessionStatus::Closed
@@ -20,7 +46,7 @@ impl AgentRuntime {
         if armed {
             self.set_resume_at(id, None).await?;
         }
-        Ok(())
+        self.reserve_linked_reopen(id, live).await
     }
 
     /// Revive a closed or dormant session: it takes prompts again and its agent is
@@ -32,13 +58,11 @@ impl AgentRuntime {
     pub async fn reopen(&self, id: &Id) -> Result<RuntimeSession> {
         let live = self.live(id).await?;
         let _prompt = live.prompt_lock.lock().await;
-        self.clear_closed_resume(id, &live).await?;
+        self.prepare_reopen(id, &live).await?;
         {
             let mut st = live.lock();
             if st.session.status == RuntimeSessionStatus::Closed {
-                st.session.status = RuntimeSessionStatus::Dormant;
-                // After the close's own write, in order.
-                let _ = live.persist.send(PersistOp::Opened);
+                Self::mark_reopened(&live, &mut st);
             } else if st.proc.is_some() {
                 return Ok(st.session.clone());
             }
@@ -66,12 +90,11 @@ impl AgentRuntime {
     pub async fn reopen_dormant(&self, id: &Id) -> Result<RuntimeSession> {
         let live = self.live(id).await?;
         let _prompt = live.prompt_lock.lock().await;
-        self.clear_closed_resume(id, &live).await?;
+        self.prepare_reopen(id, &live).await?;
         let s = {
             let mut st = live.lock();
             if st.session.status == RuntimeSessionStatus::Closed {
-                st.session.status = RuntimeSessionStatus::Dormant;
-                let _ = live.persist.send(PersistOp::Opened);
+                Self::mark_reopened(&live, &mut st);
             }
             st.session.last_active_at = Utc::now();
             st.session.clone()
@@ -89,12 +112,11 @@ impl AgentRuntime {
         let live = self.live(id).await?;
         let (s, resume_key, need_bg_watch) = {
             let _prompt = live.prompt_lock.lock().await;
-            self.clear_closed_resume(id, &live).await?;
+            self.prepare_reopen(id, &live).await?;
             {
                 let mut st = live.lock();
                 if st.session.status == RuntimeSessionStatus::Closed {
-                    st.session.status = RuntimeSessionStatus::Dormant;
-                    let _ = live.persist.send(PersistOp::Opened);
+                    Self::mark_reopened(&live, &mut st);
                 } else if st.proc.is_some() {
                     return Ok(st.session.clone());
                 }

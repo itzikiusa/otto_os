@@ -72,6 +72,29 @@ test('the card’s line: latest activity while it works, the answer once it ends
   assert.equal(ct.elapsedMs(emptyProjection(), T0), null);
 });
 
+test('a stale child projection cannot revive work or an approval resolved on a different device', () => {
+  const child = row({ last_sequence: 50, last_turn_status: 'completed' });
+  const p = { ...emptyProjection(), lastSequence: 46, turns: [turn('old', 1, 'running', 0, null)] };
+  assert.equal(ct.turnOutcome(child, p), 'completed');
+  assert.equal(ct.childState(child, p).tone, 'done');
+  assert.equal(ct.childState(child, { ...p, requests: [{
+    id: 'stale', turn_id: 'old', kind: 'command', status: 'pending',
+    response_capability: { type: 'live' }, created_at: at(0), resolved_at: null,
+  }] }).tone, 'done');
+  assert.equal(ct.childState(child, { ...p, lastSequence: 51 }).tone, 'working');
+});
+
+test('the newest answered turn keeps all message parts, even after many empty turns', () => {
+  const p = { ...emptyProjection(), turns: [
+    turn('empty', 7, 'completed', 0, 1), turn('new', 4, 'completed', 0, 1), turn('old', 1, 'completed', 0, 1),
+  ], items: [
+    say('a1', 'old', 'Old'), say('a2', 'new', 'Part 1'), say('a3', 'new', 'Part 2'),
+    { ...say('a4', 'empty', 'Nested reply'), parent_item_id: 'child' },
+  ] };
+  assert.equal(ct.answerOf(p), 'Part 1\n\nPart 2');
+  assert.equal(ct.firstLine(' \n  ## Details  \nmore'), 'Details');
+});
+
 test('children of a thread: only the ones it opened, oldest first', () => {
   const kids = ct.childrenOf(
     [row({ id: 'b', created_at: at(5), meta: { child_of: { id: 'p', by: 'person' } } }), row({ id: 'a', created_at: at(1), meta: { child_of: { id: 'p', by: 'agent' } } }), row({ id: 'x', meta: { child_of: { id: 'q', by: 'person' } } })],

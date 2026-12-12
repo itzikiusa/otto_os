@@ -12,7 +12,7 @@
   import { api, isAbortError } from '../../lib/api/client';
   import { gitApi } from '../../lib/api/git';
   import type {
-    CommitConfig, CommitInfo, DiffResp, DiscardReq, DraftCommitMessageResp, FileChange, HeadRemotesResp, PushTarget, RepoStatusResp, StageHunkResp,
+    CommitConfig, CommitInfo, DiffResp, DiscardReq, DraftCommitMessageResp, FileChange, HeadRemotesResp, RepoStatusResp, StageHunkResp,
   } from '../../lib/api/types';
   import { amendPublishedAt } from './refTracking';
   import { wipDiffUrl } from './wip/wipDiffUrl';
@@ -38,7 +38,8 @@
   import { takeSide } from './wip/wipConflict';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { cancelDraft, draftInFlight, draftText, liveDraftText, onDraftText, readComposer, startDraft, streamCommitDraft, takePendingDraft, undoCommit, watchComposer, writeComposer } from './commitComposer';
+  import { cancelDraft, composerMessage, draftInFlight, draftText, liveDraftText, onDraftText, readComposer, startDraft, streamCommitDraft, takePendingDraft, undoCommit, watchComposer, writeComposer } from './commitComposer';
+  import { createPushPreview } from './pushPreview.svelte';
   import { formatPushTargetLabel, runPush } from './pushFlow';
 
   interface Props {
@@ -130,7 +131,11 @@
       subject = saved.subject;
       body = saved.body;
       draftedAt = saved.draftedAt;
-      const stop = watchComposer(repo);
+      const stop = watchComposer(repo, (committed, next) => {
+        if (composerMessage(subject, body) !== committed) return;
+        ({ subject, body, draftedAt } = next);
+        streamed = next.agent ? { s: subject, b: body } : null;
+      });
       const mine = saved.agent || (!subject && !body); // the agent's (or empty) fields catch up on what streamed while away, and take its end without asking
       const parked = takePendingDraft(repo);
       if (parked) { streamed = mine ? { s: subject, b: body } : null; void applyDraft(parked); }
@@ -147,10 +152,6 @@
       if (composerRepo) writeComposer(composerRepo, text);
     });
   });
-
-  // The draft endpoint reads the staged diff (falling back to the full working
-  // diff) — neither includes untracked files, so require something draftable.
-  const draftable = $derived(changeBuckets.draftable);
 
   // ── Per-file diff (working tree, server-side scoped) ────────────────────────
   let selectedPath = $state<string | null>(null);
@@ -369,14 +370,22 @@
   /** Paths whose stage request is in flight (their boxes wait, G-091); `waiting`: it took over 400 ms (G-090). */
   let busy = $state.raw(new Set<string>());
   let waiting = $state(false);
+  // The file list updates optimistically. The commit and draft endpoints
+  // read the real index, so wait for its write before enabling either.
+  const staging = $derived(busy.size > 0);
+  const draftable = $derived(!staging && changeBuckets.draftable);
   async function stagePaths(paths: string[], stage: boolean, origin?: Origin): Promise<void> {
     if (paths.length === 0 || paths.some((p) => busy.has(p))) return;
     const virtual = virtualAll && !stage;
     if (virtual) {
       // Leaving a file out of the virtual "all included" stages the rest (read before materializing empties inStaged).
-      paths = inStaged.map((c) => c.path).filter((p) => !paths.includes(p));
-      if (paths.length === 0) return;
+      const excluded = new Set(paths);
+      paths = inStaged.map((c) => c.path).filter((p) => !excluded.has(p));
       materialized = true;
+      if (paths.length === 0) {
+        await settleFocus(origin, 0, 'No files included');
+        return;
+      }
       stage = true;
     }
     const before = indexOf(origin), prev = status;
@@ -394,7 +403,9 @@
       toastError(`Couldn’t ${stage ? 'stage' : 'unstage'} ${pathsLabel(paths)}`, e);
     } finally {
       clearTimeout(slow);
-      busy = new Set([...busy].filter((p) => !paths.includes(p)));
+      const remaining = new Set(busy);
+      for (const path of paths) remaining.delete(path);
+      busy = remaining;
       if (busy.size === 0) waiting = false;
     }
   }
@@ -423,9 +434,8 @@
       // Trust the fresh status, not the 200: a discard that left a file
       // changed must never toast "Discarded". (Unstaged discard: a path may
       // stay listed for its STAGED half — only an unstaged remainder counts.)
-      const left = paths.filter((p) =>
-        s.changes.some((c) => c.path === p && (!keepStaged || c.unstaged)),
-      );
+      const stillChanged = new Set(s.changes.filter((c) => !keepStaged || c.unstaged).map((c) => c.path));
+      const left = paths.filter((p) => stillChanged.has(p));
       await settleFocus(
         origin,
         before,
@@ -600,13 +610,13 @@
   const amendPublished = $derived(amend ? amendPublishedAt(status.upstream, status.ahead, headRemotes) : null);
 
   const canCommit = $derived(
-    !committing && !drafting && (subject.trim() !== '' || amend) && (inStaged.length > 0 || amend),
+    !committing && !staging && !drafting && (subject.trim() !== '' || amend) && (inStaged.length > 0 || amend),
   );
   /** Why Commit is grey — a disabled button with no reason reads as broken
    *  (a draft works from UNSTAGED changes, so a good message can exist). */
   const commitHint = $derived(
-    committing || drafting || canCommit
-      ? ''
+    staging ? 'Updating included files…'
+      : committing || drafting || canCommit ? ''
       : inStaged.length === 0 && !amend
         ? unstaged.length + untracked.length > 0
           ? 'Include a file to commit'
@@ -622,20 +632,10 @@
     e.preventDefault();
     if (canCommit) void commit(!!pushTo);
   }
-  // Resolve actual push destination (branch.<name>.pushRemote / remote.pushDefault).
-  let pushTarget = $state.raw<PushTarget | null>(null);
-  let lastPushKey = '';
-  $effect(() => {
-    const id = repoId, branch = status.branch ?? '', upstream = status.upstream ?? '';
-    if (!branch || branch === '(detached)' || (!upstream && !remote)) { lastPushKey = ''; pushTarget = null; return; }
-    const key = `${id}\0${branch}\0${upstream}\0${remote ? 1 : 0}`;
-    if (key === lastPushKey) return;
-    lastPushKey = key;
-    let alive = true;
-    gitApi.pushTarget(id).then((pt) => { if (alive && id === repoId && pt.branch === branch) pushTarget = pt; }).catch(() => { if (alive && id === repoId) { lastPushKey = ''; pushTarget = null; } });
-    return () => { alive = false; };
-  });
-  const pushTo = $derived(formatPushTargetLabel(pushTarget, status.branch, status.upstream, remote));
+  const preview = createPushPreview(() => ({
+    repoId, branch: status.branch, upstream: status.upstream, enabled: !!status.upstream || remote,
+  }));
+  const pushTo = $derived(formatPushTargetLabel(preview(), status.branch, status.upstream, remote));
 
   // History opens the WIP panel on the first file's diff (once per mount).
   let firstPicked = false;
@@ -652,8 +652,6 @@
   // The agent drafts the message ONLY when the person asks ("Draft with
   // agent"): never on open, on a change to the included files, or on a
   // timer — each draft is an agent turn that spends the person's tokens.
-  /** Apply the next draft without the "Draft ready" toast (Stop keeps what arrived). */
-  let quietDraft = false;
   // Leaving every file out ends the draft: there is nothing left for it to describe.
   $effect(() => {
     if (drafting && inStaged.length === 0) untrack(stopDraft);
@@ -684,7 +682,7 @@
     if (draftTick !== null) { clearInterval(draftTick); draftTick = null; }
     drafting = false;
     // Stop keeps what has arrived in the fields; a preview under typed text goes.
-    if (streamed && subject === streamed.s && body === streamed.b && draftPreview.trim()) { quietDraft = true; void applyDraft({ message: draftPreview, from_staged: true }); }
+    if (streamed && subject === streamed.s && body === streamed.b && draftPreview.trim()) { void applyDraft({ message: draftPreview, from_staged: true }); }
     else { previewShown = false; toasts.info('Draft canceled'); }
   }
   async function followDraft(p: Promise<DraftCommitMessageResp>, repo: string): Promise<void> {
@@ -702,7 +700,6 @@
       if (alive && repo === repoId && current() && !aborted) {
         draftError = typeof loadErrorText === 'function' ? loadErrorText(e) : 'Couldn’t draft commit message.';
       }
-      quietDraft = false;
     } finally {
       clearInterval(tick);
       if (typeof draftTick !== 'undefined' && draftTick === tick) draftTick = null;
@@ -724,35 +721,29 @@
         { title: 'Replace your title and description?', confirmLabel: 'Replace', cancelLabel: 'Keep mine', danger: false },
       );
       if (!alive) return;
-      if (!ok) { draftedAt = null; quietDraft = false; return; }
+      if (!ok) { draftedAt = null; return; }
     }
     draftedAt = Date.now();
     ({ s: subject, b: body } = split(text));
-    if (quietDraft) {
-      quietDraft = false;
-      return;
-    }
-    toasts.info(
-      'Draft ready',
-      d.from_staged
-        ? 'From staged changes — review the summary & description.'
-        : 'From working changes (nothing staged) — review & edit.',
-    );
   }
 
   async function commit(push = false): Promise<void> {
-    if (committing) return;
+    if (committing || staging) return;
     committing = true;
     let pushed: { branch: string; upstream: string | null } | null = null;
-    const submittedSubject = subject, submittedBody = body, rewrote = amend && amendPublished !== null;
+    const submitted = { subject, body, draftedAt };
+    const rewrote = amend && amendPublished !== null;
     try {
-      const message = submittedSubject.trim() + (submittedBody.trim() ? `\n\n${submittedBody.trim()}` : '');
+      const message = composerMessage(submitted.subject, submitted.body);
       if (virtualAll) await git.stage(repoId, inStaged.map((c) => c.path));
       const r = await git.commit(repoId, { message, amend, sign: signCfg || signOn ? signOn : undefined });
-      toasts.push('success', 'Committed', r.sha.slice(0, 8), 10_000, amend ? {} : { action: { label: 'Undo', run: async () => { onstatus(await undoCommit(repoId, r.sha)); if (!subject.trim() && !body.trim()) [subject, body] = [submittedSubject, submittedBody]; } } });
-      if (subject === submittedSubject) subject = '';
-      if (body === submittedBody) body = '';
-      draftedAt = commitError = null;
+      toasts.push('success', 'Committed', r.sha.slice(0, 8), 10_000, amend ? {} : { action: {
+        label: 'Undo', run: async () => {
+          onstatus(await undoCommit(repoId, r.sha, submitted));
+          if (alive && !subject && !body) ({ subject, body, draftedAt } = readComposer(repoId));
+        },
+      } });
+      commitError = null;
       amend = false;
       onstatus(r.status);
       selectedPath = null;
@@ -763,7 +754,7 @@
     } finally {
       committing = false;
     }
-    if (pushed) await runPush(repoId, pushed, onstatus, { target: pushTarget ?? undefined, rewrote });
+    if (pushed) await runPush(repoId, pushed, onstatus, { rewrote });
   }
 </script>
 
@@ -803,14 +794,6 @@
 
 <div class="wip-panel" bind:this={panelEl}>
   <div class="sr-only" role="status" aria-live="polite">{announcement}</div>
-  <!-- The commit card first: what you are about to commit, one primary. -->
-  <WipComposer
-    bind:subject bind:body bind:amend bind:signOn
-    {amendSubject} {amendPublished} {drafting} {draftElapsed} {draftable} {draftedAt} draftPreview={previewShown ? draftPreview : ''} {draftError}
-    {committing} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} {signCfg} {signError} {repoId} {commitError} ondismisserror={() => (commitError = null)}
-    onkey={commitKey} ondraft={draftMessage} onstopdraft={stopDraft} oncommit={(push) => void commit(push)}
-    onoptions={() => (signCfg || signCfgLoading ? undefined : loadSignCfg(repoId))}
-  />
   <!-- The Changes badge counts the files and the Included header carries the
        +/− totals; the row holds only what it can do here (never a lone icon). -->
   {#if !includeAll || inUnstaged.length + inUntracked.length > 0 || folders > 1 || onclose || status.changes.length > 20}
@@ -827,7 +810,7 @@
     {#if inUnstaged.length + inUntracked.length > 0}
       <button
         type="button"
-        class="btn ghost small wp-stage-all"
+        class="btn ghost small wp-stage-all" disabled={committing || staging}
         title="Include every changed and new file in the commit"
         onclick={() => void stagePaths([...vUnstaged, ...vUntracked].map((c) => c.path), true)}
       >{filter.trim() ? 'Include shown' : 'Include all'}</button>
@@ -891,6 +874,15 @@
     {/if}
 
   </div>
+
+  <!-- Outside the scroll regions so the action follows the files at any list size. -->
+  <WipComposer
+    bind:subject bind:body bind:amend bind:signOn
+    {amendSubject} {amendPublished} {drafting} {draftElapsed} {draftable} {draftedAt} draftPreview={previewShown ? draftPreview : ''} {draftError}
+    {committing} {staging} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} {signCfg} {signError} {repoId} {commitError} ondismisserror={() => (commitError = null)}
+    onkey={commitKey} ondraft={draftMessage} onstopdraft={stopDraft} oncommit={(push) => void commit(push)}
+    onoptions={() => (signCfg || signCfgLoading ? undefined : loadSignCfg(repoId))}
+  />
 </div>
 
 <style>
@@ -905,7 +897,8 @@
   .wp-head {
     display: flex;
     align-items: center;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 4px 8px;
     min-height: 40px;
     padding-block: 4px;
     padding-inline: 14px 8px;

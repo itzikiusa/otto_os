@@ -1,6 +1,6 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
-import { expectFingerSized, expectNoHorizontalOverflow } from './helpers';
+import { expectFingerSized, expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 
 // Phone (spec A1 + A6): #/agents is the inbox; a tap pushes the session
 // full-height; "Sessions" (or the system Back) returns to the list.
@@ -147,7 +147,7 @@ test('workspace groups fit the phone list and fold on tap', async ({ page }) => 
   await expect(group.getByText('Other session', { exact: true })).toHaveCount(0);
 });
 
-// New session on a phone: the Terminal | Chat switch and each card's − / +
+// New session on a phone: the Terminal | Thread switch and each card's − / +
 // take a finger (design review 2, H8).
 test('the New session sheet gives 44 px targets', async ({ page }) => {
   await page.goto('/#/agents');
@@ -156,5 +156,12 @@ test('the New session sheet gives 44 px targets', async ({ page }) => {
   const dialog = page.getByRole('dialog', { name: 'New session' });
   const kinds = dialog.getByTestId('ns-kind').getByRole('radio');
   await expect(kinds.first()).toBeVisible({ timeout: 10_000 });
-  await expectFingerSized(...(await kinds.all()), ...(await dialog.locator('.count-ctl:visible .cbtn').all()));
+  const target = dialog.getByTestId('ns-target');
+  await expectFingerSized(target, ...(await kinds.all()), ...(await dialog.locator('.count-ctl:visible .cbtn').all()));
+  await expectFullyInViewport(page, target);
+  await expectFullyInViewport(page, dialog.getByRole('button', { name: 'Start session' }));
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/agents-new-session-${test.info().project.name}.png` });
+  await dialog.getByRole('radio', { name: 'Thread', exact: true }).tap();
+  await expectFullyInViewport(page, dialog.getByRole('button', { name: 'Start thread' }));
+  await expectNoHorizontalOverflow(page);
 });

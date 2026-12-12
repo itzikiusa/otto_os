@@ -543,6 +543,6 @@
   .prw-card { padding: 12px; }
   /* Touch: the strip's controls take a finger. */
   @media (pointer: coarse) {
-    .prw-tab-x { width: 44px; height: 44px; }
+    .prw-tab-x, .prw-pane-toggle { min-width: 44px; min-height: 44px; }
   }
 </style>

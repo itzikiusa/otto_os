@@ -57,31 +57,37 @@
 
   const wsAgents = $derived(personalAgents.agents.filter((a) => a.workspace_id === wsId));
   const upcoming = $derived(buildFiresNext(tasks, wsAgents, personalAgents.schedulesByAgent, 6));
-  const active = $derived(countActiveAutomations(tasks, wsAgents, personalAgents.schedulesByAgent));
-  const agentsLoadError = $derived(agentStateWs === wsId && agentState === 'error' ? personalAgents.agentsError : null);
+  const agentsLoadError = $derived(agentStateWs === wsId ? personalAgents.agentsError : null);
+  // Tasks and routines have independent reads. A task alone isn't cached routine data.
+  const hasCachedRoutine = $derived(upcoming.some((item) => item.kind === 'routine'));
+  const active = $derived(countActiveAutomations(tasks, agentsLoadError ? [] : wsAgents, personalAgents.schedulesByAgent));
 
   async function pauseAll(): Promise<void> {
     if (pausingAll || active.total === 0) return;
+    // Freeze exactly the scope we're confirming, even if a retry lands while the dialog is open.
+    const id = wsId;
+    const tasksOnly = !!agentsLoadError;
+    const taskIds = tasks.filter((t) => t.enabled).map((t) => t.id);
+    const agentIds = tasksOnly ? [] : wsAgents.filter((a) => a.enabled).map((a) => a.id);
     const parts: string[] = [];
     if (active.tasks > 0) parts.push(`${active.tasks} scheduled ${active.tasks === 1 ? 'task' : 'tasks'}`);
     if (active.agents > 0) parts.push(`${active.agents} personal ${active.agents === 1 ? 'agent' : 'agents'}`);
     const ok = await confirmer.ask(
-      `Pause ${parts.join(' and ')} in this workspace? Scheduled runs and agent routines will stop firing until you resume them individually.${agentsLoadError ? ' Personal agents couldn’t be loaded and are not included.' : ''}`,
-      { title: 'Pause all automations?', confirmLabel: 'Pause all', danger: true },
+      `Pause ${parts.join(' and ')} in this workspace? ${tasksOnly ? 'Personal agents couldn’t be loaded and are not included.' : 'Scheduled runs and agent routines will stop firing until you resume them individually.'}`,
+      { title: tasksOnly ? 'Pause scheduled tasks?' : 'Pause all automations?', confirmLabel: tasksOnly ? 'Pause tasks' : 'Pause all', danger: true },
     );
-    if (!ok) return;
+    if (!ok || id !== wsId) return;
     pausingAll = true;
-    const id = wsId;
     // Every write is tried (one failure must not hide the rest), then the
     // task list reloads ONCE; agents update in place from each PATCH reply.
     const results = await Promise.allSettled([
-      ...tasks.filter((t) => t.enabled).map((t) => scheduledTasksApi.update(t.id, { enabled: false })),
-      ...wsAgents.filter((a) => a.enabled).map((a) => personalAgents.update(a.id, { enabled: false })),
+      ...taskIds.map((taskId) => scheduledTasksApi.update(taskId, { enabled: false })),
+      ...agentIds.map((agentId) => personalAgents.update(agentId, { enabled: false })),
     ]);
-    if (id) void scheduledTasks.loadList(id);
+    if (id && id === wsId) void scheduledTasks.loadList(id);
     pausingAll = false;
     const failed = results.filter((r) => r.status === 'rejected').length;
-    if (failed === 0) toasts.success('Paused all automations', `${results.length} paused.`);
+    if (failed === 0) toasts.success(tasksOnly ? 'Paused scheduled tasks' : 'Paused all automations', `${results.length} paused.`);
     else toasts.error(`${failed} of ${results.length} couldn’t be paused`, 'They are still enabled. Try again, or pause them one by one.');
   }
   function openItem(item: (typeof upcoming)[number]): void {
@@ -102,17 +108,17 @@
         <button
           type="button"
           class="btn small danger"
-          disabled={pausingAll || agentState === 'loading'}
+          disabled={pausingAll || agentState === 'loading' || personalAgents.loadingAgents}
           onclick={() => void pauseAll()}
-          title="Pause every enabled scheduled task and personal agent in this workspace"
+          title={agentsLoadError ? 'Pause every enabled scheduled task in this workspace' : 'Pause every enabled scheduled task and personal agent in this workspace'}
           data-testid="pause-all-automations"
         >
-          <Icon name="pause" size={12} /> {pausingAll ? 'Pausing…' : 'Pause all automations…'}
+          <Icon name="pause" size={12} /> {pausingAll ? 'Pausing…' : agentsLoadError ? 'Pause scheduled tasks…' : 'Pause all automations…'}
         </button>
       {/if}
     </div>
     {#if agentsLoadError}
-      <LoadState what="personal agent routines" variant="compact" error={agentsLoadError} empty={false} onretry={() => void loadWsAgents(wsId)} />
+      <LoadState what="personal agent routines" variant="compact" error={agentsLoadError} empty={!hasCachedRoutine} onretry={() => void loadWsAgents(wsId)} />
     {/if}
     {#if upcoming.length > 1}
       <button type="button" class="radar-more" aria-expanded={showAll} onclick={() => (showAll = !showAll)}>{showAll ? 'Hide upcoming' : `Next ${upcoming.length} upcoming`}</button>

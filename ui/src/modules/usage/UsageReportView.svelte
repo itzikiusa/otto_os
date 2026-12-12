@@ -24,9 +24,7 @@
   const MODEL_CAP = 50;
   let sessionLimit = $state(SESSION_PAGE);
 
-  onMount(() => {
-    void usage.loadReport();
-  });
+  onMount(() => usage.watchReport());
 
   const report = $derived(usage.report);
   // A slim report (a range switch after "Show more") shows the first page again.
@@ -67,7 +65,7 @@
       lead: [
         s.title ?? (s.kind != null ? s.session_id.slice(0, 12) : 'Session outside Otto'),
         s.workspace_name ?? '—',
-        `${s.provider} · ${s.model || 'unknown'}`,
+        [s.provider, s.account_label, s.model || 'unknown'].filter(Boolean).join(' · '),
         s.last_active.slice(0, 16),
       ],
       cells: tokenCells(s),
@@ -122,7 +120,7 @@
   {:else if !report}
     <LoadState what="the usage report" loading empty rows={6} />
   {:else if report.totals.total_tokens === 0 && report.daily.length === 0}
-    <EmptyState icon="chart" title="No usage in this window" body="Pick a longer window, or switch to All to include sessions run outside Otto." />
+    <EmptyState icon="chart" title="No usage in this window" body={admin && usage.ottoOnly ? 'Choose a longer window or turn off Otto sessions only in More actions.' : 'Choose a longer window.'} />
   {:else}
     {#if usage.reportError}
       <LoadState what="the usage report" error={usage.reportError} onretry={() => void usage.loadReport()} loading={usage.reportLoading} />

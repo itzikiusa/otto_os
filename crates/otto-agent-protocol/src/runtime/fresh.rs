@@ -20,9 +20,10 @@ pub(super) struct Switch {
 /// What a switch replaced, put back when its first prompt fails.
 struct Before {
     provider: RuntimeProvider,
-    /// `meta.provider_slug` before (only that key is put back: a pin or
+    /// Provider metadata before (only these keys are put back: a pin or
     /// "seen" patched meanwhile stays).
     slug: Option<serde_json::Value>,
+    account: Option<serde_json::Value>,
     model: Option<String>,
     effort: Option<String>,
     model_from_provider: bool,
@@ -36,7 +37,8 @@ struct Before {
 impl Before {
     fn restore(self, st: &mut State) {
         st.session.provider = self.provider;
-        set_slug(st, self.slug);
+        swap_meta(st, PROVIDER_SLUG_META_KEY, self.slug);
+        swap_meta(st, "account_id", self.account);
         st.session.model = self.model;
         st.session.effort = self.effort;
         st.model_from_provider = self.model_from_provider;
@@ -48,15 +50,19 @@ impl Before {
     }
 }
 
-/// Set (or with `None` remove) `meta.provider_slug`, returning what it was.
-fn set_slug(st: &mut State, to: Option<serde_json::Value>) -> Option<serde_json::Value> {
+/// Set (or with `None` remove) one provider field, returning its old value.
+fn swap_meta(
+    st: &mut State,
+    key: &str,
+    to: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
     let mut meta = match st.session.meta.take() {
         Some(serde_json::Value::Object(m)) => m,
         _ => serde_json::Map::new(),
     };
     let was = match to {
-        Some(v) => meta.insert(PROVIDER_SLUG_META_KEY.into(), v),
-        None => meta.remove(PROVIDER_SLUG_META_KEY),
+        Some(v) => meta.insert(key.into(), v),
+        None => meta.remove(key),
     };
     st.session.meta = (!meta.is_empty()).then_some(serde_json::Value::Object(meta));
     was
@@ -81,10 +87,17 @@ fn switch_to(st: &mut State, sw: Switch, model: Option<String>) -> Before {
         &sw.slug,
         handoff::BUDGET_TOKENS,
     );
-    let slug = set_slug(st, sw.meta_slug.clone().map(Into::into));
+    let slug = swap_meta(
+        st,
+        PROVIDER_SLUG_META_KEY,
+        sw.meta_slug.clone().map(Into::into),
+    );
     let before = Before {
         provider: std::mem::replace(&mut st.session.provider, sw.provider),
         slug,
+        // A subscription profile belongs to the old provider. A handoff
+        // targets the newly selected provider's own login.
+        account: swap_meta(st, "account_id", None),
         model: std::mem::replace(&mut st.session.model, model.clone()),
         effort: st.session.effort.take(),
         model_from_provider: std::mem::replace(&mut st.model_from_provider, false),
@@ -134,6 +147,19 @@ impl AgentRuntime {
             }
             None => req,
         };
+        // Closed threads can retain queued prompts. Refuse before reserving
+        // a linked slot for the replacement; no pump runs while closed.
+        let closed = live.lock().session.status == RuntimeSessionStatus::Closed;
+        if closed {
+            let queued = !live.lock().proj.queue.is_empty();
+            if queued {
+                return Err(Error::Conflict(busy_message(
+                    &live.lock(),
+                    "starting fresh",
+                )));
+            }
+            self.reserve_linked_reopen(id, live).await?;
+        }
         let (old_native, old_thread, was_closed, dropped, before) = {
             let mut st = live.lock();
             // Only background work left, and the person said to stop it:
@@ -156,8 +182,7 @@ impl AgentRuntime {
             let old_thread = st.proj.thread.take();
             let was_closed = st.session.status == RuntimeSessionStatus::Closed;
             if was_closed {
-                st.session.status = RuntimeSessionStatus::Dormant;
-                let _ = live.persist.send(PersistOp::Opened);
+                Self::mark_reopened(live, &mut st);
             }
             st.fresh_starting = true;
             let before = switch.map(|sw| switch_to(&mut st, sw, model));
@@ -193,6 +218,7 @@ impl AgentRuntime {
             st.session.native_thread_id = old_native.clone();
             let restored = old_thread.unwrap_or(ProviderThread {
                 native_thread_id: old_native,
+                goal: None,
                 context_usage: None,
                 updated_at: Utc::now(),
             });

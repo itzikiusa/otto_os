@@ -25,7 +25,7 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const GitLandingLazy = lazyComponent(() => import('./GitLanding.svelte'));
-  import { viewport } from '../../lib/stores/viewport.svelte';
+  import { TABLET_MAX, viewport } from '../../lib/stores/viewport.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -83,7 +83,10 @@
   // The verbs load with the repo view, not with the landing's list.
   const GitToolbarLazy = lazyComponent(() => import('./GitToolbar.svelte'));
   // Reserve room for both tab strips before overflow takes the Git verbs.
-  const TABS_MIN = 0.38;
+  // Sidebars and splits reduce the actual page width even on a wide monitor.
+  // Leave space for the active repository before the pinned verbs add labels.
+  let pageWidth = $state(0);
+  const compactToolbar = $derived(viewport.navDrawer || (pageWidth > 0 && pageWidth <= TABLET_MAX));
   const FocusViewLazy = lazyComponent(() => import('./FocusView.svelte'));
   // The Add repository sheet loads on first open.
   const AddRepoSheetLazy = lazyComponent(() => import('./AddRepoSheet.svelte'));
@@ -361,7 +364,7 @@
         {repoId}
         status={activeStatus}
         {pinnedActions}
-        compact={viewport.navDrawer}
+        compact={compactToolbar}
         accent
         oncompose={() => openRepo(repoId, 'changes')}
         onstatus={(status) => git.setStatus(repoId, status)}
@@ -373,7 +376,7 @@
   {/if}
 {/snippet}
 
-  <div class="gitpage">
+  <div class="gitpage" bind:clientWidth={pageWidth}>
     <!-- Unified toolbar: the open-repo tabs sit inline in the page header
          (like a document window's tab strip), so an open repo costs no extra
          chrome row. -->
@@ -383,7 +386,7 @@
       class="git-header"
       tabs={viewport.navDrawer ? (activeRepo && !focusView && !notFound ? phoneTabs : undefined) : desktopTabs}
       tabsPlacement={viewport.navDrawer ? 'below' : 'inline'}
-      tabsMin={TABS_MIN}
+      tabsMin={compactToolbar ? 0.5 : 0.62}
       more={viewport.navDrawer || (activeRepo && !focusView && !notFound) ? () => [
         ...(activeRepo && !focusView && !notFound ? [
           ...(toolbar?.menuItems() ?? []),
@@ -493,19 +496,22 @@
   /* The repo strip can use the room freed by actions that move into ⋯. */
   .gitpage :global(.git-header .ph-tabs-inline) {
     flex: 1 1 0;
+    min-inline-size: var(--ph-tabs-max, 0px);
     max-inline-size: none;
   }
   .gitpage :global(.git-header .ph-tabs-inline + .ph-actions-wrap) {
     flex: 0 1 auto;
   }
   .git-header-tabs {
+    flex: 1 1 0;
     display: flex;
     align-items: center;
     min-inline-size: 0;
   }
   .git-views {
     min-inline-size: 0;
-    max-inline-size: 60%;
+    flex-shrink: 0;
+    max-inline-size: min(36%, 248px);
   }
   .phone-views {
     flex: 1;

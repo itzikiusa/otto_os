@@ -26,7 +26,7 @@
   let navW = $state(loadPaneWidth(NAV_W_KEY, 250, 190, 380));
   // A phone (the one phone signal): categories and the page are one screen
   // each — list → page with a back button — instead of a 250 px list beside a 100 px page.
-  const narrow = $derived(viewport.isPhone);
+  const narrow = $derived(viewport.navDrawer);
   let showList = $state(false);
   let searchQuery = $state('');
   let expandedGroups = $state<Record<string, boolean>>({
@@ -192,7 +192,7 @@
           type="search"
           dir="ltr"
           aria-label="Search settings"
-          placeholder="Search settings (goroot, jdk, font, inlay…)"
+          placeholder="Search settings"
           bind:value={searchQuery}
           data-autofocus
           data-testid="ide-settings-search"
@@ -346,16 +346,18 @@
 </Modal>
 
 <style>
-  /* Bleed over the Modal body's padding (4 px top, 16 px sides and bottom) exactly: a flat
-     −16 px clipped the search field at the top and left a 32 px band above the footer. */
-  .st-modal { display: flex; block-size: calc(100% + 20px); min-block-size: 460px; min-inline-size: 0; margin: -4px -16px -16px; overflow: hidden; }
-  .st-modal.narrow { min-block-size: 0; }
+  /* Hand the available height to the list and section. Their contents scroll
+     independently while search, section navigation and Apply stay reachable. */
+  :global(.sheet-body:has(> .sheet-body-inner > .st-modal)) {
+    display: flex; flex-direction: column; min-inline-size: 0; padding: 0; overflow: hidden;
+  }
+  :global(.sheet-body-inner:has(> .st-modal)) { display: flex; flex: 1; min-block-size: 0; }
+  .st-modal { display: flex; flex: 1; min-block-size: 0; min-inline-size: 0; overflow: hidden; }
   .st-modal.narrow .st-left { flex: 1; }
   .st-modal.narrow:not(.list) .st-left, .st-modal.narrow.list .st-right { display: none; }
   .st-nav-arrows.hidden-narrow { display: none; }
   .st-list-btn { min-block-size: 36px; flex-shrink: 0; }
-  /* The -16px modal margin tucks the column's top under the header: pad it back so the search box isn't clipped. */
-  .st-left { flex-shrink: 0; display: flex; flex-direction: column; background: var(--bg-sidebar); border-inline-end: 1px solid var(--separator); min-inline-size: 0; min-block-size: 0; padding-block-start: 16px; }
+  .st-left { flex-shrink: 0; display: flex; flex-direction: column; background: var(--bg-sidebar); border-inline-end: 1px solid var(--separator); min-inline-size: 0; min-block-size: 0; }
   .st-search-box {
     display: flex; align-items: center; gap: 6px; margin: 10px 10px 6px; padding: 6px 8px;
     border: 1px solid var(--control-border); border-radius: var(--radius-s); background: var(--surface); color: var(--text-dim);
@@ -369,7 +371,7 @@
     border-block-end: 1px solid var(--border); background: var(--surface); flex-shrink: 0;
   }
   .st-nav-arrows { display: inline-flex; align-items: center; gap: 2px; }
-  .st-crumbs { display: flex; align-items: center; gap: 6px; font-size: var(--fs-s); min-inline-size: 0; }
+  .st-crumbs { display: flex; align-items: center; gap: 6px; font-size: var(--fs-s); min-inline-size: 0; overflow-wrap: anywhere; }
   .st-crumb-link { border: 0; background: transparent; padding: 0; color: var(--accent-text); font-size: var(--fs-s); font-weight: 500; cursor: pointer; }
   .st-crumb-link:hover { text-decoration: underline; }
   .st-crumb-cur { font-weight: 600; color: var(--text); }

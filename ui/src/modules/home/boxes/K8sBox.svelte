@@ -204,6 +204,10 @@
     padding: 2px 6px;
     cursor: pointer;
   }
+  @media (pointer: coarse) {
+    .bar, .seg { flex-wrap: wrap; }
+    .seg button { min-block-size: 36px; min-inline-size: 36px; }
+  }
   .seg button.on {
     background: var(--accent-soft-strong);
     color: var(--accent-text);

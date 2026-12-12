@@ -172,7 +172,12 @@
   const showSystem = $derived(transcript.showSystem);
   const isCodex = $derived(ctx.provider === 'codex');
   const agentName = $derived(providerName(ctx.provider));
-  let sysOpen = $state(false);
+  let localSystem = $state(false);
+  const sysOpen = $derived(ctx.detail?.('system:' + item.id) ?? localSystem);
+  function toggleSystem(): void {
+    if (ctx.setDetail) ctx.setDetail('system:' + item.id, !sysOpen);
+    else localSystem = !sysOpen;
+  }
   const sysNotes = $derived<SystemNote[]>(item.system);
   const visibleBlocks = $derived(
     segs.filter((s) => {
@@ -186,12 +191,14 @@
   // Live / waiting responses stay flat: the reader follows the work as it happens.
   const fold = $derived(nested || live || waiting ? null : foldResponse(visibleBlocks));
   /** Your own open / close of this fold; null follows "Show all work". */
-  let foldPref = $state<boolean | null>(null);
+  let localFold = $state<boolean | null>(null);
+  const foldPref = $derived(ctx.detail?.('fold:' + item.id) ?? localFold);
   const foldShown = $derived(!!fold && (current || ctx.revealId === item.id || (foldPref ?? !!ctx.expandAll)));
   function toggleFold(): void {
     const next = !foldShown;
     if (!next && ctx.revealId === item.id) ctx.revealId = null;
-    foldPref = next;
+    if (ctx.setDetail) ctx.setDetail('fold:' + item.id, next);
+    else localFold = next;
   }
   const stats = $derived(fold ? foldStats(fold.body) : null);
   const firstStepsIdx = $derived(visibleBlocks.findIndex((s) => s.kind === 'steps'));
@@ -225,7 +232,7 @@
 
 {#snippet sysChip()}
   {#if sysNotes.length}
-    <button class="sys-chip" class:on={sysOpen} onclick={() => (sysOpen = !sysOpen)} aria-expanded={sysOpen || showSystem} title="System notes attached to this turn (reminders, hooks, attachments)">
+    <button class="sys-chip" class:on={sysOpen} onclick={toggleSystem} aria-expanded={sysOpen || showSystem} title="System notes attached to this turn (reminders, hooks, attachments)">
       <Icon name="info" size={12} /> {sysNotes.length} system
     </button>
   {/if}
@@ -402,7 +409,10 @@
     min-width: 0;
     scroll-margin-block: 16px;
   }
-  .turn:not(.current):not(.live) {
+  /* While paging, the overlap is measured before moving the scroll position.
+     WebKit swaps estimated heights during that move, triggering a resize
+     loop. Keep the bounded history window measurable and defer the live tail. */
+  :global(:not(.chat-history)) > .turn:not(.current):not(.live) {
     content-visibility: auto;
     contain-intrinsic-size: auto 180px;
     contain: layout style;

@@ -22,6 +22,10 @@ pub(super) fn mask_secrets(mut body: RuntimeEventBody, secrets: &[String]) -> Ru
         }
         RuntimeEventBody::ProviderThreadUpdated { provider_thread } => {
             mask_opt(&mut provider_thread.native_thread_id, secrets);
+            if let Some(goal) = &mut provider_thread.goal {
+                mask_str(&mut goal.objective, secrets);
+                mask_str(&mut goal.status, secrets);
+            }
         }
         RuntimeEventBody::ProviderTurnUpdated { provider_turn } => {
             mask_opt(&mut provider_turn.model, secrets);

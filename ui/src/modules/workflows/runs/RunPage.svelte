@@ -27,12 +27,13 @@
   import type { NodeRunState, RuntimeSession, Workflow, WorkflowGraph, WorkflowRun, WorkflowVersion } from '../../../lib/api/types';
   import { runDeepLink } from '../runRoute';
   import { RunSync } from '../runSync.svelte';
-  import { graphCriteria } from '../goal/goalCheck';
+  import { goalWorkPrompt, graphCriteria } from '../goal/goalCheck';
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../../lib/components/side/ListPane.svelte';
   import RunOverview from './RunOverview.svelte';
   import StepList from './StepList.svelte';
   import StepPane from './StepPane.svelte';
+  import GoalSummary from '../../../lib/components/GoalSummary.svelte';
   import { cancelQueued, pauseRun, rereview, resumeRun, retryStep, steerRun, stopRun } from './runActions';
   import { fallbackState, runMetrics, runTitle, runWord, stepDuration } from './runWords';
   import { annotateRetriedChildren, defaultSelection, entrySteps, loopChildren, mergeStepChildren, orderSteps, RESULT, reuseMergedNode, settledNodes, stepNumber, type MergedNodeCacheEntry, type StepChild } from './stepOrder';
@@ -329,6 +330,7 @@
   const criteria = $derived(graphCriteria(graph));
   const failedNode = $derived(run?.overview?.failed_step?.node_id ?? run?.nodes.find((n) => n.status === 'error')?.node_id ?? null);
   const workflowTitle = $derived(workflowName || workflowLabel || 'Workflow');
+  const assignment = $derived(!fellBackToCurrentDef ? goalWorkPrompt(graph) : null);
   const title = $derived(run ? runTitle({ overview: run.overview ?? null, message: null, branch: null, repo: null, pr: null, workflowName: workflowTitle }) : 'Run');
   const runLabel = $derived(run ? `Run #${run.id.slice(-8)}` : 'Run');
   const metrics = $derived(run ? runMetrics(run, now) : undefined);
@@ -517,6 +519,13 @@
           {/if}
         {/snippet}
         <div class="pane-col">
+          {#if openStep && run.overview?.goal}
+            {@const goal = run.overview.goal}
+            <GoalSummary name="Workflow goal" status={badgeWord.word}
+              objective={workflowTitle.replace(/^Goal · /, '')} progress={run.overview.headline}
+              detail={[`Iteration ${goal.iteration} of ${goal.max_iterations} · ${goal.criteria_met} of ${goal.criteria_total} criteria met`, assignment].filter(Boolean).join('\n\n')}
+              waiting={goal.awaiting?.length ? 'Needs you' : null} action="Criteria" onaction={() => openStepTab(RESULT, 'criteria')} />
+          {/if}
           <StepPane {run} {sync} {workspaceId} {runState} cardNode={pushed || runState !== 'failed' ? null : failedNode} step={openStep} childId={selected.child} stepNo={openStep ? stepNumber(steps, openStep) : null} stepCount={steps.length} {now} tab={askedTab} {criteria} onselectchild={openStep ? selectChild : undefined} onprev={goPrevStep} onnext={goNextStep} hasPrev={hasPrevStep} hasNext={hasNextStep} />
         </div>
       </ListDetail>

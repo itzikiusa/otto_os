@@ -15,6 +15,7 @@
   import type { McpAutoApproveRef, McpOttoToolInfo, UpdateMcpOttoServerReq } from '../../lib/api/types';
   import { mcpCpExtraApi } from './cp-api';
   import { catalogRows, firstSentence, toolState } from './toolCatalog';
+  import { personalSlackTool, slackBotTool } from '../../lib/mcpApprovals';
 
   interface Props {
     tools: McpOttoToolInfo[];
@@ -84,7 +85,7 @@
   }
 
   const globalToolRule = (t: McpOttoToolInfo): McpAutoApproveRef | undefined =>
-    t.auto_approved_by?.find((r) => r.scope === 'global' && r.target_kind === 'tool');
+    t.auto_approved_by?.find((r) => r.scope === 'global' && r.target_kind === 'tool' && !r.narrowed);
   function globalCategoryRule(cat: string, list: McpOttoToolInfo[]): McpAutoApproveRef | undefined {
     for (const t of list) {
       const rule = t.auto_approved_by?.find((r) => r.scope === 'global' && r.target_kind === 'category' && r.target === cat);
@@ -95,12 +96,13 @@
   const otherRules = (t: McpOttoToolInfo): McpAutoApproveRef[] => (t.auto_approved_by ?? []).filter((r) => r.id !== globalToolRule(t)?.id);
   function ruleBadge(rule: McpAutoApproveRef): string {
     const where = rule.scope === 'global' ? 'everywhere' : rule.scope === 'workspace' ? 'in a workspace' : 'for one session';
+    if (rule.narrowed) return `for matching arguments ${where}`;
     return rule.target_kind === 'category' ? `${rule.target} writes ${where}` : where;
   }
 
   async function confirmAuto(what: string, irreversible: boolean): Promise<boolean> {
     const first = await confirmer.ask(
-      `Auto-approve ${what} everywhere? Agents and external clients will run it without a human approval. Every call is still audited as “Auto approved”, and you can turn this off here at any time.`,
+      `Auto-approve ${what} everywhere? Agents and external clients can run matching calls without asking. Sensitive actions still require approval. Every call is audited.`,
       { title: 'Auto-approve', confirmLabel: 'Auto-approve', danger: true },
     );
     if (!first || !irreversible) return first;
@@ -143,11 +145,11 @@
           ? [
               { separator: true },
               {
-                label: `Auto-approve every ${cat} write`,
+                label: `Auto-approve eligible ${cat} writes`,
                 checked: !!rule,
                 disabled: off || !approvalsOn,
-                title: 'One rule for the category: its tools that change things (and future ones) run without asking — never an irreversible tool.',
-                action: () => void setRule('category', cat, rule, !rule, `every ${cat} write (except irreversible tools)`, false),
+                title: 'Includes future tools in this category. Excludes irreversible and sensitive actions.',
+                action: () => void setRule('category', cat, rule, !rule, `eligible ${cat} writes (including future tools)`, false),
               },
             ]
           : []),
@@ -159,7 +161,7 @@
   /** Markdown-ish descriptions: `inline code` renders as code. */
   const descParts = (text: string | null | undefined) =>
     (text ?? '').split('`').map((t, i) => ({ text: t, code: i % 2 === 1 })).filter((p) => p.text !== '');
-  const stateTone = (s: string) => (s === 'Runs without asking' ? 'warn' : s === 'Off' ? 'dim' : '');
+  const stateTone = (s: string) => (s === 'Off' ? 'dim' : s === 'Allowed' || s === 'Asks first' ? '' : 'automatic');
 </script>
 
 <section class="catalog" aria-labelledby="mcp-tools-title" data-testid="mcp-tool-catalog">
@@ -171,13 +173,11 @@
     <input dir="ltr" class="input filter" type="search" placeholder="Search tools…" bind:value={filterInput} aria-label="Search tools" />
   </div>
   <p class="dim small note">
-    Agents and external clients may call the tools that are on. A tool that can change things asks a person first unless an
-    auto-approve rule covers it; every call is audited.
+    Enabled tools are available to agents and external clients. Otto records every call.
   </p>
   {#if !approvalsOn}
     <p class="warn" data-testid="mcp-approvals-globally-off">
-      Approval prompts are turned off globally (<code>mcp_require_approval_dangerous</code>), so no otto.* call asks first — the
-      auto-approve rules have no effect until that is turned back on.
+      Default approvals are off. Sensitive actions and agent rules can still require confirmation.
     </p>
   {/if}
   <div class="tc-list" {@attach lw.attach}>
@@ -202,6 +202,7 @@
           <span class="t-meta">
             <span class="t-name"><span class="mono">{t.name}</span>{#if t.mutating}<span class="mut">can change things</span>{/if}</span>
             <span class="t-desc">{shortDescByName.get(t.name) ?? ''}</span>
+            <span class="compact-state">{state}</span>
           </span>
           <span class="t-state {stateTone(state)}">{state}</span>
           <button class="icon-btn" aria-label="Details for {t.name}" title="Details" data-testid="mcp-tool-details-{t.name}" onclick={() => (detailName = t.name)}>
@@ -217,14 +218,21 @@
 
 {#if detail}
   {@const own = globalToolRule(detail)}
+  {@const bot = slackBotTool(detail.name)}
+  {@const personal = personalSlackTool(detail.name)}
   <Modal title={detail.name} width={560} onclose={() => (detailName = null)}>
     <p class="t-full">{#each descParts(detail.description) as part, i (i)}{#if part.code}<code>{part.text}</code>{:else}{part.text}{/if}{/each}</p>
     <p class="dim small">{toolState(detail, approvalsOn)}{detail.mutating ? ' · can change things' : ' · read-only'}{detail.irreversible ? ' · irreversible' : ''}</p>
-    {#if detail.mutating && detail.enabled}
-      <label class="ask-toggle" title="On: calls run without asking a person — still audited. Off: a person approves each call.">
+    {#if bot || personal}
+      <p class="small">Agents must ask each time they act as you in Slack.{bot ? ' Auto-approval covers the workspace bot only.' : ''}</p>
+    {:else if detail.person_only}
+      <p class="small">Agents need your approval every time they use this tool.</p>
+    {/if}
+    {#if detail.mutating && detail.enabled && (!(personal || detail.person_only) || own)}
+      <label class="ask-toggle" title="This rule applies in all workspaces. Other rules remain in effect.">
         <input type="checkbox" data-testid="mcp-auto-{detail.name}" checked={!!own} disabled={off || !approvalsOn}
-          onchange={(event) => void setRule('tool', detail.name, own, event.currentTarget.checked, detail.name, !!detail.irreversible, event.currentTarget)} />
-        <span>Auto-approve everywhere</span>
+          onchange={(event) => void setRule('tool', detail.name, own, event.currentTarget.checked, bot ? `${detail.name} as the bot` : detail.name, !!detail.irreversible, event.currentTarget)} />
+        <span>{bot ? 'Auto-approve bot calls everywhere' : 'Auto-approve everywhere'}</span>
       </label>
       {#each otherRules(detail) as rule (rule.id)}<p class="noask small" title={rule.name}>Auto-approved {ruleBadge(rule)}</p>{/each}
     {/if}
@@ -346,7 +354,10 @@
     font-size: var(--fs-s);
     color: var(--text);
   }
-  .t-state.warn {
+  .compact-state {
+    display: none;
+  }
+  .t-state.automatic {
     color: var(--warning);
     font-weight: 600;
   }
@@ -358,8 +369,7 @@
     overflow-wrap: anywhere;
     line-height: 1.5;
   }
-  .t-full code,
-  .warn code {
+  .t-full code {
     font-size: var(--fs-xs);
     padding: 0 var(--sp-2);
     border-radius: var(--radius-s);
@@ -390,8 +400,13 @@
     .filter {
       flex-basis: 100%;
     }
-    .t-state {
+    .t-state, .t-desc, .mut {
       display: none;
+    }
+    .compact-state {
+      display: block;
+      color: var(--text-dim);
+      font-size: var(--fs-s);
     }
   }
   @media (pointer: coarse) {

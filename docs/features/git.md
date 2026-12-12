@@ -41,11 +41,12 @@ store via `localStorage`).
 Each repo tab has three views: **History** (the commit graph — always where a
 repo opens), **Pull requests** and **Review**. There is no separate Changes
 view: the working tree is History's **WIP** row. A repo with uncommitted
-changes opens on History with the WIP row selected (the stage / commit panel
-in the right pane); a clean one opens on its checked-out commit (on a phone,
-on the commit list). A remembered "changes" view, a `#/git/<repo>/changes`
-link or an agent's "show the working tree" request all land there. A
-conflicted merge surfaces a temporary **Resolve conflicts** view.
+changes opens on History with the WIP row selected in the Changes pane. Phones
+open Changes in a sheet. On a narrow desktop or tablet, select WIP to open the
+sheet. A clean repo opens on its checked-out commit or the phone's commit list.
+**More actions → Open changes**, a `#/git/<repo>/changes` link or an agent's
+"show the working tree" request opens the same working tree. A conflicted merge
+surfaces a temporary **Resolve conflicts** view.
 
 ### Where everything lives
 
@@ -387,12 +388,13 @@ are safe to delete. Hover it for "Already in develop, main — safe to delete".
 Above the graph sits a **search box** (⌘F / Ctrl+F focuses it). Typing runs the
 query **on the daemon** — `git log --all --grep=<text> --fixed-strings
 --regexp-ignore-case` — rather than filtering the rows already on screen, so a
-match is found even when it is thousands of commits back. The **Author** chip
-switches the query from the subject to `--author=`. A banner reports
-`N matches for "…"` with a **Clear**; clicking a result selects that commit in
-the graph. Patterns are literal (a `*` or `(` matches itself, and no regex can
-stall the search) and case-insensitive for ASCII — every git spawn runs under
-`LC_ALL=C`, so non-ASCII case folding is not applied.
+match is found even when it is thousands of commits back. Use **Search by** to
+switch between **Message**, **Author**, **Path** and **Code**. Choose **Current
+branch** to narrow the search and the graph together. Click a result to reveal
+the commit. Refocus the search box to return to the same place in the results.
+**Clear** resets the search. Message and author patterns are literal, so a
+`*` or `(` matches itself. Git runs under `LC_ALL=C` and ignores case for ASCII
+characters only.
 
 ### File history & blame
 
@@ -429,20 +431,27 @@ repository path share the header's single **⋯** menu.
 
 ## 5. Stage / commit / discard / diff
 
-The graph’s **WIP** panel is the working-tree view, backed by `git status`;
-History opens on it when the tree is dirty, with every change counted as
-included (the index is untouched until you leave a file out or commit) and the
-first file's diff open. The message is drafted by an agent **only when you press
-Draft with agent** — never on open, on a change to the included files, or on a
-reload (each draft spends tokens). A requested draft keeps running while you are on
-another tab or page and lands when you return; Cancel, closing the repository's
-tab, committing, or leaving every file out ends it. One primary
-follows the checkout: **Commit and push** (Commit only beside it), then — on
-the new commit, which History selects — **Create pull request** or **Open pull
-request** (Push and Publish are the header's verbs). Hunk tools need the index
-written: leave a file out, or use the Included header's **−** (unstage all). It lists **Conflicts** (only when present), **Unstaged files**
-(tracked), **Untracked files** (only when present) and **Staged files**, each
-a collapsible section with a count. Rows show the status letter (M/A/D/R/U),
+The **WIP** panel shows the working tree from `git status`. A dirty checkout
+starts with every change included. This leaves the Git index untouched until
+you exclude a file or commit. On a wide screen the first diff opens with the
+panel. The commit message and actions sit below the file list. Otto keeps a
+separate draft per repo across navigation and failed commits. A successful
+local commit clears the submitted message, even if the push fails. Undo
+restores the message unless you started another draft.
+
+Each agent draft spends tokens. Press **Draft with agent** to start one. It
+keeps running when you switch tabs or pages and appears when you return.
+Cancel, closing the repository's tab, committing or leaving every file out
+ends it.
+
+Use **Commit only** to keep the commit local or **Commit and push** to send it
+to the displayed destination. History selects the new commit and shows
+**Create pull request** or **Open pull request** when available. Push and
+Publish live in the Git toolbar. For a partial commit, select **Pick hunks** in
+the diff, then stage the hunks you want.
+
+The file list groups conflicts, tracked changes, new files and included files
+in collapsible sections. Rows show the status letter (M/A/D/R/U),
 the file name with its directory dimmed beside it, and `+/−` line counts (one
 `summary=true` numstat per side, skipped past 2,000 files). The folder button
 in the header switches between the folder tree (the default, ordered by

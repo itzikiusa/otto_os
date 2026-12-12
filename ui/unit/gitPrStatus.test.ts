@@ -14,7 +14,7 @@ const checks = (states: string[]): PrChecksResp => ({
   checks: states.map((state, i) => ({ name: `c${i}`, state, url: state === 'failure' ? `https://ci/${i}` : null })) as PrChecksResp['checks'],
 });
 
-test('failing checks lead, with the count and the page "Fix checks" opens', () => {
+test('failing checks lead, with the count and the page "Open failed check" opens', () => {
   const s = prStatusLine(base, checks(['success', 'failure', 'failure', 'success']), null);
   assert.deepEqual(s, { words: '2 of 4 checks failing', tone: 'danger', next: 'fix-checks', failingUrl: 'https://ci/1', blocked: 'Checks failing' });
 });

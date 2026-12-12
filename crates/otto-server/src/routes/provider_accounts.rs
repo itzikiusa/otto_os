@@ -20,6 +20,7 @@ pub fn routes() -> Router<ServerCtx> {
         .route("/auth/provider-accounts", get(list).post(create))
         .route("/auth/provider-accounts/{id}/login", post(login))
         .route("/auth/provider-accounts/{id}/status", get(status))
+        .route("/auth/provider-accounts/{id}/models", get(models))
         .into_router()
 }
 
@@ -151,6 +152,15 @@ fn status_slot(user_id: &str, account_id: &str) -> StatusSlot {
     m.entry((user_id.to_string(), account_id.to_string()))
         .or_default()
         .clone()
+}
+
+/// Catalog metadata only. No login check or provider process on the picker path.
+async fn models(
+    Path(id): Path<Id>,
+    State(ctx): State<ServerCtx>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<Vec<otto_core::api::ProviderModelOption>>> {
+    Ok(Json(ctx.manager.codex_account_models(&user.id, &id).await?))
 }
 
 async fn status(

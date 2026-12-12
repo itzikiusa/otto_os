@@ -104,10 +104,20 @@ test('a subagent’s approval is answered in the parent, and one Stop stops the 
     await page.emulateMedia({ colorScheme: scheme });
     await page.screenshot({ path: info.outputPath(`subagent-approval-desktop-${scheme}.png`), animations: 'disabled' });
   }
-  await card.getByRole('button', { name: /^Allow once/ }).first().click();
+  const composer = thread.getByTestId('runtime-composer');
+  await composer.fill('Continue later 👋');
+  const allow = card.getByRole('button', { name: /^Allow once/ }).first();
+  for (let i = 0; i < 20 && !(await allow.evaluate(el => el === document.activeElement)); i++) {
+    await page.keyboard.press('Shift+Tab');
+  }
+  await expect(allow).toBeFocused();
+  await page.keyboard.press('Enter');
   const answers = () => page.evaluate(() => ((window as unknown as { __mockRuntime: { answers?: { id: string; decision: string }[] } }).__mockRuntime.answers ?? []));
   await expect.poll(answers).toEqual([expect.objectContaining({ id: '01M84S0000000000000000000A', decision: 'accept' })]);
   await expect(card).toHaveCount(0);
+  await expect(composer).toHaveValue('Continue later 👋');
+  await expect(composer).toBeFocused();
+  await composer.clear();
 
   await thread.getByTestId('runtime-bg-stop').click();
   const stops = () => page.evaluate(() => ((window as unknown as { __mockRuntime: { familyStops?: unknown[] } }).__mockRuntime.familyStops ?? []));
@@ -148,7 +158,8 @@ test('a subagent opens as a tab beside its parent; ⌘-click and the setting ope
   await expect(sec.getByRole('radio', { name: 'Main view' })).toHaveAttribute('aria-checked', 'true');
   await page.evaluate(() => (location.hash = '#/threads/rt_sub_lead'));
   await expect(page.getByTestId('runtime-thread-rt_sub_lead')).toBeVisible({ timeout: 15_000 });
-  await page.getByTestId('runtime-thread-rt_sub_lead').getByTestId('runtime-child-group-toggle').click();
+  // The parent's explicit choice survives child navigation and Settings.
+  await expect(thread.getByTestId('runtime-child-group-toggle')).toHaveAttribute('aria-expanded', 'true');
   await page.getByTestId('runtime-thread-rt_sub_lead').getByTestId('runtime-child-row-01M84S0000000000000000000B').getByTestId('runtime-item-open').click();
   // In the main view, not a tab.
   await expect(page.getByTestId('runtime-thread-01M84S0000000000000000000B').first()).toBeVisible();

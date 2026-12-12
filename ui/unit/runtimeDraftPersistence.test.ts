@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DraftPersistence, emptyDraft, acknowledgeDraft } from '../src/lib/stores/runtimeDraftPersistence.ts';
+import { DraftPersistence, emptyDraft, acknowledgeDraft, snapshotDraft } from '../src/lib/stores/runtimeDraftPersistence.ts';
 import {
   clampComposerCursor,
   clearComposerCursorStates,
@@ -17,6 +17,49 @@ test('late recovery keeps typing and restores untouched attachment fields', asyn
   const loading = p.load(); draft.text='new typing';
   pending.resolve({revision:1,draft:saved}); await loading;
   assert.equal(draft.text,'new typing'); assert.equal(draft.images[0]?.name,'a.png');
+});
+test('edits made before initial recovery are saved before another device can refresh them away', async () => {
+  for (const initial of [null, { ...emptyDraft(), text: 'old', images: [{ name: 'old.png', mime: 'image/png', data_base64: 'AQ==' }] }]) {
+    const draft = emptyDraft();
+    const pending = deferred<any>();
+    const writes: number[] = [];
+    let stored = initial;
+    let first = true;
+    const p = new DraftPersistence(draft, {
+      load: async () => {
+        if (first) { first = false; return pending.promise; }
+        return { revision: 8, draft: stored };
+      },
+      save: async (value, revision) => {
+        writes.push(revision);
+        stored = value;
+        return { revision: 8, draft: value };
+      },
+    }, () => true);
+    const loading = p.load();
+    const message = 'בדיקה 👩🏽‍💻 مرحبا 🇦🇪 ☀️ 👨‍👩‍👧‍👦';
+    draft.text = message;
+    draft.effort = '';
+    draft.images.push({ name: 'new.png', mime: 'image/png', data_base64: 'Ag==' });
+    const saving = p.save();
+    pending.resolve({ revision: 7, draft: initial });
+    await Promise.all([loading, saving]);
+    await p.syncIfClean();
+    assert.deepEqual(writes, [7]);
+    assert.equal(draft.text, message);
+    assert.equal(draft.effort, '');
+    assert.deepEqual(draft.images.map(i => i.name), initial ? ['old.png', 'new.png'] : ['new.png']);
+  }
+});
+test('the send snapshot is independent of mutable attachment and context metadata', () => {
+  const draft = emptyDraft();
+  draft.images = [{ name: 'before', mime: 'image/png', data_base64: 'AQ==' }];
+  draft.context = [{ id: 'a', kind: 'diff', text: 'before', label: 'Change' }];
+  const sent = snapshotDraft({ ...draft, pickedMode: null, freshContext: false });
+  draft.images[0].name = 'after';
+  draft.context[0].text = 'after';
+  assert.equal(sent.images[0].name, 'before');
+  assert.equal(sent.context[0].text, 'before');
 });
 test('saves serialize and drain the newest edit after an in-flight save', async () => {
   const pending = deferred<any>(); const draft = emptyDraft(); const calls:any[]=[];

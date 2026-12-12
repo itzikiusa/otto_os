@@ -13,12 +13,13 @@ import type { RuntimeProjection } from './projection';
 import { threadTokenTotal } from './turnUsage';
 
 /** What a pane is doing, in the strip's words. */
-export type PaneState = 'working' | 'needs-you' | 'answered' | 'failed' | 'stopped' | 'idle';
+export type PaneState = 'working' | 'needs-you' | 'answered' | 'unanswered' | 'failed' | 'stopped' | 'idle';
 
 export const PANE_STATE_LABEL: Readonly<Record<PaneState, string>> = {
   working: 'Working',
   'needs-you': 'Needs you',
   answered: 'Done',
+  unanswered: 'No answer',
   failed: 'Failed',
   stopped: 'Stopped',
   idle: 'Done',
@@ -39,7 +40,16 @@ export function runtimeState(s: RuntimeSession, p: RuntimeProjection | null | un
     return known ?? (s.status === 'closed' || s.status === 'dormant' ? 'stopped' : 'idle');
   }
   if (tone === 'failed') return 'failed';
-  if (tone === 'done') return 'answered';
+  if (tone === 'done') {
+    if (councilOf(s) && p.lastSequence >= s.last_sequence) {
+      // A denied tool can finish successfully without any reply. An older
+      // answer before a follow-up must not enable a comparison either.
+      const last = p.items.findLast((i) => !i.parent_item_id &&
+        (i.type === 'user_message' || (i.type === 'assistant_message' && i.text.trim())));
+      if (last?.type === 'user_message') return 'unanswered';
+    }
+    return 'answered';
+  }
   if (tone === 'stopped') return 'stopped';
   return 'idle';
 }
@@ -132,7 +142,7 @@ export interface StripModel {
   tokens: number;
 }
 
-const tokensOf = (p: RuntimeProjection | null | undefined): number => (p ? threadTokenTotal(p.turns) : 0);
+const tokensOf = (p: RuntimeProjection | null | undefined): number => (p ? threadTokenTotal(p.turns, p.session?.provider) : 0);
 
 /** The strip for `paneIds`: a council's seats (+ its latest synthesis) when
  *  all panes are one council, else one chip per pane. */
@@ -182,6 +192,7 @@ const seatList = (ns: number[]): string => (ns.length === 1 ? `model ${ns[0]}` :
  *  (the daemon refuses while one works) and at least one must have answered. */
 export function synthGate(chips: readonly StripChip[]): { enabled: boolean; reason: string } {
   const seats = chips.filter((x) => x.seat !== null && x.seat > 0);
+  if (chips.some((x) => x.seat === 0 && busy(x))) return { enabled: false, reason: 'Waiting for the last comparison' };
   const waiting = seats.filter(busy).map((x) => x.seat as number);
   if (waiting.length) return { enabled: false, reason: `Waiting for ${seatList(waiting)}` };
   if (!seats.some((x) => x.state === 'answered')) return { enabled: false, reason: 'No model has answered yet' };

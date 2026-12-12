@@ -330,4 +330,9 @@
     padding-block-start: var(--sp-6);
   }
   .runs-tab { display: inline-flex; align-items: center; gap: var(--sp-2); font-variant-numeric: tabular-nums; }
+  @media (pointer: coarse) {
+    .wf-root .segmented { block-size: auto; }
+    .segmented > button { min-block-size: var(--hit-min); }
+    .segmented > button::after { content: none; }
+  }
 </style>

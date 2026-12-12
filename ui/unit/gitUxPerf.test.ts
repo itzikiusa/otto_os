@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadSource } from './sourceHarness.ts';
+import { deferred, loadSource } from './sourceHarness.ts';
+import { componentFunctions } from './componentFunctions.ts';
 import { graphCache, type GraphSnapshot } from '../src/modules/git/graph-cache.ts';
 import { buildRepoTabMenu } from '../src/modules/git/repoTabFit.ts';
 import { computeSqueezeLevel } from '../src/modules/git/toolbarFit.ts';
@@ -136,6 +137,53 @@ test('graphSelection gitBridge.focus calls revealSha directly for commits older 
   await new Promise((r) => setImmediate(r));
 
   assert.deepEqual(log, ['loadUntil oldsha123456', 'scroll oldsha123456']);
+  assert.equal(gitBridge.focus, null, 'a remount must not replay a consumed jump over the saved row');
   assert.equal(sel.selectedSha, 'oldsha123456');
   assert.deepEqual(toasts, []);
+});
+
+test('switching tabs preserves a deep selection and scroll window while trimming unseen rows', () => {
+  const commits = Array.from({ length: 5000 }, (_, i) => ({ sha: String(i) }) as CommitInfo);
+  const snapshot: GraphSnapshot = {
+    refs: { local: [], remote: [], tags: [] } as unknown as RefsResp,
+    commits, stashes: [], stashesKnown: true, worktrees: [], submodules: [],
+    hasMore: false, skipCursor: commits.length,
+  };
+  graphCache.set('deep', snapshot);
+  graphCache.patchUi('deep', { selectedSha: '900', scrollTop: 780 * 32 });
+  graphCache.set('next', snapshot);
+  const deep = graphCache.get('deep')!;
+  assert.equal(deep.commits[900]?.sha, deep.selectedSha);
+  assert.ok(deep.commits.length < commits.length);
+  assert.equal(deep.skipCursor, deep.commits.length);
+  assert.ok(deep.hasMore);
+  graphCache.set('deep', snapshot);
+  assert.equal(graphCache.peek('next')?.commits.length, 500);
+  graphCache.patchUi('deep', { selectedSha: '12', scrollTop: 720 * 32 });
+  graphCache.set('next', snapshot);
+  assert.equal(graphCache.peek('deep')?.commits[750]?.sha, '750');
+  graphCache.drop('deep');
+  graphCache.drop('next');
+});
+
+test('a late page cannot add results or errors after changing the search field for the same text', async () => {
+  for (const fail of [false, true]) {
+    const old = deferred<{ sha: string }[]>();
+    const state = componentFunctions(new URL('../src/modules/git/GraphSearchBar.svelte', import.meta.url),
+      ['run', 'cancelPending', 'loadMoreHits'], {
+        queryComplete: true, mode: 'grep', ran: 'match', ranMode: 'grep', results: [{ sha: 'first' }],
+        loadingMoreHits: false, moreHits: true, nextOffset: 1, PAGE_HITS: 1, timer: null, inflight: null,
+        activeSha: null, searchError: null, searching: false, AbortController, isAbortError: () => false,
+        listEl: null, savedScroll: 0, searchUrl: (field: string) => field, loadErrorText: String,
+        api: { get: (field: string) => field === 'grep' ? old.promise : [{ sha: 'author-match' }] },
+      });
+    const pending = state.loadMoreHits();
+    state.mode = 'author';
+    await state.run('match');
+    if (fail) old.reject(new Error('late failure'));
+    else old.resolve([{ sha: 'obsolete-result' }]);
+    await pending;
+    assert.equal(state.searchError, null);
+    assert.deepEqual(Array.from(state.results, (c: any) => c.sha), ['author-match']);
+  }
 });
