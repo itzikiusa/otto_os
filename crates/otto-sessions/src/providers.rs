@@ -683,7 +683,10 @@ impl ProviderRegistry {
                             || a.starts_with("--conversation=")
                     });
                     let mut args = base_args.clone();
-                    if matches!(model_family.as_deref(), Some("claude" | "pi")) && !has_session_flag
+                    if matches!(
+                        model_family.as_deref(),
+                        Some("claude" | "gemini" | "grok" | "pi")
+                    ) && !has_session_flag
                     {
                         args.push("--session-id".into());
                         args.push("{sid}".into());
@@ -693,7 +696,7 @@ impl ProviderRegistry {
                         .map(|r| prepend_missing_inline(&inline_args, r));
                     let resume_args = match (explicit_resume, model_family.as_deref()) {
                         (Some(r), _) => Some(r),
-                        (None, Some("claude")) => {
+                        (None, Some("claude" | "gemini" | "grok")) => {
                             if !has_session_flag {
                                 let mut r = base_args;
                                 r.push("--resume".into());

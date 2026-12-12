@@ -75,7 +75,13 @@ fn matches_family_token(candidate: &str, fam: &str) -> bool {
     if fam.len() <= 2 {
         return false;
     }
-    // Longer names: the family glued to `work` (`claudework`, `agywork`) or
+    // Custom Claude logins also use unseparated aliases like claudeoffice.
+    // Match the config-dir resolver so the launcher supplies a session ID
+    // even when that alias is the executable as well as the provider slug.
+    if fam == "claude" && lower.starts_with("claude") {
+        return true;
+    }
+    // Other longer names: the family glued to `work` (`agywork`) or
     // followed by a non-letter (`claude2`) — never a bare prefix: `museum-cli`
     // is not Muse, `codexify` is not Codex.
     lower.starts_with(fam)
@@ -100,13 +106,9 @@ pub fn infer_model_family(explicit: Option<&str>, cmd: &str, name: &str) -> Opti
     if let Some(f) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return known(f);
     }
-    let base = cmd
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
+    // The registry and the usage scanner already isolated the executable.
+    // Splitting again loses the basename of paths such as /My Tools/claude.
+    let base = cmd.rsplit('/').next().unwrap_or("");
     [base, name].into_iter().find_map(|s| {
         MODEL_FAMILIES
             .iter()

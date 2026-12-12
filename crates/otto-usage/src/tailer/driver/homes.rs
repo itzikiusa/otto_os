@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use otto_core::provider::infer_model_family;
 use otto_transcript::claude_config::{
-    expand_home_path, parse_env_assignment, resolve_claude_config_dir, resolve_codex_home,
-    split_command_tokens,
+    expand_home_path, parse_env_assignment, provider_command_tokens, resolve_claude_config_dir,
+    resolve_codex_home,
 };
 use otto_transcript::roots::{Root, RootKind, RootsEnv, TranscriptRoots};
 use serde::Deserialize;
@@ -24,8 +24,8 @@ struct Provider {
 /// Match the launcher's command normalization before asking its family matcher.
 /// The model family may also be supplied for a completely opaque CLI alias.
 impl Provider {
-    fn family(&self, name: &str) -> Option<String> {
-        let tokens = split_command_tokens(&self.cmd);
+    fn family(&self, name: &str, home: &Path) -> Option<String> {
+        let tokens = provider_command_tokens(&self.cmd, home);
         let program = tokens
             .iter()
             .find(|t| *t != "env" && parse_env_assignment(t).is_none())
@@ -77,7 +77,7 @@ pub(super) fn discover(
     let overridden = env.is_overridden(Some(data));
     let specs = serde_json::from_value::<BTreeMap<String, Provider>>(providers).unwrap_or_default();
     for (name, spec) in specs {
-        let mut family = spec.family(&name);
+        let mut family = spec.family(&name, home);
         let vars = || spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
         let inferred = spec
             .model_family
@@ -166,7 +166,11 @@ mod tests {
         for name in ["work", "beta", "gamma", "chosen", "wrong"] {
             rollout(&home.join(name), name, None);
         }
+        fs::create_dir_all(home.join("My Tools")).unwrap();
+        fs::write(home.join("My Tools/claudeoffice"), "exec claude").unwrap();
+        fs::create_dir_all(home.join(".claudeoffice/projects")).unwrap();
         let providers = json!({
+            "office": {"cmd": "~/My Tools/claudeoffice"},
             "red": {"cmd": "~/bin/alias-script", "model_family":"codex"},
             "blue": {"cmd":"cbeta"},
             "green": {"cmd":"env CODEX_HOME=~/gamma codex"},
@@ -174,6 +178,11 @@ mod tests {
             "codex-other": {"cmd":"codex", "model_family":"grok","env":{"CODEX_HOME":"~/wrong"}}
         });
         let (roots, families) = discover(&RootsEnv::default(), home, &data, providers.clone());
+        assert_eq!(families["office"], "claude");
+        assert!(roots
+            .claude
+            .iter()
+            .any(|r| r.dir == home.join(".claudeoffice/projects")));
         for name in ["work", "beta", "gamma", "chosen"] {
             assert!(
                 roots

@@ -1,11 +1,11 @@
 # Usage & Cost Tracking
 
-Otto records **per-turn token counts and estimated USD cost** for the coding-agent CLIs
-it runs (Claude Code and Codex) without any manual instrumentation. A background
-**tailer** reads the transcript files those CLIs already write to disk; an embedded
-**ClickHouse** engine (managed locally on loopback) stores every turn as a row,
-with the four token classes broken out — **input, output, cache-read, cache-write** —
-plus an estimated cost. The same engine samples **system CPU / memory** telemetry,
+Otto shows **tokens, plan limits and session history**. A background reader
+imports Claude Code, Codex, Antigravity, Grok and Muse records. Gemini, OpenCode
+and Pi send counters through Threads. Sessions without counters still appear
+in history. Estimated cost is optional and can differ from subscription billing.
+The embedded **ClickHouse** engine (managed locally on loopback) stores reported
+**input, output, cache-read and cache-write** counts. It also samples **system CPU / memory** telemetry,
 exposes per-provider / per-day / per-session / per-feature rollups, and feeds
 **opt-in spend budgets** with a live `budget_exceeded` WebSocket alert.
 
@@ -91,10 +91,15 @@ sessions, and daemon restarts.
 | **Muse** | `~/.local/share/muse/sessions/YYYY/MM/DD/<session-id>/session.jsonl` and subagent logs | One `model_completed` record per model call. Subagents count toward the parent. Muse reports tokens without a price. |
 | **Antigravity (`agy`)** | `~/.gemini/{antigravity-cli,antigravity,antigravity-ide}/conversations/*.db` | Read-only per-step SQLite metadata supplies historical dates, models, and disjoint input/output/cache counts. JSONL mirrors are not summed again. |
 
-The Claude and Codex roots come from `otto_transcript::roots::TranscriptRoots::discover`,
-the same set History indexes, so a new root (another config dir, an account kind)
-reaches Usage and History together. `OTTO_TRANSCRIPT_ROOTS=<claude>:<codex>` replaces
-them; an isolated E2E daemon (`OTTO_E2E=1|true`) reads only `<data dir>/e2e-transcripts/`.
+Usage starts with the Claude and Codex directories indexed by History.
+It also checks configured providers, account-specific homes and Otto's Codex
+workspace directories. Multiple links to one directory count once.
+For a registered alias such as `claudeoffice`, the conventional lookup checks
+`~/.claude-office` before `~/.claudeoffice`. Use `CLAUDE_CONFIG_DIR` or
+`CODEX_HOME` in the provider settings to select a different location.
+Set the model family explicitly when a wrapper name gives no clue about its CLI.
+An `OTTO_TRANSCRIPT_ROOTS=<claude>:<codex>` override replaces normal discovery.
+An isolated E2E daemon (`OTTO_E2E=1|true`) reads only `<data dir>/e2e-transcripts/`.
 `GROK_HOME` and `ANTIGRAVITY_DATA_DIR` override/add provider roots for the
 normal daemon. Isolated E2E daemons ignore those environment overrides. Additional
 Antigravity backup/ACP and `~/.config/antigravity` roots are discovered as well.
@@ -158,8 +163,9 @@ transcript / store under its own id, the thread's `native_thread_id`
 Grok, Antigravity or Muse thread's turns bill to the thread and its workspace instead
 of `external`. A terminal session that holds the same id keeps it.
 
-Custom Claude sessions keep the provider name stored on their Otto session, such
-as `claude-work`. Unmatched transcripts in `~/.claude-work/projects` use the
+For providers with local history, Otto matches the CLI family and exact native
+ID, then keeps the provider name stored on the session, such as `claude-work`.
+Unmatched transcripts in `~/.claude-work/projects` use the
 `claude-work` label and are visible in the **All** view.
 
 A turn that maps to an Otto session inherits that session's `workspace_id` and id.

@@ -81,18 +81,20 @@ export function previewProvider(
   if (!cmd) return { launch: [] };
   const families = ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi', 'muse'];
   const family = def.model_family || [cmd.split('/').pop() ?? '', name].map(v => v.toLowerCase()).flatMap(
-    value => families.filter(f => value.split(/[^a-z0-9]+/).includes(f) || (f.length > 2 && value.startsWith(f) && (value.endsWith('work') || /^[^a-z]/.test(value.slice(f.length))))),
+    value => families.filter(f => value.split(/[^a-z0-9]+/).includes(f) ||
+      (f.length > 2 && value.startsWith(f) && (f === 'claude' || value.endsWith('work') || /^[^a-z]/.test(value.slice(f.length))))),
   )[0];
   const modelArgs = model.trim() ? (def.model_args ?? (family ? ['--model', '{model}'] : []))
     .map(s => s.replaceAll('{model}', () => model.trim())) : [];
   const args = [...inline, ...(def.args ?? [])];
   const hasSession = args.some(s => /^--(?:session-id|resume|conversation)(?:=|$)/.test(s));
   const launch = [...args];
-  if (!hasSession && (family === 'claude' || family === 'pi')) launch.push('--session-id', '{sid}');
+  const resumesById = family === 'claude' || family === 'gemini' || family === 'grok';
+  if (!hasSession && (resumesById || family === 'pi')) launch.push('--session-id', '{sid}');
   let resume = def.resume_args ? [...inline, ...def.resume_args] : undefined;
   if (!resume) {
     const hasId = args.some(s => s.includes('{sid}'));
-    if (family === 'claude') {
+    if (resumesById) {
       if (!hasSession) resume = [...args, '--resume', '{sid}'];
       else if (hasId) resume = args.map(s => s.replace(/^--session-id(?==|$)/, '--resume'));
     } else if (family === 'pi' && (!hasSession || hasId)) resume = launch;

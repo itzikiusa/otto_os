@@ -1076,9 +1076,10 @@ impl UsageTailer {
             match family.as_str() {
                 "claude" => attr.claude.insert(psid, sref),
                 "codex" => attr.codex.insert(psid, sref),
-                _ => attr
+                "muse" | "agy" | "grok" => attr
                     .by_provider_identity
-                    .insert((sref.provider.clone(), psid), sref),
+                    .insert((family.clone(), psid), sref),
+                _ => None,
             };
         }
         attr
@@ -2634,6 +2635,7 @@ mod accounting_tests {
         );
         write(&day.join("muse-thread/subagent/child"), call("c3", 10, 0));
         write(&day.join("muse-cli"), call("c4", 20, 0));
+        write(&day.join("muse-custom"), call("c5", 12, 0));
 
         let pool = otto_state::open(&root.join("state.db")).await.unwrap();
         let now = "2026-11-16T10:00:00Z";
@@ -2646,6 +2648,7 @@ mod accounting_tests {
         .await
         .unwrap();
         sqlx::query("INSERT INTO agent_runtime_sessions(id,workspace_id,provider,title,cwd,native_thread_id,closed,created_by,created_at,last_active_at) VALUES('thread','w','muse','t','/repo','muse-thread',1,'u',?,?)").bind(now).bind(now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,workspace_id,kind,provider,title,status,cwd,provider_session_id,created_by,created_at,last_active_at,meta_json) VALUES('alias','w','agent','muse-office','t','running','/repo','muse-custom','u',?,?,'{}')").bind(now).bind(now).execute(&pool).await.unwrap();
         let usage = UsageEngine::start(
             crate::UsageConfig {
                 enabled: false,
@@ -2677,6 +2680,7 @@ mod accounting_tests {
         assert_eq!(
             got,
             [
+                ("alias", "w", "muse-office", 12, 0, 7, 0.0),
                 ("muse-cli", EXTERNAL_WORKSPACE, "muse", 20, 0, 7, 0.0),
                 ("thread", "w", "muse", 10, 0, 7, 0.0),
                 ("thread", "w", "muse", 40, 60, 7, 0.0),

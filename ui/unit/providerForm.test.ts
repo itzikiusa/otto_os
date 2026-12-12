@@ -62,4 +62,9 @@ test('provider preview expands templates within their own argument boundaries', 
   const codex = previewProvider({ ...f, cmd: 'codex', args: '--project={cwd}', resumeArgs: '', modelArgs: '' }, 'codex', 'a $& b', 'dev one');
   assert.deepEqual(codex.launch, ['codex', '--project=a $& b', '--model', 'dev one']);
   assert.deepEqual(codex.resume?.slice(0, 3), ['codex', 'resume', '--project=a $& b']);
+  for (const cmd of ['claudeoffice', 'grok-office', 'gemini-office']) {
+    const office = previewProvider({ ...f, cmd, args: '', resumeArgs: '', modelArgs: '' }, 'office', '/repo', '');
+    assert.deepEqual(office.launch, [cmd, '--session-id', '00000000-0000-4000-8000-000000000001']);
+    assert.deepEqual(office.resume, [cmd, '--resume', '00000000-0000-4000-8000-000000000001']);
+  }
 });

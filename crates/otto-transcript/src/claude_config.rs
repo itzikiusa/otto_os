@@ -45,6 +45,17 @@ pub fn expand_home_path(raw: &str, home: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
+/// Match the launcher's handling of an unquoted executable path with spaces
+/// before interpreting whitespace as inline arguments.
+pub fn provider_command_tokens(cmd: &str, home: &Path) -> Vec<String> {
+    if cmd.contains(char::is_whitespace) && !cmd.contains("{cwd}") && !cmd.contains("{sid}") {
+        if let Some(path) = expand_home_path(cmd, home).filter(|p| p.is_absolute() && p.is_file()) {
+            return vec![path.to_string_lossy().into_owned()];
+        }
+    }
+    split_command_tokens(cmd)
+}
+
 /// Tokenize a shell-like command string without executing anything. Supports
 /// single quotes, double quotes, and backslash escapes outside single quotes.
 pub fn split_command_tokens(cmd: &str) -> Vec<String> {
@@ -205,7 +216,7 @@ fn resolve_home_with<'a>(
     }
 
     // 1b. Leading home assignment in `cmd` or `args` (allowing `env …`).
-    let cmd_tokens = split_command_tokens(cmd);
+    let cmd_tokens = provider_command_tokens(cmd, home);
     let mut program: Option<String> = None;
     for tok in cmd_tokens.iter().chain(args.iter()) {
         if program.is_none() && tok == "env" {
