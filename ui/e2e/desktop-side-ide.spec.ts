@@ -159,6 +159,7 @@ test('IDE agent uses the available editor row and a clamped divider responds to 
   // Move focus as soon as the divider mounts, before the queued composer
   // autofocus frame. Enter must still go to the divider, even on a busy frame.
   await page.getByTestId('ide-toggle-agent').evaluate(button => {
+    if (!(button instanceof HTMLButtonElement)) throw new Error('Expected the Agent toggle button');
     const observer = new MutationObserver(() => {
       const grip = document.querySelector<HTMLElement>('[role="separator"][aria-label="Resize AI coding agent"]');
       if (!grip) return;
