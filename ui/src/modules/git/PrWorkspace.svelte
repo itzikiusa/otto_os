@@ -343,7 +343,7 @@
         open={paneOpen}
         onclose={closePane}
         ontoggle={() => (paneOpen ? closePane() : showPane(paneView ?? 'details'))}
-        maximized={agentMax && paneView === 'agent'}
+        bind:maximized={() => agentMax && paneView === 'agent', (wide) => { if (paneView === 'agent') agentMax = wide; }}
         bind:sheet
         menu={paneView === 'agent' ? () => [{ label: agentMax ? 'Narrow' : 'Widen', icon: agentMax ? 'minimize' : 'maximize', action: () => (agentMax = !agentMax) }] : undefined}
         testid="pr-pane"

@@ -54,7 +54,6 @@ import type {
   ApprovalDecision,
   AskChildReq,
   AskChildTarget,
-  DiffResp,
   EmbeddedOrigin,
   EmbeddedThreadSource,
   MetaResp,
@@ -76,21 +75,6 @@ import type { EffortLevel } from './providerModels';
 import { router } from './router.svelte';
 import type { ComposerSlashCommand } from './slashActions';
 import type { ComposerFile } from './stores/runtimeDrafts.svelte';
-
-/** Shared conversation Svelte context key + preview payload contract for hosts
- *  (IDE Agent dock, Threads inspector) that intercept file/code links. */
-export const CONV_CTX = 'conv';
-
-export type PreviewReq =
-  | {
-      kind: 'file';
-      path: string;
-      line?: number | null;
-      content?: string | null;
-      diff?: DiffResp | null;
-    }
-  | { kind: 'code'; title: string; text: string; lang: string | null; file?: string | null }
-  | { kind: 'diff'; title: string; diff: DiffResp; focus?: string | null };
 
 /** Structural projection view of a structured runtime session. */
 export interface RuntimeProjectionView {

@@ -1091,7 +1091,11 @@ textarea,
 }
 .ph-row .segmented,
 .side-pane-head .segmented {
-  block-size: var(--chrome-control-h);
+  min-block-size: var(--chrome-control-h);
+}
+@media (pointer: coarse) {
+  /* Leave the full toolbar height for touch buttons and the two borders. */
+  .ph-row .segmented { padding-block: 0; }
 }
 .segmented > button {
   border: none;

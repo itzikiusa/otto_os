@@ -51,7 +51,7 @@ test('the toolbar keeps four controls; the rest is one ⋯ away', async ({ page 
   for (const gone of ['threads-back', 'threads-forward', 'threads-new-btn-top', 'threads-toggle-card', 'threads-layout-switch', 'threads-toggle-terminal', 'threads-continue-phone']) {
     await expect(page.getByTestId(gone)).toHaveCount(0);
   }
-  for (const kept of ['threads-new-btn', 'threads-breadcrumb', 'threads-toggle-inspector', 'threads-thread-menu']) {
+  for (const kept of ['threads-new-btn', 'threads-breadcrumb', 'open-side-panel', 'threads-thread-menu']) {
     await expect(page.getByTestId(kept)).toBeVisible();
   }
 
@@ -132,7 +132,7 @@ test('subagents sit in the details card; ⋯ › Send to another thread… holds
 test('the right panel offers no Terminal, Peers or (without DB work) Connections', async ({ page }) => {
   await openThreads(page, [SOLO]);
   await expect(page.getByTestId('runtime-thread-rt_solo')).toBeVisible({ timeout: 15_000 });
-  await page.getByTestId('threads-toggle-inspector').click();
+  await page.getByTestId('open-side-panel').click();
   const launcher = page.getByTestId('threads-surface-launcher');
   await expect(launcher).toBeVisible();
   await expect(page.getByTestId('threads-surface-terminal')).toHaveCount(0);

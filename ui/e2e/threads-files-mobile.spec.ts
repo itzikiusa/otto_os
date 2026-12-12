@@ -48,5 +48,14 @@ test('tap a generated report, inspect its source and return to the draft', async
   await expectFullyInViewport(page, close);
   await close.tap();
   await expect(panel).toBeHidden();
+  const toggle = page.getByTestId('open-side-panel');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expectFullyInViewport(page, toggle);
+  await toggle.tap();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(files.locator('.cm-content')).toContainText('Layout review');
+  await expect(page.locator('.rpanel')).toBeHidden();
+  await close.tap();
+  await expect(panel).toBeHidden();
   await expect(composer).toHaveValue('בדיקה 🪴');
 });

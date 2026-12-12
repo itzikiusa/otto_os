@@ -71,7 +71,7 @@ test('Back closes the top-most sheet, drawer and menu, never the thread', async 
   await expect(thread).toBeVisible();
 
   // The details drawer.
-  await page.getByTestId('threads-toggle-inspector').click();
+  await page.getByTestId('open-side-panel').click();
   await expect(dialog(page, 'Thread details')).toBeVisible();
   await page.goBack();
   await expect(dialog(page, 'Thread details')).toHaveCount(0);
@@ -89,7 +89,7 @@ test('Back closes the top-most sheet, drawer and menu, never the thread', async 
   await expect(page).toHaveURL(new RegExp(`#/threads/${b}$`));
 
   // A normal close leaves no entry behind: the next Back is the previous thread.
-  await page.getByTestId('threads-toggle-inspector').click();
+  await page.getByTestId('open-side-panel').click();
   await expect(dialog(page, 'Thread details')).toBeVisible();
   await dialog(page, 'Thread details').getByRole('button', { name: 'Close Thread details' }).click();
   await expect(dialog(page, 'Thread details')).toHaveCount(0);

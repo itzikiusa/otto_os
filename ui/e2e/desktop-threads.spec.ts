@@ -315,7 +315,7 @@ test('strict Threads vs Agents isolation, single pane header, interactive slash 
   await expect(paneA.locator('.conv-head')).toHaveCount(0);
   // The right panel starts closed (T3); its toggle opens the surface launcher.
   await expect(page.getByTestId('threads-inspector')).toHaveCount(0);
-  await page.getByTestId('threads-toggle-inspector').click();
+  await page.getByTestId('open-side-panel').click();
   await expect(page.getByTestId('threads-surface-launcher')).toBeVisible();
   await expect(page.getByTestId('threads-surface-files')).toBeEnabled();
   // Browser opens as an inspector tab — never the shell's Side panel beside
@@ -372,7 +372,7 @@ test('multi-session split canvas, pins, file viewer, and peer-to-peer message re
 
   // Open README.md in PandaCode-style file tabs and inspect rendered Markdown.
   if ((await page.getByTestId('threads-inspector').count()) === 0) {
-    await page.getByTestId('threads-toggle-inspector').click();
+    await page.getByTestId('open-side-panel').click();
   }
   await page.getByTestId('threads-surface-add').click();
   await page.getByRole('menuitem', { name: /^Files/ }).click();

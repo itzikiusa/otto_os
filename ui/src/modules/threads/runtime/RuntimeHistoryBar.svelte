@@ -75,6 +75,7 @@
   import { tick } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import { captureReadingAnchor, type ReadingAnchor } from '../../../lib/readingAnchor';
   import { plural } from '../../../lib/plural';
   import { runtimeViews } from './runtimeView.svelte';
 
@@ -95,7 +96,7 @@
     scroller: HTMLDivElement | null;
     streamEl: HTMLDivElement | null;
     onreleasebottom?: () => void;
-    onprepended?: () => void;
+    onprepended?: (before?: ReadingAnchor | null) => void;
     /** Shift a bounded viewport window earlier without unbounding mounted DOM rows. */
     onshowearlier?: () => void;
     /** Jump to the start of loaded history inside a bounded viewport window. */
@@ -152,6 +153,7 @@
     );
     const el = scroller;
     const content = streamEl;
+    const before = el ? captureReadingAnchor(el) : null;
     const anchor = (barEl?.nextElementSibling ?? null) as HTMLElement | null;
     const beforeAnchorDocY =
       anchor && el ? anchor.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop : null;
@@ -166,7 +168,6 @@
         if (!loaded) return;
       }
       await tick();
-      onprepended?.();
       if (el && el.isConnected) {
         if (anchor && anchor.isConnected && beforeAnchorDocY !== null) {
           const afterAnchorDocY =
@@ -179,6 +180,7 @@
           if (delta > 0) el.scrollTop += delta;
         }
       }
+      onprepended?.(before);
       if (hadFocusInBar && !barEl?.isConnected) {
         const nextFocus =
           content?.querySelector<HTMLElement>('button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])') ?? el;

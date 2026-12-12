@@ -43,6 +43,7 @@
     items: AttentionItem[];
   }
   let { sessionId, cwd, requests, approvals, secret, agent, onrespond, onanswered, onjump, items: list }: Props = $props();
+  let folderFor = $state<string | null>(null);
   let picked = $state<string | null>(null);
   const idx = $derived(currentIndex(list, picked));
   const cur = $derived(idx >= 0 ? list[idx] : null);
@@ -191,7 +192,16 @@
       <span class="ad-title ellipsis" dir="auto">
         <strong>{headline}</strong>{#if question}{@const q = question.question_title ?? question.questions?.[0]?.header}{#if q}<span class="ad-what"> · {q}</span>{/if}{/if}
         {#if cwd && approval?.kind === 'command'}
-          <span class="ad-folder ellipsis" data-testid="approval-folder" title="Thread folder · {cwd}" dir="rtl"><bdi dir="ltr">{cwd}</bdi></span>
+          {@const base = cwd.replace(/\/+$/, '').split('/').at(-1)}
+          {#if cwd.length > 24 && base && base !== cwd}
+            <button type="button" class="ad-folder ellipsis" data-testid="approval-folder"
+              aria-label="Thread folder · {cwd}" aria-expanded={folderFor === curId} title="Thread folder · {cwd}"
+              onclick={() => folderFor = folderFor === curId ? null : curId}>
+              <bdi dir="ltr">…/{base}</bdi>
+            </button>
+          {:else}
+            <span class="ad-folder ellipsis" data-testid="approval-folder" title="Thread folder · {cwd}"><bdi dir="ltr">{cwd}</bdi></span>
+          {/if}
         {/if}
       </span>
       {#if cur.at}<time class="ad-when" datetime={cur.at}>{rel(cur.at)}</time>{/if}
@@ -206,6 +216,9 @@
         <button type="button" class="btn small ghost ad-jump" title="Show where the agent asked" data-testid="runtime-attention-jump" onclick={() => onjump?.(curId)}>Show</button>
       {/if}
     </div>
+    {#if folderFor === curId && cwd && approval?.kind === 'command'}
+      <div class="ad-path" data-testid="approval-full-folder" dir="ltr">{cwd}</div>
+    {/if}
     {#key cur.id}
       <div class="ad-body" class:ad-form={cur.kind === 'question'}>
         {#if approval}
@@ -268,11 +281,25 @@
   .ad-what {
     color: var(--text-dim);
   }
-  /* Preserve the end of a long path, isolating its text from the truncation
-     direction so separators and numbers still read in filesystem order. */
+  .ad-path {
+    max-block-size: 3lh;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    user-select: text;
+    font-size: var(--fs-s);
+  }
+  button.ad-folder {
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    text-decoration: underline dotted;
+    text-underline-offset: 2px;
+  }
   .ad-folder {
     display: block;
-    text-align: end;
+    max-inline-size: 100%;
+    text-align: start;
     color: var(--text-dim);
     font-size: var(--fs-xs);
     font-weight: 400;

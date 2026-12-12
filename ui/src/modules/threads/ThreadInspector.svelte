@@ -27,7 +27,7 @@
   import { branchPrs as threadPrs } from '../../lib/stores/branchPrs.svelte';
   import { threadRepos } from './threadRepos.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
-  import { isPlainShellSession } from './threadsHelpers';
+  import { isPlainShellSession, relToRoot } from './threadsHelpers';
   import { threads, type ThreadsInspectorTab } from './threadsStore.svelte';
   import { asThreadSession, runtimeThreads } from './runtime/runtimeThreads.svelte';
 
@@ -128,7 +128,14 @@
     if (visible && shown && !keep.includes(shown)) keep.push(shown);
     visited = keep;
   });
-  const filesCount = $derived(threads.fileState(wsKey).tabs.length);
+  const files = $derived(threads.fileState(wsKey));
+  const filesCount = $derived(files.tabs.length);
+  const onlyFiles = $derived(active === 'files' && open.length === 1);
+  const parentFolder = $derived.by(() => {
+    const path = relToRoot(files.activeFilePath ?? '', rootPath);
+    const slash = path.lastIndexOf('/');
+    return slash === 0 ? '/' : slash > 0 ? path.slice(0, slash) : '';
+  });
   const changesCount = $derived(repo ? (git.statusById[repo.id]?.changes.length ?? 0) : 0);
   const connCount = $derived(
     focusedSession ? threads.mcpActivities.filter((a) => a.session_id === focusedSession.id).length : 0,
@@ -167,10 +174,12 @@
     if (reveal > lastReveal) tasksVisible = true;
     lastReveal = reveal;
   });
-  const SURFACE_RANGE = { default: SURFACE_W, min: 300, max: 1200 };
+  const SURFACE_RANGE = { default: SURFACE_W, min: 300, max: Infinity };
   // svelte-ignore state_referenced_locally
   let sheet = $state(threads.inspectorCompact);
-  $effect(() => threads.setInspectorCompact(sheet, active === 'files' && filesCount > 0));
+  // A tablet can start wide, then need a sheet once the inbox is measured.
+  // Keep the visible panel through that handoff, including review notes.
+  $effect(() => threads.setInspectorCompact(sheet, true));
 
   function paneMenu(): MenuItem[] {
     const items: MenuItem[] = [];
@@ -276,18 +285,27 @@
   pane="surface"
   legacy={{ w: 'threads.surfaceW' }}
   title="Thread details"
+  inlineClose={false}
   open={threads.inspectorVisible}
   onclose={() => threads.setInspectorOpen(false)}
   ontoggle={() => threads.toggleInspector()}
   range={SURFACE_RANGE}
   minContent={MIN_CONVERSATION_W}
-  maximized={threadsChrome.maximized}
+  bind:maximized={threadsChrome.maximized}
   bind:sheet
   menu={active || !sheet ? paneMenu : undefined}
   testid="threads-inspector"
 >
   {#snippet views()}
-    {#if active}
+    {#if onlyFiles}
+      <div class="ti-file-heading" id="threads-insp-tab-files">
+        <span class="ti-title">Files</span>
+        {#if parentFolder}
+          <Icon name="chevronRight" size={12} />
+          <bdi class="ellipsis" dir="ltr" title={files.activeFilePath ?? undefined}>{parentFolder}</bdi>
+        {/if}
+      </div>
+    {:else if active}
       <Tabs {tabs} value={active} label="Open panels" idBase="threads-insp" testid="threads-inspector-tabs"
         onchange={(id) => threads.setInspectorTab(id)} onclose={closeSurface} onmenu={openTabMenu} />
     {:else}
@@ -309,10 +327,8 @@
     </button>
   {/snippet}
 <div class="ti" use:surfaceKeys>
-  <!-- Thread details head the panel (they float beside the conversation
-       only while this panel is closed). -->
-  <!-- Compact file and worker readers get the full height unless tasks are requested. -->
-  {#if (!threads.inspectorCompact || (active !== 'files' && active !== 'subagent') || tasksVisible) && (contextCwd || contextThreadId)}
+  <!-- A file keeps its full reading height. Tasks are an explicit request. -->
+  {#if (tasksVisible || (active !== 'files' && (!sheet || active !== 'subagent'))) && (contextCwd || contextThreadId)}
     <div class="ti-overview">
       {#if contextCwd}
         <div class="ti-card"><ThreadDetailsCard cwd={contextCwd} threadId={focusedSession?.id ?? null} summary={active !== null} /></div>
@@ -321,10 +337,10 @@
     </div>
   {/if}
 
-  <div class="ti-panel">
+  <div class="ti-panel" id="thread-inspector-content">
     {#if open.length > 0}
       {#if visited.includes('files')}
-        <div class="ti-surface" hidden={active !== 'files'} role="tabpanel" id="threads-insp-panel-files" aria-labelledby="threads-insp-tab-files">
+        <div class="ti-surface" hidden={active !== 'files'} role={onlyFiles ? 'region' : 'tabpanel'} id="threads-insp-panel-files" aria-labelledby="threads-insp-tab-files">
           {#key wsKey}
             <LazyMount lazy={FilesView} what="files" variant="panel" props={{ rootPath, wsKey, visible: active === 'files' }} />
           {/key}
@@ -422,6 +438,15 @@
     font-weight: 600;
     color: var(--text);
   }
+  .ti-file-heading {
+    display: flex;
+    align-items: center;
+    min-inline-size: 0;
+    gap: 6px;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .ti-file-heading .ti-title, .ti-file-heading :global(svg) { flex: none; }
   .ti-panel {
     flex: 1;
     display: flex;

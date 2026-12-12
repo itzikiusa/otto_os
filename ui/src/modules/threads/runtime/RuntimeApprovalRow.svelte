@@ -286,6 +286,9 @@
   .ra-pick:hover {
     background: var(--hover);
   }
+  .ra-pick:focus {
+    background: var(--warning-soft);
+  }
   .ra-pick:focus-visible {
     outline: 2px solid var(--accent-text);
     outline-offset: -2px;

@@ -14,9 +14,9 @@ test('phone: tap a line number → the note box is a sheet above the keyboard', 
   await setup(page, { inspector: true });
   await page.goto('/#/threads/notes-alpha');
   // A wide tablet (desktop layout) shows the details panel already; a phone opens it.
-  const toggle = page.getByTestId('threads-toggle-inspector');
+  const toggle = page.getByTestId('open-side-panel');
   await expect(toggle).toBeVisible({ timeout: 30_000 });
-  if ((await toggle.getAttribute('aria-pressed')) !== 'true') await toggle.tap();
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.tap();
   const changesTab = page.getByTestId('threads-tab-changes');
   if (await changesTab.isVisible()) await changesTab.tap();
   const tab = page.getByTestId('inspector-changes-tab');

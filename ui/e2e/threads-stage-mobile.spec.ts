@@ -77,7 +77,7 @@ test('phone: ⋯ has no layouts or hand-off; the details drawer is compact', asy
   await shot(page, 'more-menu');
   await page.keyboard.press('Escape');
 
-  await page.getByTestId('threads-toggle-inspector').click();
+  await page.getByTestId('open-side-panel').click();
   const panel = page.getByTestId('threads-inspector');
   await expect(panel).toBeVisible();
   const card = panel.getByTestId('thread-details-card');

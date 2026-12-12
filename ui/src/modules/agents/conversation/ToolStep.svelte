@@ -28,7 +28,7 @@
   import { now } from '../../../lib/stores/now.svelte';
   import { autoLang, ensureHljs, highlightBlock, highlightLine, langFromPath } from '../../../lib/hl';
   import type { Block } from '../../../lib/api/types';
-  import { CONV_CTX, type ConvContext } from './context';
+  import { CONV_CTX, conversationLinkOptions, type ConvContext } from './context';
   import { effectiveResult, fetchToolResult, isElided } from './toolDetail';
   import type { ToolResult } from '../../../lib/api/types';
 
@@ -45,7 +45,7 @@
   const ctx = getContext<ConvContext>(CONV_CTX);
   const linkHost = getContext<(() => PathLinkTarget) | undefined>(PATH_LINK_CTX);
   const linkTarget = (): PathLinkTarget => linkHost?.() ?? { sessionId: ctx.sessionId, cwd: ctx.cwd };
-  const linkOpts = { openFile: ctx?.openPreview ? (path: string, line?: number) => ctx?.openPreview?.({ kind: 'file', path, line: line ?? null }) : undefined };
+  const linkOpts = conversationLinkOptions(ctx);
 
   let open = $state(false);
   // An over-cap live delta ships this result as a short preview
@@ -222,7 +222,7 @@
     if (!a) return;
     e.preventDefault();
     if (a.classList.contains('file-ref') && a.dataset.path) {
-      void activatePathLink(outFileRef(a), linkTarget(), linkOpts);
+      void activatePathLink(outFileRef(a), linkTarget(), linkOpts());
     } else if (a.getAttribute('href')) {
       const href = a.getAttribute('href') ?? '';
       if (ctx.openUrl) ctx.openUrl(href, e.altKey);
@@ -232,7 +232,7 @@
   function onOutContext(e: MouseEvent): void {
     const a = e.target instanceof Element ? e.target.closest('a') : null;
     if (a?.classList.contains('file-ref') && a.dataset.path) {
-      showPathLinkMenu(e, outFileRef(a), linkTarget(), linkOpts, a);
+      showPathLinkMenu(e, outFileRef(a), linkTarget(), linkOpts(), a);
     }
   }
   const inputHtml = $derived(open && showInput && inputJson ? highlightBlock(inputJson, hlReady ? 'json' : null) : '');
@@ -275,7 +275,7 @@
     if (writtenContent || hasDiff) {
       ctx?.openPreview?.({ kind: 'file', path: filePath, content: writtenContent || null, diff: hasDiff ? diff : null });
     } else {
-      void activatePathLink({ path: filePath }, linkTarget(), linkOpts);
+      void activatePathLink({ path: filePath }, linkTarget(), linkOpts());
     }
   }
   function openDiff(): void {

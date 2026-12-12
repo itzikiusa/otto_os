@@ -22,6 +22,7 @@ export const mockRuntimeCaps: Record<string, RuntimeCapabilities> = {
 const threads: RuntimeSession[] = [];
 const providers = new Map<string, ProviderThread>();
 const items = new Map<string, TurnItem[]>();
+const drafts = new Map<string, { revision: number; draft: unknown }>();
 const queued = new Map<string, QueuedPrompt[]>();
 const requests = new Map<string, RuntimeRequest[]>();
 /** Per thread: the last event sequence (items, queue changes). */
@@ -366,8 +367,12 @@ export const runtimeMockRoutes: MockRoute[] = [
       return { status: 204 };
     },
   },
-  { method: 'GET', re: /^\/runtime-sessions\/([^/]+)\/draft$/, handle: () => ({ json: { revision: 0, draft: null } }) },
-  { method: 'PUT', re: /^\/runtime-sessions\/([^/]+)\/draft$/, handle: (_m, b) => ({ json: { revision: (b?.revision ?? 0) + 1, draft: b?.draft ?? null } }) },
+  { method: 'GET', re: /^\/runtime-sessions\/([^/]+)\/draft$/, handle: m => ({ json: drafts.get(m[1]) ?? { revision: 0, draft: null } }) },
+  { method: 'PUT', re: /^\/runtime-sessions\/([^/]+)\/draft$/, handle: (m, b) => {
+    const next = { revision: (drafts.get(m[1])?.revision ?? 0) + 1, draft: b?.draft ?? null };
+    drafts.set(m[1], next);
+    return { json: next };
+  } },
   {
     method: 'POST', re: /^\/runtime-sessions\/([^/]+)\/(reopen|close)$/,
     handle: (m) => {

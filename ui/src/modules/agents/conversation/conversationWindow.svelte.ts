@@ -64,6 +64,7 @@ export function conversationWindow(host: {
     const list = listEl;
     if (!list || !hasTranscript || mountedFor === source) return;
     mountedFor = source;
+    touchedAt = -Infinity; // A gesture in the previous chat belongs to its own scroll position.
     cancelAnimationFrame(mountRaf);
     const saved = pane.position;
     const start = saved ? untrack(() => source.turns.findIndex((turn) => turn.id === saved.head)) : -1;
@@ -161,8 +162,10 @@ export function conversationWindow(host: {
   }
   // ---- scroll: follow the tail unless the reader scrolled up ------------------
   let atBottom = $state(true);
+  let lastTop = 0;
   let anchor: ReadingAnchor | null = null;
   function rememberReading(el: HTMLElement): void {
+    lastTop = el.scrollTop;
     if (atBottom && !hasLater) {
       delete pane.position;
       anchor = null;
@@ -187,10 +190,20 @@ export function conversationWindow(host: {
   // After the first-mount widen: layout-made scroll events must not unpin a
   // reader who never touched the list.
   const SETTLE_MS = 1000;
+  const INPUT_MS = 600;
   let settleUntil = 0;
   let touchedAt = -Infinity;
   const touched = (): void => {
     touchedAt = performance.now();
+  };
+  const bottomGap = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight;
+  // The browser can scroll before it delivers the scroll event. A queued
+  // bottom pin or a resize restoring the previous anchor would undo that
+  // movement. A shorter layout can also clamp scrollTop to a new maximum
+  // above the old position. That case still needs anchor restoration.
+  const pendingMovement = (el: HTMLElement) => {
+    if (performance.now() - touchedAt >= INPUT_MS || el.scrollTop === lastTop) return false;
+    return el.scrollTop > lastTop || bottomGap(el) >= 1;
   };
   let scrollRaf = 0;
   let bottomRaf = 0;
@@ -201,7 +214,7 @@ export function conversationWindow(host: {
   function handleScroll(): void {
     const el = listEl;
     if (!el?.isConnected || !el.clientHeight) return;
-    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const gap = bottomGap(el);
     const now = performance.now();
     if (gap >= 48 && now < settleUntil && touchedAt < settleUntil - SETTLE_MS) {
       scrollToBottom();
@@ -209,7 +222,7 @@ export function conversationWindow(host: {
     }
     // Even an intentional small upward swipe releases follow. Do not
     // re-arm it until the reader actually reaches the end of the message.
-    atBottom = !hasLater && gap < (atBottom && now - touchedAt >= 600 ? 48 : 1);
+    atBottom = !hasLater && gap < (atBottom && now - touchedAt >= INPUT_MS ? 48 : 1);
     if (atBottom) {
       unseen = 0;
       heldLimit = null;
@@ -231,8 +244,7 @@ export function conversationWindow(host: {
   }
   function onScroll(): void {
     // A tail event can already have queued a pin in this same frame.
-    if (bottomRaf && performance.now() - touchedAt < 600 && listEl &&
-      listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight >= 1) {
+    if (bottomRaf && performance.now() - touchedAt < INPUT_MS && listEl && bottomGap(listEl) >= 1) {
       cancelAnimationFrame(bottomRaf);
       bottomRaf = 0;
       atBottom = false;
@@ -250,7 +262,13 @@ export function conversationWindow(host: {
     bottomRaf = requestAnimationFrame(() => {
       bottomRaf = 0;
       const el = listEl;
-      if (el && atBottom) el.scrollTop = el.scrollHeight;
+      if (!el || !atBottom) return;
+      if (pendingMovement(el) && bottomGap(el) >= 1) {
+        atBottom = false;
+        return;
+      }
+      el.scrollTop = el.scrollHeight;
+      lastTop = el.scrollTop;
     });
   }
   // Live appends: follow when at the bottom, else count them for the pill.
@@ -281,7 +299,7 @@ export function conversationWindow(host: {
         });
       }
       if (!untrack(() => atBottom)) {
-        if (!scrollRaf) restoreReadingAnchor(list, anchor);
+        if (!scrollRaf && !pendingMovement(list)) restoreReadingAnchor(list, anchor);
       } else if (performance.now() - lastPointer > 600) scrollToBottom();
     });
     ro.observe(list);

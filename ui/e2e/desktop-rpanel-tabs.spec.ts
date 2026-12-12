@@ -58,6 +58,66 @@ async function pick(page: Page, name: string) {
   await expect(selected(page)).toHaveAccessibleName(name);
 }
 
+async function widthAction(page: Page, name: string) {
+  await page.getByTestId('rpanel-more').click();
+  await page.getByRole('menuitem', { name, exact: true }).click();
+}
+
+test('expanded panel reserves main content in the actual row and restores its width', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('otto_rail_expanded', '1'));
+  await openPage(page, 'home');
+  await toggle(page).click();
+  const row = page.locator('.primary-row');
+  const center = row.locator('[data-shell-center]');
+  const panel = row.locator('.rpanel');
+  const handle = panel.getByRole('separator', { name: /Resize the Side panel/i });
+  await widthAction(page, 'Expand panel');
+  await expect.poll(() => center.evaluate((el) => el.clientWidth)).toBe(360);
+  const max = await row.evaluate((el) => el.clientWidth - 360);
+  await expect(handle).toHaveAttribute('aria-valuemax', String(max));
+  await expect(handle).toHaveAttribute('aria-valuenow', String(max));
+  await widthAction(page, 'Restore panel width');
+  await expect(panel).toHaveCSS('width', '300px');
+  await widthAction(page, 'Reset panel width');
+  await expect(panel).toHaveCSS('width', '440px');
+});
+
+test('split panel drag starts at the visible edge and keeps a draft when the row narrows', async ({ page }) => {
+  await page.setViewportSize({ width: 2280, height: 900 });
+  await page.addInitScript(() => {
+    if (window.top !== window) return;
+    localStorage.setItem('otto_rail_expanded', '1');
+    localStorage.setItem('otto_side_pane', JSON.stringify({ route: 'connections', share: 0.5, placement: 'trailing' }));
+  });
+  await openPage(page, 'home');
+  await expect(page.getByTestId('split-divider')).toBeVisible();
+  await toggle(page).click();
+  await pick(page, 'Notes');
+  const panel = page.locator('.rpanel');
+  const notes = panel.getByRole('textbox', { name: 'Workspace notes' });
+  await notes.fill('Keep this draft on resize');
+  const handle = panel.getByRole('separator', { name: /Resize the Side panel/i });
+  await handle.press('End');
+  const max = await page.locator('.primary-row').evaluate((el) => Math.floor(el.clientWidth * 0.6));
+  await expect(handle).toHaveAttribute('aria-valuemax', String(max));
+  await expect(handle).toHaveAttribute('aria-valuenow', String(max));
+  await expect(panel).toHaveCSS('width', max + 'px');
+  const box = (await handle.boundingBox())!;
+  await page.mouse.move(box.x + 3, box.y + 80);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 35, box.y + 80);
+  await page.mouse.up();
+  await expect(panel).toHaveCSS('width', max - 32 + 'px');
+  await expect(handle).toHaveAttribute('aria-valuenow', String(max - 32));
+  await page.setViewportSize({ width: 1240, height: 800 });
+  await expect(page.getByRole('dialog', { name: 'Side panel' })).toBeVisible();
+  await expect(notes).toHaveValue('Keep this draft on resize');
+  await expectNoHorizontalOverflow(page);
+  await page.setViewportSize({ width: 2280, height: 900 });
+  await expect(panel).toHaveCSS('width', max - 32 + 'px');
+  await expect(notes).toHaveValue('Keep this draft on resize');
+});
+
 test('workspace picker, single header, stable geometry and saved panel state across pages', async ({ page }) => {
   await openPage(page, 'home');
   const panel = page.locator('.rpanel');
@@ -76,7 +136,7 @@ test('workspace picker, single header, stable geometry and saved panel state acr
   await expect(selected(page)).toHaveAccessibleName('Files');
   await expect(currentFolder(page)).toHaveText(rootName);
   await expect(panel.getByRole('tablist', { name: 'Open panels' })).toHaveCount(1);
-  await expectFullyInViewport(page, page.getByTestId('rpanel-close'));
+  await expectFullyInViewport(page, panel.getByTestId('open-side-panel'));
   await expectFullyInViewport(page, page.getByTestId('rpanel-more'));
   await page.getByTestId('rpanel-more').click();
   const expand = page.getByRole('menuitem', { name: 'Expand panel' });
@@ -91,7 +151,7 @@ test('workspace picker, single header, stable geometry and saved panel state acr
   const after = (await panel.boundingBox())!;
   expect(after.x).toBeCloseTo(before.x, 1);
   expect(after.width).toBeCloseTo(before.width, 1);
-  await page.getByTestId('rpanel-close').click();
+  await panel.getByTestId('open-side-panel').click();
   await expect(panel).toHaveCount(0);
   await expect(toggle(page)).toHaveAttribute('aria-expanded', 'false');
   await expect(toggle(page)).toBeFocused();

@@ -73,7 +73,7 @@ test('phone: thread details open as the details drawer, by touch', async ({ page
   await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
 
-  await page.getByTestId('threads-toggle-inspector').tap();
+  await page.getByTestId('open-side-panel').tap();
   const card = page.getByTestId('thread-details-card');
   await expect(card).toBeVisible();
   // A phone on its side folds the card to one summary row (the surface

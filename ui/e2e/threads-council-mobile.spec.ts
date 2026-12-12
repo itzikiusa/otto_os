@@ -31,7 +31,7 @@ test('a council on a phone: the details drawer switches seats, the parent chip g
 
   await expect(page.getByTestId('runtime-thread-rt_p1')).toContainText('Seat one says Redis.', { timeout: 15_000 });
   // The details drawer lists the other seat; one tap opens it.
-  await page.getByTestId('threads-toggle-inspector').click();
+  await page.getByTestId('open-side-panel').click();
   const subs = page.getByTestId('details-subagents');
   await expect(subs).toBeVisible();
   // A seat that already answered sits under Previous.

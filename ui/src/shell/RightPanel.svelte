@@ -5,7 +5,7 @@
   import { toastError } from '../lib/toastError';
   import LoadState from '../lib/components/LoadState.svelte';
   import { SvelteMap } from 'svelte/reactivity';
-  import { ui as uiStore, RIGHT_MIN, RIGHT_MAX } from '../lib/stores/ui.svelte';
+  import { ui as uiStore, RIGHT_MIN } from '../lib/stores/ui.svelte';
   import { paneResizer, pxWide, RESIZE_TITLE } from '../lib/paneResizer';
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   type PanelComponent = Component<any>;
@@ -71,6 +71,8 @@
   import { ui } from '../lib/stores/ui.svelte';
   import { FULL_PAGE_ROUTES, SIDE_PANEL } from '../lib/rightTabs';
   import { rightPanel, LS_PICKS, type RailTab } from '../lib/stores/rightPanel.svelte';
+  import HeaderChrome from '../lib/components/side/HeaderChrome.svelte';
+  import { sidePanelChrome } from '../lib/stores/sidePanelChrome.svelte';
   import { sidePanelBadges } from './sidePanelBadges.svelte';
   import { getToken } from '../lib/api/client';
   import { startMouseDrag } from '../lib/dragCursor';
@@ -87,12 +89,9 @@
 
   interface Props {
     forceOpen?: boolean;
+    maxWidth: number;
   }
-  let { forceOpen = false }: Props = $props();
-
-  // Reactive viewport width so the panel clamps cleanly as the window shrinks.
-  let winWidth = $state(typeof window === 'undefined' ? RIGHT_MAX : window.innerWidth);
-  const maxWidth = $derived(Math.max(RIGHT_MIN, Math.min(RIGHT_MAX, winWidth - 360)));
+  let { forceOpen = false, maxWidth }: Props = $props();
 
   const tabs = $derived(rightPanel.tabs);
   const openTabs = $derived(rightPanel.openTabs);
@@ -100,6 +99,15 @@
   const shownTab = $derived(tabs.find((t) => t.id === shown) ?? null);
   const pageTab = $derived(rightPanel.pageTabs.find((t) => t.id === shown) ?? null);
   const open = $derived((ui.rightOpenNow || forceOpen) && shown !== null);
+
+  // One toggle at the outer edge. Keep the original until the lazy pane is ready.
+  $effect.pre(() => {
+    if (!open || forceOpen) return;
+    const transfer = document.activeElement?.matches('[data-testid="open-side-panel"], [data-testid="statusbar-side-panel"]');
+    sidePanelChrome.docked = true;
+    if (transfer) void tick().then(() => asideEl?.querySelector<HTMLButtonElement>('[data-testid="open-side-panel"]')?.focus({ preventScroll: true }));
+    return () => { sidePanelChrome.docked = false; };
+  });
 
   // Ensure any tab opened programmatically (⌘K, file link, StatusBar) joins openTabs.
   $effect(() => {
@@ -120,6 +128,7 @@
     snapCollapse = false;
     const startX = e.clientX;
     const startW = panelWidth;
+    const preferred = ui.rightWidth;
     let rawW = startW;
     const rtl = typeof document !== 'undefined' && getComputedStyle(document.documentElement).direction === 'rtl';
     startMouseDrag(e, {
@@ -134,7 +143,7 @@
         const shouldCollapse = snapCollapse;
         snapCollapse = false;
         if (shouldCollapse) {
-          ui.setRightWidth(startW);
+          ui.setRightWidth(preferred);
           collapse();
         } else {
           ui.setRightWidth(ui.rightWidth);
@@ -249,10 +258,10 @@
     void import('./rightPanelMenus').then(({ buildPanelMenuItems }) => {
       const items = buildPanelMenuItems(shownTab, {
         forceOpen,
-        rightWide: ui.rightWide,
+        rightWide: panelWidth === maxWidth,
         openTabCount: openTabs.length,
         openRoute: (r) => router.go(r),
-        toggleWide: () => ui.toggleRightWide(),
+        toggleWide: () => ui.toggleRightWide(maxWidth),
         resetWidth: resetCurrentWidth,
         closeTab,
         closeOtherTabs: (id) => rightPanel.closeOtherTabs(id),
@@ -425,7 +434,7 @@
   });
 </script>
 
-<svelte:window onresize={() => (winWidth = window.innerWidth)} onkeydown={onPanelKey} />
+<svelte:window onkeydown={onPanelKey} />
 
 {#snippet lazyPanel(key: PanelKey, props: Record<string, unknown> = {})}
   {@const Panel = panels.get(key)}
@@ -495,17 +504,14 @@
             <Icon name="more" size={14} />
           </button>
         {/if}
-        <button
-          type="button"
-          class="icon-btn"
-          onclick={collapse}
-          title="Hide {SIDE_PANEL} (⌘J)"
-          aria-keyshortcuts="Meta+J"
-          aria-label="Hide {SIDE_PANEL}"
-          data-testid="rpanel-close"
-        >
-          <Icon name="x" size={16} />
-        </button>
+        {#if forceOpen}
+          <button type="button" class="icon-btn" onclick={collapse} title="Hide {SIDE_PANEL} (⌘J)"
+            aria-keyshortcuts="Meta+J" aria-label="Hide {SIDE_PANEL}" data-testid="rpanel-close">
+            <Icon name="x" size={16} />
+          </button>
+        {:else if open}
+          <HeaderChrome part="panel" oncollapse={collapse} />
+        {/if}
       </div>
     </header>
 
@@ -570,13 +576,13 @@
   .resize-handle { position: absolute; inset-inline-start: -3px; inset-block: 0; inline-size: 7px; cursor: col-resize; z-index: 5; transition: background var(--dur-fast) var(--ease-out); transition-delay: 100ms; }
   .resize-handle:hover, .rpanel.resizing .resize-handle { background: linear-gradient(to right, transparent 0, var(--accent-line) 45%, var(--accent-line) 55%, transparent 100%); }
   .rpanel.resizing .resize-handle { transition-delay: 0ms; }
-  .rpanel-head { flex: none; display: flex; align-items: stretch; gap: 4px; block-size: 44px; padding-inline: 10px 6px; box-shadow: inset 0 -1px 0 var(--separator); color: var(--text-dim); }
+  .rpanel-head { flex: none; display: flex; align-items: stretch; gap: 4px; block-size: var(--chrome-row-h); padding-inline: 10px 12px; box-shadow: inset 0 -1px 0 var(--separator); color: var(--text-dim); }
   .rpanel-head :global(.otabs) { flex: 1; padding-inline: 0; border: 0; }
   .rp-head-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
   .rp-head-actions > :global(.icon-btn) { inline-size: 28px; block-size: 28px; flex-shrink: 0; }
   @media (pointer: coarse) {
-    .rpanel-head { block-size: 52px; padding-inline: 6px 4px; }
-    .rp-head-actions > :global(.icon-btn) { inline-size: var(--hit-min); block-size: var(--hit-min); }
+    .rpanel.embedded .rpanel-head { block-size: 52px; padding-inline: 6px 4px; }
+    .rp-head-actions > :global(.icon-btn:not(.ph-side)) { inline-size: var(--hit-min); block-size: var(--hit-min); }
   }
   .rpanel-body { flex: 1; overflow-y: auto; min-block-size: 0; background: var(--bg); }
   .files-host { block-size: 100%; min-block-size: 0; }

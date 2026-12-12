@@ -20,7 +20,8 @@
   import { router } from '../../lib/router.svelte';
   import { sessionState } from '../../lib/status';
   import { sessionWord } from '../../lib/statusWords';
-  import StatusDot from '../../lib/components/StatusDot.svelte';
+  import PaneIdentity from './PaneIdentity.svelte';
+  import { pendingKinds } from './threadFeeds.svelte';
   import { cwdLabel } from '../../lib/paneHeader';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -51,8 +52,9 @@
   /** The embed's own reading (a pending approval or question is "needs you" at once). */
   let embed = $state<RuntimeEmbedStatus>('idle');
   const status = $derived(s?.archived ? 'exited' : embed === 'working' ? 'working' : s?.status ?? 'idle');
-  const st = $derived(sessionState(s, status, embed === 'needs-you', { stale: events.state !== 'connected' }));
-  const word = $derived(sessionWord(st));
+  const kinds = $derived(pendingKinds(threadId));
+  const st = $derived(sessionState(s, status, embed === 'needs-you' || kinds.length > 0, { stale: events.state !== 'connected' }));
+  const word = $derived(sessionWord(st, { kinds }));
   const where = $derived.by(() => {
     const m = s?.meta as Record<string, unknown> | undefined;
     const b = [m?.git_branch, m?.branch, m?.worktree_branch].find((v): v is string => typeof v === 'string' && v.trim() !== '');
@@ -177,42 +179,41 @@
 >
   <header class="tpane-head" class:touch={!viewport.isDesktop} bind:this={headEl}>
     <PanePhoneRow part="lead" />
-    {#if tight}<StatusDot state={st} />
-    {:else}<span class="tpane-word {word.tone}" data-testid="pane-status" data-state={st.key} title={st.hint ?? st.label}>{word.word}</span>
-    {/if}
-    {#if renaming}
-      <input
-        dir="auto"
-        class="tpane-rename"
-        aria-label="Thread name"
-        bind:value={draftTitle}
-        use:focusOnMount
-        onblur={() => void commitRename()}
-        onkeydown={(e) => {
-          if (e.key === 'Enter') void commitRename();
-          else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
-        }}
-        onmousedown={(e) => e.stopPropagation()}
-      />
-    {:else}
-      <button
-        use:rowMenu
-        bind:this={titleBtnEl}
-        type="button"
-        class="tpane-title"
-        class:draggable={gripOn}
-        draggable={gripOn ? 'true' : undefined}
-        dir="auto"
-        title="{s?.title ?? 'Thread'} — double-click to rename, right-click for options"
-        ondblclick={startRename}
-        ondragstart={gripOn ? onDragStart : undefined}
-        ondragend={gripOn ? () => ondragpane?.('end') : undefined}
-        oncontextmenu={(e) => { e.preventDefault(); openMenu(e); }}
-        onkeydown={(e) => {
-          if (e.key === 'F2') { e.preventDefault(); startRename(); }
-        }}
-      >{s?.title ?? 'Thread'}</button>
-    {/if}
+    <PaneIdentity state={st} {word} {tight}>
+      {#if renaming}
+        <input
+          dir="auto"
+          class="tpane-rename"
+          aria-label="Thread name"
+          bind:value={draftTitle}
+          use:focusOnMount
+          onblur={() => void commitRename()}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') void commitRename();
+            else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
+          }}
+          onmousedown={(e) => e.stopPropagation()}
+        />
+      {:else}
+        <button
+          use:rowMenu
+          bind:this={titleBtnEl}
+          type="button"
+          class="tpane-title"
+          class:draggable={gripOn}
+          draggable={gripOn ? 'true' : undefined}
+          dir="auto"
+          title="{s?.title ?? 'Thread'} — double-click to rename, right-click for options"
+          ondblclick={startRename}
+          ondragstart={gripOn ? onDragStart : undefined}
+          ondragend={gripOn ? () => ondragpane?.('end') : undefined}
+          oncontextmenu={(e) => { e.preventDefault(); openMenu(e); }}
+          onkeydown={(e) => {
+            if (e.key === 'F2') { e.preventDefault(); startRename(); }
+          }}
+        >{s?.title ?? 'Thread'}</button>
+      {/if}
+    </PaneIdentity>
     {#if showFolder && where}<button type="button" class="tpane-where mono" dir="ltr" title="Copy {s?.cwd ?? where}" onclick={() => void copyWithToast(s?.cwd ?? where, 'folder path')}>{where}</button>{/if}
     <span class="grow"></span>
     {#if showZoom && !narrow}
@@ -273,28 +274,6 @@
   .tpane-head.touch > .tpane-more {
     inline-size: 44px;
     block-size: 44px;
-  }
-  /* Keep the status legible. Compact headers move the folder into ⋯. */
-  .tpane-word {
-    flex: none;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    white-space: nowrap;
-  }
-  .tpane-word:is(.warning, .danger, .success) {
-    font-weight: 600;
-  }
-  .tpane-word.warning {
-    color: var(--warning);
-  }
-  .tpane-word.danger {
-    color: var(--danger);
-  }
-  .tpane-word.success {
-    color: var(--success);
   }
   .tpane-title {
     flex: 0 1 auto;

@@ -1,4 +1,6 @@
 // Svelte context shared down the conversation tree (set by ConversationView).
+import { getContext } from 'svelte';
+import { PATH_LINK_OPTS_CTX, type PathLinkOpts } from '../../../lib/pathLinks/open';
 import type { Conversation } from '../../../lib/stores/transcript.svelte';
 import type { DiffResp, TranscriptProvider } from '../../../lib/api/types';
 
@@ -50,3 +52,15 @@ export interface ConvContext {
 }
 
 export const CONV_CTX = 'conv';
+
+/** Keep the conversation's own preview unless a paired editor handles file
+ *  navigation. Resolve the host options at click time, before the file lookup. */
+export function conversationLinkOptions(ctx?: Partial<ConvContext>): () => PathLinkOpts {
+  const host = getContext<(() => PathLinkOpts) | undefined>(PATH_LINK_OPTS_CTX);
+  if (host) return host;
+  const preview = ctx?.openPreview;
+  const options: PathLinkOpts = preview
+    ? { openFile: (path, line) => preview({ kind: 'file', path, line: line ?? null }) }
+    : {};
+  return () => options;
+}

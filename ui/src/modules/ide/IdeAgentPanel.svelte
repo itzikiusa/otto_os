@@ -16,14 +16,10 @@
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { PATH_LINK_CTX } from '../../lib/pathLinks/open';
+  import { PATH_LINK_CTX, PATH_LINK_OPTS_CTX, type PathLinkOpts } from '../../lib/pathLinks/open';
   import { harnessLabel } from '../../lib/providers';
-  import {
-    CONV_CTX,
-    loadPtyConversationView,
-    loadRuntimeThreadView,
-    type PreviewReq,
-  } from '../../lib/runtimeThreadPort';
+  import { loadPtyConversationView, loadRuntimeThreadView } from '../../lib/runtimeThreadPort';
+  import { toasts } from '../../lib/toast.svelte';
   import IdeAgentComposer from './agent/IdeAgentComposer.svelte';
   import IdeContextBar, { showIdeContextMenu, showIdeSessionMenu } from './agent/IdeContextBar.svelte';
   import IdeProposalCard from './agent/IdeProposalCard.svelte';
@@ -35,6 +31,7 @@
     type IdeCodeProposal,
   } from './agent/ideAgentEngine.svelte';
   import { ide, ideBasename } from './ideStore.svelte';
+  import { ideLayout } from './shell/ideLayout.svelte';
 
   const EmbeddedRuntimeView = lazyComponent(loadRuntimeThreadView);
 
@@ -71,28 +68,41 @@
     untrack(() => ideAgent.syncTargetRoot(nextKey));
   });
 
-  // Route every Markdown file link & code-block Open action inside EmbeddedRuntimeThread to the IDE editor.
-  setContext(CONV_CTX, {
-    get sessionId() {
-      return ideAgent.sessionId ?? '';
-    },
-    get cwd() {
-      return ideAgent.activeRuntimeSession?.cwd ?? ideAgent.resolveProjectCwd();
-    },
-    readonly: false,
-    openPreview(req: PreviewReq) {
-      if (req.kind === 'file') {
-        void ide.openFile(ide.resolvePath(req.path), { line: req.line ?? 1, preview: false });
-      } else if (req.kind === 'code' && req.file) {
-        void ide.openFile(ide.resolvePath(req.file), { preview: false });
-      }
-    },
+  // The runtime and PTY views each supply their own conversation context.
+  // Keep file navigation scoped to this dock, independent of either preview.
+  let sheet = $state(false);
+  async function openAgentFile(path: string, line?: number, col?: number): Promise<void> {
+    if (!ideAgent.resolveProjectCwd()) {
+      toasts.info('Open a local project to view this agent file');
+      return;
+    }
+    const owner = ideAgent.sessionId;
+    const file = ide.resolvePath(path);
+    ideLayout.pane = 'editor';
+    await ide.openFile(file, { line: line ?? 1, col, preview: false });
+    // The sheet obscures the editor. Keep it open on failure or if the user
+    // switched threads during the read. An inline agent always stays beside it.
+    const tab = ide.activeTab;
+    if (sheet && owner === ideAgent.sessionId && tab?.path === file && !tab.loading && !tab.error) closeAgentPanel();
+  }
+
+  setContext(PATH_LINK_OPTS_CTX, (): PathLinkOpts => {
+    const owner = ideAgent.sessionId;
+    const root = ideAgent.resolveProjectCwd();
+    return {
+      openFileLabel: 'Open in editor',
+      openFile(path, line, col) {
+        if (owner && owner === ideAgent.sessionId && root === ideAgent.resolveProjectCwd() && ideAgent.panelOpen) {
+          void openAgentFile(path, line, col);
+        }
+      },
+    };
   });
 
   setContext(PATH_LINK_CTX, () => ({
     sessionId: ideAgent.sessionId ?? undefined,
-    cwd: ideAgent.activeRuntimeSession?.cwd ?? ideAgent.resolveProjectCwd(),
-    extraRoots: [ide.target.root, ideAgent.resolveProjectCwd()],
+    cwd: ideAgent.activeThread?.cwd ?? ideAgent.resolveProjectCwd(),
+    extraRoots: ideAgent.projectRoots,
   }));
 
   const activeThread = $derived(ideAgent.activeThread);
@@ -172,6 +182,8 @@
 <DetailPane
   module="ide"
   pane="agent"
+  minContent={480}
+  bind:sheet
   title="AI coding agent"
   open
   onclose={closeAgentPanel}
@@ -290,9 +302,7 @@
             transformOutgoingText={wrapOutgoingWithIdeContext}
             transformRestoredQueuedText={restoreQueuedIdePrompt}
             onExternalContextConsumed={() => ideAgent.clearContexts()}
-            onopenpath={(path, line) => {
-              void ide.openFile(ide.resolvePath(path), { line: line ?? 1, preview: false });
-            }}
+            onopenpath={openAgentFile}
             formatAssistantText={formatAssistantMarkdown}
             hostCommands={{
               newThread: () => ideAgent.startNewChat(),

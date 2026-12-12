@@ -728,7 +728,6 @@
   }
   .ph-row :global(.btn:not(.customize-btn)) { block-size: var(--chrome-control-h); padding-inline: 8px; font-size: var(--fs-s); }
   .ph-row :global(.icon-btn) { inline-size: var(--chrome-control-h); block-size: var(--chrome-control-h); }
-  .ph-row :global(.hc-btn.on) { color: var(--text); background: var(--sel-fill); }
   .ph-actions > :global([data-ph-hidden]) { display: none !important; }
   .ph-actions > :global([data-ph-measuring]) { position: fixed !important; inset-block-start: -9999px !important; visibility: hidden !important; pointer-events: none !important; }
   .ph-more { flex-shrink: 0; }

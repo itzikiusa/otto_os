@@ -68,12 +68,12 @@ test('touch: model picker (a "Model" sheet on a phone), the armed switch line, t
   await expect(thread).toBeVisible({ timeout: 30_000 });
   // The top bar: its own ⋯ and the right panel stay; the title ends with an ellipsis.
   await expect(page.getByTestId('threads-thread-menu')).toBeVisible();
-  await expect(page.getByTestId('threads-toggle-inspector')).toBeVisible();
+  await expect(page.getByTestId('open-side-panel')).toBeVisible();
   const crumb = page.locator('.th-crumb-title').first();
   expect(await crumb.evaluate((el) => getComputedStyle(el).textOverflow)).toBe('ellipsis');
   // The title is a rename button. Tapping it opens the rename dialog with the current name.
   expect(await crumb.evaluate((el) => getComputedStyle(el).userSelect || getComputedStyle(el).getPropertyValue('-webkit-user-select'))).toBe('none');
-  expect(await crumb.evaluate((el) => el.getBoundingClientRect().right)).toBeLessThanOrEqual((await page.getByTestId('threads-toggle-inspector').boundingBox())!.x + 1);
+  expect(await crumb.evaluate((el) => el.getBoundingClientRect().right)).toBeLessThanOrEqual((await page.getByTestId('open-side-panel').boundingBox())!.x + 1);
   await crumb.tap();
   const rename = page.getByRole('dialog', { name: 'Rename thread' });
   await expect(rename.getByRole('textbox')).toHaveValue(title);

@@ -5,7 +5,7 @@
   // conversation view's pill (agents/conversation/ConversationView.svelte),
   // ported for the runtime timeline. The pill overlays the scroller so its
   // appearance leaves the timeline's height and visible lines in place.
-  import { captureReadingAnchor, restoreReadingAnchor, revealReadingAnchor } from '../../../lib/readingAnchor';
+  import { captureReadingAnchor, restoreReadingAnchor, revealReadingAnchor, type ReadingAnchor } from '../../../lib/readingAnchor';
   import { untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { didScrollUpByUser, END_BAND, followAfterScroll, followPillText, unreadSince } from './follow';
@@ -59,6 +59,8 @@
   // frame callback (the layout the browser does anyway), never per event —
   // reading scrollHeight after each event forced a layout every time.
   let pinFrame = 0;
+  let lastTop = 0;
+  let anchor: ReadingAnchor | null = null;
   let cancelRestore = (): void => {};
   function pinNextFrame(): void {
     if (pinFrame) return;
@@ -75,7 +77,7 @@
     if (!el) return;
     const scope = readingScope;
     const savedState = sid ? untrack(() => runtimeViews.getSavedScrollState(sid, scope)) : null;
-    let anchor = savedState?.anchor ?? null;
+    anchor = savedState?.anchor ?? null;
     // Restore either bottom-trailing (`atBottom`) or the exact scrolled-up offset.
     // If rows haven't laid out yet at mount time (`scrollHeight <= clientHeight`),
     // keep `pendingRestore` armed until ResizeObserver sees real scrollable height.
@@ -161,11 +163,21 @@
     // (iOS momentum keeps scrolling after the finger lifts).
     let gestureAt = -Infinity;
     let scrollbarPointer: number | null = null;
-    const gesture = (): void => {
+    const gesture = (event?: Event): void => {
       gestureAt = performance.now();
       cancelRestore();
+      // A pin queued by the stream can race the first scroll event. Give the
+      // browser one frame to report movement. If an inner block consumed the
+      // gesture the timeline is still following and the deferred pin runs.
+      if (pinFrame && (event?.type === 'touchmove' || (event instanceof WheelEvent && event.deltaY < 0))) {
+        cancelAnimationFrame(pinFrame);
+        pinFrame = requestAnimationFrame(() => {
+          pinFrame = 0;
+          if (untrack(() => atBottom)) pinNextFrame();
+        });
+      }
     };
-    let lastTop = el.scrollTop;
+    lastTop = el.scrollTop;
     let lastScrollHeight = el.scrollHeight;
     let lastClientHeight = el.clientHeight;
     let lastClientWidth = el.clientWidth;
@@ -196,6 +208,13 @@
         return;
       }
       const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+      // Paging and resize record the corrected scrollTop before the browser
+      // delivers its scroll event. That echo isn't a step back toward the end,
+      // even inside END_BAND on the first few pixels of a trackpad gesture.
+      if (!atBottom && anchor && el.scrollTop === lastTop && gap >= 1) {
+        scheduleSave(lastTop, false);
+        return;
+      }
       const up = didScrollUpByUser(el.scrollTop, lastTop, el.scrollHeight, lastScrollHeight);
       lastTop = el.scrollTop;
       lastScrollHeight = el.scrollHeight;
@@ -326,6 +345,15 @@
   /** Jump straight to the latest message (⌘↓ shortcut). */
   export function jumpToLatest(): void {
     jump();
+  }
+
+  /** The prepend already compensated for inserted rows. Its scroll event
+   *  must keep the original reading anchor, even if a newly inserted row
+   *  now peeks above it and is still at its estimated height. */
+  export function recordPrepend(before: ReadingAnchor | null): void {
+    if (!scroller || atBottom) return;
+    anchor ??= before;
+    lastTop = scroller.scrollTop;
   }
 
   /** Unpin bottom-following before prepending older history above the viewport. */

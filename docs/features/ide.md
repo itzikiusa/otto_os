@@ -964,6 +964,14 @@ Install an `otto-ide-plugin.json` extension into `<data_dir>/ide-plugins/<slug>/
 
 ### 10. Unified Otto Threads AI Coding Agent (`⇧⌘L`, `⌘L` adds the selection) & Inline Edit (`⌘I`)
 
+Drag the divider to widen the Agent pane while keeping room for the editor.
+Focus the divider to adjust with the arrow keys or press Enter to reset it.
+Click a local file reference in the conversation to open it in the editor
+at the specified line and column. On narrow screens a successful open
+dismisses the sheet so you can see the file. Reopen Agent to continue the
+conversation with your draft intact.
+
+
 `IdeAgentPanel.svelte` and `IdeInlinePromptBar.svelte` share the **exact same
 Otto Threads pool** as `#/threads` (`threadsSessionStore`), uniting structured
 runtime sessions (`/api/v1/workspaces/{id}/runtime-sessions` across `claude`,

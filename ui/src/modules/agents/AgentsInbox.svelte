@@ -2,7 +2,7 @@
   // The Agents inbox (patterns.md §10 — the Threads concept, where the owner
   // works): terminal sessions and structured threads in one inbox, grouped by
   // workspace by default in All workspaces. Closed sessions stay in History.
-  // A ListPane (design.md §3): "Sessions N · New session · ⋯"; one search row
+  // A ListPane (design.md §3): New lives in the page header. One search row
   // (filter · Select · Show / sort), the workspace switcher row, the folds;
   // the usage meter is the footer. Rows are InboxRow (↑ ↓ through listNav). It replaced the session tree that
   // hung under "Agents" in the app sidebar; everything that tree did is here
@@ -54,13 +54,12 @@
     visibleInboxThreads, SESSION_GROUPING_LABELS, SESSION_LIST_STATUS_LABELS, type InboxGroup, type SessionGrouping,
   } from './agentsInbox';
   import { agentsInboxState } from './agentsInboxState.svelte';
-  import { startThreadFeeds } from './threadFeeds.svelte';
+  import { ensurePendingKinds, pendingKinds, startThreadFeeds } from './threadFeeds.svelte';
 
   // The inbox lists the same structured threads as Threads (spec A: one set of sessions, two views).
   type RuntimeStore = typeof import('../threads/runtime/runtimeThreads.svelte').runtimeThreads; // ui-guards: allow — one store
   // …and read their state the Threads way (threadNav `threadClass`: one needs-you derivation).
   type ThreadNav = typeof import('../threads/threadNav.svelte'); // ui-guards: allow — one derivation
-  type InboxLive = typeof import('../threads/threadInbox.svelte').inboxLive; // ui-guards: allow — one store
   // The Threads footer's meter (the focused session's agent): after first paint.
   const UsageMeter = lazyComponent(() => import('../threads/ThreadUsageMeter.svelte')); // ui-guards: allow — the Threads footer meter, one implementation
 
@@ -81,7 +80,6 @@
   // entirely while Hide threads is on, loading on demand if turned back off).
   let rt = $state<RuntimeStore | null>(null);
   let nav = $state<ThreadNav | null>(null);
-  let live = $state<InboxLive | null>(null);
   let meterReady = $state(false);
   // Grouping, folded workspaces, and Hide threads belong to the signed-in
   // person across workspace switches, sidebar remounts, and AgentsPage (⌥⌘N).
@@ -91,11 +89,10 @@
     if (hideThreads || rt) return;
     let gone = false;
     const cancel = whenIdle(() => {
-      void startThreadFeeds().then(([m, n, i]) => {
+      void startThreadFeeds().then(([m, n]) => {
         if (gone) return;
         rt = m.runtimeThreads;
         nav = n;
-        live = i.inboxLive;
       }, () => {}); // a failed chunk load is retried by the next visit (threadFeeds)
     });
     return () => {
@@ -161,6 +158,13 @@
     multiWorkspace || s.workspace_id === ws.currentId || s.workspace_id === SCRATCH_WORKSPACE_ID;
   const scopedThreadRows = $derived(rt ? rt.rows().filter((s) => isForeground(s) && scope(s)) : []);
   const threadRows = $derived(visibleInboxThreads(scopedThreadRows, hideThreads));
+  // After reload the session row only says it is waiting. Use the same
+  // bounded, deduplicated request-kind lookup as the Threads inbox.
+  $effect(() => {
+    for (const row of threadRows) {
+      if (row.meta?.runtime_waiting === true) untrack(() => ensurePendingKinds(row.id));
+    }
+  });
   const hiddenThreadCount = $derived(hideThreads ? scopedThreadRows.length : 0);
 
   function stateOf(s: Session, forDisplay = true) {
@@ -172,7 +176,7 @@
   const classOf = (s: Session, state = stateOf(s, false)) =>
     nav && isThread(s) ? nav.threadClass(s, unread(s), state) : inboxClass(state.key, unread(s));
   /** A thread's pending requests' kinds (Approval vs Question in its word). */
-  const kindsOf = (s: Session): string[] => (live && isThread(s) ? live.kindsOf(s.id) : []);
+  const kindsOf = (s: Session): string[] => (isThread(s) ? pendingKinds(s.id) : []);
   const repoByPath = $derived(buildRepoPathMap(git.allRepos, git.repos));
   const branchOf = (s: Session): string | null =>
     sessionBranch(s, repoByPath, (id) => git.statusById[id]?.branch ?? null);
@@ -495,7 +499,9 @@
   {@const thread = isThread(s)}
   {@const st = stateOf(s)}
   {@const groupingState = st.key === 'stale' && grouped ? stateOf(s, false) : st}
-  {@const word = s.archived ? { word: 'Stopped', tone: '' as const } : sessionWord(st, { unread: unread(s), kinds: kindsOf(s) })}
+  {@const word = s.archived ? { word: 'Stopped', tone: '' as const }
+    : st.key === 'suspended' ? { word: st.label, tone: '' as const }
+    : sessionWord(st, { unread: unread(s), kinds: kindsOf(s) })}
   {@const cls = s.archived ? 'rest' : classOf(s, groupingState)}
   <AgentsInboxRow
     session={s}
@@ -530,7 +536,7 @@
 <ListPane
   name="Sessions"
   count={ptyRows.length + threadRows.length}
-  primary={{ icon: 'plus', label: 'New session (⌘T)', onclick: () => (ui.newSessionOpen = true), testid: 'agents-inbox-new' }}
+  primary={viewport.navDrawer ? { icon: 'plus', label: 'New session (⌘T)', onclick: () => (ui.newSessionOpen = true), testid: 'agents-inbox-new' } : undefined}
   menu={paneMenu}
   selection={sel.active ? selectionBar : undefined}
   loading={ws.sessionsLoading && ptyRows.length === 0 && threadRows.length === 0}

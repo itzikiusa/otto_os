@@ -1,5 +1,6 @@
 // Bounded timeline shared by standalone and embedded Threads. Keep paging,
 // minimap jumps and anchor restoration on the same window.
+import type { ReadingAnchor } from '../../../lib/readingAnchor';
 import { tick, untrack } from 'svelte';
 import type RuntimeFollow from './RuntimeFollow.svelte';
 import { MAX_MOUNTED_WINDOW, centerJumpRange, shiftWindowEarlier, shiftWindowNewer, type RowWindow } from './RuntimeHistoryBar.svelte';
@@ -106,7 +107,10 @@ export function timelineWindow(host: {
     set searchCap(n: number) { jumpWindow = null; rowCap = Math.max(rowCap, n); },
     get holdFrom() { return holdFrom; },
     set holdFrom(id: string | null) { holdFrom = id; },
-    prepended() { if (holdFrom !== null && visibleRows[0]) holdFrom = timelineRowKey(visibleRows[0]); },
+    prepended(before?: ReadingAnchor | null) {
+      if (holdFrom !== null && visibleRows[0]) holdFrom = timelineRowKey(visibleRows[0]);
+      if (before !== undefined) host.follow?.recordPrepend(before);
+    },
     center, showEarlierWindow, jumpToStartWindow, showNewerWindow, returnToLiveTail,
   };
 }
