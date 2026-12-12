@@ -35,7 +35,8 @@
   } from './diff-dom';
   import { buildBlockLayout, buildFileBlock, fileMatchesFast, hunkRowNear, type FileBlock } from './diffBlockLayout';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { PREF_HIDE_TESTS, PREF_SPLIT, PREF_WRAP, fileStatus, readPref, writePref } from './diff-pr';
+  import { codeWrap } from '../../lib/stores/codeWrap.svelte';
+  import { PREF_HIDE_TESTS, PREF_SPLIT, fileStatus, readPref, writePref } from './diff-pr';
   const DiffPrToolbarLazy = lazyComponent(() => import('./DiffPrToolbar.svelte'));
   import { viewport } from '../../lib/stores/viewport.svelte';
   import './diff-pr.css';
@@ -119,8 +120,7 @@
      *  re-fetched diff with the same key keeps viewed marks, expansions and
      *  the open composer for paths that still exist (a push re-fetches). */
     stateKey?: string;
-    /** PR mode: rendered at the very start of the diff toolbar (e.g. the
-     *  host's "All commits ▾" picker). */
+    /** Host actions before PR filters or after the local diff controls. */
     toolbarLead?: Snippet;
     /** PR mode: persist "Viewed" marks in localStorage under this key. A mark
      *  is pinned to the file's status + line counts (+ patch hash once loaded),
@@ -154,12 +154,11 @@
 
   const commentActions = prCommentActions();
 
-  // ── PR-mode view preferences (persisted; helpers in diff-pr.ts) ──────────
   /** Test files filtered out of rows, tree and counts — PR mode. */
   let hideTests = $state(readPref(PREF_HIDE_TESTS, false));
-  let wrapLines = $state(readPref(PREF_WRAP, true)); // soft-wrap long lines (desktop; ≤1024 always wraps)
+  const wrapLines = $derived(codeWrap.enabled); // soft-wrap long lines (desktop; ≤1024 always wraps)
   function toggleHideTests(): void { hideTests = !hideTests; writePref(PREF_HIDE_TESTS, hideTests); }
-  function toggleWrap(): void { wrapLines = !wrapLines; writePref(PREF_WRAP, wrapLines); }
+  function toggleWrap(): void { codeWrap.toggle(); }
   /** Whitespace-only changes left out (diff-load.ts; the host re-reads its diff). */
   let ignoreWs = $state(untrack(() => (prMode ? prIgnoreWhitespace() : localWs.get())));
   function toggleWs(): void { ignoreWs = !ignoreWs; (prMode ? setPrIgnoreWhitespace : localWs.set)(ignoreWs); }
@@ -1400,6 +1399,7 @@
         <button class="icon-btn" aria-pressed={wrapLines} aria-label="Wrap long lines" title={wrapLines ? 'Long lines wrap (w) — click to scroll them sideways instead' : 'Long lines scroll sideways (w) — click to wrap them'} onclick={toggleWrap}><Icon name="wrap" size={14} /></button>
       {/if}
       {#if canIgnoreWs}<button class="icon-btn" aria-pressed={ignoreWs} aria-label="Hide whitespace changes" title={ignoreWs ? 'Whitespace-only changes hidden, hunk staging off (i) — click to show them' : 'Hide whitespace-only changes (i)'} onclick={toggleWs}><Icon name="format" size={14} /></button>{/if}
+      {@render toolbarLead?.()}
     </div>
 
     {/if}

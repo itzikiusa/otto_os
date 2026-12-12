@@ -36,18 +36,28 @@
 </script>
 
 <div class="wp-diff" {id}>
-  <div class="wp-diff-head">
-    <Icon name="file" size={12} />
-    <span class="wp-diff-path" title={path} dir="ltr"><strong>{parts.name}</strong>{#if parts.dir}<span class="wp-diff-dir">{parts.dir}</span>{/if}</span>
-    <span class="grow"></span>
-    {#if both}
-      <div class="segmented wp-target" role="group" aria-label="Diff side">
-        <button class:active={!stagedView} aria-pressed={!stagedView} onclick={() => (stagedView = false)}>Unstaged</button>
-        <button class:active={stagedView} aria-pressed={stagedView} onclick={() => (stagedView = true)}>Staged</button>
-      </div>
-    {/if}
-    <button class="icon-btn wp-close" onclick={onclose} title="Close diff" aria-label="Close diff"><Icon name="x" size={14} /></button>
-  </div>
+  {#snippet toolbarLead()}
+    <div class="wp-diff-head">
+      {#if both}
+        <div class="segmented wp-target" role="group" aria-label="Diff side">
+          <button class:active={!stagedView} aria-pressed={!stagedView} onclick={() => (stagedView = false)}>Unstaged</button>
+          <button class:active={stagedView} aria-pressed={stagedView} onclick={() => (stagedView = true)}>Staged</button>
+        </div>
+      {/if}
+      {#if onpickhunks}
+        <button type="button" class="btn small ghost" title="Choose individual hunks to commit instead of including every file" onclick={onpickhunks}>Pick hunks</button>
+      {/if}
+      <button class="icon-btn wp-close" onclick={onclose} title="Close diff" aria-label="Close diff"><Icon name="x" size={14} /></button>
+    </div>
+  {/snippet}
+  {#if !diff?.files.length}
+    <div class="wp-diff-caption">
+      <Icon name="file" size={12} />
+      <span class="wp-diff-path" title={path} dir="ltr"><strong>{parts.name}</strong>{#if parts.dir}<span class="wp-diff-dir">{parts.dir}</span>{/if}</span>
+      <span class="grow"></span>
+      {@render toolbarLead()}
+    </div>
+  {/if}
   {#if refreshError}
     <div class="wp-diff-stale" use:announceShown={{ text: `Couldn’t refresh this diff: ${refreshError}`, assertive: false }}>
       <Icon name="warning" size={12} />
@@ -56,14 +66,11 @@
       <button type="button" class="btn small ghost" onclick={onretry}>Retry</button><!-- ui-guards: allow -->
     </div>
   {/if}
-  {#if onpickhunks}
-    <p class="wp-hunks-hint">Every file is included. <button type="button" class="btn small ghost" onclick={onpickhunks}>Pick hunks</button> to commit only parts of a file.</p>
-  {/if}
   <div class="wp-diff-body">
     {#if loading && !diff}
       <div class="wp-diff-skel"><Skeleton rows={5} height={20} /></div>
     {:else if diff && diff.files.length > 0}
-      <DiffViewer {diff} {repoId} {loadFile} {wip} canIgnoreWs stateKey="{repoId}:{stagedView ? 'staged' : 'worktree'}:{path}" />
+      <DiffViewer {toolbarLead} {diff} {repoId} {loadFile} {wip} canIgnoreWs stateKey="{repoId}:{stagedView ? 'staged' : 'worktree'}:{path}" />
     {:else if error}
       <LoadState variant="compact" what="this file’s diff" {error} empty {onretry} />
     {:else}
@@ -84,10 +91,13 @@
     flex-direction: column;
     border-block-start: 1px solid var(--border);
   }
-  .wp-diff-head {
+  .wp-diff-head,
+  .wp-diff-caption {
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+  .wp-diff-caption {
     min-height: 36px;
     padding-block: 4px;
     padding-inline: 12px 8px;
@@ -96,7 +106,7 @@
     flex-shrink: 0;
     min-width: 0;
   }
-  .wp-diff-head > :global(svg) {
+  .wp-diff-caption > :global(svg) {
     flex-shrink: 0;
     color: var(--text-dim);
   }
@@ -117,10 +127,26 @@
   .wp-diff-empty { padding: 8px 14px; font-size: var(--fs-s); color: var(--text-dim); }
   .wp-target > button { height: 20px; padding: 0 6px; font-size: var(--fs-xs); }
   .wp-close { flex-shrink: 0; }
-  /* A narrow pane wraps the diff's toolbar instead of clipping its layout switch. */
+  /* Loaded files already have a filename and counts. Keep the controls in
+     their toolbar so the code starts one row higher. */
   .wp-diff :global(.diff-toolbar) {
     flex-wrap: wrap;
-    row-gap: 6px;
+    gap: 6px;
+    padding: 4px 8px;
+    background: var(--surface-2);
+    border-block-end: 1px solid var(--separator);
+  }
+  .wp-diff :global(.diff-toolbar > .grow),
+  .wp-diff :global(.diff-stats:empty) { display: none; }
+  .wp-diff :global(.toolbar-search-wrap) { flex: 1 1 120px; min-inline-size: 112px; }
+  .wp-diff :global(.toolbar-search) { inline-size: 100%; }
+  @media (pointer: coarse) {
+    .wp-diff-head :global(button),
+    .wp-diff :global(.diff-toolbar .icon-btn) { min-block-size: 44px; min-inline-size: 44px; }
+    .wp-diff :global(.toolbar-search) {
+      block-size: 44px;
+      font-size: 16px; /* ui-guards: allow — avoid focus zoom on iOS */
+    }
   }
   .wp-diff-stale {
     display: flex;
@@ -136,14 +162,6 @@
   .wp-diff-stale > :global(svg) {
     color: var(--warning);
     flex-shrink: 0;
-  }
-  .wp-hunks-hint {
-    margin: 0;
-    padding-block: 4px;
-    padding-inline: 12px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    border-block-end: 1px solid var(--border);
   }
   .grow { flex: 1; }
 </style>

@@ -1,0 +1,87 @@
+/* Scope the layout to Otto's shared primitives. Editors, previews and
+   plug-ins keep their own metrics. Never animate document geometry. */
+html[data-look] .shell .rt-composer:not(:focus-within) {
+  box-shadow: none;
+  border-color: var(--separator);
+}
+html[data-look] .shell .rt-bubble { background-color: var(--accent-faint); }
+html[data-look] .shell :is(.page-header-bar, .navigator, .rail) button {
+  font-variant-numeric: tabular-nums;
+}
+html[data-look="paper"] .shell :is(.rt-assistant .md.md-body:not(.small), .ph-title-text) {
+  font-family: ui-serif, Charter, Georgia, serif;
+  font-size: var(--fs-xl);
+  line-height: 1.55;
+}
+html[data-look="paper"] .shell .rt-user { align-items: flex-start; }
+html[data-look="paper"] .shell .rt-bubble {
+  font-weight: 600;
+  max-inline-size: 100%;
+  padding-inline: 0;
+  background: none;
+}
+html[data-look="paper"] .shell .rt-assistant { border-block-end: 1px solid var(--separator); }
+html[data-look="grid"] .shell .rt-user { align-items: flex-start; }
+html[data-look="grid"] .shell .rt-bubble {
+  inline-size: 100%;
+  max-inline-size: 100%;
+  background: var(--surface-2);
+}
+html[data-look="signal"] .shell .rt-bubble { background: var(--accent-soft); }
+html[data-look="index"] .shell .rt-col { margin-inline: 0 auto; }
+html[data-look="index"] .shell .rt-dock { margin-inline: 0 auto; }
+html[data-look="index"] .shell .rt-user:not(:first-child) { margin-block-start: var(--sp-5); }
+html[data-look="relay"] .shell :is(.rt-msg-time, .ph-badge) { font-family: var(--font-mono); }
+html[data-look="focus"] .shell :is(.sidebar-material, .chrome-material) {
+  background: var(--bg);
+  backdrop-filter: none;
+}
+html[data-look="prism"] .shell .sidebar-material {
+  background-color: color-mix(in srgb, var(--accent) 4%, var(--glass-tint));
+}
+@media (min-width: 1025px) {
+  html:is([data-look="prism"], [data-look="studio"]) .shell:not(.embedded) .shell-main {
+    padding-inline-end: var(--sp-5);
+    padding-block-end: var(--sp-5);
+    gap: var(--sp-4);
+  }
+  html[data-look="prism"] .shell:not(.embedded) .split { margin-block-start: var(--sp-4); }
+  html[data-look="studio"] .shell:not(.embedded) .shell-main.top-nav { padding-inline-start: var(--sp-5); }
+  html:is([data-look="prism"], [data-look="studio"]) .shell:not(.embedded) .primary-row {
+    border-radius: var(--radius-l);
+    overflow: clip;
+    border: 1px solid var(--separator);
+  }
+  html[data-look="relay"] .shell .rail.horizontal { padding-block: 2px; }
+  html[data-look="grid"] .shell .rt-col { padding-block: var(--sp-4); }
+  html[data-look="studio"] .shell .rt-bubble { background: var(--surface-2); }
+}
+
+.shell .shell-main.top-nav { flex-direction: column; }
+.shell .top-nav .sidebar { height: auto; min-inline-size: 0; }
+.shell .top-nav .split { min-height: 0; }
+
+html[data-look] .shell .ld-list .side-list { background: var(--bg-sidebar); }
+html[data-look] .shell .ld-list .tr-row.compact.active {
+  background: var(--accent-soft);
+  box-shadow: none;
+}
+html[data-look] .shell .th-page .dc-card.floating {
+  background: var(--surface);
+  box-shadow: none;
+}
+html[data-look] .shell .th-page .dc-card .dc-label {
+  font-family: var(--font-ui);
+  font-size: var(--fs-s);
+}
+html[data-look="signal"] .shell .side-list .tr-row.compact.active,
+html[data-look="horizon"] .shell .side-list .tr-row.compact.active {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+html[data-look="grid"] .shell .side-list .tr-row { border-block-end: 1px solid var(--separator); }
+html[data-look="grid"] .shell .side-list .tr-row.compact.active { background: var(--accent-soft-strong); }
+html[data-look="grid"] .shell .page-header-bar { background: var(--surface-2); }
+html[data-look="paper"] .shell .side-list .tr-row.compact.active { background: var(--surface); }
+html[data-look="paper"] .shell .ph-title-text { line-height: 1.2; }
+html[data-look="focus"] .shell .side-list .tr-row.compact.active { background: var(--surface-2); }

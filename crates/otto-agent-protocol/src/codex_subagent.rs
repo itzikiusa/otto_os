@@ -25,8 +25,7 @@ mod parse;
 
 use self::parse::{
     child_tool_label, extract_agent_states, extract_collab_error, extract_target_thread_ids,
-    first_line_label, item_status_is_terminal, normalize_collab_tool, parse_status_str, str_any,
-    CollabKind,
+    first_line_label, normalize_collab_tool, parse_status_str, str_any, CollabKind,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,19 +149,17 @@ impl CodexDriver {
             .get("tool")
             .or_else(|| it.get("kind"))
             .and_then(Value::as_str)
-            .unwrap_or("spawnAgent");
+            .unwrap_or_default();
         let kind = normalize_collab_tool(raw_tool);
         match kind {
             CollabKind::Spawn => self.on_collab_spawn(step, cid, it, completed, parent_item_id),
             CollabKind::Close => {
-                if completed || item_status_is_terminal(it) {
+                if it["status"] == "completed" || (completed && it.get("status").is_none()) {
                     self.on_collab_close(step, it);
                 }
             }
-            CollabKind::Wait => {
-                self.on_collab_wait(step, it, completed);
-            }
-            CollabKind::SendInput | CollabKind::Resume => {
+            CollabKind::Observe => self.on_collab_states(step, it),
+            CollabKind::Resume => {
                 self.on_collab_resume_or_send(step, it, completed);
             }
         }
@@ -178,6 +175,13 @@ impl CodexDriver {
     ) {
         let child_ids = extract_target_thread_ids(it);
         let child_tid = child_ids.first().cloned();
+        // An activity-only launch may already have established the receiver.
+        // Keep one card even when the named launch subsequently arrives.
+        let existing = child_tid
+            .as_ref()
+            .and_then(|tid| self.child_thread_to_key.get(tid))
+            .cloned();
+        let cid = existing.as_deref().unwrap_or(cid);
         let prompt = str_any(it, &["prompt", "message"]);
         let subagent_type = str_any(
             it,
@@ -206,7 +210,7 @@ impl CodexDriver {
         .or_else(|| prompt.as_deref().and_then(first_line_label));
 
         let item_status = it.get("status").and_then(Value::as_str);
-        let spawn_failed = matches!(item_status, Some("failed" | "declined"));
+        let spawn_failed = matches!(item_status, Some("failed" | "declined" | "interrupted"));
 
         let item_id = match &parent_item_id {
             Some(pid) => format!("{pid}:child:{cid}"),
@@ -240,6 +244,10 @@ impl CodexDriver {
                 settlement_seq: 0,
                 child_turn_id: None,
             });
+        // Replayed launch results must not re-add a settled background task.
+        if card.settled {
+            return;
+        }
         if card.description.is_none() && description.is_some() {
             card.description = description;
         }
@@ -261,8 +269,8 @@ impl CodexDriver {
         let started_at = card.started_at;
         let card_item_id = card.item_id.clone();
 
-        if spawn_failed {
-            let status = if item_status == Some("declined") {
+        if spawn_failed || (completed && card.child_thread_id.is_none()) {
+            let status = if matches!(item_status, Some("declined" | "interrupted")) {
                 TurnItemStatus::Cancelled
             } else {
                 TurnItemStatus::Failed
@@ -270,7 +278,8 @@ impl CodexDriver {
             card.status = status;
             card.settled = true;
             card.completed_at = Some(Utc::now());
-            card.error = extract_collab_error(it);
+            card.error = extract_collab_error(it)
+                .or_else(|| (!spawn_failed).then(|| "Codex did not return a child thread".into()));
             let ti = card.to_turn_item();
             step.push(DriverEvent::TurnItem(ti));
             if self.remove_bg_task_ids(&[prev_bg_id, bg_id]) {
@@ -307,9 +316,12 @@ impl CodexDriver {
         }
 
         // Keep `Subagent` Running across the `spawnAgent` RPC return until the child settles.
-        let _ = completed;
         let ti = card.to_turn_item();
         step.push(DriverEvent::TurnItem(ti));
+        if card.child_thread_id.is_none() {
+            // The launch call itself runs in the parent's turn. No worker yet.
+            return;
+        }
 
         // Update or insert BackgroundTask (promoting provisional `cid` -> `child_tid` if needed).
         if prev_bg_id != bg_id {
@@ -342,35 +354,18 @@ impl CodexDriver {
         }
     }
 
-    fn on_collab_wait(&mut self, step: &mut DriverStep, it: &Value, completed: bool) {
+    fn on_collab_states(&mut self, step: &mut DriverStep, it: &Value) {
         let states = extract_agent_states(it);
         for (tid, st) in states {
             let Some(key) = self.child_thread_to_key.get(&tid).cloned() else {
                 continue;
             };
-            match st.status {
-                Some(
-                    term @ (TurnItemStatus::Completed
-                    | TurnItemStatus::Failed
-                    | TurnItemStatus::Cancelled),
-                ) => {
-                    let err = (term == TurnItemStatus::Failed)
-                        .then(|| st.message.clone())
-                        .flatten();
-                    self.settle_subagent_by_key(step, &key, term, st.message, err);
-                }
-                _ if completed && it.get("status").and_then(Value::as_str) == Some("completed") => {
-                    if let Some(msg) = st.message {
-                        self.settle_subagent_by_key(
-                            step,
-                            &key,
-                            TurnItemStatus::Completed,
-                            Some(msg),
-                            None,
-                        );
-                    }
-                }
-                _ => {}
+            // A completed wait or a progress message is not a terminal child state.
+            if let Some(term) = st.status.filter(|s| !s.is_open()) {
+                let err = (term == TurnItemStatus::Failed)
+                    .then(|| st.message.clone())
+                    .flatten();
+                self.settle_subagent_by_key(step, &key, term, st.message, err);
             }
         }
     }
@@ -379,43 +374,51 @@ impl CodexDriver {
         if !completed
             || matches!(
                 it.get("status").and_then(Value::as_str),
-                Some("failed" | "declined")
+                Some("failed" | "declined" | "interrupted")
             )
         {
             return;
         }
+        let states = extract_agent_states(it);
         for tid in extract_target_thread_ids(it) {
+            // Only evidence of an active child can revive a completed one.
+            // Otherwise wait for the child's turn/started.
+            if states.get(&tid).and_then(|s| s.status) != Some(TurnItemStatus::Running) {
+                continue;
+            }
             let Some(key) = self.child_thread_to_key.get(&tid).cloned() else {
                 continue;
             };
-            let Some(card) = self.subagents.get_mut(&key) else {
-                continue;
-            };
-            if card.settled {
-                card.settled = false;
-                card.status = TurnItemStatus::Running;
-                card.completed_at = None;
-                card.error = None;
-                let bg_id = card.bg_id();
-                let label = card.label();
-                let started_at = card.started_at;
-                let item_id = card.item_id.clone();
-                let ti = card.to_turn_item();
-                step.push(DriverEvent::TurnItem(ti));
-                if !self.bg_tasks.iter().any(|t| t.id == bg_id) {
-                    self.bg_tasks.push(BackgroundTask {
-                        id: bg_id,
-                        kind: "agent".into(),
-                        label,
-                        started_at,
-                        item_id: Some(item_id),
-                        due_at: None,
-                        stopping: false,
-                        stop_error: None,
-                    });
-                    step.push(DriverEvent::BackgroundTasks(self.bg_tasks.clone()));
-                }
-            }
+            self.resume_child(step, &key);
+        }
+    }
+
+    fn resume_child(&mut self, step: &mut DriverStep, key: &str) {
+        let Some(card) = self.subagents.get_mut(key).filter(|c| c.settled) else {
+            return;
+        };
+        card.settled = false;
+        card.status = TurnItemStatus::Running;
+        card.completed_at = None;
+        card.error = None;
+        card.last_message = None;
+        card.last_tool = None;
+        card.output = None;
+        card.started_at = Utc::now();
+        step.push(DriverEvent::TurnItem(card.to_turn_item()));
+        let id = card.bg_id();
+        if !self.bg_tasks.iter().any(|t| t.id == id) {
+            self.bg_tasks.push(BackgroundTask {
+                id,
+                kind: "agent".into(),
+                label: card.label(),
+                started_at: card.started_at,
+                item_id: Some(card.item_id.clone()),
+                due_at: None,
+                stopping: false,
+                stop_error: None,
+            });
+            step.push(DriverEvent::BackgroundTasks(self.bg_tasks.clone()));
         }
     }
 
@@ -435,31 +438,8 @@ impl CodexDriver {
                     if let Some(t) = params.pointer("/turn/id").and_then(Value::as_str) {
                         card.child_turn_id = Some(t.to_string());
                     }
-                    if card.settled {
-                        card.settled = false;
-                        card.status = TurnItemStatus::Running;
-                        card.completed_at = None;
-                        card.error = None;
-                        let bg_id = card.bg_id();
-                        let label = card.label();
-                        let started_at = card.started_at;
-                        let item_id = card.item_id.clone();
-                        step.push(DriverEvent::TurnItem(card.to_turn_item()));
-                        if !self.bg_tasks.iter().any(|t| t.id == bg_id) {
-                            self.bg_tasks.push(BackgroundTask {
-                                id: bg_id,
-                                kind: "agent".into(),
-                                label,
-                                started_at,
-                                item_id: Some(item_id),
-                                due_at: None,
-                                stopping: false,
-                                stop_error: None,
-                            });
-                            step.push(DriverEvent::BackgroundTasks(self.bg_tasks.clone()));
-                        }
-                    }
                 }
+                self.resume_child(step, &key);
             }
             "item/started" | "item/completed" => {
                 let Some(raw_item) = params.get("item") else {
@@ -467,6 +447,10 @@ impl CodexDriver {
                 };
                 let is_completed = method == "item/completed";
                 let ty = raw_item.get("type").and_then(Value::as_str).unwrap_or("");
+                if ty == "subAgentActivity" {
+                    self.on_subagent_activity(step, raw_item);
+                    return;
+                }
                 if matches!(ty, "collabAgentToolCall" | "collabToolCall") {
                     let parent_id = self.subagents.get(&key).map(|c| c.item_id.clone());
                     self.on_collab_item(step, raw_item, is_completed, parent_id);
@@ -598,6 +582,15 @@ impl CodexDriver {
                     ),
                     _ => return,
                 };
+                if let Some(active) = self
+                    .subagents
+                    .get(&key)
+                    .and_then(|c| c.child_turn_id.as_deref())
+                {
+                    if turn["id"].as_str().is_some_and(|id| id != active) {
+                        return;
+                    }
+                }
                 self.child_items.remove(child_tid);
                 if let Some(card) = self.subagents.get_mut(&key) {
                     card.child_turn_id = None;
@@ -615,19 +608,31 @@ impl CodexDriver {
         let Some(tid) = str_any(
             params,
             &[
-                "threadId",
-                "thread_id",
                 "agentThreadId",
                 "agent_thread_id",
                 "subagentThreadId",
+                "threadId",
+                "thread_id",
             ],
         ) else {
             return;
         };
-        let Some(key) = self.child_thread_to_key.get(&tid).cloned() else {
-            return;
-        };
-        self.on_subagent_activity_payload(step, &key, params);
+        if let Some(key) = self.child_thread_to_key.get(&tid).cloned() {
+            self.on_subagent_activity_payload(step, &key, params);
+        } else if params["kind"] == "started"
+            && params["agentThreadId"].is_string()
+            && Some(tid.as_str()) != self.thread_id.as_deref()
+            && !self
+                .subagents
+                .values()
+                .any(|c| !c.settled && c.child_thread_id.is_none())
+        {
+            // Some app-server streams provide only the activity item. It
+            // names a real receiver. Never guess which pending RPC owns it.
+            let mut activity = params.clone();
+            activity["description"] = params["agentPath"].clone();
+            self.on_collab_spawn(step, &format!("activity:{tid}"), &activity, false, None);
+        }
     }
 
     fn on_subagent_activity_payload(&mut self, step: &mut DriverStep, key: &str, params: &Value) {
@@ -639,7 +644,7 @@ impl CodexDriver {
             params,
             &["output", "message", "finalOutput", "final_output"],
         );
-        let raw_status = str_any(params, &["status", "state"]);
+        let raw_status = str_any(params, &["status", "state", "kind"]);
         if let Some(status) = raw_status.as_deref().and_then(parse_status_str) {
             if matches!(
                 status,
@@ -654,6 +659,14 @@ impl CodexDriver {
         }
         if let Some(card) = self.subagents.get_mut(key) {
             let mut dirty = false;
+            if let Some(path) = str_any(params, &["agentPath"]) {
+                card.description = Some(path);
+                dirty = true;
+            }
+            if let Some(model) = str_any(params, &["model"]) {
+                card.subagent_type = Some(model);
+                dirty = true;
+            }
             if let Some(t) = tool {
                 card.tool_uses = card.tool_uses.saturating_add(1);
                 card.last_tool = Some(t);
@@ -719,6 +732,7 @@ impl CodexDriver {
                 return;
             }
             card.settled = true;
+            card.child_turn_id = None;
             card.settlement_seq = card.settlement_seq.saturating_add(1);
             let seq = card.settlement_seq;
             card.status = status;

@@ -685,12 +685,12 @@ impl AgentRuntime {
         {
             return self.replay(id, after_sequence).await;
         }
-        // Closed historical threads not currently in `self.inner.live` can be
-        // sliced straight from SQLite without retaining a permanent `Live`
-        // entry or spawning a background `persister` task.
+        // Cold reads and the first prompt must agree on the sequence floor.
+        // Do not hold a DashMap guard over I/O. The loading lock is per ID.
         if !self.inner.live.contains_key(id) {
-            let rec = self.inner.repo.get(id).await?;
-            if rec.closed && !self.inner.live.contains_key(id) {
+            let _guard = self.inner.loading.lock(id).await;
+            if !self.inner.live.contains_key(id) {
+                let rec = self.inner.repo.get(id).await?;
                 let last_sequence = rec.seq_reserved.max(rec.session.last_sequence);
                 if before_turn_ordinal.is_none() && after_sequence >= last_sequence {
                     return Ok(RuntimeReplay::Events {
@@ -698,39 +698,60 @@ impl AgentRuntime {
                         last_sequence,
                     });
                 }
-                return otto_telemetry::context::measure_result("threads.snapshot_cold", async {
-                    let raw_rows = self.inner.repo.raw_entities(id).await?;
-                    let snap = tokio::task::spawn_blocking(move || {
-                        let proj = Projection::load_raw(raw_rows);
-                        if let Some(before) = before_turn_ordinal {
-                            proj.snapshot_before_with_lines(
-                                before,
-                                limit_turns.unwrap_or(20),
-                                compact,
-                                max_lines,
-                            )
-                        } else {
-                            match (tail_turns, max_lines) {
-                                (Some(n), _) if n > 0 => {
+                let cap = match (before_turn_ordinal, tail_turns, max_lines) {
+                    (Some(_), _, _) => Some(limit_turns.unwrap_or(20).clamp(1, MAX_PAGE_TURNS)),
+                    (None, Some(n), _) if n > 0 => Some(n.min(MAX_TAIL_TURNS)),
+                    (None, None, Some(_)) => Some(MAX_TAIL_TURNS),
+                    _ => None,
+                };
+                if rec.closed || (cap.is_some() && self.inner.repo.long_history(id).await?) {
+                    return otto_telemetry::context::measure_result(
+                        "threads.snapshot_cold",
+                        async {
+                            let page = if let Some(limit) = cap {
+                                // One extra predecessor keeps capture_tail on its paged
+                                // path (filter out older requests/plans, retain cursors).
+                                self.inner
+                                    .repo
+                                    .history_window(id, before_turn_ordinal, limit + 1)
+                                    .await?
+                            } else {
+                                None
+                            };
+                            let (raw_rows, skipped) = match page {
+                                Some(rows) => rows,
+                                None => (self.inner.repo.raw_entities(id).await?, 0),
+                            };
+                            let snap = tokio::task::spawn_blocking(move || {
+                                let proj = Projection::load_raw(raw_rows);
+                                let mut snap = if let Some(before) = before_turn_ordinal {
+                                    proj.snapshot_before_with_lines(
+                                        before,
+                                        limit_turns.unwrap_or(20),
+                                        compact,
+                                        max_lines,
+                                    )
+                                } else if let Some(n) = cap {
                                     proj.snapshot_tail_with_lines(n, compact, max_lines)
-                                }
-                                (None, Some(_)) => proj.snapshot_tail_with_lines(
-                                    MAX_TAIL_TURNS,
-                                    compact,
-                                    max_lines,
-                                ),
-                                _ => proj.snapshot_compact(compact),
-                            }
-                        }
-                    })
-                    .await
-                    .map_err(|e| otto_core::Error::Internal(format!("cold snapshot join: {e}")))?;
-                    Ok(RuntimeReplay::Snapshot {
-                        snapshot_sequence: last_sequence,
-                        snapshot: Box::new(snap),
-                    })
-                })
-                .await;
+                                } else {
+                                    proj.snapshot_compact(compact)
+                                };
+                                snap.older_turns += skipped;
+                                snap.has_older |= skipped > 0;
+                                snap
+                            })
+                            .await
+                            .map_err(|e| {
+                                otto_core::Error::Internal(format!("cold snapshot join: {e}"))
+                            })?;
+                            Ok(RuntimeReplay::Snapshot {
+                                snapshot_sequence: last_sequence,
+                                snapshot: Box::new(snap),
+                            })
+                        },
+                    )
+                    .await;
+                }
             }
         }
         let live = self.live(id).await?;

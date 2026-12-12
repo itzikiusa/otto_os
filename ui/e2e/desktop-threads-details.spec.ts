@@ -135,7 +135,12 @@ test('the details card floats beside a Claude thread, heads the right panel, and
   const panel = page.getByTestId('threads-inspector');
   await expect(page.getByTestId('thread-details-card')).toHaveCount(1);
   await expect(panel.getByTestId('thread-details-card')).toBeVisible();
+  // The running worker opens its own tab. Expand its compact project
+  // summary to inspect the same roster without leaving that worker.
+  await expect(panel.getByRole('tabpanel', { name: 'PR sweep' })).toContainText('Working');
+  await panel.getByTestId('details-summary').click();
   await expect(panel.getByTestId('details-subagent')).toContainText('PR sweep');
+  const workerWidth = (await panel.boundingBox())!.width;
   expect(await page.locator('.th-stage').evaluate((el) => getComputedStyle(el).getPropertyValue('--thread-card-reserve').trim())).toBe('0px');
   await shots(page, 'details-panel');
 
@@ -146,6 +151,7 @@ test('the details card floats beside a Claude thread, heads the right panel, and
   await expect(panel.getByTestId('details-summary')).toBeVisible();
   await expect(panel.getByTestId('details-folder')).toHaveCount(0);
   expect((await panel.boundingBox())!.width).toBeGreaterThanOrEqual(480);
+  expect((await panel.boundingBox())!.width).toBe(workerWidth);
   expect((await conv.boundingBox())!.width).toBeGreaterThanOrEqual(600);
   await page.getByTestId('threads-toggle-inspector').click();
   await expect(page.getByTestId('thread-details-card')).toBeVisible();

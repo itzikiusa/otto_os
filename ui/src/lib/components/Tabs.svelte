@@ -9,6 +9,9 @@
     count?: number | string;
     /** Unsaved-changes dot indicator on the tab. */
     dirty?: boolean;
+    /** Live signal on a panel (independent of dirty files). */
+    signal?: 'working' | 'error' | 'subtle';
+    closeTestid?: string;
     disabled?: boolean;
     /** Tooltip — e.g. why a tab is disabled. */
     title?: string;
@@ -48,11 +51,15 @@
     idBase?: string;
     size?: 'm' | 's';
     activate?: TabKeyOptions['activate'];
+    /** Closable panels keep their close button outside the tab button. */
+    onclose?: (id: T) => void;
+    onmenu?: (event: MouseEvent, id: T) => void;
+    onwarm?: (id: T) => void;
     /** Extra controls at the end of the strip (outside the tablist). */
     trailing?: Snippet;
     testid?: string;
   }
-  let { tabs, value, onchange, label, idBase, size = 'm', activate = 'focus', trailing, testid }: Props = $props();
+  let { tabs, value, onchange, label, idBase, size = 'm', activate = 'focus', trailing, testid, onclose, onmenu, onwarm }: Props = $props();
   const onkeydown = $derived(tabKeys({ activate }));
 
   // ── Overflow affordance (S19-303) ─────────────────────────────────────────
@@ -186,7 +193,7 @@
     bind:this={listEl}
     onscroll={onListScroll}
   >
-    {#each tabs as t (t.id)}
+    {#snippet tabButton(t: TabItem<T>)}
       <button
         type="button"
         role="tab"
@@ -195,6 +202,8 @@
         id={idBase ? `${idBase}-tab-${t.id}` : undefined}
         aria-controls={idBase ? `${idBase}-panel-${t.id}` : undefined}
         aria-selected={t.id === value}
+        aria-label={onclose && !t.dirty ? t.label : undefined}
+        aria-describedby={onclose && idBase && t.count != null && t.count !== '' ? `${idBase}-count-${t.id}` : undefined}
         tabindex={t.id === value ? 0 : -1}
         disabled={t.disabled}
         title={t.title || undefined}
@@ -202,16 +211,39 @@
         onclick={() => {
           if (t.id !== value) onchange(t.id);
         }}
-        {onkeydown}
+        onpointerenter={onwarm && (() => onwarm?.(t.id))}
+        oncontextmenu={onmenu && ((e) => onmenu?.(e, t.id))}
+        onauxclick={onclose && ((e) => { if (e.button === 1) { e.preventDefault(); onclose?.(t.id); } })}
+        onkeydown={(e) => {
+          if (e.isComposing) return;
+          if (onclose && e.key === 'Delete' && !e.defaultPrevented) {
+            e.preventDefault();
+            onclose(t.id);
+          } else onkeydown(e);
+        }}
       >
         {#if t.icon}<Icon name={t.icon} size={size === 's' ? 12 : 13} />{/if}
         <span class="otab-label">{t.label}</span>
+        {#if t.signal}<span class="otab-signal {t.signal}" aria-hidden="true"></span>{/if}
         {#if t.dirty}
           <span class="otab-dirty" aria-hidden="true"></span>
           <span class="sr-only"> (unsaved changes)</span>
         {/if}
-        {#if t.count !== undefined && t.count !== ''}<span class="otab-count">{t.count}</span>{/if}
+        {#if t.count !== undefined && t.count !== ''}<span class="otab-count" id={idBase ? `${idBase}-count-${t.id}` : undefined}>{t.count}</span>{/if}
       </button>
+    {/snippet}
+    {#each tabs as t (t.id)}
+      {#if onclose}
+        <div class="otab-pair" class:current={t.id === value} role="presentation">
+          {@render tabButton(t)}
+          <button type="button" class="icon-btn otab-close" aria-label="Close {t.label}" title="Close {t.label}"
+            data-testid={t.closeTestid} tabindex={t.id === value ? 0 : -1} onclick={() => onclose?.(t.id)}>
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+      {:else}
+        {@render tabButton(t)}
+      {/if}
     {/each}
   </div>
   {#if fadeEnd}
@@ -343,6 +375,37 @@
   .otab-count {
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
+  }
+  /* The hit area never grows or shrinks on selection. Long titles only
+     affect their own item, never the inspector toolbar or reading column. */
+  .otab-pair {
+    flex: none;
+    display: flex;
+    align-items: center;
+    max-inline-size: min(200px, 100%);
+    border-block-end: 2px solid transparent;
+  }
+  .otab-pair.current { border-color: var(--accent-solid); }
+  .otab-pair .otab {
+    align-self: stretch;
+    min-inline-size: 0;
+    padding-inline: 6px 2px;
+    margin: 0;
+    border: 0;
+    font-size: var(--fs-s);
+    font-weight: 500;
+  }
+  .otab-pair .otab-label { text-overflow: ellipsis; overflow: hidden; }
+  .otab-pair .otab-count { font-size: var(--fs-xs); }
+  .otab-pair .otab-close { flex: none; inline-size: 24px; block-size: 24px; }
+  .otab-signal { flex: none; inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--accent-solid); }
+  .otab-signal.error { background: var(--danger); }
+  .otab-signal.working { background: var(--status-working); }
+  @media (hover: hover) {
+    .otab-pair:not(.current, :hover, :focus-within) .otab-close { visibility: hidden; }
+  }
+  @media (pointer: coarse) {
+    .otab-pair .otab-close { inline-size: var(--hit-min); block-size: var(--hit-min); }
   }
   .otab-dirty {
     inline-size: 6px;

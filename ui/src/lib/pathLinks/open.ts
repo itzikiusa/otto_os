@@ -181,7 +181,7 @@ export async function resolvePathLinksBatch(
   });
 }
 
-export async function resolvePathLink(link: PathLinkRef, target: PathLinkTarget): Promise<PathResolution> {
+export async function resolvePathLink(link: PathLinkRef, target: PathLinkTarget, retryMiss = false): Promise<PathResolution> {
   if (link.resolvedPath) {
     return {
       found: true,
@@ -199,6 +199,7 @@ export async function resolvePathLink(link: PathLinkRef, target: PathLinkTarget)
 
   const { cwd, roots, more } = pathLinkRoots(target);
   const firstBatch = await batchCache.resolveBatch([ref.path], {
+    retryMiss,
     cwd: cwd || undefined,
     roots,
     batchResolve: batchResolveViaApi,
@@ -222,6 +223,7 @@ export async function resolvePathLink(link: PathLinkRef, target: PathLinkTarget)
     const extra = await more().catch(() => [] as string[]);
     if (extra.length > 0) {
       const extraBatch = await batchCache.resolveBatch([ref.path], {
+        retryMiss,
         cwd: undefined,
         roots: extra,
         batchResolve: batchResolveViaApi,
@@ -279,9 +281,18 @@ export function openResolved(res: PathResolution, opts: PathLinkOpts = {}): void
   else openFile.open(res.path, res.line, res.col);
 }
 
+// A slow lookup must never win over the next click or a context switch.
+let activation = 0;
+function currentContext(): string {
+  return JSON.stringify([baseUrl(), location.hash, ws.currentId, ws.activeThreadId, ws.activeSessionId]);
+}
+
 /** A plain click: resolve against the session's folders, then open. */
 export async function activatePathLink(ref: PathLinkRef, target: PathLinkTarget, opts: PathLinkOpts = {}): Promise<void> {
-  openResolved(await resolvePathLink(ref, target), opts);
+  const ticket = ++activation;
+  const owner = currentContext();
+  const result = await resolvePathLink(ref, target, true);
+  if (ticket === activation && owner === currentContext()) openResolved(result, opts);
 }
 
 /** The menu rows for a resolved link (exported for tests). */
@@ -307,7 +318,10 @@ export function showPathLinkMenu(e: MouseEvent, ref: PathLinkRef, target: PathLi
   e.stopPropagation();
   const keyboard = e.detail === 0 && e.clientX === 0 && e.clientY === 0;
   const at = { clientX: e.clientX, clientY: e.clientY };
+  const ticket = ++activation;
+  const owner = currentContext();
   void resolvePathLink(ref, target).then((res) => {
+    if (ticket !== activation || owner !== currentContext() || (anchor && !anchor.isConnected)) return;
     const items = pathLinkMenuItems(res, opts, canRevealInFinder());
     if (keyboard && anchor?.isConnected) ctxMenu.showAt(anchor, items);
     else ctxMenu.show(new MouseEvent('contextmenu', at), items);

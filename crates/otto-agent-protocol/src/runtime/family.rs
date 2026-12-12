@@ -117,6 +117,10 @@ impl AgentRuntime {
         let Ok(live) = self.live(id).await else {
             return;
         };
+        if !live.lock().proj.queue.iter().any(|q| q.wake.is_some()) {
+            return;
+        }
+        let _prompt = live.prompt_lock.lock().await;
         let mut st = live.lock();
         if st.proj.queue.iter().any(|q| q.wake.is_some()) {
             st.proj.queue.retain(|q| q.wake.is_none());

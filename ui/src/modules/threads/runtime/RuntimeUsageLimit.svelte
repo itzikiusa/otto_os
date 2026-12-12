@@ -5,6 +5,7 @@
   // restart or another device keeps it; Cancel clears it) and "Continue with
   // <other provider>" (arms the switch, providerSwitch.ts). With no known
   // reset time it says so and offers only the switch.
+  import { untrack } from 'svelte';
   import { api } from '../../../lib/api/client';
   import type { MessageAttachment, ResumeAtReq, RuntimeSession } from '../../../lib/api/types';
   import type { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
@@ -23,19 +24,32 @@
     provider: string;
     /** The provider's own words (they may say when it resets). */
     detail: string;
+    completedAt?: string | null;
     draft: ReturnType<typeof runtimeDrafts.for>;
     onfocus: () => void;
     /** The prompt the limited turn carried: "Continue with" brings it back. */
     retryText?: string;
     retryAttachments?: readonly MessageAttachment[];
   }
-  let { sessionId, provider, detail, draft, onfocus, retryText = '', retryAttachments }: Props = $props();
+  let { sessionId, provider, detail, completedAt, draft, onfocus, retryText = '', retryAttachments }: Props = $props();
 
-  const fromText = $derived(resetFromText(detail, Date.now()));
+  // A relative wait belongs to the failed turn, even after a restart.
+  const fromText = $derived(resetFromText(detail, Date.now(), completedAt));
   // Only when the error does not say: the shared usage-meter poller (visible-only).
-  $effect(() => (fromText === null ? limits.mount() : undefined));
-  const reset = $derived(fromText ?? resetFromLimits(limits.data?.accounts, provider, limits.now));
-  const armedRaw = $derived((runtimeThreads.get(sessionId)?.meta as Record<string, unknown> | null | undefined)?.resume_at);
+  $effect(() => (fromText === null ? untrack(() => limits.mount()) : undefined));
+  const session = $derived(runtimeThreads.get(sessionId));
+  const accountId = $derived(typeof session?.meta?.account_id === 'string' ? session.meta.account_id : null);
+  const deadline = $derived(fromText ?? (session ? resetFromLimits(limits.data?.accounts, provider, limits.now, accountId) : null));
+  let now = $state(Date.now());
+  $effect(() => {
+    if (deadline === null) return;
+    const wait = deadline - Date.now();
+    if (wait <= 0) { now = Date.now(); return; }
+    const timer = setTimeout(() => { now = Date.now(); }, Math.min(wait, 2_147_483_647));
+    return () => clearTimeout(timer);
+  });
+  const reset = $derived(deadline !== null && deadline > now ? deadline : null);
+  const armedRaw = $derived(session?.meta?.resume_at);
   const armed = $derived(typeof armedRaw === 'string' && Date.parse(armedRaw) > 0 ? Date.parse(armedRaw) : null);
   const other = $derived(
     switchTargets(provider, orderThreadHarnesses(agentProviders()), (p) => isRuntimeProvider(p, auth.meta) && providerReadiness(p).available)[1] ?? null, // [0] is its own

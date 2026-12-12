@@ -21,6 +21,7 @@
             ? 'dark'
             : 'light';
     var el = document.documentElement;
+    el.setAttribute('data-look', ls.getItem('otto_workspace_look') || 'atlas');
     el.setAttribute('data-theme', theme);
     el.setAttribute('data-scheme', resolved);
     el.dir = dir;

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
+import { expectFullyInViewport } from './helpers';
 
 // Phone (spec A2 + A6): a thread row in the Agents list pushes the full-height
 // chat (the Threads conversation + composer); Back returns to the list.
@@ -51,6 +52,12 @@ test('a thread row pushes the full-height chat; Back returns to the list', async
   const thread = pane.getByTestId(`runtime-thread-${threadId}`);
   await expect(thread).toBeVisible({ timeout: 30_000 });
   await expect(thread.getByTestId('runtime-composer')).toBeVisible();
+  // A temporary path used to squeeze the status into “I…” even for a short title.
+  await expect(pane.locator('.tpane-where')).toHaveCount(0);
+  for (const label of [pane.getByTestId('pane-status'), pane.locator('.tpane-title')]) {
+    await expect(label).toBeVisible();
+    await expect.poll(() => label.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
   // Full height: the pane fills the space under the app bar.
   const vp = page.viewportSize()!;
   expect((await pane.boundingBox())!.height).toBeGreaterThan(vp.height * 0.6);
@@ -103,6 +110,12 @@ test('a terminal agent session reaches its chat from the pane ⋯ on a phone', a
     await expect(pane.locator('.term-host')).toHaveCount(0);
     await pane.getByRole('button', { name: /^More…/ }).tap();
     await expect(page.getByRole('menuitem', { name: 'Show the terminal' })).toBeVisible();
+    const manage = page.getByRole('menuitem', { name: 'Manage session' });
+    await manage.scrollIntoViewIfNeeded();
+    await manage.tap();
+    const submenu = page.getByRole('menu', { name: 'Manage session' });
+    await expectFullyInViewport(page, submenu, 'session actions on touch');
+    await expect(submenu.getByRole('menuitem', { name: 'Restart session' })).toBeVisible();
   } finally {
     await ctx.delete(`${base}/api/v1/sessions/${id}`).catch(() => {});
   }

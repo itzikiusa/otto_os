@@ -6,7 +6,7 @@ import type { RuntimeComposerUiPort } from '../../../lib/runtimeThreadPort';
 import StageSlashPopup from '../StageSlashPopup.svelte';
 import { askTargets } from './askTargets.svelte';
 import CouncilStagePicker from './CouncilStagePicker.svelte';
-import { council, councilAgentLabel } from './councilStore.svelte';
+import { council, councilAgentLabel } from './councilStage.svelte';
 import RuntimeAccessChip from './RuntimeAccessChip.svelte';
 import RuntimeComposerImages from './RuntimeComposerImages.svelte';
 import RuntimeMentionMenu from './RuntimeMentionMenu.svelte';

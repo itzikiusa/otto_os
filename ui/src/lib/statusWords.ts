@@ -112,6 +112,7 @@ export function sessionWord(
   state: StateLike,
   opts: { unread?: boolean; kinds?: readonly string[]; workingSince?: number | null; now?: number } = {},
 ): StatusWord {
+  if (state.key === 'stale') return { word: state.label ?? 'Reconnecting…', tone: '' };
   const limited = state.label === 'Limited';
   const cls = inboxClass(state.key, opts.unread === true, opts.kinds?.length ?? 0);
   let word: string;

@@ -5,6 +5,8 @@
 //! * `crash`      — exit 3 at once (mid-turn), after a line on stderr.
 //! * `garbage`    — print a non-JSON line, then answer like echo.
 //! * `ask`        — a `tool_call`, then `session/request_permission`; waits.
+//! * `ask-quoted` — same, but a bridge stringifies the prompt response ID
+//!   and forwards that terminal response twice.
 //! * `ask2`       — two `tool_call`s and both permission requests at once;
 //!   each answer settles its tool (allowed → `completed`, else `failed` with
 //!   content), the turn ends when both are answered.
@@ -342,6 +344,17 @@ fn reply(id: &Value, result: Value) {
     out(json!({"jsonrpc":"2.0","id":id,"result":result}));
 }
 
+fn finish_ask(id: &Value, quoted: bool) {
+    if quoted {
+        let quoted = json!(id.to_string());
+        for _ in 0..2 {
+            reply(&quoted, json!({"stopReason":"end_turn"}));
+        }
+    } else {
+        reply(id, json!({"stopReason":"end_turn"}));
+    }
+}
+
 pub fn main() {
     fake_script::log_start();
     let cfg = fake_script::Config::from_env("acp", &["background"]);
@@ -361,8 +374,14 @@ pub fn main() {
     let modes = json!({"currentModeId": "default", "availableModes": [
         {"id": "default", "name": "Default"}, {"id": "autoEdit", "name": "Auto edit"},
         {"id": "accept-edits", "name": "Accept edits"}, {"id": "plan", "name": "Plan"}]});
-    // The `thought_level` option real agy / Muse catalogs advertise.
-    let efforts = json!([{"id":"thought_level","category":"thought_level","type":"select",
+    // Grok's interjection carries no effort. A changed effort has to go
+    // through this config option on the next prompt instead.
+    let effort_key = if args.iter().any(|a| a == "stdio") {
+        "reasoning_effort"
+    } else {
+        "thought_level"
+    };
+    let efforts = json!([{"id":effort_key,"category":"thought_level","type":"select",
         "currentValue":"medium","options":[{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"}]}]);
     let mut model = "none".to_string();
     let mut effort = "none".to_string();
@@ -405,7 +424,7 @@ pub fn main() {
                 let value = params["value"].as_str().unwrap_or_default().to_string();
                 match params["configId"].as_str() {
                     Some("model") => model = value,
-                    Some("thought_level") => effort = value,
+                    Some(key) if key == effort_key => effort = value,
                     _ => {}
                 }
                 fake_script::argv_log(
@@ -461,7 +480,10 @@ pub fn main() {
                         eprintln!("fake agent: crashing on purpose");
                         fake_io::exit(3);
                     }
-                    "ask" => {
+                    "ask" | "ask-quoted" => {
+                        if text == "ask-quoted" {
+                            chunk(&sid, "agent_message_chunk", "checking…");
+                        }
                         asks += 1;
                         let rid = format!("perm-{asks}");
                         update(
@@ -490,7 +512,7 @@ pub fn main() {
                                         json!({"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"a.txt\n"}}]}),
                                     );
                                     chunk(&sid, "agent_message_chunk", "allowed");
-                                    done("end_turn");
+                                    finish_ask(&id, text == "ask-quoted");
                                 }
                                 (Some("selected"), _) => {
                                     update(

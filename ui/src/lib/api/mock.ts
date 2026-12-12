@@ -8,7 +8,7 @@ import { slackMockRoutes } from './mock-slack';
 import { machineMockRoutes } from './mock-machine';
 import { accessMockRoutes } from './mock-access';
 import { usageLimitsMockRoutes } from './mock-usage-limits';
-import { runtimeMockRoutes } from './mock-runtime';
+import { mockRuntimeCaps, runtimeMockRoutes } from './mock-runtime';
 import { workflowsMockRoutes } from './mock-workflows';
 import type {
   AwsAccount, AwsPermissions, MetricUnit,
@@ -601,8 +601,8 @@ const meta: MetaResp = {
     { name: 'mysql', found: false, version: null },
     { name: 'redis-cli', found: true, version: '7.4.1' },
   ],
-  providers: ['claude', 'codex', 'shell'],
-  default_provider: 'claude',
+  providers: ['claude', 'codex', 'shell'], default_provider: 'claude',
+  runtime_capabilities: mockRuntimeCaps,
   model_flags: { claude: true, codex: true, agy: true, shell: false }, provider_models: {},
 };
 

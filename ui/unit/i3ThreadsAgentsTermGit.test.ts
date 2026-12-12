@@ -16,9 +16,11 @@ test('HIGH #6 RuntimeQueueBar Undo re-enqueues removed prompt without unqueuing 
   const pushed: { lvl: string; title: string; body: unknown; action?: { label: string; run: () => void } }[] = [];
   const edited: { text: string; sessionId: string }[] = [];
   let failPrompt = true;
+  const runtimeDrafts = { epoch: 0 };
 
   const s = componentFunctions(threads('runtime/RuntimeQueueBar.svelte'), ['requeueEntry', 'remove'], {
     sessionId: 'sess-1',
+    runtimeDrafts,
     busyIds: new Set<string>(),
     queued: [
       { id: 'q-a', text: 'Prompt A', attachments: 0, created_at: '2026-12-01T00:00:00Z' },
@@ -75,6 +77,17 @@ test('HIGH #6 RuntimeQueueBar Undo re-enqueues removed prompt without unqueuing 
 
   // Move to draft recovery puts the removed prompt back in the composer.
   pushed[1].action?.run();
+  assert.deepEqual(edited, [{ text: 'Prompt A', sessionId: 'sess-1' }]);
+
+  // A toast can outlive the account or remote connection it belongs to.
+  await s.remove({ id: 'q-a', text: 'Prompt A', attachments: 0, created_at: '2026-12-01T00:00:00Z' });
+  assert.equal(pushed[2].action?.label, 'Undo');
+  runtimeDrafts.epoch++;
+  pushed[2].action?.run();
+  pushed[1].action?.run();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(unqueued, ['q-a', 'q-a']);
+  assert.equal(prompted.length, 2);
   assert.deepEqual(edited, [{ text: 'Prompt A', sessionId: 'sess-1' }]);
 });
 
@@ -179,6 +192,7 @@ test('HIGH #7 RuntimeStartComposer clears only submittedDraftKey when workspace 
     accessMode: 'approval-required',
     ownError: '',
     draftKey: 'threads-stage:ws-A:/a',
+    hydratedKey: 'threads-stage:ws-A:/a',
     prompt: 'Draft for A',
     stageContext: [{ id: 'c-a' }],
     stageExtrasByKey: extras,
@@ -193,6 +207,7 @@ test('HIGH #7 RuntimeStartComposer clears only submittedDraftKey when workspace 
   await Promise.resolve();
   // User switched to workspace B while A's launch is pending.
   s.draftKey = 'threads-stage:ws-B:/b';
+  s.hydratedKey = s.draftKey;
   s.prompt = 'Draft for B';
   s.stageContext = [{ id: 'c-b' }];
 
@@ -345,4 +360,15 @@ test('Git RepoView ignores slower recentOverview status after direct refreshStat
   resolveOverview({ status: { branch: 'stale-branch' } });
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(applied, [], 'stale overview response must not overwrite direct status');
+});
+
+test('a late council launch does not clear a newer draft in the same project', async () => {
+  const { getTransientComposerDraft, saveTransientComposerDraft } = await import('../src/lib/stores/runtimeDraftCursor.ts');
+  const key = 'threads-stage:ws-council:/project';
+  saveTransientComposerDraft(key, 'Original');
+  saveTransientComposerDraft(key, 'Edited while launching');
+  saveTransientComposerDraft(key, '', 'Original');
+  assert.equal(getTransientComposerDraft(key), 'Edited while launching');
+  saveTransientComposerDraft(key, '', 'Edited while launching');
+  assert.equal(getTransientComposerDraft(key), '');
 });

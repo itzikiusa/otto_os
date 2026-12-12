@@ -201,7 +201,7 @@ test('RightPanel selectTab, closeTab and collapse drive on-demand drawer state c
     ['selectTab', 'closeTab', 'collapse'],
     {
       shown: 'page:agents-session',
-      tabsEl: null,
+      asideEl: null,
       addBtnEl: null,
       tick: () => Promise.resolve(),
       rightPanel: {

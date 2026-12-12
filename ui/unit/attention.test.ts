@@ -181,3 +181,42 @@ test('store: a reload re-raises only from a notice newer than the one answered',
   again.markNeedsYou('s1', { noticeAt: 101, restore: true });
   assert.equal(again.needsYou.s1, true);
 });
+
+test('an interactive prompt stays visible while focused and closes without a Working transition', () => {
+  const storage = new Map<string, string>();
+  const ws = store(storage);
+  ws.activeSessionId = 's1';
+  const edge = (reason: string) => ws.applyEvent({ type: 'session_attention', session_id: 's1', workspace_id: 'w', reason });
+  edge('prompt_open');
+  ws.clearNeedsYou('s1');
+  assert.equal(ws.needsYou.s1, true, 'reading the notice does not answer the question');
+  assert.equal(store(storage).needsYou.s1, undefined, 'live prompt state is not persisted');
+  ws.activeSessionId = 'other';
+  ws.markNeedsYou('s1', { noticeAt: 5000 });
+  edge('prompt_closed');
+  assert.equal(ws.needsYou.s1, undefined);
+  const next = store(storage);
+  next.markNeedsYou('s1', { restore: true, noticeAt: 5000 });
+  assert.equal(next.needsYou.s1, undefined, 'a reload does not resurrect a resolved prompt');
+});
+
+test('a process status transition clears a live prompt even if the close event was missed', () => {
+  for (const status of ['working', 'running', 'exited', 'reconnectable']) {
+    const ws = store(new Map());
+    ws.applyEvent({ type: 'session_attention', session_id: 's1', workspace_id: 'w', reason: 'prompt_open' });
+    assert.equal(ws.needsYou.s1, true);
+    ws.applyEvent({ type: 'session_status', session_id: 's1', workspace_id: 'w', status });
+    assert.equal(ws.needsYou.s1, undefined, status);
+    ws.flushStatus();
+  }
+});
+
+test('ordinary activity never writes attention history to storage', () => {
+  const storage = new Map<string, string>();
+  const ws = store(storage);
+  for (let i = 0; i < 200; i++) {
+    ws.applyEvent({ type: 'session_status', session_id: 's' + i, workspace_id: 'w', status: 'working' });
+  }
+  ws.flushStatus();
+  assert.equal(storage.has('otto_attention_v2'), false);
+});

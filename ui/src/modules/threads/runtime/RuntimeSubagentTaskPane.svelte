@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { backgroundTasks } from './backgroundTasks';
   import { untrack } from 'svelte';
   import type { TurnItem } from '../../../lib/api/types';
   import { copyWithToast } from '../../../lib/clipboard';
@@ -27,7 +28,7 @@
   type TaskItem = Extract<TurnItem, { type: 'subagent' | 'dynamic_tool' | 'system_notice' }>;
   const proj = $derived(runtimeViews.projections[sessionId] ?? null);
   const items = $derived(proj?.items ?? []);
-  const background = $derived(proj?.session?.background_tasks ?? runtimeThreads.get(sessionId)?.background_tasks ?? []);
+  const background = $derived(backgroundTasks(proj, runtimeThreads.get(sessionId)));
   const output = $derived(proj?.output ?? {});
   const boardMember = $derived(itemId.startsWith(SWARM_ROW) ? itemId.slice(SWARM_ROW.length) : null);
   // A resumed thread may get a real card while its board-only pane is open.
@@ -55,6 +56,8 @@
   const status = $derived.by((): AgentTaskStatus | null => {
     if (task) return task.status;
     const state = notice?.task_settlement?.status ?? item?.status;
+    if (state === 'pending') return 'queued';
+    if (state === 'waiting') return 'needs-you';
     if (state === 'completed' || state === 'finished') return 'done';
     if (state === 'failed') return 'failed';
     if (state === 'stopped' || state === 'cancelled' || state === 'interrupted') return 'stopped';
@@ -62,7 +65,7 @@
   });
   const running = $derived(status === 'running' || status === 'needs-you');
   const statusText: Record<AgentTaskStatus, string> = {
-    running: 'Working', 'needs-you': 'Needs you', done: 'Done', failed: 'Failed', stopped: 'Stopped',
+    queued: 'Queued', running: 'Working', 'needs-you': 'Needs you', done: 'Done', failed: 'Failed', stopped: 'Stopped',
   };
   const elapsed = $derived(task ? taskElapsed(task, running ? now() : Date.now()) : null);
   const useCount = $derived(subagent?.tool_uses ?? task?.toolUses ?? 0);

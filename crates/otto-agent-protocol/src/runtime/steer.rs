@@ -25,7 +25,8 @@ pub(super) async fn steer_turn(
 ) -> Result<Option<RuntimePromptResp>> {
     let provider = live.lock().session.provider;
     let agy = provider == RuntimeProvider::Agy;
-    if agy {
+    let acp_steer = matches!(provider, RuntimeProvider::Agy | RuntimeProvider::Grok);
+    if acp_steer {
         if let Some(repo) = inner.mcp_approvals.get() {
             match repo.pending_for_session(id).await {
                 Ok(pending) if pending.is_empty() => {}
@@ -41,10 +42,19 @@ pub(super) async fn steer_turn(
     let guard = Arc::clone(&live.steer_lock).lock_owned().await;
     let (pending, receipt, rpc_id, epoch) = {
         let mut st = live.lock();
-        let Some(turn_id) = st.turn.as_ref().map(|turn| turn.id.clone()) else {
+        let Some(turn) = st.turn.as_ref().filter(|turn| !turn.interrupting) else {
             return Ok(None);
         };
-        if agy {
+        // Claude's task notification opens a turn without a user prompt.
+        // It can finish without reading stdin again. Keep the follow-up in
+        // the durable queue instead of acknowledging a steer it may discard.
+        if provider == RuntimeProvider::Claude && turn.origin == TurnOrigin::Agent {
+            return Ok(None);
+        }
+        let turn_id = turn.id.clone();
+        // Neither ACP steering wire format carries a changed effort. Wait
+        // for the next prompt instead of recording a pick the agent missed.
+        if acp_steer {
             let active_effort = st
                 .proj
                 .turns
@@ -80,8 +90,7 @@ pub(super) async fn steer_turn(
             return Ok(None);
         }
 
-        let before = matches!(provider, RuntimeProvider::Agy | RuntimeProvider::Grok)
-            .then(|| proc.driver.snapshot_state());
+        let before = acp_steer.then(|| proc.driver.snapshot_state());
         let Ok(mut step) = proc.driver.steer(req) else {
             return Ok(None);
         };

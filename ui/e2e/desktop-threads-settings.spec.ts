@@ -26,6 +26,8 @@ test('Settings › Threads holds the Threads prefs; ⋯ › View shows the same 
   const sec = page.getByTestId('settings-threads');
   await expect(sec).toBeVisible({ timeout: 30_000 });
   const mid = sec.getByRole('radiogroup', { name: 'While the agent works, Enter' });
+  await expect(mid.getByRole('radio', { name: 'Steer' })).toHaveAttribute('aria-checked', 'true');
+  await mid.getByRole('radio', { name: 'Queue' }).click();
   await expect(mid.getByRole('radio', { name: 'Queue' })).toHaveAttribute('aria-checked', 'true');
   await mid.getByRole('radio', { name: 'Steer' }).click();
   await expect(mid.getByRole('radio', { name: 'Steer' })).toHaveAttribute('aria-checked', 'true');

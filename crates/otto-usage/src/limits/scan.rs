@@ -1,7 +1,7 @@
 //! Find the newest Codex limit snapshot under one sessions root.
 //!
-//! The rollouts already hold it (every `token_count` line), so nothing is
-//! stored: a read walks the newest day directories, opens the most recently
+//! The rollouts already hold it (every `token_count` line). A read walks
+//! the newest day directories, opens the most recently
 //! written rollouts and reads each one's tail backwards until a snapshot turns
 //! up. A rollout whose turn the plan refused carries no numbers, only the
 //! `usage_limit_exceeded` error: that is kept as the newest limit hit and the
@@ -22,8 +22,8 @@ use otto_transcript::limits::{parse_codex_rate_limits, CodexLimitsLine, LimitSna
 
 /// Day directories (`YYYY/MM/DD`) looked at, newest first.
 const MAX_DAY_DIRS: usize = 10;
-/// Rollouts opened per read at most, most recently written first; the walk
-/// stops at the first one holding a main snapshot.
+/// Rollouts opened per read at most, most recently written first. A write
+/// can be a tool update to a session with an older limit reading.
 const MAX_FILES: usize = 64;
 /// Fast initial tail read per rollout: nearly every active rollout has a
 /// `token_count` line within the last 64 KiB. Only expands to [`TAIL_BYTES`]
@@ -212,17 +212,53 @@ fn scan_rollouts(files: &[(PathBuf, SystemTime, u64)]) -> Found {
         ..Default::default()
     };
     let mut read = 0;
-    for (file, _, _) in files {
-        read += scan_file(file, &mut found);
-        if found.main.is_some() || read >= MAX_BYTES {
+    for (file, modified, _) in files {
+        // The normal case still reads a single tail. Keep looking if another
+        // file was written after the newest token_count we have seen.
+        if read >= MAX_BYTES
+            || found
+                .main
+                .as_ref()
+                .is_some_and(|s| DateTime::<Utc>::from(*modified) < s.taken_at)
+        {
             break;
+        }
+        let mut local = Found::default();
+        read += scan_file(file, &mut local);
+        found.saw_no_limits |= local.saw_no_limits;
+        if let Some(hit) = local.limit_hit {
+            if found.limit_hit.is_none_or(|h| h.at < hit.at) {
+                found.limit_hit = Some(hit);
+            }
+        }
+        if let Some(main) = local.main {
+            if found
+                .main
+                .as_ref()
+                .is_none_or(|s| s.taken_at < main.taken_at)
+            {
+                found.main = Some(main);
+            }
+        }
+        for extra in local.extra {
+            if let Some(prev) = found
+                .extra
+                .iter_mut()
+                .find(|e| e.limit_id == extra.limit_id)
+            {
+                if prev.taken_at < extra.taken_at {
+                    *prev = extra;
+                }
+            } else {
+                found.extra.push(extra);
+            }
         }
     }
     found
 }
 
 /// Fold one rollout's tail into `found`: lines newest first, the first
-/// snapshot per `limit_id` wins (an older file never overrides a newer one).
+/// snapshot per `limit_id` wins within this rollout.
 /// Reads [`FAST_TAIL_BYTES`] first and only expands to [`TAIL_BYTES`] when the
 /// file was truncated and no main snapshot or no-limits marker was found.
 /// Returns the bytes read.
@@ -393,6 +429,30 @@ mod tests {
         assert_eq!(main.windows[0].used_percent, 12.0);
         assert_eq!(found.extra.len(), 1);
         assert_eq!(found.extra[0].limit_id.as_deref(), Some("codex_other"));
+    }
+
+    #[test]
+    fn tool_output_on_an_older_session_cannot_roll_back_the_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("rollout-old.jsonl");
+        let new = dir.path().join("rollout-new.jsonl");
+        write(
+            &old,
+            &[
+                token_line("2026-11-12T10:00:00Z", "codex", 10.),
+                "tool output".into(),
+            ],
+        );
+        write(&new, &[token_line("2026-11-12T10:05:00Z", "codex", 30.)]);
+        let at: SystemTime = "2026-11-12T10:06:00Z"
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+            .into();
+        let files = [(old, at + Duration::from_secs(60), 0), (new, at, 0)];
+        assert_eq!(
+            scan_rollouts(&files).main.unwrap().windows[0].used_percent,
+            30.
+        );
     }
 
     #[test]

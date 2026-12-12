@@ -5,6 +5,7 @@
 // falls back to "resubmit after approval"). Pure (unit/threadsMcpAsks.test.ts);
 // the live list is `mcpAsks.svelte.ts`.
 import type { ApprovalDecision, McpApproval } from '../../../lib/api/types.ts';
+import { canOfferRule } from '../../../lib/mcpApprovals.ts';
 import type { PendingApproval } from './timeline.ts';
 
 /** Dock ids of MCP asks carry this prefix (never a `runtime_requests` id). */
@@ -26,10 +27,20 @@ export function askTool(a: Pick<McpApproval, 'server_name' | 'tool' | 'title'>):
   return a.tool ? `${a.server_name ?? 'MCP'} · ${bare(a.tool)}` : a.title;
 }
 
-/** The dock's plain sentence for a card: "github · create_issue wants to
- *  create issue", or an agent's own question ("otto asks: Deploy?"). */
-export function askSentence(a: Pick<McpApproval, 'kind' | 'server_name' | 'tool' | 'title'>): string {
+/** Name the actual action for common outward writes. Keep the original
+ *  server and tool name for unfamiliar or external tools. */
+export function askSentence(a: Pick<McpApproval, 'kind' | 'server_id' | 'server_name' | 'tool' | 'title'>): string {
   if (a.kind === 'human_ask') return `${a.server_name ?? 'MCP'} asks: ${a.title}`;
+  if (!a.server_id && a.server_name === 'otto' && a.tool) {
+    switch (bare(a.tool)) {
+      case 'slack_post_message': return 'Otto needs approval to post to Slack';
+      case 'slack_react': return 'Otto needs approval to react in Slack';
+      case 'slack_mark_unread': return 'Otto needs approval to mark Slack messages unread';
+      case 'create_pr': return 'Otto needs approval to open a pull request';
+      case 'merge_pr': return 'Otto needs approval to merge a pull request';
+      case 'comment_pr': return 'Otto needs approval to comment on a pull request';
+    }
+  }
   return a.tool ? `${askTool(a)} wants to ${bare(a.tool).replace(/[_.]+/g, ' ')}` : a.title;
 }
 
@@ -67,8 +78,8 @@ export function askAsPending(a: McpApproval, opts: { canDecide: boolean; always:
 }
 
 /** Whether "Always" can be offered for this card (see {@link askAsPending}). */
-export function canAlways(a: McpApproval, irreversible: ReadonlySet<string>, isAdmin: boolean): boolean {
-  return isAdmin && !a.server_id && !!a.workspace_id && !!a.tool && !irreversible.has(bare(a.tool));
+export function canAlways(a: McpApproval, reversible: ReadonlySet<string>, isAdmin: boolean): boolean {
+  return isAdmin && !!a.workspace_id && !!a.tool && canOfferRule(a) && reversible.has(bare(a.tool));
 }
 
 /** What an answer does: approve (after adding the rule, for "Always") or deny. */

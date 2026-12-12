@@ -180,9 +180,11 @@ count that was interrupted after the first delta, then `close`.
    `_x.ai/interject` (`{sessionId, text, content?: [image blocks]}`; the
    running tool finishes and the model reads the message at its next step;
    only a `{status: "queued"}` answer is a delivery, anything else shows as
-   a failed row — T3 Code #37335). The driver reports it as
-   `capabilities.steer`, which is all the UI's "Send now" reads. The other
-   ACP agents do not steer; such a message is queued instead.
+   a failed row — T3 Code #37335). Antigravity accepts another
+   `session/prompt` in the current turn. Both ACP adapters wait for a new
+   turn for pending approvals or input, or a change to effort or Plan mode. The driver
+   advertises `capabilities.steer`. Without it, or while stopping, Otto
+   queues the message for the next turn.
 10. **Resume.** A resumed CLI (`--resume`) gets
    `MCP_CONNECTION_NONBLOCKING=0` unless the daemon's environment sets it:
    Claude Code then connects its MCP servers before the first request
@@ -623,7 +625,7 @@ Installed versions and what each advertised: [ACP capabilities](./acp-capabiliti
 | Reopen keeps the session | – | `session/resume` (live) | `session/resume` (live) | `session/resume` (live) | yes once prompted; an un-prompted session is "not found" and starts fresh with a notice (live) |
 | Notices, compaction, image / link answers | shown when sent (unit); no live agent sent any | | | | |
 | `fs/*`, `terminal/*` served by Otto | off | off (agent keeps its own tools) | **on**: reads, writes and commands go through Otto; the command's output streams into its row (live) | off (own tools) | off (own tools) |
-| Steer a running turn | – | no (ACP v1 has none) | yes (`_x.ai/interject`) | no | no |
+| Steer a running turn | – | yes (replacement `session/prompt`, fake + unit) | yes (`_x.ai/interject`) | no | no |
 
 `fs/*` and `terminal/*` are served per flavour (`AcpFlavor::client_fs` /
 `client_terminal`), on for **grok** only: a live turn per agent showed grok
@@ -873,14 +875,23 @@ Otto takes the cheapest correct path per provider:
 | Provider | Model switch | Effort | Images |
 |---|---|---|---|
 | Claude | live: `control_request {subtype:"set_model"}` (the SDK's `setModel`) | live: `apply_flag_settings {effortLevel}` | `image` blocks, `source: {type:"base64"}` (`ClaudeAdapterV2.ts:2410-2414`) |
-| Codex | `turn/start {model}` (this turn and later ones) | `turn/start {effort}` (`minimal`…`xhigh`); a steered message at another effort waits for the next turn (`turn/steer` carries none) | `{type:"image", url:"data:<mime>;base64,…"}` inputs (`CodexAdapterV2.ts:3268-3269`) |
+| Codex | `turn/start {model}` (this turn and later ones) | `turn/start {effort}` (up to `persistent` where advertised); a steered message at another effort waits for the next turn (`turn/steer` carries none) | `{type:"image", url:"data:<mime>;base64,…"}` inputs (`CodexAdapterV2.ts:3268-3269`) |
 | Gemini, Grok (ACP) | restart with `--model` / `-m`, then `session/resume` / `session/load` | Grok: `reasoning_effort`; Gemini: none | `image` blocks when `promptCapabilities.image` (`adapter.ts:7035`, `:7777`) |
 | Antigravity, opencode, Muse (ACP) | live: `session/set_model` / the `model` config option | Antigravity: `thought_level`; opencode: `effort`; Muse: only where the session advertises `thought_level` (1.4.25 does not) | `image` blocks |
 | Pi | restart with `--session <id>` | the RPC's thinking level | images |
 
-An effort the agent does not take is **dropped with a notice** ("… this turn
-runs at its default effort"), never a refused prompt: a "Delegate to…"
-create carrying the previous provider's level still starts every child.
+Pick a model and reasoning level from the composer chip, or type `/model`
+or `/effort`. A specific command such as `/effort persistent` changes the
+next turn locally. On touch screens, the picker follows the visible area
+above the keyboard and browser controls. Escape closes it and returns focus
+to the chip. Choose **Default** under Reasoning to clear an effort pin.
+
+Codex combines the runtime's capabilities with the selected login's
+catalog. Choose a model before selecting Persistent. The model must
+advertise it. An explicit incompatible Codex effort is refused before
+the requested change takes effect. Changing models clears an incompatible
+inherited level. Other drivers can drop unsupported levels with a notice
+when they learn their capabilities during startup.
 
 When a restart cannot reload the conversation (the agent has no
 `loadSession`, or `session/load` fails), the ACP driver starts a new session
@@ -1005,8 +1016,10 @@ and still remembered the image.
   queued when a PERSON queued any of it (respawning the CLI, resuming its
   thread). A queue holding only child threads' replies does not respawn the
   agent: they wait for the person's next message or **Revive** (`reopen`),
-  then go out in order. Messages go out one per turn, oldest first, each
-  exactly once (one drain at a time per session). A child thread whose turn
+  then go out in order. One message goes out per turn, oldest first. Before
+  sending a queued message, Otto saves a retry guard. A restart during that
+  delivery leaves the message marked for review. Check the conversation
+  before choosing Retry. Later messages can proceed. A child thread whose turn
   the restart cut off tells its parent: "Codex was interrupted when Otto
   restarted: …" (`stopped` on its card) and, when the parent's agent asked
   it, one queued reply saying so — once, without respawning the parent.
@@ -1258,7 +1271,7 @@ side — the runner switch (`wf_step_runner`), how long a step's thread is kept
 | `ui/src/modules/threads/runtime/Runtime{Questions,QuestionCard,ToolImages,ContextChips,DraftStatus}.svelte` | typed questions, image enlargement, context preview/removal and save status |
 | `ui/src/modules/threads/runtime/composerContext.ts` | attributed review conversations and file/hunk/line excerpts assembled on send |
 | `ui/src/modules/threads/runtime/runtimeMenu.ts` | the thread menu: Reopen, Close, Delete (confirmed unless "Closing a session tab" is Always delete) |
-| `crates/otto-agent-protocol/src/runtime/council.rs`, `ui/src/modules/threads/runtime/{council.ts,councilStore.svelte.ts,CouncilStagePicker.svelte}` | Council: seats created all or none, the judge's prompt from each seat's latest exchange; the stage multi-select, seats opened in panes, the ⋯ council items |
+| `crates/otto-agent-protocol/src/runtime/council.rs`, `ui/src/modules/threads/runtime/{council.ts,councilStage.svelte.ts,councilStore.svelte.ts,CouncilStagePicker.svelte}` | Council: seats created all or none, the judge's prompt from each seat's latest exchange; the stage multi-select, seats opened in panes, the ⋯ council items |
 | `ui/e2e/desktop-threads-runtime.spec.ts` | E2E against `otto-fake-codex` and `otto-fake-claude` (global-setup's shims exec them for `app-server` / `--input-format stream-json`) |
 
 ## 9. Gaps and next steps
@@ -1297,7 +1310,7 @@ side — the runner switch (`wf_step_runner`), how long a step's thread is kept
   idle sleep only, so closing the lid still sleeps, and `-w` ends the hold
   with the daemon.
 - **Features T3 Code has that Otto does not yet:** restart continuation
-  (Otto keeps the process instead, §4), steering for ACP agents other than Grok, Codex `thread/unarchive`,
+  (Otto keeps the process instead, §4), steering for ACP agents other than Grok and Antigravity, Codex `thread/unarchive`,
   Claude thinking summaries, subagent / background tracking for the other
   providers, ACP v2.
 - **Known limits.** A Claude resume key is persisted once the CLI answers its
@@ -1332,18 +1345,20 @@ starts one thread per model with the same prompt
 `startFanoutThread`). Otto's **Council** does the same and keeps the answers
 together, then adds the step T3 Code leaves to you: a judge.
 
-**Starting one.** In the new-thread stage, **Ask several** (beside the agent
+**Starting one.** In the new-thread stage, **Compare models** (beside the agent
 chip) turns the agent menu into a multi-select: every model picked becomes a
 seat, and picking it again takes it out. A ⌘- or ⇧-click on a model starts
-the selection with the current pick. With 2–4 seats the chip reads e.g.
+the selection with the current pick. With 2–10 seats the chip reads e.g.
 "Opus, Sol, +1" and the send button "Ask 3"; one seat sends nothing and
-asks for another. The same provider may sit twice (another model or
-effort). One model is today's single thread, unchanged.
+asks for another. **Repeat last** adds another independent worker with the
+same provider, model, effort and account. Each named account is validated
+against its owner and provider. Changing the account for the next pick
+leaves previously selected workers on their own logins.
 
 **What the daemon makes** (`POST /workspaces/{id}/runtime-sessions/council`,
 `crates/otto-agent-protocol/src/runtime/council.rs`):
 
-- one linked group: seat 1 is the root, seats 2–4 are linked to it, every
+- one linked group: seat 1 is the root, seats 2–10 are linked to it, every
   seat carries `meta.council {id, seat, role: "seat", effort?}`;
 - every seat is **read-only** (`meta.read_only`: the read-only Seatbelt
   profile and tool list) and approval-required, so parallel agents in one
@@ -1356,25 +1371,26 @@ effort). One model is today's single thread, unchanged.
 
 **Where the answers appear.** A council is a linked group of normal
 threads, as in T3 Code: there is no council view. After **Ask N** the seats
-open side by side in the Threads panes (2 in Split, 3–4 in the Grid, seat 1
-focused), each a full thread with its own timeline, status, Stop, approvals,
-queue bar and composer, so a follow-up to one seat is typed in that seat.
+open side by side (two in Split, up to four in Grid, seat 1 focused).
+The strip shows all workers. Scroll along it and pick any worker to open
+its timeline, status, Stop, approvals, queue and composer. On a phone or
+with more than four workers, **Compare** holds the group actions.
 ⌘↵ starts the council in the background instead: the stage stays and a toast
 "Started N threads" offers **Show**. In the sidebar the seats nest under
 seat 1 like any child thread (each child row reads as its agent); the
 family's dot speaks for them all. The header's **Related threads** chip lists
 the other seats and the synthesis with their status — on a phone that is how
-you switch seats — and the parent chip leads seats 2–4 back to seat 1.
+you switch seats — and the parent chip leads seats 2–10 back to seat 1.
 
 **The ⋯ thread menu** of any council thread holds the three council actions
 (`councilMenuItems` in `runtime/councilStore.svelte.ts`):
 
-- **Open council side by side** — every seat (and the synthesis, if any; at
-  most 4 panes) in Split or Grid;
-- **Ask every seat…** — one prompt dialog, then the same text to each open
+- **Open side by side** shows up to four panes, including the latest
+  synthesis when there is one.
+- **Ask every model…** — one prompt dialog, then the same text to each open
   seat as its next turn (`POST …/prompt` with `delivery: "queue"`, so a seat
   still working queues it);
-- **Synthesize with ▸ <judge>** — seat 1's provider first, any runtime
+- **Compare answers with ▸ <judge>** — seat 1's provider first, any runtime
   provider can judge; disabled while a seat works. The judge opens as a
   linked child thread in a pane beside the seats. A refusal from the daemon
   shows as a toast with its reason.
@@ -1393,9 +1409,12 @@ not an agent). **409** while a seat or an earlier synthesis still works,
 while seat 1 is closed, before any seat has answered, or when the group is
 full.
 
-**Limits.** 4 seats; seats + syntheses count against the group cap
-(`MAX_LINKED_OPEN`, 8 besides the root), so close an old synthesis to judge
-again once the group is full. A council is started and watched by a person,
+**Limits.** Up to ten workers. The linked thread limit in Settings →
+Threads applies to open peers. It defaults to 20 besides the root.
+Ten workers need nine linked slots. A later synthesis needs one more
+slot, and a closed worker's answer still counts. At capacity, close an
+old comparison or a finished peer before starting another. Critical
+memory pressure also prevents starting a council. A council is started and watched by a person,
 so it is not a background source and takes no admission slot. Councils from
 before this layout may still carry a `council_rounds` entity on seat 1; it is
 no longer read.
@@ -1435,11 +1454,25 @@ same for every provider, and Otto now does too.
   for the agent; Shift-click several models in a new thread's picker sends
   one prompt to each.
 
-**Otto's version.** One concept: anything working under a thread is a
-**subagent** of it — whoever started it, whichever provider runs it (Claude,
-Codex, the ACP providers Gemini / Antigravity / Grok / opencode / Muse, and
-pi). The verb is **Delegate**; statuses are always **Working · Needs you ·
-Done · Failed · Stopped**. A subagent shows in four places only.
+**Goals in a conversation.** A provider that publishes a structured goal
+(currently Codex) gets a persistent summary above the transcript. Expand the
+summary to read the whole objective, status, active plan step and any budget or
+usage the provider reported. A provider clear removes the summary. It survives
+replay and compaction because it belongs to the provider thread. This display
+is read-only. Approval and question controls remain above the composer.
+For a workflow goal, open **Criteria** from the step to review the owning run.
+The pinned assignment appears in the details when available. For a flow,
+the summary links to its workers in the Flow Monitor. The flow's own pause,
+resume and review actions stay in its banner.
+
+**Delegated work.** Expand the count above a conversation to see the provider's
+own subagents and linked Otto sessions. Arrow keys, Home and End move through
+the rows. Escape folds the roster. A linked row opens the child thread with a
+path back to its parent. Open a native row to inspect its reported work. The
+roster includes nested sessions once and leaves flow workers in the monitor.
+The count comes from structured events and session links. A Codex launch
+without a receiver remains queued until the provider reports the child or a
+failure. A successful launch leaves the child working until it settles.
 
 - **The agent drives** — every top-level thread's first turn (and the first
   after a fresh context) reaches its agent with short delegation rules ahead
@@ -1498,12 +1531,12 @@ Done · Failed · Stopped**. A subagent shows in four places only.
 - **Hearing back** — each answer the thread's agent asked for is queued for
   it as `[Reply from subagent "…" (codex, id …): its turn finished. …]` + the
   answer (cut at 16,000 characters; a failed turn carries its error); replies
-  waiting together go out as one turn ("2 subagents finished"); a dormant
-  parent is resumed to read it (not for replies a daemon restart cut off); a
-  closed one gets nothing. The parent's row rolls up its subagents
+  waiting together go out as one turn ("2 subagents finished"). A stopped
+  parent keeps replies and questions queued for Revive or the next message
+  from a person. A closed parent gets nothing. The parent's row rolls up its subagents
   (`childRollup`: working / needs you / failed) from the rows alone.
 - **Compare models** — the new-thread stage's **Compare models** (was "Ask
-  several" / Council) sends one prompt to 2–4 read-only threads;
+  several" / Council) sends one prompt to 2–10 read-only threads;
   **Compare answers** (was Synthesize) adds the judge.
 
 - **Questions go to the agent first** — a subagent's QUESTION wakes the
@@ -1539,14 +1572,10 @@ notices end in `[otto-thread:<id>[,<id>…]:started|finished|failed|stopped|remo
 After T3 Code's header and work log, so the conversation stays the loudest
 thing on screen:
 
-- **Toolbar: four controls** — sidebar, the breadcrumb (project / thread),
-  right panel, ⋯. The ⋯ holds the thread's own actions, then **New thread**
-  (also the sidebar's New button and ⌘K "New thread"), **Related threads…**,
-  **Terminal drawer** (also `/terminal` and ⌘K) and **View ▸** — the layout
-  (Single / Split / Grid, also in ⌘K) and Thread details; a phone gets no
-  View. Back and Forward are the
-  shell's own (⌘⇧← / ⌘⇧→, ⌘K "Go back" / "Go forward"). Continue on phone is
-  a ⋯ item, in the toolbar and in a split pane's header alike.
+- **Toolbar** — sidebar, breadcrumb, Thread details and ⋯. See the
+  [thread menu](threads.md#thread) for Open, View and copy options. The
+  terminal drawer is also available through `/terminal` and ⌘K. Use
+  **Send to another thread…** to open the relay and rooms.
 - **Related threads**: one chip beside the title, shown only while the thread
   has related threads (linked by `otto.thread_open`, a delegated thread's
   parent and workers, its side chat). Its popover lists them with their

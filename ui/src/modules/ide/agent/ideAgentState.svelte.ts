@@ -4,7 +4,7 @@
 
 import type { RuntimeAccessMode } from '../../../lib/api/types';
 import { ideWorkspacePort } from '../../../lib/ideWorkspacePort.svelte';
-import type { EffortLevel } from '../../../lib/providerModels';
+import { normalizeEffort, type EffortLevel } from '../../../lib/providerModels';
 import { defaultAgentProvider, isRuntimeProvider } from '../../../lib/providers';
 import {
   getIdeRuntimeComposerUi,
@@ -38,8 +38,6 @@ export const AGENT_EFFORT_KEY = 'otto.ide.agent.effort';
 export const IDE_LAST_ROOT_KEY = 'otto.ide.lastRoot';
 export { IDE_OPEN_HANDOFF_KEY, IDE_OPEN_THREAD_EVENT };
 
-const EFFORT_LEVELS = new Set<string>(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-
 export interface IdeShellSelectionInput {
   path?: string;
   from: number;
@@ -68,8 +66,7 @@ function initialProvider(): string {
 }
 
 function initialEffort(): EffortLevel | null {
-  const raw = (lsGet(AGENT_EFFORT_KEY) ?? '').trim().toLowerCase();
-  return EFFORT_LEVELS.has(raw) ? (raw as EffortLevel) : null;
+  return normalizeEffort(lsGet(AGENT_EFFORT_KEY));
 }
 
 function consumeStoredHandoff(): IdeThreadHandoff | null {

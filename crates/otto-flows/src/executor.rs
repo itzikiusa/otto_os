@@ -10,8 +10,8 @@ use otto_core::{
     Error, Id, Result,
     agent_runtime::{
         AttentionKind, CreateRuntimeSessionReq, OpenPeerReq, PROVIDER_SLUG_META_KEY, PromptFile,
-        PromptImage, RuntimeEventBody, RuntimeReplay, TurnItem, TurnItemKind, TurnItemStatus,
-        TurnTokenUsage,
+        PromptImage, RuntimeEventBody, RuntimeReplay, RuntimeSessionStatus, TurnItem, TurnItemKind,
+        TurnItemStatus, TurnTokenUsage,
     },
     cancel_signal::CancelSignal,
     event::Event,
@@ -100,6 +100,11 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
         progress: mpsc::UnboundedSender<AgentProgress>,
         cancel: CancelSignal,
     ) -> Result<AgentOutput>;
+
+    /// Maximum open children in a group. Detached worktrees do not use a slot.
+    async fn linked_capacity(&self) -> usize {
+        usize::MAX
+    }
 
     async fn discard_root(&self, _id: &Id) {}
 
@@ -217,16 +222,23 @@ impl RuntimeFlowExecutor {
             Ok(s) => Ok(Some(s.id)),
             // A closed or deleted root cannot host children; the step runner
             // then starts a standalone worker thread (same flow metadata).
-            Err(error) => {
-                tracing::warn!(%root, %error, "opening a Thread Flow worker under its root");
-                Ok(None)
-            }
+            Err(error) => match self.runtime.get(root).await {
+                Ok(session) if session.status == RuntimeSessionStatus::Closed => Ok(None),
+                Err(Error::NotFound(_)) => Ok(None),
+                // A full group, a refused folder or a spawn failure must
+                // not start the same worker again as an unrelated thread.
+                _ => Err(error),
+            },
         }
     }
 }
 
 #[async_trait]
 impl FlowAgentExecutor for RuntimeFlowExecutor {
+    async fn linked_capacity(&self) -> usize {
+        self.manager.thread_max_linked_open().await
+    }
+
     async fn resolve(
         &self,
         workspace: &str,

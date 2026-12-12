@@ -1,10 +1,6 @@
 <script lang="ts">
-  // History: the list pane "Branches" (graph/RefSidebar), the commit graph as
-  // the content (this file) and the Detail pane at the end of the row — the
-  // commit's detail / diff or the WIP panel (graph/CommitDetailPane), or a
-  // file's history / blame while one is open (they share the one slot). On a
-  // phone the Branches list is the page and a picked ref pushes the graph;
-  // the Detail pane is a sheet wherever the graph would keep too little room.
+  // Branches, history, then one shared detail slot (commit, changes or file
+  // history). On phones, Branches pushes history and detail opens in a sheet.
   // The state lives in graph/*.svelte.ts behind narrow hosts: the data and
   // its (re)loading (graphData), what the refs mean (graphRefIndex), the
   // row window and lane layout (graphViewport), the selection and reveal
@@ -425,6 +421,9 @@
       bind:sheet={detailSheet}
       testid="git-detail"
     >
+      {#snippet action()}
+        {#if !fileTool && sel.wipSelected}<span class="dim">{plural(status.changes.length, 'file')}</span>{/if}
+      {/snippet}
       {#if fileTool}
         <div class="file-tool" tabindex="-1" {@attach toolFocus}>
           {#if fileTool.kind === 'history'}

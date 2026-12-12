@@ -23,7 +23,7 @@ use otto_core::auth::{AuthContext, McpScope};
 use otto_core::domain::WorkspaceRole;
 use otto_core::{Error, Id};
 use otto_mcp::governance::{self, Approval};
-use otto_mcp::{canonical_hash, InvokeCtx};
+use otto_mcp::{auto_approve as aa, canonical_hash, InvokeCtx};
 use otto_rbac::AuthRepo;
 use otto_state::{NewApproval, NewCallLog, SettingsRepo};
 use serde::Deserialize;
@@ -107,39 +107,6 @@ async fn trust_token_write_grant(ctx: &ServerCtx) -> bool {
 }
 
 /// Short tool names exempted from the DANGEROUS approval gate EVERYWHERE — the
-/// MCP → Otto server per-tool **Auto-approve** switch (formerly "Ask before
-/// each call"): the bare targets of the enabled GLOBAL per-tool auto-approve
-/// rules (`mcp_auto_approve_rules`, see [`crate::mcp_auto_approve`]). Migration
-/// 0146 imported the legacy `mcp_approval_exempt_tools` setting into such rules;
-/// the setting is no longer read. Workspace / session / category rules are
-/// resolved per call and are not part of this list.
-///
-/// WHY per-tool exists: the gate was all-or-nothing. An operator who deliberately
-/// enabled ONE outward-facing tool (say, PR comments for the review workflow)
-/// could only stop the second approval prompt by clearing
-/// `mcp_require_approval_dangerous`, which simultaneously disarms `create_pr`,
-/// `run_workflow`, `produce_broker_message`, `vault_delete`, `broadcast_message`
-/// and every other write. Enabling one tool should not require disarming all of
-/// them, so auto-approval is per-tool (or per-category) and opt-in.
-///
-/// A tool must STILL be enabled (`tool_enabled`) to run at all — this only skips
-/// the approval prompt for a capability already granted. Calls remain audited
-/// (`auto_approved`, naming the rule).
-async fn approval_exempt_tools(ctx: &ServerCtx) -> Vec<String> {
-    let rules = crate::mcp_auto_approve::cached_rules(ctx)
-        .await
-        .unwrap_or_default();
-    let mut out: Vec<String> = Vec::new();
-    for r in rules
-        .iter()
-        .filter(|r| crate::mcp_auto_approve::is_active_catalog_toggle(r))
-    {
-        if !out.contains(&r.target) {
-            out.push(r.target.clone());
-        }
-    }
-    out
-}
 
 // ===========================================================================
 // POST /mcp/otto-tools/invoke  (the governed choke point for every otto.* tool)
@@ -293,7 +260,12 @@ pub(crate) async fn governed_invoke(
         Some(sid) => ctx.manager.get(sid).await.ok(),
         None => None,
     };
-    let session_ws = calling_session.as_ref().map(|s| s.workspace_id.clone());
+    let session_ws = match &calling_session {
+        Some(s) => Some(s.workspace_id.clone()),
+        // Structured sessions live outside the PTY table. Reuse the binding
+        // that the feature guard and personal-agent policy also consult.
+        None => crate::agent_refs::caller_session_ws(ctx, auth).await,
+    };
     audit.workspace_id = arguments
         .get("workspace_id")
         .and_then(Value::as_str)
@@ -376,7 +348,9 @@ pub(crate) async fn governed_invoke(
         }
         _ if person_only_by_agent => Some((
             otto_mcp::outward::person_only_reason(&short).to_string(),
-            "dangerous",
+            // A rule cannot cover a personal action. Report the same
+            // mandatory gate as other sensitive actions to every client.
+            "sensitive",
         )),
         _ => None,
     };
@@ -509,10 +483,7 @@ pub(crate) async fn governed_invoke(
             governance::Verdict::Done(envelope) => return Ok(envelope),
             governance::Verdict::Execute { row, decision } => (row, decision),
         };
-    let auto_approved_by = stages
-        .auto_rule
-        .as_ref()
-        .map(crate::mcp_auto_approve::envelope_ref);
+    let auto_approved_by = stages.auto_rule.as_ref().map(aa::envelope_ref);
     // Armed until a finalize below runs: a call dropped mid-flight (the
     // client cancelled or timed out on `/mcp/http`, the bridge gave up) used
     // to leave its row `allowed`, `ok=0`, with no error, forever.
@@ -1643,10 +1614,11 @@ pub async fn otto_server_status(
 ) -> ApiResult<Json<Value>> {
     let enabled = outward_enabled(&ctx).await;
     let on = enabled_tools(&ctx).await;
-    let exempt = approval_exempt_tools(&ctx).await;
-    let rules = crate::mcp_auto_approve::cached_rules(&ctx)
+    let rules = otto_state::McpAutoApproveRepo::new(ctx.pool.clone())
+        .cached_list()
         .await
         .map_err(ApiError)?;
+    let exempt = aa::approval_exempt_tools(&rules);
     let tools: Vec<Value> = otto_tool_specs_cached()
         .iter()
         .map(|t| {
@@ -1666,10 +1638,12 @@ pub async fn otto_server_status(
                 // The guardrail tier: no category rule reaches it; a per-tool
                 // rule needs the second toggle (`allow_irreversible`).
                 "irreversible": tool_is_irreversible(&short),
+                // Even an argument-free agent call requires a human decision.
+                "person_only": otto_mcp::outward::call_is_person_only(&short, &Value::Null),
                 // Every enabled rule (any scope) that auto-approves this tool
                 // somewhere — what the catalog shows as badges.
                 "auto_approved_by": if gated {
-                    crate::mcp_auto_approve::rules_covering_tool(&rules, &short)
+                    aa::rules_covering_tool(&rules, &short)
                 } else {
                     Vec::new()
                 },
@@ -1686,8 +1660,8 @@ pub async fn otto_server_status(
         "tools": tools,
         "has_token": prefix.is_some(),
         "token_prefix": prefix,
-        // The global switch the per-tool gate sits under: when false no
-        // otto.* call asks, whatever the per-tool setting says.
+        // The global switch for ordinary dangerous calls. Forced approval
+        // for personal actions and agent rules is independent of it.
         "require_approval_dangerous": require_dangerous,
         "approval_exempt_tools": exempt,
     })))
@@ -1769,7 +1743,7 @@ pub async fn record_tool_call(
             "tool must be 1–200 characters".into(),
         )));
     }
-    let workspace_id = ctx.manager.get(sid).await.ok().map(|s| s.workspace_id);
+    let workspace_id = crate::agent_refs::caller_session_ws(&ctx, &auth).await;
     otto_state::McpAuditRepo::new(ctx.pool.clone())
         .record(otto_state::NewMcpToolCall {
             workspace_id,
@@ -1801,6 +1775,14 @@ pub struct OttoServerConfigReq {
     pub rotate_token: bool,
 }
 
+async fn current_exempt_tools(ctx: &ServerCtx) -> ApiResult<Vec<String>> {
+    let rules = otto_state::McpAutoApproveRepo::new(ctx.pool.clone())
+        .cached_list()
+        .await
+        .map_err(ApiError)?;
+    Ok(aa::approval_exempt_tools(&rules))
+}
+
 pub async fn otto_server_config(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
@@ -1823,7 +1805,7 @@ pub async fn otto_server_config(
     if let Some(list) = &requested_exempt {
         // The irreversible guardrail: this shim cannot carry the second toggle,
         // so it may only KEEP an irreversible tool that is already auto-approved.
-        let current = approval_exempt_tools(&ctx).await;
+        let current = current_exempt_tools(&ctx).await?;
         if let Some(t) = list
             .iter()
             .find(|t| tool_is_irreversible(t) && !current.contains(t))
@@ -1876,7 +1858,7 @@ pub async fn otto_server_config(
     // per-tool rule (any scope) of a tool that is no longer enabled is dropped,
     // so re-enabling a tool starts from the secure default (gated).
     if requested_exempt.is_some() || req.tools.is_some() {
-        let current_exempt = approval_exempt_tools(&ctx).await;
+        let current_exempt = current_exempt_tools(&ctx).await?;
         let enabled_now = enabled_tools(&ctx).await;
         let next = prune_exempt_tools(
             requested_exempt.as_ref().unwrap_or(&current_exempt),

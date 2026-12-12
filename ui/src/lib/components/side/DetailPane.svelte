@@ -138,13 +138,13 @@
       const target = opener;
       queueMicrotask(() => {
         const now = document.activeElement;
-        if (target?.isConnected && (!now || now === document.body)) target.focus();
+        if (target?.isConnected && (!now || now === document.body)) target.focus({ preventScroll: true });
       });
     };
   });
 
   function onKey(e: KeyboardEvent): void {
-    if (!open || sheet || e.key !== 'Escape' || e.defaultPrevented) return;
+    if (!open || sheet || e.isComposing || e.key !== 'Escape' || e.defaultPrevented) return;
     const t = e.target as HTMLElement | null;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
     if (!column?.contains(t)) return;
@@ -189,7 +189,7 @@
   </Drawer>
 {:else if open}
   <PaneDivider bind:width storageKey={paneKey(module, pane, 'w')} min={range.min} max={fitPaneMax(rowW, range, minContent)} defaultWidth={range.default} invert label="Resize {title}" />
-  <aside bind:this={column} class="detail-pane" style:inline-size="{fit.shown}px" aria-label={title} data-testid={testid}>
+  <aside bind:this={column} class="detail-pane" data-preserve-focus style:inline-size="{fit.shown}px" aria-label={title} data-testid={testid}>
     {@render head()}
     <div class="dp-body">{@render children()}</div>
     {#if footer}<footer class="dp-foot">{@render footer()}</footer>{/if}
@@ -259,18 +259,18 @@
     padding-inline: 0;
     border: 0;
   }
-  .dp-views :global(.otabs-list) {
+  .dp-views :global(.otabs-list:not(:has(.otab-pair))) {
     gap: 14px;
   }
   /* Beats Tabs' own .small .otab (its padding and 11 px). */
-  .dp-head .dp-views :global(.otabs .otab) {
+  .dp-head .dp-views :global(.otabs-list > .otab) {
     padding-block: 0;
     padding-inline: 2px;
     margin-block-end: 0;
     font-size: var(--fs-m);
     font-weight: 500;
   }
-  .dp-head .dp-views :global(.otabs .otab.on) {
+  .dp-head .dp-views :global(.otabs-list > .otab.on) {
     font-weight: 600;
   }
   .dp-head .dp-views :global(.otabs .otab-count) {

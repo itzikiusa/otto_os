@@ -22,8 +22,9 @@ export const VIEW_SLASH: Readonly<Record<string, keyof RuntimeHostCommands | nul
 
 /** The commands this host can carry out, in `commands` order: one without a
  *  handler is left out rather than offered as a no-op. */
-export function availableSlash(commands: readonly ComposerSlashCommand[], host: RuntimeHostCommands | undefined): ComposerSlashCommand[] {
+export function availableSlash(commands: readonly ComposerSlashCommand[], host: RuntimeHostCommands | undefined, picker = false, effort = false): ComposerSlashCommand[] {
   return commands.filter((c) => {
+    if (picker && (c.name === 'model' || (c.name === 'effort' && effort))) return true;
     if (!Object.prototype.hasOwnProperty.call(VIEW_SLASH, c.name)) return false;
     const need = VIEW_SLASH[c.name];
     return need === null || typeof host?.[need] === 'function';
@@ -69,7 +70,7 @@ function prepare(otto: readonly ComposerSlashCommand[], agent: readonly Provider
   for (const c of agent) {
     if (!c.name || seen.has(c.name)) continue;
     seen.add(c.name);
-    if (ottoConsumes(c.name, host)) continue;
+    if (ottoConsumes(c.name, host) || otto.some((local) => local.name === c.name)) continue;
     theirs.push({ name: c.name, description: c.description ?? '', source: 'agent', ...(c.hint ? { hint: c.hint } : {}) });
   }
   const grouped = theirs.length > 0;

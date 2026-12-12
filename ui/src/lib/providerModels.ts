@@ -8,7 +8,8 @@ import {
   type ProviderFamilyMeta,
 } from './providerRegistry.ts';
 
-export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
+export type EffortLevel = typeof EFFORT_ORDER[number];
 export type InteractionMode = 'full' | 'accept-edits' | 'plan';
 
 export interface InteractionModeOption {
@@ -71,14 +72,14 @@ export const FALLBACK_PROVIDER_MODELS: Record<string, ProviderModelOption[]> = {
       label: 'GPT-5.4',
       description: 'Flagship reasoning model for coding and agentic workflows',
       default_effort: 'medium',
-      supported_efforts: [...STANDARD_EFFORTS],
+      supported_efforts: ['low', 'medium', 'high', 'xhigh'],
     },
     {
       id: 'gpt-5.3-codex',
       label: 'GPT-5.3 Codex',
       description: 'Specialized Codex model tuned for software engineering',
       default_effort: 'medium',
-      supported_efforts: [...STANDARD_EFFORTS],
+      supported_efforts: ['low', 'medium', 'high', 'xhigh'],
     },
   ],
   agy: [
@@ -164,10 +165,9 @@ export const FALLBACK_PROVIDER_MODELS: Record<string, ProviderModelOption[]> = {
   ],
 };
 
-const VALID_EFFORTS = new Set<string>(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-const EFFORT_ORDER: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-const ID_TIER_RE = /^(.+)-(minimal|low|medium|high|xhigh|max|ultra)$/;
-const LABEL_TIER_RE = /^(.*?)\s*\((minimal|low|medium|high|xhigh|x-high|extra high|extra|max|ultra)\)\s*$/i;
+const VALID_EFFORTS = new Set<string>(EFFORT_ORDER);
+const ID_TIER_RE = /^(.+)-(minimal|low|medium|high|xhigh|max|ultra|persistent)$/;
+const LABEL_TIER_RE = /^(.*?)\s*\((minimal|low|medium|high|xhigh|x-high|extra high|extra|max|ultra|persistent)\)\s*$/i;
 const unifiedCatalogMemo = new WeakMap<readonly ProviderModelOption[], Map<string, ProviderModelOption[]>>();
 
 export function providerFamily(
@@ -387,10 +387,31 @@ export function effortsForModel(
   const catalog = modelsForProvider(provider, meta);
   const resolved = canonicalModelId(provider, modelId, meta);
   const match = resolved ? catalog.find((m) => m.id === resolved) : catalog[0];
+  // An unset Codex model means the user's profile, not necessarily the
+  // first catalog row. Offer only common levels until we have a model ID.
+  if (providerFamily(provider, meta) === 'codex' && !resolved) {
+    return STANDARD_EFFORTS.filter((e) => catalog.every((m) => (m.supported_efforts ?? []).includes(e)));
+  }
   if (!match) return [...STANDARD_EFFORTS];
-  return (match.supported_efforts ?? [])
-    .map((e) => normalizeEffort(e))
-    .filter((e): e is EffortLevel => e !== null);
+  const supported = new Set((match.supported_efforts ?? []).map(normalizeEffort));
+  return EFFORT_ORDER.filter((e) => supported.has(e));
+}
+
+/** Intersect a model's advertised list with the runtime driver. The driver
+ *  alone is authoritative for adapters without per-model reasoning data. */
+export function pickerEfforts(
+  provider: string,
+  model: string | null,
+  meta: ProviderFamilyMeta | null | undefined,
+  capabilities?: readonly string[],
+): EffortLevel[] {
+  const levels = effortsForModel(provider, model, meta);
+  if (!capabilities) return levels;
+  const offered = new Set(capabilities.map(normalizeEffort));
+  if (!levels.length && providerFamily(provider, meta) !== 'codex') {
+    return EFFORT_ORDER.filter((e) => offered.has(e));
+  }
+  return levels.filter((e) => offered.has(e));
 }
 
 export function defaultEffortForModel(
@@ -418,6 +439,8 @@ export function formatEffortLabel(effort: string | null | undefined): string {
       return 'Max';
     case 'ultra':
       return 'Ultra';
+    case 'persistent':
+      return 'Persistent';
     default:
       return 'Default';
   }
@@ -437,6 +460,8 @@ export function formatEffortShort(effort: string | null | undefined): string {
       return 'Max';
     case 'ultra':
       return 'Ultra';
+    case 'persistent':
+      return 'Persistent';
     default:
       return 'Auto';
   }

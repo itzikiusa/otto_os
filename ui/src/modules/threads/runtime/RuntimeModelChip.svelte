@@ -25,14 +25,14 @@
   aria-haspopup="dialog"
   aria-expanded={expanded}
   aria-label="Model for the next turn: {label}"
-  title="Model and effort for the next turn"
+  title="Model and effort for the next turn · {label}"
   data-testid={testId}
   {disabled}
   onpointerenter={onprefetch}
   onclick={onopen}
 >
   {#if showIcon && hasProviderIcon(provider)}<ProviderIcon {provider} size={13} />{/if}
-  <span class="ellipsis">{label}</span>
+  <span class="ellipsis" dir="auto">{label}</span>
 </button>
 
 <style>
@@ -63,15 +63,30 @@
   /* Touch: a taller target without growing the desktop chip. */
   @media (pointer: coarse) {
     .rt-agent {
-      block-size: var(--hit-min);
+      block-size: calc(var(--hit-min) + 8px);
+      min-inline-size: calc(var(--hit-min) + 8px);
     }
   }
-  /* A narrow phone typing (the one-row composer): the chip keeps its glyph and
-     gives its name's width to the text being typed (the label stays in its title). */
-  @container (max-inline-size: 420px) {
-    :global(.th-page.kb-tight) .rt-agent.iconed {
-      min-inline-size: 0;
+  /* Give the label the width of the redundant icon on narrow screens.
+     Keep the icon when the keyboard layout hides the label. */
+  @container (max-inline-size: 380px) {
+    :global(.th-page:not(.kb-tight)) .rt-agent {
+      padding-inline: 2px;
+      font-size: var(--fs-xs);
     }
+    :global(.th-page:not(.kb-tight) .rt-foot:not(:has(.rt-alt))) .rt-agent.iconed > :global(svg) {
+      display: none;
+    }
+  }
+  /* Keep the picker reachable next to the two delivery buttons, including
+     while the software keyboard is open. */
+  @container (max-inline-size: 480px) {
+    :global(.rt-foot:has(.rt-alt)) .rt-agent.iconed,
+    :global(.th-page.kb-tight) .rt-agent.iconed {
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    :global(.rt-foot:has(.rt-alt)) .rt-agent.iconed > .ellipsis,
     :global(.th-page.kb-tight) .rt-agent.iconed > .ellipsis {
       display: none;
     }

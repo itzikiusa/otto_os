@@ -1,10 +1,10 @@
 import { test, expect } from '@playwright/test';
-import { expectNoHorizontalOverflow, openPage } from './helpers';
+import { expectFullyInViewport, expectNoHorizontalOverflow, openPage } from './helpers';
 import { expectWipFirst, remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
 
 // The commit card on a phone (G1/G5): a dirty repository opens on History's
-// WIP row (the Detail pane's sheet over the graph), the card sits on
-// top with 44 px targets, one tap commits and pushes.
+// WIP row (the Detail pane's sheet over the graph), the composer sits
+// below the files with 44 px targets, one tap commits and pushes.
 
 // The forge is stubbed with page.route: keep the app's service worker out
 // of the way (on WebKit its fetches bypass the routes).
@@ -39,7 +39,10 @@ test('phone: WIP first → one tap commits and pushes', async ({ page }, info) =
   const primary = page.getByTestId('commit-card').locator('.wc-commit');
   const box = (await primary.boundingBox())!;
   expect(box.height).toBeGreaterThanOrEqual(44);
+  const files = (await page.locator('.wip-panel .wp-scroll').boundingBox())!;
+  expect((await page.getByTestId('commit-card').boundingBox())!.y).toBeGreaterThanOrEqual(files.y + files.height - 1);
   await expectNoHorizontalOverflow(page);
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/git-changes-${info.project.name}.png`, animations: 'disabled' });
   // …and nothing inside scrolls sideways either (the WIP list did, by the
   // 2 px a touch hit area overhung its section head: a scrollbar over the nav).
   const sideways = await page.locator('.gitpage-body').evaluate((root) =>
@@ -48,9 +51,9 @@ test('phone: WIP first → one tap commits and pushes', async ({ page }, info) =
       .map((el) => `${el.className} ${el.scrollWidth}>${el.clientWidth}`),
   );
   expect(sideways, 'inner horizontal scrollers').toEqual([]);
-  // Finger-sized (44 px): the view switch, Fetch, ⋯, a file's include box and the
+  // Finger-sized (44 px): the view switch, Customize, ⋯, a file's include box and the
   // Included header's Unstage all / Discard all (design review 2, H8).
-  for (const t of [page.locator('.git-views [role="tab"]').first(), page.locator('.gitpage').getByRole('button', { name: /Fetch/ }), page.locator('.gitpage').getByRole('button', { name: 'More actions', exact: true }), page.locator('.wp-check-hit').first(), ...(await page.locator('.wp-sec-btn').all())]) {
+  for (const t of [page.locator('.git-views [role="tab"]').first(), page.locator('.gitpage').getByRole('button', { name: 'Customize view' }), page.locator('.gitpage').getByRole('button', { name: 'More actions', exact: true }), page.locator('.wp-check-hit').first(), ...(await page.locator('.wp-sec-btn').all())]) {
     const b = (await t.boundingBox())!;
     expect(Math.min(b.width, b.height), await t.evaluate((el) => el.className)).toBeGreaterThanOrEqual(44);
   }
@@ -62,5 +65,42 @@ test('phone: WIP first → one tap commits and pushes', async ({ page }, info) =
   await expect(page.getByTestId('commit-card-primary')).toHaveAttribute('data-kind', 'create-pr', { timeout: 15_000 });
   // The commit's detail takes the same sheet, with its one Close.
   await expect(page.getByRole('dialog', { name: 'Commit detail' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Close Commit detail' })).toHaveCount(1);
+  const close = page.getByRole('button', { name: 'Close Commit detail', exact: true });
+  await expect(close).toHaveCount(1);
+  await close.tap();
+  // Fetch now lives in More actions on both desktop and mobile.
+  await page.locator('.gitpage').getByRole('button', { name: 'More actions', exact: true }).tap();
+  const fetch = page.getByRole('menuitem', { name: 'Fetch', exact: true });
+  await expect(fetch).toBeEnabled();
+  expect((await fetch.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+});
+
+test('short phone viewport keeps Changes actions and a long history search reachable', async ({ page }, info) => {
+  test.skip(!PHONES.includes(info.project.name), 'phone projects only');
+  const r = await seedCardRepo(`e2e-card-short-${info.project.name}`);
+  await page.addInitScript(() => localStorage.setItem('otto_direction', 'rtl'));
+  await stubForge(page);
+  await page.route(/\/log\?.*grep=needle/, (route) => route.fulfill({ json: Array.from({ length: 80 }, (_, i) => ({
+    sha: i.toString(16).padStart(40, '0'), short_sha: i.toString(16).padStart(7, '0'), subject: `needle ${i}`,
+    author: 'Fixture', date: '2026-01-01T00:00:00Z', parents: [], refs: [],
+  })) }));
+  await openPage(page, 'git/' + r.id);
+  await expectWipFirst(page);
+  await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+  await page.getByRole('textbox', { name: 'Commit summary' }).fill('תיקון בדיקת שינויים');
+  await expectNoHorizontalOverflow(page);
+  await page.setViewportSize({ width: 375, height: 370 });
+  const primary = page.getByTestId('commit-card').locator('.wc-commit');
+  await primary.scrollIntoViewIfNeeded();
+  await expectFullyInViewport(page, primary, 'commit button');
+  await page.getByRole('button', { name: 'Close Changes', exact: true }).tap();
+  const search = page.locator('.gsb-input');
+  await search.fill('needle');
+  const list = page.getByRole('listbox', { name: 'Matching commits' });
+  await expect(list.getByRole('option')).toHaveCount(80);
+  await expectFullyInViewport(page, list, 'history search');
+  const last = list.getByRole('button').last();
+  await last.scrollIntoViewIfNeeded();
+  await expect(last).toBeInViewport({ ratio: 0.95 });
+  await expectNoHorizontalOverflow(page);
 });

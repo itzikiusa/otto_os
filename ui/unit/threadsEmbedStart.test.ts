@@ -209,3 +209,12 @@ test('start returns created thread and seeds its draft when first prompt fails (
   assert.equal(draft.pickedMode, 'full-access');
   assert.equal(draft.startError, 'network timeout');
 });
+
+test('rejected reasoning levels and an old create without a prompt never silently lose the chosen effort', async () => {
+  for (const issue of ['Codex has no persistent reasoning effort', 'unknown field `effort`']) {
+    const { runtimeThreads, calls } = loadStore(() => { throw new HttpError(400, issue); });
+    await assert.rejects(runtimeThreads.start('w', { provider: 'codex', accountId: 'work', title: 't', cwd: null, model: 'sol', effort: 'persistent', prompt: '' }), /effort/);
+    assert.equal(calls.length, 1);
+    assert.equal((calls[0].body as { account_id: string }).account_id, 'work');
+  }
+});

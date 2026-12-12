@@ -35,7 +35,7 @@ export function tokenSegs(o: TokenParts): Seg[] {
 /** "Input 1,200 · Cache write 300 · …" — a row's tooltip. */
 export function breakdownTitle(o: TokenParts): string {
   return tokenSegs(o)
-    .map((s) => `${s.label} ${s.v.toLocaleString()}`)
+    .map((s) => `${s.label} ${Number.isFinite(s.v) ? s.v.toLocaleString() : 'Not reported'}`)
     .join(' · ');
 }
 

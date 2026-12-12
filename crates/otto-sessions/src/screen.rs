@@ -99,23 +99,37 @@ fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
 /// Shared by the status task (an agent blocked on approval is not working,
 /// whatever its turn record says) and the needs-you monitor.
 pub fn awaits_approval(rows: &[String]) -> bool {
-    const NEEDLES: &[&[u8]] = &[
-        b"do you want to ",
-        b"would you like to run",
-        b"approve and run",
-        b"allow once",
-        b"allow for this session",
-        b"enter to confirm",
-        b"esc to cancel",
-    ];
-    rows.iter()
+    // A question in prose, or a running tool's "Esc to cancel", is common.
+    // Look for interactive *controls* together. Stop at the newer composer /
+    // busy footer so a resolved dialog left in the scrollback cannot win.
+    let (mut confirm, mut cancel, mut selected, mut choices) = (false, false, false, 0);
+    for line in rows
+        .iter()
         .rev()
-        .filter(|r| !r.trim().is_empty())
+        .map(|r| r.trim())
+        .filter(|r| !r.is_empty())
         .take(16)
-        .any(|r| {
-            let bytes = r.as_bytes();
-            NEEDLES.iter().any(|n| contains_ascii_icase(bytes, n))
-        })
+    {
+        let has = |needle| contains_ascii_icase(line.as_bytes(), needle);
+        if has(b"? for shortcuts") || has(b"esc to interrupt") || line == "›" || line == "❯" {
+            break;
+        }
+        confirm |= has(b"enter to confirm") || has(b"enter to select");
+        cancel |= has(b"esc to cancel") || has(b"esc to go back");
+        let option = line.trim_start_matches(['❯', '›', '>', '▶']).trim_start();
+        if matches!(option.as_bytes(), [b'1'..=b'9', b'.' | b')', b' ', ..]) {
+            choices += 1;
+            selected |= option != line;
+        } else if option != line
+            && (has(b"allow once") || has(b"allow for this session") || has(b"approve and run"))
+        {
+            selected = true;
+        }
+        if (confirm && cancel) || (selected && (choices >= 2 || cancel || confirm)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// One hash per screen row of its text with what an IDLE TUI animates masked
@@ -320,6 +334,57 @@ fn time_token_end_str(row: &str, start: usize) -> Option<(usize, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_awaits_approval_distinguishes_prompts_from_idle_composer() {
+        let idle_codex = vec![
+            "› and in israel".to_string(),
+            "• Israel's first president was Chaim Weizmann.".to_string(),
+            "› ".to_string(),
+            "  GPT-6.1 Terra medium · ~/claude_ade".to_string(),
+            "  ? for shortcuts              ⚠ 4 warnings · f2 to view".to_string(),
+        ];
+        assert!(!awaits_approval(&idle_codex));
+
+        let codex_approval = vec![
+            "Would you like to run the following command?".to_string(),
+            "  $ rm -rf dist".to_string(),
+            "Press enter to confirm or esc to cancel".to_string(),
+        ];
+        assert!(awaits_approval(&codex_approval));
+
+        let claude_permission = vec![
+            "Do you want to proceed?".to_string(),
+            " ❯ 1. Yes".to_string(),
+            "   2. No".to_string(),
+        ];
+        assert!(awaits_approval(&claude_permission));
+    }
+
+    #[test]
+    fn approval_requires_live_controls_not_prose_or_busy_footer() {
+        let waiting = |lines: &[&str]| {
+            awaits_approval(&lines.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert!(!waiting(&[
+            "Do you want to continue?",
+            "• Working (2s · Esc to cancel)"
+        ]));
+        assert!(!waiting(&[
+            "Would you like to run more tests?",
+            "1. Allow once",
+            "2. No"
+        ]));
+        assert!(!waiting(&[
+            "Press enter to confirm or esc to cancel",
+            "›",
+            "? for shortcuts"
+        ]));
+        assert!(waiting(&["❯ 1. Yes", "  2. No"]));
+        assert!(waiting(&["1. Let it run", "› 2. Cancel"]));
+        assert!(waiting(&["❯ Allow once", "Esc to cancel"]));
+        assert!(waiting(&["Press Enter to confirm", "Esc to cancel"]));
+    }
 
     #[test]
     fn masks_spinners_clocks_and_elapsed_counters() {

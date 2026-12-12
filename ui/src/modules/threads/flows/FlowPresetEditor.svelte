@@ -119,8 +119,8 @@
       <fieldset class="fpe-set">
         <legend>Run limits</legend>
         <div class="fpe-grid">
-          <label class="fpe-field"><span>Parallel agents</span><input class="input" type="number" min="1" max="12" value={c.max_parallel_agents} oninput={(e) => num(e, 'max_parallel_agents', 1, 12)} onblur={(e) => num(e, 'max_parallel_agents', 1, 12)} data-testid="flow-edit-parallel" /></label>
-          <label class="fpe-field"><span>Worktrees</span><input class="input" type="number" min="1" max="12" value={c.max_worktrees} oninput={(e) => num(e, 'max_worktrees', 1, 12)} onblur={(e) => num(e, 'max_worktrees', 1, 12)} /></label>
+          <label class="fpe-field"><span>Parallel agents</span><input class="input" type="number" min="1" max="32" value={c.max_parallel_agents} oninput={(e) => num(e, 'max_parallel_agents', 1, 32)} onblur={(e) => num(e, 'max_parallel_agents', 1, 32)} data-testid="flow-edit-parallel" /></label>
+          <label class="fpe-field"><span>Worktrees</span><input class="input" type="number" min="1" max="32" value={c.max_worktrees} oninput={(e) => num(e, 'max_worktrees', 1, 32)} onblur={(e) => num(e, 'max_worktrees', 1, 32)} /></label>
           <label class="fpe-field"><span>Review + fix rounds</span><input class="input" type="number" min="0" max="10" value={c.review_fix_iterations} oninput={(e) => num(e, 'review_fix_iterations', 0, 10)} onblur={(e) => num(e, 'review_fix_iterations', 0, 10)} /></label>
           <label class="fpe-field" title="Fix rounds a failing check gets before it needs your decision"><span>Verify fix rounds</span><input class="input" type="number" min="1" max="10" value={c.verify_fix_rounds} oninput={(e) => num(e, 'verify_fix_rounds', 1, 10)} onblur={(e) => num(e, 'verify_fix_rounds', 1, 10)} data-testid="flow-edit-verify-rounds" /></label>
           <label class="fpe-field">

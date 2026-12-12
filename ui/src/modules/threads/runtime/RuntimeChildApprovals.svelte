@@ -10,10 +10,13 @@
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { isTouchFirst } from '../../../lib/enterSends';
   import Icon from '../../../lib/components/Icon.svelte';
   import ProviderIcon, { hasProviderIcon } from '../../../lib/components/ProviderIcon.svelte';
   import type { ApprovalDecision } from '../../../lib/api/types';
   import { toastError } from '../../../lib/toastError';
+  import { threads } from '../threadsStore.svelte';
+  import { councilOf } from './council';
   import { mcpAsks } from './mcpAsks.svelte';
   import RuntimeApprovalRow from './RuntimeApprovalRow.svelte';
   import { runtimeThreads } from './runtimeThreads.svelte';
@@ -21,13 +24,37 @@
   import { pendingApprovals } from './timeline';
   import { QuestionCardView } from '../threadLazy.svelte';
 
-  let { sessionId }: { sessionId: string } = $props();
+  let { sessionId, onanswered }: { sessionId: string; onanswered: () => void } = $props();
+  let card = $state<HTMLDivElement | null>(null);
+
+  // The completed card disappears. Only return a keyboard user who was
+  // inside it and has not moved to another control while the reply ran.
+  function restoreFocus(): void {
+    if (!isTouchFirst() && (document.activeElement === document.body || card?.contains(document.activeElement))) {
+      onanswered();
+    }
+  }
+
+  // A comparison grid already has a switcher for every peer. Don't repeat
+  // those prompts in seat one or open nine extra transcripts to render them.
+  // Keep forwarding true subagents, and all prompts in a standalone thread.
+  const comparing = $derived.by(() => {
+    const group = councilOf(runtimeThreads.get(sessionId))?.id;
+    const panes = threads.paneIds;
+    return group && panes.length > 1 && panes.includes(sessionId) &&
+      panes.every((id) => councilOf(runtimeThreads.get(id))?.id === group) ? group : null;
+  });
 
   // Only this family's waiting subagents, as a key: any other row's update
   // leaves it equal, so nothing below re-runs (performance).
   const waitingIds = $derived(
     runtimeThreads
       .childrenOf(sessionId)
+      .filter((k) => {
+        if (!comparing) return true;
+        const peer = councilOf(k);
+        return peer?.role !== 'seat' || peer.id !== comparing;
+      })
       // A held MCP call does not move the subagent to awaiting_permission.
       .filter((k) => k.status === 'awaiting_permission' || mcpAsks.waiting(k.id))
       .map((k) => k.id)
@@ -65,8 +92,10 @@
   async function answer(requestId: string, decision: ApprovalDecision): Promise<void> {
     if (!cur) return;
     try {
+      const hadFocus = card?.contains(document.activeElement);
       const kid = cur.kid.id;
       await mcpAsks.respond(requestId, decision, () => runtimeThreads.respond(kid, requestId, decision));
+      if (hadFocus) restoreFocus();
     } catch (e) {
       toastError('Couldn’t answer the approval', e);
     }
@@ -75,7 +104,7 @@
 
 {#if cur}
   {@const what = cur.question ? 'Question from' : 'Approval needed from'}
-  <div class="ca" role="region" aria-label="{what} {cur.kid.title}" data-testid={cur.question ? 'runtime-child-question' : 'runtime-child-approval'} data-child={cur.kid.id}>
+  <div class="ca" bind:this={card} role="region" aria-label="{what} {cur.kid.title}" data-testid={cur.question ? 'runtime-child-question' : 'runtime-child-approval'} data-child={cur.kid.id}>
     <div class="ca-head">
       {#if hasProviderIcon(cur.kid.provider)}<ProviderIcon provider={cur.kid.provider} size={13} />{:else}<Icon name="shield" size={13} />{/if}
       <span class="ca-title ellipsis" dir="auto"><strong>{what} {cur.kid.title}</strong></span>
@@ -87,7 +116,7 @@
       {#if cur.approval}
         <RuntimeApprovalRow approval={cur.approval} onrespond={answer} docked />
       {:else if cur.question}
-        {#if QuestionCardView.component}<QuestionCardView.component request={cur.question} sessionId={cur.kid.id} agent={cur.kid.title} onanswered={() => {}} docked />{/if}
+        {#if QuestionCardView.component}<QuestionCardView.component request={cur.question} sessionId={cur.kid.id} agent={cur.kid.title} onanswered={restoreFocus} docked />{/if}
       {/if}
     {/key}
   </div>

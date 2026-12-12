@@ -1,6 +1,6 @@
 //! Menu-bar (tray) item + its popover.
 //!
-//! The status item shows Otto's ✦ glyph in three states:
+//! The status item shows Otto's paired O glyph in three states:
 //!   * idle      — template glyph (tinted by macOS for light/dark menu bars);
 //!   * running   — template glyph + a dot (work is running);
 //!   * needs you — amber glyph + dot (an approval or question is waiting).
@@ -84,14 +84,12 @@ fn now_ms() -> u64 {
 // ---- glyph rasterizer ----------------------------------------------------
 //
 // 36×36 RGBA = an 18pt status-bar icon at @2x (tray-icon sizes the NSImage to
-// 18pt tall). Drawn procedurally so there is no asset to keep in sync: a
-// four-point sparkle (a p<1 superellipse) plus an optional
-// status dot, 4×4 supersampled for anti-aliasing.
+// 18pt tall). The paired O and optional status dot are 4×4 supersampled.
 
 const ICON_PX: u32 = 36;
 /// Amber for "needs you" — visible on both light and dark menu bars (a
 /// non-template image is drawn as-is, so it can't use the system tint).
-const AMBER: [u8; 3] = [0xF5, 0xA6, 0x23];
+const AMBER: [u8; 3] = [0xBB, 0x79, 0x00];
 
 fn coverage(px: u32, py: u32, inside: impl Fn(f64, f64) -> bool) -> f64 {
     const N: u32 = 4;
@@ -111,20 +109,22 @@ fn coverage(px: u32, py: u32, inside: impl Fn(f64, f64) -> bool) -> f64 {
 /// Render one glyph state. Template variants are black-on-transparent (macOS
 /// recolours them); the needs-you variant is amber and drawn as-is.
 pub fn render(glyph: Glyph) -> Vec<u8> {
-    // Superellipse |x|^p + |y|^p ≤ r^p with p < 1 is a concave four-point
-    // star; p = 0.6 keeps the arms thick enough to read at 18pt.
-    const P: f64 = 0.6;
-    let (cx, cy, r) = (16.0_f64, 19.0_f64, 15.0_f64);
-    let rp = r.powf(P);
-    let star = move |x: f64, y: f64| {
-        let dx = (x - cx).abs();
-        let dy = (y - cy).abs();
-        dx.powf(P) + dy.powf(P) <= rp
+    // Undo the -18° shear of ui/public/favicon.svg. Each O is a 5.5-wide
+    // stroke around a capsule of radius 6.5 with a 9-unit straight section.
+    let shear = 18.0_f64.to_radians().tan();
+    let mark = |x: f64, y: f64| {
+        let y = (y - 18.0) / 0.84;
+        let x = (x - 18.0) / 0.84 + shear * y;
+        let capsule = |dx: f64, dy: f64| {
+            let d2 = dx * dx + (dy.abs() - 4.5).max(0.0).powi(2);
+            (3.75 * 3.75..=9.25 * 9.25).contains(&d2)
+        };
+        capsule(x + 6.5, y - 3.0) || capsule(x - 6.5, y + 3.0)
     };
-    let (dot_x, dot_y, dot_r) = (29.5_f64, 6.5_f64, 5.0_f64);
+    // The lower-right corner leaves the upper loop fully readable.
+    let (dot_x, dot_y, dot_r) = (30.5_f64, 30.5_f64, 4.5_f64);
     let dot = move |x: f64, y: f64| (x - dot_x).powi(2) + (y - dot_y).powi(2) <= dot_r * dot_r;
-    // A thin transparent ring around the dot keeps it legible where it
-    // overlaps the star's top-right point.
+    // A thin transparent ring separates the status dot from the glyph.
     let ring = move |x: f64, y: f64| {
         (x - dot_x).powi(2) + (y - dot_y).powi(2) <= (dot_r + 1.5) * (dot_r + 1.5)
     };
@@ -137,7 +137,7 @@ pub fn render(glyph: Glyph) -> Vec<u8> {
     let mut buf = Vec::with_capacity((ICON_PX * ICON_PX * 4) as usize);
     for py in 0..ICON_PX {
         for px in 0..ICON_PX {
-            let mut a = coverage(px, py, star);
+            let mut a = coverage(px, py, mark);
             if with_dot {
                 let knock = coverage(px, py, ring);
                 a *= 1.0 - knock;
@@ -530,23 +530,27 @@ mod tests {
         for g in [Glyph::Idle, Glyph::Running, Glyph::NeedsYou] {
             let buf = render(g);
             assert_eq!(buf.len(), (ICON_PX * ICON_PX * 4) as usize);
-            // Star centre is solid; a far corner is empty.
-            assert_eq!(alpha_at(&buf, 16, 19), 255);
+            // The shared stroke is solid and both loops are open.
+            assert_eq!(alpha_at(&buf, 18, 18), 255);
+            assert_eq!(alpha_at(&buf, 12, 20), 0);
+            assert_eq!(alpha_at(&buf, 24, 15), 0);
             assert_eq!(alpha_at(&buf, 1, 34), 0);
         }
         // Only running / needs-you carry the status dot.
-        assert_eq!(alpha_at(&render(Glyph::Idle), 30, 6), 0);
-        assert_eq!(alpha_at(&render(Glyph::Running), 30, 6), 255);
-        assert_eq!(alpha_at(&render(Glyph::NeedsYou), 30, 6), 255);
+        assert_eq!(alpha_at(&render(Glyph::Idle), 30, 30), 0);
+        assert_eq!(alpha_at(&render(Glyph::Running), 30, 30), 255);
+        assert_eq!(alpha_at(&render(Glyph::NeedsYou), 30, 30), 255);
     }
 
     #[test]
     fn needs_you_is_amber_and_templates_are_black() {
         let amber = render(Glyph::NeedsYou);
-        let i = ((19 * ICON_PX + 16) * 4) as usize;
+        let i = ((18 * ICON_PX + 18) * 4) as usize;
         assert_eq!(&amber[i..i + 3], &AMBER);
-        let idle = render(Glyph::Idle);
-        assert_eq!(&idle[i..i + 3], &[0, 0, 0]);
+        for g in [Glyph::Idle, Glyph::Running] {
+            let template = render(g);
+            assert!(template.chunks_exact(4).all(|px| px[..3] == [0, 0, 0]));
+        }
     }
 
     #[test]

@@ -22,7 +22,6 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toastError } from '../../lib/toastError';
-  import { loadErrorText } from '../../lib/loadError';
   import { plural } from '../../lib/plural';
   import { lazyComponent, whenIdle } from '../../lib/lazy-component.svelte';
   import { popoutItems } from '../../lib/popoutMenu';
@@ -67,16 +66,14 @@
 
   let { tileMenuItem }: { tileMenuItem?: MenuItem } = $props();
   const query = $derived(agentsInboxState.query);
-  const tiled = $derived(ws.viewMode === 'tiled');
   const sel = new ListSelection();
   let bulkFailed = $state<{ action: 'archive' | 'delete'; ids: string[] } | null>(null);
   let bulkBusy = $state(false);
   let shareId = $state<string | null>(null);
   let removedOpen = $state(false);
-  let archivedError = $state<string | null>(null);
 
   $effect(() => {
-    if (agentsInboxState.historyOpen && !ws.archivedLoaded && !ws.archivedLoading) void loadArchived(false);
+    if (agentsInboxState.historyOpen && !ws.archivedLoaded && !ws.archivedLoading && !ws.archivedError) loadArchived(false);
   });
 
   // Structured threads come from the Threads runtime store — its own chunk,
@@ -391,7 +388,7 @@
   const sortLabel = $derived((hideThreads ? 'threads hidden · ' : '') + (grouping === 'single'
     ? sessionOrder.mode === 'manual' ? 'Manual order' : sessionOrder.mode === 'tokens' ? 'Sorted by tokens' : 'Recent first'
     : grouping === 'none' ? 'Recent first' : `Grouped by ${SESSION_GROUPING_LABELS[grouping].toLowerCase()}`));
-  function sortMenu(e: MouseEvent, needsInFilters = false): void {
+  function sortMenu(e: MouseEvent): void {
     const order: MenuItem[] = multiWorkspace
       ? (Object.keys(SESSION_GROUPING_LABELS) as SessionGrouping[]).map((groupBy) => ({
           label: `Group by ${SESSION_GROUPING_LABELS[groupBy]}`,
@@ -407,7 +404,7 @@
     ctxMenu.showAt(e.currentTarget as HTMLElement, [
       { label: 'This workspace', checked: !ws.allWorkspaces, action: () => ws.setAllWorkspaces(false) },
       { label: 'All workspaces', checked: ws.allWorkspaces, action: () => ws.setAllWorkspaces(true) },
-      ...(!needsInFilters ? [{ label: 'Only what needs you', checked: ws.needsYouFilter, action: () => (ws.needsYouFilter = !ws.needsYouFilter) }] : []),
+      { label: 'Only what needs you', checked: ws.needsYouFilter, action: () => (ws.needsYouFilter = !ws.needsYouFilter) },
       { label: 'Hide threads', checked: hideThreads, title: 'Show only terminal sessions in Agents', action: () => agentsInboxState.setHideThreads(!hideThreads) },
       { separator: true },
       ...order,
@@ -486,24 +483,20 @@
   }
   function toggleHistory(): void {
     agentsInboxState.historyOpen = !agentsInboxState.historyOpen;
-    if (agentsInboxState.historyOpen && !ws.archivedLoaded) void loadArchived(false);
   }
-  async function loadArchived(more: boolean): Promise<void> {
-    archivedError = null;
-    try {
-      await ws.loadArchived(more);
-    } catch (e) {
-      archivedError = loadErrorText(e);
-    }
+  function loadArchived(more: boolean): void {
+    // The workspace store owns errors and clears them on selection change.
+    // The effect stays paused until an explicit retry.
+    void ws.loadArchived(more).catch(() => {});
   }
 </script>
 
 {#snippet row(s: Session, showWorkspace = true, child = false)}
   {@const thread = isThread(s)}
   {@const st = stateOf(s)}
-  {@const wordState = st.key === 'stale' && grouped ? stateOf(s, false) : st}
-  {@const word = s.archived ? { word: 'Stopped', tone: '' as const } : sessionWord(wordState, { unread: unread(s), kinds: kindsOf(s) })}
-  {@const cls = s.archived ? 'rest' : classOf(s, wordState)}
+  {@const groupingState = st.key === 'stale' && grouped ? stateOf(s, false) : st}
+  {@const word = s.archived ? { word: 'Stopped', tone: '' as const } : sessionWord(st, { unread: unread(s), kinds: kindsOf(s) })}
+  {@const cls = s.archived ? 'rest' : classOf(s, groupingState)}
   <AgentsInboxRow
     session={s}
     {child}
@@ -556,7 +549,7 @@
           <Icon name={sel.active ? 'check' : 'square'} size={14} />
         </button>
       {/if}
-      <button type="button" class="icon-btn ai-tool" class:on={ws.allWorkspaces || sessionOrder.mode !== 'recent' || ws.needsYouFilter || hideThreads} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel}" data-testid="agents-sort-toggle" onclick={(e) => sortMenu(e, tiled)}>
+      <button type="button" class="icon-btn ai-tool" class:on={ws.allWorkspaces || sessionOrder.mode !== 'recent' || ws.needsYouFilter || hideThreads} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel}" data-testid="agents-sort-toggle" onclick={sortMenu}>
         <Icon name="filter" size={14} />
       </button>
     </div>
@@ -569,9 +562,6 @@
           <span class="ellipsis">{ws.allWorkspaces ? `All workspaces · ${ws.current.name}` : ws.current.name}</span>
           <Icon name="chevronDown" size={12} />
         </button>
-      {/if}
-      {#if tiled}
-        <button type="button" class="chip" aria-pressed={ws.needsYouFilter} onclick={() => (ws.needsYouFilter = !ws.needsYouFilter)}>Needs you</button>
       {/if}
     </div>
   {/snippet}
@@ -654,15 +644,15 @@
         {#if agentsInboxState.slackOpen}{#each slack as s (s.id)}{@render row(s)}{/each}{/if}
       </InboxFold>
     {/if}
-    {#if ws.hasArchived || historyRows.length > 0}
+    {#if ws.hasArchived || ws.archivedError || historyRows.length > 0}
       <InboxFold label="History" ariaLabel="Archived sessions" count={ws.archivedLoaded ? historyRows.length : undefined} expanded={agentsInboxState.historyOpen} testid="archived-toggle" ontoggle={toggleHistory}>
         {#if agentsInboxState.historyOpen}
           <div class="ai-list" data-testid="agents-history-list">
             {#each historyRows as s (s.id)}
               {@render row(s)}
             {/each}
-            {#if archivedError}
-              <LoadState what="archived sessions" variant="compact" error={archivedError} empty onretry={() => void loadArchived(ws.archivedLoaded)} />
+            {#if ws.archivedError}
+              <LoadState what="archived sessions" variant="compact" error={ws.archivedError} empty onretry={() => void loadArchived(ws.archivedLoaded)} />
             {:else if ws.archivedLoading}
               <Skeleton rows={2} height={48} label="archived sessions" />
             {:else if ws.archivedLoaded && historyRows.length === 0}
@@ -674,7 +664,7 @@
                 {/if}
               </p>
             {/if}
-            {#if !archivedError && !ws.archivedLoading && ws.archivedHasMore}
+            {#if !ws.archivedError && !ws.archivedLoading && ws.archivedHasMore}
               {#if isFiltering() && historyRows.length > 0}
                 <p class="ai-history-scope">Searched {plural(allHistoryRows.length, 'loaded archived session')}</p>
               {/if}

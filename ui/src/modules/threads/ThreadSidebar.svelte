@@ -9,7 +9,8 @@
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import SelectionBar from '../../lib/components/side/SelectionBar.svelte';
-  import { loadErrorText } from '../../lib/loadError';
+  import { historyOrder, keepHistoryPosition } from './historyPosition';
+  import { threadInboxScope } from './historyBrowseState.svelte';
   import { worktreeProjects } from './worktreeProjects.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -17,6 +18,8 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import type { Session } from '../../lib/api/types';
   import { personalAgentName } from '../../lib/personalAgentBadges';
+  import ThreadRowSlot from './ThreadRowSlot.svelte';
+  import ThreadHistoryBrowser from './ThreadHistoryBrowser.svelte';
   import ThreadSidebarRow from './ThreadSidebarRow.svelte';
   import InboxFold from '../../lib/components/InboxFold.svelte';
   import ThreadHistoryFold from './ThreadHistoryFold.svelte';
@@ -50,7 +53,7 @@
   import { buildSidebarLegacyThreadMenu, reviveLegacyThread } from './threadMenu';
   import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { threads } from './threadsStore.svelte';
-  import { knownThread, revealThread, threadSidebarFilters, THREAD_FOLDS, type ThreadFolds } from './threadReveal';
+  import { knownThread, threadSidebarFilters, THREAD_FOLDS, type ThreadFolds } from './threadReveal';
   import { isThreadFamilyFolded, linkedArchivedFlowWorkers } from './threadFamilies';
   import { isThreadActionPinned } from './threadViewPreferences';
 
@@ -66,16 +69,15 @@
   const historyExpanded = $derived(threads.historyExpanded);
   const workingExpanded = $derived(threads.workingExpanded);
   const foldedFamilies = $derived(threads.foldedFamilies);
-  let archivedError = $state<string | null>(null);
+  const archivedError = $derived(ws.archivedError);
+  const inboxKey = $derived(JSON.stringify([threadInboxScope(ws.currentId), threadSidebarFilters()]));
+  const ordered = historyOrder();
   let sidebarBodyEl = $state<HTMLDivElement | null>(null);
 
   async function loadArchived(more = false): Promise<void> {
-    archivedError = null;
     try {
       await ws.loadArchived(more);
-    } catch (e) {
-      archivedError = loadErrorText(e);
-    }
+    } catch { /* The workspace store keeps the error until Retry. */ }
   }
 
   $effect(() => inboxLive.mount());
@@ -86,13 +88,6 @@
   $effect(() => void threads.migrateLocal());
   $effect(() => threadMeta.markSeen(threads.newDraftMode ? null : threads.focusedSessionId));
   let addingProject = $state(false);
-
-  // Lazy-load archived sessions when History is expanded or when searching.
-  $effect(() => {
-    if ((historyExpanded || search.trim() !== '') && !ws.archivedLoaded && !ws.archivedLoading && !archivedError) {
-      void loadArchived(false);
-    }
-  });
 
   const homePath = $derived(ws.scratch?.root_path ?? null);
   /** A personal agent's folder is `…/personal/<agent id>`: its threads are
@@ -141,8 +136,11 @@
   $effect(() => {
     const repos = [...git.repos, ...git.allRepos];
     const seen = new Set<string>();
-    for (const s of allLiveThreads) {
-      const r = s.cwd ? repoForCwd(s.cwd, repos) : null;
+    // Matching walks the repo roots. A busy project may have hundreds of
+    // conversations in the same checkout.
+    const folders = new Set(allLiveThreads.map((s) => s.cwd));
+    for (const cwd of folders) {
+      const r = cwd ? repoForCwd(cwd, repos) : null;
       if (r && !seen.has(r.id)) {
         seen.add(r.id);
         worktreeProjects.ensure(r);
@@ -184,6 +182,9 @@
   });
 
   function matchesFilters(s: Session): boolean {
+    // Without a filter every row already matches. Reading revealedId here
+    // would invalidate and re-sort the entire inbox on each focus change.
+    if (!hasFilter) return true;
     // Let a jump from the Monitor show its destination even through an active
     // search. Editing the filters applies them normally again.
     if (revealedId && (revealedId === s.id || focusedParents.has(s.id))) return true;
@@ -258,7 +259,7 @@
   const attachedIds = $derived(new Set(attachedArchived.map((s) => s.id)));
   const inboxThreads = $derived([...visibleLive, ...attachedArchived]);
   const cameBack = (s: Session): string => threadMeta.cameBackAt(s);
-  const workingRows = $derived(inboxSections(inboxThreads, classOf, threadParentId, undefined, cameBack).working);
+  const workingRows = $derived(inboxSections(inboxThreads, classOf, threadParentId, undefined, cameBack, true).working);
   const workingIds = $derived(new Set(workingRows.map((r) => r.session.id)));
   const visibleFamilies = $derived(splitPinnedFamilies([...filteredLive, ...attachedArchived].filter((s) => !workingIds.has(s.id) && (!threads.isSettled(s.id) || s.archived)), pinnedThreads, threadParentId));
   const pinnedRows = $derived(inboxOrder(visibleFamilies.pinned, () => 0, threadParentId, isFolded, cameBack));
@@ -291,7 +292,8 @@
     }
     const combined: { session: Session; kind: 'settled' | 'archived' }[] = [];
     visitHistory((session, kind) => combined.push({ session, kind }));
-    return combined;
+    const list = sidebarBodyEl?.querySelector('[data-testid="threads-history-list"]');
+    return ordered(inboxKey, combined, !!list?.matches(':hover, :focus-within'));
   });
   const historyCount = $derived.by(() => {
     if (historyExpanded) return historyItems.length;
@@ -359,16 +361,11 @@
     onselect?.();
   }
 
-  async function reopenArchived(s: Session, beside = false): Promise<void> {
-    threads.unsettle(s.id);
-    // A closed runtime thread opens read-only: reading it starts no agent.
-    // Its view's "Revive" bar, a new message or ⋯ › Reopen thread bring it back.
-    if (s.archived && !isRuntimeThread(s)) {
-      if (!(await reviveLegacyThread(s, false))) return;
-    }
-    revealThread(s.id);
-    if (beside) threads.openBeside(s.id);
-    else threads.selectThread(s.id);
+  // Reading a result must not unarchive it, start a provider or mutate
+  // thread_history. Reopening a closed agent is a separate deliberate action.
+  function readHistory(s: Session, beside = false): void {
+    threadsChrome.threadReveal = null;
+    threads.selectThread(s.id, { split: beside });
     onselect?.();
   }
 
@@ -386,7 +383,10 @@
     ctxMenu.show(
       e,
       buildSidebarLegacyThreadMenu(s, {
-        onreopen: (sess, beside) => void reopenArchived(sess, beside),
+        onreopen: (sess, beside) => {
+          if (beside) readHistory(sess, true);
+          else void reviveLegacyThread(sess).then(ok => { if (ok) onselect?.(); });
+        },
         onstartroom,
         onselect,
         onselectmany,
@@ -398,10 +398,9 @@
     if (selection.click(e, s)) return;
     const split = e.metaKey || e.ctrlKey;
     if (s.archived) {
-      void reopenArchived(s, split);
+      readHistory(s, split);
       return;
     }
-    threads.unsettle(s.id);
     // A terminal thread of another workspace opens there (its pane reads the
     // open workspace's sessions).
     if (!ws.getSession(s.id) && !isRuntimeThread(s)) {
@@ -434,25 +433,8 @@
     threads.save();
     if (!folded && liveFlowRoots.size) loadArchivedFlowWorkers();
   }
-  // Hundreds of rows: the first screenful renders at once, the rest follows
-  // in small chunks after the first paint (folds render nothing until open).
-  const FIRST_ROWS = 30;
-  const ROW_CHUNK = 60;
-  let rowCap = $state(FIRST_ROWS);
-  $effect(() => {
-    const n = sections.main.length;
-    if (rowCap >= n) return;
-    const t = setTimeout(() => (rowCap = Math.min(n, rowCap + ROW_CHUNK)), 16);
-    return () => clearTimeout(t);
-  });
-  const mainRows = $derived.by(() => {
-    const m = sections.main;
-    if (m.length <= rowCap) return m;
-    const out = m.slice(0, rowCap);
-    const f = m.find((r) => r.session.id === threads.focusedSessionId);
-    if (f && !out.includes(f)) out.push(f);
-    return out;
-  });
+  let browsing = $state(false);
+  const atInboxLimit = $derived(runtimeThreads.liveRows.length + runtimeThreads.closedRows.length >= 500);
 
   // ⋯: what used to be the top row's and the footer's icon buttons.
   let syncing = $state(false);
@@ -506,17 +488,19 @@
 </script>
 
 {#snippet familyRows(rows: readonly FamilyRow[], pinned = false)}
-  {#each rows as item (item.session.id)}
+  {#each rows as item, i (item.session.id)}
+    <ThreadRowSlot session={item.session} eager={i < 12 || item.child || item.kids.length > 0 || item.session.id === threads.focusedSessionId || foldedFamilies[item.session.id] === false}>
     <ThreadSidebarRow
       session={item.session}
       variant={pinned && threads.isPinned(item.session.id) ? 'pinned' : 'active'}
       child={item.child}
       family={{ kids: item.kids, detached: item.detached, folded: isFolded(item.session.id), ontoggle: () => toggleFamily(item.session.id) }}
       onrowclick={handleRowClick}
-      onreopen={(sess, beside) => void reopenArchived(sess, beside)}
+      onreopen={(sess, beside) => readHistory(sess, beside)}
       onmenu={showThreadMenu}
       {onselect}
     />
+    </ThreadRowSlot>
   {/each}
 {/snippet}
 
@@ -607,7 +591,10 @@
 
   <!-- Working and Pinned sit right at the top of the list; History stays pinned above the footer. -->
   <div class="th-body" bind:this={sidebarBodyEl}>
-  <div class="th-scroll">
+  {#if atInboxLimit}
+    <button type="button" class="btn small ghost" data-testid="threads-browse-all" onclick={() => (browsing = true)}>Search all threads…</button>
+  {/if}
+  <div class="th-scroll" use:keepHistoryPosition={`inbox:${inboxKey}`}>
     {#if sections.working.length > 0}
       <InboxFold label="Working" ariaLabel="Working threads" count={workingRows.filter((r) => !r.child).length} expanded={workingExpanded} testid="threads-working-toggle" ontoggle={() => threads.setWorkingExpanded(!workingExpanded)}>
         <div class="th-list" data-testid="threads-working-list">
@@ -643,14 +630,14 @@
           onnewthread: newThreadIn,
           onprojectmenu: showProjectMenu,
           onrowclick: handleRowClick,
-          onreopen: (sess: Session, beside: boolean) => void reopenArchived(sess, beside),
+          onreopen: (sess: Session, beside: boolean) => readHistory(sess, beside),
           onmenu: showThreadMenu,
           onselect,
         }}
       />
     {:else if sections.main.length}
       <div class="th-list" data-testid="threads-active-list">
-        {@render familyRows(mainRows)}
+        {@render familyRows(sections.main)}
       </div>
     {:else}
       {@render noMainThreads()}
@@ -664,7 +651,7 @@
         props={{
           groups: sideGroups,
           onrowclick: handleRowClick,
-          onreopen: (sess: Session, beside: boolean) => void reopenArchived(sess, beside),
+          onreopen: (sess: Session, beside: boolean) => readHistory(sess, beside),
           onmenu: showThreadMenu,
           onselect,
         }}
@@ -672,20 +659,26 @@
     {/if}
 
   </div>
-  <ThreadHistoryFold count={historyCount} shown={historyItems.length} loaded={loadedHistoryTotal} filtered={hasFilter} error={archivedError} onload={loadArchived}>
-    {#each historyItems as h (h.session.id)}
+  <ThreadHistoryFold view={inboxKey} count={historyCount} shown={historyItems.length} loaded={loadedHistoryTotal} filtered={hasFilter} error={archivedError} onload={loadArchived}>
+    {#each historyItems as h, i (h.session.id)}
+      <ThreadRowSlot session={h.session} eager={i < 8 || h.session.id === threads.focusedSessionId || foldedFamilies[h.session.id] === false}>
       <ThreadSidebarRow
         session={h.session}
         variant="history"
         onrowclick={handleRowClick}
-        onreopen={(sess, beside) => void reopenArchived(sess, beside)}
+        onreopen={(sess, beside) => readHistory(sess, beside)}
         onmenu={showThreadMenu}
         {onselect}
       />
+      </ThreadRowSlot>
     {/each}
   </ThreadHistoryFold>
   </div>
 </ListPane>
+
+{#if browsing}
+  <ThreadHistoryBrowser onclose={() => (browsing = false)} {onselect} />
+{/if}
 
 {#if filterAnchor}
   <LazyMount lazy={FilterPopover} what="project filters" quiet onerror={() => (filterAnchor = null)} props={{

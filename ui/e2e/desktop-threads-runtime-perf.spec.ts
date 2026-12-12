@@ -134,8 +134,8 @@ async function boot(page: Page, hash: string): Promise<void> {
   }, wsId);
   await page.goto('/#/threads/' + ids.small);
   await expect(page.getByTestId('runtime-thread-' + ids.small)).toBeVisible({ timeout: 60_000 });
-  // The dev server compiles a module on its first import: warm the conversation.
-  await page.evaluate(() => import(/* @vite-ignore */ '/src/modules/threads/runtime/RuntimeThread.svelte'));
+  // Warm the actual component in both development and production builds.
+  await expect(page.getByTestId('runtime-thread-' + ids.small).getByTestId('runtime-composer')).toBeVisible();
   if (hash) await page.evaluate((h) => (location.hash = h), hash);
 }
 
@@ -302,15 +302,15 @@ test('b. a 500-thread sidebar over 20 projects: first render, Search, switching'
   }));
   const snapshot = { kind: 'snapshot', snapshot_sequence: 1, snapshot: { provider_session: { status: 'ready', cwd: '/tmp', model: null, updated_at: new Date().toISOString(), last_error: null }, provider_thread: null, turns: [], turn_items: [], runtime_requests: [], plans: [] } };
   await page.route('**/api/v1/workspaces/*/runtime-sessions', (r) => (r.request().method() === 'GET' ? r.fulfill({ json: rows }) : r.fallback()));
-  await page.route('**/api/v1/runtime-sessions?*', (r) => r.fulfill({ json: rows }));
+  await page.route(/\/api\/v1\/runtime-sessions(?:\?.*)?$/, (r) => r.request().method() === 'GET' ? r.fulfill({ json: rows }) : r.fallback());
   await page.route('**/api/v1/runtime-sessions/mock-*/events**', (r) => r.fulfill({ json: snapshot }));
   await page.route(/\/api\/v1\/runtime-sessions\/mock-\d+$/, (r) => r.fulfill({ json: rows.find((x) => r.request().url().endsWith('/' + x.id)) }));
   await page.addInitScript((id) => {
     localStorage.setItem('otto_workspace', id as string);
     localStorage.setItem('otto_firstrun_dismissed', '1');
   }, wsId);
-  await page.goto('/#/threads/' + ids.small);
-  await page.evaluate(() => import(/* @vite-ignore */ '/src/modules/threads/ThreadSidebar.svelte'));
+  await page.goto('/#/threads/mock-3');
+  await expect(page.getByTestId('threads-sidebar').getByText('Mock thread 3 ', { exact: false }).first()).toBeVisible({ timeout: 60_000 });
   await page.goto('about:blank');
   let rowReads = 0;
   page.on('request', (rq) => {
@@ -340,16 +340,15 @@ test('b. a 500-thread sidebar over 20 projects: first render, Search, switching'
   const sw: number[] = [];
   for (let i = 1; i <= 10; i++) {
     const id = 'mock-' + i * 7;
+    // An offscreen row has a focusable placeholder until it scrolls into
+    // the window. Resolve the real button after it mounts and time all ten.
+    await side.locator(`[data-thread-row-id="${id}"]`).scrollIntoViewIfNeeded();
     const row = side.getByTestId('thread-row-' + id);
-    if (!(await row.count())) continue;
+    await expect(row).toBeVisible();
     const s0 = Date.now();
-    try {
-      await row.locator('.tr-main').first().click();
-      await expect(page.getByTestId('runtime-thread-' + id)).toBeVisible();
-      sw.push(Date.now() - s0);
-    } catch {
-      /* not reachable on this build */
-    }
+    await row.locator('.tr-main').first().click();
+    await expect(page.getByTestId('runtime-thread-' + id)).toBeVisible();
+    sw.push(Date.now() - s0);
   }
   record('sidebar500', { firstRenderMs: firstRender, sidebarNodes: sideNodes, eventReads, searchKey: searchKeys, switchMs: dist(sw) });
 });

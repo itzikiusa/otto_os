@@ -239,11 +239,12 @@
   import type { TermFrame } from './termProtocol';
   import { terminalTheme } from '../termtheme';
   import { ui } from '../stores/ui.svelte';
+  import { canAutoFocus } from '../dialogFocus';
   import { viewport } from '../stores/viewport.svelte';
   import { ws } from '../stores/workspace.svelte';
   import { openExternal } from '../external';
   import { terminalLinksForRow, terminalLinkAt, oscTerminalLink, type TerminalLink } from './terminalLinks';
-  import { activatePathLink, getCachedPathLink, hoverPathLink, resolvePathLinksBatch, showPathLinkMenu, type PathLinkTarget } from '../pathLinks/open';
+  import { activatePathLink, getCachedPathLink, hoverPathLink, showPathLinkMenu, type PathLinkTarget } from '../pathLinks/open';
   import { confirmer } from '../confirm.svelte';
   import { keyContext, registerFindOwner } from '../keys';
   import { parkFind, takeFind } from './termFindMemo';
@@ -1728,13 +1729,7 @@
   const rowLinkCache = new RowLinkCache<(TerminalLink & { startX: number; endX: number })[]>(256);
   let hoveredLink: VerifiedTerminalLink | null = null; // the right-click target (onLinkMenu)
   let hoverProbeTimer: ReturnType<typeof setTimeout> | null = null;
-  let provideLinkTimer: ReturnType<typeof setTimeout> | null = null;
-  let provideLinkSeq = 0;
   const cancelHoverProbe = () => { if (hoverProbeTimer !== null) { clearTimeout(hoverProbeTimer); hoverProbeTimer = null; } };
-  const cancelProvideLink = () => {
-    provideLinkSeq++;
-    if (provideLinkTimer !== null) { clearTimeout(provideLinkTimer); provideLinkTimer = null; }
-  };
   function cachedLinksForRow(buffer: Terminal['buffer']['active'], row: number, allowFiles: boolean) {
     const idx = row - 1, line = buffer.getLine(idx);
     if (!line) return [];
@@ -1817,41 +1812,21 @@
       },
       leave: () => { cancelHoverProbe(); hoveredLink = null; term?.element?.removeAttribute('title'); },
     });
-    const runProvide = (row: number, callback: Parameters<LinkProvider['provideLinks']>[1], seq: number) => {
-      const buffer = seq === provideLinkSeq ? term?.buffer.active : undefined;
-      if (!buffer) return callback(undefined);
-      const context = localFileContext(), hits = cachedLinksForRow(buffer, row, context.allowed);
-      if (hits.length === 0) return callback(undefined);
-      const fileHits = hits.filter((h) => h.kind === 'file' && h.path);
-      if (fileHits.length === 0) return callback(hits.map((h) => toXtermLink(h, context.target)));
-      const uncached: string[] = [], cachedMap = new Map<string, { exists: boolean; path?: string; is_dir: boolean }>();
-      for (const h of fileHits) { const c = getCachedPathLink(h.path!, context.target); if (c) cachedMap.set(h.path!, c); else uncached.push(h.path!); }
-      const buildVerified = (lookup: Map<string, { exists: boolean; path?: string; is_dir: boolean }>) => {
-        const out = hits.flatMap((h) => {
-          if (h.kind === 'url') return [toXtermLink(h, context.target)];
-          const res = h.path ? lookup.get(h.path) : undefined;
-          return res?.exists && res.path ? [toXtermLink({ ...h, resolvedPath: res.path, isDir: res.is_dir }, context.target)] : [];
-        });
-        callback(out.length > 0 ? out : undefined);
-      };
-      if (uncached.length === 0) return buildVerified(cachedMap);
-      let waits = 0;
-      const resolveUncached = () => {
-        provideLinkTimer = null;
-        if (seq !== provideLinkSeq) return callback(undefined);
-        if (writes.backlog > 0 && ++waits < 40) { provideLinkTimer = setTimeout(resolveUncached, 50); return; }
-        void resolvePathLinksBatch(uncached, context.target).then((fetched) => {
-          if (seq !== provideLinkSeq) return callback(undefined);
-          for (const [k, v] of fetched) cachedMap.set(k, v);
-          buildVerified(cachedMap);
-        });
-      };
-      provideLinkTimer = setTimeout(resolveUncached, writes.backlog > 0 ? 50 : 25);
-    };
     return {
       provideLinks(row, callback) {
-        cancelProvideLink();
-        runProvide(row, callback, provideLinkSeq);
+        const buffer = term?.buffer.active;
+        if (!buffer) return callback(undefined);
+        const context = localFileContext();
+        const hits = cachedLinksForRow(buffer, row, context.allowed);
+        // A negative first-pass lookup says nothing about other repository
+        // roots. Register recognized paths immediately. Only the hovered or
+        // clicked path needs a lookup, and the resolver verifies it before use.
+        callback(hits.length ? hits.map((hit) => {
+          const known = hit.path && getCachedPathLink(hit.path, context.target);
+          return toXtermLink(known && known.exists && known.path
+            ? { ...hit, resolvedPath: known.path, isDir: known.is_dir }
+            : hit, context.target);
+        }) : undefined);
       },
     };
   }
@@ -2119,7 +2094,7 @@
       keyContext.openFind = openFind;
     }
     termBindings = () => {
-      cancelHoverProbe(); cancelProvideLink(); linkProvider.dispose(); t.attachCustomKeyEventHandler(() => true);
+      cancelHoverProbe(); linkProvider.dispose(); t.attachCustomKeyEventHandler(() => true);
       for (const sub of subs) sub.dispose();
       textarea?.removeEventListener('compositionstart', onCompStart); textarea?.removeEventListener('compositionend', onCompEnd);
       textarea?.removeEventListener('focus', onTermFocus); textarea?.removeEventListener('blur', onTermBlur);
@@ -2375,7 +2350,9 @@
       term?.selectAll();
       return true;
     });
-    if (untrack(() => autoFocus && !readOnly) && !viewport.isPhone) { gpuClient.lastFocus = performance.now(); term?.focus(); }
+    if (autoFocus && !readOnly && !viewport.isPhone && canAutoFocus(container)) {
+      gpuClient.lastFocus = performance.now(); term?.focus();
+    }
     // Renderer selection: WebGL2 on desktop (up to MAX_WEBGL_TERMINALS), DOM on phone/RTL/screen-reader.
     webglRetries = 0;
     webglWanted = !rtl && !wantDom;

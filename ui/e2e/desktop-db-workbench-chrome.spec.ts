@@ -34,7 +34,7 @@ test('closing the only tab, or a link to a connection that is gone, lands on the
 
 test('the Database pane beside Agents keeps the window on Agents when its last tab closes', async ({ page }) => {
   await openWorkbench(page);
-  await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
+  await page.locator('.conn-tab.active .conn-tab-more').click();
   await page.getByRole('menuitem', { name: /^Open beside agents/ }).click();
   await expect(page).toHaveURL(/#\/agents/);
   const pane = page.locator('.db-root');
@@ -94,4 +94,19 @@ test('opening from the list adds only what the workbench needs: no second cluste
   expect(count('/saved-queries')).toBe(0);
   await page.getByRole('tablist', { name: 'Sidebar view' }).getByRole('tab', { name: 'Saved', exact: true }).click();
   await expect.poll(() => count('/saved-queries')).toBe(1);
+});
+
+test('switching away from Query retires that editor’s toolbar commands', async ({ page }) => {
+  await openWorkbench(page);
+  const views = page.getByRole('tablist', { name: 'Workbench view' });
+  const hasEditor = () => page.evaluate(async () => {
+    const path = '/src/modules/database/workbenchBar.svelte.ts';
+    const { editorBar } = await import(/* @vite-ignore */ path);
+    return editorBar.cur !== null;
+  });
+  await expect.poll(hasEditor).toBe(true);
+  await views.getByRole('tab', { name: 'Structure' }).click();
+  await expect.poll(hasEditor).toBe(false);
+  await views.getByRole('tab', { name: 'Query' }).click();
+  await expect.poll(hasEditor).toBe(true);
 });

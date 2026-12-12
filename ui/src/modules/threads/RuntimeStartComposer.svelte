@@ -1,12 +1,5 @@
 <script lang="ts">
-  // The ONE start composer: Threads' new-thread stage and every embed's
-  // draft state (a pull request's agent, a connection's diagnosis) render
-  // it, so a person picks the agent the same way everywhere — attach on the
-  // start, one agent chip (harness · model · effort, ModelPickerPopover), the
-  // access chip where the host names a mode, a round send on the end, `@`
-  // file/folder & agent completion, the `/` popup and (Threads) the Council
-  // picker. The host does the starting (`onlaunch`); pure rules live in
-  // startComposer.ts.
+  // Shared start composer for new threads, embedded conversations and Council.
   import { untrack, type Snippet } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import type { RuntimeAccessMode } from '../../lib/api/types';
@@ -20,6 +13,7 @@
     formatEffortShort,
     formatModelLabel,
     nextInteractionModeToggle,
+    normalizeEffort,
     supportsEffortSelection,
     supportsInteractionMode,
     type EffortLevel,
@@ -34,8 +28,9 @@
   import { addComposerContext, assembleComposerMessage, fileMentionContext, type ComposerContext } from './runtime/composerContext';
   import { fileDrop } from './runtime/composerDrop';
   import CouncilStagePicker from './runtime/CouncilStagePicker.svelte';
-  import { council, councilAgentLabel } from './runtime/councilStore.svelte';
+  import { council, councilAgentLabel } from './runtime/councilStage.svelte';
   import { handleSlashMenuKey } from './runtime/runtimeComposer';
+  import { modelCommand } from './runtime/modelCommand';
   import RuntimeAccessChip from './runtime/RuntimeAccessChip.svelte';
   import { threadAccessDefault } from './threadAccessDefault.svelte';
   import RuntimeContextChips from './runtime/RuntimeContextChips.svelte';
@@ -45,9 +40,9 @@
   import StageAttach from './runtime/StageAttach.svelte';
   import { StageAttachments } from './runtime/stageAttachments.svelte';
   import { capsOf } from './runtime/attachmentSupport';
-  import { readStartPick, startPickStore, writeStartPick } from '../../lib/startPick';
+  import { readStartAccount, readStartPick, startPickStore, writeStartPick } from '../../lib/startPick';
   import StartAccountChip from './StartAccountChip.svelte';
-  import { initialProvider, isFlowCommand, stageSlashItems, startHarnesses, type StartLaunch, type StartMeta } from './startComposer';
+  import { autoGrow, initialProvider, isFlowCommand, stageSlashItems, startHarnesses, type StartLaunch, type StartMeta } from './startComposer';
   import { MentionMenuView, StageSlashView } from './threadLazy.svelte';
   import { buildModeMenu } from './threadPickerMenus';
   import { harnessLabel } from './threadsHelpers';
@@ -128,7 +123,8 @@
   let composerEl = $state<HTMLTextAreaElement | null>(null);
   let agentEl = $state<HTMLButtonElement | null>(null);
   let mentionEl = $state<{ onKey: (e: KeyboardEvent) => boolean } | null>(null);
-  let emojiEl = $state<{ onKey: (e: KeyboardEvent) => boolean } | null>(null);
+  let emojiEl = $state<{ onKey: (e: KeyboardEvent) => boolean; openPicker: () => Promise<void> } | null>(null);
+  let emojiAria = $state<{ listId: string | null; activeId: string | null }>({ listId: null, activeId: null });
 
   const runtime = $derived(isRuntimeProvider(provider, auth.meta));
   // A runtime thread's attachments, plan mode and effort levels come from what
@@ -178,7 +174,7 @@
   $effect(() => {
     if (!provider || (harnesses.length > 0 && !harnesses.includes(provider))) {
       const def = defaultProvider ?? defaultAgentProvider();
-      provider = initialProvider(harnesses, def, ready) || (runtimeOnly ? '' : def);
+      selectProvider(initialProvider(harnesses, def, ready) || (runtimeOnly ? '' : def));
     }
   });
 
@@ -192,9 +188,9 @@
     restoredScope = scope;
     const pick = readStartPick(startPickStore(), scope, offered, ready);
     if (pick) {
-      provider = pick.provider;
+      selectProvider(pick.provider);
       selectedModel = pick.model;
-      selectedEffort = pick.effort as EffortLevel | null;
+      selectedEffort = normalizeEffort(pick.effort);
     }
   });
   $effect(() => {
@@ -206,22 +202,18 @@
   function selectProvider(next: string): void {
     if (provider === next) return;
     provider = next;
-    selectedModel = null;
-    selectedEffort = null;
+    accountId = readStartAccount(startPickStore(), next);
+    resetModel();
   }
-
-  const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
-  function autoGrow(el: HTMLTextAreaElement): void {
-    if (SUPPORTS_FIELD_SIZING) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(240, Math.max(compact ? 40 : 56, el.scrollHeight))}px`;
+  function resetModel(): void {
+    selectedModel = selectedEffort = null;
   }
 
   /** Focus the box (the caret at the end when asked). */
   export function focus(caretToEnd = false): void {
     queueMicrotask(() => {
       if (!composerEl) return;
-      autoGrow(composerEl);
+      autoGrow(composerEl, compact);
       composerEl.focus();
       if (caretToEnd) composerEl.setSelectionRange(prompt.length, prompt.length);
     });
@@ -242,7 +234,7 @@
   function openModelMenu(): void {
     if (agentEl) pickerOpen = true;
   }
-  $effect(() => (pickerOpen && allowCouncil ? untrack(() => council.watchModifiers({ provider, model: selectedModel, effort: selectedEffort })) : undefined));
+  $effect(() => (pickerOpen && allowCouncil ? untrack(() => council.watchModifiers({ provider, accountId, model: selectedModel, effort: selectedEffort })) : undefined));
 
   function openModeMenu(anchor?: HTMLElement): void {
     const target = anchor ?? agentEl;
@@ -290,7 +282,7 @@
     }
     ownError = '';
     busy = true;
-    const submittedDraftKey = draftKey;
+    const submittedDraftKey = draftKey, submittedText = prompt;
     try {
       const ok = await onlaunch({
         provider,
@@ -309,9 +301,9 @@
         raw: o.raw,
       });
       if (ok && !o.raw) {
-        saveTransientComposerDraft(submittedDraftKey, '');
+        saveTransientComposerDraft(submittedDraftKey, '', submittedText);
         stageExtrasByKey.delete(submittedDraftKey);
-        if (draftKey === submittedDraftKey) {
+        if (hydratedKey === submittedDraftKey && prompt === submittedText) {
           prompt = '';
           stageContext = [];
           files.picked = [];
@@ -339,13 +331,16 @@
         queueMicrotask(() => openModeMenu());
         return;
       case 'set-model':
+      case 'set-effort': {
+        const id = accountId, p = provider, model = selectedModel;
+        const pick = await modelCommand(slash, p, id, model, selectedEffort, takesEffort ? (runtime ? stageCaps.efforts : undefined) : []);
+        if (id !== accountId || p !== provider || model !== selectedModel || rawPrompt !== prompt.trim()) return;
         prompt = '';
-        selectedModel = slash.model;
+        if (!pick) return openModelMenu();
+        selectedModel = pick.model;
+        selectedEffort = pick.effort;
         return;
-      case 'set-effort':
-        prompt = '';
-        selectedEffort = slash.effort;
-        return;
+      }
       case 'set-mode':
         interactionMode = slash.mode;
         if (slash.prompt) await launch(true, slash.prompt);
@@ -398,23 +393,23 @@
   function handleMentionFile(picked: PickedFileMention): void {
     prompt = picked.nextText;
     stageContext = addComposerContext(stageContext, fileMentionContext({ path: picked.path, label: picked.display, isDir: picked.isDir }));
-    queueMicrotask(() => composerEl && autoGrow(composerEl));
+    queueMicrotask(() => composerEl && autoGrow(composerEl, compact));
   }
 
   function handleMentionAgent(picked: PickedAgentMention): void {
     prompt = picked.nextText;
     const o = picked.option;
     if (councilOn) {
-      council.pick({ provider: o.provider, model: o.model ?? null, effort: null });
+      council.pick({ provider: o.provider, accountId: readStartAccount(startPickStore(), o.provider), model: o.model ?? null, effort: null });
     } else if (harnesses.includes(o.provider)) {
-      provider = o.provider;
+      selectProvider(o.provider);
+      if (selectedModel !== (o.model || null)) selectedEffort = null;
       selectedModel = o.model || null;
-      if (!supportsEffortSelection(o.provider, auth.meta)) selectedEffort = null;
     }
   }
 
   function onComposerKeydown(e: KeyboardEvent): void {
-    if (e.isComposing || mentionEl?.onKey(e) || emojiEl?.onKey(e)) return;
+    if (e.isComposing || e.keyCode === 229 || mentionEl?.onKey(e) || emojiEl?.onKey(e)) return;
     if (e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === 'P' || e.key === 'p' || e.code === 'KeyP') && !cmdOpen && (modeSupported || planSupported)) {
       e.preventDefault();
       interactionMode = modeSupported ? nextInteractionModeToggle(interactionMode) : interactionMode === 'plan' ? 'full' : 'plan';
@@ -442,10 +437,10 @@
   }
   function openAttach(e: MouseEvent): void {
     const can = files.can;
-    if (!can.images) return insertMention();
     ctxMenu.showAt(e.currentTarget as HTMLElement, [
       { label: 'File or folder', icon: 'file', hint: '@', action: insertMention },
-      { label: can.files ? 'Image or PDF…' : 'Image…', icon: 'image', action: () => picker?.open() },
+      ...(can.images ? [{ label: can.files ? 'Image or PDF…' : 'Image…', icon: 'image', action: () => picker?.open() }] : []),
+      { label: 'Insert emoji…', icon: 'smile', hint: ':', action: () => void emojiEl?.openPicker() },
     ]);
   }
 
@@ -490,7 +485,7 @@
       onaria={(s) => (mentionAria = s)}
     />
   {/if}
-  {#if EmojiAssistView.component}<EmojiAssistView.component bind:this={emojiEl} textareaEl={composerEl} />{/if}
+  {#if EmojiAssistView.component}<EmojiAssistView.component bind:this={emojiEl} textareaEl={composerEl} onaria={(s) => (emojiAria = s)} />{/if}
   <RuntimeContextChips
     context={stageContext}
     onremove={(id) => (stageContext = stageContext.filter((c) => c.id !== id))}
@@ -511,15 +506,15 @@
       : (placeholder ?? 'Ask anything. @ files or agents, / commands')}
     aria-label={inputLabel}
     aria-autocomplete="list"
-    aria-controls={mentionAria.listId ?? (cmdOpen ? `${slashPopId}-list` : undefined)}
-    aria-activedescendant={mentionAria.activeId ?? (cmdOpen && slashSuggestions[cmdIdx] ? `${slashPopId}-opt-${cmdIdx}` : undefined)}
+    aria-controls={mentionAria.listId ?? emojiAria.listId ?? (cmdOpen ? `${slashPopId}-list` : undefined)}
+    aria-activedescendant={mentionAria.activeId ?? emojiAria.activeId ?? (cmdOpen && slashSuggestions[cmdIdx] ? `${slashPopId}-opt-${cmdIdx}` : undefined)}
     data-testid="new-thread-input"
     disabled={busy}
     onfocus={() => { MentionMenuView.prefetch(); StageSlashView.prefetch(); }}
     oninput={(e) => {
       if (e.currentTarget.value.includes('@')) MentionMenuView.prefetch();
       if (e.currentTarget.value.startsWith('/')) StageSlashView.prefetch();
-      autoGrow(e.currentTarget);
+      autoGrow(e.currentTarget, compact);
     }}
     onkeydown={onComposerKeydown}
     onpaste={(e) => files.paste(e)}
@@ -531,7 +526,7 @@
   {/if}
 
   {#if allowCouncil}
-    <CouncilStagePicker part="seats" {provider} model={selectedModel} effort={selectedEffort} onadd={openModelMenu} />
+    <CouncilStagePicker {accountId} disabled={busy} part="seats" {provider} model={selectedModel} effort={selectedEffort} onadd={openModelMenu} />
   {/if}
   <div class="nt-foot">
     <!-- One attach control: a file or folder goes in as an @ mention (the
@@ -539,9 +534,9 @@
     <button
       type="button"
       class="icon-btn"
-      aria-haspopup={files.can.images ? 'menu' : undefined}
+      aria-haspopup="menu"
       aria-label="Attach"
-      title={files.can.images ? 'Attach a file (@), an image or a PDF' : 'Attach a file (@)'}
+      title="Attach a file or insert emoji"
       data-testid="new-thread-attach"
       disabled={busy}
       onclick={openAttach}
@@ -560,7 +555,7 @@
     {/if}
     <span class="nt-spacer"></span>
     {#if allowCouncil && !flowActive}
-      <CouncilStagePicker part="toggle" {provider} model={selectedModel} effort={selectedEffort} disabled={busy} />
+      <CouncilStagePicker {accountId} part="toggle" {provider} model={selectedModel} effort={selectedEffort} disabled={busy} />
     {/if}
     <button
       bind:this={agentEl}
@@ -583,7 +578,7 @@
       {/if}
       <span class="ellipsis">{agentLabel}</span>
     </button>
-    <StartAccountChip {provider} hidden={councilOn || flowActive} disabled={busy} bind:value={accountId} />
+    <StartAccountChip {provider} hidden={flowActive} disabled={busy} bind:value={accountId} onchange={resetModel} />
     {#if accessShown}
       <span class="nt-access">
         <RuntimeAccessChip mode={accessMode!} agent={harnessLabel(provider)} cwd={cwd || pickerStart} disabled={busy} onpick={(m) => onaccess?.(m)} />
@@ -617,11 +612,12 @@
     anchor={agentEl}
     providers={harnesses}
     {provider}
+    {accountId}
     model={selectedModel}
     effort={selectedEffort}
     mode={interactionMode}
     onprovider={selectProvider}
-    onmodel={(m) => { if (allowCouncil) council.pick({ provider, model: m, effort: selectedEffort }); selectedModel = m; }}
+    onmodel={(m) => { if (allowCouncil) council.pick({ provider, accountId, model: m, effort: selectedEffort }); selectedModel = m; }}
     oneffort={takesEffort ? (e) => (selectedEffort = e) : undefined}
     effortLevels={runtime ? (stageCaps.efforts ?? []) : undefined}
     onmode={modeSupported ? (m) => (interactionMode = m) : undefined}

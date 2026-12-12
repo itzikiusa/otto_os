@@ -449,10 +449,17 @@ pub(crate) fn parse_grok_usage(u: Option<&Value>) -> Option<TurnTokenUsage> {
         return None;
     }
     Some(TurnTokenUsage {
+        unreported: TurnTokenUsage::missing_counts(
+            u.get("inputTokens").and_then(Value::as_u64),
+            u.get("outputTokens").and_then(Value::as_u64),
+        ),
         input_tokens: input,
         output_tokens: output,
-        cached_input_tokens: (cached > 0).then_some(cached),
-        reasoning_tokens: (reasoning > 0).then_some(reasoning),
+        cached_input_tokens: u.get("cachedReadTokens").and_then(Value::as_u64),
+        reasoning_tokens: u
+            .get("reasoningTokens")
+            .and_then(Value::as_u64)
+            .max(u.get("thoughtTokens").and_then(Value::as_u64)),
         cost_usd: None,
     })
 }

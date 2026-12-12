@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
+  import GoalSummary from '../../../lib/components/GoalSummary.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { plural } from '../../../lib/plural';
   import { viewport } from '../../../lib/stores/viewport.svelte';
@@ -24,6 +25,10 @@
   const snap = $derived(found?.run.root_session_id === sessionId ? found : null);
   const run = $derived(snap?.run ?? null);
   const counts = $derived(snap ? flowCounts(snap) : null);
+  // One worker can execute several tasks. A pending assignment has no thread yet.
+  const workers = $derived(new Set(snap?.agents.flatMap((agent) =>
+    agent.session_id && agent.session_id !== sessionId ? [agent.session_id] : [],
+  )).size);
   const checks = $derived(snap ? checkCounts(snap.checks ?? []) : null);
   const stages = $derived(snap ? stagesShown(snap.steps) : null);
   /** Checks that need a decision and open questions: one alert, landing on the checklist first. */
@@ -76,6 +81,9 @@
 {#if run && snap && counts}
   {@const activeRun = run}
   <section class="tfb" aria-label="Flow: {run.preset_name}" data-testid="thread-flow-banner">
+    <GoalSummary name="Flow goal" objective={run.goal?.trim() || run.prompt || run.title}
+      progress={current?.title} waiting={waiting ? 'Needs you' : null}
+      action={workers ? plural(workers, 'worker') : undefined} onaction={() => openMonitor('agents')} />
     <div class="tfb-row">
       <button type="button" class="icon-btn" aria-expanded={!collapsed} aria-label={collapsed ? 'Expand flow' : 'Collapse flow'} title={collapsed ? 'Expand flow' : 'Collapse flow'} onclick={() => (collapsed = !collapsed)}>
         <Icon name={collapsed ? 'chevronRight' : 'chevronDown'} size={12} />
@@ -235,8 +243,7 @@
     .tfb-row {
       gap: 2px;
     }
-    .tfb-action-label,
-    .tfb-alert {
+    .tfb-action-label {
       display: none;
     }
     .tfb-action-icon {

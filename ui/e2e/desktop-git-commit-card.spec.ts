@@ -4,7 +4,7 @@ import { expectFullyInViewport, openPage } from './helpers';
 import { expectWipFirst, remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
 
 // WIP first (G1): a dirty repository opens on History with its WIP row
-// selected and the commit card on top — every file included, the message
+// selected and the commit card below the files — every file included, the message
 // drafted — and ONE primary that moves Commit and push → Create pull request
 // → Open pull request (the pushed HEAD commit's next step). Open → read → one click.
 
@@ -30,7 +30,9 @@ test('dirty repo: History on the WIP row → Commit and push → Create pull req
   await expectWipFirst(page);
   const card = page.getByTestId('commit-card');
   await expectFullyInViewport(page, card, 'commit card');
-  // The file count is said by the WIP row and the card's caption only.
+  const files = (await page.locator('.wip-panel .wp-scroll').boundingBox())!;
+  expect.soft((await card.boundingBox())!.y).toBeGreaterThanOrEqual(files.y + files.height - 1);
+  // The file count belongs to the WIP row and Changes header.
   await expect(page.getByTestId('git-state')).not.toContainText('files changed');
   await expect(page.locator('.wip-panel .wp-count')).toHaveCount(0);
   // Repository tabs carry words, never a bare status dot.
@@ -57,6 +59,7 @@ test('dirty repo: History on the WIP row → Commit and push → Create pull req
 
   // History selects the new commit, and offers the next step: the pull request.
   await expect(page.locator('.detail-subject')).toHaveText('feat: ship the commit card', { timeout: 15_000 });
+  expect(await page.evaluate((id) => localStorage.getItem(`otto_commit_composer:${id}`), repo.id)).toBeNull();
   const next = page.getByTestId('commit-card-primary');
   await expect(next).toHaveAttribute('data-kind', 'create-pr', { timeout: 15_000 });
   await expect(next).toHaveText(/Create pull request/);
@@ -140,4 +143,92 @@ test('narrow pane: the diff toolbar fits in the Detail sheet and the branches st
   await expect(sheet).toHaveCount(0);
   await expect(page.locator('.refs-panel')).toBeVisible();
   await expect(page.locator('.refs-panel')).toContainText(r.branch.split('/').pop()!);
+  await page.locator('.git-header .ph-more').click();
+  await page.getByRole('menuitem', { name: 'Open changes', exact: true }).click();
+  await expect(sheet).toBeVisible();
+});
+
+test('commit refusal keeps the draft, a later push refusal clears the locally committed message', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
+  const repo = await seedCardRepo('e2e-card-refusals');
+  await stubForge(page);
+  await page.route('**/api/v1/repos/*/commit', (r) => r.fulfill({
+    status: 400, json: { code: 'bad_request', message: 'fixture hook rejected this subject' },
+  }), { times: 1 });
+  await page.route('**/api/v1/repos/*/push', (r) => r.fulfill({
+    status: 502, json: { code: 'upstream', message: 'offline in tests' },
+  }));
+  await openPage(page, 'git/' + repo.id);
+  await expectWipFirst(page);
+  const draft = () => page.evaluate((id) => localStorage.getItem(`otto_commit_composer:${id}`), repo.id);
+  const commit = page.getByTestId('commit-card').locator('.wc-commit');
+  await commit.click();
+  await expect(page.getByTestId('commit-failure')).toContainText('fixture hook rejected this subject');
+  expect(await draft()).toContain('ship the commit card');
+  await page.reload();
+  const subject = page.locator('.wip-panel .subject-input');
+  await expect(subject).toHaveValue('feat: ship the commit card');
+  await subject.fill('feat: revise the message');
+  const push = page.waitForResponse('**/api/v1/repos/*/push');
+  await commit.click();
+  expect((await push).status()).toBe(502);
+  expect(await draft()).toBeNull();
+  await expect(page.locator('.detail-subject')).toHaveText('feat: revise the message');
+  expect(remoteSubject(repo)).toBe('init');
+});
+
+test('header and composer share a push preview, and push verifies the new HEAD after committing', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
+  const repo = await seedCardRepo('e2e-card-preview');
+  const heads: string[] = [];
+  await stubForge(page);
+  await page.route('**/api/v1/repos/*/push-target', async (route) => {
+    const response = await route.fetch();
+    heads.push((await response.json()).source_sha);
+    await route.fulfill({ response });
+  });
+  await openPage(page, 'git/' + repo.id);
+  await expectWipFirst(page);
+  await expect.poll(() => heads.length).toBeGreaterThan(0);
+  expect(heads).toHaveLength(1);
+  await page.locator('.wc-commit').click();
+  await expect.poll(() => remoteSubject(repo)).toBe('feat: ship the commit card');
+  const head = execFileSync('git', ['-C', repo.dir, 'rev-parse', 'HEAD']).toString().trim();
+  expect(heads.slice(1)).toContain(head);
+});
+
+test('the optimistic file count cannot commit or draft against the previous index', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
+  const repo = await seedCardRepo('e2e-card-staging');
+  await stubForge(page);
+  await openPage(page, 'git/' + repo.id);
+  await expectWipFirst(page);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/v1/repos/*/stage', async (route) => {
+    await gate;
+    await route.continue();
+  });
+  const card = page.getByTestId('commit-card');
+  try {
+    await page.getByRole('checkbox', { name: /notes\.txt$/ }).click();
+    await expect(card.getByTestId('commit-card-included')).toHaveText('1 of 2 included');
+    expect(await card.locator('.wc-commit').isDisabled()).toBe(true);
+    await expect(card.locator('.wc-commit-only')).toBeDisabled();
+    await expect(card.getByTestId('commit-card-draft')).toHaveAttribute('aria-disabled', 'true');
+  } finally {
+    release();
+  }
+  await expect(card.locator('.wc-commit')).toBeEnabled();
+  await expect(card.getByTestId('commit-card-draft')).not.toHaveAttribute('aria-disabled', 'true');
+  // Simulate a newer message saved from a second Otto window while Git is
+  // writing this partial commit. Clearing this panel must leave it intact.
+  const key = `otto_commit_composer:${repo.id}`;
+  await page.route('**/api/v1/repos/*/commit', async (route) => {
+    await page.evaluate((k) => localStorage.setItem(k, JSON.stringify({ subject: 'next change', body: '' })), key);
+    await route.continue();
+  });
+  await card.locator('.wc-commit-only').click();
+  await expect(page.locator('.detail-subject')).toHaveText('feat: ship the commit card');
+  expect(await page.evaluate((k) => localStorage.getItem(k), key)).toContain('next change');
 });

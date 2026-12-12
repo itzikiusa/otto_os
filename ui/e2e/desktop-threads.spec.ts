@@ -378,7 +378,7 @@ test('multi-session split canvas, pins, file viewer, and peer-to-peer message re
   await page.getByRole('menuitem', { name: /^Files/ }).click();
   const fileTabs = page.getByTestId('inspector-files-tab');
   await expect(fileTabs).toBeVisible();
-  await fileTabs.getByRole('button', { name: 'README.md' }).first().click();
+  await fileTabs.getByRole('treeitem', { name: 'README.md' }).first().click();
   await expect(fileTabs.getByRole('heading', { name: 'Threads Workspace' })).toBeVisible();
 
   // Connections joins the + menu only once the thread has touched a

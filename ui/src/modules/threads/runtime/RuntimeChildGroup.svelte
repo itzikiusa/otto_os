@@ -13,6 +13,7 @@
   import ProviderIcon, { hasProviderIcon } from '../../../lib/components/ProviderIcon.svelte';
   import { now } from '../../../lib/stores/now.svelte';
   import RuntimeChildCard from './RuntimeChildCard.svelte';
+  import { workerDisclosure } from './workerDisclosure.svelte';
   import RuntimeSubagentCard from './RuntimeSubagentCard.svelte';
   import { childState, elapsedMs, kidKey, nativeTone, removedState, subagentTally, type Kid } from './childThreads';
   import { runtimeThreads } from './runtimeThreads.svelte';
@@ -52,9 +53,9 @@
     }
     return max >= 0 ? formatDuration(max) : null;
   });
-  let opened = $state<boolean | null>(null);
   /** Open while one needs you, else folded until the person opens it. */
-  const open = $derived(opened ?? tally.tone === 'ask');
+  const disclosure = workerDisclosure(() => `group:${sessionId}:${kids.length ? kidKey(kids[0]) : ''}`, () => tally.tone === 'ask');
+  const open = $derived(disclosure.open);
   const settled = $derived(tally.tone === 'done' || tally.tone === 'failed');
 </script>
 
@@ -70,7 +71,7 @@
   {@render row(kids[0])}
 {:else if kids.length > 1}
   <section class="sg" class:settled={settled && !open} aria-label="{kids.length} subagents" data-testid="runtime-child-group">
-    <button type="button" class="sg-head" aria-expanded={open} data-testid="runtime-child-group-toggle" onclick={() => (opened = !open)}>
+    <button type="button" class="sg-head" aria-expanded={open} data-testid="runtime-child-group-toggle" onclick={() => (disclosure.open = !open)}>
       <span class="sg-icons" aria-hidden="true">
         {#each icons as p, i (i)}
           <span class="sg-icon">{#if p && hasProviderIcon(p)}<ProviderIcon provider={p} size={14} />{:else}<Icon name="assistant" size={14} />{/if}</span>

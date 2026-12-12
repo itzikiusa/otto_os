@@ -10,6 +10,7 @@ import type { ChildOf, RuntimeSession, TurnItem } from '../../../lib/api/types';
 import { threadCall } from './agentRows';
 import type { AgentTask, AgentTaskStatus } from './agentTasks';
 import type { RuntimeProjection } from './projection';
+import { backgroundTasks } from './backgroundTasks.ts';
 import { latestTurn, workLabel } from './timeline';
 import { perfCount } from '../../../lib/perfCount.ts';
 
@@ -97,23 +98,26 @@ const state = (tone: ChildTone): ChildState => ({ tone, label: LABEL[tone] });
 export function childState(s: RuntimeSession | null | undefined, p: RuntimeProjection | null | undefined): ChildState {
   if (!s) return state('starting');
   if (s.status === 'closed') return state('stopped');
+  // The session list can get ahead of a previously open child's replay.
+  // A cached running turn or resolved request must not override that row.
+  if (p && p.lastSequence < s.last_sequence) p = null;
   if (s.status === 'awaiting_permission' || p?.requests.some((r) => r.status === 'pending')) return state('needs-you');
   if (s.status === 'starting') return state('starting');
   const turn = p ? latestTurn(p) : null;
   if (s.status === 'working' || turn?.status === 'running' || turn?.status === 'pending') return state('working');
-  if ((s.background_tasks?.length ?? 0) > 0) return state('background');
+  if (backgroundTasks(p, s).length) return state('background');
   // No projection loaded: the row says how its last turn ended (newer daemons).
   const ended = turn?.status ?? s.last_turn_status ?? null;
   if (ended === 'failed') return state('failed');
   if (ended === 'interrupted' || ended === 'cancelled') return state('stopped');
-  if (ended === 'completed' || answerOf(p) !== '') return state('done');
+  if (ended === 'completed' || p?.items.some((i) => !i.parent_item_id && i.type === 'assistant_message' && i.text.trim())) return state('done');
   return state(s.status === 'dormant' ? 'stopped' : 'starting');
 }
 
 /** How a child's latest turn ended: its loaded projection's latest turn,
  *  else the row's `last_turn_status`; null while one runs or when unknown. */
 export function turnOutcome(s: RuntimeSession, p: RuntimeProjection | null | undefined): RuntimeSession['last_turn_status'] {
-  const t = p ? latestTurn(p) : null;
+  const t = p && p.lastSequence >= s.last_sequence ? latestTurn(p) : null;
   if (!t) return s.last_turn_status ?? null;
   if (t.status === 'failed') return 'failed';
   if (t.status === 'interrupted' || t.status === 'cancelled') return 'interrupted';
@@ -130,8 +134,6 @@ export function rowTone(t: ChildTone): 'live' | 'done' | 'failed' | 'off' | 'ask
   return 'off';
 }
 
-const top = (p: RuntimeProjection): TurnItem[] => p.items.filter((i) => !i.parent_item_id);
-
 /** The child's last answer: the assistant messages of its latest turn that
  *  has any (the whole projection when it has no turns yet). */
 export function answerOf(p: RuntimeProjection | null | undefined): string {
@@ -142,26 +144,28 @@ type AnswerItem = Extract<TurnItem, { type: 'assistant_message' }>;
 
 export function answerItemsOf(p: RuntimeProjection | null | undefined): AnswerItem[] {
   if (!p) return [];
-  const messages = top(p).filter((i): i is AnswerItem => i.type === 'assistant_message' && !!i.text.trim());
-  const turns = [...p.turns].sort((a, b) => b.ordinal - a.ordinal);
-  for (const t of turns) {
-    const answer = messages.filter((i) => i.turn_id === t.id);
-    if (answer.length) return answer;
+  const messages = p.items.filter((i): i is AnswerItem => !i.parent_item_id && i.type === 'assistant_message' && !!i.text.trim());
+  if (!messages.length) return [];
+  const answered = new Set(messages.map((m) => m.turn_id));
+  let latest: RuntimeProjection['turns'][number] | undefined;
+  for (const turn of p.turns) {
+    if ((!latest || turn.ordinal > latest.ordinal) && answered.has(turn.id)) latest = turn;
   }
+  if (latest) return messages.filter((i) => i.turn_id === latest.id);
   // No turn entities (an old thread's snapshot): the last answer said.
   return messages.slice(-1);
 }
 
 /** One line of `text` (its first non-empty one, without a leading heading mark). */
 export function firstLine(text: string): string {
-  const line = text.split('\n').map((l) => l.trim()).find((l) => l !== '') ?? '';
+  const line = text.trimStart().split('\n', 1)[0].trimEnd();
   return line.replace(/^#{1,6}\s+/, '');
 }
 
 /** What the child does right now: its newest top-level step's label. */
 export function activityOf(p: RuntimeProjection | null | undefined): string | null {
   if (!p) return null;
-  const last = top(p).findLast((i) => i.type !== 'user_message');
+  const last = p.items.findLast((i) => !i.parent_item_id && i.type !== 'user_message');
   if (!last) return null;
   if (last.type === 'assistant_message') return firstLine(last.text) || null;
   return workLabel(last);
@@ -310,7 +314,8 @@ export function memoTurnSubagents(): { get: (items: readonly TurnItem[]) => Retu
 
 /** A provider subagent's state in the same words as a thread's. */
 export function nativeTone(item: SubagentItem): ChildTone {
-  if (item.status === 'running' || item.status === 'pending' || item.status === 'waiting') return 'working';
+  if (item.status === 'waiting') return 'needs-you';
+  if (item.status === 'running' || item.status === 'pending') return 'working';
   if (item.status === 'completed') return 'done';
   return item.status === 'failed' ? 'failed' : 'stopped';
 }
@@ -341,7 +346,7 @@ export function subagentTally(tones: readonly ChildTone[]): { text: string; tone
 // the details card and the sidebar read (unit/threadsSubagents.test.ts).
 
 /** Limited: failed on the provider's usage limit — rolls up as Failed. */
-export type SubagentWord = 'Working' | 'Needs you' | 'Done' | 'Failed' | 'Limited' | 'Stopped';
+export type SubagentWord = 'Queued' | 'Working' | 'Needs you' | 'Done' | 'Failed' | 'Limited' | 'Stopped';
 
 export interface SubagentRow {
   id: string;
@@ -376,6 +381,7 @@ export interface SubagentThread {
 }
 
 const WORD: Record<AgentTaskStatus, SubagentWord> = {
+  queued: 'Queued',
   running: 'Working',
   'needs-you': 'Needs you',
   done: 'Done',
@@ -404,7 +410,7 @@ export function subagentWord(status: string): SubagentWord {
 }
 
 const isSubagent = (t: AgentTask): boolean => t.kind === 'agent' || t.childSessionId !== null;
-const live = (w: SubagentWord): boolean => w === 'Working' || w === 'Needs you';
+const live = (w: SubagentWord): boolean => w === 'Working' || w === 'Needs you' || w === 'Queued';
 
 export function subagentSection(
   tasks: { running: readonly AgentTask[]; finished: readonly AgentTask[] },

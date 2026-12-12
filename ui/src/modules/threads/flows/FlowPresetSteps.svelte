@@ -31,7 +31,9 @@
           <span class="ellipsis">{s.title}</span>
         </label>
         <label class="fps-opt" title="The conductor answers this step’s questions"><input type="checkbox" bind:checked={steps[i].delegate_to_ai} disabled={!s.enabled} />AI answers</label>
-        <label class="fps-opt" title="Run this step with several models and merge"><input type="checkbox" bind:checked={steps[i].multi_model} disabled={!s.enabled} />Multi-model</label>
+        {#if s.kind === 'plan' || s.kind === 'scan'}
+          <label class="fps-opt" title="Set the number of planners in launch options"><input type="checkbox" bind:checked={steps[i].multi_model} disabled={!s.enabled} />Multiple planners</label>
+        {/if}
         <label class="fps-opt" title="Time budget in minutes (0 = use the run’s step budget: {fallback})">
           <input class="input fps-min" type="number" min="0" max="10080" value={Math.round(s.budget_secs / 60)} disabled={!s.enabled} aria-label="{s.title} budget in minutes (0 = use the run default)" oninput={(e) => budget(e, i)} onblur={(e) => budget(e, i)} />min
           {#if s.budget_secs === 0}<span class="fps-hint">· {fallback}</span>{/if}

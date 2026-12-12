@@ -5,15 +5,13 @@
 //     folder the user can change (one pick per workspace, persisted);
 //   • which tabs exist here — shell tabs (including Workspace Info outside
 //     sessions) + page-contributed tabs, plus the user's open tabs strip;
-//   • per-tab width memory (persisted per device).
+//   • the shell keeps one saved panel width across all tabs (ui.svelte.ts).
 import type { Component } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import type { IconName } from '../components/Icon.svelte';
 import {
   contextFolder,
-  defaultTabWidth,
   parseFolderPicks,
-  parseTabWidths,
   prunePicks,
   shownRightTab,
   visibleRightTabs,
@@ -34,7 +32,6 @@ import { ui } from './ui.svelte';
 import { ws } from './workspace.svelte';
 
 export const LS_PICKS = 'otto_right_folder';
-export const LS_TAB_WIDTHS = 'otto_right_tab_widths';
 export const LS_OPEN_TABS = 'otto_right_open_tabs';
 
 export interface PageTab {
@@ -63,8 +60,6 @@ class RightPanelStore {
   pageTabs: PageTab[] = $state.raw([]);
   /** Folder picked per workspace for the panel outside sessions. */
   picks: Record<string, string> = $state(parseFolderPicks(lsGet(LS_PICKS)));
-  /** Per-tab remembered panel widths (px). */
-  tabWidths: Record<string, number> = $state(parseTabWidths(lsGet(LS_TAB_WIDTHS)));
   /** Tabs currently open in the inspector drawer header strip (persisted per device). */
   openTabIds: string[] = $state(parseOpenTabs(lsGet(LS_OPEN_TABS)));
 
@@ -123,32 +118,6 @@ class RightPanelStore {
   readonly shown = $derived(shownRightTab(ui.rightTabNow, this.tabs.map((t) => t.id)));
   /** Open tabs currently shown in the inspector's header tab bar. */
   readonly openTabs: RailTab[] = $derived(resolveOpenTabs(this.tabs, this.openTabIds, this.shown));
-
-  /** Preferred width for `tabId`: saved per-tab width, else the tab's ergonomic default. */
-  widthFor(tabId: string | null): number {
-    if (tabId && typeof this.tabWidths[tabId] === 'number') return this.tabWidths[tabId];
-    return defaultTabWidth(tabId);
-  }
-
-  /** Record `tabId`'s width (`persist=false` during live drag). */
-  setTabWidth(tabId: string | null, px: number, persist = true): void {
-    if (!tabId) return;
-    const w = Math.round(px);
-    if (this.tabWidths[tabId] !== w) {
-      this.tabWidths = { ...this.tabWidths, [tabId]: w };
-    }
-    if (persist) lsSet(LS_TAB_WIDTHS, JSON.stringify(this.tabWidths));
-  }
-
-  /** Reset `tabId` back to its ergonomic default width. */
-  resetTabWidth(tabId: string | null): number {
-    if (tabId && tabId in this.tabWidths) {
-      const { [tabId]: _drop, ...rest } = this.tabWidths;
-      this.tabWidths = rest;
-      lsSet(LS_TAB_WIDTHS, JSON.stringify(this.tabWidths));
-    }
-    return defaultTabWidth(tabId);
-  }
 
   ensureOpenTab(id: string | null): void {
     if (!id) return;

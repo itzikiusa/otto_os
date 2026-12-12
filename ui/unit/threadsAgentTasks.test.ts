@@ -3,11 +3,49 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { agentTasks, backgroundStripText, sharedAgentTasks, taskElapsed } from '../src/modules/threads/runtime/agentTasks.ts';
+import { backgroundTasks } from '../src/modules/threads/runtime/backgroundTasks.ts';
+
+test('an empty provider upsert supersedes stale background tasks, but replay must catch up first', () => {
+  const row = { last_sequence: 4, status: 'idle' as const, background_tasks: [bg('task', 'Check', '2026-11-13T10:00:00Z')] };
+  const session = { status: 'ready' as const, model: null, cwd: '/', updated_at: '', last_error: null };
+  assert.deepEqual(backgroundTasks({ lastSequence: 3, session }, row), row.background_tasks);
+  assert.deepEqual(backgroundTasks({ lastSequence: 4, session }, row), []);
+  assert.deepEqual(backgroundTasks({ lastSequence: 5, session }, row), []);
+  assert.deepEqual(backgroundTasks(null, { ...row, status: 'closed' }), []);
+});
+
+test('swarm board phases survive the roster, including non-killed terminal states', async () => {
+  const { withSwarm } = await import('../src/modules/threads/runtime/swarmTasks.ts');
+  const board = withSwarm({ running: [], finished: [] }, [
+    { name: 'done', phase: 'COMPLETED', killed: false, model: 'gemini' },
+    { name: 'error', phase: 'FAILED', killed: false },
+    { name: 'waiting', phase: 'WAITING_INPUT', killed: false },
+  ], []);
+  assert.deepEqual(board.running.map((r) => r.status), ['needs-you']);
+  assert.deepEqual(board.finished.map((r) => r.status), ['done', 'failed']);
+  assert.equal(board.finished[0].sublabel, 'gemini');
+});
 
 const base = { turn_id: 't1', title: null, completed_at: null, updated_at: '2026-11-13T10:00:30Z' };
 const card = (id: string, description: string, status: string, startedAt: string, extra: Record<string, unknown> = {}) =>
   ({ ...base, id, ordinal: 1, status, started_at: startedAt, type: 'subagent', tool_name: 'Agent', description, background: true, tool_uses: 0, ...extra }) as never;
 const bg = (id: string, label: string, started_at: string, item_id?: string) => ({ id, kind: 'agent', label, started_at, item_id });
+
+test('a Codex launch is foreground until a child id proves a worker exists', () => {
+  const started = '2026-11-13T10:00:00Z';
+  const launch = card('call', 'Check', 'running', started, { tool_name: 'spawn_agent' });
+  assert.equal(agentTasks([launch], []).running[0].background, false);
+  assert.equal(agentTasks([launch], []).running[0].status, 'queued');
+  assert.equal(agentTasks([launch], [bg('child', 'Check', started, 'call')]).running[0].background, true);
+});
+
+test('same-name background workers never borrow an old result or a different named card', () => {
+  const start = '2026-11-13T10:00:00Z';
+  const items = [card('old', 'Review', 'completed', start), card('new', 'Review', 'running', start)];
+  const tasks = agentTasks(items, [bg('anonymous', 'Review', start), bg('named', 'Review', start, 'new')]);
+  assert.deepEqual(tasks.running.map((t) => [t.id, t.itemId]), [['anonymous', null], ['named', 'new']]);
+  assert.deepEqual(tasks.finished.map((t) => t.id), ['old']);
+});
 
 test('two concurrent background agents both run, and the strip counts them', () => {
   const items = [card('t1:tool:a', 'alpha probe', 'running', '2026-11-13T10:00:00Z'), card('t1:tool:b', 'beta probe', 'running', '2026-11-13T10:00:01Z')];
@@ -259,4 +297,28 @@ test('a streamed chunk of the answer does not recompute the tasks; a new step do
   sharedAgentTasks('s-stream', [tool, msg('abcd'), card('t1:tool:b', 'beta', 'running', '2026-11-13T10:00:20Z')], [], {});
   assert.equal(counts.agentTasks, 2, 'a new item is computed');
   delete (globalThis as { __ottoPerfCounts?: Record<string, number> }).__ottoPerfCounts;
+});
+
+test('a worker resumed on its original provider id is not settled by an earlier notice', () => {
+  const restarted = '2026-11-13T10:02:00Z';
+  const t = agentTasks([
+    card('card', 'Review', 'running', restarted),
+    { ...base, type: 'system_notice', id: 'bg:kid', status: 'completed', message: 'Background agent finished: Review',
+      task_settlement: { kind: 'agent', label: 'Review', task_id: 'kid', status: 'completed' } } as never,
+  ], [bg('kid', 'Review', restarted, 'card')]);
+  assert.deepEqual(t.running.map((r) => r.id), ['kid']);
+  assert.equal(t.finished.length, 0, 'the same worker is not listed twice');
+});
+
+test('a live worker asking for permission is not reported as running', () => {
+  const t = agentTasks([card('card', 'Review', 'waiting', '2026-11-13T10:00:00Z')], []);
+  assert.equal(t.running[0].status, 'needs-you');
+});
+
+test('a new result with an unchanged first line refreshes the cached worker details', () => {
+  const tasks = (output: string) => sharedAgentTasks('same-first-line', [
+    card('card', 'Review', 'completed', '2026-11-13T10:00:00Z', { output }),
+  ], []);
+  tasks('Summary\nPartial');
+  assert.equal(tasks('Summary\nAll results').finished[0].output, 'Summary\nAll results');
 });

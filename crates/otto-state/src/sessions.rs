@@ -1,5 +1,8 @@
 //! Sessions repository.
 
+mod usage;
+pub use usage::UsageDisplayNames;
+
 use crate::DbPool;
 use chrono::Utc;
 use otto_core::domain::{Session, SessionKind, SessionStatus};

@@ -111,3 +111,10 @@ test('the slash list is built once per commands change and narrows as you type',
   // New commands (a new array): rebuilt.
   assert.equal(slashSuggestions('/cmd-1', otto, [...agent], 'Grok', undefined).length, a.length);
 });
+
+test('a runtime model control offers its own shortcuts once and only for supported effort', () => {
+  const commands = [cmd('model'), cmd('effort')];
+  assert.deepEqual(names(availableSlash(commands, undefined, true)), ['model']);
+  const withEffort = availableSlash(commands, undefined, true, true);
+  assert.deepEqual(names(slashSuggestions('/', withEffort, [{ name: 'model' }], 'Codex', undefined)), ['model', 'effort']);
+});

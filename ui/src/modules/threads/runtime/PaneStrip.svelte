@@ -20,6 +20,7 @@
   import { threads } from '../threadsStore.svelte';
   import { answerItems, askEverySeat, continueWithAnswer, copyAnswer, judgeChoices, keepSeat, seatNamer, stopSeats, synthesizeWith } from './councilStore.svelte';
   import { councilOf } from './council';
+  import { mcpAsks } from './mcpAsksStore.svelte';
   import { PANE_STATE_LABEL, stoppable, stripModel, synthGate, type StripChip } from './paneStrip';
   import { runtimeThreads } from './runtimeThreads.svelte';
   import { runtimeViews } from './runtimeView.svelte';
@@ -34,43 +35,39 @@
   let { paneIds, focusedId, phone = false }: Props = $props();
 
   const EMPTY_MODEL: ReturnType<typeof stripModel> = { council: null, chips: [], tokens: 0 };
-  const model = $derived.by(() => {
+  const rows = $derived.by(() => {
     // Single-pane desktop never renders the strip; skip all store scans & token totals.
-    if (!phone && paneIds.length < 2) return EMPTY_MODEL;
+    if (!phone && paneIds.length < 2) return null;
     // Only scan the full `runtimeThreads.byId` map when at least one pane is in a council.
-    let hasCouncil = false;
+    const groups = new Set<string>();
     const direct: import('../../../lib/api/types').RuntimeSession[] = [];
     for (let i = 0; i < paneIds.length; i++) {
       const r = runtimeThreads.get(paneIds[i]);
       if (r) {
         direct.push(r);
-        if (councilOf(r)) hasCouncil = true;
+        const council = councilOf(r);
+        if (council) groups.add(council.id);
       }
     }
-    if (phone && !hasCouncil) return EMPTY_MODEL;
-    const all = hasCouncil ? Object.values(runtimeThreads.byId) : direct;
+    if (!groups.size) return phone ? null : direct;
+    return Object.values(runtimeThreads.byId).filter((r) => direct.includes(r) || groups.has(councilOf(r)?.id ?? ''));
+  });
+  const model = $derived.by(() => {
+    const all = rows;
+    if (!all) return EMPTY_MODEL;
     // Read only the projections for relevant panes so streaming deltas on unrelated
     // threads don't re-run `stripModel` and recompute token totals.
     const scopedProjections: Record<string, import('./projection').RuntimeProjection> = {};
-    for (let i = 0; i < paneIds.length; i++) {
-      const p = runtimeViews.projections[paneIds[i]];
-      if (p) scopedProjections[paneIds[i]] = p;
-    }
-    if (hasCouncil) {
-      for (let i = 0; i < all.length; i++) {
-        const id = all[i].id;
-        if (!scopedProjections[id]) {
-          const p = runtimeViews.projections[id];
-          if (p) scopedProjections[id] = p;
-        }
-      }
+    for (const { id } of all) {
+      const p = runtimeViews.projections[id];
+      if (p) scopedProjections[id] = p;
     }
     return stripModel({
       paneIds,
       focusedId,
       all,
       projections: scopedProjections,
-      needsYou: (id) => ws.needsYou[id] === true,
+      needsYou: (id) => ws.needsYou[id] === true || mcpAsks.waiting(id),
       legacy: (id) => {
         const s = ws.getSession(id);
         return s ? { title: s.title, provider: s.provider, stateKey: sessionState(s, ws.statusMap[id] ?? s.status, ws.needsYou[id] === true).key } : null;
@@ -134,6 +131,7 @@
   function councilMenu(e: MouseEvent): void {
     if (!anchorId) return;
     ctxMenu.show(e, [
+      ...(!phone && paneIds.length > 1 ? [{ label: 'Sync scroll', checked: threadsChrome.syncScroll, action: () => { threadsChrome.syncScroll = !threadsChrome.syncScroll; } }] : []),
       { label: 'Ask every model…', icon: 'send', action: () => void askEverySeat(anchorId) },
       { label: 'Compare answers with', icon: 'sparkle', disabled: !gate.enabled, title: gate.reason || undefined, children: judgeItems(anchorId) },
       ...(busy.length ? [{ label: `Stop ${busy.length === 1 ? 'the working model' : `${busy.length} working models`}`, icon: 'stop', action: () => void stopAll() }] : []),
@@ -157,7 +155,7 @@
   >
     {#if council && !phone}
       <span class="ps-title ellipsis" title="Compare models · {council.title}" data-testid="pane-strip-title">
-        <Icon name="people" size={13} /><span class="ellipsis">Compare models · {council.title}</span>
+        <Icon name="people" size={13} /><span class="ellipsis">{council.seats.length > 4 ? `${council.seats.length} workers` : `Compare models · ${council.title}`}</span>
       </span>
     {/if}
     <div class="ps-chips" role="group" aria-label={council ? 'Compared models' : 'Panes'}>
@@ -186,7 +184,7 @@
       <span class="ps-total" title="Tokens reported by the loaded turns" data-testid="pane-strip-tokens">{formatTokens(model.tokens)}</span>
     {/if}
     <div class="ps-actions">
-      {#if phone}
+      {#if phone || (council && council.seats.length > 4)}
         <button type="button" class="btn small" aria-haspopup="menu" data-testid="pane-strip-council-menu" onclick={councilMenu}>
           Compare <Icon name="chevronDown" size={12} />
         </button>
@@ -299,7 +297,7 @@
     max-inline-size: 180px;
     font-weight: 600;
     color: var(--text);
-    flex-shrink: 1;
+    flex-shrink: 0;
   }
   .ps-chips {
     display: flex;
@@ -308,7 +306,7 @@
     min-width: 0;
     flex: 1 1 auto;
     overflow-x: auto;
-    scrollbar-width: none;
+    scrollbar-width: thin;
   }
   .ps-chip {
     display: inline-flex;
@@ -325,10 +323,8 @@
     font: inherit;
     font-size: var(--fs-xs);
     cursor: pointer;
-    /* Every chip stays on screen: they shrink (the name ellipsizes) before
-       the row scrolls. */
-    flex: 0 1 auto;
-    min-inline-size: 72px;
+    /* Keep agent numbers and state readable while scrolling through large groups. */
+    flex: 0 0 auto;
   }
   .ps-chip:hover {
     background: var(--hover);
@@ -417,9 +413,9 @@
   /* Narrow canvas: chips keep their names; the state word and the reason go
      to the chip's / button's title. */
   /* The chip's name outlasts its state word: the dot keeps the colour, the
-     title the word — except "Needs you" and "Failed", which stay. */
+     title the word — except for attention and unsuccessful outcomes. */
   @container (max-width: 1180px) {
-    .ps-chip:not([data-state='needs-you'], [data-state='failed']) .ps-state {
+    .ps-chip:not([data-state='needs-you'], [data-state='failed'], [data-state='stopped'], [data-state='unanswered']) .ps-state {
       display: none;
     }
   }

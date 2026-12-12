@@ -77,6 +77,8 @@ pub struct CodexDriver {
     next_id: u64,
     init_id: u64,
     thread_req: Option<(u64, bool)>,
+    /// Best-effort refresh on resume. A live goal notification supersedes it.
+    goal_req: Option<u64>,
     turn_req: Option<u64>,
     steer_reqs: Vec<u64>,
     ready: bool,
@@ -142,6 +144,7 @@ impl CodexDriver {
             next_id: 0,
             init_id: 0,
             thread_req: None,
+            goal_req: None,
             turn_req: None,
             steer_reqs: Vec::new(),
             ready: false,
@@ -311,8 +314,8 @@ impl CodexDriver {
             let model = req
                 .model
                 .clone()
-                .or_else(|| self.model.clone())
-                .or_else(|| self.thread_model.clone());
+                .or_else(|| self.thread_model.clone())
+                .or_else(|| self.model.clone());
             if let Some(model) = model {
                 let mut settings = json!({"model": model});
                 if let Some(e) = &req.effort {
@@ -469,13 +472,20 @@ impl CodexDriver {
             return;
         };
         let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
-        if let Some(last) = u.get("last") {
+        if let Some(last) = u
+            .get("last")
+            .filter(|v| n(v, "inputTokens").is_some() || n(v, "outputTokens").is_some())
+        {
             step.push(DriverEvent::Usage(TurnTokenUsage {
+                unreported: TurnTokenUsage::missing_counts(
+                    last.get("inputTokens").and_then(Value::as_u64),
+                    last.get("outputTokens").and_then(Value::as_u64),
+                ),
                 cost_usd: None,
                 input_tokens: n(last, "inputTokens").unwrap_or(0),
                 output_tokens: n(last, "outputTokens").unwrap_or(0),
-                cached_input_tokens: n(last, "cachedInputTokens").filter(|t| *t > 0),
-                reasoning_tokens: n(last, "reasoningOutputTokens").filter(|t| *t > 0),
+                cached_input_tokens: n(last, "cachedInputTokens"),
+                reasoning_tokens: n(last, "reasoningOutputTokens"),
             }));
         }
         if let Some(total) = u.get("total") {
@@ -818,6 +828,30 @@ impl CodexDriver {
         json!({"id": p.rpc_id, "result": result}).to_string()
     }
 
+    fn on_goal(&self, step: &mut DriverStep, goal: &Value) {
+        let Some(thread) = self.thread_id.as_deref() else {
+            return;
+        };
+        if goal.get("threadId").and_then(Value::as_str) != Some(thread) {
+            return;
+        }
+        let (Some(objective), Some(status)) = (goal["objective"].as_str(), goal["status"].as_str())
+        else {
+            return;
+        };
+        if !objective.trim().is_empty() && !status.trim().is_empty() {
+            step.push(DriverEvent::Goal(Some(
+                otto_core::agent_runtime::ProviderGoal {
+                    objective: objective.into(),
+                    status: status.into(),
+                    tokens_used: goal["tokensUsed"].as_u64(),
+                    token_budget: goal["tokenBudget"].as_u64(),
+                    time_used_seconds: goal["timeUsedSeconds"].as_u64(),
+                },
+            )));
+        }
+    }
+
     fn on_response(
         &mut self,
         step: &mut DriverStep,
@@ -880,8 +914,24 @@ impl CodexDriver {
             let (id, line) = self.request("skills/list", json!({"cwds": [self.cwd]}));
             self.skills_req = Some(id);
             step.write(line);
+            if resuming && self.thread_id.is_some() {
+                let (id, line) =
+                    self.request("thread/goal/get", json!({"threadId": self.thread_id}));
+                self.goal_req = Some(id);
+                step.write(line);
+            }
             if let Some(req) = self.queued.take() {
                 self.send_turn(step, &req);
+            }
+        } else if Some(id) == self.goal_req {
+            self.goal_req = None;
+            // Older app servers can decline this read. Keep the persisted goal.
+            if let Some(goal) = result.as_ref().and_then(|r| r.get("goal")) {
+                if goal.is_null() {
+                    step.push(DriverEvent::Goal(None));
+                } else {
+                    self.on_goal(step, goal);
+                }
             }
         } else if Some(id) == self.skills_req {
             self.skills_req = None;
@@ -1693,6 +1743,14 @@ impl CodexDriver {
                         self.maybe_interrupt(&mut step);
                     }
                     "item/started" | "item/completed" => {
+                        // A child can finish after the parent has gone idle.
+                        // Activity items update its card without opening a parent turn.
+                        if params.pointer("/item/type").and_then(Value::as_str)
+                            == Some("subAgentActivity")
+                        {
+                            self.on_subagent_activity(&mut step, &params["item"]);
+                            return step;
+                        }
                         self.ensure_autonomous_turn(&mut step, None);
                         if self.turn_id.is_some() {
                             if let Some(item) = params.get("item") {
@@ -1720,6 +1778,16 @@ impl CodexDriver {
                         }
                     }
                     "thread/tokenUsage/updated" => self.on_usage(&mut step, &params),
+                    "thread/goal/updated" | "thread/goal/cleared"
+                        if notif_tid.is_some() && notif_tid == self.thread_id.as_deref() =>
+                    {
+                        self.goal_req = None;
+                        if m == "thread/goal/cleared" {
+                            step.push(DriverEvent::Goal(None));
+                        } else {
+                            self.on_goal(&mut step, &params["goal"]);
+                        }
+                    }
                     "thread/name/updated" => {
                         if let Some(name) = params.get("threadName").and_then(Value::as_str) {
                             step.push(DriverEvent::Title(name.to_string()));
@@ -1850,6 +1918,22 @@ mod tests {
         assert!(matches!(
             &s.events[0],
             DriverEvent::Ready { native_thread_id: Some(t), .. } if t == "th1"
+        ));
+    }
+
+    #[test]
+    fn usage_preserves_zero_without_inventing_missing_counts() {
+        let driver = CodexDriver::default();
+        let mut step = DriverStep::default();
+        driver.on_usage(&mut step, &json!({"tokenUsage":{"last":null}}));
+        assert!(step.events.is_empty());
+        driver.on_usage(
+            &mut step,
+            &json!({"tokenUsage":{"last":{"inputTokens":2,"outputTokens":3,"cachedInputTokens":0}}}),
+        );
+        assert!(matches!(
+            &step.events[0],
+            DriverEvent::Usage(u) if u.cached_input_tokens == Some(0) && u.reasoning_tokens.is_none()
         ));
     }
 
@@ -2874,6 +2958,151 @@ mod tests {
     }
 
     #[test]
+    fn activity_only_worker_survives_duplicate_start_and_later_rpc_result() {
+        let mut d = CodexDriver::default();
+        with_running_child(&mut d);
+        let activity = json!({"type":"subAgentActivity","kind":"started","agentThreadId":"th-sub-2",
+            "agentPath":"/root/test","id":"started","model":"test-model"});
+        for method in ["item/started", "item/completed"] {
+            feed(
+                &mut d,
+                json!({"method":method,"params":{"threadId":"th1","item":activity}}),
+            );
+        }
+        feed(
+            &mut d,
+            json!({"method":"item/completed","params":{"threadId":"th1","item":{
+                "type":"collabAgentToolCall","id":"col-2","tool":"spawnAgent","receiverThreadIds":["th-sub-2"],
+                "status":"completed","prompt":"Check results"
+            }}}),
+        );
+        assert_eq!(d.bg_tasks.len(), 2);
+        assert_eq!(d.subagents.len(), 2);
+        let card = &d.subagents["activity:th-sub-2"];
+        assert_eq!(card.description.as_deref(), Some("/root/test"));
+        assert_eq!(card.prompt.as_deref(), Some("Check results"));
+        assert_eq!(card.subagent_type.as_deref(), Some("test-model"));
+    }
+
+    #[test]
+    fn collab_management_calls_never_spawn_or_finish_from_progress_text() {
+        let mut d = CodexDriver::default();
+        with_running_child(&mut d);
+        for tool in [
+            "listAgents",
+            "sendMessage",
+            "followupTask",
+            "interruptAgent",
+            "wait",
+            "futureTool",
+        ] {
+            let step = feed(
+                &mut d,
+                json!({"method":"item/completed", "params":{
+                    "threadId":"th1", "item":{"type":"collabAgentToolCall","id":tool,"tool":tool,
+                        "receiverThreadIds":["th-sub-1"], "status":"completed",
+                        "agentsStates":{"th-sub-1":{"status":"running","message":"Still indexing"}}}
+                }}),
+            );
+            assert_eq!(d.subagents.len(), 1, "{tool} is not a spawn");
+            assert_eq!(d.bg_tasks.len(), 1);
+            assert!(
+                step.events.is_empty(),
+                "{tool} must leave the running child alone"
+            );
+        }
+        feed(
+            &mut d,
+            json!({"method":"item/completed", "params":{"threadId":"th1","item":{
+                "type":"collabAgentToolCall","id":"list","tool":"listAgents","status":"completed",
+                "agentsStates":{"th-sub-1":{"status":"completed","message":"Reviewed"}}
+            }}}),
+        );
+        assert!(d.bg_tasks.is_empty());
+        assert_eq!(d.subagents["col-1"].output.as_deref(), Some("Reviewed"));
+    }
+
+    #[test]
+    fn collab_interrupted_spawn_and_delayed_activity_do_not_leave_phantom_work() {
+        let mut d = CodexDriver::default();
+        with_running_child(&mut d);
+        for (method, status) in [
+            ("item/started", "inProgress"),
+            ("item/completed", "interrupted"),
+        ] {
+            feed(
+                &mut d,
+                json!({"method":method,"params":{"threadId":"th1","item":{
+                    "type":"collabAgentToolCall","tool":"spawnAgent","id":"cancelled","status":status
+                }}}),
+            );
+        }
+        assert_eq!(d.subagents["cancelled"].status, TurnItemStatus::Cancelled);
+        assert_eq!(d.bg_tasks.len(), 1);
+        feed(
+            &mut d,
+            json!({"method":"turn/completed", "params":{"threadId":"th1","turn":{"id":"ct-root","status":"completed"}}}),
+        );
+        let step = feed(
+            &mut d,
+            json!({"method":"item/completed","params":{"threadId":"th1","item":{
+                "type":"subAgentActivity","kind":"completed","agentThreadId":"th-sub-1","agentPath":"/root/review","id":"activity"
+            }}}),
+        );
+        assert!(d.bg_tasks.is_empty());
+        assert!(
+            d.turn_id.is_none(),
+            "a child finishing must not start a parent turn"
+        );
+        assert!(step
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::BackgroundTasks(v) if v.is_empty())));
+    }
+
+    #[test]
+    fn native_goal_resume_respects_live_updates_clear_and_thread_identity() {
+        let mut d = CodexDriver::default();
+        d.start(&ctx(Some("old"), false));
+        let init = feed(&mut d, json!({"id":1,"result":{}}));
+        let resume = parse(&init.writes[1]);
+        let ready = feed(
+            &mut d,
+            json!({"id":resume["id"],"result":{"thread":{"id":"old"}}}),
+        );
+        let get = ready
+            .writes
+            .iter()
+            .map(|w| parse(w))
+            .find(|v| v["method"] == "thread/goal/get")
+            .unwrap();
+        assert_eq!(get["params"]["threadId"], "old");
+        let goal = json!({"threadId":"old","objective":"Ship the report","status":"blocked",
+            "tokensUsed":3200,"tokenBudget":null,"timeUsedSeconds":50});
+        let update = feed(
+            &mut d,
+            json!({"method":"thread/goal/updated","params":{"threadId":"old","goal":goal}}),
+        );
+        assert!(
+            matches!(&update.events[..], [DriverEvent::Goal(Some(g))] if g.status=="blocked" && g.tokens_used == Some(3200))
+        );
+        assert!(feed(&mut d, json!({"id":get["id"],"result":{"goal":null}}))
+            .events
+            .is_empty());
+        assert!(feed(
+            &mut d,
+            json!({"method":"thread/goal/cleared","params":{"threadId":"foreign"}})
+        )
+        .events
+        .is_empty());
+        let clear = feed(
+            &mut d,
+            json!({"method":"thread/goal/cleared","params":{"threadId":"old"}}),
+        );
+        assert_eq!(clear.events, vec![DriverEvent::Goal(None)]);
+    }
+
+    #[test]
     fn stop_task_interrupts_the_spawned_agents_own_turn_and_relays_the_answer() {
         let mut d = CodexDriver::with_program("codex");
         with_running_child(&mut d);
@@ -2934,6 +3163,51 @@ mod tests {
     }
 
     #[test]
+    fn codex_effort_reaches_turn_start_and_plan_settings() {
+        let mut d = CodexDriver::with_program("codex");
+        ready(&mut d, false);
+        d.model = Some("launch-model".into());
+        for (i, (model, effort)) in [
+            (Some("astra"), Some("persistent")),
+            (Some("sol"), Some("max")),
+            (Some("astra"), Some("ultra")),
+            (None, Some("ultra")),
+            (Some("sol"), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = RuntimePromptReq {
+                model: model.map(String::from),
+                effort: effort.map(String::from),
+                plan: true,
+                ..RuntimePromptReq::of("work")
+            };
+            let sent = d.prompt(&format!("t{i}"), &req).unwrap();
+            let call = parse(&sent.writes[0]);
+            let params = &call["params"];
+            assert_eq!(call["method"], "turn/start");
+            assert_eq!(params.get("model").and_then(Value::as_str), model);
+            assert_eq!(params.get("effort").and_then(Value::as_str), effort);
+            let settings = &params["collaborationMode"]["settings"];
+            assert_eq!(settings["model"], model.unwrap_or("astra"));
+            assert_eq!(
+                settings.get("reasoning_effort").and_then(Value::as_str),
+                effort
+            );
+            let turn = format!("ct{i}");
+            feed(
+                &mut d,
+                json!({"id": call["id"], "result": {"turn":{"id":turn,"status":"inProgress"}}}),
+            );
+            feed(
+                &mut d,
+                json!({"method":"turn/completed","params":{"turn":{"id":turn,"status":"completed"}}}),
+            );
+        }
+    }
+
+    #[test]
     fn a_steer_at_another_effort_waits_and_an_unknown_effort_is_dropped_with_a_notice() {
         let mut d = CodexDriver::with_program("codex");
         ready(&mut d, false);
@@ -2956,14 +3230,14 @@ mod tests {
             &mut d,
             json!({"method": "turn/completed", "params": {"turn": {"id": "ct1", "status": "completed"}}}),
         );
-        let mut max = RuntimePromptReq::of("go");
-        max.effort = Some("max".into());
-        let p = d.prompt("t2", &max).expect("dropped, not refused");
+        let mut unknown = RuntimePromptReq::of("go");
+        unknown.effort = Some("turbo".into());
+        let p = d.prompt("t2", &unknown).expect("dropped, not refused");
         assert!(p.events.iter().any(|e| matches!(
             e,
             DriverEvent::TurnItem(i) if matches!(
                 &i.kind,
-                TurnItemKind::SystemNotice { message, .. } if message.contains("max")
+                TurnItemKind::SystemNotice { message, .. } if message.contains("turbo")
             )
         )));
         let start = parse(p.writes.last().unwrap());

@@ -686,10 +686,14 @@ code: `crates/otto-channels/src/slack_api.rs` + `slack_tools.rs` +
 | `slack_mark_unread` | as you: leave a message (and later ones) unread | approval-gated |
 
 "Opt-in" reads carry message content (your DMs, as=user) and stay off until
-you enable them in the **MCP Control Plane** (Channels group). Every write
-files an approval whose card says who it acts as (`AS YOU in Slack
-workspace 'Acme'` / the bot), where, and the text — every time; you can add an
-auto-approve rule (none is irreversible) if you choose.
+you enable them in the **MCP Control Plane** (Channels group).
+Enabling a tool lets an agent request a call. Bot posts and reactions ask
+by default. An auto-approve rule can cover bot calls in one thread, one
+workspace or everywhere. **Acting as you always requires your approval**
+for each agent post or reaction (`as=user` or `as=me`) and for each
+`slack_mark_unread`. The card identifies the account and destination.
+Check **MCP → Activity → Audit** for the rule applied to a bot call.
+A provider's own tool permission prompt is separate from Otto's approval.
 
 **`as=bot`** (default) uses the workspace's Slack integration bot token
 (`chan-bot-{workspace}-slack`, §3). Bot scopes the tools need beyond the bridge:

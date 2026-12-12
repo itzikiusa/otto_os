@@ -173,7 +173,8 @@
   /* Touch: the primary gets a full 44 px+ target; the secondary Stop a 44 px one. */
   @media (pointer: coarse) {
     .rt-alt {
-      min-block-size: calc(var(--hit-min) + 4px);
+      min-block-size: calc(var(--hit-min) + 8px);
+      min-inline-size: calc(var(--hit-min) + 8px);
       padding-inline: 10px;
     }
     .rt-send {
@@ -193,6 +194,26 @@
     .rt-send.worded {
       justify-content: center;
       padding-inline: 8px;
+    }
+  }
+  /* Keep both delivery words and the touch targets, dropping the redundant
+     icons before the last button can run off the side of the phone. */
+  @container (max-inline-size: 480px) {
+    .rt-alt,
+    .rt-send.worded {
+      justify-content: center;
+      padding-inline: 4px;
+    }
+    .rt-alt > :global(svg),
+    .rt-send.worded > :global(svg) {
+      display: none;
+    }
+  }
+  @container (max-inline-size: 380px) {
+    .rt-alt,
+    .rt-send.worded {
+      font-size: var(--fs-xs);
+      padding-inline: 2px;
     }
   }
 </style>

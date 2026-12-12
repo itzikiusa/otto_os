@@ -47,12 +47,14 @@ export function isNotebookPreviewKind(kind: FilePreviewKind | null): boolean {
 }
 
 /** Threads' file viewer kinds (`threadsHelpers` re-exports these unchanged). */
-export type PreviewKind = 'markdown' | 'json' | 'csv' | 'svg' | 'image' | 'code';
+export type PreviewKind = 'markdown' | 'html' | 'pdf' | 'json' | 'csv' | 'svg' | 'image' | 'code';
 
 /** Rich preview kind supported by Threads' `ThreadFileTabs`. */
 export function previewKindForPath(path: string): PreviewKind {
   const lower = path.toLowerCase();
   if (/\.(md|markdown|mdx)$/.test(lower)) return 'markdown';
+  if (/\.html?$/.test(lower)) return 'html';
+  if (/\.pdf$/.test(lower)) return 'pdf';
   if (/\.json$/.test(lower)) return 'json';
   if (/\.(csv|tsv)$/.test(lower)) return 'csv';
   if (/\.svg$/.test(lower)) return 'svg';

@@ -356,7 +356,7 @@ test('pull requests: detail route renders without overflow', async ({ page }) =>
 test('diffviewer: a WIP file diff fits and its code is reachable', async ({ page }) => {
   await openWip(page);
   const panel = page.locator('.wip-panel');
-  // The commit card sits above the list: the last file is reachable.
+  // The last file stays reachable above the commit message.
   await panel.locator('.wp-name').last().scrollIntoViewIfNeeded();
   await expect(panel.locator('.wp-name').last()).toBeInViewport();
   await panel.locator('.wp-name').first().scrollIntoViewIfNeeded();

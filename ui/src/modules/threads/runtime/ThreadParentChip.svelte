@@ -1,10 +1,14 @@
 <script lang="ts">
   import type { Session } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
+  import { threadsChrome } from '../threadsChrome.svelte';
+  import { threads } from '../threadsStore.svelte';
   import { openFlowThread } from '../flows/flowNav';
   import { threadParentId } from '../threadOrigins';
   import { knownThread } from '../threadReveal';
   import { childOf } from './childThreads';
+  import { councilOf } from './council';
   import { runtimeThreads } from './runtimeThreads.svelte';
   import RuntimeSubagentOf from './RuntimeSubagentOf.svelte';
 
@@ -13,16 +17,18 @@
   const parentId = $derived(threadParentId(session));
   const parent = $derived(parentId ? knownThread(parentId) : undefined);
   const child = $derived(childOf(runtimeThreads.get(session.id)));
+  const besideRoot = $derived(parent && councilOf(runtimeThreads.get(session.id)) &&
+    !viewport.isPhone && !viewport.isShort && !threadsChrome.zoomedPaneId && threads.paneIds.includes(parent.id));
 </script>
 
 {#if child && (!parentId || child.id === parentId)}
   <RuntimeSubagentOf threadId={session.id} breadcrumb onopenparent={(id) => void openFlowThread(id)} />
-{:else if parent}
+{:else if parent && !besideRoot}
   {@const id = parent.id}
   <div class="tp-back-bar">
     <button type="button" class="btn small ghost tp-back" title="Back to {parent.title}" data-testid="threads-back-to-parent"
       onclick={() => void openFlowThread(id)}>
-      <Icon name="chevronLeft" size={12} /><span class="ellipsis">Back to <bdi>{parent.title}</bdi></span>
+      <Icon name="chevronLeft" size={12} /><span class="ellipsis" dir="auto">Back to <bdi>{parent.title}</bdi></span>
     </button>
   </div>
 {/if}

@@ -4,6 +4,7 @@
   // first with live step/log preview and elapsed time, finished folded below.
   // Clicking any row drills down to inspect its prompt/command, live tool steps,
   // streaming stdout/stderr logs, final output, or open its child thread.
+  import { backgroundTasks } from './backgroundTasks';
   import { tick, untrack } from 'svelte';
   import { copyWithToast } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -48,7 +49,7 @@
         title: s.title,
         provider: sessionProviderSlug(s),
         model: s.model ?? null,
-        status: s.status,
+        status: s.status === 'idle' && backgroundTasks(cp, s).length ? 'working' : s.status,
         createdAt: s.created_at,
         updatedAt: s.last_active_at,
         stepSummary,
@@ -63,7 +64,7 @@
   const tasks = $derived.by(() => {
     const all = agentTasks(
       p?.items ?? [],
-      p?.session?.background_tasks ?? runtimeThreads.get(sessionId)?.background_tasks ?? [],
+      backgroundTasks(p, runtimeThreads.get(sessionId)),
       { output: p?.output ?? {}, childThreads },
     );
     return { running: all.running.filter((t) => !isSubagentTask(t)), finished: all.finished.filter((t) => !isSubagentTask(t)) };
@@ -131,6 +132,7 @@
   });
 
   const STATUS: Record<AgentTask['status'], { icon: IconName; label: string }> = {
+    queued: { icon: 'clock', label: 'Queued' },
     // A subagent that runs says Working (the one subagent vocabulary); a command or timer, Running.
     running: { icon: 'dot', label: 'Running' },
     'needs-you': { icon: 'bell', label: 'Needs you' },

@@ -20,6 +20,7 @@ use otto_core::domain::{
     TaskStatus, TrailEvent, TrailKind, TrailLevel, TrailSource, WorkspaceRole,
 };
 use otto_core::Id;
+use otto_sessions::attention::{attention_wanted, blocking_notification};
 use otto_state::{NewNotice, NewTask, NewTrail};
 use serde_json::Value;
 
@@ -328,18 +329,8 @@ pub async fn claude_ingest(
     // waiting on the user (input or a permission it couldn't auto-accept).
     // Background sessions (insights, workflow steps, reviews …) run unattended —
     // their hooks must not nag the notification center / needs-you badge.
-    if event_name == "Notification" && !crate::monitor::is_background(&session) {
-        let msg = payload
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Agent is waiting");
-        // Claude's generic 60s-idle variant ("Claude is waiting for your
-        // input") duplicates Otto's own idle detection — which is debounced
-        // AND suppressed while the session's process tree is still running a
-        // command. The hook variant has neither guard (it fired mid-deploy),
-        // so drop it and let the monitor path own "idle". Permission prompts
-        // and other messages are genuine blocks → still immediate.
-        if !msg.to_ascii_lowercase().contains("waiting for your input") {
+    if event_name == "Notification" && attention_wanted(&session) {
+        if let Some(msg) = blocking_notification(&payload) {
             notify_waiting(&ctx, &session, msg).await;
         }
     }
@@ -987,33 +978,6 @@ mod tests {
             Some((session.id.clone(), "prompt".to_string()))
         );
         assert_eq!(notices().await, 1);
-    }
-
-    /// Turn-end attention is for interactive agent sessions only.
-    #[test]
-    fn attention_is_for_interactive_agent_sessions() {
-        let mut s: Session = serde_json::from_value(serde_json::json!({
-            "id": "s", "workspace_id": "w", "kind": "agent", "provider": "claude", "title": "t",
-            "status": "idle", "cwd": "/tmp", "created_by": "u", "created_at": "2026-10-11T00:00:00Z",
-            "last_active_at": "2026-10-11T00:00:00Z", "archived": false, "meta": {}
-        }))
-        .unwrap();
-        assert!(crate::monitor::attention_wanted(&s));
-        s.provider = "shell".into();
-        assert!(!crate::monitor::attention_wanted(&s), "a plain shell");
-        s.provider = "ssh".into();
-        s.kind = otto_core::domain::SessionKind::Connection;
-        assert!(
-            !crate::monitor::attention_wanted(&s),
-            "a connection terminal"
-        );
-        s.kind = otto_core::domain::SessionKind::Agent;
-        s.provider = "codex".into();
-        s.meta = serde_json::json!({ "source": "insights" });
-        assert!(
-            !crate::monitor::attention_wanted(&s),
-            "a background session"
-        );
     }
 
     #[test]

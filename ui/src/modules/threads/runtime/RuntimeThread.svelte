@@ -1,5 +1,6 @@
 <script lang="ts">
   // Structured agent runtime thread view shared between Threads and IDE Agent dock.
+  import { backgroundTasks } from './backgroundTasks';
   import { setContext, tick, untrack, type Snippet } from 'svelte';
   import { CONV_CTX } from '../../agents/conversation/context'; // ui-guards: allow — shared conversation link context
   import { githubRepoUrl } from '../../agents/conversation/chatMarkdown'; // ui-guards: allow — shared conversation link resolver
@@ -7,7 +8,7 @@
   import { threadRepos } from '../threadRepos.svelte';
   import { threadsChrome } from '../threadsChrome.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
-  import { ApiError } from '../../../lib/api/client';
+  import { ApiError, baseUrl } from '../../../lib/api/client';
   import type { ApprovalDecision, PromptDelivery, RuntimeAccessMode, RuntimeDraftContent, TurnItem } from '../../../lib/api/types';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -48,13 +49,13 @@
   import RuntimeComposerPlus from './RuntimeComposerPlus.svelte';
   import { MinimapView, QuestionCardView, StageSlashView } from '../threadLazy.svelte';
   import { threadAccessDefault } from '../threadAccessDefault.svelte';
-  import { isAltSend, midTurnDelivery, primaryAction } from './composerSend';
+  import { canSteerTurn, isAltSend, midTurnDelivery, primaryAction } from './composerSend';
   import { threadPrefs } from './threadPrefs.svelte';
   import { recallPrompt, sentPrompts, type HistoryState } from './promptHistory';
   import { dropAttachments, fileDrop } from './composerDrop';
   import { OPEN_CHILD_CTX, READ_ONLY_CTX } from './childNav';
   import RuntimeModelControl from './RuntimeModelControl.svelte';
-  import { switchPromptFields } from './providerSwitch';
+  import { armSwitch, switchPromptFields } from './providerSwitch';
   import RuntimeNextLine from './RuntimeNextLine.svelte';
   import RuntimeBannerStack from './RuntimeBannerStack.svelte';
   import {
@@ -72,10 +73,10 @@
   import RuntimeFreshStop from './RuntimeFreshStop.svelte';
   import { interruptTurn } from './taskStops.svelte';
   import RuntimeHistoryBar, {
-    MAX_MOUNTED_WINDOW, centerJumpRange, findApprovalRowIndex, inferMinimapClickTarget, inferMinimapKeyTarget,
-    shiftWindowEarlier, shiftWindowNewer, type RowWindow,
+    findApprovalRowIndex, inferMinimapClickTarget, inferMinimapKeyTarget,
   } from './RuntimeHistoryBar.svelte';
   import RuntimeLinkedThreads from './RuntimeLinkedThreads.svelte';
+  import RuntimeGoal from './RuntimeGoal.svelte';
   import RuntimePlan from './RuntimePlan.svelte';
   import RuntimePlanToggle from './RuntimePlanToggle.svelte';
   import RuntimeQueueBar from './RuntimeQueueBar.svelte';
@@ -87,7 +88,8 @@
   import RuntimeUiControl from './RuntimeUiControl.svelte';
   import { runtimeViews } from './runtimeView.svelte';
   import { formatLiveElapsed } from './liveStatus';
-  import { newerPagingBase, renderWindowRange, timelineRowKey } from './follow';
+  import { timelineRowKey } from './follow';
+  import { timelineWindow } from './timelineWindow.svelte';
   import { sendRefusal } from './queueRows';
   import { isRunning, latestTurn, pendingApprovals, timelineRows, turnOutcome } from './timeline';
   import { composerStopKey, isStopChord } from './stopKeys';
@@ -160,77 +162,38 @@
   let optimisticMessage = $state<OptimisticMessageState | null>(null);
   const effectiveItems = $derived(p ? withOptimisticItem(p.items, optimisticMessage) : optimisticMessage ? [optimisticMessage.item] : []);
   const rows = $derived(p || optimisticMessage ? timelineRows(effectiveItems, p?.turns ?? []) : []);
-  let rowCap = $state(40);
-  let jumpWindow = $state<RowWindow | null>(null);
+  let scroller = $state<HTMLDivElement | null>(null);
+  let paneEl = $state<HTMLElement | null>(null);
+  let streamEl = $state<HTMLDivElement | null>(null);
+  let followRef = $state<ReturnType<typeof RuntimeFollow> | null>(null);
+  const readingScope = $derived(JSON.stringify([
+    baseUrl(), auth.me?.id, session?.workspace_id,
+    paneEl?.closest<HTMLElement>('[data-pane-key]')?.dataset.paneKey ??
+      (onswitch ? 'embed' : compact ? 'child' : 'threads'),
+  ]));
   let pendingMinimapTargetId: string | null = null;
-  $effect(() => {
-    void sessionId; rowCap = 40; jumpWindow = null; pendingMinimapTargetId = null;
-    if (typeof requestAnimationFrame !== 'function') { rowCap = MAX_MOUNTED_WINDOW; return; }
-    const f = requestAnimationFrame(() => { if (rowCap < MAX_MOUNTED_WINDOW) rowCap = MAX_MOUNTED_WINDOW; });
-    return () => cancelAnimationFrame(f);
+  const reading = timelineWindow({
+    get sessionId() { return sessionId; },
+    get scope() { return readingScope; },
+    get rows() { return rows; },
+    get scroller() { return scroller; },
+    get follow() { return followRef; },
+    trim() {
+      const task = threadsChrome.subagentTask;
+      runtimeViews.trimHistoryToLiveTail(sessionId, task?.sessionId === sessionId ? task.itemId : undefined);
+    },
   });
-  let holdFrom = $state<string | null>(null);
-  const windowRange = $derived(
-    jumpWindow
-      ? { start: Math.max(0, Math.min(jumpWindow.start, rows.length)), end: Math.max(0, Math.min(jumpWindow.end, rows.length)) }
-      : renderWindowRange(rows, rowCap, holdFrom, timelineRowKey, Math.max(rowCap, MAX_MOUNTED_WINDOW)),
-  );
-  const windowStart = $derived(windowRange.start);
-  const windowEnd = $derived(Math.max(windowRange.start, windowRange.end));
-  const visibleRows = $derived(windowStart > 0 || windowEnd < rows.length ? rows.slice(windowStart, windowEnd) : rows);
-  const hiddenNewerRows = $derived(Math.max(0, rows.length - windowEnd));
-  function applyWindow(r: { window: RowWindow | null; nextCap: number }): void {
-    if (r.window) holdFrom = null;
-    jumpWindow = r.window;
-    rowCap = r.nextCap;
-  }
-  const showEarlierWindow = (): void => applyWindow(shiftWindowEarlier(jumpWindow, windowStart, rows.length, rowCap));
-  const jumpToStartWindow = (): void => {
-    holdFrom = null;
-    jumpWindow = rows.length > MAX_MOUNTED_WINDOW ? { start: 0, end: MAX_MOUNTED_WINDOW } : null;
-    if (!jumpWindow) rowCap = Math.max(rowCap, rows.length);
-  };
-  let pagingNewer = false;
-  function showNewerWindow(): void {
-    const next = shiftWindowNewer(newerPagingBase(jumpWindow, windowStart, windowEnd, rows.length), rows.length, rowCap);
-    const start = next.window?.start ?? Math.max(0, rows.length - next.nextCap);
-    const keep = new Set(rows.slice(start, windowEnd).flatMap((row) => row.kind === 'message' ? [row.item.id] : []));
-    const restoreAnchor = followRef?.capturePageAnchor(keep);
-    pagingNewer = true;
-    holdFrom = null;
-    applyWindow(next);
-    void tick().then(() => {
-      restoreAnchor?.();
-      pagingNewer = false;
-    });
-  }
-  const returnToLiveTail = (): void => {
-    jumpWindow = null; holdFrom = null; rowCap = Math.min(rows.length, Math.max(rowCap, MAX_MOUNTED_WINDOW));
-    const task = threadsChrome.subagentTask;
-    runtimeViews.trimHistoryToLiveTail(sessionId, task?.sessionId === sessionId ? task.itemId : undefined);
-    void tick().then(() => followRef?.jumpToLatest());
-  };
+  const visibleRows = $derived(reading.visible);
   function expandForMinimap(explicitTargetId?: string): void {
     followRef?.releaseBottom();
-    const targetId = explicitTargetId ?? pendingMinimapTargetId; pendingMinimapTargetId = null;
-    const idx = targetId ? rows.findIndex((r) => r.kind === 'message' && r.item.id === targetId) : -1;
-    if (idx >= 0) applyWindow(centerJumpRange(idx, rows.length, rowCap));
-    else if (rows.length <= MAX_MOUNTED_WINDOW) { jumpWindow = null; rowCap = Math.max(rowCap, rows.length); }
-    else if (!jumpWindow) rowCap = Math.max(rowCap, MAX_MOUNTED_WINDOW);
+    const targetId = explicitTargetId ?? pendingMinimapTargetId;
+    pendingMinimapTargetId = null;
+    reading.center(targetId ? rows.findIndex((r) => r.kind === 'message' && r.item.id === targetId) : -1);
   }
   const captureMinimapTarget = (e: MouseEvent): void => {
     const id = inferMinimapClickTarget(e.target, p?.items ?? [], p?.turns ?? []);
     if (id) pendingMinimapTargetId = id;
   };
-  $effect(() => {
-    const el = scroller;
-    if (!el || hiddenNewerRows <= 0) return;
-    const onScroll = () => {
-      if (!pagingNewer && el.scrollHeight - el.scrollTop - el.clientHeight <= 180 && hiddenNewerRows > 0) showNewerWindow();
-    };
-    el.addEventListener('scroll', onScroll, { passive: true });
-    return () => el.removeEventListener('scroll', onScroll);
-  });
   let prevMsgIds: string[] = [];
   const messageIds = $derived.by(() => (prevMsgIds = collectMessageIds(rows, prevMsgIds)));
   const showInlineFlow = $derived(isFlowRoot && messageIds.length === 0);
@@ -244,7 +207,7 @@
   $effect(() => { const t = setTimeout(() => { StageSlashView.prefetch(); QuestionCardView.prefetch(); }, 1200); return () => clearTimeout(t); });
   // Shared with the details card (sharedAgentTasks): computed once per change.
   const tasks = $derived(
-    sharedAgentTasks(sessionId, p?.items ?? [], p?.session?.background_tasks ?? session?.background_tasks ?? [], { output: p?.output, childThreads }),
+    sharedAgentTasks(sessionId, p?.items ?? [], backgroundTasks(p, session), { output: p?.output, childThreads }),
   );
   const background = $derived(tasks.running.filter((t) => t.background));
   const sessionError = $derived(deriveSessionError(draft.startError, p));
@@ -257,10 +220,6 @@
   const attention = $derived(attentionItems(p?.requests ?? [], secretAsk, mcpAsks.pending(sessionId)));
   const composerFolded = $derived(attention.length > 0 && !draft.text.trim() && draft.images.length === 0); // the dock answers: one row until they type
 
-  let scroller = $state<HTMLDivElement | null>(null);
-  let paneEl = $state<HTMLElement | null>(null);
-  let streamEl = $state<HTMLDivElement | null>(null);
-  let followRef = $state<ReturnType<typeof RuntimeFollow> | null>(null);
   let composerBoxEl = $state<HTMLDivElement | null>(null);
   let composerEl = $state<HTMLTextAreaElement | null>(null);
   let failedSend = $state<{ text: string; delivery?: PromptDelivery; sent: RuntimeDraftContent; usedExternal: boolean } | null>(null);
@@ -298,6 +257,7 @@
   const pickAccess = (m: RuntimeAccessMode): void => { draft.pickedMode = m; onaccessmodechange?.(m); };
   // What the agent takes, as the daemon reports it (live first).
   const caps = $derived(capsOf(p?.session?.capabilities ?? session?.capabilities, runtimeBaselineCaps(provider, auth.meta)));
+  const canSteer = $derived(canSteerTurn(!!caps.steer, session?.provider, ownTurn));
   const canImages = $derived(attachmentSupport(caps).images);
   const planOn = $derived(!!caps.plan && !!runtimeThreads.planIds[ownerId]); // every prompt, until turned off
   const canFiles = $derived(attachmentSupport(caps).files);
@@ -337,7 +297,7 @@
         {
           text: finalPrompt,
           ...(modelOverride !== undefined ? { model: modelOverride } : {}),
-          ...(sent.effort ? { effort: sent.effort } : {}),
+          ...(sent.effort != null ? { effort: sent.effort } : {}),
           ...(pics.length ? { images: pics.map(({ name, mime, data_base64 }) => ({ ...(name ? { name } : {}), mime, data_base64 })) } : {}),
           ...(docs.length ? { files: docs } : {}),
           ...(effectiveAccess ? { access_mode: effectiveAccess } : {}),
@@ -385,6 +345,7 @@
     return ok;
   }
 
+  let modelControl = $state<ReturnType<typeof RuntimeModelControl>>();
   function submit(chosen?: PromptDelivery): void {
     let t = draft.text.trim();
     const extCtx = typeof hasExternalContext !== 'undefined' && Boolean(hasExternalContext);
@@ -393,7 +354,10 @@
     }
     const intent = parseInteractiveSlashInput(t);
     if (intent?.kind === 'send-prompt') t = intent.prompt;
-    else if (intent && runViewSlash(intent, sessionId, hostCommands)) {
+    else if (intent && ['open-model-picker', 'open-effort-picker', 'set-model', 'set-effort'].includes(intent.kind) && modelControl) {
+      void modelControl.command(intent);
+      return;
+    } else if (intent && runViewSlash(intent, sessionId, hostCommands)) {
       draft.text = '';
       return;
     }
@@ -437,7 +401,7 @@
   }
 
   const NO_COMMANDS: never[] = [];
-  const SLASH = $derived(availableSlash(INTERACTIVE_SLASH_COMMANDS, hostCommands));
+  const SLASH = $derived(availableSlash(INTERACTIVE_SLASH_COMMANDS, hostCommands, !agentChat, !!caps.efforts?.length));
   const popId = $props.id();
   let cmdIdx = $state(0);
   let cmdDismissed = $state(false);
@@ -445,7 +409,7 @@
   const canSendOrQueue = $derived(
     hasDraftText || draft.images.length > 0 || draft.context.length > 0 || hasExternalContext,
   );
-  const composerStateArg = $derived({ key: `rt:${ownerId}`, hasText: draft.text.length > 0 });
+  const composerStateArg = $derived({ key: `rt:${runtimeDrafts.epoch}:${readingScope}:${ownerId}`, hasText: draft.text.length > 0 });
   // Otto's view commands, then the agent's own (`commands.updated`, hostCommands.ts).
   const suggestions = $derived(cmdDismissed ? [] : slashSuggestions(draft.text, SLASH, p?.commands ?? NO_COMMANDS, agentName, hostCommands));
   $effect(() => {
@@ -471,7 +435,7 @@
   /** While a turn runs: the person's mid-turn delivery, or (`alt`, ⌘↵) the other one (composerSend.ts). */
   function midTurn(alt: boolean): PromptDelivery | undefined {
     if (!running || draft.freshContext || draft.provider) return undefined;
-    const d = midTurnDelivery(threadPrefs.midTurn, alt, !!caps.steer);
+    const d = midTurnDelivery(threadPrefs.midTurn, alt, canSteer);
     if (d.refused && alt) toasts.info(`${agentName} can’t take a message mid-turn`, 'Queued — it goes when this turn ends.');
     return d.delivery;
   }
@@ -493,12 +457,13 @@
 
   let askEl = $state<{ onKey: (e: KeyboardEvent) => boolean } | null>(null);
   let mentionAria = $state<{ listId: string | null; activeId: string | null }>({ listId: null, activeId: null });
-  let emojiEl = $state<{ onKey: (e: KeyboardEvent) => boolean } | null>(null);
+  let emojiEl = $state<{ onKey: (e: KeyboardEvent) => boolean; openPicker: () => Promise<void> } | null>(null);
+  let emojiAria = $state<{ listId: string | null; activeId: string | null }>({ listId: null, activeId: null });
   let dockEl = $state<{ onKey: (e: KeyboardEvent, composerEmpty: boolean) => boolean } | null>(null);
   const escState = { lastEscAt: -Infinity };
   const history: HistoryState = { at: null, shown: '' }; // ↑ / ↓ sent prompts (promptHistory.ts)
   function onKeydown(e: KeyboardEvent): void {
-    if (e.isComposing || askEl?.onKey(e) || emojiEl?.onKey(e)) return;
+    if (e.isComposing || e.keyCode === 229 || askEl?.onKey(e) || emojiEl?.onKey(e)) return;
     if (caps.plan && !suggestions.length && isPlanToggleKey(e)) return void (e.preventDefault(), (runtimeThreads.planIds[ownerId] = !planOn));
     if (handleSlashMenuKey(e, suggestions, cmdIdx, (i) => (cmdIdx = i), () => (cmdDismissed = true), acceptCmd)) return;
     if (dockEl?.onKey(e, !canSendOrQueue)) return;
@@ -507,7 +472,7 @@
       e.stopPropagation();
       return void stop();
     }
-    const recalled = e.key.startsWith('Arrow') ? recallPrompt(e, e.currentTarget as HTMLTextAreaElement, sentPrompts(p?.items ?? []), history) : null;
+    const recalled = e.key.startsWith('Arrow') ? recallPrompt(e, e.currentTarget as HTMLTextAreaElement, () => sentPrompts(p?.items ?? []), history) : null;
     if (recalled !== null) {
       e.preventDefault();
       draft.text = recalled;
@@ -526,13 +491,13 @@
   function onWindowKey(e: KeyboardEvent): void {
     const pane = paneEl;
     const here = !!pane && (pane.contains(document.activeElement) || (focused && document.activeElement === document.body));
-    if (!here || ui.overlayOpen) return;
+    if (!here || ui.overlayOpen || e.isComposing || e.keyCode === 229) return;
     if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
       const id = inferMinimapKeyTarget(pane, e.key, p?.items ?? [], p?.turns ?? []);
       if (id) pendingMinimapTargetId = id;
     }
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === 'ArrowDown' && !(e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement)) {
-      e.preventDefault(); returnToLiveTail(); return;
+      e.preventDefault(); reading.returnToLiveTail(); return;
     }
     if (!readOnly && running && isStopChord(e)) { e.preventDefault(); void stop(); }
   }
@@ -540,8 +505,7 @@
   function jumpTo(requestId: string): void {
     followRef?.releaseBottom();
     const idx = findApprovalRowIndex(rows, requestId);
-    if (idx >= 0) applyWindow(centerJumpRange(idx, rows.length, rowCap));
-    else if (rows.length <= MAX_MOUNTED_WINDOW) { jumpWindow = null; rowCap = Math.max(rowCap, rows.length); }
+    reading.center(idx);
     void tick().then(() => scroller?.querySelector(`[data-testid="runtime-approval-${CSS.escape(requestId)}"]`)?.scrollIntoView({ block: 'center' }));
   }
   function handleCompact(cmd: string): void {
@@ -557,12 +521,19 @@
 
   $effect(() => {
     const el = composerEl;
-    if (focused && el) untrack(() => el.focus({ preventScroll: true }));
+    if (focused && el) untrack(() => {
+      // A phone returning to a saved paragraph should not raise the keyboard.
+      if (isTouchFirst() && runtimeViews.getSavedScrollState(sessionId, readingScope)?.anchor) return;
+      el.focus({ preventScroll: true });
+    });
   });
 </script>
 
 <svelte:window onkeydowncapture={onWindowKey} onclickcapture={captureMinimapTarget} />
-<section class="rt" class:compact bind:this={paneEl} aria-label="Conversation" data-testid="runtime-thread-{sessionId}" use:fileDrop={{ box: () => composerBoxEl, onfiles: (f) => { if (!readOnly) dropAttachments(ownerId, draft, f, caps, agentName); } }}>
+<section class="rt runtime-conversation" class:compact bind:this={paneEl} aria-label="Conversation" data-testid="runtime-thread-{sessionId}" use:fileDrop={{ box: () => composerBoxEl, onfiles: (f) => { if (!readOnly) dropAttachments(ownerId, draft, f, caps, agentName); } }}>
+  {#if p?.thread?.goal}
+    <RuntimeGoal goal={p.thread.goal} provider={agentName} {plan} waiting={attentionPillText(attention)} />
+  {/if}
   {#if onswitch}<RuntimeLinkedThreads {sessionId} {onswitch} />{/if}
   <div class="rt-viewport">
   <div class="rt-scroll" class:isolated={!ui.overlayOpen} bind:this={scroller}>
@@ -579,23 +550,25 @@
           {:else if p}
             <RuntimeHistoryBar
               {sessionId} hasOlder={p.hasOlder} olderTurns={p.olderTurns} {loadingOlder} totalRows={rows.length}
-              {windowStart} mountedRows={visibleRows.length} {scroller} {streamEl}
+              windowStart={reading.start} mountedRows={visibleRows.length} {scroller} {streamEl}
               onreleasebottom={() => followRef?.releaseBottom()}
-              onprepended={() => { if (holdFrom !== null && visibleRows[0]) holdFrom = timelineRowKey(visibleRows[0]); }}
-              onshowearlier={showEarlierWindow} onjumptostart={jumpToStartWindow} bind:rowCap
+              onprepended={reading.prepended}
+              onshowearlier={reading.showEarlierWindow} onjumptostart={reading.jumpToStartWindow} bind:rowCap={reading.cap}
             />
-            <RuntimeTimelineRows
-              {sessionId} projection={p} rows={visibleRows} liveItems={runtimeViews.liveItems.get(sessionId)} {isFlowSession} {agentName} {agentChatId} cwd={effectiveCwd}
-              workspaceId={session?.workspace_id} onrespond={respond} hideItemId={failedError?.id ?? null}
-              onedituser={closed || readOnly ? undefined : (m) => void restoreFailedTurnToDraft({ sessionId, draft, text: m.text, attachments: m.attachments, transformText: transformRestoredQueuedText, focusComposer })}
-              {onopenpath} onopendiff={hostCommands?.openDiff ? (path) => hostCommands.openDiff!(sessionId, path) : undefined}
-              {formatAssistantText} {assistantFooter}
-            />
-            {#if hiddenNewerRows > 0}
+            {#key readingScope}
+              <RuntimeTimelineRows
+                {sessionId} {readingScope} projection={p} rows={visibleRows} liveItems={runtimeViews.liveItems.get(sessionId)} {isFlowSession} {agentName} {agentChatId} cwd={effectiveCwd}
+                workspaceId={session?.workspace_id} onrespond={respond} hideItemId={failedError?.id ?? null}
+                onedituser={closed || readOnly ? undefined : (m) => void restoreFailedTurnToDraft({ sessionId, draft, text: m.text, attachments: m.attachments, transformText: transformRestoredQueuedText, focusComposer })}
+                {onopenpath} onopendiff={hostCommands?.openDiff ? (path) => hostCommands.openDiff!(sessionId, path) : undefined}
+                {formatAssistantText} {assistantFooter}
+              />
+            {/key}
+            {#if reading.newer > 0}
               <div class="rt-newer">
-                <span class="rt-newer-meta">Showing {windowStart + 1}–{windowEnd} of {rows.length}</span>
-                <button type="button" class="btn small ghost" onclick={showNewerWindow}><Icon name="arrowDown" size={12} /> Show newer ({hiddenNewerRows})</button>
-                <button type="button" class="btn small ghost" onclick={returnToLiveTail}>Jump to latest</button>
+                <span class="rt-newer-meta">Showing {reading.start + 1}–{reading.end} of {rows.length}</span>
+                <button type="button" class="btn small ghost" onclick={reading.showNewerWindow}><Icon name="arrowDown" size={12} /> Show newer ({reading.newer})</button>
+                <button type="button" class="btn small ghost" onclick={reading.returnToLiveTail}>Jump to latest</button>
               </div>
             {/if}
           {/if}
@@ -624,13 +597,13 @@
       </div>
     </div>
   </div>
-  <RuntimeFollow bind:this={followRef} {sessionId} scroller={showInlineFlow ? null : scroller} seq={Math.max(p?.lastSequence ?? 0, liveSeq)} {messageIds} needs={attentionPillText(attention)} firstRow={visibleRows[0] ? timelineRowKey(visibleRows[0]) : null} bind:holdFrom />
+  <RuntimeFollow bind:this={followRef} {sessionId} {readingScope} onlatest={reading.returnToLiveTail} scroller={showInlineFlow ? null : scroller} seq={Math.max(p?.lastSequence ?? 0, liveSeq)} {messageIds} needs={attentionPillText(attention)} firstRow={visibleRows[0] ? timelineRowKey(visibleRows[0]) : null} bind:holdFrom={reading.holdFrom} />
   </div>
   {#if MinimapView.component}<MinimapView.component {sessionId} {focused} items={p?.items ?? []} turns={p?.turns ?? []} {messageIds} {scroller} {paneEl} onexpand={expandForMinimap} />{/if}
-  <RuntimeStreamTools root={streamEl} {rows} bind:rowCap={() => (jumpWindow ? Math.min(rowCap, jumpWindow.end - jumpWindow.start) : rowCap), (n) => { jumpWindow = null; rowCap = Math.max(rowCap, n); }} bind:text={draft.text} composer={composerEl} />
+  <RuntimeStreamTools root={streamEl} {rows} bind:rowCap={reading.searchCap} bind:text={draft.text} composer={composerEl} />
 
   <div class="rt-dock">
-    <RuntimeBannerStack blocks={banners} limit={failure?.cause === 'usage_limit' ? { sessionId, provider, detail: failure.detail, draft, onfocus: focusComposer, retryText: outcome?.retryText ?? '', retryAttachments: outcome?.retryAttachments } : null}>
+    <RuntimeBannerStack blocks={banners} limit={failure?.cause === 'usage_limit' ? { sessionId, provider, detail: failure.detail, completedAt: turn?.completed_at, draft, onfocus: focusComposer, retryText: outcome?.retryText ?? '', retryAttachments: outcome?.retryAttachments } : null}>
       {#snippet block(key: string)}
         {#if key === 'error' && sessionError}
           <div class="rt-banner" dir="auto" use:announceShown={{ text: sessionError, assertive: true }}>
@@ -655,15 +628,23 @@
             onshowtasks={hostCommands?.showTasks ? () => hostCommands.showTasks!(sessionId) : undefined}
             queued={p?.queued ?? []}
             {running}
-            canSteer={!!caps.steer}
+            {canSteer}
             {closed}
             dormant={dormant && !isFlowRoot && !failedQuiet}
             reopening={draft.reopening}
             onreopen={() => void reopen()}
-            onedit={(t, restoredAtts, editedSessionId, s) => { restorePoppedQueuedMessageToDraft({ activeSessionId: sessionId, editedSessionId, text: t, restoredAtts, transformText: transformRestoredQueuedText, focusComposer }); if (s) { const td = runtimeDrafts.for(editedSessionId); if ('model' in s) td.model = s.model; if ('effort' in s) td.effort = (s.effort ?? null) as typeof td.effort; if ('access_mode' in s) td.pickedMode = s.access_mode ?? null; if ('fresh_context' in s) td.freshContext = Boolean(s.fresh_context); if ('plan' in s) runtimeThreads.planIds[editedSessionId] = Boolean(s.plan); td.flushSave(); } }}
+            waiting={attention.length > 0}
+            onedit={(text, restoredAtts, editedSessionId, settings) => {
+              if (settings?.plan !== undefined) runtimeThreads.planIds[editedSessionId] = settings.plan;
+              restorePoppedQueuedMessageToDraft({ activeSessionId: sessionId, editedSessionId, text, restoredAtts, settings, transformText: transformRestoredQueuedText, focusComposer });
+            }}
           />
         {:else if (key === 'switch' && draft.provider) || key === 'fresh'}
-          <RuntimeNextLine kind={key === 'switch' ? 'switch' : 'fresh'} {draft} onfocus={focusComposer} />
+          <RuntimeNextLine provider={key === 'switch' ? draft.provider : null} oncancel={() => {
+            if (key === 'switch') armSwitch(draft, provider, provider);
+            else draft.freshContext = false;
+            focusComposer();
+          }} />
         {/if}
       {/snippet}
     </RuntimeBannerStack>
@@ -682,7 +663,7 @@
         onjump={jumpTo}
       />
     {/if}
-    <RuntimeChildApprovals {sessionId} />{#if p && session && !closed}<RuntimeMcpChanged {sessionId} workspaceId={session?.workspace_id} idle={!running} />{/if}
+    <RuntimeChildApprovals {sessionId} onanswered={focusComposer} />{#if p && session && !closed}<RuntimeMcpChanged {sessionId} workspaceId={session?.workspace_id} idle={!running} />{/if}
     {#if composerTopSlot}{@render composerTopSlot({ focusComposer })}{/if}
 
     {#if !readOnly}
@@ -690,7 +671,7 @@
       {#if suggestions.length > 0 && StageSlashView.component}
         <StageSlashView.component id={popId} items={suggestions} active={cmdIdx} onaccept={acceptCmd} onhover={(i) => (cmdIdx = i)} />
       {/if}
-      {#if EmojiAssistView.component}<EmojiAssistView.component bind:this={emojiEl} textareaEl={composerEl} />{/if}
+      {#if EmojiAssistView.component}<EmojiAssistView.component bind:this={emojiEl} textareaEl={composerEl} onaria={(s) => (emojiAria = s)} />{/if}
       <RuntimeContextChips context={draft.context} onremove={(id) => { draft.context = draft.context.filter((c) => c.id !== id); }} onfocus={focusComposer} />
       <RuntimeAskAgent
         bind:this={askEl}
@@ -719,11 +700,11 @@
         autocapitalize="off"
         autocomplete="off"
         disabled={draft.reopening}
-        placeholder={composerPlaceholderText(closed, approvals, running, agentChat, planOn, threadPrefs.midTurn === 'steer' && !!caps.steer)}
+        placeholder={composerPlaceholderText(closed, approvals, running, agentChat, planOn, threadPrefs.midTurn === 'steer' && canSteer)}
         aria-label="Message"
         aria-autocomplete="list"
-        aria-controls={mentionAria.listId ?? (suggestions.length > 0 ? `${popId}-list` : undefined)}
-        aria-activedescendant={mentionAria.activeId ?? (suggestions.length > 0 && suggestions[cmdIdx] ? `${popId}-opt-${cmdIdx}` : undefined)}
+        aria-controls={mentionAria.listId ?? emojiAria.listId ?? (suggestions.length > 0 ? `${popId}-list` : undefined)}
+        aria-activedescendant={mentionAria.activeId ?? emojiAria.activeId ?? (suggestions.length > 0 && suggestions[cmdIdx] ? `${popId}-opt-${cmdIdx}` : undefined)}
         data-testid={testIds?.composer ?? 'runtime-composer'}
         onkeydown={onKeydown}
         onpaste={(e) => pasteDraftAttachments(e, canImages, ownerId, draft, takes)}
@@ -738,6 +719,7 @@
           access={agentChat || session?.meta?.read_only ? null : accessMode} agent={harnessLabel(provider)}
           cwd={effectiveCwd ?? 'this folder'} disabled={draft.reopening || closed} attachTestId={testIds?.attach ?? 'runtime-attach'}
           onfiles={(f) => void appendDraftAttachments(ownerId, draft, f, takes)}
+          onemoji={() => void emojiEl?.openPicker()}
           onmention={() => { composerEl?.focus(); composerEl?.setRangeText('@', composerEl.selectionStart, composerEl.selectionEnd, 'end'); composerEl?.dispatchEvent(new Event('input', { bubbles: true })); }}
           onplan={(on) => (runtimeThreads.planIds[ownerId] = on)} onaccess={pickAccess}
         />
@@ -748,11 +730,11 @@
           <RuntimeAccessChip readOnly={!!session?.meta?.read_only} mode={accessMode} agent={harnessLabel(provider)} cwd={effectiveCwd ?? 'this folder'} disabled={closed || !session} onpick={pickAccess} />
         {/if}
         <span class="rt-grow"></span>
-        {#if !agentChat}<RuntimeModelControl {provider} {session} {draft} efforts={caps.efforts ?? []} disabled={closed || !session} testId={testIds?.model ?? 'runtime-model'} oncompact={handleCompact} />{/if}
+        {#if !agentChat}<RuntimeModelControl bind:this={modelControl} {provider} {session} {ownerId} efforts={caps.efforts ?? []} disabled={closed || !session} testId={testIds?.model ?? 'runtime-model'} oncompact={handleCompact} />{/if}
         <RuntimeComposerActions
-          action={canSendOrQueue && (draft.freshContext || draft.provider) ? 'send' : primaryAction({ running, canSend: canSendOrQueue || draft.sending, pref: threadPrefs.midTurn, canSteer: !!caps.steer })}
+          action={canSendOrQueue && (draft.freshContext || draft.provider) ? 'send' : primaryAction({ running, canSend: canSendOrQueue || draft.sending, pref: threadPrefs.midTurn, canSteer })}
           pending={draft.sending}
-          canSteer={!!caps.steer} agent={agentName} {running}
+          {canSteer} agent={agentName} {running}
           sendDisabled={!draft.recovered || draft.reopening || draft.sending || !canSendOrQueue}
           stopping={draft.stopping} waiting={attention.length > 0}
           stopTestId={testIds?.stop ?? 'runtime-stop'} sendTestId={testIds?.send ?? 'runtime-send'}

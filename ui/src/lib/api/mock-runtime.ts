@@ -8,12 +8,19 @@
 // `finish`, `queue`) for the Threads specs (e2e/*threads-groups*.spec.ts).
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { appLive } from '../live';
-import type { QueuedPrompt, RuntimeRequest, RuntimeSession, RuntimeSnapshot, TurnItem } from './types';
+import type { ProviderGoal, ProviderThread, QueuedPrompt, RuntimeCapabilities, RuntimeRequest, RuntimeSession, RuntimeSnapshot, TurnItem } from './types';
 
 type Out = { status?: number; json?: unknown } | undefined;
 type MockRoute = { method: string; re: RegExp; handle: (m: RegExpMatchArray, body: any, q: URLSearchParams) => Out };
 
+// Mirror the daemon's pre-session vocabulary. The model catalog narrows it
+// for each login. A new thread and its first prompt must agree on capabilities.
+export const mockRuntimeCaps: Record<string, RuntimeCapabilities> = {
+  codex: { steer: true, images: true, files: true, plan: true, efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] },
+};
+
 const threads: RuntimeSession[] = [];
+const providers = new Map<string, ProviderThread>();
 const items = new Map<string, TurnItem[]>();
 const queued = new Map<string, QueuedPrompt[]>();
 const requests = new Map<string, RuntimeRequest[]>();
@@ -43,8 +50,8 @@ function item(sid: string, kind: Record<string, unknown>): TurnItem {
 function snapshot(sid: string): RuntimeSnapshot {
   const t = threads.find((x) => x.id === sid);
   return {
-    provider_session: t ? { status: 'ready', cwd: t.cwd, model: null, updated_at: t.last_active_at, last_error: null } : null,
-    provider_thread: null,
+    provider_session: t ? { status: 'ready', cwd: t.cwd, model: null, updated_at: t.last_active_at, last_error: null, background_tasks: t.background_tasks } : null,
+    provider_thread: providers.get(sid) ?? null,
     turns: [],
     turn_items: items.get(sid) ?? [],
     runtime_requests: requests.get(sid) ?? [],
@@ -69,6 +76,12 @@ function announceWaiting(sid: string): void {
 
 // e2e hooks (mock mode only — this module never loads otherwise).
 Object.assign(log(), {
+  getStatus: (sid: string) => find(sid)?.status ?? null,
+  goal: (sid: string, goal?: ProviderGoal) => {
+    const provider_thread = { native_thread_id: sid, updated_at: now(), goal };
+    providers.set(sid, provider_thread);
+    emit(sid, { type: 'provider_thread.updated', provider_thread });
+  },
   /** Add a thread row as the daemon would list it (meta and all). */
   seed: (row: Partial<RuntimeSession> & { id: string; title: string }): string => {
     threads.push({
@@ -76,6 +89,11 @@ Object.assign(log(), {
       created_by: 'usr_root', created_at: now(), last_active_at: now(), last_sequence: 0, meta: null, ...row,
     } as RuntimeSession);
     return row.id;
+  },
+  /** Seed a complete exchange without submitting a prompt to a provider. */
+  exchange: (sid: string, prompt: string, answer: string): void => {
+    item(sid, { type: 'user_message', text: prompt });
+    item(sid, { type: 'assistant_message', message_id: `msg_${sid}_${seqs.get(sid)}`, text: answer, streaming: false });
   },
   /** The agent says `texts` live (one streamed-in message each). */
   say: (sid: string, texts: string[]): void => {
@@ -103,7 +121,7 @@ Object.assign(log(), {
   finish: (sid: string): void => emit(sid, { type: 'turn.terminal', turn_id: `trn_${sid}`, status: 'completed' }),
   /** A message waits in `sid`'s queue. */
   queue: (sid: string, text: string): void => {
-    queued.set(sid, [...(queued.get(sid) ?? []), { id: `qp_${sid}_${Date.now()}`, text, attachments: 0, created_at: now() }]);
+    queued.set(sid, [...(queued.get(sid) ?? []), { id: `qp_${sid}_${seqs.get(sid) ?? 0}`, text, attachments: 0, created_at: now() }]);
     emit(sid, { type: 'queue.updated', queued_prompts: queued.get(sid) });
   },
 });
@@ -158,7 +176,7 @@ const councilRoutes: MockRoute[] = [
       const l = log() as any;
       (l.councils ??= []).push(b);
       const seats: any[] = b?.seats ?? [];
-      if (seats.length < 2 || seats.length > 4) return { status: 400, json: { code: 'invalid', message: `invalid: a council has 2 to 4 seats, not ${seats.length}` } };
+      if (seats.length < 2 || seats.length > 10) return { status: 400, json: { code: 'invalid', message: `invalid: a council has 2 to 10 seats, not ${seats.length}` } };
       const bad = seats.findIndex((x) => x.provider === l.councilFail);
       if (bad >= 0) return { status: 400, json: { code: 'invalid', message: `invalid: seat ${bad + 1} (${seats[bad].provider}): could not start ${seats[bad].provider}` } };
       const id = `cnc_mock${n + 1}`;
@@ -170,7 +188,7 @@ const councilRoutes: MockRoute[] = [
         out.push(addThread(m[1], {
           provider: x.provider, model: x.model, title: `${b?.title ?? 'Council'} · ${i + 1} · ${who}`, cwd: b?.cwd ?? '/Users/dev/otto',
           parent_id: out[0]?.id ?? null,
-          meta: { council: { id, seat: i + 1, role: 'seat', provider: x.provider, ...(x.model ? { model: x.model } : {}), ...(x.effort ? { effort: x.effort } : {}) }, read_only: true },
+          meta: { ...(x.account_id ? { account_id: x.account_id } : {}), council: { id, seat: i + 1, role: 'seat', provider: x.provider, ...(x.model ? { model: x.model } : {}), ...(x.effort ? { effort: x.effort } : {}) }, read_only: true },
         }, String(b?.prompt ?? ''), `Mock ${x.provider} (seat ${i + 1}): my answer.`));
       });
       return { status: 201, json: { seats: out } };
@@ -328,7 +346,7 @@ export const runtimeMockRoutes: MockRoute[] = [
         cwd: b?.cwd ?? '/Users/dev', status: 'idle', access_mode: b?.access_mode ?? 'approval-required',
         created_by: 'usr_root', created_at: now(), last_active_at: now(), last_sequence: 0,
         meta: b?.source ? { source: b.source, ...(b.origin ? { origin: b.origin } : {}) } : null,
-        capabilities: { steer: true, images: true, files: true },
+        capabilities: mockRuntimeCaps[b?.provider] ?? { steer: true, images: true, files: true },
       };
       threads.push(t);
       return { status: 201, json: t };

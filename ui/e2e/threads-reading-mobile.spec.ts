@@ -105,6 +105,7 @@ test('phone: one primary button by touch — Stop, Queue, Steer — with the key
   await composer.fill('');
 
   await composer.tap();
+  await pickView(page, 'While working, messages queue');
   await composer.fill('slow 10');
   await primary.tap();
   await expect(thread.getByText('Working…').last()).toBeVisible({ timeout: 20_000 });
@@ -119,8 +120,20 @@ test('phone: one primary button by touch — Stop, Queue, Steer — with the key
   await composer.fill('queued from the phone');
   await expect(primary).toHaveAttribute('data-delivery', 'queue');
   await expectFullyInViewport(page, primary, 'Queue');
+  const frame = (await thread.locator('.rt-composer').boundingBox())!;
+  const queueBox = (await primary.boundingBox())!;
+  expect(queueBox.x + queueBox.width, 'Queue stays in the composer').toBeLessThanOrEqual(frame.x + frame.width);
+  await atLeast44(primary, 'Queue');
+  const alt = thread.getByRole('button', { name: 'Steer mid-turn', exact: true });
+  await expectFullyInViewport(page, alt, 'Steer');
+  await atLeast44(alt, 'Steer');
+  const model = thread.getByTestId('runtime-model');
+  await expectFullyInViewport(page, model, 'Model and effort');
+  await atLeast44(model, 'Model and effort');
+  expect((await composer.boundingBox())!.width, 'typing area keeps room for a whole line').toBeGreaterThanOrEqual(120);
   await expectFullyInViewport(page, stop, 'small Stop');
   await atLeast44(stop, 'secondary Stop');
+  await shoot(page, 'keyboard-actions', info.project.name);
   await primary.tap();
   // With the keyboard up the queue strip folds into the one notice line, the
   // input is one row and the latest message stays in sight.

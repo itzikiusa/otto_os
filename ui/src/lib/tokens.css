@@ -774,3 +774,93 @@ html.window-unfocused .status-dot.pulse,
 html.window-unfocused [class*='working-dot'] {
   animation-play-state: paused !important;
 }
+
+/* Workspace layouts change scale and material without replacing the user's
+   scheme, color override or terminal colors. Keep surfaces opaque. */
+html[data-look="paper"] {
+  --read-col: 680px;
+  --radius-l: 6px;
+  --radius-m: 4px;
+  --radius-s: 4px;
+}
+html[data-look="grid"] {
+  --radius-s: 2px;
+  --radius-m: 4px;
+  --radius-l: 4px;
+  --read-col: 920px;
+}
+html[data-look="index"] { --read-col: 1000px; --radius-l: 8px; --radius-m: 4px; }
+html[data-look="focus"] { --read-col: 700px; --list-col: 1000px; }
+html[data-look="horizon"] { --read-col: 860px; }
+html[data-look="signal"] { --radius-s: 8px; --radius-m: 10px; --radius-l: 16px; }
+html[data-look="prism"] { --radius-m: 10px; --radius-l: 16px; }
+html[data-look="studio"] { --read-col: 840px; --radius-l: 12px; --radius-m: 8px; }
+html[data-look="relay"] { --read-col: 880px; --radius-m: 6px; --radius-l: 8px; }
+
+/* Native is the adaptive palette. Explicit Warm, Pro Dark and an individual
+   accent remain authoritative. Surface tokens stay concrete sRGB values so
+   editor integrations and the custom-accent contrast solver can read them. */
+html[data-theme="native"][data-look="horizon"][data-scheme="light"] {
+  --bg: #ffffff; --bg-sidebar: #ecf2fa; --surface: #fafcff; --surface-2: #eff4fb; --surface-3: #e4ebf6;
+  --text: #14233a; --text-dim: #455670;
+}
+html[data-theme="native"][data-look="horizon"][data-scheme="dark"] {
+  --bg: #0c1526; --bg-sidebar: #111e34; --surface: #152239; --surface-2: #1c2b44; --surface-3: #23314b;
+  --text: #edf4ff; --text-dim: #b4c4db;
+}
+html[data-theme="native"][data-look="paper"][data-scheme="light"] {
+  --bg: #fffdf7; --bg-sidebar: #f4efe4; --surface: #fffefa; --surface-2: #f6f2e9; --surface-3: #eee8dc;
+  --text: #302720; --text-dim: #625246;
+}
+html[data-theme="native"][data-look="paper"][data-scheme="dark"] {
+  --bg: #201b17; --bg-sidebar: #171411; --surface: #28211c; --surface-2: #2c251f; --surface-3: #39312b;
+  --text: #fff6e6; --text-dim: #d2c0ad;
+}
+html[data-theme="native"][data-look="signal"][data-scheme="light"] {
+  --bg: #fbfdfd; --bg-sidebar: #e8f3f2; --surface: #ffffff; --surface-2: #edf6f6; --surface-3: #e1eeee;
+  --text: #102527; --text-dim: #3f5759;
+}
+html[data-theme="native"][data-look="signal"][data-scheme="dark"] {
+  --bg: #0d1a1c; --bg-sidebar: #112225; --surface: #18282b; --surface-2: #1a2f31; --surface-3: #223636;
+  --text: #f1faf9; --text-dim: #acc9c9;
+}
+html[data-theme="native"][data-look="focus"][data-scheme="light"] {
+  --bg: #ffffff; --bg-sidebar: #ffffff; --surface: #fafafa; --surface-2: #f4f4f4; --surface-3: #eeeeee;
+  --text: #181818; --text-dim: #505050;
+}
+html[data-theme="native"][data-look="focus"][data-scheme="dark"] {
+  --bg: #101010; --bg-sidebar: #101010; --surface: #1b1b1b; --surface-2: #242424; --surface-3: #303030;
+  --text: #f5f5f5; --text-dim: #bebebe;
+}
+html[data-theme="native"][data-look="grid"][data-scheme="light"] {
+  --bg: #fffcff; --bg-sidebar: #f2edf5; --surface: #ffffff; --surface-2: #f6f0f8; --surface-3: #f0e7f3;
+  --text: #261c31; --text-dim: #594961;
+}
+html[data-theme="native"][data-look="grid"][data-scheme="dark"] {
+  --bg: #1b1420; --bg-sidebar: #120e17; --surface: #261e2e; --surface-2: #2e2537; --surface-3: #382b41;
+  --text: #fbf2ff; --text-dim: #cebcd9;
+}
+html[data-theme="native"][data-look="index"][data-scheme="light"] {
+  --bg: #fafcf8; --bg-sidebar: #eaf0e8; --surface: #ffffff; --surface-2: #f1f5ee; --surface-3: #e4ebe0;
+  --text: #182516; --text-dim: #465642;
+}
+html[data-theme="native"][data-look="index"][data-scheme="dark"] {
+  --bg: #131b17; --bg-sidebar: #0c120e; --surface: #1a241c; --surface-2: #232c24; --surface-3: #2b352b;
+  --text: #f2f9ef; --text-dim: #c1cfb9;
+}
+html[data-theme="native"][data-look="relay"][data-scheme="light"] {
+  --bg: #fffaf9; --bg-sidebar: #f6eeee; --surface: #ffffff; --surface-2: #f8eeee; --surface-3: #f2e7e7;
+  --text: #301b21; --text-dim: #644751;
+}
+html[data-theme="native"][data-look="relay"][data-scheme="dark"] {
+  --bg: #191619; --bg-sidebar: #241c20; --surface: #261f23; --surface-2: #30262c; --surface-3: #3c2c34;
+  --text: #fff4f8; --text-dim: #d3bec5;
+}
+html[data-theme="native"][data-look="studio"][data-scheme="light"] {
+  --bg: #f6fafc; --bg-sidebar: #e3eff4; --surface: #ffffff; --surface-2: #edf5f9; --surface-3: #e2edf3;
+  --text: #142632; --text-dim: #405463;
+}
+html[data-theme="native"][data-look="studio"][data-scheme="dark"] {
+  --bg: #10181d; --bg-sidebar: #0c1217; --surface: #1b242a; --surface-2: #213039; --surface-3: #243441;
+  --text: #f2f7fa; --text-dim: #bdcdd7;
+}

@@ -252,12 +252,14 @@ async fn claudework_custom_provider_create_children_council_and_agent_session_pa
                 cwd: Some(dir.path().to_string_lossy().into_owned()),
                 seats: vec![
                     CouncilSeatReq {
+                        account_id: None,
                         provider: RuntimeProvider::Claude,
                         provider_slug: Some("claudework".into()),
                         model: None,
                         effort: None,
                     },
                     CouncilSeatReq {
+                        account_id: None,
                         provider: RuntimeProvider::Codex,
                         provider_slug: None,
                         model: None,

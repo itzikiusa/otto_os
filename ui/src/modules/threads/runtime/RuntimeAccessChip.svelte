@@ -39,7 +39,7 @@
     data-readonly="true"
   >
     <Icon name="lock" size={13} />
-    <span class="ellipsis">Read-only</span>
+    <span class="ellipsis" dir="auto">Read-only</span>
   </span>
 {:else}
 <button
@@ -54,7 +54,7 @@
   onclick={openMenu}
 >
   <Icon name={cur.icon} size={13} />
-  <span class="ellipsis">{cur.label}</span>
+  <span class="ellipsis" dir="auto">{cur.label}</span>
 </button>
 {/if}
 
@@ -77,6 +77,24 @@
   .ac.static {
     cursor: default;
   }
+  /* Preserve the access mode beside the model on a small phone. The
+     typing layout already reduces the model to its provider icon. */
+  @container (max-inline-size: 420px) {
+    .ac {
+      gap: 4px;
+      padding-inline: 2px;
+      font-size: var(--fs-xs);
+    }
+    :global(.th-page:not(.kb-tight)) .ac {
+      flex-shrink: 0;
+    }
+    :global(.rt-foot:has(.rt-alt)) .ac:is(.full, .static) > :global(svg) {
+      display: none;
+    }
+    :global(.rt-foot:has(.rt-alt)) .ac.full {
+      padding-inline: 1px;
+    }
+  }
   .ac:not(.static):hover:not(:disabled) {
     background: var(--hover);
     color: var(--text);
@@ -96,7 +114,9 @@
   }
   @media (pointer: coarse) {
     .ac {
-      block-size: var(--hit-min);
+      block-size: calc(var(--hit-min) + 8px);
+      min-inline-size: calc(var(--hit-min) + 8px);
+      justify-content: center;
     }
   }
 </style>

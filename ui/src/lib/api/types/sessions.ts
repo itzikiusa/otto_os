@@ -45,6 +45,9 @@ export interface Session {
   /** Transient (list/get only): the live PTY runs in a PTY holder and
    *  session persistence is on — it survives a daemon restart. */
   held?: boolean;
+  /** Transient (list/get only): a live PTY shows an interactive decision.
+   *  Updated by session_attention prompt_open / prompt_closed. */
+  prompt_waiting?: boolean;
 }
 
 /** Query for `GET /workspaces/{id}/sessions` (#17) and the cross-workspace

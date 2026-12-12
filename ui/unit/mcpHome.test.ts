@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { argsLine, pendingOf, recentDenials, summarySentences } from '../src/modules/mcp/mcpHome.ts';
-import { catalogRows, firstSentence, toolState } from '../src/modules/mcp/toolCatalog.ts';
+import { catalogRows, firstSentence, parseRuleFilter, toolState } from '../src/modules/mcp/toolCatalog.ts';
 
 const tool = (name: string, category: string, enabled = true, mutating = false, extra = {}) => ({ name, category, enabled, mutating, description: `Does ${name}. Then more detail.`, ...extra });
 const CATALOG = [tool('otto.git_status', 'Git'), tool('otto.git_push', 'Git', true, true), tool('otto.git_delete', 'Git', false, true), tool('otto.run_workflow', 'Workflows', true, true, { approval_exempt: true })];
@@ -80,4 +80,27 @@ test('what is still loading is left out; rules and an approvals-off switch read 
 test('denials not loaded (yet, or failed) say nothing instead of "No calls were denied"', () => {
   const s = summarySentences({ servers: null, tools: null, rules: null, approvalsOn: true, approvals: null, now: Date.now() });
   assert.deepEqual(s.map((x) => x.testid), []);
+});
+
+test('the catalog distinguishes a workspace rule, a global rule and Slack identities', () => {
+  const scoped = { auto_approved_by: [{ scope: 'workspace' }] };
+  const global = { auto_approved_by: [{ scope: 'global' }] };
+  const post = (extra = {}) => tool('otto.slack_post_message', 'Channels', true, true, extra);
+  assert.equal(toolState(tool('otto.git_push', 'Git', true, true, scoped), true), 'Scoped rules');
+  assert.equal(toolState(tool('otto.git_push', 'Git', true, true, global), true), 'Runs without asking');
+  assert.equal(toolState(post(), true), 'Asks first');
+  assert.equal(toolState(post(scoped), true), 'Scoped bot rules');
+  assert.equal(toolState(post({ auto_approved_by: [{ scope: 'global', narrowed: true }] }), true), 'Scoped bot rules');
+  assert.equal(toolState(post(global), true), 'Bot auto-approved');
+  assert.equal(toolState(post(), false), 'Bot auto-approved');
+  assert.equal(toolState({ ...post(global), person_only: true }, false), 'Asks first');
+  assert.equal(toolState(tool('otto.slack_mark_unread', 'Channels', true, true, global), false), 'Asks first');
+});
+
+test('incomplete argument filters never silently broaden auto-approval', () => {
+  assert.equal(parseRuleFilter('   '), undefined);
+  assert.deepEqual(parseRuleFilter(' channel=#daily, text = a=b '), { channel: '#daily', text: 'a=b' });
+  for (const input of ['channel', 'channel=', '=x', 'channel=#daily, as', 'channel=x, channel=y', 'name=x,']) {
+    assert.equal(parseRuleFilter(input), null, input);
+  }
 });

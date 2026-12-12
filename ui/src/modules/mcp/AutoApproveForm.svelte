@@ -4,15 +4,22 @@
   // irreversible tool needs the second explicit toggle; a category never
   // covers one. Every auto-approved call is still audited, naming the rule.
   import { untrack } from 'svelte';
+  import { announceShown } from '../../lib/announce.svelte';
+  import { api } from '../../lib/api/client';
   import { toastError } from '../../lib/toastError';
   import Modal from '../../lib/components/Modal.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import { loadErrorText } from '../../lib/loadError';
   import { toasts } from '../../lib/toast.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { mcpCpExtraApi } from './cp-api';
+  import { parseRuleFilter } from './toolCatalog';
+  import { personalSlackTool, slackBotTool } from '../../lib/mcpApprovals';
   import type {
     McpAutoApproveList,
     McpAutoApproveScope,
     McpAutoApproveTargetKind,
+    RuntimeSession,
   } from '../../lib/api/types';
 
   interface Props {
@@ -53,16 +60,12 @@
   let workspaceId = $state(initScope?.workspace_id ?? untrack(() => ws.currentId) ?? '');
   let sessionId = $state(initScope?.session_id ?? '');
   let name = $state('');
-  let ackIrreversible = $state(false);
+  let acknowledgedTool = $state('');
+  const ackIrreversible = $derived(acknowledgedTool === tool);
   /** Narrowing for a per-tool rule: `controller_id=…, job=…`. */
   let onlyWhen = $state('');
-  const argsMatch = $derived.by(() => {
-    const pairs = onlyWhen
-      .split(',')
-      .map((p) => p.split('=').map((s) => s.trim()))
-      .filter(([k, v]) => k && v);
-    return pairs.length ? Object.fromEntries(pairs) : undefined;
-  });
+  const argsMatch = $derived(kind === 'tool' ? parseRuleFilter(onlyWhen) : undefined);
+  const personalSlack = $derived(kind === 'tool' && slackBotTool(tool) && ['user', 'me'].includes(argsMatch?.as ?? ''));
   let saving = $state(false);
 
   const allTools = $derived(
@@ -74,10 +77,44 @@
   const irreversible = $derived(kind === 'tool' && !!selectedTool?.irreversible);
   const categoryGroup = $derived(catalog.find((group) => group.category === category) ?? null);
   const excluded = $derived((categoryGroup?.tools ?? []).filter((t) => t.irreversible));
-  const covered = $derived((categoryGroup?.tools ?? []).filter((t) => !t.irreversible));
+  type RuleTool = McpAutoApproveList['categories'][number]['tools'][number];
+  const personOnly = (t: RuleTool) => !!t.person_only || personalSlackTool(t.name);
+  const canTarget = (t: RuleTool) => !personOnly(t) && (scope !== 'workspace' || t.workspace_eligible !== false);
+  const covered = $derived((categoryGroup?.tools ?? []).filter((t) => !t.irreversible && canTarget(t)));
+  const targetReady = $derived(kind === 'tool' ? !!selectedTool && canTarget(selectedTool) : covered.length > 0);
+
+  // Fetch the workspace's structured threads only when the picker is open.
+  let threads = $state.raw<RuntimeSession[]>([]);
+  let threadLoading = $state(false);
+  let threadError = $state<string | null>(null);
+  let retry = $state(0);
+  $effect(() => {
+    const id = ws.currentId;
+    void retry;
+    threads = [];
+    threadError = null;
+    threadLoading = false;
+    if (scope !== 'session' || !id) return;
+    const request = new AbortController();
+    threadLoading = true;
+    api.get<RuntimeSession[]>(`/workspaces/${id}/runtime-sessions`, request.signal).then(
+      (rows) => {
+        if (request.signal.aborted) return;
+        threads = rows.filter((s) => s.status !== 'closed');
+        threadLoading = false;
+      },
+      (e) => {
+        if (request.signal.aborted) return;
+        threadLoading = false;
+        threadError = loadErrorText(e);
+      },
+    );
+    return () => request.abort();
+  });
   // The preset session stays choosable even when it lives in another workspace.
   const sessions = $derived.by(() => {
     const list = ws.agentSessions.map((s) => ({ id: s.id, label: `${s.title} · ${s.provider}` }));
+    for (const s of threads) list.push({ id: s.id, label: `Thread · ${s.title} · ${s.provider} · ${s.id.slice(-6)}` });
     const pre = initScope?.session_id;
     if (pre && !list.some((s) => s.id === pre)) list.unshift({ id: pre, label: initScope?.session_label ?? pre });
     return list;
@@ -86,9 +123,9 @@
 
   const target = $derived(kind === 'category' ? category : tool);
   const scopeReady = $derived(
-    scope === 'global' || (scope === 'workspace' && !!workspaceId) || (scope === 'session' && !!sessionId),
+    scope === 'global' || (scope === 'workspace' && !!workspaceId) || (scope === 'session' && sessions.some((s) => s.id === sessionId)),
   );
-  const canSave = $derived(!!target && scopeReady && (!irreversible || ackIrreversible) && !saving);
+  const canSave = $derived(targetReady && scopeReady && argsMatch !== null && !personalSlack && (!irreversible || ackIrreversible) && !saving);
 
   async function save(): Promise<void> {
     if (!canSave) return;
@@ -102,7 +139,7 @@
         target_kind: kind,
         target,
         allow_irreversible: irreversible ? ackIrreversible : undefined,
-        args_match: kind === 'tool' ? argsMatch : undefined,
+        args_match: argsMatch ?? undefined,
       });
       toasts.success('Auto-approve rule created', kind === 'category' ? `${category} writes` : `otto.${tool}`);
       await onsaved();
@@ -118,11 +155,11 @@
 <Modal {title} width={560} {onclose}>
   <div class="form" data-testid="mcp-auto-approve-form">
     <fieldset class="field">
-      <legend>What runs without asking</legend>
+      <legend>What the rule covers</legend>
       <div class="seg">
         <label class="check">
           <input type="radio" name="aa-kind" value="category" bind:group={kind} />
-          <span>Every tool in a category that can change things</span>
+          <span>Eligible writes in a category</span>
         </label>
         <label class="check">
           <input type="radio" name="aa-kind" value="tool" bind:group={kind} />
@@ -137,8 +174,7 @@
         </select>
         {#if categoryGroup}
           <span class="hint">
-            Covers {covered.map((t) => t.name).join(', ') || 'no reversible tools'}, and tools added to
-            {category} later.
+            Covers {covered.map((t) => t.name).join(', ') || 'no eligible tools'} and eligible tools added to {category} later.
           </span>
           {#if excluded.length}
             <span class="hint warn-text">
@@ -153,7 +189,7 @@
           {#each catalog as group (group.category)}
             <optgroup label={group.category}>
               {#each group.tools as t (t.name)}
-                <option value={t.name.replace(/^otto\./, '')}>{t.name}{t.irreversible ? ' — irreversible' : ''}</option>
+                <option disabled={personOnly(t)} value={t.name.replace(/^otto\./, '')}>{t.name}{personOnly(t) ? ' — always asks' : t.irreversible ? ' — irreversible' : ''}</option>
               {/each}
             </optgroup>
           {/each}
@@ -182,21 +218,23 @@
           <option value="" disabled>Choose a workspace…</option>
           {#each workspaces as w (w.id)}<option value={w.id}>{w.name}</option>{/each}
         </select>
-        <span class="hint">
-          Applies to calls that land in this workspace (e.g. a PR on one of its repos). Vault, Kubernetes,
-          AWS, Jira/Confluence and improvement-edit tools act outside any one workspace — use a global or
-          session rule for those.
-        </span>
+        {#if !targetReady && target}
+          {@const msg = 'No eligible calls in this workspace. Choose a different tool or scope.'}
+          <span class="hint warn-text" use:announceShown={msg}>{msg}</span>
+        {:else}
+          <span class="hint">Only calls that act in this workspace, such as a PR on one of its repositories.</span>
+        {/if}
       {:else if scope === 'session'}
-        {#if sessions.length}
+        <LoadState what="threads" variant="compact" loading={threadLoading} error={threadError} empty={!sessions.length} onretry={() => retry++}>
+          {#snippet emptyView()}
+            <span class="hint">No agent sessions in {ws.current?.name ?? 'this workspace'}.</span>
+          {/snippet}
           <select bind:value={sessionId} aria-label="Agent session">
             <option value="" disabled>Choose a session…</option>
             {#each sessions as s (s.id)}<option value={s.id}>{s.label}</option>{/each}
           </select>
           <span class="hint">Only calls made by this agent session. The rule is removed with the session.</span>
-        {:else}
-          <span class="hint">No agent sessions in {ws.current?.name ?? 'this workspace'}.</span>
-        {/if}
+        </LoadState>
       {/if}
     </fieldset>
 
@@ -208,9 +246,21 @@
     {#if kind === 'tool'}
       <label class="field">
         <span>Only when</span>
-        <input dir="ltr" class="mono" bind:value={onlyWhen} placeholder="Optional — e.g. controller_id=<id>, job=team/app" data-testid="mcp-auto-approve-only" />
-        <span class="hint">Argument values, comma-separated: the rule covers only calls carrying all of them.</span>
+        <input dir="ltr" class="mono" bind:value={onlyWhen} aria-invalid={argsMatch === null || personalSlack}
+          placeholder={slackBotTool(tool) ? 'Optional — e.g. channel=#daily' : 'Optional — e.g. controller_id=<id>, job=team/app'} data-testid="mcp-auto-approve-only" />
+        {#if argsMatch === null}
+          {@const msg = 'Enter each argument once as name=value, separated by commas.'}
+          <span class="hint warn-text" use:announceShown={msg}>{msg}</span>
+        {:else if personalSlack}
+          {@const msg = 'Agents always need approval to act as you in Slack.'}
+          <span class="hint warn-text" use:announceShown={msg}>{msg}</span>
+        {:else}
+          <span class="hint">The call must match every name=value pair. Separate pairs with commas.</span>
+        {/if}
       </label>
+    {/if}
+    {#if (kind === 'category' && category === 'Channels') || (kind === 'tool' && slackBotTool(tool))}
+      <p class="hint">Slack rules cover bot posts and reactions. Agents always ask before acting as you.</p>
     {/if}
 
     {#if irreversible}
@@ -221,7 +271,7 @@
           explicit confirmation.
         </span>
         <label class="check">
-          <input type="checkbox" bind:checked={ackIrreversible} data-testid="mcp-auto-approve-ack" />
+          <input type="checkbox" checked={ackIrreversible} onchange={(e) => acknowledgedTool = e.currentTarget.checked ? tool : ''} data-testid="mcp-auto-approve-ack" />
           <span>Run otto.{tool} without asking — I accept it cannot be undone</span>
         </label>
       </div>

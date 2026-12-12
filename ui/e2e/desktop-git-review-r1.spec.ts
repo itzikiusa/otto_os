@@ -100,7 +100,13 @@ test('R1-015: Keep mine does not silence the next draft', async ({ page }) => {
   await subject.fill('');
   await card.getByRole('button', { name: 'Draft with agent' }).click();
   await expect(subject).toHaveValue('feat: second', { timeout: 10_000 });
-  await expect(page.getByText('Draft ready')).toBeVisible();
+  await expect(card.getByText('Drafted from the diff')).toBeVisible();
+  // Readiness is inline. A bottom-right toast used to block this button for five seconds.
+  await expect(card.locator('.wc-commit')).toBeEnabled();
+  expect(await card.locator('.wc-commit').evaluate((button) => {
+    const rect = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  })).toBe(true);
 });
 
 test('R1-015: a failed stream\'s own fragment is replaced on Retry, without asking', async ({ page }) => {

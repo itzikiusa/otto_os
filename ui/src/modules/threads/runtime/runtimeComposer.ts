@@ -445,7 +445,7 @@ export function mapChildThreadSummaries(children: readonly RuntimeSession[]): Li
       title: s.title,
       provider: sessionProviderSlug(s),
       model: s.model ?? null,
-      status: s.status,
+      status: s.status === 'idle' && s.background_tasks?.length ? 'working' : s.status,
       lastTurnStatus: s.last_turn_status ?? null,
       createdAt: s.created_at,
       updatedAt: s.last_active_at,

@@ -1,0 +1,66 @@
+// Remote computers are browser destinations. No tokens, deep links, native
+// bridge, or writes to the launching window's API base are involved.
+import type { PhoneAccessStatus } from '../../lib/api/types';
+
+type RemoteAddress = { origin: string; error: '' } | { origin: null; error: string };
+
+export function parseRemote(value: string, currentOrigin: string): RemoteAddress {
+  const raw = value.trim();
+  const invalid = { origin: null, error: 'Enter just the HTTPS address, such as https://studio.example.com.' };
+  // Check the original characters before URL resolves dot segments, drops
+  // whitespace or normalizes an empty userinfo, query or fragment.
+  if (!/^https:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:.]+\])(?::\d{1,5})?\/?$/i.test(raw)) return invalid;
+  let target: URL;
+  try {
+    target = new URL(raw);
+  } catch {
+    return invalid;
+  }
+  const host = target.hostname;
+  if (target.port === '0' || host.length > 253) return invalid;
+  if (!host.startsWith('[') && host.split('.').some((s) => !s || s.length > 63 || s.startsWith('-') || s.endsWith('-'))) {
+    return invalid;
+  }
+  if (target.origin === currentOrigin) {
+    return { origin: null, error: 'This Otto is already open. Enter the other computer’s address.' };
+  }
+  if (host === 'localhost' || host.endsWith('.localhost') || /^(?:127|0)\./.test(host) ||
+      host === '[::1]' || host === '[::]' || host.startsWith('[::ffff:')) {
+    return { origin: null, error: 'Use the remote computer’s network address.' };
+  }
+  return { origin: target.origin, error: '' };
+}
+
+export function savedRemotes(raw: string | null, currentOrigin: string): string[] {
+  if (!raw) return [];
+  try {
+    const entries: unknown = JSON.parse(raw);
+    if (!Array.isArray(entries)) return [];
+    const valid = new Set<string>();
+    for (const entry of entries) {
+      if (typeof entry !== 'string') continue;
+      const { origin } = parseRemote(entry, currentOrigin);
+      if (origin) valid.add(origin);
+    }
+    return [...valid];
+  } catch {
+    return [];
+  }
+}
+
+/** These are possible addresses, not evidence of an Otto installation.
+ *  Only suggest online Macs in the same MagicDNS domain. Never probe them. */
+export function tailnetMacs(status: Pick<PhoneAccessStatus, 'self_name' | 'devices'>, currentOrigin: string): string[] {
+  const self = status.self_name?.toLowerCase();
+  if (!self || !/^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$/.test(self)) return [];
+  const suffix = self.slice(self.indexOf('.'));
+  const results = new Set<string>();
+  for (const device of status.devices) {
+    if (!device.online || !/^(?:macos|darwin)$/i.test(device.os ?? '')) continue;
+    const name = device.dns_name?.toLowerCase();
+    if (!name || name === self || name.slice(name.indexOf('.')) !== suffix) continue;
+    const { origin } = parseRemote('https://' + name, currentOrigin);
+    if (origin) results.add(origin);
+  }
+  return [...results];
+}

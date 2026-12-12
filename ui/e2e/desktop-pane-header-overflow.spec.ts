@@ -96,7 +96,9 @@ test('minimal panes keep word + title + ⋯ and every button in the viewport', a
   await page.locator('button[title="More…"]').first().click();
   const menu = page.locator('.ctx-menu');
   await expectFullyInViewport(page, menu, 'pane overflow menu');
-  await expect(menu.getByRole('menuitem', { name: 'Restart session' })).toBeVisible();
+  await menu.getByRole('menuitem', { name: 'Manage session' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Restart session' })).toBeVisible();
+  await page.keyboard.press('Escape');
   await expect(menu.getByRole('menuitem', { name: 'Close session' })).toBeVisible();
   await menu.getByRole('menuitem', { name: 'Details' }).hover();
   await expect(page.getByRole('menuitem', { name: /^Agent: shell/ })).toBeDisabled();

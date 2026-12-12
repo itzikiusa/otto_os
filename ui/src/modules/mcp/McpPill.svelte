@@ -26,7 +26,7 @@
       case 'health':
         return v === 'healthy' ? 'ok' : v === 'unhealthy' ? 'bad' : 'neutral';
       case 'risk':
-        return v === 'read' ? 'ok' : v === 'write' ? 'warn' : v === 'dangerous' ? 'bad' : 'neutral';
+        return v === 'read' ? 'ok' : v === 'write' ? 'warn' : v === 'dangerous' || v === 'sensitive' ? 'bad' : 'neutral';
       case 'injection':
         return v === 'low' ? 'ok' : v === 'medium' ? 'warn' : v === 'high' ? 'bad' : 'neutral';
       case 'decision':

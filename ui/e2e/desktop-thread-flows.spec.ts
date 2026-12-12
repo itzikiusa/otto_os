@@ -1090,3 +1090,22 @@ test('real daemon: 12 built-in presets, a custom preset + shortcut and a built-i
   expect(bad, 'no 4xx/5xx responses').toEqual([]);
   expect(errors, 'no console errors or Svelte warnings').toEqual([]);
 });
+
+test('ten planners can be launched with independent parallelism and a separate synthesis', async ({ page }) => {
+  const m = await setup(page);
+  await page.goto('/#/threads/new');
+  await page.getByTestId('new-thread-input').fill('/feat Compare release plans');
+  await page.getByTestId('flow-quick-options-toggle').click();
+  const planners = page.getByTestId('flow-quick-planners');
+  await planners.fill('10');
+  const parallel = page.getByTestId('flow-quick-parallel');
+  await parallel.fill('10');
+  await parallel.blur();
+  await expect(page.getByTestId('flow-quick-config')).toContainText('10 planners, then one synthesis.');
+  await page.getByTestId('flow-launch').click();
+  await expect.poll(() => m.starts.length).toBe(1);
+  const config = m.starts[0].config_override;
+  expect(config.max_parallel_agents).toBe(10);
+  expect(config.extra_planners).toHaveLength(9);
+  expect(config.max_worktrees).toBeUndefined();
+});

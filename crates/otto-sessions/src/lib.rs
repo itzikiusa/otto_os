@@ -5,6 +5,7 @@
 pub mod accounts;
 pub mod admission;
 mod agy;
+pub mod attention;
 pub mod build_budget;
 pub mod grid;
 pub mod host_util;

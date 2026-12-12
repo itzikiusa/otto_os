@@ -20,7 +20,8 @@ export interface RuntimeComposerDraft {
   images: ComposerFile[];
   /** `undefined` = inherit `session.model`; `null` = explicit "Default model". */
   model: string | null | undefined;
-  effort: EffortLevel | null;
+  /** null inherits the thread's effort, '' explicitly clears a pin. */
+  effort: EffortLevel | '' | null;
   pickedMode: RuntimeAccessMode | null;
   sending: boolean;
   reopening: boolean;

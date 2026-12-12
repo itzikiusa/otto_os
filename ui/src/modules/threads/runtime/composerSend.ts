@@ -2,7 +2,7 @@
 // works, after T3 Code's (MIT, Copyright (c) 2026 T3 Tools Inc.)
 // apps/web/src/components/chat/composerSend.logic.ts: idle → Send; working
 // with an empty draft → Stop; working with a draft → the person's mid-turn
-// delivery (Queue by default; Steer from the toolbar ⋯ › View), and ⌘↵
+// delivery (Steer by default where supported, Queue otherwise), and ⌘↵
 // (Ctrl+↵ off macOS) the other one. Steering goes the queue bar's way
 // (`delivery: 'steer'`, the daemon's deliver_busy); an agent without the
 // `steer` capability only queues, and the button says so. Pure
@@ -10,6 +10,12 @@
 
 export type MidTurn = 'queue' | 'steer';
 export type PrimaryAction = 'send' | 'stop' | MidTurn;
+
+/** Claude's autonomous turn may end before it reads new user input. Keep
+ *  the button, shortcut and queue actions in sync with the daemon. */
+export function canSteerTurn(supported: boolean, provider: string | undefined, ownTurn: boolean): boolean {
+  return supported && !(provider === 'claude' && ownTurn);
+}
 
 export function primaryAction(o: { running: boolean; canSend: boolean; pref: MidTurn; canSteer: boolean }): PrimaryAction {
   if (!o.running) return 'send';

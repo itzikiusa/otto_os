@@ -768,7 +768,7 @@
   .ctx-menu.ctx-wide { max-inline-size: min(360px, var(--ctx-max-width)); }
   @media (pointer: coarse) {
     .ctx-keys { display: none; }
-    .ctx-item { min-height: 40px; padding-block: 6px; padding-inline: 10px 12px; }
+    .ctx-item { min-height: 44px; padding-block: 6px; padding-inline: 10px 12px; }
   }
   .ctx-item.danger .ctx-icon { color: var(--danger); }
   .ctx-icon-gap { width: 13px; flex-shrink: 0; }

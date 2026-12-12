@@ -568,6 +568,24 @@ Merging back checks the original branch and HEAD, file ownership, and overlap
 with working-copy changes while preserving your index. Non-Git work runs
 serially in the selected directory. Delta re-review requires Git.
 
+## Choosing workers
+
+In the launch options for a preset with **Multiple planners** enabled on a plan
+or scan, set **Planners** to 10 and **Parallel agents** to 10 to request ten
+simultaneous jobs. Planners beyond the preset’s assigned models repeat the
+planner role. Existing assigned models keep their settings. After all
+planners finish, one separate agent combines their answers. Each planner
+gets room in the comparison, and long excerpts are marked as truncated.
+
+**Parallel agents** limits jobs that may run together. The **Worktrees**
+setting also caps isolated Git jobs. Non-Git writes run one at a time.
+Linked planning and review jobs run in batches up to the linked thread
+limit in Settings → Threads. A full group can refuse new work. Close an
+unused linked thread before resuming. A provider’s own limits on nested
+subagents are separate. A worker waiting for input or a build lock appears
+separately from working agents. A failed run can resume from its saved
+answers, even after restarting Otto.
+
 ## Models, token use and command budgets
 
 Choose a provider, model and effort per role. Explicit model picks stay
@@ -594,7 +612,7 @@ also lease it for an active flow agent. Lock wait is reported separately
 and extends the wall-clock time available for a turn without spending its
 active-time budget. Each step sets an active-time
 allowance for its workers. A step with a zero budget in the API inherits the
-preset default. Parallel workers contribute to the same step's allowance.
+preset default. Each parallel worker has its own active-time allowance.
 
 The watchdog samples free space on the workspace and scratch volumes and
 checks host RAM. It pauses an active flow when free disk falls below the

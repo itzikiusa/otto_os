@@ -169,6 +169,7 @@ impl FlowAgentExecutor for MockFlowExecutor {
     }
 }
 
+mod capacity;
 mod multirepo;
 mod record;
 mod security;

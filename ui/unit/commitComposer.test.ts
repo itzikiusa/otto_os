@@ -33,6 +33,24 @@ test('typed text is kept per repo and cleared when emptied', () => {
   assert.equal(c.readComposer('r1').body, '');
 });
 
+test('a successful commit retires only its submitted draft, even after the panel unmounts', () => {
+  const ends: ((repo: string, committed?: string) => void)[] = [];
+  const local = new Map<string, string>();
+  const c = composer({}, ends, local);
+  const old = { subject: ' fix: x ', body: ' why\n', draftedAt: 123 };
+  c.writeComposer('r1', old);
+  c.writeComposer('r2', old);
+  ends[0]('r1');
+  assert.equal(c.readComposer('r1').body, old.body, 'a tab close does not discard edits');
+  ends[0]('r1', 'fix: x\n\nwhy');
+  assert.equal(local.has('otto_commit_composer:r1'), false);
+  assert.equal(composer({}, [], local).readComposer('r1').subject, '');
+  assert.equal(c.readComposer('r2').subject, old.subject);
+  c.writeComposer('r1', { ...old, body: 'follow up' });
+  ends[0]('r1', 'fix: x\n\nwhy');
+  assert.equal(c.readComposer('r1').body, 'follow up', 'edits during commit survive');
+});
+
 test('the typed text survives a restart (a fresh module and session) and expires after two weeks (G-137)', () => {
   const local = new Map<string, string>();
   composer({}, [], local).writeComposer('r1', { subject: 'wip: lunch', body: 'half', draftedAt: null });
@@ -134,4 +152,15 @@ test('streamCommitDraft reports the text so far, then resolves with the draft', 
   assert.equal(JSON.stringify(posted[0]), JSON.stringify(['/repos/r1/draft-commit-message', { stream: true }]));
   await assert.rejects(c.streamCommitDraft('r1', () => {}, new AbortController().signal), /Not logged in/);
   assert.equal((await c.streamCommitDraft('r1', () => {}, new AbortController().signal)).message, 'plain');
+});
+
+test('Undo restores the submitted text after leaving Changes without replacing a newer draft', async () => {
+  const c = composer({ api: { post: async () => ({ status: {} }) } });
+  const message = { subject: 'feat: previous', body: 'details', draftedAt: null };
+  await c.undoCommit('r1', 'sha1', message);
+  assert.equal(c.readComposer('r1').subject, message.subject);
+  assert.equal(c.readComposer('r1').body, 'details');
+  c.writeComposer('r1', { ...message, subject: 'next' });
+  await c.undoCommit('r1', 'sha2', message);
+  assert.equal(c.readComposer('r1').subject, 'next');
 });

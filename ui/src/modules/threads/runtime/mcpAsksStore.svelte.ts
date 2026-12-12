@@ -18,8 +18,8 @@ class McpAsks {
   all = $state<McpApproval[]>([]);
   /** Threads with a pending card (the inbox's "Approval"). */
   private waitingIds = $derived(new Set(this.all.filter((a) => a.status === 'pending').map((a) => a.requested_by_session_id)));
-  /** Tools a rule may only cover with the second toggle (never "Always"). */
-  private irreversible = $state<ReadonlySet<string>>(new Set());
+  /** Never offer "Always" before the daemon confirms a tool is reversible. */
+  private reversible = $state<ReadonlySet<string>>(new Set());
   private autoApproveLoaded = false;
   private users = 0;
   private poller: Poller | null = null;
@@ -44,7 +44,11 @@ class McpAsks {
     if (this.all.length > 0 && !this.autoApproveLoaded && auth.can('mcp', 'admin')) {
       this.autoApproveLoaded = true;
       void api.get<McpAutoApproveList>('/mcp/auto-approve').then(
-        (l) => (this.irreversible = new Set(l.categories.flatMap((c) => c.tools.filter((t) => t.irreversible).map((t) => t.name.replace(/^otto\./, ''))))),
+        (l) => {
+          this.reversible = new Set(l.categories.flatMap((c) => c.tools
+            .filter((t) => t.irreversible === false && t.workspace_eligible !== false && !t.person_only)
+            .map((t) => t.name.replace(/^otto\./, ''))));
+        },
         () => {
           this.autoApproveLoaded = false;
         },
@@ -80,7 +84,7 @@ class McpAsks {
       (id, tool) => resourceAccess.can('mcp_server', id, 'approve', 'mcp', 'admin', tool),
       () => auth.can('mcp', 'admin'),
     );
-    return askAsPending(a, { canDecide, always: canDecide && canAlways(a, this.irreversible, auth.can('mcp', 'admin')) });
+    return askAsPending(a, { canDecide, always: canDecide && canAlways(a, this.reversible, auth.can('mcp', 'admin')) });
   }
 
   /** Answer a dock row (`mcp:<id>`). Throws on failure (the caller toasts). */
@@ -88,7 +92,10 @@ class McpAsks {
     const a = this.all.find((x) => MCP_ASK + x.id === rowId);
     if (!a || !isMcpAsk(rowId)) return;
     const { approved, always } = askDecision(decision);
-    if (always && a.tool && a.workspace_id) {
+    if (always) {
+      if (!this.asRow(a).options.some((o) => o.decision === 'accept_always')) {
+        throw new Error('This request needs a one-time decision.');
+      }
       await api.post('/mcp/auto-approve', { scope: 'workspace', workspace_id: a.workspace_id, target_kind: 'tool', target: a.tool });
     }
     await mcpCpApi.cpDecide(a.id, { approved });

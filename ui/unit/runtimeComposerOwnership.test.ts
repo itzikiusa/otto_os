@@ -2,11 +2,27 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { snapshotDraft, acknowledgeComposer } from '../src/lib/stores/runtimeDraftPersistence.ts';
 import { componentFunctions } from './componentFunctions.ts';
+import { midTurnDelivery } from '../src/modules/threads/runtime/composerSend.ts';
 import { loadSource } from './sourceHarness.ts';
 
 // No agents picked as chips: submit sends to the thread's own agent.
 const sendHelpers = { snapshotDraft, acknowledgeComposer, assembleComposerMessage: (text: string) => text, askTargets: { for: () => [] }, askFromComposer: async () => {} };
 const component = new URL('../src/modules/threads/runtime/RuntimeThread.svelte', import.meta.url);
+
+test('unsupported steering falls back quietly on ordinary sends', () => {
+  const notices: string[] = [];
+  const state = componentFunctions(component, ['midTurn'], {
+    running: true, draft: {}, agentName: 'Gemini', canSteer: false,
+    threadPrefs: { midTurn: 'steer' }, midTurnDelivery,
+    toasts: { info: (message: string) => notices.push(message) },
+  });
+  assert.equal(state.midTurn(false), 'queue');
+  assert.equal(state.midTurn(false), 'queue');
+  assert.deepEqual(notices, []);
+  state.threadPrefs.midTurn = 'queue';
+  assert.equal(state.midTurn(true), 'queue');
+  assert.equal(notices.length, 1);
+});
 
 test('with agents picked as chips, submit asks them and never prompts this thread', async () => {
   const asked: unknown[][] = [];
@@ -421,4 +437,29 @@ test('a delete that fails after another identity signed in does not bring the ol
   assert.equal(drafts.for('A').text, '');
   assert.ok(drafts.owns('A', drafts.for('A')), 'the thread still exists: u2 gets a real draft, not a throwaway (R2-010)');
   assert.deepEqual(disposed, ['A'], 'its writer stops');
+});
+
+test('editing a queued prompt preserves explicit defaults and clears unrelated draft overrides before the first save', () => {
+  const saved: unknown[] = [];
+  const draft = {
+    text: 'also', images: [], model: 'later model', effort: 'high', pickedMode: 'full-access',
+    provider: 'other', freshContext: true,
+    flushSave() { saved.push([this.model, this.effort, this.pickedMode, this.provider, this.freshContext]); },
+  };
+  const { restorePoppedQueuedMessageToDraft } = loadSource(
+    new URL('../src/modules/threads/runtime/runtimeRetryRestore.ts', import.meta.url),
+    {
+      '../../../lib/api/client': {},
+      '../../../lib/stores/runtimeDraftPersistence': {},
+      '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { for: () => draft } },
+      '../../../lib/toastError': {},
+      './runtimeComposer': { mergeQueuedEdit: (current: string, queued: string) => current + '\n' + queued },
+    },
+  );
+  restorePoppedQueuedMessageToDraft({
+    activeSessionId: 'B', editedSessionId: 'A', text: 'hello 👨‍👩‍👧‍👦', restoredAtts: [],
+    settings: { model: '', effort: '', plan: false }, focusComposer: () => assert.fail('focus moved away from B'),
+  });
+  assert.deepEqual(saved, [[null, '', null, null, false]]);
+  assert.equal(draft.text, 'also\nhello 👨‍👩‍👧‍👦');
 });

@@ -21,7 +21,7 @@ import { bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForegroun
 import { whenIdle } from '../lazy-component.svelte';
 import { toastError } from '../toastError';
 import { loadErrorText } from '../loadError';
-import { flaggedIds, forget, mergeAttention, noticeIsNew, parseAttention, raise, see, serializeAttention, type Attention } from '../attention';
+import { SessionAttention } from '../attention';
 
 /** Persisted raise/seen times behind the "needs you" flag (lib/attention.ts). */
 export const LS_ATTENTION = 'otto_attention_v2';
@@ -37,8 +37,13 @@ const EXITED_BACKGROUND_GRACE_MS = 30_000;
 // The main window keeps the legacy unprefixed keys.
 const LS_CURRENT = 'otto_workspace';
 
+/** WS changes since one list request started, even after the frame batch
+ *  flushed. Scoped to that request so a later reconnect can repair gaps. */
+type SessionUpdates = Map<Id, Pick<Partial<Session>, 'status' | 'last_active_at' | 'prompt_waiting'> | null>;
+
 /** Boot-time shown-list requests for the saved workspace (perf G3). */
 interface BootSessions {
+  updates: SessionUpdates;
   key: string;
   own: Promise<Session[]>;
   scratch: Promise<Session[]>;
@@ -141,6 +146,8 @@ class WorkspaceStore {
    *  workspace + query + token match; dropped when the saved id isn't the one
    *  selected. Keyed `${token}|${wsId}|${query}`. */
   private bootSessions: BootSessions | null = null;
+  private ownUpdates: SessionUpdates | null = null;
+  private otherUpdates: SessionUpdates | null = null;
   /** `session_status` row stamps queued for the next frame (perf R6): a burst
    *  of N events is ONE `sessions` write, not N id-map + bucket rebuilds.
    *  `statusMap` is still written per event (dots / badges stay live). */
@@ -215,21 +222,10 @@ class WorkspaceStore {
   /** global session-status map (fed by loads + events WS) */
   statusMap: Record<Id, SessionStatus> = $state({});
 
-  /** "Needs you" flags, a raise/lower flag per session (lib/attention.ts):
-   *  RAISED by the daemon's `session_attention` event (and its `:waiting`
-   *  notice when session notices are on) — an agent's turn ended (Working →
-   *  Idle, confirmed idle for a while: monitor.rs) or it raised a permission
-   *  / question prompt (see {@link markNeedsYou}); LOWERED when the operator
-   *  enters / focuses the session (even doing nothing), sends it input, or it
-   *  resumes / exits ({@link clearNeedsYou}); it stays down until the next
-   *  turn end or prompt. Never "on" just because a session is idle. Mirrors
-   *  `attention` (persisted, so a reload neither drops an unseen flag nor
-   *  re-raises a seen one). */
-  private attention: Attention = parseAttention(lsGet(LS_ATTENTION));
-  needsYou: Record<Id, boolean> = $state(Object.fromEntries(flaggedIds(this.attention).map((id) => [id, true])));
-  /** Flags restored from storage whose session's status isn't known yet:
-   *  once it is, a working / exited one is stale ({@link settleRestoredFlag}). */
-  private restoredFlags = new Set<Id>(flaggedIds(this.attention));
+  private attention = new SessionAttention(
+    () => lsGet(LS_ATTENTION), value => lsSet(LS_ATTENTION, value), flags => (this.needsYou = flags),
+  );
+  needsYou: Record<Id, boolean> = $state(this.attention.flags);
   /** The app window is visible and focused (App.svelte keeps it current):
    *  only then does an on-screen session count as "seen". */
   operatorPresent = $state(true);
@@ -347,6 +343,30 @@ class WorkspaceStore {
     );
   });
 
+  private recordListUpdate(id: Id, change: Partial<Session> | null): void {
+    for (const updates of [this.ownUpdates, this.otherUpdates, this.bootSessions?.updates]) {
+      if (updates) updates.set(id, change ? { ...updates.get(id), ...change } : null);
+    }
+  }
+
+  /** Merge each in-flight event exactly once into the fetched rows. A
+   *  pre-request queued stamp, in contrast, must not undo the snapshot. */
+  private adoptSnapshot(rows: Session[], updates: SessionUpdates, unknown?: Set<Id>): Session[] {
+    const next = updates.size ? rows.flatMap(row => {
+      const delta = updates.get(row.id);
+      if (delta === null) return []; // removed during the request
+      return delta ? { ...row, ...delta } : row;
+    }) : rows;
+    for (const s of next) {
+      if (unknown?.has(s.id)) continue; // kept only because the by-id fetch failed
+      this.pendingStatus.delete(s.id);
+      this.statusMap[s.id] = s.status;
+      if (!updates.has(s.id) && !s.prompt_waiting && s.status !== 'idle') this.attention.resolve(s.id);
+      else if (s.prompt_waiting !== undefined) this.attention.setPrompt(s.id, s.prompt_waiting);
+    }
+    return next;
+  }
+
   /** Load sessions of every non-current workspace (Agents and Threads)
    *  in one call (`GET /sessions`, live rows only, owner-scoped per workspace).
    *  A failure keeps the previous rows. */
@@ -355,10 +375,15 @@ class WorkspaceStore {
     const token = getToken();
     const selection = this.selectionGeneration;
     const others = new Set(this.workspaces.filter((w) => w.id !== this.currentId).map((w) => w.id));
+    this.otherUpdates = null;
     if (others.size === 0) { this.otherWsSessions = []; this.otherWsLoaded = true; this.otherWsLoadedAt = Date.now(); return; }
     // Only rows the grouped view can show (foreground agents): background
     // engine sessions of every workspace used to ride along. A failure keeps the old groups.
+    const updates: SessionUpdates = new Map();
+    this.otherUpdates = updates;
     const rows = await api.get<Session[]>('/sessions?archived=false&foreground=true').catch(() => null);
+    if (updates !== this.otherUpdates) return;
+    this.otherUpdates = null;
     if (token === getToken() && selection === this.selectionGeneration && (this.allWorkspaces || this.otherWsWanted)) {
       this.otherWsLoaded = true;
       if (rows) this.otherWsLoadedAt = Date.now();
@@ -366,9 +391,7 @@ class WorkspaceStore {
     if (!rows) return;
     if (token !== getToken() || selection !== this.selectionGeneration || (!this.allWorkspaces && !this.otherWsWanted)) return;
     const flat = rows.filter((s) => others.has(s.workspace_id) && !s.archived && visibleOnThisDevice(s));
-    this.otherWsSessions = flat;
-    // Seed statuses without clobbering fresher event-fed values.
-    for (const s of flat) if (!(s.id in this.statusMap)) this.statusMap[s.id] = s.status;
+    this.otherWsSessions = this.adoptSnapshot(flat, updates);
     // Prune statusMap entries for sessions no longer present anywhere (left
     // workspaces, reaped sessions) so the map doesn't grow without bound.
     this.pruneStatusMap();
@@ -422,6 +445,8 @@ class WorkspaceStore {
   archivedAgentSessions: Session[] = $derived(this.archivedSessions.filter((s) => !isThreadSurfaceSession(s) && !hiddenFromAgents(s)));
   /** At least one page was loaded for the current selection. */
   archivedLoaded = $state(false);
+  archivedPages = $state(0);
+  archivedError = $state<string | null>(null);
   archivedLoading = $state(false);
   /** Older archived rows exist beyond what is loaded ("Load more"). */
   archivedHasMore = $state(false);
@@ -466,42 +491,23 @@ class WorkspaceStore {
     return router.module === 'threads' ? id === this.activeThreadId || router.parts[1] === id : id === this.activeSessionId && (router.module === '' || router.module === 'agents');
   }
 
-  /** `write`: 'merge' folds in what other windows stored since (so a stale
-   *  window never erases their raises / seens), 'replace' writes as-is (a
-   *  forgotten session), 'none' only adopts (a storage event). */
-  private setAttention(next: Attention, write: 'merge' | 'replace' | 'none' = 'merge'): void {
-    if (next === this.attention) return;
-    if (write === 'merge') next = mergeAttention(parseAttention(lsGet(LS_ATTENTION)), next);
-    this.attention = next;
-    if (write !== 'none') lsSet(LS_ATTENTION, serializeAttention(next));
-    const flags: Record<Id, boolean> = {};
-    for (const id of flaggedIds(next)) flags[id] = true;
-    const prev = Object.keys(this.needsYou);
-    const now = Object.keys(flags);
-    if (prev.length !== now.length || now.some((id) => !this.needsYou[id])) this.needsYou = flags;
-  }
-
-  /** Raise a session's flag: its agent finished a turn, or it is blocked on
-   *  the operator (prompt / permission). `noticeAt`: the daemon time of the
-   *  notice behind it; `restore`: re-derived from an unread notice on load. */
   markNeedsYou(id: Id, opts: { noticeAt?: number; restore?: boolean } = {}): void {
-    // A reload re-deriving from an unread notice: only one newer than the
-    // last notice answered for this session counts (daemon clock vs daemon
-    // clock). The raise itself is stamped on this client's clock.
-    if (opts.restore && opts.noticeAt !== undefined && !noticeIsNew(this.attention, id, opts.noticeAt)) return;
     const was = this.needsYou[id] === true;
-    // Stamped on this client's clock; a raise that FOLLOWS a lower in the
-    // same millisecond is still later than it.
-    const at = Math.max(Date.now(), (this.attention.seen[id] ?? -Infinity) + 1);
-    this.setAttention(raise(this.attention, id, at, this.watching(id), opts.noticeAt));
-    // Needing the operator while not on screen is unread activity too.
+    if (!opts.restore) this.recordListUpdate(id, {}); // a live hook can precede the idle tick
+    this.attention.mark(id, this.watching(id), opts);
     if (!was && this.needsYou[id] && id !== this.activeSessionId) this.unread = { ...this.unread, [id]: true };
   }
 
-  /** Another window (popout, side pane) wrote its flags: merge them in —
-   *  the latest raise and the latest seen per session win. */
-  reloadAttention(): void {
-    this.setAttention(mergeAttention(this.attention, parseAttention(lsGet(LS_ATTENTION))), 'none');
+  reloadAttention(): void { this.attention.reload(); }
+  clearNeedsYou(id: Id, noticeAt?: number): void { this.attention.acknowledge(id, noticeAt); }
+  restoredFlagIds(): Id[] { return [...this.attention.restored]; }
+  settleRestoredFlag(id: Id, status: string): void {
+    if (this.attention.restored.delete(id) && status !== 'idle') this.clearNeedsYou(id);
+  }
+
+  private forgetAttention(id: Id): void {
+    this.pendingStatus.delete(id);
+    this.attention.forget(id);
   }
 
   /** Reload the current workspace's in-flight workflow runs (delegates to
@@ -516,40 +522,14 @@ class WorkspaceStore {
     workflowRuns.apply(ev, this.currentId);
   }
 
-  /** Lower a session's flag: the operator entered / focused it or sent it
-   *  input, or what it waited on is resolved (working again, exited). It
-   *  stays down until a LATER raise. */
-  clearNeedsYou(id: Id, noticeAt?: number): void {
-    this.restoredFlags.delete(id);
-    // A lower that follows a raise (even one stamped a millisecond ahead) wins.
-    this.setAttention(see(this.attention, id, Math.max(Date.now(), this.attention.raised[id] ?? -Infinity), noticeAt));
-  }
-
-  /** Restored flags still waiting for their session's status (App reads
-   *  `statusMap` for these and calls {@link settleRestoredFlag}). */
-  restoredFlagIds(): Id[] {
-    return [...this.restoredFlags];
-  }
-
-  /** A restored flag's session status is known: a session that is working
-   *  again or has exited no longer needs the operator (the live
-   *  `session_status` rule, applied once to what storage brought back). A
-   *  flag raised in THIS run is never touched here. */
-  settleRestoredFlag(id: Id, status: string): void {
-    if (!this.restoredFlags.delete(id)) return;
-    if (status === 'working' || status === 'running' || status === 'exited' || status === 'reconnectable') this.clearNeedsYou(id);
-  }
-
-  /** A session is gone for good: drop its flag history too. */
-  private forgetAttention(id: Id): void {
-    this.setAttention(forget(this.attention, id), 'replace');
-  }
-
   async load(): Promise<void> {
     const generation = ++this.loadGeneration;
     const token = getToken();
     if (this.loadedToken !== token) {
       this.loadedToken = token;
+      this.attention.resetLive();
+      this.pendingStatus.clear();
+      this.statusMap = {};
       ++this.selectionGeneration;
       this.workspaces = [];
       this.currentId = null;
@@ -624,7 +604,7 @@ class WorkspaceStore {
     const own = api.get<Session[]>(`/workspaces/${wsId}/sessions${q}`);
     own.catch(() => {});
     const scratch = api.get<Session[]>(`/workspaces/${SCRATCH_WORKSPACE_ID}/sessions${q}`).catch(() => [] as Session[]);
-    return { key: `${token}|${wsId}|${q}`, own, scratch };
+    return { key: `${token}|${wsId}|${q}`, own, scratch, updates: new Map() };
   }
 
   private workspaceSelectionRequest = 0;
@@ -855,6 +835,8 @@ class WorkspaceStore {
     ++this.archivedGeneration;
     this.archivedSessions = [];
     this.archivedLoaded = false;
+    this.archivedPages = 0;
+    this.archivedError = null;
     this.archivedLoading = false;
     this.archivedHasMore = false;
     this.hasArchived = false;
@@ -870,6 +852,7 @@ class WorkspaceStore {
     const scopes = [this.currentId, SCRATCH_WORKSPACE_ID].filter((w, i, a): w is Id => !!w && a.indexOf(w) === i);
     const todo = scopes.filter((w) => !more || this.archivedCursor[w] != null);
     this.archivedLoading = true;
+    this.archivedError = null;
     try {
       const pages = await Promise.all(
         todo.map((w) => {
@@ -896,8 +879,13 @@ class WorkspaceStore {
       next.sort((a, b) => b.created_at.localeCompare(a.created_at));
       this.archivedSessions = next;
       this.archivedLoaded = true;
+      this.archivedPages++;
       this.archivedHasMore = scopes.some((w) => this.archivedCursor[w] != null);
       if (next.length > 0) this.hasArchived = true;
+    } catch (error) {
+      if (generation !== this.archivedGeneration) return;
+      this.archivedError = loadErrorText(error);
+      throw error;
     } finally {
       if (generation === this.archivedGeneration) this.archivedLoading = false;
     }
@@ -966,6 +954,8 @@ class WorkspaceStore {
       const boot =
         this.bootSessions && this.bootSessions.key === `${getToken()}|${wsId}|${q}` ? this.bootSessions : null;
       if (boot) this.bootSessions = null;
+      const updates: SessionUpdates = boot?.updates ?? new Map();
+      this.ownUpdates = updates;
       // Ids whose `?ids=` chunk FAILED. A failed chunk (timeout, 5xx, the
       // daemon going down mid-resync) says nothing about those sessions, and
       // reading it as "gone" closed the user's tabs and panes for good
@@ -1025,17 +1015,13 @@ class WorkspaceStore {
       // sees every session. Drives tabs/Navigator/agents list consistently since
       // they all derive from `this.sessions`. The setter re-runs this so flips
       // apply live.
-      const next = all.filter(visibleOnThisDevice);
-      // The fetched rows are the truth: a stamp queued before they arrived
-      // must not re-apply an older status over them on the next frame.
-      for (const s of next) this.pendingStatus.delete(s.id);
-      this.sessions = next;
-      for (const s of next) this.statusMap[s.id] = s.status;
+      this.sessions = this.adoptSnapshot(all.filter(visibleOnThisDevice), updates, unknown);
       this.pruneStatusMap();
       if (opts.reconcile !== false) this.reconcileTabs(unknown);
     } catch (e) {
       if (current()) this.sessionsError = loadErrorText(e);
     } finally {
+      if (generation === this.sessionsGeneration) this.ownUpdates = null;
       if (current()) this.sessionsLoading = false;
     }
   }
@@ -1959,7 +1945,18 @@ class WorkspaceStore {
         break;
       }
       case 'session_attention': {
-        if (ev.reason === 'prompt') this.markNeedsYou(ev.session_id);
+        const id = ev.session_id;
+        if (ev.reason === 'prompt_open' || ev.reason === 'prompt_closed') {
+          const waiting = ev.reason === 'prompt_open';
+          this.recordListUpdate(id, { prompt_waiting: waiting });
+          if (waiting) this.attention.setPrompt(id, true);
+          else this.attention.resolve(id);
+          this.patchSession(id, s => ({ ...s, prompt_waiting: waiting }));
+        } else if (ev.reason === 'prompt') {
+          this.markNeedsYou(id);
+        } else if (this.needsYou[id] && !this.attention.isPrompting(id)) {
+          this.clearNeedsYou(id);
+        }
         break;
       }
       case 'session_status': {
@@ -1980,18 +1977,15 @@ class WorkspaceStore {
         // of whatever the row said when the list loaded (a session that just
         // went working → idle showed "37m idle · suspending…").
         // Coalesced (R6): one `sessions` write per frame for a burst.
-        this.queueStatus(ev.session_id, { status: ev.status, at: new Date().toISOString() });
-        // The agent resuming work means the operator already responded to
-        // whatever it was blocked on — clear the sticky "needs you" flag. Also
-        // clear it once the session exits or becomes reconnectable: a dead agent
-        // can't need you, so it shouldn't keep a stale badge.
-        if (
-          ev.status === 'working' ||
-          ev.status === 'running' ||
-          ev.status === 'exited' ||
-          ev.status === 'reconnectable'
-        ) {
-          this.clearNeedsYou(ev.session_id);
+        const at = new Date().toISOString();
+        this.recordListUpdate(ev.session_id, {
+          status: ev.status, last_active_at: at, ...(ev.status === 'idle' ? {} : { prompt_waiting: false }),
+        });
+        this.queueStatus(ev.session_id, { status: ev.status, at });
+        // Resolving, restarting or leaving the process ends any active prompt.
+        if (ev.status !== 'idle') {
+          if (this.attention.isPrompting(ev.session_id)) this.patchSession(ev.session_id, s => ({ ...s, prompt_waiting: false }));
+          this.attention.resolve(ev.session_id);
         }
         // R11: a finished workflow STEP session (PTY suspended → reconnectable, or
         // exited) no longer needs a tab. Auto-close it to declutter — but KEEP the
@@ -2060,6 +2054,7 @@ class WorkspaceStore {
         break;
       }
       case 'session_removed': {
+        this.recordListUpdate(ev.session_id, null);
         delete this.statusMap[ev.session_id];
         this.forgetAttention(ev.session_id);
         if (this.unread[ev.session_id]) {

@@ -14,27 +14,21 @@ pub(super) struct ParsedAgentState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CollabKind {
     Spawn,
-    SendInput,
-    Wait,
+    Observe,
     Close,
     Resume,
 }
 
 pub(super) fn normalize_collab_tool(raw: &str) -> CollabKind {
     match raw {
-        "sendInput" | "send_input" => CollabKind::SendInput,
-        "wait" | "waitForAgents" | "wait_for_agents" => CollabKind::Wait,
+        "spawnAgent" | "spawn_agent" => CollabKind::Spawn,
         "closeAgent" | "close_agent" => CollabKind::Close,
-        "resumeAgent" | "resume_agent" => CollabKind::Resume,
-        _ => CollabKind::Spawn,
+        "resumeAgent" | "resume_agent" | "sendInput" | "send_input" | "followupTask"
+        | "followup_task" => CollabKind::Resume,
+        // wait, listAgents, sendMessage and interruptAgent report target
+        // states. None of those calls creates another worker.
+        _ => CollabKind::Observe,
     }
-}
-
-pub(super) fn item_status_is_terminal(it: &Value) -> bool {
-    matches!(
-        it.get("status").and_then(Value::as_str),
-        Some("completed" | "failed" | "declined")
-    )
 }
 
 pub(super) fn str_any(v: &Value, keys: &[&str]) -> Option<String> {

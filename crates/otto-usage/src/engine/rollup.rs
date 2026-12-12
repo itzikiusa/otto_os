@@ -21,6 +21,12 @@ const ROLLUP_REFRESH_CHUNK: usize = 14;
 /// On-disk checkpoint for rollup backfill completion and pending dirty dates.
 const ROLLUP_STATE_FILE: &str = "rollup_state.json";
 
+/// For date discovery, read only the date column from each source. Replayed
+/// durable rows share an event_date (part of the replacement key), so DISTINCT
+/// gives the same set before and after merges. Totals still need usage_accounted.
+const RAW_EVENT_DATES_SQL: &str = "SELECT DISTINCT toString(event_date) AS d FROM (\
+    SELECT event_date FROM usage_events UNION ALL SELECT event_date FROM usage_events_durable)";
+
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct PersistedRollupState {
     backfilled: bool,
@@ -45,8 +51,8 @@ pub(super) struct RollupDirtyState {
     purged_dates: BTreeSet<String>,
     /// In-memory only: dirty dates confirmed to have raw rows in ClickHouse
     /// during this process (live writes / just-probed crash-recovery dates).
-    /// Skips the redundant `SELECT DISTINCT ... FROM usage_accounted` (FINAL)
-    /// probe before `DELETE + INSERT`, while disk-reloaded dates still probe.
+    /// Skips the redundant date probe before `DELETE + INSERT`, while
+    /// disk-reloaded dates still probe.
     confirmed_present: BTreeSet<String>,
     seq: u64,
 }
@@ -300,10 +306,7 @@ impl UsageEngine {
 
             if existing == 0 || (state_file_exists && !backfilled_persisted) {
                 let raw_dates_rows = exec
-                    .query_rows(
-                        "SELECT DISTINCT toString(event_date) AS d \
-                         FROM usage_accounted ORDER BY d",
-                    )
+                    .query_rows(&format!("{RAW_EVENT_DATES_SQL} ORDER BY d"))
                     .await?;
                 let all_dates: Vec<String> = raw_dates_rows
                     .into_iter()
@@ -353,10 +356,9 @@ impl UsageEngine {
                 // keeping any persisted dirty dates from `rollup_state.json`
                 // and never touching older expired months.
                 let recent_rows = exec
-                    .query_rows(
-                        "SELECT DISTINCT toString(event_date) AS d \
-                         FROM usage_accounted WHERE event_date >= today() - 1",
-                    )
+                    .query_rows(&format!(
+                        "{RAW_EVENT_DATES_SQL} WHERE event_date >= today() - 1"
+                    ))
                     .await?;
                 let recent_dates: Vec<String> = recent_rows
                     .into_iter()
@@ -401,7 +403,7 @@ impl UsageEngine {
 
             // Purged dates rebuild unconditionally; expired (<= cutoff) dates
             // are insert-only; near-cutoff or unconfirmed dates (e.g. reloaded
-            // from disk after restart) verify `usage_accounted` before issuing
+            // from disk after restart) verify raw presence before issuing
             // `DELETE`, so rollup rows whose raw data was already expired or
             // removed are never erased.
             for (d, _) in chunk {
@@ -416,8 +418,7 @@ impl UsageEngine {
                 let in_list = format_date_in_list(&unconfirmed_dates);
                 let present_rows = exec
                     .query_rows(&format!(
-                        "SELECT DISTINCT toString(event_date) AS d \
-                         FROM usage_accounted WHERE event_date IN ({in_list})"
+                        "{RAW_EVENT_DATES_SQL} WHERE event_date IN ({in_list})"
                     ))
                     .await?;
                 let present: BTreeSet<String> = present_rows

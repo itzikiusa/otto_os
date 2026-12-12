@@ -213,3 +213,22 @@ test('PathResolveCache deduplicates in-flight batches and enforces LRU capacity'
   assert.equal(cache.getCached('/repo', [], 'nope'), null);
   assert.equal(cache.getCached('/repo', [], 'd.rs')?.exists, true);
 });
+
+test('explicit clicks can retry a cached miss while hover still reuses the batch', async () => {
+  const cache = new PathResolveCache();
+  let exists = false;
+  let calls = 0;
+  const batchResolve = async ({ candidates }: { candidates: string[] }) => {
+    calls++;
+    return candidates.map((candidate) => ({ candidate, exists, path: exists ? '/repo/generated.html' : undefined, is_dir: false }));
+  };
+  const read = async (retryMiss: boolean) =>
+    (await cache.resolveBatch(['generated.html'], { cwd: '/repo', batchResolve, retryMiss })).get('generated.html')?.exists;
+  assert.equal(await read(false), false);
+  exists = true;
+  assert.equal(await read(false), false);
+  assert.equal(calls, 1);
+  assert.equal(await read(true), true);
+  assert.equal(await read(true), true);
+  assert.equal(calls, 2);
+});

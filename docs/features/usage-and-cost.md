@@ -3,7 +3,7 @@
 Otto records **real, per-turn token usage and USD cost** for the coding-agent CLIs
 it runs (Claude Code and Codex) without any manual instrumentation. A background
 **tailer** reads the transcript files those CLIs already write to disk; an embedded
-**ClickHouse** engine (run locally, no server, no port) stores every turn as a row,
+**ClickHouse** engine (managed locally on loopback) stores every turn as a row,
 with the four token classes broken out — **input, output, cache-read, cache-write** —
 plus an estimated cost. The same engine samples **system CPU / memory** telemetry,
 exposes per-provider / per-day / per-session / per-feature rollups, and feeds
@@ -30,12 +30,12 @@ exact endpoints, columns, setting keys, on-disk paths, and UI labels.
 | **What it is** | A local usage/cost meter + system-metrics store for the agent CLIs Otto runs. |
 | **How usage is captured** | A background **tailer** imports local Claude/custom-account, Codex, Grok and Antigravity history. Zero manual instrumentation. |
 | **What is recorded** | One row per agent turn: `input / output / cache-read / cache-write` tokens, model, provider, an estimated `cost_usd`, and work-graph attribution. |
-| **Storage engine** | Embedded **ClickHouse** in `clickhouse local --path` mode — no daemon, no port, data on disk. Degrades to a no-op if the binary is missing. |
+| **Storage engine** | Otto manages one local **ClickHouse** server on a loopback HTTP port. Degrades to a no-op if the binary is missing. |
 | **On disk** | `~/Library/Application Support/Otto/clickhouse/` (data) · `~/Library/Application Support/Otto/bin/clickhouse` (Otto-installed binary). |
 | **Retention** | A `MergeTree` `TTL`, default **180 days**, changeable live (no restart). |
 | **System metrics** | CPU %, memory, 1-min load, the `ottod` process's own RSS/CPU, and the live-session count — sampled every **60 s** by default. |
 | **Budgets** | Per-workspace / per-provider USD spend caps. **Opt-in** (`enforce` defaults off) — informational until you turn them on. |
-| **Where it lives** | The **Usage & Metrics** page (top-level nav): tokens first (cost secondary), a per-model breakdown, a **Report** view with a downloadable self-contained HTML report, and (root) an opt-in **ccusage cross-check**. Needs `Usage:View`; root sees every session, everyone else their own. |
+| **Where it lives** | The **Usage** page has an estimate, remaining plan limits, a token breakdown, a **Report** view with a downloadable self-contained HTML report, and (root) an opt-in **ccusage cross-check**. Needs `Usage:View`; root sees every session, everyone else their own. |
 | **Daemon** | `ottod` on `127.0.0.1:7700`; routes under `/api/v1/usage/*` (reads `Usage:View`, scoped; config/install/budget writes/metrics/ccusage root) plus the per-session `/api/v1/ingest/usage`. |
 | **WS events** | `usage_metrics_tick` (after each metrics sample) and `budget_exceeded` (on a cap crossing). |
 
@@ -60,13 +60,13 @@ Two storage layers cooperate:
 |---|---|---|
 | **Capture** | `crates/otto-usage/src/tailer/driver.rs` | Tails Claude/Codex transcripts as they change (FSEvents; 10-min reconcile), parses per-turn tokens, attributes them to an Otto session (or `external`), and records a [`UsageEvent`]. |
 | **Engine façade** | `crates/otto-usage/src/engine.rs` (`UsageEngine`) | Owns the ClickHouse handle + a batched event writer; runs all the rollup queries; manages install / retention / status. |
-| **ClickHouse wrapper** | `crates/otto-usage/src/clickhouse.rs` | A thin async wrapper that shells out to `clickhouse local --path <dir>`. |
+| **ClickHouse wrapper** | `crates/otto-usage/src/clickhouse.rs` | A managed local server and async HTTP client. |
 | **Schema / DDL** | `crates/otto-usage/src/schema.rs` | `CREATE TABLE` for `usage_events` + `system_metrics`, TTL, and additive column migrations. |
 | **Pricing** | `crates/otto-usage/src/pricing.rs` | Per-model USD rate table → `estimate_cost(...)`. |
 | **Metrics sampler** | `crates/otto-usage/src/metrics.rs` + `crates/otto-server/src/monitor.rs` | Host/process telemetry via `sysinfo`, sampled on a loop. |
 | **Budgets** | `crates/otto-server/src/budget/` (`BudgetGate`) + `crates/otto-usage/src/budget_dedup.rs` | Spend caps, status rows, the admission check, and de-duplicated crossing events. The `/usage/budgets` routes in `routes/usage.rs` are its HTTP faces. |
 | **HTTP routes** | `crates/otto-server/src/routes/usage.rs` | All `/usage/*` endpoints + `/ingest/usage`. |
-| **UI** | `ui/src/modules/usage/` (`UsagePage.svelte` frame, `UsageOverview.svelte`, `DailyChart.svelte`, `WhereItWent.svelte`, `UsageDetails.svelte`, `AttributionDrilldown.svelte`, `CostForecastChip.svelte`) | The first screen in words — what is left per login (`RemainingLimits`), "This month ≈ $X · on track for $Y" (`usageOutlook.ts`), one chart (cost by default), one "Where it went" table switched by Provider · Model · Feature · Session · Work item with one Export — and the details card (budgets, system load, storage). Opening the page requests status, summary, budgets and limits; the forecast, attribution and system metrics load only when their view opens. Report and Diagnostics are reached from ⋯ (Diagnostics also from the link at the bottom). |
+| **UI** | `ui/src/modules/usage/` (`UsagePage.svelte` frame, `UsageOverview.svelte`, `DailyChart.svelte`, `WhereItWent.svelte`, `UsageDetails.svelte`, `AttributionDrilldown.svelte`, `CostForecastChip.svelte`) | The first screen in words — what is left per login (`RemainingLimits`), "This month ≈ $X · on track for $Y" (`usageOutlook.ts`), one chart (cost by default), one "Where it went" table switched by Provider · Model · Feature · Session · Work item with one Export — and the details card (budgets, system load, storage). Opening the dashboard requests status, summary, limits and, for root, budgets; the forecast, attribution and system metrics load only when their view opens. Report and Diagnostics are reached from ⋯ (Diagnostics also from the link at the bottom). |
 
 The engine is started once at daemon boot
 (`UsageEngine::start(usage_config, data_dir)` in `crates/otto-server/src/boot/build.rs`) and
@@ -481,9 +481,14 @@ tooltip *"Estimated — model not in the rate table; priced at the Opus tier."*
 to **true** (the **Otto / All** toggle — `false` includes the `external` workspace).
 The window is "last N days inclusive of today" (`event_date >= today() - (N-1)`).
 
-The three core rollups are dispatched as **one** `clickhouse local` process
-(`query_batch`, sentinel-delimited result sets) for one spawn / one lock / one scan
-window:
+The visible dashboard refreshes every minute by default. Use **More actions**
+to pause automatic refresh or switch between **Otto only** and **All sessions**
+as root. The overview timestamps the last successful read. A range cached for
+less than a minute opens immediately. A manual refresh clears cached ranges.
+A sign-out or impersonation change clears cached totals and limits. Only
+a mounted report requests the larger tables.
+
+The three core rollups use the same date window.
 
 | Rollup | Shape (`crates/otto-usage/src/types.rs`) | Grouping |
 |---|---|---|
@@ -495,10 +500,12 @@ Each rollup carries the four token classes, `total_tokens`, `events`, and a
 6-dp-rounded `cost_usd`. The summary's `total_*` headline numbers are the sums across
 providers.
 
-**Server-side enrichment** (`routes/usage.rs`, all in a single SQLite scan, not N+1):
+**Server-side enrichment** uses a shared session projection and one indexed lookup for the visible session rows.
 
 - **Top-session rows** are enriched with the Otto session `title` (pane name), a
-  `kind` badge, `workspace_name`, and `fallback_priced`. External / unknown sessions
+  `kind` badge, `workspace_name`, and `fallback_priced`. A named profile's
+  `account_label` appears in the session table and exports when the viewer
+  owns that profile and the session and their providers match. External / unknown sessions
   stay un-enriched (and aren't click-through navigable in the UI).
 - **By feature (`by_kind`)** — `GET /usage/by-kind` (and embedded in the summary) —
   folds every session's raw sums into per-feature buckets using a classifier over the
@@ -545,9 +552,19 @@ The dashboard surfaces this as the **CostForecastChip** next to the headline cos
 The top of the Usage overview shows, per provider login, how much of each
 subscription window is **left** and when it resets — one row per login, one bar
 per window, plan and credits when the CLI reports them. It works without
-ClickHouse: the numbers come from files the CLIs already write, read on demand
-(`GET /usage/limits`, `crates/otto-usage/src/limits.rs`; parser
-`crates/otto-transcript/src/limits.rs`). Nothing is stored and no history is kept.
+ClickHouse. The sources are CLI usage responses and existing transcripts
+(`GET /usage/limits`, `crates/otto-usage/src/limits.rs` and
+`crates/otto-transcript/src/limits.rs`). The bar and its label both measure
+what is left. In Threads the compact meter explicitly says how much was used.
+
+Otto stores one normalized reading per user and login in the SQLite
+`usage_plan_snapshots` table. Only active logins may use these readings.
+A restored reading after a restart, failed probe or older result always
+shows **Stale**, with the original time. Expired windows lose their numbers.
+The stored data consists of plan and window details, credits, timestamps
+and login identifiers. Credentials, prompts, raw provider responses and the
+optional Claude checks are excluded. Isolated or overridden transcript
+roots bypass this store.
 
 | Login | Source | What Otto shows |
 |---|---|---|
@@ -574,8 +591,10 @@ says why (the live check's failure, or that Codex has not reported yet) and that
 the numbers are from the login's last turn Otto saw — use since then, in a
 terminal or on another device, is not counted; a window whose reset time passed
 after the reading shows no percent at all ("Reset since the last reading"). The page re-reads once a minute while
-visible; the daemon caches each Codex root's answer for 15 s and each agy/grok/muse
-answer for 5 min (an expired one is shown while a fresh one is fetched).
+visible. The daemon caches a limits response for 15 seconds. The Codex
+rollout scan compares reading times across recently changed files and
+checks the file and directory metadata before reusing its 90-second cache.
+Live Codex, agy, grok and muse answers have a five-minute cache.
 
 **Check with Anthropic (Claude, opt-in per login, off by default).** The switch
 on a Claude row asks first, naming what runs and where it goes. When on, Otto
@@ -699,7 +718,7 @@ enforcement is off.
 
 ## 9. API / contract reference
 
-`status`, `summary`, `report` and `by-kind` are Usage:View (non-root: redacted / own sessions); every other `/usage/*` route — `attribution` and `forecast` included — is root-only (a non-root Usage:View caller passes the guard, then gets 403). Paths are under `/api/v1`. Authoritative
+The `status`, `summary`, `report`, `by-kind` and `limits` routes require Usage:View and respect the caller's scope. Claude checks also require the person's own credential and a visible login. Attribution, forecasting, metrics and configuration require root. Paths are under `/api/v1`. Authoritative
 contract: `docs/contracts/api.md` (§ "Usage tracking & system metrics") and
 `docs/contracts/ws.md` (Usage metrics tick A9 + `budget_exceeded`).
 
@@ -720,7 +739,7 @@ contract: `docs/contracts/api.md` (§ "Usage tracking & system metrics") and
 | `PUT /usage/budgets` | `UsageBudgetConfig` | `UsageBudgetStatus` (replace + persist). |
 | `POST /ingest/usage` | `IngestUsageReq` + headers `X-Otto-Session` / `X-Otto-Token` | `204` always. |
 
-**`POST /ingest/usage`** is the one **non-root** usage route: it is *unauthenticated*
+**`POST /ingest/usage`** uses a dedicated ingestion token. It is *unauthenticated*
 in the RBAC policy (Exempt) but gated by the **per-session ingest token** Otto sets on
 the agent PTY (`X-Otto-Session` + `X-Otto-Token`, verified via
 `manager.verify_ingest_token`). It lets injected provider hooks report a turn's tokens
@@ -763,19 +782,14 @@ last fetch) so sparklines update in near-real-time without blind polling.
 - **Cost is an estimate**, not billing. Unknown models are deliberately over-estimated
   at the Opus tier (flagged "est."). Rate table is a point-in-time snapshot
   (`PRICED_AS_OF`).
-- **No backfill.** Only turns that occur after the engine is up are counted; pre-existing
-  transcript history is seeded out.
+- **Backfill depends on readable transcript history.** Runtime-only providers
+  have no local transcript for Otto to import.
 - Legacy Antigravity `.pb` archives are not imported; SQLite conversation histories are supported.
 - **gemini / opencode / pi terminal sessions are not measured** (only their
-  Threads are, §3.3.1). Threads rows are not in a non-root person's *own* view yet:
-  that view, the session titles and the per-kind rollup read the terminal
-  `sessions` table only, so a thread's row shows untitled and under `external`.
-- **Codex attribution is cwd-based** — ambiguous when two Codex sessions share a
-  directory (those turns become `external`).
-- **Macro-level only** — the dashboard is root-only and aggregates all workspaces;
-  there is no per-user usage view.
-- ClickHouse access is **serialized** (one process / one path lock at a time) — fine at
-  Otto's volumes, not a high-QPS analytics store.
+  Threads are, §3.3.1). Structured threads with known owners participate in
+  the per-person scope and carry the **Threads** feature label.
+- **Codex attribution** depends on the native provider session ID. See §3.3
+  for ownership grace and external attribution.
 - Budgets approximate a calendar month with a rolling `window_days`; enforcement state
   is in-memory and resets on restart.
 
@@ -783,8 +797,8 @@ last fetch) so sparklines update in near-real-time without blind polling.
 
 ## 11. Security & permissions
 
-- **Root-only dashboard.** All `/usage/*` read/admin routes require `root` (the page
-  aggregates across every workspace). Non-root users see only an explanatory message.
+- **Scoped dashboard.** Root sees all sessions. Other people with Usage:View
+  see only their sessions and subscription profiles.
 - **Per-session ingest only.** `/ingest/usage` is the sole exception — unauthenticated
   in policy but gated by the per-session ingest token; a bad token is a silent `204`.
 - **Loopback by default.** Like the rest of `ottod`, served on `127.0.0.1:7700` unless
@@ -793,8 +807,8 @@ last fetch) so sparklines update in near-real-time without blind polling.
   prompt or completion text, no credentials. Transcript content is never copied into
   ClickHouse; only the parsed counts are.
 - **Local data.** The ClickHouse data dir and cursor file live under the user's
-  Application Support directory; nothing is sent off-device. The only outbound call is
-  the ClickHouse **installer download** you trigger explicitly.
+  Application Support directory. Provider checks can contact the provider
+  through its CLI. The installer and opt-in ccusage can download software.
 - **Budget gating** is advisory by default (`block_on_exceed` off) and never blocks
   work unless a root user opts into both `enforce` and `block_on_exceed`.
 

@@ -86,7 +86,7 @@ test('thread drafts, attachments and permissions stay with their owner; mobile c
   await beta.getByTestId('runtime-send').click();
   await expect.poll(() => sent.length).toBe(1);
   expect(sent[0].id).toBe(ids[1]);
-  // A plain send queues behind a running turn instead of steering it (the composer's default).
+  // Idle send uses queue in case a turn starts on another device before arrival.
   expect(sent[0].body).toEqual({ text: 'Beta message', delivery: 'queue' });
 
   await page.getByTestId('threads-sidebar').getByText('Alpha thread', { exact: true }).click();
@@ -98,11 +98,9 @@ test('thread drafts, attachments and permissions stay with their owner; mobile c
   await alpha.getByTestId('runtime-images').getByRole('button', { name: 'Remove alpha.png' }).click();
   await alpha.getByTestId('runtime-composer').fill('');
 
-  await page.evaluate(async () => {
-    const path = '/src/modules/threads/threadsStore.svelte.ts';
-    const { threads } = await import(/* @vite-ignore */ path);
-    threads.inspectorOpen = true;
-  });
+  const toggle = page.getByTestId('threads-toggle-inspector');
+  if (await toggle.getAttribute('aria-pressed') !== 'true') await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
   for (const width of [1024, 390]) {
     await page.setViewportSize({ width, height: 844 });
     // The page switches to its compact layout (details as a drawer) a frame after the resize.
@@ -152,7 +150,11 @@ test('a failed initial thread list shows Retry instead of an empty composer', as
     : route.fulfill({ json: [] });
   // Both lists: this workspace's and every workspace's (Threads loads both).
   await page.route(`**/api/v1/workspaces/${workspaceId}/runtime-sessions`, list);
-  await page.route('**/api/v1/runtime-sessions', list);
+  let successfulRetries = 0;
+  await page.route('**/api/v1/runtime-sessions', (route) => {
+    if (!failed) successfulRetries++;
+    return list(route);
+  });
   await keepOthersOut(page);
   await page.goto('/#/threads');
   const error = page.getByTestId('load-error').filter({ hasText: 'Couldn’t load threads' });
@@ -161,5 +163,6 @@ test('a failed initial thread list shows Retry instead of an empty composer', as
   failed = false;
   await error.getByRole('button', { name: 'Retry', exact: true }).click();
   await expect(error).toHaveCount(0);
+  expect(successfulRetries).toBe(1);
   await expect(page.getByTestId('new-thread-stage')).toBeVisible();
 });

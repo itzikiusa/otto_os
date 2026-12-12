@@ -68,6 +68,18 @@ pub trait RuntimeHost: Send + Sync + 'static {
         None
     }
 
+    /// Model-specific effort check before persisting a Codex selection.
+    /// Test drivers without a model catalog accept the wire vocabulary.
+    async fn codex_takes_effort(
+        &self,
+        _owner: &Id,
+        _account: Option<&str>,
+        _model: &str,
+        _effort: &str,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+
     /// The providers a thread's agent may delegate to (`SubagentTarget`).
     /// Unit-test hosts: none.
     async fn subagent_targets(&self) -> Vec<otto_core::agent_runtime::SubagentTarget> {
@@ -340,6 +352,34 @@ impl RuntimeHost for SessionManagerHost {
 
     fn teaches_delegation(&self) -> bool {
         true
+    }
+
+    async fn codex_takes_effort(
+        &self,
+        owner: &Id,
+        account: Option<&str>,
+        model: &str,
+        effort: &str,
+    ) -> Result<bool> {
+        use otto_sessions::provider_models as pm;
+        let catalog = if let Some(id) = account {
+            self.manager
+                .codex_account_models(owner, &id.to_owned())
+                .await?
+        } else {
+            pm::probe_provider_models_cached(&pm::ModelProbe::for_registry(
+                self.manager.providers(),
+            ))
+            .await
+            .remove("codex")
+            .unwrap_or_default()
+        };
+        // Custom model IDs remain usable, but Persistent requires an
+        // affirmative advertisement from this login, even for custom IDs.
+        Ok(catalog.iter().find(|m| m.id == model).map_or_else(
+            || !effort.eq_ignore_ascii_case("persistent"),
+            |m| m.supported_efforts.iter().any(|e| e == effort),
+        ))
     }
 
     async fn subagent_targets(&self) -> Vec<otto_core::agent_runtime::SubagentTarget> {

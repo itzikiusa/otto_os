@@ -1,12 +1,12 @@
-//! Council: one prompt sent to 2–4 agents at once (different providers, or
-//! the same one twice with another model or effort), their answers shown side
+//! Council: one prompt sent to 2–10 agents at once (different providers, or
+//! independent runs of the same model), their answers shown side
 //! by side, then one judge thread that compares them.
 //!
 //! The idea is T3 Code's multi-model send (MIT, Copyright (c) 2026 T3 Tools
 //! Inc.: `apps/web/src/components/chat/useMultipleModelSend.ts`,
 //! `chatViewSend.ts` `startFanoutThread`): one send starts one thread per
 //! model with the same prompt. Otto keeps the seats together as ONE linked
-//! group (seat 1 is the root, seats 2–4 are linked to it, every thread carries
+//! group (seat 1 is the root, seats 2–10 are linked to it, every thread carries
 //! `meta.council`), so the person reads them as one conversation, and adds
 //! the synthesis T3 Code leaves to the person.
 //!
@@ -310,7 +310,7 @@ struct Council {
 }
 
 impl AgentRuntime {
-    /// Start a council: 2–4 seats, created all or none (a seat that fails to
+    /// Start a council: 2–10 seats, created all or none (a seat that fails to
     /// start removes the ones already made), then the prompt goes to every
     /// seat at once. Returns the seats, seat 1 (the group's root) first.
     pub async fn create_council(
@@ -328,6 +328,21 @@ impl AgentRuntime {
             return Err(Error::Invalid(format!(
                 "a council has {COUNCIL_MIN_SEATS} to {COUNCIL_MAX_SEATS} seats, not {n}"
             )));
+        }
+        // Seat 1 is the root. A comparison uses a separate linked slot
+        // only when requested, after the seats have answered.
+        let cap = self.inner.host.max_linked_open().await;
+        if n - 1 > cap {
+            return Err(Error::Conflict(format!(
+                "this council needs {} linked threads but the limit is {cap}. \
+                 Pick fewer models or raise the limit in Settings → Threads",
+                n - 1
+            )));
+        }
+        if self.inner.host.memory_critical().await {
+            return Err(Error::Conflict(
+                "memory pressure is critical. Free memory before starting a council".into(),
+            ));
         }
         // An unknown provider is refused before anything is spawned.
         let mut resolved = Vec::with_capacity(n);
@@ -357,19 +372,20 @@ impl AgentRuntime {
                 seat.effort.as_deref(),
             );
             let seat_num = i + 1;
+            let title = format!("{base} · {seat_num} · {}", pick.title());
+            let mut meta = council_meta(&council, seat_num as u32, CouncilRole::Seat, pick);
+            // The normal runtime spawn validates the account owner and provider.
+            if let Some(id) = &seat.account_id {
+                meta["account_id"] = serde_json::json!(id);
+            }
             CreateRuntimeSessionReq {
                 title_auto: false,
                 provider: Some(*provider),
                 cwd: req.cwd.clone(),
-                title: Some(format!("{base} · {seat_num} · {}", pick.title())),
+                title: Some(title),
                 model: seat.model.clone(),
                 access_mode: Some(RuntimeAccessMode::ApprovalRequired),
-                meta: Some(council_meta(
-                    &council,
-                    seat_num as u32,
-                    CouncilRole::Seat,
-                    pick,
-                )),
+                meta: Some(meta),
             }
         };
         // Seat 1 is created first so seats 2..=N link to it concurrently.
@@ -461,9 +477,8 @@ impl AgentRuntime {
     }
 
     /// The council `id` sits on.
-    async fn council_of(&self, id: &Id) -> Result<Council> {
-        let me = self.get(id).await?;
-        let (meta, members) = self.council_members(&me).await?;
+    async fn council_of(&self, me: &RuntimeSession) -> Result<Council> {
+        let (meta, members) = self.council_members(me).await?;
         let mut seats: Vec<(u32, RuntimeSession)> = members
             .iter()
             .filter_map(|s| {
@@ -532,7 +547,17 @@ impl AgentRuntime {
         id: &Id,
         req: SynthesizeCouncilReq,
     ) -> Result<RuntimeSession> {
-        let c = self.council_of(id).await?;
+        // Two clients may request a comparison from different seats while
+        // the first judge is still being created. Lock only this council,
+        // before taking the member snapshot, and refuse duplicate launches.
+        static LAUNCHES: otto_core::keyed_lock::KeyedLocks<Id> =
+            otto_core::keyed_lock::KeyedLocks::new();
+        let me = self.get(id).await?;
+        let root = me.parent_id.as_ref().unwrap_or(&me.id);
+        let _launch = LAUNCHES
+            .try_lock(root)
+            .ok_or_else(|| Error::Conflict("the last synthesis is still starting".into()))?;
+        let c = self.council_of(&me).await?;
         for s in c
             .members
             .iter()
@@ -647,6 +672,7 @@ mod tests {
         );
         assert_eq!(council_title(None, &"a".repeat(80)).chars().count(), 61);
         let seat = CouncilSeatReq {
+            account_id: None,
             provider: otto_core::agent_runtime::RuntimeProvider::Codex,
             provider_slug: None,
             model: Some("gpt-6.1-sol".into()),
@@ -654,6 +680,7 @@ mod tests {
         };
         assert_eq!(seat_label(&seat), "codex gpt-6.1-sol");
         let custom_seat = CouncilSeatReq {
+            account_id: None,
             provider: otto_core::agent_runtime::RuntimeProvider::Claude,
             provider_slug: Some("claudework".into()),
             model: Some("opus".into()),

@@ -26,14 +26,16 @@ test('filePreviewKind: the renderer each file gets, by name', () => {
   for (const [p, k] of cases) assert.equal(filePreviewKind(p), k, p);
 });
 
-test('previewKindForPath keeps the Threads viewer kinds exactly (csv covers tsv, json only .json)', () => {
+test('Threads offers rich preview for HTML and binary PDFs alongside text and images', () => {
   assert.equal(previewKindForPath('/a/README.md'), 'markdown');
   assert.equal(previewKindForPath('/a/x.json'), 'json');
   assert.equal(previewKindForPath('/a/x.geojson'), 'code');
   assert.equal(previewKindForPath('/a/x.tsv'), 'csv');
   assert.equal(previewKindForPath('/a/x.svg'), 'svg');
   assert.equal(previewKindForPath('/a/x.webp'), 'image');
-  assert.equal(previewKindForPath('/a/index.html'), 'code');
+  assert.equal(previewKindForPath('/a/index.html'), 'html');
+  assert.equal(previewKindForPath('/a/MAP.HTM'), 'html');
+  assert.equal(previewKindForPath('/a/notes.pdf'), 'pdf');
   assert.equal(previewKindForPath('/a/main.go'), 'code');
 });
 

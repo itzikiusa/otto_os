@@ -1,0 +1,303 @@
+{
+  "browserName": "chromium",
+  "turns": 100000,
+  "sessions": 10000,
+  "before": {
+    "rssMB": 156,
+    "cpu": 17.3
+  },
+  "coldOpenMs": 25.23,
+  "hydrated": {
+    "rssMB": 205,
+    "cpu": 24.7
+  },
+  "warmTailMs": {
+    "n": 50,
+    "p50": 7.049,
+    "p95": 10.087,
+    "max": 26.834
+  },
+  "randomSeekMs": {
+    "n": 50,
+    "p50": 5.831,
+    "p95": 7.589,
+    "max": 17.423
+  },
+  "inboxPageMs": {
+    "n": 10,
+    "p50": 11.716,
+    "p95": 14.628,
+    "max": 14.628
+  },
+  "search10kMs": {
+    "n": 10,
+    "p50": 4.743,
+    "p95": 5.339,
+    "max": 5.339
+  },
+  "firstBrowserLoadMs": 901.031,
+  "firstWarmDaemonClick": {
+    "layoutMs": 39.3,
+    "nextFrameMs": 60.5
+  },
+  "switchWork": {
+    "requests": {
+      "replays": 40,
+      "lists": 0,
+      "row": 0,
+      "drafts": 40,
+      "other": 0
+    },
+    "counts": {
+      "timelineRows": 40,
+      "turnSubagents": 40,
+      "minimapTicks": 40
+    }
+  },
+  "warmClickLayoutMs": {
+    "n": 20,
+    "p50": 8.4,
+    "p95": 10.1,
+    "max": 10.1
+  },
+  "warmClickNextFrameMs": {
+    "n": 20,
+    "p50": 15.3,
+    "p95": 15.8,
+    "max": 16
+  },
+  "frameMs": {
+    "n": 40,
+    "p50": 16.7,
+    "p95": 17.2,
+    "max": 17.3,
+    "over33": 0,
+    "over50": 0
+  },
+  "idle": {
+    "start": {
+      "renderer": [
+        {
+          "rssMB": 281,
+          "cpu": 134.3
+        }
+      ],
+      "sizes": {
+        "full46": 21,
+        "placeholder46": 479
+      },
+      "children": [
+        {
+          "kind": "clickhouse",
+          "rssMB": 421,
+          "cpu": 0
+        },
+        {
+          "kind": "fake",
+          "rssMB": 6,
+          "cpu": 0
+        }
+      ],
+      "seconds": 247457.623,
+      "cpuSeconds": 0.025,
+      "heapMB": 19,
+      "domNodes": 2424,
+      "rows": 500,
+      "daemon": {
+        "rssMB": 351,
+        "cpu": 7
+      }
+    },
+    "end": {
+      "renderer": [
+        {
+          "rssMB": 273,
+          "cpu": 0.1
+        }
+      ],
+      "sizes": {
+        "full46": 21,
+        "placeholder46": 479
+      },
+      "children": [
+        {
+          "kind": "clickhouse",
+          "rssMB": 421,
+          "cpu": 0
+        },
+        {
+          "kind": "fake",
+          "rssMB": 6,
+          "cpu": 0
+        }
+      ],
+      "seconds": 247462.68,
+      "cpuSeconds": 0.073,
+      "heapMB": 22,
+      "domNodes": 2430,
+      "rows": 500,
+      "daemon": {
+        "rssMB": 332,
+        "cpu": 0
+      }
+    },
+    "parkedReads": 0,
+    "rendererCpu": 0.958,
+    "systemCpu": 54.285,
+    "nonFreeMB": 46293
+  },
+  "footprint": {
+    "daemon": {
+      "currentMB": 88,
+      "peakMB": 88
+    },
+    "children": [
+      {
+        "kind": "clickhouse",
+        "footprint": {
+          "currentMB": 145,
+          "peakMB": 154
+        },
+        "rssMB": 421,
+        "cpu": 0
+      },
+      {
+        "kind": "fake",
+        "footprint": {
+          "currentMB": 2,
+          "peakMB": 2
+        },
+        "rssMB": 6,
+        "cpu": 0
+      }
+    ],
+    "renderer": [
+      {
+        "currentMB": 155,
+        "peakMB": 235
+      }
+    ]
+  },
+  "jumpToOldest": {
+    "mounted": 21,
+    "before": [
+      {
+        "rssMB": 310,
+        "cpu": 28.8
+      }
+    ],
+    "after": [
+      {
+        "rssMB": 317,
+        "cpu": 21.5
+      }
+    ],
+    "rendererCpu": 35.986
+  },
+  "background1": {
+    "active": {
+      "renderer": [
+        {
+          "rssMB": 327,
+          "cpu": 9.7
+        }
+      ],
+      "sizes": {
+        "full46": 34,
+        "placeholder46": 468
+      },
+      "children": [
+        {
+          "kind": "clickhouse",
+          "rssMB": 423,
+          "cpu": 0
+        },
+        {
+          "kind": "fake",
+          "rssMB": 6,
+          "cpu": 0
+        },
+        {
+          "kind": "other",
+          "rssMB": 28,
+          "cpu": 3.1
+        }
+      ],
+      "seconds": 247465.33,
+      "cpuSeconds": 0.53,
+      "heapMB": 21,
+      "domNodes": 2907,
+      "rows": 502,
+      "daemon": {
+        "rssMB": 207,
+        "cpu": 6.4
+      }
+    },
+    "rendererCpu": 3.305,
+    "systemCpu": 59.456,
+    "nonFreeMB": 47822
+  },
+  "background6": {
+    "active": {
+      "renderer": [
+        {
+          "rssMB": 325,
+          "cpu": 3.3
+        }
+      ],
+      "sizes": {
+        "full46": 27,
+        "placeholder46": 480
+      },
+      "children": [
+        {
+          "kind": "clickhouse",
+          "rssMB": 423,
+          "cpu": 0
+        },
+        {
+          "kind": "other",
+          "rssMB": 28,
+          "cpu": 2.1
+        },
+        {
+          "kind": "other",
+          "rssMB": 28,
+          "cpu": 2.1
+        },
+        {
+          "kind": "other",
+          "rssMB": 28,
+          "cpu": 2
+        },
+        {
+          "kind": "other",
+          "rssMB": 28,
+          "cpu": 2
+        },
+        {
+          "kind": "other",
+          "rssMB": 28,
+          "cpu": 2.1
+        },
+        {
+          "kind": "other",
+          "rssMB": 28,
+          "cpu": 2.2
+        }
+      ],
+      "seconds": 247469.6,
+      "cpuSeconds": 0.765,
+      "heapMB": 21,
+      "domNodes": 2658,
+      "rows": 507,
+      "daemon": {
+        "rssMB": 286,
+        "cpu": 13.9
+      }
+    },
+    "rendererCpu": 4.84,
+    "systemCpu": 53.674,
+    "nonFreeMB": 45364
+  }
+}

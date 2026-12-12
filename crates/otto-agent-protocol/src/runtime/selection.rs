@@ -221,6 +221,37 @@ pub(super) fn drop_proc(inner: &Inner, live: &Live, st: &mut State, grace: Durat
 }
 
 impl AgentRuntime {
+    /// A catalog-specific level is applied only when the selected login
+    /// advertises it. Explicitly incompatible picks are refused before any
+    /// change. An incompatible inherited pin clears on a model change.
+    pub(crate) async fn check_codex_selection(
+        &self,
+        owner: &Id,
+        meta: Option<&serde_json::Value>,
+        model: Option<&str>,
+        effort: &str,
+        inherited: bool,
+    ) -> Result<bool> {
+        let model = model.unwrap_or_default().trim();
+        let account = meta
+            .and_then(|m| m.get("account_id"))
+            .and_then(serde_json::Value::as_str);
+        let takes = if model.is_empty() {
+            !effort.eq_ignore_ascii_case("persistent")
+        } else {
+            self.inner
+                .host
+                .codex_takes_effort(owner, account, model, effort)
+                .await?
+        };
+        if !takes && !inherited {
+            return Err(Error::Invalid(format!(
+                "Choose a Codex model that supports ‘{effort}’ on this account, or select Default reasoning."
+            )));
+        }
+        Ok(takes)
+    }
+
     /// Apply the prompt's model / effort / access picks before its turn
     /// starts (caller: `prompt_now`, no turn running). A driver that cannot
     /// switch live, or a pin being dropped, restarts in the new selection and
@@ -233,16 +264,47 @@ impl AgentRuntime {
         req: &RuntimePromptReq,
     ) -> Result<RuntimePromptReq> {
         let model = pick(req.model.as_deref());
-        let wants_switch = model != Pick::Keep
-            || pick(req.effort.as_deref()) == Pick::Clear
-            || req.access_mode.is_some();
         let mut out = for_driver(req);
+        let mut clear_effort = pick(req.effort.as_deref()) == Pick::Clear;
+        let selection = {
+            let st = live.lock();
+            let s = &st.session;
+            let changed = match &model {
+                Pick::Keep => false,
+                Pick::Set(m) => s.model.as_ref() != Some(m),
+                Pick::Clear => s.model.is_some(),
+            };
+            (s.provider == otto_core::agent_runtime::RuntimeProvider::Codex
+                && !clear_effort
+                && (changed || (out.effort.is_some() && out.effort != s.effort)))
+                .then(|| s.clone())
+        };
+        if let Some(s) = selection {
+            let id = if model == Pick::Keep {
+                s.model.as_deref()
+            } else {
+                out.model.as_deref()
+            };
+            if let Some(level) = out.effort.as_deref().or(s.effort.as_deref()) {
+                clear_effort = !self
+                    .check_codex_selection(
+                        &s.created_by,
+                        s.meta.as_ref(),
+                        id,
+                        level,
+                        out.effort.is_none(),
+                    )
+                    .await?;
+            }
+        }
+        let wants_switch = model != Pick::Keep || clear_effort || req.access_mode.is_some();
         if wants_switch {
             let _spawning = live.spawn_lock.lock().await;
             let stale = {
                 let mut st = live.lock();
                 check_can_prompt(&st)?;
-                let restart_clear = clear_needs_restart(&st, req);
+                let restart_clear =
+                    clear_needs_restart(&st, req) || (clear_effort && st.session.effort.is_some());
                 let mode = req.access_mode.filter(|m| *m != st.session.access_mode);
                 let new_model = match &model {
                     Pick::Set(m) if st.session.model.as_ref() != Some(m) => Some(Some(m.clone())),
@@ -263,7 +325,7 @@ impl AgentRuntime {
                 if let Some(m) = new_model.clone() {
                     set_model(&self.inner, live, &mut st, m, live_switch);
                 }
-                if pick(req.effort.as_deref()) == Pick::Clear {
+                if clear_effort {
                     set_effort(&self.inner, live, &mut st, None);
                 }
                 if let Some(m) = mode {
@@ -297,8 +359,25 @@ impl AgentRuntime {
         id: &Id,
         patch: serde_json::Map<String, serde_json::Value>,
     ) -> Result<RuntimeSession> {
-        let live = self.live(id).await?;
         let patch = serde_json::Value::Object(patch);
+        if !self.inner.live.contains_key(id) {
+            // The sidebar marks a thread seen 1.5 s after opening it. A read
+            // must not create a whole Live (and a persister) just for that.
+            let _guard = self.inner.loading.lock(id).await;
+            if !self.inner.live.contains_key(id) && self.inner.repo.long_history(id).await? {
+                let (session, provider_session) =
+                    self.inner.repo.patch_cold_thread(id, &patch).await?;
+                let event = RuntimeEvent {
+                    sequence: session.last_sequence,
+                    session_id: id.clone(),
+                    ts: provider_session.updated_at,
+                    body: RuntimeEventBody::ProviderSessionUpdated { provider_session },
+                };
+                self.inner.host.publish(&session, Arc::new(event));
+                return Ok(session);
+            }
+        }
+        let live = self.live(id).await?;
         self.inner.repo.patch_meta(id, &patch).await?;
         let mut st = live.lock();
         let mut meta = match st.session.meta.take() {

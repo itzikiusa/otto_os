@@ -137,6 +137,10 @@ describe('GitHub emoji table', () => {
 
   it('expands plain text but keeps URLs, ports, escapes and unknown names', () => {
     assert.equal(
+      replaceEmojiShortcodes('https://host?q=:rocket:&lang=ar www.example.org#:fire: :rocket:'),
+      'https://host?q=:rocket:&lang=ar www.example.org#:fire: 🚀',
+    );
+    assert.equal(
       replaceEmojiShortcodes('Ship :rocket::+1: via https://localhost:7700/:fire: at 12:30:45, \\:tada: and :nope_x:'),
       'Ship 🚀👍 via https://localhost:7700/:fire: at 12:30:45, \\:tada: and :nope_x:',
     );
@@ -162,5 +166,23 @@ describe('GitHub emoji table', () => {
     assert.ok(on.includes(':)') && !on.includes('🙂'), 'emoticons are never converted in agent output');
     const off = new Marked({ gfm: true, breaks: true }).use(chatMarkedExtension).parse(md) as string;
     assert.ok(off.includes(':sparkles:') && !off.includes('✨'), 'setting off shows shortcodes as written');
+  });
+});
+
+describe('mixed-direction input and literal shortcodes', () => {
+  it('leaves URL queries, double backticks and nested, mismatched fences untouched', () => {
+    for (const text of ['https://host/q(:roc', '``a :roc', '~~~js\n```\n:roc', '````md\n```\n:roc']) {
+      assert.equal(shortcodeQuery(text, text.length), null, text);
+    }
+    const prose = 'שלום (:roc';
+    assert.deepEqual(shortcodeQuery(prose, prose.length), { start: 6, query: 'roc' });
+  });
+
+  it('keeps grapheme sequences intact when replacing a completion inside mixed text', () => {
+    const before = 'إطلاق 🇮🇱 שלום 👩🏽‍💻 ❤️ 👨‍👩‍👧‍👦 ';
+    const suffix = ' — code()';
+    const q = shortcodeQuery(before + ':roc' + suffix, before.length + 4);
+    assert.ok(q);
+    assert.equal(applyEmojiEdit(before + ':roc' + suffix, { from: q.start, to: before.length + 4, insert: '🚀' }), before + '🚀' + suffix);
   });
 });

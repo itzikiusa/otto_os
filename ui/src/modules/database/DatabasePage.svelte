@@ -109,8 +109,7 @@
   let accessFor = $state<Connection | null>(null); let processesFor = $state<Connection | null>(null);
   const connectionAccess = (c: Connection, operation: string, capability: 'view'|'edit'|'admin'='edit') => resourceAccess.can('connection',c.id,operation,'connections',capability);
   $effect(() => { for (const id of database.openConnIds) void resourceAccess.load('connection', id); });
-  /** A database connection's actions: its tab's ⋯ / right-click and the
-   *  Connection group of the header's ⋯. */
+  /** A database connection's actions live on its tab's ⋯ / right-click. */
   function connItems(c: Connection): MenuItem[] {
     const cliCmd = buildDbCliSnippet(c, { activeDb: database.selectedConnId === c.id ? database.activeDb : null });
     const cliName = cliLabelForKind(c.kind);
@@ -152,7 +151,7 @@
       { separator: true },
       { label: database.testing ? 'Testing connection…' : 'Test connection', icon: 'plug', disabled: database.testing, action: () => void database.testConnection() },
       ...(['mysql', 'postgres'].includes(c.kind) ? [{ label: 'Database changes', icon: 'branch', title: 'Reviewed database changes for this connection', action: () => (changesOpen = true) }] : []),
-      ...connItems(c),
+      // Connection-specific tools live on the persistent tab, even for one DB.
       { separator: true },
       ...(viewport.navDrawer ? [{ label: 'All connections', icon: 'plug' as const, action: showConnections }] : []),
       { label: 'Close connection', icon: 'x', title: 'Close this connection (its query tabs come back when you open it again)', action: () => void closeDbWithGuard(c.id) },
@@ -531,13 +530,8 @@
 </script>
 
 <div class="db-root">
-<!-- One header for the Connections hub. "New connection" is the page's primary
-     (it used to be a bare "+" in the side-tab strip); while there is nothing
-     to open, the empty state owns that CTA instead. Phone keeps its accordion
-     head buttons, so the header stays action-free there. -->
-<!-- Three rows of chrome: this header (what is open · its state in words ·
-     Tables · History · ⋯ · Run), the query tabs, the editor; then the
-     results. The back button goes to the connection list. -->
+<!-- Keep the active connection and its health beside Run. The tabs below
+     always carry per-connection tools, even with a single connection. -->
 {#snippet viewTabs()}<Tabs size="s" label="Workbench view" tabs={VIEWS.filter((v) => v.show())} value={database.mainTab} onchange={(id) => database.setMainTab(id)} />{/snippet}
 <PageHeader title={workbenchTitle} more={headerMenu} tabs={viewport.isDesktop && database.selectedConn && database.activePane === null ? viewTabs : undefined}>
   {#snippet leading()}
@@ -627,9 +621,7 @@
       <!-- Each tab is the main <button role="tab">; the status glyph, the ⋯ menu
            (the right-click menu, reachable without a mouse) and the close button
            are its siblings inside a presentational wrapper. -->
-      <!-- One open database: no strip (the header names it; ⋯ closes it). A
-           terminal or Kafka tab keeps its strip (its ended mark, its close). -->
-      {#if openConns.length + brokers.openClusters.length + database.sshTabs.length > 1 || openConns.length === 0}
+      <!-- Keep the first tab and its actions mounted as more connections open. -->
       <div class="conn-tabs" role="tablist" aria-label="Open connections" tabindex="-1" onkeydown={onTabKey} bind:this={connTabsEl}><!-- ui-guards: allow — closable document tabs (status glyph, ⋯ menu, close per tab): <Tabs> has no slot for per-tab controls -->
         {#each openConns as c (c.id)}
           {@const st = database.connStatus.get(c.id)}
@@ -681,7 +673,6 @@
           </div>
         {/each}
       </div>
-      {/if}
 
       {#if database.activePane?.kind === 'kafka'}
         {#if activeCluster}
@@ -961,8 +952,8 @@
   .conn-tab-close {
     display: grid;
     place-items: center;
-    width: 17px;
-    height: 17px;
+    width: 24px;
+    height: 24px;
     margin-inline-start: 4px;
     padding: 0;
     border: none;
@@ -989,15 +980,18 @@
   .conn-tab-close:focus-visible {
     opacity: 1;
   }
-  @media (hover: none) {
+  @media (hover: none), (pointer: coarse), (max-width: 1024px) {
+    .conn-tabs { height: 48px; }
     .conn-tab {
-      height: 32px;
+      height: 46px;
+      max-width: min(320px, 100%);
     }
+    .conn-tab-main { min-width: 44px; }
     .conn-tab-more,
     .conn-tab-close {
       opacity: 1;
-      width: 28px;
-      height: 28px;
+      width: 44px;
+      height: 44px;
     }
   }
   .conn-tab-more:hover,
@@ -1060,7 +1054,6 @@
       overflow-y: auto;
       -webkit-overflow-scrolling: touch;
     }
-    .conn-tabs { height: 44px; }
   }
   /* Finger-sized header controls on touch. */
   @media (hover: none), (pointer: coarse) {

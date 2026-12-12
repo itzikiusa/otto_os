@@ -110,6 +110,10 @@
   .account-picker { display: flex; flex-direction: column; gap: 6px; margin-block: 10px; min-width: 0; }
   label, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
   label span { font-size: var(--fs-s); }
+  label span::first-letter { text-transform: uppercase; }
+  @media (pointer: coarse) {
+    .actions :is(button, select, input) { min-block-size: var(--hit-min); }
+  }
   select, input { width: auto; min-width: 0; max-width: 100%; }
   p { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
   .error { color: var(--danger); }

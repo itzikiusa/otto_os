@@ -345,6 +345,8 @@ export interface McpApproval {
   detail: string | null;
   /** Redacted display copy of the arguments (never the full/secret values). */
   args_redacted_json: string;
+  /** For Otto requests, sensitive (including personal writes) and agent_rule
+   *  require a fresh decision even when the tool has an auto-approve rule. */
   risk_label: string | null;
   status: McpApprovalStatus;
   requested_by: string | null;
@@ -447,15 +449,16 @@ export interface McpOttoToolInfo {
   /** Feature group (e.g. "Workflows", "Message Brokers") for UI grouping. Optional
    * for forward-compat with daemons that predate the categorised catalog. */
   category?: string | null;
-  /** True when the tool is auto-approved EVERYWHERE (an enabled global
-   *  per-tool auto-approve rule — the catalog's Auto-approve switch): its calls
-   *  skip the human approval (audited `auto_approved`). Optional for
+  /** True for an enabled, unrestricted global per-tool auto-approve rule.
+   *  Mandatory approvals still apply to individual calls. Optional for
    *  forward-compat with daemons that predate the per-tool exemption. */
   approval_exempt?: boolean;
   /** In the guardrail tier (merge a PR, kubectl ops, produce to a live
    *  topic/queue, arbitrary HTTP, hard deletes): never covered by a category
    *  rule; a per-tool rule needs `allow_irreversible`. */
   irreversible?: boolean;
+  /** Agent calls always need a person's decision, regardless of arguments. */
+  person_only?: boolean;
   /** Every enabled auto-approve rule (any scope) that covers this tool. */
   auto_approved_by?: McpAutoApproveRef[];
 }
@@ -568,6 +571,8 @@ export interface McpAutoApproveRef {
   target_kind: McpAutoApproveTargetKind;
   /** Bare tool name (`create_pr`) or category label (`Git`). */
   target: string;
+  /** Only calls matching a particular argument filter are covered. */
+  narrowed?: boolean;
 }
 
 export interface McpAutoApproveRule extends McpAutoApproveRef {
@@ -596,7 +601,12 @@ export interface McpAutoApproveList {
   rules: McpAutoApproveRule[];
   /** The categories a category rule may name (each has ≥1 mutating tool),
    *  with their mutating tools and which are irreversible. */
-  categories: { category: string; tools: { name: string; irreversible: boolean }[] }[];
+  categories: { category: string; tools: {
+    name: string;
+    irreversible: boolean;
+    workspace_eligible?: boolean;
+    person_only?: boolean;
+  }[] }[];
 }
 
 /** `POST /mcp/auto-approve`. */

@@ -32,6 +32,7 @@
   import RuntimeAgentRow from './RuntimeAgentRow.svelte';
   import { runtimeThreads } from './runtimeThreads.svelte';
   import { runtimeViews } from './runtimeView.svelte';
+  import { workerDisclosure } from './workerDisclosure.svelte';
   import { threadMeta } from '../threadMeta.svelte';
 
   interface Props {
@@ -51,7 +52,8 @@
   let gone = $state(false);
   let loadError = $state<string | null>(null);
   let retryTick = $state(0);
-  let open = $state(false);
+  const disclosure = workerDisclosure(() => `child:${id}`, () => false);
+  const open = $derived(disclosure.open);
   let stopping = $state(false);
 
   const s = $derived(runtimeThreads.get(id));
@@ -158,7 +160,7 @@
     {elapsed}
     result={line}
     expanded={open}
-    ontoggle={answer || (!p && !live && !isGone && !loadError && !!s) ? () => { open = !open; if (open) threadMeta.markSeen(id); } : undefined}
+    ontoggle={answer || (!p && !live && !isGone && !loadError && !!s) ? () => { disclosure.open = !open; if (open) threadMeta.markSeen(id); } : undefined}
     onstop={live && !isGone && !loadError && s?.status !== 'closed' && !stopping && !readOnly?.() ? () => void stop() : undefined}
     onrow={isGone || loadError || (!hostOpen && readOnly?.()) ? undefined : (e) => (hostOpen ? hostOpen(id) : openChildThread(id, mainViewKey(e)))}
     testid="runtime-child-row-{id}"

@@ -2,7 +2,6 @@
   // FileTree: lazy browsable file tree + read-only syntax-highlighted viewer
   // with a single merged 32px navigation bar, instant file filter, git status
   // badges, full file & folder context menus, and a resizable tree/viewer split.
-  import Skeleton from '../../lib/components/Skeleton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { onDestroy, tick, untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
@@ -11,7 +10,6 @@
   import { loadErrorText } from '../../lib/loadError';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { git } from '../../lib/stores/git.svelte';
-  import { ui } from '../../lib/stores/ui.svelte';
   import { router } from '../../lib/router.svelte';
   import { openFile as openFileSignal } from '../../lib/stores/openfile.svelte';
   import { api } from '../../lib/api/client';
@@ -20,7 +18,6 @@
   import { paneResizer, RESIZE_TITLE_VERTICAL } from '../../lib/paneResizer';
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const FolderPickerModal = lazyComponent(() => import('../../lib/components/FolderPicker.svelte'));
@@ -35,13 +32,16 @@
     onClose?: () => void;
     onAddSection?: () => void;
     primary?: boolean;
+    /** Embedded tree can hand off to the host's tabbed reader. */
+    onpick?: (path: string, pin: boolean) => void;
+    selectedPath?: string | null;
     navigation?: boolean;
     lister?: (path: string, signal?: AbortSignal) => Promise<FsBrowse>;
     reader?: (path: string, signal?: AbortSignal) => Promise<FsRead>;
   }
   const fsList = (p: string, signal?: AbortSignal) => api.get<FsBrowse>(`/fs/browse?path=${encodeURIComponent(p)}&files=true`, signal);
   const fsRead = (p: string, signal?: AbortSignal) => api.get<FsRead>(`/fs/read?path=${encodeURIComponent(p)}`, signal);
-  let { root = undefined, onClose = undefined, onAddSection = undefined, primary = false, navigation = false, lister = fsList, reader = fsRead }: Props = $props();
+  let { root = undefined, onpick, selectedPath, onClose = undefined, onAddSection = undefined, primary = false, navigation = false, lister = fsList, reader = fsRead }: Props = $props();
 
   interface TreeNode {
     entry: FsEntry;
@@ -66,7 +66,7 @@
   let fileRequest: AbortController | undefined;
   let wrapEl = $state<HTMLDivElement | null>(null);
   let treeListEl = $state<HTMLDivElement | null>(null);
-  let lastViewerReq: { path: string; line?: number; col?: number; preview: boolean; revealParent: boolean } | null = null;
+  let lastViewerReq: { path: string; line?: number; col?: number; revealParent: boolean } | null = null;
 
   // ── navigation & filter state ─────────────────────────────────────────────
   let listedPath = $state('');
@@ -176,12 +176,10 @@
     }
   });
 
-  let lastOpenN = 0;
   $effect(() => {
     if (!primary) return;
-    const req = openFileSignal.request;
-    if (!req || req.n <= lastOpenN) return;
-    lastOpenN = req.n;
+    const req = openFileSignal.take();
+    if (!req) return;
     if (req.dir) { closeViewer(); navigate(req.path); } else void openPath(req.path, req.line, req.col);
   });
 
@@ -261,15 +259,17 @@
   }
 
   async function openFile(entry: FsEntry): Promise<void> {
-    await readFile(entry.path, undefined, undefined, true, false);
+    if (onpick) return onpick(entry.path, false);
+    await readFile(entry.path, undefined, undefined, false);
   }
   const folderOf = (path: string): string => parentFolder(path) ?? '/';
   async function openPath(path: string, line?: number, col?: number): Promise<void> {
-    await readFile(path, line, col, false, true);
+    await readFile(path, line, col, true);
   }
 
-  async function readFile(path: string, line: number | undefined, col: number | undefined, preview: boolean, revealParent: boolean): Promise<void> {
-    lastViewerReq = { path, line, col, preview, revealParent };
+  async function readFile(path: string, line: number | undefined, col: number | undefined, revealParent: boolean): Promise<void> {
+    PanelFileReader.prefetch();
+    lastViewerReq = { path, line, col, revealParent };
     const generation = ++fileGeneration;
     fileRequest?.abort();
     const controller = new AbortController();
@@ -281,7 +281,6 @@
     viewerName = path.split('/').at(-1) ?? path;
     viewerFile = null;
     viewerError = '';
-    previewMode = preview;
     try {
       const data = await reader(path, controller.signal);
       if (generation !== fileGeneration) return;
@@ -308,41 +307,7 @@
     rootRequest?.abort(); fileRequest?.abort();
   });
 
-  // ── Markdown / HTML preview (resolved from live CSS tokens, zero hex) ────
-  let previewMode = $state(true);
-  let mdMod = $state<typeof import('../../lib/md') | null>(null);
-  const viewerExt = $derived((viewerName.split('.').pop() ?? '').toLowerCase());
-  const canPreview = $derived(['md', 'markdown', 'mdx', 'html', 'htm'].includes(viewerExt));
-  const isMarkdown = $derived(['md', 'markdown', 'mdx'].includes(viewerExt));
-  $effect(() => { if (viewerFile && isMarkdown && !mdMod) void import('../../lib/md').then((m) => (mdMod = m)).catch(() => {}); });
-  const renderMarkdown = (src: string): string => (mdMod ? mdMod.renderMarkdownGfm(src, { breaks: true }) : '');
-  const PREVIEW_CSS = $derived.by(() => {
-    void ui.resolvedScheme;
-    void ui.theme;
-    void ui.accent;
-    const cs = typeof document !== 'undefined' ? getComputedStyle(document.documentElement) : null;
-    const tok = (name: string, fb: string) => cs?.getPropertyValue(name).trim() || fb;
-    const text = tok('--text', 'currentColor');
-    const dim = tok('--text-dim', 'currentColor');
-    const link = tok('--accent-text', 'currentColor');
-    const line = tok('--border', 'currentColor');
-    const fill = tok('--surface-2', 'transparent');
-    return `
-    :root { color-scheme: ${ui.resolvedScheme}; }
-    body { font: 14px/1.6 -apple-system, system-ui, sans-serif; margin: 16px; color: ${text}; background: transparent; }
-    h1,h2,h3 { line-height: 1.25; } h1,h2 { border-bottom: 1px solid ${line}; padding-bottom: .2em; }
-    a { color: ${link}; } code { background: ${fill}; padding: .15em .35em; border-radius: 4px; font-family: ui-monospace, monospace; }
-    pre { background: ${fill}; padding: 12px; border-radius: 6px; overflow: auto; } pre code { background: none; padding: 0; }
-    table { border-collapse: collapse; } th,td { border: 1px solid ${line}; padding: 4px 8px; }
-    blockquote { border-inline-start: 3px solid ${line}; margin: 0; padding-inline-start: 12px; color: ${dim}; }
-    img { max-width: 100%; }
-  `;
-  });
-  const previewSrcdoc = $derived.by(() => {
-    if (!viewerFile || !canPreview || (isMarkdown && !mdMod)) return '';
-    const inner = isMarkdown ? renderMarkdown(viewerFile.content) : viewerFile.content;
-    return `<!doctype html><html><head><meta charset="utf-8"><style>${PREVIEW_CSS}</style></head><body>${inner}</body></html>`;
-  });
+  const PanelFileReader = lazyComponent(() => import('./PanelFileReader.svelte'));
 
   // ── Git status map per full file path ─────────────────────────────────────
   type GitMark = { code: string; tone: 'warn' | 'ok' | 'bad' | 'info'; title: string };
@@ -440,7 +405,7 @@
       items.push({ label: 'Open preview', icon: 'file', action: () => void openFile(node.entry) });
     }
     items.push({ label: 'Open in IDE', icon: 'ide', action: () => openInIde(full, node.entry.is_dir) });
-    if (ws.activeSession?.kind === 'agent' && ws.activeSessionId) {
+    if (!onpick && ws.activeSession?.kind === 'agent' && ws.activeSessionId) {
       items.push({ label: 'Send @path to agent', icon: 'send', action: () => void sendAtPath(full) });
     }
     items.push(
@@ -611,7 +576,7 @@
         {#if treeRange.top > 0}<div style="height:{treeRange.top}px" aria-hidden="true"></div>{/if}
         {#each visibleNodes.slice(treeRange.start, treeRange.end) as node (node.entry.path)}
           {@const place = positions.get(node.entry.path)}
-          {@const selected = viewerFile?.path === node.entry.path}
+          {@const selected = (selectedPath ?? viewerFile?.path) === node.entry.path}
           {@const gMark = !node.entry.is_dir ? gitStatusMap.get(node.entry.path) : undefined}
           <div class="tree-item side-row" class:selected style:--side-depth={node.depth} role="none">
           <button
@@ -630,7 +595,7 @@
             class:is-file={!node.entry.is_dir}
             aria-expanded={node.entry.is_dir ? node.open : undefined}
             onclick={() => node.entry.is_dir ? toggleDir(node) : openFile(node.entry)}
-            ondblclick={() => navigation && node.entry.is_dir && navigate(node.entry.path)}
+            ondblclick={() => node.entry.is_dir ? navigation && navigate(node.entry.path) : onpick?.(node.entry.path, true)}
             onkeydown={(e) => onTreeRowKey(e, node)}
             title={node.entry.path}
           >
@@ -686,58 +651,11 @@
       title={RESIZE_TITLE_VERTICAL}
       use:paneResizer={{ value: treeSplitH ?? 180, min: 80, max: 600, orientation: 'horizontal', onChange: (h) => (treeSplitH = h), onReset: () => (treeSplitH = null), onDragStart: startSplitDrag }}
     ></div>
-    <div class="viewer-pane">
-      <div class="viewer-header">
-        <span class="viewer-name" title={viewerFile?.path ?? viewerName}>
-          <Icon name="file" size={12} />
-          <span class="viewer-name-text">{viewerName}</span>
-        </span>
-        {#if viewerFile?.truncated}
-          <span class="truncated-mark dim" title="File truncated at ~400 KB">truncated</span>
-        {/if}
-        {#if canPreview}
-          <div class="preview-toggle">
-            <button type="button" class="pv" class:active={!previewMode} aria-pressed={!previewMode} onclick={() => (previewMode = false)}>Source</button>
-            <button type="button" class="pv" class:active={previewMode} aria-pressed={previewMode} onclick={() => (previewMode = true)}>Preview</button>
-          </div>
-        {/if}
-        {#if viewerFile}
-          <button type="button" class="icon-btn ft-vact" title="Open in IDE" aria-label="Open in IDE" onclick={() => viewerFile && openInIde(viewerFile.path, false)}>
-            <Icon name="ide" size={12} />
-          </button>
-          <button type="button" class="icon-btn ft-vact" title="Copy path" aria-label="Copy path" onclick={() => viewerFile && void copyStr(viewerFile.path, 'path')}>
-            <Icon name="link" size={12} />
-          </button>
-          <button type="button" class="icon-btn ft-vact" title={viewerFile.truncated ? 'Copy preview' : 'Copy contents'} aria-label={viewerFile.truncated ? 'Copy preview' : 'Copy contents'} onclick={() => viewerFile && void copyStr(viewerFile.content, viewerFile.truncated ? 'preview' : 'contents')}>
-            <Icon name="copy" size={12} />
-          </button>
-        {/if}
-        <button type="button" class="close-btn icon-btn" onclick={closeViewer} title="Close viewer" aria-label="Close viewer">
-          <Icon name="x" size={12} />
-        </button>
-      </div>
-      {#if viewerLoading}
-        <div class="loading"><Skeleton rows={8} height={14} label={viewerName} /></div>
-      {:else if viewerError}
-        <div class="load-pad"><LoadState what={viewerName || 'this file'} variant="compact" error={viewerError} onretry={() => lastViewerReq && void readFile(lastViewerReq.path, lastViewerReq.line, lastViewerReq.col, lastViewerReq.preview, lastViewerReq.revealParent)} /></div>
-      {:else if viewerFile}
-        {#if canPreview && previewMode}
-          <iframe class="preview-frame" title="Preview" sandbox="" srcdoc={previewSrcdoc}></iframe>
-        {:else}
-          <div class="code-scroll">
-            <LazyCodeEditor
-              path={viewerFile.path}
-              content={viewerFile.content}
-              root={effectiveRoot}
-              lsp
-              gotoLine={viewerGotoLine}
-              gotoCol={viewerGotoCol}
-              readOnly
-            />
-          </div>
-        {/if}
-      {/if}
-    </div>
+    <LazyMount lazy={PanelFileReader} what="the file reader" variant="panel" props={{
+      viewerFile, viewerName, viewerLoading, viewerError, viewerGotoLine, viewerGotoCol,
+      effectiveRoot, openPath, openInIde, closeViewer,
+      retry: () => lastViewerReq && void readFile(lastViewerReq.path, lastViewerReq.line, lastViewerReq.col, lastViewerReq.revealParent),
+    }} />
   {/if}
 </div>
 
@@ -857,58 +775,5 @@
   .ft-wrap.splitting .ft-split { background: var(--accent-line); }
   .ft-wrap.splitting .ft-split { transition-delay: 0ms; }
   .ft-split:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
-  /* Viewer */
-  .viewer-pane { flex: 1 1 0; display: flex; flex-direction: column; overflow: hidden; min-height: 80px; }
-  .viewer-header {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding-block: 4px;
-    padding-inline: 8px;
-    border-block-end: 1px solid var(--separator);
-    background: var(--surface);
-    flex-shrink: 0;
-    min-inline-size: 0;
-  }
-  .viewer-name {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-xs);
-    font-family: var(--font-mono);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    flex: 1;
-    min-inline-size: 0;
-    color: var(--text);
-  }
-  .viewer-name-text { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; }
-  .truncated-mark {
-    font-size: var(--fs-xs);
-    padding-block: 2px;
-    padding-inline: 4px;
-    border-radius: var(--radius-s);
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    flex-shrink: 0;
-  }
-  .ft-vact, .close-btn { flex-shrink: 0; inline-size: 22px; block-size: 22px; }
-  .code-scroll { flex: 1; overflow: hidden; min-height: 0; }
-  .preview-toggle { display: inline-flex; gap: 2px; margin-inline-start: auto; }
-  .pv {
-    block-size: 20px;
-    padding-block: 0;
-    padding-inline: 8px;
-    border: none;
-    background: transparent;
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    cursor: pointer;
-    border-radius: var(--radius-s);
-  }
-  .pv.active { background: var(--accent-soft); color: var(--accent-text); }
-  .preview-frame { flex: 1; min-height: 0; inline-size: 100%; border: none; background: var(--bg); }
-  .loading { padding: 12px; font-size: var(--fs-s); }
   .load-pad { padding: 12px; }
 </style>

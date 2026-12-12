@@ -48,6 +48,8 @@
     onlaunch();
   }
   const c = $derived(preset.config);
+  const multi = $derived(c.steps.some((s) => s.enabled && s.multi_model && (s.kind === 'plan' || s.kind === 'scan')));
+  const planners = $derived(quick.planners ?? (c.extra_planners?.length ?? 0) + 1);
   const perf = $derived(c.capture_before_after || preset.category === 'performance');
   const summary = $derived(presetSummary({ ...c, ...quick, skills: c.skills }));
   const stages = $derived(c.steps.filter((s) => s.enabled).map((s) => s.title).join(' → '));
@@ -131,9 +133,16 @@
         </label>
       </div>
       <div class="fqc-knobs">
+        {#if multi}
+          <label>Planners <input class="input fqc-num" type="number" min="1" max="17" value={planners}
+            data-testid="flow-quick-planners" onchange={(e) => {
+              quick.planners = clampInt(e.currentTarget.value, 1, 17, planners);
+              e.currentTarget.value = String(quick.planners);
+            }} /></label>
+        {/if}
+        <label>Parallel agents <input data-testid="flow-quick-parallel" class="input fqc-num" type="number" min="1" max="32" value={quick.max_parallel_agents} onchange={(e) => knob(e, 'max_parallel_agents', 1, 32)} /></label>
         {#if !c.read_only}
-          <label>Agents <input class="input fqc-num" type="number" min="1" max="12" value={quick.max_parallel_agents} onchange={(e) => knob(e, 'max_parallel_agents', 1, 12)} /></label>
-          <label>Worktrees <input class="input fqc-num" type="number" min="1" max="12" value={quick.max_worktrees} onchange={(e) => knob(e, 'max_worktrees', 1, 12)} /></label>
+          <label>Worktrees <input class="input fqc-num" type="number" min="1" max="32" value={quick.max_worktrees} onchange={(e) => knob(e, 'max_worktrees', 1, 32)} /></label>
           <label>Review rounds <input class="input fqc-num" type="number" min="0" max="10" value={quick.review_fix_iterations} onchange={(e) => knob(e, 'review_fix_iterations', 0, 10)} /></label>
         {/if}
         <label class="fqc-check"><input type="checkbox" bind:checked={quick.delegate_questions_to_ai} /> Let AI answer questions</label>
@@ -141,11 +150,22 @@
           <label class="fqc-check" title="Wait after planning so you can review the checklist before any code changes"><input type="checkbox" bind:checked={quick.pause_after_planning} data-testid="flow-quick-pause" /> Pause after planning</label>
         {/if}
       </div>
+      <span class="fqc-cap">
+        {#if multi && planners > 1}
+          {planners} planners, then one synthesis.
+        {/if}
+        {#if c.max_total_tokens != null}
+          The token budget allows one worker at a time.
+        {:else}
+          Linked jobs also respect the limit in Threads settings.{!c.read_only ? ' Each parallel writer needs a worktree.' : ''}
+        {/if}
+      </span>
     </div>
   {/if}
 </section>
 
 <style>
+  .fqc-cap { color: var(--text-dim); font-size: var(--fs-s); }
   .fqc {
     display: flex;
     flex-direction: column;

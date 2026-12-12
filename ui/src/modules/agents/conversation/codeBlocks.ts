@@ -112,6 +112,8 @@ const phoneWidth = (): boolean =>
 export interface CodeActionHost {
   copy?: (text: string) => Promise<void>;
   onCopied?: () => void;
+  toggleWrap?: (current: boolean) => void;
+  onExpanded?: (block: HTMLElement, open: boolean) => void;
   /** "Open": the block's code in the side panel. */
   openCode?: (code: { text: string; lang: string | null; file: string | null }) => void;
   /** The file name in the header. */
@@ -136,18 +138,15 @@ export function runCodeAction(target: EventTarget | null, host: CodeActionHost =
       () => flash(btn, 'Copy failed'),
     );
   } else if (act === 'wrap') {
-    // On a phone code wraps by default (app.css), so there the button turns
-    // wrapping OFF (`.nowrap`); elsewhere it turns it on (`.wrap`).
-    const on = wrapsByDefault(block, phoneWidth()) ? !block.classList.toggle('nowrap') : block.classList.toggle('wrap');
-    btn.setAttribute('aria-pressed', String(on));
-  } else if (act === 'expand') {
-    const open = block.classList.toggle('expanded');
-    for (const el of block.querySelectorAll<HTMLElement>('[data-code-act="expand"]')) {
-      el.setAttribute('aria-expanded', String(open));
-      if (el.classList.contains('code-more')) {
-        el.textContent = open ? 'Show less' : `Show all ${block.dataset.lines ?? ''} lines`;
-      }
+    if (host.toggleWrap) host.toggleWrap(btn.getAttribute('aria-pressed') === 'true');
+    else {
+      const on = wrapsByDefault(block, phoneWidth()) ? !block.classList.toggle('nowrap') : block.classList.toggle('wrap');
+      btn.setAttribute('aria-pressed', String(on));
     }
+  } else if (act === 'expand') {
+    const open = !block.classList.contains('expanded');
+    setCodeExpanded(block, open);
+    host.onExpanded?.(block, open);
   } else if (act === 'open') {
     const file = block.querySelector<HTMLElement>('[data-file]')?.dataset.file ?? null;
     host.openCode?.({ text: codeText(block), lang: block.dataset.lang ?? null, file });
@@ -156,6 +155,16 @@ export function runCodeAction(target: EventTarget | null, host: CodeActionHost =
     if (file) host.openFile?.(file);
   }
   return true;
+}
+
+export function setCodeExpanded(block: HTMLElement, open: boolean): void {
+  block.classList.toggle('expanded', open);
+  for (const el of block.querySelectorAll<HTMLElement>('[data-code-act="expand"]')) {
+    el.setAttribute('aria-expanded', String(open));
+    if (el.classList.contains('code-more')) {
+      el.textContent = open ? 'Show less' : `Show all ${block.dataset.lines ?? ''} lines`;
+    }
+  }
 }
 
 function flash(btn: HTMLElement, text: string): void {

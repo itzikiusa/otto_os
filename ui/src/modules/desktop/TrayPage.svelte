@@ -330,7 +330,7 @@
 
 <div class="tray" role="dialog" aria-label="Otto">
   <header class="head">
-    <span class="brand"><Icon name="sparkle" size={14} /> Otto</span>
+    <span class="brand"><img src="/otto-mark-64.png" width="16" height="16" alt="" /> Otto</span>
     {#if running.length > 0}
       <Badge><StatusDot state={workingDot} size={6} /> {running.length} running</Badge>
     {/if}
@@ -459,7 +459,7 @@
     align-items: center;
     gap: 6px;
     font-weight: 600;
-    color: var(--accent-text);
+    color: var(--text);
   }
   .ask {
     display: flex;

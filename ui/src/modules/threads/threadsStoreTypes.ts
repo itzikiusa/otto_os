@@ -6,7 +6,14 @@ export type ThreadsInspectorTab = 'files' | 'changes' | 'pr' | 'side' | 'connect
 export interface OpenFileTab {
   path: string;
   line?: number | null;
+  col?: number | null;
   pinned?: boolean;
+  source?: boolean;
+}
+
+/** A file belongs to this daemon, workspace and thread (or new-thread stage). */
+export function threadFileKey(host: string, workspaceId: string | null, sessionId: string | null): string {
+  return JSON.stringify([host, workspaceId, sessionId]);
 }
 
 export interface WorkspaceFileTabs {
@@ -47,6 +54,7 @@ export interface McpDbActivity {
 }
 
 export interface PersistedThreadsPrefs {
+  inbox?: import('./threadInboxState').ThreadInboxPrefs;
   pinnedIds?: string[];
   settledIds?: string[];
   paneIds?: string[];

@@ -1,10 +1,11 @@
 <script lang="ts">
-  // System load (root): host CPU and memory, the daemon's own memory and the
-  // active sessions. Mounted only while the details card's "System load" is
-  // open: it fetches the last 180 minutes once and follows the
+  // System load (root): host and daemon CPU and memory plus active sessions.
+  // Mounted only while expanded in Usage details or Diagnostics.
+  // It fetches the last 180 minutes once and follows the
   // `usage_metrics_tick` event (throttled) — never on page open.
   import { onMount } from 'svelte';
-  import { formatCount } from '../../lib/metric-format';
+  import { formatBytes, formatCount, formatMetric } from '../../lib/metric-format';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import { pluralNoun } from '../../lib/plural';
   import { usage } from '../../lib/api/usage.svelte';
 
@@ -17,6 +18,8 @@
   });
 
   const latest = $derived(usage.metrics.at(-1) ?? null);
+  // sysinfo falls back to zeroes when it cannot sample the host.
+  const hostSamples = $derived(usage.metrics.filter((sample) => sample.mem_total_mb > 0));
   const SPARK_W = 300;
   const SPARK_H = 48;
   // Downsample dense 3-hour histories (~2,160 samples at 5 s) to viewport
@@ -49,32 +52,43 @@
     }
     return cmds.join(' ');
   }
-  const cpuPath = $derived(sparkPath(usage.metrics, (p) => p.cpu_pct, 100));
-  const memPath = $derived(sparkPath(usage.metrics, (p) => p.mem_pct, 100));
+  const cpuPath = $derived(sparkPath(hostSamples, (p) => p.cpu_pct, 100));
+  const memPath = $derived(sparkPath(hostSamples, (p) => p.mem_pct, 100));
 </script>
 
 <div class="sys" data-testid="usage-system-load">
-  {#if latest}
-    <p class="dc-note now">
-      CPU {latest.cpu_pct.toFixed(0)} % · memory {latest.mem_pct.toFixed(0)} % ({formatCount(Math.round(latest.mem_used_mb))} of {formatCount(Math.round(latest.mem_total_mb))} MB) ·
-      Otto daemon {latest.process_rss_mb.toFixed(0)} MB · {formatCount(latest.active_sessions)} active {pluralNoun(latest.active_sessions, 'session', 'sessions')}
-    </p>
-  {/if}
-  {#if usage.metrics.length > 1}
-    <div class="metrics">
-      <div class="metric">
-        <span class="metric-label">CPU %</span>
-        <svg viewBox="0 0 {SPARK_W} {SPARK_H}" preserveAspectRatio="none" class="spark" role="img" aria-label="CPU over the last {usage.metrics.length} samples"><path d={cpuPath} /></svg>
+  <LoadState what="system load" variant="compact" empty={!latest} loading={usage.metricsFetching}
+    error={usage.metricsError} onretry={() => void usage.loadMetrics()}>
+    {#snippet emptyView()}<p class="dc-note">Collecting samples… one every {intervalSecs} s.</p>{/snippet}
+    {#if latest}
+      <p class="dc-note now">
+        {#if latest.mem_total_mb > 0}
+          System · {formatMetric(latest.cpu_pct, 'percent')} CPU · {formatBytes(latest.mem_used_mb * 1048576)} of {formatBytes(latest.mem_total_mb * 1048576)} RAM
+        {:else}System metrics unavailable{/if}
+      </p>
+      <p class="dc-note now">
+        {#if latest.process_rss_mb > 0}
+          Otto daemon · {formatMetric(latest.process_cpu_pct, 'percent')} CPU · {formatBytes(latest.process_rss_mb * 1048576)} RAM
+        {:else}Otto daemon metrics unavailable{/if}
+      </p>
+      <p class="dc-note">
+        {formatCount(latest.active_sessions)} active {pluralNoun(latest.active_sessions, 'session', 'sessions')} · Host time <time datetime={latest.ts}>{latest.ts.slice(0, 19).replace('T', ' ')}</time>
+      </p>
+    {/if}
+    {#if hostSamples.length > 1}
+      <div class="metrics">
+        <div class="metric">
+          <span class="metric-label">CPU %</span>
+          <svg viewBox="0 0 {SPARK_W} {SPARK_H}" preserveAspectRatio="none" class="spark" role="img" aria-label="CPU over the last {hostSamples.length} samples"><path d={cpuPath} /></svg>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Memory %</span>
+          <svg viewBox="0 0 {SPARK_W} {SPARK_H}" preserveAspectRatio="none" class="spark" role="img" aria-label="Memory over the last {hostSamples.length} samples"><path d={memPath} /></svg>
+        </div>
       </div>
-      <div class="metric">
-        <span class="metric-label">Memory %</span>
-        <svg viewBox="0 0 {SPARK_W} {SPARK_H}" preserveAspectRatio="none" class="spark" role="img" aria-label="Memory over the last {usage.metrics.length} samples"><path d={memPath} /></svg>
-      </div>
-    </div>
-    <p class="dc-note">Last {usage.metrics.length} samples, one every {intervalSecs} s</p>
-  {:else}
-    <p class="dc-note">Collecting samples… one every {intervalSecs} s.</p>
-  {/if}
+      <p class="dc-note">System · {formatCount(hostSamples.length)} samples in the last 3 hours</p>
+    {/if}
+  </LoadState>
 </div>
 
 <style>
@@ -85,6 +99,11 @@
   }
   .now {
     font-variant-numeric: tabular-nums;
+  }
+  .dc-note {
+    margin: 0;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
   }
   .metrics {
     display: grid;

@@ -87,10 +87,40 @@ test('an irreversible tool needs the second toggle in the New-rule form', async 
   await expect(save).toBeDisabled();
   await form.locator('[data-testid="mcp-auto-approve-ack"]').check();
   await expect(save).toBeEnabled();
+  await form.getByTestId('mcp-auto-approve-tool').selectOption('api_execute');
+  await expect(save).toBeDisabled();
+  await form.getByTestId('mcp-auto-approve-tool').selectOption('merge_pr');
+  await expect(save).toBeEnabled();
   await save.click();
   await expect(
     page.locator('[data-testid="mcp-auto-approve-rule-merge_pr"]').getByText('Irreversible allowed'),
   ).toBeVisible();
+});
+
+test('a Slack rule cannot silently widen its arguments or cover a personal send', async ({ page }) => {
+  await page.route(`**/workspaces/${workspaceId}/runtime-sessions`, (route) => route.fulfill({
+    json: [{ id: 'rt_daily', title: 'Daily updates', provider: 'codex', status: 'idle' }],
+  }));
+  await page.goto('/#/mcp/otto');
+  await page.getByTestId('mcp-auto-approve-new').click();
+  const form = page.getByTestId('mcp-auto-approve-form');
+  await form.getByRole('radio', { name: 'One tool' }).check();
+  await form.getByTestId('mcp-auto-approve-tool').selectOption('slack_post_message');
+  const filter = form.getByTestId('mcp-auto-approve-only');
+  const save = page.getByTestId('mcp-auto-approve-save');
+  await filter.fill('channel=#daily, team');
+  await expect(save).toBeDisabled();
+  await expect(filter).toHaveAttribute('aria-invalid', 'true');
+  await filter.fill('as=user');
+  await expect(save).toBeDisabled();
+  await expect(form).toContainText('always need approval to act as you');
+  await filter.fill('channel=#daily');
+  await expect(save).toBeEnabled();
+  await form.getByRole('radio', { name: 'One agent session' }).check();
+  await expect(save).toBeDisabled();
+  await form.getByLabel('Agent session', { exact: true }).selectOption('rt_daily');
+  await expect(save).toBeEnabled();
+  // Never submit a Slack grant in this test.
 });
 
 test('"Approve & always allow…" on a pending card creates the rule and approves it', async ({ page }) => {

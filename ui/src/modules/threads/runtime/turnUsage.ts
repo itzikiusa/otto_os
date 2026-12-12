@@ -6,10 +6,16 @@
 import type { ProviderTurn, TurnTokenUsage } from '../../../lib/api/types.ts';
 
 /** Tokens one turn used: what it read plus what it wrote (reasoning is part
- *  of the output). Null when the provider reported nothing. */
-export function turnTokens(u: TurnTokenUsage | null | undefined): number | null {
+ *  of output on Claude and Codex, reported separately on Gemini and
+ *  OpenCode, as in otto-usage's runtime_turn_event). */
+function turnOutput(u: TurnTokenUsage, provider?: string): number {
+  const separate = provider === 'gemini' || provider === 'opencode' || provider === 'agy';
+  return separate ? u.output_tokens + (u.reasoning_tokens ?? 0) : u.output_tokens;
+}
+
+export function turnTokens(u: TurnTokenUsage | null | undefined, provider?: string): number | null {
   if (!u) return null;
-  const n = (Number(u.input_tokens) || 0) + (Number(u.output_tokens) || 0);
+  const n = (Number(u.input_tokens) || 0) + (Number(turnOutput(u, provider)) || 0);
   return n > 0 ? n : null;
 }
 
@@ -30,14 +36,32 @@ function trim1(x: number): string {
 }
 
 /** One turn's usage in words, '' while it runs or when unknown. */
-export function turnUsageText(turn: Pick<ProviderTurn, 'status' | 'turn_token_usage'> | null | undefined): string {
+export function turnUsageText(turn: Pick<ProviderTurn, 'status' | 'turn_token_usage'> | null | undefined, provider?: string): string {
   if (!turn || turn.status === 'running' || turn.status === 'pending') return '';
-  return formatTokens(turnTokens(turn.turn_token_usage));
+  const usage = turn.turn_token_usage;
+  const tokens = formatTokens(turnTokens(usage, provider));
+  if (usage?.unreported) return tokens ? `At least ${tokens}` : 'Tokens not reported';
+  if (usage?.input_tokens === 0 && turnOutput(usage, provider) === 0) return '0 tokens';
+  return tokens;
+}
+
+/** Included counts are parts of input/output. Missing optional counters
+ *  must not be mistaken for a reported zero. */
+export function turnUsageBreakdown(u: TurnTokenUsage, provider?: string): { label: string; value: string }[] {
+  const count = (n?: number) => typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString() : 'Not reported';
+  const inputKnown = u.unreported !== 'input' && u.unreported !== 'both';
+  const outputKnown = u.unreported !== 'output' && u.unreported !== 'both';
+  return [
+    { label: 'Input', value: count(inputKnown ? u.input_tokens : undefined) },
+    { label: 'Of which cached', value: count(u.cached_input_tokens) },
+    { label: 'Output', value: count(outputKnown ? turnOutput(u, provider) : undefined) },
+    { label: 'Of which reasoning', value: count(u.reasoning_tokens) },
+  ];
 }
 
 /** Every reported turn of a thread added up (a thread / child / seat total). */
-export function threadTokenTotal(turns: readonly Pick<ProviderTurn, 'turn_token_usage'>[]): number {
+export function threadTokenTotal(turns: readonly Pick<ProviderTurn, 'turn_token_usage'>[], provider?: string): number {
   let total = 0;
-  for (const t of turns) total += turnTokens(t.turn_token_usage) ?? 0;
+  for (const t of turns) total += turnTokens(t.turn_token_usage, provider) ?? 0;
   return total;
 }

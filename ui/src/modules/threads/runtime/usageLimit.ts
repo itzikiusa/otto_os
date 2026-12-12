@@ -12,7 +12,9 @@ import type { AccountLimits } from '../../../lib/api/types/usage-limits';
  *  "…limit reached ∙ resets 3pm" / "resets at 14:00"; Codex "try again in
  *  2 hours 5 minutes" / "try again at 3:05 PM"; Gemini "Please retry in 41s";
  *  an ISO time. A clock time in the past means tomorrow. */
-export function resetFromText(text: string, now: number): number | null {
+export function resetFromText(text: string, now: number, completedAt?: string | null): number | null {
+  const finished = completedAt ? Date.parse(completedAt) : NaN;
+  if (Number.isFinite(finished)) now = finished;
   const epoch = /limit reached\|(\d{9,11})\b/i.exec(text);
   if (epoch) return Number(epoch[1]) * 1000;
   const iso = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))\b/.exec(text);
@@ -44,20 +46,33 @@ export function resetFromText(text: string, now: number): number | null {
   return null;
 }
 
-/** When the usage meter says `provider`'s exhausted window resets (ms): the
- *  soonest future reset among its spent windows (or any window while the
- *  account reports the limit reached), or null. */
-export function resetFromLimits(accounts: readonly AccountLimits[] | null | undefined, provider: string, now: number): number | null {
-  let best: number | null = null;
-  for (const a of accounts ?? []) {
-    if (a.provider !== provider) continue;
-    for (const w of a.windows) {
-      const at = w.resets_at ? Date.parse(w.resets_at) : NaN;
-      const spent = (w.used_percent ?? 0) >= 99 || (w.left_percent ?? 100) <= 0 || !!a.limit_reached;
-      if (spent && at > now && (best === null || at < best)) best = at;
+/** A named account must never resume on a different login's reset. Wait
+ *  until all active exhausted windows have reset, as the daemon does. */
+export function resetFromLimits(
+  accounts: readonly AccountLimits[] | null | undefined,
+  provider: string,
+  now: number,
+  accountId: string | null = null,
+): number | null {
+  const login = accounts?.find((a) => a.provider === provider && (accountId
+    ? a.account_id === accountId
+    : !a.account_id && (!a.source || a.source === 'default')));
+  if (!login || login.status === 'unknown') return null;
+  let latest: number | null = null;
+  let fallback: number | null = null;
+  let exhausted = false;
+  for (const w of login.windows) {
+    if (w.active === false || w.reset_since_snapshot) continue;
+    const at = w.resets_at ? Date.parse(w.resets_at) : NaN;
+    if (w.used_percent === 100 || w.left_percent === 0 || (login.limit_reached && w.id === login.limit_reached)) {
+      exhausted = true;
+      if (at > now && (latest === null || at > latest)) latest = at;
+    } else if (login.limit_reached && !w.id && at > now && (fallback === null || at < fallback)) {
+      // Legacy unnamed windows, only when there is no specific exhausted window.
+      fallback = at;
     }
   }
-  return best;
+  return exhausted ? latest : fallback;
 }
 
 /** "14:00", or "Tue 14:00" when it is not today. */

@@ -579,7 +579,7 @@ pub fn person_only_reason(bare: &str) -> &'static str {
     } else if bare == "set_personal_agent_slack_as_me" {
         "lending your Slack identity to an agent is your decision — approve to apply it as yourself"
     } else if bare.starts_with("slack_") {
-        "acting as you in Slack is your decision — approve to send it as yourself"
+        "agents need your approval each time they act as you in Slack. Auto-approval covers bot calls only"
     } else if bare.ends_with("_scheduled_task") {
         "a scheduled task that delivers outside Otto is your decision — approve to set it up as \
          yourself"

@@ -438,3 +438,25 @@ async fn muse_model_list_is_asked_of_its_session_host() {
         .unwrap_err();
     assert!(err.contains("timed out"), "{err}");
 }
+
+#[tokio::test]
+async fn account_codex_models_use_only_this_profiles_advertised_efforts() {
+    let work = tempfile::tempdir().unwrap();
+    let personal = tempfile::tempdir().unwrap();
+    for (dir, level) in [(&work, "persistent"), (&personal, "max")] {
+        let rows = serde_json::json!({"models":[
+            {"slug":"astra","supported_reasoning_levels":[{"effort":level}]},
+            {"slug":"hidden","visibility":"hide","supported_reasoning_levels":[{"effort":"persistent"}]}
+        ]});
+        std::fs::write(dir.path().join("models_cache.json"), rows.to_string()).unwrap();
+    }
+    for (dir, level) in [(&work, "persistent"), (&personal, "max")] {
+        let models = account_codex_models(dir.path().to_owned()).await;
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "astra");
+        assert_eq!(models[0].supported_efforts, [level]);
+    }
+    assert!(account_codex_models(work.path().join("missing"))
+        .await
+        .is_empty());
+}

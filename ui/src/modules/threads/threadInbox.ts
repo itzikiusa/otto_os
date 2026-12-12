@@ -39,6 +39,8 @@ export function inboxSections(
   folded: (id: string) => boolean = () => false,
   /** When the thread last came back to the person (ISO, newest first). */
   at?: (s: Session) => string,
+  // The sidebar rebuilds its main list after splitting off Pinned and History.
+  workingOnly = false,
 ): { main: FamilyRow[]; working: FamilyRow[] } {
   perfCount('inboxSections');
   const byId = new Map(list.map((s) => [s.id, s] as const));
@@ -55,12 +57,13 @@ export function inboxSections(
   };
   const cls = new Map(list.map((s) => [s.id, classOf(s)] as const));
   const working = new Set(list.filter((s) => cls.get(s.id) === 'working').map(rootOf));
+  if (workingOnly && !working.size) return { main: [], working: [] };
   const score = (s: Session): number => RANK[cls.get(s.id)!];
   const mainList: Session[] = [];
   const workList: Session[] = [];
   for (const s of list) (working.has(rootOf(s)) ? workList : mainList).push(s);
   return {
-    main: inboxOrder(mainList, score, parentOf, folded, at),
+    main: workingOnly ? [] : inboxOrder(mainList, score, parentOf, folded, at),
     working: inboxOrder(workList, score, parentOf, folded, at),
   };
 }
@@ -102,9 +105,14 @@ export function filterFolded(rows: readonly FamilyRow[], folded: (id: string) =>
   for (const row of rows) {
     const visible = !hidden.has(row.session.id);
     if (visible) out.push(row);
-    if (!visible || folded(row.session.id)) for (const child of row.kids) hidden.add(child);
+    if (row.kids.length && (!visible || folded(row.session.id))) for (const child of row.kids) hidden.add(child);
   }
   return out;
+}
+
+/** History and the live inbox have independent scroll containers. */
+export function threadScrollRoot(node: Element): Element | null {
+  return node.closest('.th-scroll, .th-folds .th-list');
 }
 
 /** Follow the rendered rows, including lazy groups' own folds and page limits. */
@@ -118,7 +126,12 @@ export function observeThreadRows(body: HTMLElement, setOrder: (ids: string[]) =
     }
   };
   syncOrder();
-  const observer = new MutationObserver(syncOrder);
+  const rowSelector = '[data-thread-nav-id], [data-thread-row-id]';
+  const hasRow = (node: Node): boolean => node instanceof Element && (node.matches(rowSelector) || !!node.querySelector(rowSelector));
+  const observer = new MutationObserver((changes) => {
+    // Status text, clocks and hover actions must not rescan the entire inbox.
+    if (changes.some((change) => change.type === 'attributes' || [...change.addedNodes, ...change.removedNodes].some(hasRow))) syncOrder();
+  });
   observer.observe(body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-thread-nav-id', 'data-thread-row-id'] });
   return () => observer.disconnect();
 }

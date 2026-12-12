@@ -8,7 +8,7 @@
   // user holding Usage:View sees their own sessions (`summary.scope === 'own'`).
   // Opening the page asks for status, summary, budgets and limits only; the
   // forecast, attribution and system metrics load when their view opens.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { announceShown, focusAppContent } from '../../lib/announce.svelte';
   import PathField from '../../lib/components/PathField.svelte';
@@ -107,7 +107,7 @@
     }
     if (current !== lastSummaryRef) {
       lastSummaryRef = current;
-      settledScope = { days: current.days, ottoOnly: admin ? usage.ottoOnly : true };
+      settledScope = { days: current.days, ottoOnly: admin ? usage.summaryOttoOnly : true };
     }
   });
   function formatScope(days: number, ottoOnly: boolean, isAdmin: boolean): string {
@@ -141,7 +141,7 @@
   const subtitle = $derived.by(() => {
     if (scopeStatus) return scopeStatus;
     if (showScope && usage.summary?.scope === 'own') return 'Your sessions only';
-    if (showScope && admin) return usage.ottoOnly ? 'Otto sessions only' : 'All sessions on this Mac';
+    if (showScope && admin) return usage.ottoOnly ? 'Otto only' : 'All sessions';
     if (view === 'overview') return admin ? 'What is left on your plans and what it cost' : 'What your sessions used and cost';
   });
   const exportDisabled = $derived(!usage.summary || (scopeMismatch && usage.loading));
@@ -256,19 +256,23 @@
   );
 
   onMount(() => {
-    usage.admin = admin;
     const preferred = pagePrefs.defaultView(customization.pageId, customization.fallbackView, customization.views);
     usage.days = WINDOWS.slice(0, 3).find((window) => window.label === preferred)?.days ?? 30;
-    if (canView) void usage.loadAll();
     return () => {
       if (usageUi.telemetryDirty) usageUi.discardTelemetry();
-      usage.setAutoRefresh(false);
     };
   });
-  // Keep the store's root flag in step (it decides whether /usage/metrics,
-  // a root-only endpoint, is requested at all).
+  // Switching to Report only needs its tables. The summary and budgets
+  // already loaded on the overview remain on the same refresh cadence.
+  const watchDashboard = $derived(canView && view !== 'otto');
   $effect(() => {
     usage.admin = admin;
+    if (!watchDashboard) return;
+    return untrack(() => {
+      const release = usage.watchPage();
+      void usage.loadAll();
+      return release;
+    });
   });
   $effect(() => {
     if (usage.status && !chPath) chPath = usage.status.binary ?? '';
@@ -285,9 +289,6 @@
         <button aria-pressed={usage.days === w.days} title="Last {w.days} days" onclick={() => usage.setDays(w.days)}>{w.label}</button>
       {/each}
     </div>
-    {#if usage.autoRefresh}
-      <button class="chip accent" aria-pressed="true" aria-label="Refresh every minute" onclick={() => { usage.setAutoRefresh(false); void focusAppContent(); }} title="Refreshing every minute. Click to stop."><Icon name="clock" size={12} /> Live</button>
-    {/if}
   </div>
 {/snippet}
 
@@ -375,7 +376,7 @@
           variant="page"
           icon="chart"
           title="Set up usage tracking"
-          body="Otto keeps token, cost and system-load history in an embedded ClickHouse engine (clickhouse local — no server, no port). Install it once and Otto manages it from then on."
+          body="Otto keeps usage history in a local ClickHouse server on this Mac. Install it once and Otto manages it from then on."
           actionLabel={usage.installing ? 'Installing…' : 'Install ClickHouse'}
           actionIcon="download"
           onaction={() => { if (!usage.installing) void usage.install(); }}
@@ -414,6 +415,12 @@
     display: flex;
     align-items: center;
     gap: var(--sp-4);
+  }
+  @media (pointer: coarse) {
+    .usage-window .segmented > button {
+      min-inline-size: 44px;
+      min-block-size: 44px;
+    }
   }
   /* Usage needs to name the scope of its totals even in the compact header. */
   .usage :global(.usage-scope-header .ph-sub) {

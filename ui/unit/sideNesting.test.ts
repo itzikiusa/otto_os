@@ -39,6 +39,7 @@ Object.assign(map, {
   '../Icon.svelte': stub('Icon.mjs'),
   '../LoadState.svelte': stub('LoadState.mjs'),
   '../../stores/viewport.svelte': viewportUrl,
+  '../../dialogFocus': at('focus.mjs', 'export function canAutoFocus() { return true; }'),
   './pageNav.svelte': at('pageNav.mjs', 'export const pageNav = { claim: () => () => {} };'),
   '../../contextmenu.svelte': at('ctx.mjs', 'export const ctxMenu = { showAt() {} };'),
   './listNav': at('listNav.mjs', 'export function listNav() {}'),

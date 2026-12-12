@@ -13,7 +13,7 @@ function store(get: Get, extra: { put?: (p: string, b: unknown) => Promise<unkno
     '../loadError': { loadErrorText: String },
     '../components/exporters': { exportCsv: (_: unknown, name: string) => extra.files?.push(name), downloadJson: (_: unknown, name: string) => extra.files?.push(name) },
     '../lazyModule': { announceModule() {} },
-  }).usage;
+  }, { Date }).usage;
 }
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 const summary = (days: number, tag: string) => ({ days, tag, providers: [], daily: [], sessions: [], models: [], by_kind: [] });
@@ -91,4 +91,90 @@ test('Show more that fails to load the full report shows no more rows', async ()
   });
   await view.showMore();
   assert.equal(view.sessionLimit, 100);
+});
+
+test('range choice during initial status load owns the summary and never reads a root budget for an ordinary user', async () => {
+  const status = deferred<unknown>();
+  const paths: string[] = [];
+  const usage = store(async (path) => {
+    paths.push(path);
+    if (path === '/usage/status') return status.promise;
+    return summary(Number(new URL(path, 'https://example.test').searchParams.get('days')), 'totals');
+  });
+  usage.admin = false;
+  const open = usage.loadAll();
+  await usage.setDays(7);
+  status.resolve({ available: true });
+  await open;
+  assert.equal(usage.summary.days, 7);
+  assert.equal(paths.includes('/usage/budgets'), false);
+});
+
+test('late arrival cannot roll back a newer result in the same range cache', async () => {
+  const first = deferred<unknown>();
+  let calls = 0;
+  const usage = store(async () => ++calls === 1 ? first.promise : summary(30, 'latest'));
+  usage.status = { available: true };
+  const before = usage.setDays(30);
+  await usage.setDays(30);
+  first.resolve(summary(30, 'superseded'));
+  await before;
+  await usage.setDays(30);
+  assert.equal(usage.summary.tag, 'latest');
+  assert.equal(calls, 2);
+});
+
+test('an aborted limits read never replaces a newer answer or makes an old answer fresh', async () => {
+  const first = deferred<unknown>();
+  let tick!: (s: AbortSignal) => Promise<unknown>;
+  const { limits } = loadSource(new URL('../src/lib/stores/usageLimits.svelte.ts', import.meta.url), {
+    '../api/client': { api: { get: () => first.promise } },
+    '../loadError': { loadErrorText: String },
+    '../poll': { pollWhileVisible: (fn: typeof tick) => { tick = fn; return { stop() {}, now() {} }; } },
+  });
+  const off = limits.mount();
+  const ctl = new AbortController();
+  const pending = tick(ctl.signal);
+  ctl.abort();
+  off();
+  limits.set({ generated_at: '2026-12-12T15:00:00Z', accounts: [] });
+  first.resolve({ generated_at: '2026-12-12T14:00:00Z', accounts: [] });
+  await pending;
+  assert.equal(limits.data.generated_at, '2026-12-12T15:00:00Z');
+  limits.set({ generated_at: '2026-12-12T13:00:00Z', accounts: [] });
+  assert.equal(limits.data.generated_at, '2026-12-12T15:00:00Z', 'older Claude check response');
+});
+
+test('account changes clear all cached ranges and discard in-flight user data', async () => {
+  const older = deferred<unknown>();
+  let previous = true;
+  const usage = store(async (path) => {
+    if (previous && (path.includes('days=7&') || path.startsWith('/usage/report') || path.startsWith('/usage/budgets'))) return older.promise;
+    return summary(30, previous ? 'admin' : 'personal');
+  });
+  usage.status = { available: true };
+  await usage.setDays(30);
+  const pending = Promise.all([usage.setDays(7), usage.loadReport(), usage.loadBudgets()]);
+  usage.resetAuthContext();
+  previous = false;
+  older.resolve(summary(7, 'admin'));
+  await pending;
+  assert.equal(usage.summary, null);
+  assert.equal(usage.report, null);
+  assert.equal(usage.budgets, null);
+  usage.status = { available: true };
+  await usage.setDays(30);
+  assert.equal(usage.summary.tag, 'personal');
+});
+
+test('a cached range older than the refresh interval fetches again, even with automatic refresh disabled', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  let reads = 0;
+  const usage = store(async () => summary(30, String(++reads)));
+  usage.status = { available: true };
+  usage.setAutoRefresh(false);
+  await usage.setDays(30);
+  t.mock.timers.tick(60_001);
+  await usage.setDays(30);
+  assert.equal(usage.summary.tag, '2');
 });

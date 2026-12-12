@@ -16,7 +16,7 @@ use otto_core::Id;
 use otto_state::{AgentRuntimeRepo, RawRuntimeEntityRow};
 use tokio::sync::{oneshot, Notify};
 
-use super::{projection, QueuedRecord, K_QUEUE};
+use super::{admission, projection, QueuedRecord, K_QUEUE, MAX_QUEUED_BYTES};
 
 const MAX_UPSERT_BATCH: usize = 128;
 /// Ceiling on queued (post-coalescing) upsert payload bytes per session.
@@ -47,6 +47,9 @@ pub(super) enum PersistOp {
     Access(RuntimeAccessMode),
     /// The whole queue row, serialized by the persister (off the session lock).
     Queue(u64, Vec<QueuedRecord>),
+    /// A dispatch must not touch the agent before this exact row is durable.
+    /// One in flight per session, guarded by the prompt lock.
+    ClaimQueue(u64, Vec<QueuedRecord>, oneshot::Sender<FlushResult>),
     Closed,
     Opened,
     Flush(oneshot::Sender<FlushResult>),
@@ -63,6 +66,7 @@ enum PendingRow {
         sequence: u64,
         queue: Vec<QueuedRecord>,
         bytes: usize,
+        attachments: usize,
     },
 }
 
@@ -80,6 +84,13 @@ impl PendingRow {
         }
     }
 
+    fn attachments(&self) -> usize {
+        match self {
+            Self::Queue { attachments, .. } => *attachments,
+            Self::Event { .. } => 0,
+        }
+    }
+
     fn into_raw_row(self) -> Option<RawRuntimeEntityRow> {
         match self {
             Self::Event {
@@ -90,13 +101,17 @@ impl PendingRow {
             } => raw_row_from_event(kind, entity_id, &ev),
             Self::Queue {
                 sequence, queue, ..
-            } => Some(RawRuntimeEntityRow {
-                kind: K_QUEUE.into(),
-                entity_id: "queue".into(),
-                sequence,
-                payload_json: serde_json::to_string(&queue).unwrap_or_else(|_| "null".into()),
-            }),
+            } => Some(queue_row(sequence, &queue)),
         }
+    }
+}
+
+fn queue_row(sequence: u64, queue: &[QueuedRecord]) -> RawRuntimeEntityRow {
+    RawRuntimeEntityRow {
+        kind: K_QUEUE.into(),
+        entity_id: "queue".into(),
+        sequence,
+        payload_json: serde_json::to_string(queue).expect("serializable queue"),
     }
 }
 
@@ -151,25 +166,6 @@ impl EstimateItemBytes for otto_core::agent_runtime::TurnItemKind {
     }
 }
 
-fn estimate_queue_bytes(queue: &[QueuedRecord]) -> usize {
-    128 + queue
-        .iter()
-        .map(|q| {
-            128 + q.req.text.len()
-                + q.req
-                    .images
-                    .iter()
-                    .map(|i| i.data_base64.len())
-                    .sum::<usize>()
-                + q.req
-                    .files
-                    .iter()
-                    .map(|f| f.data_base64.len())
-                    .sum::<usize>()
-        })
-        .sum::<usize>()
-}
-
 #[derive(Default)]
 struct UpsertSegment {
     rows: Vec<Option<PendingRow>>,
@@ -215,6 +211,10 @@ enum Segment {
 struct PersistInbox {
     segments: VecDeque<Segment>,
     pending_bytes: usize,
+    // A snapshot shares its attachments with the live queue (Arc). Reserve
+    // one queue's budget separately so a valid 16–64 MiB snapshot never
+    // exhausts the event backlog. Older snapshots across barriers count too.
+    pending_attachments: usize,
     max_pending_bytes: usize,
     overflow_err: Option<String>,
     closed: bool,
@@ -274,12 +274,17 @@ impl PersistSender {
                 Self::push_upsert(&mut inbox, key, row);
             }
             PersistOp::Queue(sequence, queue) => {
-                let bytes = estimate_queue_bytes(&queue);
+                let attachments = queue
+                    .iter()
+                    .map(|q| admission::attachment_bytes(&q.req))
+                    .sum();
+                let bytes = 128 + queue.iter().map(|q| 128 + q.req.text.len()).sum::<usize>();
                 let key = (K_QUEUE, "queue".into());
                 let row = PendingRow::Queue {
                     sequence,
                     queue,
                     bytes,
+                    attachments,
                 };
                 Self::push_upsert(&mut inbox, key, row);
             }
@@ -293,50 +298,40 @@ impl PersistSender {
     }
 
     fn push_upsert(inbox: &mut PersistInbox, key: (&'static str, String), row: PendingRow) {
-        let new_bytes = row.bytes();
-        if let Some(Segment::Upserts(seg)) = inbox.segments.back_mut() {
-            if let Some(&idx) = seg.pos.get(&key) {
-                if let Some(existing) = seg.rows[idx].as_mut() {
-                    if row.sequence() >= existing.sequence() {
-                        let old_bytes = existing.bytes();
-                        inbox.pending_bytes = inbox
-                            .pending_bytes
-                            .saturating_sub(old_bytes)
-                            .saturating_add(new_bytes);
-                        *existing = row;
-                    }
-                }
-                return;
-            }
-            if inbox.pending_bytes.saturating_add(new_bytes) > inbox.max_pending_bytes {
-                inbox.overflow_err.get_or_insert_with(|| {
-                    format!(
-                        "agent runtime persistence backlog exceeded {} bytes",
-                        inbox.max_pending_bytes
-                    )
-                });
-                return;
-            }
-            let idx = seg.rows.len();
-            seg.pos.insert(key, idx);
-            seg.rows.push(Some(row));
-            inbox.pending_bytes = inbox.pending_bytes.saturating_add(new_bytes);
+        let previous = match inbox.segments.back() {
+            Some(Segment::Upserts(seg)) => seg.pos.get(&key).and_then(|&i| seg.rows[i].as_ref()),
+            _ => None,
+        };
+        if previous.is_some_and(|old| old.sequence() > row.sequence()) {
             return;
         }
-        if inbox.pending_bytes.saturating_add(new_bytes) > inbox.max_pending_bytes {
+        let bytes = inbox.pending_bytes - previous.map_or(0, PendingRow::bytes) + row.bytes();
+        let attachments = inbox.pending_attachments - previous.map_or(0, PendingRow::attachments)
+            + row.attachments();
+        if bytes > inbox.max_pending_bytes || attachments > MAX_QUEUED_BYTES {
             inbox.overflow_err.get_or_insert_with(|| {
                 format!(
-                    "agent runtime persistence backlog exceeded {} bytes",
-                    inbox.max_pending_bytes
+                    "agent runtime persistence backlog exceeded {} bytes or {} attachment bytes",
+                    inbox.max_pending_bytes, MAX_QUEUED_BYTES
                 )
             });
             return;
         }
-        let mut seg = UpsertSegment::default();
-        seg.pos.insert(key, 0);
-        seg.rows.push(Some(row));
-        inbox.pending_bytes = inbox.pending_bytes.saturating_add(new_bytes);
-        inbox.segments.push_back(Segment::Upserts(seg));
+        inbox.pending_bytes = bytes;
+        inbox.pending_attachments = attachments;
+        if !matches!(inbox.segments.back(), Some(Segment::Upserts(_))) {
+            inbox
+                .segments
+                .push_back(Segment::Upserts(UpsertSegment::default()));
+        }
+        if let Some(Segment::Upserts(seg)) = inbox.segments.back_mut() {
+            if let Some(&idx) = seg.pos.get(&key) {
+                seg.rows[idx] = Some(row);
+            } else {
+                seg.pos.insert(key, seg.rows.len());
+                seg.rows.push(Some(row));
+            }
+        }
     }
 
     #[cfg(test)]
@@ -374,6 +369,7 @@ fn channel_with_cap(max_pending_bytes: usize) -> (PersistSender, PersistReceiver
         inbox: Mutex::new(PersistInbox {
             segments: VecDeque::new(),
             pending_bytes: 0,
+            pending_attachments: 0,
             max_pending_bytes,
             overflow_err: None,
             closed: false,
@@ -447,7 +443,7 @@ pub(super) async fn persister(repo: AgentRuntimeRepo, id: Id, rx: PersistReceive
             let inbox = rx.queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
             !inbox.closed
                 && inbox.segments.len() == 1
-                && inbox.pending_bytes < PERSIST_COALESCE_BYTES
+                && inbox.pending_bytes + inbox.pending_attachments < PERSIST_COALESCE_BYTES
                 && matches!(
                     inbox.segments.front(),
                     Some(Segment::Upserts(seg)) if seg.pos.len() < MAX_UPSERT_BATCH
@@ -465,6 +461,8 @@ pub(super) async fn persister(repo: AgentRuntimeRepo, id: Id, rx: PersistReceive
                     let (rows, drained_bytes) = seg.drain_batch(MAX_UPSERT_BATCH);
                     let empty = seg.is_empty();
                     inbox.pending_bytes = inbox.pending_bytes.saturating_sub(drained_bytes);
+                    inbox.pending_attachments -=
+                        rows.iter().map(PendingRow::attachments).sum::<usize>();
                     if empty {
                         inbox.segments.pop_front();
                     }
@@ -523,6 +521,12 @@ pub(super) async fn persister(repo: AgentRuntimeRepo, id: Id, rx: PersistReceive
                     PersistOp::Access(m) => repo.set_access_mode(&id, m).await,
                     PersistOp::Closed => repo.set_closed(&id).await,
                     PersistOp::Opened => repo.set_open(&id).await,
+                    PersistOp::ClaimQueue(sequence, queue, done) => {
+                        let row = queue_row(sequence, &queue);
+                        let result = repo.upsert_raw_entities(&id, &[row]).await;
+                        let _ = done.send(result.map_err(|err| err.to_string()));
+                        Ok(())
+                    }
                     PersistOp::Flush(done) => {
                         let status = match pending_err.take() {
                             Some(err) => Err(err),

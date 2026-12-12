@@ -1446,7 +1446,24 @@ async fn usage_rollup_daily_dedups_preserves_history_and_enforces_min_ttl() {
         .expect("historical day in daily_usage");
     assert_eq!((hist_daily.events, hist_daily.total_tokens), (1, 750));
 
-    // 4. Reinit (restart) must NOT wipe historical rollup rows whose raw rows expired.
+    // 4. Simulate a crash before dirty dates were recorded. Yesterday exists
+    // only in the legacy source, today only in the durable source. Reinit must
+    // discover both and leave the expired historical rollup untouched.
+    engine
+        .exec_sql(
+            "INSERT INTO usage_events (ts, session_id, provider, input_tokens)
+             VALUES (toDateTime(today() - 1), 's-yesterday', 'claude', 50),
+                    (toDateTime(today() - 1), 's-yesterday', 'claude', 50)",
+        )
+        .await
+        .expect("legacy rows without a dirty date");
+    // A replacement can share the original timestamp and reduce the count.
+    let mut corrected: serde_json::Value = serde_json::from_str(&dup_line).unwrap();
+    corrected["input_tokens"] = serde_json::json!(100);
+    engine
+        .insert_ndjson("usage_events_durable", &format!("{corrected}\n"))
+        .await
+        .expect("durable correction without a dirty date");
     engine.reinit(short_cfg).await;
     assert!(engine.available());
     let after_reinit = engine
@@ -1454,10 +1471,11 @@ async fn usage_rollup_daily_dedups_preserves_history_and_enforces_min_ttl() {
         .await
         .expect("summary after reinit");
     assert_eq!(
-        after_reinit.total_events, 3,
-        "historical rollup row survives reinit"
+        after_reinit.total_events, 5,
+        "historical row + two legacy rows + two distinct durable rows"
     );
-    assert_eq!(after_reinit.total_tokens, 1400);
+    // Historical 750, legacy 100, corrected durable 200 plus fresh 250.
+    assert_eq!(after_reinit.total_tokens, 1300);
     assert!((after_reinit.total_cost_usd - 0.50).abs() < 1e-6);
 
     engine.shutdown().await;

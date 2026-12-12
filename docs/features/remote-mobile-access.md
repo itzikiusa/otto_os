@@ -19,6 +19,44 @@
 
 ---
 
+## Connect to another Otto
+
+Use **Settings → Remote computers** in Otto on your Mac or in a browser.
+You can also choose **Connect to another Otto…** from the machine gauge,
+sign-in screen or connection error screen. The last two entry points work
+without a local account session and never show saved addresses.
+
+1. On the destination Mac, copy the HTTPS address under **Settings → Phone
+   access → Serving**. See [Phone access](./phone-access.md) for Tailscale
+   setup. You can also use an existing HTTPS tunnel or trusted LAN endpoint
+   serving the full Otto app.
+2. Enter the address, for example `https://studio.example.com:7701`. Use
+   just the address and optional port. Open guest links and pairing codes
+   through their original flows.
+3. Alternatively, **Find a Mac on Tailscale** lists online Macs with names
+   in the current Otto host’s MagicDNS domain. Selecting a Mac fills the
+   address. Otto reads the host’s device list on request and does not probe
+   peers. Check that the selected Mac actually serves Otto over HTTPS.
+4. Review the destination and choose **Open in browser**. Verify the
+   address and certificate before entering credentials. The destination
+   handles sign-in, including any existing session for its browser origin.
+   The original Otto window keeps its session, workspace and drafts. Return
+   by switching back to that window.
+
+**Save this address on this device** is optional. The saved list contains
+only addresses, scoped to the current Otto server and signed-in user in this
+app or browser. Choose **Forget** to remove one. To end a remote session,
+sign out in its browser tab. Closing a tab or forgetting the address leaves
+the remote sign-in intact.
+
+The desktop app opens the system browser. The browser version opens a new
+tab with no opener or referrer. Neither forwards a local token, grants native
+desktop access to the remote page, changes the local API base or enables a
+listener. If a new tab fails to appear, check browser pop-up settings. If
+the host is unreachable, check its serving address, HTTPS configuration and
+network connectivity. An HTTP-only Tailscale fallback still works with the
+existing phone pairing flow.
+
 ## 1. Overview
 
 Remote access is **off by default and entirely opt-in**. The architecture never
@@ -76,8 +114,9 @@ root.
 
 ## 2. Enabling remote access
 
-There are two ways to reach the loopback daemon from another device. **The
-tunnel is the recommended default.** Pick exactly one.
+For a private tailnet, see [Phone access](./phone-access.md). The next two
+sections cover Cloudflare Tunnel and the built-in TLS network listener.
+Choose a method that suits the devices you need to reach.
 
 ### 2a. Serve the UI from the daemon (prerequisite for both)
 
@@ -146,11 +185,9 @@ What you get: a stable public URL, e.g. `https://otto.<your-domain>/`.
   same-origin serving means the browser's `Origin` matches the served host and no
   cross-origin request is made.
 
-**Documented alternatives (not the default):** **Tailscale Funnel** — also no
-open ports, edge TLS, and `*.ts.net` is already in Otto's CORS allowlist (§11),
-but it is owner-device-centric with less per-path control. **Caddy reverse
-proxy** — full control + Let's Encrypt, but needs an open inbound port + DNS +
-router forwarding (the largest attack surface).
+Otto’s built-in Tailscale integration uses private **Serve**. **Funnel**
+would make the site public. A separate Caddy reverse proxy can also provide
+HTTPS if you manage DNS and inbound ports.
 
 ### 2c. Option B — the built-in `0.0.0.0` TLS network listener (LAN / self-hosted)
 

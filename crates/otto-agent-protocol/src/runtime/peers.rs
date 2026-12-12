@@ -253,6 +253,27 @@ impl AgentRuntime {
         }
         inherit_embedded_origin(&c, &mut meta);
         children::inherit_tools(&c, provider, &mut meta);
+        // An empty peer has no opening prompt to validate its saved effort.
+        // Resolve the inherited login first, before creating any thread.
+        if provider == RuntimeProvider::Codex
+            && req.prompt.as_deref().is_none_or(|p| p.trim().is_empty())
+        {
+            if let Some(e) = req
+                .effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+            {
+                self.check_codex_selection(
+                    &c.created_by,
+                    meta.as_ref(),
+                    req.model.as_deref(),
+                    e,
+                    false,
+                )
+                .await?;
+            }
+        }
         let created = match self
             .create_linked(
                 &c.created_by,

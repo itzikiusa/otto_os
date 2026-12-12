@@ -26,7 +26,7 @@
     items={sessions}
     estimateHeight={56}
     class="sess-vlist"
-    findText={(s) => [name(s), s.kind ?? '', s.workspace_name ?? '', s.provider, s.model ?? ''].join('\n')}
+    findText={(s) => [name(s), s.kind ?? '', s.workspace_name ?? '', s.provider, s.account_label ?? '', s.model ?? ''].join('\n')}
   >
     {#snippet row(s)}
       {@const open = s.kind != null || s.title != null}
@@ -42,7 +42,7 @@
           </span>
         </div>
         <div class="l2 ellip">
-          {#if s.kind}{kindLabel(s.kind)} · {/if}{#if s.workspace_name}{s.workspace_name} · {/if}{s.provider}{#if s.model} · <span class="mono">{s.model}</span>{/if}
+          {s.provider}{#if s.account_label}{' · '}<bdi>{s.account_label}</bdi>{/if}{#if s.model}{' · '}<span class="mono">{s.model}</span>{/if}{#if s.kind}{' · '}{kindLabel(s.kind)}{/if}{#if s.workspace_name}{' · '}{s.workspace_name}{/if}
           · <span title={breakdownTitle(s)}>{formatCount(s.total_tokens)} tokens</span> · {fmtLastActive(s.last_active)}
         </div>
       </div>
@@ -55,6 +55,7 @@
     max-block-size: 448px;
   }
   .sess-row {
+    position: relative;
     display: flex;
     flex-direction: column;
     justify-content: center;
@@ -87,6 +88,13 @@
     text-align: start;
     cursor: pointer;
     border-radius: var(--radius-s);
+  }
+  @media (pointer: coarse) {
+    .sess-open::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+    }
   }
   .sess-open:hover {
     color: var(--accent-text);

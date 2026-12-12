@@ -38,6 +38,13 @@ page.
 - One search row with **filter by project** (several at once; a "Showing …
   · Clear" line appears while a filter is on), **Add project** (a folder that
   shows in the rail before its first thread) and **New thread**.
+- If the recent list reaches 500 structured threads, choose **Search all
+  threads…** to browse older ones, including closed threads. Type part of
+  the title, folder or provider. The results span the workspaces you can
+  access and come in pages of 50. Arrow keys move between matches and
+  Enter opens one. Opening a closed conversation leaves its agent stopped.
+  The search and your place on the page are remembered for this workspace
+  while the window stays open.
 - **An inbox, not a status board** (`threadInbox.ts`). One list across
   projects: threads that need you first (**Approval**, **Question**), then
   **Failed**, then finished-unread (**Done**), then by the time the thread
@@ -71,6 +78,14 @@ page.
   threads not waiting on you, open by default) and **History N** (moved to
   History + closed, folded) sit below the list. The focused thread stays
   visible inside a folded section.
+- **Reading from History** leaves the result in History. A closed legacy
+  thread opens its saved transcript read-only. Choose **Reopen thread**
+  to resume the agent. Use **Move back to Active** for a live thread you
+  previously moved to History. Each workspace remembers its own filters,
+  focused thread and pane layout. During the same visit you can leave the
+  page, switch workspaces or use Back on a phone and return to the same
+  row and scroll position. If loading an older page fails, **Retry** picks
+  up where it stopped.
 - **Group by project** in the filter menu brings back the per-project
   folders (IDE projects first, pinned projects first, each foldable with a
   "1 needs you" note when folded); remembered on this device.
@@ -110,14 +125,17 @@ page.
 
 ## Thread
 
-The **top bar** has four controls — sidebar toggle, the project's two-letter
-badge and a `project / thread` breadcrumb in reading size (the title
-bold; double-click or F2 renames), the **right panel**, and ⋯. The ⋯ holds
-the thread's actions (rename, pin, search, system notes, **Send to another
-thread…**, Continue on phone, Move to History, close), then New thread,
-Terminal drawer and **View ▸** (single · split · grid, **Thread details**
-while the card can float; a phone gets no View). Back / Forward are ⌘⇧← /
-⌘⇧→.
+The **top bar** has the sidebar toggle, a `project / thread` breadcrumb
+(click or F2 to rename), **Thread details** and ⋯. On desktop, **⋯ → Open…**
+groups starting another thread in the folder, opening the IDE and continuing
+on a phone when all three are available. On touch screens, available
+destinations appear directly in ⋯. Use **View → Customize view** for toolbar
+choices. Desktop View also holds Single, Split and Grid. Pin and Move to
+History live on the inbox row. Use ⌘⇧← and ⌘⇧→ to go back and forward.
+
+**Copy loaded messages** includes only messages already in the conversation.
+**Copy recent messages** reads a bounded excerpt without starting an agent.
+If earlier turns are omitted, a note at the top of the copy says so.
 
 **Continue an agent in Threads.** From an agent's **⋯ → Open in Threads** (or the labelled **Threads** button
 on a phone), continue reading and messaging the same session as a chat. The
@@ -169,8 +187,14 @@ carry into another conversation.
   unexpectedly, provider error — with Details and Revive.
 - **"Reply from …" rows**: a child thread's or another agent's reply that came
   back into this thread is attributed to its sender, not shown as yours.
-- **Token usage per turn**: a finished turn shows its token count
-  (`runtime/turnUsage.ts`); subagents and compared models show their total.
+- **Token usage per turn.** Expand the latest finished turn's token count to
+  see the model, provider, named account when known, input, output, cache
+  reads and reasoning. Missing counters say **Not reported**. A partial
+  count reads **At least** when a lower bound is available. Included
+  counters appear under their respective totals. The plan meter labels its
+  percentage **used**. Usage shows the matching percentage **left**.
+  **Resume at reset** uses the failed turn's timestamp for relative waits.
+  If the message has no time, it checks exhausted windows on that login.
 - **Closing a thread with child threads** says they keep running and offers
   to close them too (`threadClosePlan.ts`).
 - **Quote.** Select text in an agent's answer and a **Quote** button appears above it:
@@ -249,7 +273,7 @@ carry into another conversation.
 
 - **Composer card.** Input at `--fs-l`, two rows tall, growing to 40 % of the
   pane. Bottom row: **+** (`RuntimeComposerPlus.svelte`: attach an image or
-  PDF, mention a file or agent, **Plan mode**, **Access: …**), **Delegate to…** (the people icon), then only non-default state — the Plan chip while
+  PDF, mention a file or agent, **Insert emoji…**, **Plan mode**, **Access: …**), **Delegate to…** (the people icon), then only non-default state — the Plan chip while
   Plan is on, the access chip when the thread is not on your default access
   (Settings › Providers › *Skip permission prompts*: on = Full access, off =
   Supervised), a compared model's thread (always read-only), or an embed that fixes the access — then
@@ -260,13 +284,20 @@ carry into another conversation.
   at its next step", bolt icon), Stop then a small quiet control beside it.
   **↵** does the default mid-turn delivery and **⌘↵** (Ctrl+↵ off macOS) the
   other; on a touch-first device ⌘↵ stays the default (it is the only
-  keyboard send there). The default is per device: toolbar ⋯ › View ›
+  keyboard send there). A new device steers where supported and queues
+  otherwise. A saved Queue or Steer choice is preserved. Change it under toolbar ⋯ › View ›
   *While working, messages queue / steer* (`threadPrefs.svelte.ts`, also on a
-  phone). Steer goes the queue bar's way (`delivery: steer`). An agent
-  without the `steer` capability (Gemini, Antigravity, OpenCode, Muse — ACP
-  agents other than Grok) only queues: the button says "… can't take a
-  message mid-turn", ⌘↵ shows a notice, and a steer the daemon queued anyway
-  is reported as "Queued instead".
+  phone). Steer uses the queue bar's delivery path (`delivery: steer`).
+  Agents without the `steer` capability (Gemini, OpenCode, Muse) show
+  Queue and send without a warning. If you use the alternate shortcut
+  to request unsupported steering, a notice explains the fallback.
+  If the daemon queues a steering request, Otto reports "Queued instead".
+  Open a queued message to read it and
+  see what it is waiting for. Edit and Undo restore the turn’s model,
+  reasoning level, access, Plan setting and attachments on any device.
+- **Emoji.** Use **+ → Insert emoji…** to search the emoji list. Type
+  `:roc` and press Enter for 🚀. ↑ and ↓ move through suggestions and
+  Escape dismisses them. Code and links stay literal.
 - **Stop.** While a turn runs with nothing typed, Stop is the composer's one
   button; with a draft it is a small control beside Queue / Steer. **Esc**
   stops (press it twice when the composer has text) and **⌘.** stops
@@ -441,18 +472,17 @@ previous provider identity is restored for resume, and the draft stays armed.
   provider the thread runs on now. Switching back is another handoff: a fresh
   conversation on that provider, never a resume of the old one.
 - **Compare models.** In the new-thread stage turn on **Compare models**
-  beside the agent chip and pick 2–4 models; the send button reads **Ask 3**.
-  Each model gets a normal, read-only thread (its access chip is a static
-  **Read-only**); they open side by side (Split for 2, Grid for 3–4) and fold
-  under the first one in the sidebar as "N compared". With all of them on
-  screen the pane strip reads **Compare models · *title***: chips "2 · Opus",
+  beside the agent chip. Choose 2–10 workers or use **Repeat last** to run
+  the same model, effort and login independently. Each gets a read-only
+  thread under the first one in the sidebar. The strip switches between
+  workers, with up to four panes open at once. The pane strip reads **Compare models · *title***: chips "2 · Opus",
   **Ask every model…** (a sheet that says which stopped models it restarts),
   **Compare answers** (disabled, with its reason, until a model has answered
   and none is working; the caret picks the model that compares), **Stop all**
   while one works and **Continue with this answer** (opens the new-thread
   stage with the quoted answer; nothing is sent). Pane headers read "2 · Opus
-  · High". On a phone the strip is a one-tap switcher and one **Compare ▾**
-  menu. The thread's ⋯ holds **Open side by side**, **Ask every model…** and
+  · High". On a phone or with more than four workers, the strip is a one-tap
+  switcher with a **Compare ▾** menu. The thread's ⋯ holds **Open side by side**, **Ask every model…** and
   **Compare answers with ▸** (`runtime/PaneStrip.svelte`,
   `runtime/paneStrip.ts`, `runtime/councilStore.svelte.ts`).
 
@@ -610,8 +640,17 @@ section):
   background tasks"); tapping it opens this section.
 - **Subagent** tab: a subagent opened from its row while the parent stays
   put (⌘-click: the main view instead).
-- **Files:** Workspace file tree + multi-tab file viewer (`Preview | Source`
-  for Markdown and images, line-numbered code viewer, `file:line` jump).
+- **Files** (key **F** in the launcher). A file link opens the document
+  directly. **Browse files** shows the project tree. Use Up and Down to
+  move, Right to expand, Left to collapse and Enter to open. The tree's
+  **Folder actions** menu lets you choose a folder or type a path. Selecting
+  a file in the tree opens a preview tab. Pin it from **File actions** to
+  keep it through the next selection. Links from messages are pinned
+  automatically. Tabs belong to the current machine, project and thread.
+  Use Left and Right on the tab strip, Delete to close a file and Escape
+  to leave the panel. Markdown and HTML switch between preview and source.
+  HTML previews disable scripts. Source accepts `file:line:column` links,
+  keeps code left to right and shares **Wrap lines** with Changes and Git.
 - **Changes** (key **C**; was "Diff"): Working-tree staged/unstaged status + Unified/Split git diff
   viewer. When the branch is ahead of its upstream, an **Uncommitted ·
   Unpushed N** switch reviews the local commits a push or Create PR would
@@ -678,7 +717,7 @@ In **Changes** (`ThreadChangesTab.svelte`, `runtime/reviewNotes.ts`,
   session-scoped `elicitation/create` forms with flat text and string-choice
   fields (see *Approvals › Questions*), report their context window through
   `usage_update`, and only queue mid-turn messages unless they have the
-  `steer` capability (Grok does).
+  `steer` capability (Grok and Antigravity support it).
 
 ## Phone and tablet
 

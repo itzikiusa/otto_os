@@ -41,7 +41,7 @@ pub struct LimitWindow {
 }
 
 /// Prepaid credits next to the plan windows.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct LimitCredits {
     pub has_credits: bool,
     pub unlimited: bool,

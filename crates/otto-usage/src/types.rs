@@ -143,6 +143,10 @@ pub struct SessionUsage {
     pub session_id: String,
     pub workspace_id: String,
     pub provider: String,
+    /// The caller's named provider profile, when known. Never infer one
+    /// from the provider or a matching working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
     /// Most-common model used by this session (from `any(model)` in ClickHouse).
     /// Used to detect fallback-priced sessions: when the model is unrecognised
     /// the engine applies the conservative Opus-tier fallback, so the UI tags

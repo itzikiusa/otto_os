@@ -22,7 +22,7 @@ export async function loadSwarmRoster(session: RuntimeSession | null, turnId?: s
   requested.set(id, request);
   try {
     const { members } = await api.get<RuntimeSwarm>(`/runtime-sessions/${encodeURIComponent(id)}/swarm`);
-    if (requested.get(id) === request) rosters.set(id, members.map(({ name, killed }) => ({ name, killed })));
+    if (requested.get(id) === request) rosters.set(id, members.map(({ name, killed, model, phase }) => ({ name, killed, model, phase })));
   } catch (error) {
     if (requested.get(id) !== request) return;
     if ((error as { status?: number } | null)?.status === 404) rosters.delete(id);

@@ -46,7 +46,7 @@ export function providerName(p: string): string {
   return PROVIDER_NAMES[p] ?? (p ? p[0].toUpperCase() + p.slice(1) : 'Default');
 }
 
-const EFFORT_NAMES: Record<string, string> = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra' };
+const EFFORT_NAMES: Record<string, string> = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra', persistent: 'Persistent' };
 
 /** "Claude · Default · High": provider, model (empty = Default), effort. */
 export function modelChip(p: Params, defaultProvider = ''): string {

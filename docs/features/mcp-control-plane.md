@@ -304,13 +304,13 @@ names **what** and **where**:
 | | Options |
 |---|---|
 | **What** | one mutating tool (`create_pr`), or every mutating tool of a catalog **category** (`Git`, `Issues`, `Sessions`, `Message Brokers`, …) — a category rule also covers tools added to it later |
-| **Where** | **Everywhere** (global) · **one workspace** (the workspace the call lands in — for git tools, the repo's workspace) · **one agent session** (calls made with that Otto session's credential; the rule is deleted with the session) |
+| **Where** | **Everywhere** (global) · **one workspace** (the workspace the call lands in — for git tools, the repo's workspace) · **one agent session** (a PTY session or a structured thread, only for its own credential, deleted with the session) |
 
 Manage rules in **MCP → Tools → Auto-approve** (**New rule**; on/off switch and
 delete per rule) — MCP Admin, signed in as a person: an agent session's own credential
-(or any MCP token) is refused, so an agent can never auto-approve its own calls. The **Otto tools** catalog shows the effect: a tool's state reads **Runs without asking**, and its **Details** carry an **Auto-approve everywhere** switch (a global per-tool
-rule) plus a line for every other rule that covers it; a category's ⋯ carries
-**Auto-approve every _category_ write** (a global category rule).
+(or any MCP token) is refused, so an agent can never auto-approve its own calls. The **Otto tools** catalog shows the effect: **Scoped rules** means the call must match a workspace, session or argument filter.
+**Details** shows those rules separately from the **Auto-approve everywhere** switch.
+A category's ⋯ menu offers **Auto-approve eligible _category_ writes** (a global category rule).
 
 - **Off by default.** No rule ⇒ the call is gated exactly as before.
 - **Nothing is silent.** An auto-approved call still runs every other gate (per-token
@@ -332,8 +332,12 @@ rule) plus a line for every other rule that covers it; a category's ⋯ carries
   edits (`vault_delete` is a soft trash move) are reversible and auto-approvable.
 - **Disabling a tool drops its per-tool rules** (any scope), so re-enabling it starts
   gated again. Category rules stay.
-- If the global `mcp_require_approval_dangerous` switch is off, the page says so —
-  nothing asks at all then, rule or not (those calls are audited `allowed`).
+- With `mcp_require_approval_dangerous` off, ordinary writes run without a prompt
+  (audited `allowed`). Sensitive actions and explicit agent rules can still require approval.
+- **Slack identity matters.** Agent posts and reactions as the bot can match a rule.
+  Agent calls acting as you (`as=user`, `as=me` or `slack_mark_unread`) always ask.
+  If a bot call still asks, check the rule's scope and argument filters. **Activity → Audit**
+  names the rule for auto-approved calls. A provider can also request its own permission.
 
 Upgrading: migration 0146 turned each tool of the old per-tool **Ask before each
 call** switch (`mcp_approval_exempt_tools`) into a global per-tool rule (keeping an
@@ -695,7 +699,7 @@ this order; the **first** decisive stage wins:
    (`wait_seconds`, ≤ 300; the stdio bridge every agent session uses passes
    300): then the call holds for the decision, and an approval runs that SAME
    call (a denial answers `denied`). A thread shows the card in its attention
-   dock (Deny · Allow once · "Always allow in this workspace" for reversible
+   dock (Deny · Allow once · "Always allow in this workspace" for eligible reversible
    `otto.*` tools, which adds a workspace auto-approve rule), so the agent
    never has to resubmit; `pending_approval` is only the fallback when
    nobody answers in 5 minutes. A retry of the same call (same tool, args hash,
@@ -908,7 +912,7 @@ and evaluate are read-only (View).
   share token gets `403`, so the agent that raised a request can never approve it.
   Stale approvals expire (default TTL 120 min for tool-calls). A card raised by an
   agent session names that session (a link that opens it) and shows relative
-  times. On an `otto.*` tool call, **Approve & always allow…** opens the
+  times. On an eligible `otto.*` tool call, **Approve & always allow…** opens the
   auto-approve rule form prefilled with that tool and the requesting session (else
   the call's workspace); **Create rule & approve** saves the rule and approves this
   request. Irreversible tools still need the form's second toggle.
@@ -1297,7 +1301,7 @@ stored profile while the default is Full.
 mutating `otto.*` tool only makes it callable; the per-call approval is a separate,
 opt-in setting. Turn on **Auto-approve everywhere** under that tool, or add a rule in
 **MCP → Otto server → Auto-approve** for the `Git` category or just this workspace /
-session (MCP Admin). Calls stay audited (`auto_approved`). If it still asks: a
+session (MCP Admin). Calls stay audited (`auto_approved`). If it still asks, a
 workspace rule only covers calls landing in that workspace (for PRs, the repo's
 workspace), a session rule only that session's own calls, and `merge_pr` is
 irreversible — no category rule covers it; it needs its own rule with the second

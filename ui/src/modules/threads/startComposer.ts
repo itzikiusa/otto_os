@@ -95,3 +95,10 @@ export const ACCESS_RANK: Readonly<Record<RuntimeAccessMode, number>> = {
   'auto-accept-edits': 1,
   'full-access': 2,
 };
+
+const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+export function autoGrow(el: HTMLTextAreaElement, compact: boolean): void {
+  if (SUPPORTS_FIELD_SIZING) return;
+  el.style.height = 'auto';
+  el.style.height = `${Math.min(240, Math.max(compact ? 40 : 56, el.scrollHeight))}px`;
+}

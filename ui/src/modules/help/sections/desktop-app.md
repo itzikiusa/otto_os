@@ -21,7 +21,7 @@ The app also keeps the Otto daemon running. It installs `ottod` as a background 
 
 1. Press `⌥Space` in any app. The Otto bar appears near the bottom of the screen you're working on.
 2. Type a command or a question and press `↵`. Press `Esc` or `⌥Space` again to hide the bar.
-3. Click the ✦ icon in the macOS menu bar to see what needs you, what's running and today's notices.
+3. Click Otto’s double O in the macOS menu bar to see what needs you, what's running and today's notices.
 4. Choose **File → New Window** (`⌘⇧N`) for a second Otto window with its own tabs and module.
 5. Right-click a session tab and choose **Open in New Window** to give that session a window of its own.
 
@@ -36,7 +36,7 @@ The app also keeps the Otto daemon running. It installs `ottod` as a background 
 - If you're signed out, the bar says so and offers **Open Otto**.
 
 **The menu-bar item**
-- The ✦ icon has 3 states: plain when idle, with a dot while agents are working, and amber with a dot when something needs you.
+- Otto’s icon is plain when idle. A dot appears while agents are working. The icon and dot turn amber when something needs you.
 - Hover for a summary tooltip.
 - Click it for a popover with:
   - **Ask Otto…**, which opens the ⌥Space bar;

@@ -77,6 +77,15 @@ function chooseStepLabel(loopName: string, innerName: string, checksInLoop: numb
   return loopName;
 }
 
+/** Otto's generated goals store the full assignment on the first Work
+ *  step. Show it verbatim from the pinned graph, including constraints. */
+export function goalWorkPrompt(graph: Pick<WorkflowGraph, 'nodes'>): string | null {
+  const node = graph.nodes.find((node) => node.id === 'goal' && node.kind === 'loop');
+  const first = (node?.params as { steps?: { kind?: string; params?: { prompt?: unknown } }[] })?.steps?.[0];
+  const prompt = first?.kind === 'agent_prompt' ? first.params?.prompt : null;
+  return typeof prompt === 'string' && prompt.trim() ? prompt : null;
+}
+
 /** The criteria of every check in a graph: a top-level check, or a loop's
  *  check step(s), each carrying its check-step key (`step_id`, `step_name`). */
 export function graphCriteria(graph: Pick<WorkflowGraph, 'nodes'>): ScopedCriterion[] {

@@ -95,7 +95,7 @@ async function boot(page: Page, opts: { paused?: boolean } = {}): Promise<void> 
   );
 }
 
-const isFetch = (url: string) => /\/repos\/[^/]+\/fetch$/.test(url);
+const isFetch = (url: string) => /\/repos\/[^/]+\/fetch$/.test(new URL(url).pathname);
 
 // ────────────────────────────────────────────────────────────────────────────
 // AUTO-FETCH
@@ -129,10 +129,11 @@ test('auto-fetch: on by default (a checked ⋯ item); pausing it persists and sa
   await boot(page);
   await page.goto(`/#/git/${upstreamRepoId}/graph`);
   await expect(page.locator('.gitpage')).toBeVisible({ timeout: 30_000 });
-  // One Fetch control in the header; auto-fetch is not a second glyph beside it.
-  await expect(page.locator('.gitpage').getByRole('button', { name: /Fetch/ })).toHaveCount(1, { timeout: 15_000 });
+  // Fetch starts in More actions. The automatic toggle is a separate item.
+  await expect(page.getByTestId('git-state')).toBeAttached({ timeout: 15_000 });
   await expect(page.getByTestId('git-autofetch-paused')).toHaveCount(0);
   await page.locator('.gitpage').getByRole('button', { name: 'More actions', exact: true }).click();
+  await expect(page.getByRole('menuitem', { name: 'Fetch', exact: true })).toHaveCount(1);
   const item = page.getByRole('menuitemcheckbox', { name: /Auto-fetch/ });
   await expect(item).toHaveAttribute('aria-checked', 'true');
 
@@ -145,6 +146,8 @@ test('auto-fetch: on by default (a checked ⋯ item); pausing it persists and sa
     JSON.parse(localStorage.getItem('otto_git_auto_fetch') ?? '{}'),
   );
   expect(persisted.enabled).toBe(false);
+  await page.getByTestId('git-autofetch-paused').click();
+  await expect(page.getByTestId('git-autofetch-paused')).toHaveCount(0);
 });
 
 test('auto-fetch: paused → one fetch on arrival, then no background rounds', async ({ page }) => {

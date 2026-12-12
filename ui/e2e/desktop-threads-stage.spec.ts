@@ -20,6 +20,7 @@ import { expectFullyInViewport } from './helpers';
 // ─────────────────────────────────────────────────────────────────────────────
 
 type Hooks = {
+  getStatus: (sid: string) => string | null;
   seed: (row: Record<string, unknown>) => string;
   say: (sid: string, texts: string[]) => void;
   creates: Record<string, unknown>[];
@@ -56,13 +57,9 @@ async function boot(page: Page, rows: Record<string, unknown>[] = []): Promise<v
   }, rows);
 }
 
-/** A runtime thread's status as the page's store holds it. */
+/** Check the mock provider as well as the visible inbox, including in production builds. */
 const statusOf = (page: Page, id: string): Promise<string | null> =>
-  page.evaluate(async (sid) => {
-    const path = '/src/modules/threads/runtime/runtimeThreads.svelte.ts';
-    const mod = (await import(/* @vite-ignore */ path)) as { runtimeThreads: { get(id: string): { status: string } | null } };
-    return mod.runtimeThreads.get(sid)?.status ?? null;
-  }, id);
+  page.evaluate((sid) => (window as unknown as { __mockRuntime: Hooks }).__mockRuntime.getStatus(sid), id);
 
 test('the stage names the repo and shows the access before the first send; the start matches', async ({ page }) => {
   await boot(page, [{ id: 'rt_busy', title: 'Refactor retries', provider: 'codex', status: 'working', cwd: '/Users/dev/otto/src', last_active_at: '2026-11-12T10:09:00Z' }]);
@@ -122,8 +119,14 @@ test('the toolbar ⋯ holds at most 9 entries and one terminal entry', async ({ 
   // The exits say what they do, in words a touch screen shows too.
   await expect(menu.getByRole('menuitem', { name: /Close thread…/ })).toContainText('to History');
   await expect(menu.getByRole('menuitem', { name: /Delete thread…/ })).toContainText('for good');
+  await menu.getByRole('menuitem', { name: 'Open…', exact: true }).click();
+  const places = page.locator('.ctx-submenu');
+  for (const name of ['Open in IDE', 'Start another in same folder', 'Continue on phone…']) {
+    await expect(places.getByRole('menuitem', { name, exact: true })).toBeVisible();
+  }
   await menu.getByRole('menuitem', { name: 'View', exact: true }).click();
   await expect(page.locator('.ctx-submenu').getByRole('menuitemcheckbox', { name: 'Split' })).toBeVisible();
+  await expect(page.locator('.ctx-submenu').getByRole('menuitem', { name: 'Customize view' })).toBeVisible();
   await shot(page, 'more-menu-1280');
 });
 
@@ -144,7 +147,10 @@ test('closing a parent with open children offers to close them too', async ({ pa
   await expect(dlg.getByRole('button', { name: 'Close all 3' })).toBeVisible();
   await shot(page, 'close-with-children');
   await dlg.getByRole('button', { name: 'Close all 3' }).click();
-  for (const id of ['rt_parent', 'rt_kid1', 'rt_kid2']) await expect.poll(() => statusOf(page, id)).toBe('closed');
+  for (const id of ['rt_parent', 'rt_kid1', 'rt_kid2']) {
+    await expect.poll(() => statusOf(page, id)).toBe('closed');
+    await expect(page.getByTestId(`thread-row-${id}`)).toBeHidden();
+  }
 });
 
 test('at 1280 both panels open leave the conversation about 600 px', async ({ page }) => {
@@ -161,4 +167,49 @@ test('at 1280 both panels open leave the conversation about 600 px', async ({ pa
   await expect(page.getByTestId('threads-toggle-inspector')).toHaveAttribute('aria-label', 'Thread details');
   await expect(page.getByTestId('threads-surface-changes')).toContainText('Changes');
   await shot(page, 'both-panels-1280');
+});
+
+test('keyboard start sends the selected login, model, effort and mixed-direction draft', async ({ page }) => {
+  await boot(page);
+  await page.evaluate(() => {
+    const mock = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+      if (path.endsWith('/auth/provider-accounts')) return Promise.resolve(Response.json([
+        { id: 'work', provider: 'codex', label: 'Work' }, { id: 'home', provider: 'codex', label: 'Personal' },
+      ]));
+      if (path.endsWith('/work/models')) return Promise.resolve(Response.json([
+        { id: 'astra', label: 'Astra', supported_efforts: ['high', 'persistent'] },
+      ]));
+      return mock(input, init);
+    };
+    location.hash = '#/threads/new';
+  });
+  const input = page.getByTestId('new-thread-input');
+  const agent = page.getByTestId('picker-agent');
+  const menu = page.getByTestId('model-picker');
+  await agent.press('Enter');
+  await menu.getByTestId('model-picker-provider-codex').press('Enter');
+  await page.keyboard.press('Escape');
+  await expect(agent).toBeFocused();
+  const login = page.getByTestId('picker-account');
+  await login.press('Enter');
+  await page.getByRole('menuitemcheckbox', { name: 'Work', exact: true }).press('Enter');
+  await expect(login).toHaveAccessibleName(/Work/);
+  await agent.press('Enter');
+  await menu.getByRole('option', { name: /^Astra/ }).press('Enter');
+  const effort = menu.getByRole('button', { name: 'Persistent', exact: true });
+  await effort.press('Enter');
+  await expect(effort).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('Escape');
+  await expect(agent).toBeFocused();
+  const text = 'בדיקה 🔎 مراجعة index.ts';
+  await input.focus();
+  await page.keyboard.insertText(text);
+  await page.keyboard.press('Enter');
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __mockRuntime: Hooks }).__mockRuntime.creates)).toMatchObject([
+    { provider: 'codex', account_id: 'work', model: 'astra', effort: 'persistent', cwd: '/Users/dev/otto' },
+  ]);
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __mockRuntime: { prompts: unknown[] } }).__mockRuntime.prompts))
+    .toMatchObject([{ text, effort: 'persistent' }]);
 });

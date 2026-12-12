@@ -14,6 +14,7 @@
   import type { ProviderTurn, TurnItem } from '../../../lib/api/types';
   import Modal from '../../../lib/components/Modal.svelte';
   import VirtualList from '../../../lib/components/VirtualList.svelte';
+  import { ui } from '../../../lib/stores/ui.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { currentTick, MINIMAP_MIN, minimapTicks, type MinimapTick } from './minimap';
 
@@ -124,8 +125,21 @@
     cacheDirty = true;
   });
 
+  // Several short turns can fit in the top third, and the last few can
+  // share a clamped scroll position. Keep the chosen turn until the reader
+  // actually moves, including when stepping quickly with the keyboard.
+  let jumped: { id: string; top: number } | null = null;
+
   function measure(): void {
     if (!scroller) return;
+    if (jumped) {
+      const index = tickIndexById.get(jumped.id);
+      if (index !== undefined && Math.abs(scroller.scrollTop - jumped.top) < 1) {
+        cur = index;
+        return;
+      }
+      jumped = null;
+    }
     const atEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 4;
     if (atEnd) {
       cur = Math.max(0, ticks.length - 1);
@@ -137,7 +151,7 @@
     }
     if (mountedOffsets.length === 0) return;
     const scrollTop = scroller.scrollTop;
-    const band = scroller.clientHeight * 0.35;
+    const band = scroller.clientHeight / 3;
     const target = scrollTop + band;
     let lo = 0;
     let hi = mountedOffsets.length - 1;
@@ -176,6 +190,9 @@
           resizeTimer = setTimeout(() => {
             resizeTimer = null;
             cacheDirty = true;
+            // A reflow can move the active turn without a scroll event.
+            // Recompute once after the burst, including a changed row window.
+            if (s.scrollHeight - s.scrollTop - s.clientHeight >= 4) on();
           }, REBUILD_THROTTLE_MS);
         })
       : null;
@@ -195,13 +212,21 @@
     if (!t) return;
     onexpand(t.id);
     await flush();
-    el(t.id)?.scrollIntoView({ block: 'start' });
+    const target = el(t.id);
+    if (!target || !scroller) return;
+    target.scrollIntoView({ block: 'start', behavior: 'instant' });
+    jumped = { id: t.id, top: scroller.scrollTop };
+    // Expanding a window can replace every mounted offset. A direct jump
+    // must not reuse the pre-expansion cache during the resize throttle.
+    mountedOffsets = [];
+    cacheDirty = true;
     cur = i;
   }
 
   // ⌥↑ / ⌥↓ in this pane (not while typing) and the phone's ⋯ › Jump to….
   $effect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || ui.overlayOpen) return;
       if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
       const pane = paneEl;
       const t = e.target as Element | null;
@@ -222,6 +247,7 @@
       }
     };
     const onJumpChord = (e: KeyboardEvent): void => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || ui.overlayOpen) return;
       if (!((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'j')) return;
       const pane = paneEl;
       const t = e.target as Element | null;
@@ -242,6 +268,8 @@
   });
 
   function railKey(e: KeyboardEvent, i: number): void {
+    // Alt+arrows belong to the pane jump handler. Bare arrows only move focus.
+    if (e.altKey || e.metaKey || e.ctrlKey || e.isComposing || e.keyCode === 229) return;
     const nTotal = railMarkers.length;
     const d = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : e.key === 'Home' ? -i : e.key === 'End' ? nTotal - 1 - i : 0;
     if (!d) return;

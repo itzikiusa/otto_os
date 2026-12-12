@@ -58,6 +58,7 @@
         <div class="fp-divider"></div>
       {/if}
       <div class="fp-section">
+        {#key rightPanel.session ? ws.activeSessionId : (rightPanel.threadFolder ?? ws.currentId)}
         <FileTree
           root={section.root ?? (rightPanel.folder || undefined)}
           primary={i === 0}
@@ -67,6 +68,7 @@
           onAddSection={sections.length < MAX ? addSection : undefined}
           onClose={sections.length > 1 ? () => removeSection(section.id) : undefined}
         />
+        {/key}
       </div>
     {/each}
   </div>

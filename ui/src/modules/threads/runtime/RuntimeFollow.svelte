@@ -5,6 +5,7 @@
   // conversation view's pill (agents/conversation/ConversationView.svelte),
   // ported for the runtime timeline. The pill overlays the scroller so its
   // appearance leaves the timeline's height and visible lines in place.
+  import { captureReadingAnchor, restoreReadingAnchor, revealReadingAnchor } from '../../../lib/readingAnchor';
   import { untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { didScrollUpByUser, END_BAND, followAfterScroll, followPillText, unreadSince } from './follow';
@@ -12,6 +13,8 @@
 
   interface Props {
     sessionId?: string;
+    readingScope: string;
+    onlatest: () => void;
     scroller: HTMLDivElement | null;
     /** The projection's last applied sequence: any change is new activity. */
     seq: number | undefined;
@@ -25,12 +28,10 @@
     /** Something waits on the person (attentionDock.ts `attentionPillText`). */
     needs?: string | null;
   }
-  let { sessionId, scroller, seq, messageIds, firstRow = null, holdFrom = $bindable(null), needs = null }: Props = $props();
+  let { sessionId, readingScope, onlatest, scroller, seq, messageIds, firstRow = null, holdFrom = $bindable(null), needs = null }: Props = $props();
 
   /** Pinned to the end. Only the reader's own scroll lets go (follow.ts). */
   let atBottom = $state(true);
-  /** Scrolled up by more than a screen: the pill offers the way back even with nothing new. */
-  let farUp = $state(false);
   let unseen = $state(0);
   let lastSeenId = $state<string | null>(null);
 
@@ -47,7 +48,9 @@
     });
   });
   const unread = $derived(atBottom ? 0 : unreadSince(messageIds, lastSeenId));
-  const text = $derived(atBottom ? null : followPillText(unread, unseen, farUp, needs));
+  // On a tablet a whole screen can be most of the history. Make the
+  // return control available as soon as the reader leaves the live end.
+  const text = $derived(atBottom ? null : followPillText(unread, unseen, true, needs));
 
   function pin(): void {
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
@@ -56,6 +59,7 @@
   // frame callback (the layout the browser does anyway), never per event —
   // reading scrollHeight after each event forced a layout every time.
   let pinFrame = 0;
+  let cancelRestore = (): void => {};
   function pinNextFrame(): void {
     if (pinFrame) return;
     pinFrame = requestAnimationFrame(() => {
@@ -69,7 +73,9 @@
     const el = scroller;
     const sid = sessionId;
     if (!el) return;
-    const savedState = sid ? untrack(() => runtimeViews.getSavedScrollState(sid)) : null;
+    const scope = readingScope;
+    const savedState = sid ? untrack(() => runtimeViews.getSavedScrollState(sid, scope)) : null;
+    let anchor = savedState?.anchor ?? null;
     // Restore either bottom-trailing (`atBottom`) or the exact scrolled-up offset.
     // If rows haven't laid out yet at mount time (`scrollHeight <= clientHeight`),
     // keep `pendingRestore` armed until ResizeObserver sees real scrollable height.
@@ -88,7 +94,7 @@
       if (saveTimer) clearTimeout(saveTimer);
       saveTimer = window.setTimeout(() => {
         saveTimer = 0;
-        runtimeViews.saveScroll(sid, lastValidTop, lastValidAtBottom);
+        runtimeViews.saveScroll(sid, lastValidTop, lastValidAtBottom, scope, anchor);
       }, 250);
     };
     const flushSave = (): void => {
@@ -98,9 +104,9 @@
       }
       if (!sid) return;
       if (el.isConnected && el.clientHeight > 0 && el.scrollHeight > el.clientHeight && pendingRestore === null) {
-        runtimeViews.saveScroll(sid, el.scrollTop, untrack(() => atBottom));
+        runtimeViews.saveScroll(sid, el.scrollTop, untrack(() => atBottom), scope, anchor);
       } else if (hasValidScroll) {
-        runtimeViews.saveScroll(sid, lastValidTop, lastValidAtBottom);
+        runtimeViews.saveScroll(sid, lastValidTop, lastValidAtBottom, scope, anchor);
       }
     };
 
@@ -111,14 +117,15 @@
       if (pendingRestore === 'bottom') {
         el.scrollTop = el.scrollHeight;
         atBottom = true;
-        farUp = false;
+        pendingRestore = null;
+      } else if (restoreReadingAnchor(el, anchor)) {
+        atBottom = false;
         pendingRestore = null;
       } else {
         const target = Math.min(pendingRestore, maxTop);
         el.scrollTop = target;
         const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
         atBottom = gap < END_BAND;
-        farUp = gap > el.clientHeight;
         // Keep armed if content is still expanding toward a deeper saved offset.
         if (maxTop >= pendingRestore) pendingRestore = null;
       }
@@ -126,10 +133,29 @@
       return true;
     };
 
-    if (savedState !== null) {
-      atBottom = savedState.atBottom;
-    }
+    atBottom = savedState?.atBottom ?? true;
+    const releaseRow = anchor ? revealReadingAnchor(el, anchor) : null;
     applyPendingRestore();
+    // content-visibility first lays out offscreen rows at an estimated height.
+    // Keep the original anchor across the first layout and its scroll clamp,
+    // until expanded code and the real row heights have reached the DOM.
+    let restoreFrame = 0;
+    if (anchor) {
+      restoreFrame = requestAnimationFrame(() => {
+        restoreReadingAnchor(el, anchor);
+        restoreFrame = requestAnimationFrame(() => {
+          restoreFrame = 0;
+          restoreReadingAnchor(el, anchor);
+          releaseRow?.();
+        });
+      });
+    }
+    cancelRestore = () => {
+      if (restoreFrame) releaseRow?.();
+      cancelAnimationFrame(restoreFrame);
+      restoreFrame = 0;
+      pendingRestore = null;
+    };
     el.dataset.atBottom = untrack(() => (atBottom ? '1' : '0'));
     // The reader's input; a scroll within this window of it is theirs
     // (iOS momentum keeps scrolling after the finger lifts).
@@ -137,14 +163,29 @@
     let scrollbarPointer: number | null = null;
     const gesture = (): void => {
       gestureAt = performance.now();
-      pendingRestore = null;
+      cancelRestore();
     };
     let lastTop = el.scrollTop;
     let lastScrollHeight = el.scrollHeight;
     let lastClientHeight = el.clientHeight;
+    let lastClientWidth = el.clientWidth;
     const onScroll = (): void => {
       // Ignore synthetic scroll=0 events emitted while detached or hidden (`display: none`).
       if (!el.isConnected || el.clientHeight === 0) return;
+      if (restoreFrame) return;
+      // WebKit can clamp scrollTop and fire scroll before ResizeObserver
+      // when a rotation halves the wrapped source's height. Do not replace
+      // the saved line with whichever line now occupies its old pixel.
+      const resized = el.clientWidth !== lastClientWidth || el.clientHeight !== lastClientHeight;
+      const clamped = el.scrollHeight < lastScrollHeight && el.scrollTop < lastTop &&
+        el.scrollHeight - el.clientHeight - el.scrollTop < 1;
+      if (!atBottom && anchor && (resized || clamped) && restoreReadingAnchor(el, anchor)) {
+        lastTop = el.scrollTop;
+        lastScrollHeight = el.scrollHeight;
+        lastClientHeight = el.clientHeight;
+        lastClientWidth = el.clientWidth;
+        return;
+      }
       const byUser = scrollbarPointer !== null || performance.now() - gestureAt < 600;
       if (pendingRestore !== null && !byUser) {
         if (applyPendingRestore()) {
@@ -160,7 +201,7 @@
       lastScrollHeight = el.scrollHeight;
       lastClientHeight = el.clientHeight;
       atBottom = followAfterScroll(atBottom, gap, byUser, up);
-      farUp = gap > el.clientHeight;
+      anchor = atBottom ? null : captureReadingAnchor(el);
       if (gap < END_BAND) unseen = 0;
       if (el.scrollHeight > el.clientHeight) {
         scheduleSave(el.scrollTop, atBottom);
@@ -176,11 +217,21 @@
       const changed = sh !== lastScrollHeight || ch !== lastClientHeight;
       lastScrollHeight = sh;
       lastClientHeight = ch;
-      if (scrollbarPointer !== null || performance.now() - gestureAt < 600) {
-        onScroll();
+      lastClientWidth = el.clientWidth;
+      if (pendingRestore === 'bottom' && sh > ch) {
+        // Setting scrollTop while WebKit is delivering the first resize
+        // can lay out virtual rows and resize this stream a second time.
+        pendingRestore = null;
+        lastTop = sh - ch;
+        pinNextFrame();
       } else if (pendingRestore !== null && applyPendingRestore()) {
         lastTop = el.scrollTop;
-      } else if (changed && untrack(() => atBottom)) {
+      } else if (!untrack(() => atBottom)) {
+        // A reflow is not a scroll gesture. Keep the visible text in place
+        // even if it happened during touch momentum, before the next paint.
+        restoreReadingAnchor(el, anchor);
+        lastTop = el.scrollTop;
+      } else if (changed) {
         // Single rAF scroll pin without read-after-write synchronous reflow.
         const nextTop = Math.max(0, sh - ch);
         lastTop = nextTop;
@@ -218,6 +269,7 @@
     el.addEventListener('keydown', keys);
     return () => {
       flushSave();
+      cancelRestore();
       grown.disconnect();
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('wheel', gesture);
@@ -238,12 +290,12 @@
   });
 
   function jump(): void {
+    cancelRestore();
     pin();
     atBottom = true;
-    farUp = false;
     unseen = 0;
     if (scroller) {
-      if (sessionId) runtimeViews.saveScroll(sessionId, scroller.scrollTop, true);
+      if (sessionId) runtimeViews.saveScroll(sessionId, scroller.scrollTop, true, readingScope);
       if (!scroller.hasAttribute('tabindex')) scroller.setAttribute('tabindex', '-1');
       scroller.focus({ preventScroll: true });
     }
@@ -278,6 +330,7 @@
 
   /** Unpin bottom-following before prepending older history above the viewport. */
   export function releaseBottom(): void {
+    cancelRestore();
     atBottom = false;
     if (scroller) scroller.dataset.atBottom = '0';
   }
@@ -285,7 +338,9 @@
 
 {#if text}
   <div class="rt-follow">
-    <button type="button" class="rt-pill" class:needs data-testid="runtime-new-pill" data-unread={unread} title="Jump to the latest message" onclick={jump}>
+    <!-- Keep the tight keyboard layout until click. Blurring at mousedown
+         moves the button above the finger before mouseup on short screens. -->
+    <button type="button" onmousedown={(e) => e.preventDefault()} class="rt-pill" class:needs data-testid="runtime-new-pill" data-unread={unread} title="Jump to the latest message" onclick={onlatest}>
       <Icon name="arrowDown" size={12} />
       {text}
     </button>
@@ -303,15 +358,6 @@
     pointer-events: none;
     padding-block: 4px;
     padding-inline: max(12px, env(safe-area-inset-left), env(safe-area-inset-right));
-  }
-  @container (max-width: 640px) {
-    /* Reserve a row for the pill so even a full-width reply's actions stay clickable. */
-    .rt-follow {
-      position: relative;
-      flex: none;
-      inset: auto;
-      justify-content: flex-end;
-    }
   }
   .rt-pill {
     inline-size: max-content;

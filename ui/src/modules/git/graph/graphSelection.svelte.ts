@@ -77,6 +77,7 @@ export function createGraphSelection(h: GraphSelectionHost) {
     else openWip();
   }
   function openWip(): void {
+    revealSeq++;
     wipSelected = true;
     selectedSha = null;
     selectedCommit = null;
@@ -126,8 +127,8 @@ export function createGraphSelection(h: GraphSelectionHost) {
   $effect(() => {
     if (landed) return;
     const init = h.initialSelection;
-    if (init && (init.wipSelected || init.selectedSha)) {
-      if (init.wipSelected) {
+    if (init) {
+      if (init.wipSelected && dirty) {
         landed = true;
         untrack(() => openWip());
         return;
@@ -139,16 +140,19 @@ export function createGraphSelection(h: GraphSelectionHost) {
         if (c) untrack(() => selectCommit(c));
         return;
       }
+      if (init.selectedSha === null && init.wipSelected === false) {
+        landed = true; // the reader deliberately closed the pane
+        return;
+      }
     }
-    const dirty = h.status.changes.length > 0;
     if (!dirty && (h.commitsLoading || h.commits.length === 0)) return;
     landed = true;
-    // Wait for the pane layout. Only preselect when the graph stays visible
-    // alongside the detail, so a history visit never starts in a phone sheet.
+    // A fresh dirty checkout starts on its changes, including the phone
+    // sheet. A clean phone and compact tablets start on the graph.
     untrack(() => void tick().then(() => {
-      if (wipSelected || selectedSha || h.compact || h.phone) return;
-      if (dirty) openWip();
-      else selectHead();
+      if (wipSelected || selectedSha || revealSeq) return;
+      if (dirty && (h.phone || !h.compact)) openWip();
+      else if (!h.phone && !h.compact) selectHead();
     }));
   });
 
@@ -327,13 +331,13 @@ export function createGraphSelection(h: GraphSelectionHost) {
   // A panel with no prop path to the graph (search bar, blame gutter, file
   // history) asks it to select a commit through `gitBridge`. `revealSha` pages
   // in older commits via `loadUntil(sha)` when they lie past the first 200.
-  let focusSeen = 0;
   $effect(() => {
     const req = gitBridge.focus;
-    if (!req || req.nonce === focusSeen) return;
-    focusSeen = req.nonce;
-    if (req.repoId !== h.repoId) return;
-    void revealSha(req.sha, req.sha.slice(0, 8));
+    if (!req || req.repoId !== h.repoId) return;
+    // Consume once. A later History mount should restore its own viewport,
+    // even when the last search result was in this same repository.
+    gitBridge.focus = null;
+    untrack(() => void revealSha(req.sha, req.sha.slice(0, 8)));
   });
 
   /** Branch row SINGLE-click: JUMP to the branch's tip in the graph — scroll it

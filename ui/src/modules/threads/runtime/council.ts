@@ -1,25 +1,28 @@
 // Council (docs/features/threads-structured-runtime.md "Council"): one prompt
-// to 2–4 agents, each its own thread, then a judge. The pure parts — the seat
+// to 2–10 agents, each its own thread, then a judge. The pure parts — the seat
 // selection and which threads belong to a council. Unit-tested in
 // unit/threadsCouncil.test.ts.
 import type { CouncilMeta, RuntimeSession } from '../../../lib/api/types';
 
 export const COUNCIL_MIN_SEATS = 2;
-export const COUNCIL_MAX_SEATS = 4;
+export const COUNCIL_MAX_SEATS = 10;
 
 /** A seat picked in the new-thread stage. */
 export interface CouncilSeat {
   provider: string;
+  accountId?: string;
   model: string | null;
   effort: string | null;
 }
 
 const sameSeat = (a: CouncilSeat, b: CouncilSeat): boolean =>
-  a.provider === b.provider && (a.model ?? '') === (b.model ?? '') && (a.effort ?? '') === (b.effort ?? '');
+  a.provider === b.provider && (a.accountId ?? '') === (b.accountId ?? '') &&
+  (a.model ?? '') === (b.model ?? '') && (a.effort ?? '') === (b.effort ?? '');
 
-/** Add `seat` (up to four) or, when it is already picked, take it out. */
+/** Add `seat` (up to ten) or, when it is already picked, take it out. */
 export function toggleSeat(seats: readonly CouncilSeat[], seat: CouncilSeat): CouncilSeat[] {
-  if (seats.some((s) => sameSeat(s, seat))) return seats.filter((s) => !sameSeat(s, seat));
+  const i = seats.findLastIndex((s) => sameSeat(s, seat));
+  if (i !== -1) return seats.filter((_, j) => j !== i);
   return seats.length >= COUNCIL_MAX_SEATS ? [...seats] : [...seats, seat];
 }
 

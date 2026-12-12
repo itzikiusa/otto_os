@@ -1,16 +1,15 @@
 <script lang="ts">
+  import '../workspaceLooks.css';
   import { transcript as transcriptStore } from '../lib/stores/transcript.svelte';
   import { runtimeDrafts } from '../lib/stores/runtimeDrafts.svelte';
   import { NO_WORKSPACE } from '../lib/labels';
   import { toastError } from '../lib/toastError';
   import { onMount, untrack } from 'svelte';
   import { installShell } from './installShell.svelte';
-  // Main shell (post-auth): rail/navigator + tab bar + module router +
-  // right panel + status bar + palette + global keys.
-  //
-  // Special case: `router.module === 's'` is the guest share view — it renders
-  // SharePage full-screen and skips all the usual shell chrome entirely.
+  // Authenticated workspace. The guest share route ('s') renders SharePage
+  // full-screen and skips the rail, panels, palette and global shortcuts.
   import Rail from './Rail.svelte';
+  import { isTopNavigation } from '../lib/workspaceLooks';
   import Navigator from './Navigator.svelte';
   import TabBar from './TabBar.svelte';
   import BottomNav from './BottomNav.svelte';
@@ -214,8 +213,9 @@
     const page = moduleName === 'agents' ? (ws.activeSession?.title ?? 'Agents') : moduleName === 'ide' && ideWindowTitle.project ? `${ideWindowTitle.project} — IDE` : moduleTitle;
     document.title = page ? `${page} — Otto` : 'Otto';
   });
-  // Navigation / rotation / mode switches dismiss overlays and reset drifted shell scroll.
-  $effect.pre(() => { void [router.parts.join('/'), viewport.mode, viewport.isShort, lightMode.active]; ui.resetDrawers(compactShell); });
+  // Close overlays on navigation. On resize carry the open reader into its new presentation.
+  let drawerRoute: string | undefined;
+  $effect.pre(() => { const route = router.parts.join('/'), compact = compactShell; void [viewport.mode, viewport.isShort, lightMode.active]; untrack(() => ui.resetDrawers(compact, route === drawerRoute)); drawerRoute = route; });
   let prevModule = '';
   $effect(() => { const mod = router.module; if (prevModule && prevModule !== mod) { window.getSelection()?.removeAllRanges(); if (untrack(() => findInPage.open)) findInPage.hide(); } prevModule = mod; });
   $effect(() => { void [router.parts.join('/'), viewport.mode, viewport.isShort, lightMode.active]; resyncViewportFit(); const raf = requestAnimationFrame(() => resyncViewportFit()); return () => cancelAnimationFrame(raf); });
@@ -226,6 +226,7 @@
   // elsewhere a workspace folder (stores/rightPanel.svelte.ts). The
   // side-by-side pane's document keeps the old rule — only beside an agent
   // session — so a split never shows two rails.
+  const topNav = $derived(!compactShell && !isPopout && !isEmbedded && !ui.railExpanded && isTopNavigation(ui.look));
   const showRightPanel = $derived(!isEmbedded || rightPanel.session);
 
   // ---- "needs you" raise/lower flag (lib/attention.ts) ----
@@ -1082,13 +1083,10 @@
       <span class="popout-title">{popoutTitle()}</span>
     </div>
   {/if}
-  <div class="shell-main" class:mbody={compactShell}>
+  <div class="shell-main" class:mbody={compactShell} class:top-nav={topNav}>
     {#if !isPopout && !isEmbedded && !viewport.navDrawer}
     <div class="sidebar" class:msidebar={compactShell} class:mfolded={navFolded} class:tauri-top={isTauri && !compactShell}>
-      <!-- Draggable titlebar strip over the overlaid traffic-lights inset, so the
-           window can be moved by dragging the top-left (the native title bar is
-           hidden by `titleBarStyle: Overlay`). The empty 26px inset has no
-           interactive content, so this never steals clicks. -->
+      <!-- Leave a drag target above navigation for the native traffic lights. -->
       {#if isTauri && !compactShell}
         <div class="titlebar-drag" role="presentation" data-tauri-drag-region onmousedown={startWindowDrag}></div>
       {/if}

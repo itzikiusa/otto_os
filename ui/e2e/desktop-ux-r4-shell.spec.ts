@@ -162,9 +162,23 @@ for (const scheme of ['light', 'dark']) {
     await expect(page.locator('.ft-wrap').getByRole('alert')).toContainText('Folder listing unavailable');
     fail = false; await page.locator('.ft-wrap').getByRole('button', { name: 'Retry', exact: true }).click();
     await page.getByRole('treeitem', { name: 'release-review.md', exact: true }).click();
-    const preview = page.frameLocator('.preview-frame');
+    const preview = page.getByTestId('file-preview').first();
     await expect(preview.getByRole('heading', { name: 'Release review', exact: true })).toBeVisible();
-    await page.getByRole('button', { name: 'Add file section', exact: true }).click();
+    const panel = page.locator('.rpanel');
+    const initial = (await panel.boundingBox())!;
+    const filter = panel.getByRole('textbox', { name: 'Filter files' });
+    await filter.fill('release-review');
+    await panel.getByTestId('rpanel-add-tab').click();
+    await page.getByRole('menuitemcheckbox', { name: /^Notes/ }).click();
+    await expect(panel.getByRole('textbox', { name: 'Workspace notes', exact: true })).toBeVisible();
+    expect((await panel.boundingBox())!.width).toBeCloseTo(initial.width, 2);
+    await panel.getByTestId('rpanel-tab-files').click();
+    await expect(filter).toHaveValue('release-review');
+    await expect(preview.getByRole('heading', { name: 'Release review', exact: true })).toBeVisible();
+    expect((await panel.boundingBox())!.width).toBeCloseTo(initial.width, 2);
+    await filter.clear();
+    await page.getByRole('button', { name: 'Folder actions', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Add file section', exact: true }).click();
     await expect(page.locator('.fp-section')).toHaveCount(2);
     for (const width of [834, 390, 1440]) {
       await page.setViewportSize({ width, height: 900 });

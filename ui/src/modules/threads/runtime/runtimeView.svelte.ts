@@ -9,6 +9,7 @@
 // daemon's ring no longer covers it). Live events that land while a replay
 // is in flight are held and folded after it.
 
+import type { ReadingAnchor } from '../../../lib/readingAnchor';
 import { SvelteMap } from 'svelte/reactivity';
 import { api } from '../../../lib/api/client';
 const isAborted = (e: unknown): boolean => Boolean(e && typeof e === 'object' && (e as { name?: unknown }).name === 'AbortError');
@@ -157,6 +158,14 @@ function projectionRecord(): Record<string, RuntimeProjection> {
   });
 }
 
+interface SavedScroll {
+  scrollTop: number;
+  atBottom: boolean;
+  anchor: ReadingAnchor | null;
+}
+
+type ReadingPane = { scroll: SavedScroll | null; choices: SvelteMap<string, boolean> };
+
 export class RuntimeViews {
   /** Open threads' projections, by session id. Each thread's projection is
    *  its own raw signal (ProjectionBox): a streamed chunk wakes only what
@@ -186,41 +195,43 @@ export class RuntimeViews {
   private views = new Map<string, View>();
   /** LRU cache of recently closed views: retains projection + scroll state while
    *  timers/pollers are stopped; evicted by count and MAX_PARKED_PROJECTION_BYTES. */
-  private parked = new Map<string, { projection: RuntimeProjection; bytes: number; scrollTop: number | null; atBottom: boolean }>();
+  private parked = new Map<string, { projection: RuntimeProjection; bytes: number }>();
   private parkedBytes = 0;
-  private scrollTops = new Map<string, number>();
-  private scrollAtBottom = new Map<string, boolean>();
+  private panes = new Map<string, Map<string, ReadingPane>>();
   private inFlightItems = new Map<string, Promise<TurnItem | null>>();
   private stopLive: (() => void) | null = null;
   private activeProbe: ((id: string) => boolean) | null = null;
 
-  /** Record the latest scroll offset (and whether the reader was pinned to the
-   *  bottom) of a thread's timeline for instant restore across page switches. */
-  saveScroll(id: string, top: number, atBottom?: boolean): void {
-    const clamped = Math.max(0, Math.round(top));
-    this.scrollTops.set(id, clamped);
-    if (atBottom !== undefined) this.scrollAtBottom.set(id, atBottom);
-    const cached = this.parked.get(id);
-    if (cached) {
-      cached.scrollTop = clamped;
-      if (atBottom !== undefined) cached.atBottom = atBottom;
-    }
+  /** Independent reading positions for the same thread in different panes.
+   *  Eviction follows the projection, including when a pane closes during IO. */
+  private readingPane(id: string, scope: string): ReadingPane {
+    const group = this.panes.get(id) ?? new Map<string, ReadingPane>();
+    const pane = group.get(scope) ?? { scroll: null, choices: new SvelteMap<string, boolean>() };
+    group.delete(scope);
+    group.set(scope, pane);
+    if (group.size > 8) group.delete(group.keys().next().value!);
+    if (this.views.has(id) || this.parked.has(id)) this.panes.set(id, group);
+    return pane;
   }
 
-  /** Saved scroll offset for `id`, or null if never recorded / evicted. */
+  rowChoices(id: string, scope: string): SvelteMap<string, boolean> {
+    return this.readingPane(id, scope).choices;
+  }
+
+  saveScroll(id: string, top: number, atBottom?: boolean, scope = '', anchor: ReadingAnchor | null = null): void {
+    const pane = this.readingPane(id, scope);
+    // Explicit toggles can outlive the 200 mounted rows when paging.
+    while (pane.choices.size > 256) pane.choices.delete(pane.choices.keys().next().value!);
+    const pinned = atBottom ?? pane.scroll?.atBottom ?? false;
+    pane.scroll = { scrollTop: Math.max(0, Math.round(top)), atBottom: pinned, anchor: pinned ? null : anchor };
+  }
+
   getSavedScroll(id: string): number | null {
-    return this.parked.get(id)?.scrollTop ?? this.scrollTops.get(id) ?? null;
+    return this.getSavedScrollState(id)?.scrollTop ?? null;
   }
 
-  /** Saved scroll offset + bottom-pin flag for `id`, or null if never recorded / evicted. */
-  getSavedScrollState(id: string): { scrollTop: number; atBottom: boolean } | null {
-    const cached = this.parked.get(id);
-    if (cached && cached.scrollTop !== null) {
-      return { scrollTop: cached.scrollTop, atBottom: cached.atBottom };
-    }
-    const top = this.scrollTops.get(id);
-    if (top === undefined) return null;
-    return { scrollTop: top, atBottom: this.scrollAtBottom.get(id) ?? false };
+  getSavedScrollState(id: string, scope = ''): SavedScroll | null {
+    return this.panes.get(id)?.get(scope)?.scroll ?? null;
   }
 
   /** Number of parked projections currently held in the LRU cache (tests/diagnostics). */
@@ -235,8 +246,7 @@ export class RuntimeViews {
       this.parkedBytes = Math.max(0, this.parkedBytes - old.bytes);
       this.parked.delete(id);
     }
-    this.scrollTops.delete(id);
-    this.scrollAtBottom.delete(id);
+    this.panes.delete(id);
     if (!this.views.has(id)) {
       delete this.projections[id];
       evictSharedAgentTasks(id);
@@ -332,16 +342,13 @@ export class RuntimeViews {
         }
         const bytes = estimateProjectionBytes(proj);
         if (bytes > MAX_PARKED_PROJECTION_BYTES) {
-          this.scrollTops.delete(id);
-          this.scrollAtBottom.delete(id);
+          this.panes.delete(id);
           delete this.projections[id];
           evictSharedAgentTasks(id);
         } else {
           this.parked.set(id, {
             projection: proj,
             bytes,
-            scrollTop: this.scrollTops.get(id) ?? null,
-            atBottom: this.scrollAtBottom.get(id) ?? true,
           });
           this.parkedBytes += bytes;
           while (
@@ -357,8 +364,7 @@ export class RuntimeViews {
             if (!this.views.has(oldest)) {
               delete this.projections[oldest];
               evictSharedAgentTasks(oldest);
-              this.scrollTops.delete(oldest);
-              this.scrollAtBottom.delete(oldest);
+              this.panes.delete(oldest);
             }
           }
         }
@@ -366,8 +372,7 @@ export class RuntimeViews {
         const prevParked = this.parked.get(id);
         if (prevParked) this.parkedBytes = Math.max(0, this.parkedBytes - prevParked.bytes);
         this.parked.delete(id);
-        this.scrollTops.delete(id);
-        this.scrollAtBottom.delete(id);
+        this.panes.delete(id);
         delete this.projections[id];
         evictSharedAgentTasks(id);
       }

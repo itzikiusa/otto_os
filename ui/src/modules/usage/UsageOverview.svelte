@@ -13,14 +13,16 @@
   import { pluralNoun } from '../../lib/plural';
   import { usage } from '../../lib/api/usage.svelte';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
-  import DailyChart from './DailyChart.svelte';
   import RemainingLimits from './RemainingLimits.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import WhereItWent from './WhereItWent.svelte';
-  import { breakdownTitle, summaryParts } from './tokenParts';
+  import { breakdownTitle, summaryParts, tokenSegs } from './tokenParts';
+  import { outageTime } from './usageHealth';
   import { budgetHeadsUp, monthOutlook } from './usageOutlook';
 
+  // Only a successful nonempty summary needs the chart and its keyboard helpers.
+  const DailyChart = lazyComponent(() => import('./DailyChart.svelte'));
   const UsageDetailsLazy = lazyComponent(() => import('./UsageDetails.svelte'));
 
   /** `gate`: what shows instead of the numbers while the usage engine is
@@ -37,13 +39,13 @@
   const hasUsage = $derived(Boolean(summary && (summary.total_tokens > 0 || summary.total_events > 0 || summary.sessions.length > 0)));
   const outlook = $derived(summary ? monthOutlook(summary.daily, summary.days, new Date()) : null);
   const wsName = (id: string): string => ws.workspaces.find((w) => w.id === id)?.name ?? (id === SCRATCH_WORKSPACE_ID ? (ws.scratch?.name ?? 'Scratch') : id);
-  const headsUp = $derived(usage.budgets && !usage.budgets.spend_unavailable ? budgetHeadsUp(usage.budgets.rows, (r) => (r.scope === 'workspace' ? wsName(r.key) : (r.label ?? r.key))) : []);
+  const headsUp = $derived(admin && usage.budgets && !usage.budgets.spend_unavailable ? budgetHeadsUp(usage.budgets.rows, (r) => (r.scope === 'workspace' ? wsName(r.key) : (r.label ?? r.key))) : []);
   const paceText = $derived(summary && summary.days > 0 ? formatUsd(summary.total_cost_usd / summary.days) : '');
 </script>
 
 <div class="ov-wrap">
 <div class="ov">
-  <div class="ov-main">
+  <div class="ov-summary">
     {#if gate}
       {@render gate()}
     {:else if usage.summaryError}
@@ -63,7 +65,15 @@
           : 'Choose a longer window. New agent activity will appear here.'}
       />
     {:else if summary}
-      <section class="spend read-prose" aria-label="Spend" data-testid="usage-spend">
+      <section class="spend" aria-label="Spend" data-testid="usage-spend">
+        <div class="spend-head">
+          <h3>Estimated cost</h3>
+          {#if usage.summaryAt}
+            <span class="updated" data-testid="usage-refreshed" title={usage.autoRefresh ? 'Refreshes every minute while visible' : 'Automatic refresh is paused'}>
+              {usage.loading ? 'Refreshing…' : `Updated ${outageTime(new Date(usage.summaryAt).toISOString())}`}{usage.autoRefresh ? '' : ' · Paused'}
+            </span>
+          {/if}
+        </div>
         {#if outlook}
           <p class="headline">This month ≈ <strong>{formatUsd(outlook.monthToDate)}</strong> · on track for <strong>{formatUsd(outlook.projected)}</strong></p>
         {:else}
@@ -76,12 +86,28 @@
           {formatCount(summary.session_count)} {pluralNoun(summary.session_count, 'session', 'sessions')} ·
           {formatCount(summary.providers.length)} {pluralNoun(summary.providers.length, 'provider', 'providers')}
         </p>
+        <details class="token-detail">
+          <summary>Token breakdown</summary>
+          <dl>
+            {#each tokenSegs(summaryParts(summary)) as segment (segment.label)}
+              <div><dt>{segment.label}</dt><dd>{Number.isFinite(segment.v) ? segment.v.toLocaleString() : 'Not reported'}</dd></div>
+            {/each}
+          </dl>
+        </details>
         {#each headsUp as h (h.text)}
           <p class="heads-up" class:over={h.over}><Icon name="warning" size={14} /> {h.text}</p>
         {/each}
       </section>
-
-      <DailyChart daily={summary.daily} days={summary.days} />
+    {/if}
+  </div>
+  <aside class="ov-side" aria-label="Plan limits">
+    <RemainingLimits />
+  </aside>
+  <div class="ov-main">
+    {#if !gate && summary && hasUsage}
+      <div class="daily">
+        <LazyMount lazy={DailyChart} what="the daily chart" variant="compact" props={{ daily: summary.daily, days: summary.days }} />
+      </div>
       <WhereItWent bind:this={where} {summary} />
     {/if}
 
@@ -91,12 +117,11 @@
       </button>
     {/if}
   </div>
-  <aside class="ov-side" aria-label="Limits and budgets">
-    <RemainingLimits />
-    {#if !gate}
+  {#if !gate}
+    <aside class="ov-tools" aria-label="Budgets and diagnostics">
       <LazyMount lazy={UsageDetailsLazy} what="usage details" variant="compact" props={{ admin, floating: false }} />
-    {/if}
-  </aside>
+    </aside>
+  {/if}
 </div>
 </div>
 
@@ -112,33 +137,71 @@
     gap: var(--sp-8);
     padding-block-end: var(--sp-9);
   }
-  .ov-main {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-8);
-    min-inline-size: 0;
-  }
-  .ov-side {
+  .ov > * { min-inline-size: 0; }
+  .ov-main, .ov-summary, .spend {
     display: flex;
     flex-direction: column;
     gap: var(--sp-5);
-    min-inline-size: 0;
   }
-  .ov-side :global([data-testid="usage-details"]) { background: var(--surface); border: 1px solid var(--separator); box-shadow: none; }
-  @container (min-width: 780px) {
+  .ov-main { gap: var(--sp-8); }
+  .daily { min-block-size: 220px; }
+  .ov-tools :global([data-testid="usage-details"]) { background: var(--surface); border: 1px solid var(--separator); box-shadow: none; }
+  @container (min-width: 820px) {
     .ov {
-      grid-template-columns: minmax(0, var(--read-col)) minmax(300px, 0.75fr);
+      grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
+      grid-template-rows: min-content min-content 1fr;
+      grid-template-areas: "summary limits" "chart limits" "chart tools";
       max-inline-size: 1200px;
       margin-inline: auto;
       align-items: start;
     }
+    .ov-summary { grid-area: summary; }
+    .ov-main { grid-area: chart; }
+    .ov-side { grid-area: limits; }
+    .ov-tools { grid-area: tools; }
+    .ov-side, .ov-tools {
+      border-inline-start: 1px solid var(--separator);
+      padding-inline-start: var(--sp-7);
+    }
   }
-  .spend {
-    border-block: 1px solid var(--separator);
-    padding-block: var(--sp-4);
+  .spend { gap: var(--sp-3); }
+  .spend-head {
     display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: var(--sp-3);
+  }
+  .spend-head h3 {
+    margin: 0;
+    color: var(--text);
+    font-size: var(--fs-xl);
+    font-weight: 600;
+  }
+  .updated, .token-detail {
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .token-detail summary {
+    inline-size: fit-content;
+    cursor: pointer;
+    padding-block: var(--sp-2);
+    color: var(--accent-text);
+  }
+  .token-detail dl {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(116px, 1fr));
+    gap: var(--sp-4);
+    margin-block: var(--sp-3) 0;
+    padding-block: var(--sp-4);
+    border-block: 1px solid var(--separator);
+  }
+  .token-detail dd {
+    color: var(--text);
+    margin: var(--sp-1) 0 0;
+    font-size: var(--fs-m);
+    font-weight: 500;
+    overflow-wrap: anywhere;
   }
   .spend p {
     margin: 0;
@@ -187,8 +250,7 @@
     color: var(--text);
   }
   @media (pointer: coarse) {
-    .diag {
-      min-block-size: 44px;
-    }
+    .diag { min-block-size: 44px; }
+    .token-detail summary { line-height: 44px; padding-block: 0; }
   }
 </style>

@@ -117,7 +117,7 @@ test('a Codex runtime thread streams, asks inline, queues a follow-up and stops'
   await expect(thread.getByTestId('runtime-stop')).toBeVisible({ timeout: 15_000 });
   await expect(thread.getByTestId('runtime-working')).toContainText(/Working · .+ · \d+s/);
   await composer.fill('after the stop');
-  await composer.press('Enter');
+  await thread.getByRole('button', { name: 'Queue after turn' }).click();
   await expect(thread.getByTestId('runtime-queued')).toContainText('after the stop');
   await thread.getByTestId('runtime-stop').click();
   await expect(thread.getByText('echo: after the stop')).toBeVisible({ timeout: 20_000 });

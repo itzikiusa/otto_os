@@ -5,7 +5,7 @@ import { swarmRoster } from './swarmRoster.svelte';
 
 export { loadSwarmRoster } from './swarmRoster.svelte';
 
-const words: Record<NativeTaskStatus, string> = { running: 'Working', 'needs-you': 'Needs you', done: 'Done', failed: 'Failed', stopped: 'Stopped' };
+const words: Record<NativeTaskStatus, string> = { queued: 'Queued', running: 'Working', 'needs-you': 'Needs you', done: 'Done', failed: 'Failed', stopped: 'Stopped' };
 const itemByTaskBySession = new Map<string, Map<string, string>>();
 
 function sessionItemByTask(sessionId: string): Map<string, string> {
@@ -22,7 +22,9 @@ function sessionItemByTask(sessionId: string): Map<string, string> {
 }
 
 function rows(items: readonly TurnItem[], background: readonly BackgroundTask[], sessionId: string, agyId?: string) {
-  const tasks = nativeTaskRows(items, background, sessionItemByTask(sessionId));
+  const links = sessionItemByTask(sessionId);
+  const tasks = nativeTaskRows(items, background, links);
+  while (links.size > 512) links.delete(links.keys().next().value!);
   if (!agyId) return tasks;
   const board = withSwarm({ running: [], finished: [] }, swarmRoster(agyId), items);
   const members = [...board.running, ...board.finished];

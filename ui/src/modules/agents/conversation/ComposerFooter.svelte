@@ -18,12 +18,14 @@
   import StatusDot from '../../../lib/components/StatusDot.svelte';
   import ProviderIcon from '../../../lib/components/ProviderIcon.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
+  import type { accountCatalog } from '../../../lib/stores/providerAccounts.svelte';
   import ThreadModelBar from '../../../lib/components/ThreadModelBar.svelte';
 
   type SessionStateResult = ReturnType<typeof sessionState>;
 
   interface Props {
     sessionId: string;
+    catalog: ReturnType<typeof accountCatalog>;
     agentName: string;
     provider?: string;
     st: SessionStateResult;
@@ -48,6 +50,7 @@
 
   let {
     sessionId,
+    catalog,
     agentName,
     provider = '',
     st,
@@ -116,6 +119,7 @@
   {#if calm}<span class="calm-grow"></span>{/if}
   {#if hasInteractiveControls && onmodelchange && oneffortchange && onmodechange}
     <ThreadModelBar
+      account={catalog}
       parts={calm ? ['mode'] : undefined}
       quiet={calm}
       bind:this={modelBar}

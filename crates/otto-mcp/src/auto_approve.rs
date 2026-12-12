@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 use otto_core::Error;
 use otto_state::McpAutoApproveRule;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::outward::{mutating_categories, tool_category, tool_is_dangerous, tool_is_irreversible};
 
@@ -64,6 +64,22 @@ fn arg_text(v: &Value) -> Option<String> {
 
 /// Does `rule` cover `call`? Pure; ignores nothing but ordering.
 pub fn covers(rule: &McpAutoApproveRule, call: &AutoApproveCall) -> bool {
+    if !targets(rule, call) {
+        return false;
+    }
+    let Some(want) = &rule.args_match else {
+        return true;
+    };
+    let Some(args) = call.args else {
+        return false;
+    };
+    want.iter()
+        .all(|(k, v)| args.get(k).and_then(arg_text).as_ref() == Some(v))
+}
+
+/// Catalog only. This checks the tool, scope and guardrail but not the
+/// argument filter. Actual approval decisions must use [`covers`].
+fn targets(rule: &McpAutoApproveRule, call: &AutoApproveCall) -> bool {
     if !rule.enabled {
         return false;
     }
@@ -78,23 +94,96 @@ pub fn covers(rule: &McpAutoApproveRule, call: &AutoApproveCall) -> bool {
     if !in_scope {
         return false;
     }
-    if let Some(want) = &rule.args_match {
-        let Some(args) = call.args else {
-            return false;
-        };
-        if !want
-            .iter()
-            .all(|(k, v)| args.get(k).and_then(arg_text).as_ref() == Some(v))
-        {
-            return false;
-        }
-    }
     match rule.target_kind.as_str() {
         TARGET_TOOL => rule.target == call.tool && (!call.irreversible || rule.allow_irreversible),
         // A category never reaches an irreversible tool, whatever the flag says.
         TARGET_CATEGORY => !call.irreversible && call.category == Some(rule.target.as_str()),
         _ => false,
     }
+}
+
+/// The call facts for a bare tool name, minus the scope (filled per call).
+pub fn call_for(short: &str) -> AutoApproveCall<'_> {
+    AutoApproveCall {
+        tool: short,
+        category: tool_category(short),
+        irreversible: tool_is_irreversible(short),
+        workspace_id: None,
+        session_id: None,
+        args: None,
+    }
+}
+
+/// Would `rule` target `short` in its own scope? Argument filters are
+/// labelled separately in the catalog and never set its global toggle.
+fn rule_targets_tool(rule: &McpAutoApproveRule, short: &str) -> bool {
+    let mut call = call_for(short);
+    call.workspace_id = rule.workspace_id.as_deref();
+    call.session_id = rule.session_id.as_deref();
+    targets(rule, &call)
+}
+
+/// The catalog's per-tool **Auto-approve** switch is exactly an enabled GLOBAL
+/// per-tool rule that actually covers its tool (an irreversible tool needs
+/// `allow_irreversible`).
+pub fn is_active_catalog_toggle(rule: &McpAutoApproveRule) -> bool {
+    rule.scope == SCOPE_GLOBAL
+        && rule.target_kind == TARGET_TOOL
+        && rule.args_match.is_none()
+        && rule_targets_tool(rule, &rule.target)
+}
+
+/// The short reference to a rule carried by the governed envelope
+/// (`auto_approved_by`) and the status catalog.
+pub fn envelope_ref(rule: &McpAutoApproveRule) -> Value {
+    json!({
+        "id": rule.id,
+        "name": rule.name,
+        "scope": rule.scope,
+        "workspace_id": rule.workspace_id,
+        "session_id": rule.session_id,
+        "target_kind": rule.target_kind,
+        "target": rule.target,
+        "narrowed": rule.args_match.is_some(),
+    })
+}
+
+/// Every enabled rule (any scope) that auto-approves `short` somewhere — the
+/// badges the MCP → Otto server catalog shows under a tool.
+pub fn rules_covering_tool(rules: &[McpAutoApproveRule], short: &str) -> Vec<Value> {
+    rules
+        .iter()
+        .filter(|r| rule_targets_tool(r, short))
+        .map(envelope_ref)
+        .collect()
+}
+
+/// MCP → Otto server per-tool **Auto-approve** switch (formerly "Ask before
+/// each call"): the bare targets of the enabled GLOBAL per-tool auto-approve
+/// rules (`mcp_auto_approve_rules`, see `auto_approve`). Migration
+/// 0146 imported the legacy `mcp_approval_exempt_tools` setting into such rules;
+/// the setting is no longer read. Workspace / session / category rules are
+/// resolved per call and are not part of this list.
+///
+/// WHY per-tool exists: the gate was all-or-nothing. An operator who deliberately
+/// enabled ONE outward-facing tool (say, PR comments for the review workflow)
+/// could only stop the second approval prompt by clearing
+/// `mcp_require_approval_dangerous`, which simultaneously disarms `create_pr`,
+/// `run_workflow`, `produce_broker_message`, `vault_delete`, `broadcast_message`
+/// and every other write. Enabling one tool should not require disarming all of
+/// them, so auto-approval is per-tool (or per-category) and opt-in.
+///
+/// A tool must STILL be enabled (`tool_enabled`) to run at all — this only skips
+/// the approval prompt for a capability already granted. Calls remain audited
+/// (`auto_approved`, naming the rule).
+pub fn approval_exempt_tools(rules: &[McpAutoApproveRule]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in rules.iter().filter(|r| is_active_catalog_toggle(r)) {
+        if !out.contains(&r.target) {
+            out.push(r.target.clone());
+        }
+    }
+    out
 }
 
 /// Specificity rank (higher wins): scope first, then tool over category.
@@ -453,5 +542,33 @@ mod tests {
         let reason = audit_reason(&r);
         assert!(reason.starts_with("auto-approved by policy '01ABC'"));
         assert!(reason.contains("workspace ws1") && reason.contains("category 'Git'"));
+    }
+
+    #[test]
+    fn a_filtered_rule_is_visible_but_does_not_set_the_global_toggle() {
+        let mut r = rule("post", SCOPE_GLOBAL, TARGET_TOOL, "slack_post_message");
+        r.args_match = Some(BTreeMap::from([("channel".into(), "#daily".into())]));
+        assert!(!is_active_catalog_toggle(&r));
+        let badges = rules_covering_tool(&[r], "slack_post_message");
+        assert_eq!(badges[0]["narrowed"], true);
+    }
+
+    #[test]
+    fn catalog_badges_and_toggle_follow_the_guardrail() {
+        let mut rules = vec![
+            rule("git", SCOPE_GLOBAL, TARGET_CATEGORY, "Git"),
+            rule("pr", SCOPE_WORKSPACE, TARGET_TOOL, "create_pr"),
+            rule("merge", SCOPE_GLOBAL, TARGET_TOOL, "merge_pr"), // inert without the ack
+        ];
+        assert_eq!(rules_covering_tool(&rules, "create_pr").len(), 2);
+        // The Git category does not reach merge_pr; the un-acked per-tool rule neither.
+        assert!(rules_covering_tool(&rules, "merge_pr").is_empty());
+        assert!(!is_active_catalog_toggle(&rules[2]));
+        rules[2].allow_irreversible = true;
+        assert!(is_active_catalog_toggle(&rules[2]));
+        assert!(
+            !is_active_catalog_toggle(&rules[1]),
+            "a workspace rule is not the global switch"
+        );
     }
 }

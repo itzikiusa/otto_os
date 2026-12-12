@@ -6,6 +6,7 @@ import * as langForPath from '../src/lib/components/langForPath.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { loadSource } from './sourceHarness.ts';
+import { normalizeEffort } from '../src/lib/providerModels.ts';
 import { treeFilterMatches, treeNavAction, type TreeNavRow } from '../src/modules/ide/history/ideTreeNav.ts';
 
 const types = loadSource(new URL('../src/modules/ide/store/ideTypes.ts', import.meta.url), {
@@ -144,6 +145,7 @@ test('G16: the filter keeps a folder that holds a loaded match, in one pass', ()
 test('G11: leaving the IDE page keeps which proposals were applied; a project switch clears it', () => {
   const mod = loadSource(new URL('../src/modules/ide/agent/ideAgentState.svelte.ts', import.meta.url), {
     '../../../lib/ideWorkspacePort.svelte': { ideWorkspacePort: { agentDockOpen: false } },
+    '../../../lib/providerModels': { normalizeEffort },
     '../../../lib/providers': { defaultAgentProvider: () => 'claude', isRuntimeProvider: () => true },
     '../../../lib/runtimeThreadPort': {
       getIdeRuntimeComposerUi: () => null, getIdeRuntimeSessionPort: () => null,

@@ -39,6 +39,8 @@ const FIELD = 'input, textarea, select, [contenteditable]:not([contenteditable="
 export interface ListNavOptions {
   /** The rows' selector (default `[data-side-row]`). */
   rows?: string;
+  /** Horizontal module strips also support logical left and right. */
+  horizontal?: boolean;
 }
 
 function level(el: HTMLElement): number {
@@ -47,6 +49,7 @@ function level(el: HTMLElement): number {
 
 export function listNav(node: HTMLElement, opts: ListNavOptions = {}) {
   let sel = opts.rows ?? SIDE_ROW;
+  let horizontal = opts.horizontal;
   const rows = (): HTMLElement[] =>
     [...node.querySelectorAll<HTMLElement>(sel)].filter((r) => r.getClientRects().length > 0 && !r.closest('[inert]'));
 
@@ -58,7 +61,12 @@ export function listNav(node: HTMLElement, opts: ListNavOptions = {}) {
     if (!row || !node.contains(row)) return;
     const list = rows();
     const at = list.indexOf(row);
-    const next = moveIndex(e.key, at, list.length);
+    let key = e.key;
+    if (horizontal && (key === 'ArrowLeft' || key === 'ArrowRight')) {
+      const forward = (key === 'ArrowRight') !== (getComputedStyle(node).direction === 'rtl');
+      key = forward ? 'ArrowDown' : 'ArrowUp';
+    }
+    const next = moveIndex(key, at, list.length);
     if (next !== null) {
       e.preventDefault();
       list[next]?.focus();
@@ -96,6 +104,7 @@ export function listNav(node: HTMLElement, opts: ListNavOptions = {}) {
   return {
     update(next: ListNavOptions = {}) {
       sel = next.rows ?? SIDE_ROW;
+      horizontal = next.horizontal;
     },
     destroy() {
       node.removeEventListener('keydown', onKey);

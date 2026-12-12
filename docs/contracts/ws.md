@@ -773,7 +773,7 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
 {"type":"session_meta_updated","session_id":"…","workspace_id":"…","meta":{…}}
 {"type":"session_renamed","session_id":"…","workspace_id":"…","title":"…"}
 {"type":"session_removed","session_id":"…","workspace_id":"…","owner_id":"…"}
-{"type":"session_attention","session_id":"…","workspace_id":"…","reason":"turn_end"|"prompt"}
+{"type":"session_attention","session_id":"…","workspace_id":"…","reason":"turn_end"|"prompt"|"prompt_open"|"prompt_closed"}
 ```
 
 - `session_status` — a session's live status changed (`SessionStatus` enum).
@@ -800,7 +800,11 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
   or `"turn_end"` (its turn finished normally: Working→Idle confirmed idle for
   `idle_notice_confirm_secs` with a quiet process tree, `monitor.rs`). Sent **whatever**
   Settings → Notifications "session events" says (that setting only gates persisted notices).
-  Background sessions never send it.
+  For a live PTY, `"prompt_open"` and `"prompt_closed"` report the appearance and
+  dismissal of an interactive approval or question, even if the session stays idle.
+  They update the list/get field `prompt_waiting` independently of unread notices.
+  Focusing a tab acknowledges its notice while an open prompt still needs an answer.
+  A non-idle status clears the prompt. Background sessions never send these events.
 
 Sessions of the hidden scratch workspace (workspace-less sessions, see api.md
 #16a) carry `workspace_id: "scratch"`; delivery rules are unchanged (owner ∨
@@ -1795,7 +1799,9 @@ published on the streaming path, never through the internal bus.
   `resume_at` (api.md `POST /runtime-sessions/{id}/resume-at`), absent when none is
   set — so a pin / History / "seen" written on one device reaches every
   other client at once; api.md `PATCH /runtime-sessions/{id}`),
-  `provider_thread.updated {provider_thread}`, `provider_turn.updated
+  `provider_thread.updated {provider_thread}` (whole entity including the
+  optional `goal` from api.md "Provider goals". A clear removes that field),
+  `provider_turn.updated
   {provider_turn}`, `turn_item.updated {turn_item}`,
   `runtime_request.updated {runtime_request}`, `plan.updated {plan}`,
   `queue.updated {queued_prompts}`, `commands.updated {commands: [{name,
@@ -1833,19 +1839,32 @@ published on the streaming path, never through the internal bus.
   `POST …/prompt`). `provider_turn.model?` /
   `provider_turn.effort?` are the model and effort the turn started with
   (a refused switch rewrites `model` to the one kept).
-  `queue.updated`'s `queued_prompts[].error?` marks a message whose delivery
-  failed and that waits for a retry. `provider_turn.origin: "agent"` marks a turn
+  `queue.updated`'s `queued_prompts[].error?` marks a failed delivery or a
+  delivery interrupted by a daemon restart. It waits for explicit retry,
+  editing or removal. Queue events carry summaries only. The
+  DELETE queue response includes the original attachments and turn overrides
+  for Edit and Undo. `provider_turn.origin: "agent"` marks a turn
   the agent started on its own; `provider_session.background_tasks` lists
   pending background work (api.md "Background work and the agent's own
   turns"); `provider_session.capabilities` (`{steer, images, files,
   efforts?, plan}`) is what the running driver reported after its handshake
-  (api.md `RuntimeSession.capabilities`); `provider_session.title` is the
+  (api.md `RuntimeSession.capabilities`). The Codex effort list describes
+  the driver. Intersect it with the chosen account and model's
+  `supported_efforts` to populate a picker. `provider_session.title` is the
   thread's title (a rename, or the agent's own name for it while
   `title_auto`). `provider_thread.context_usage {used_tokens, max_tokens?,
   …}` is the context window the conversation fills (Claude's last message vs
   `modelUsage.contextWindow`, Codex `thread/tokenUsage/updated`, ACP
   `usage_update {used, size}`, pi's last message usage vs the model's
-  `contextWindow`); `provider_turn.turn_token_usage.cost_usd` what the turn
+  `contextWindow`). In `provider_turn.turn_token_usage`, input includes cache
+  reads. A provider omitting required input or output totals sets the optional
+  `unreported` to `input`, `output` or `both`. This includes a cost-only update.
+  Numeric fields stay present for compatibility and may be partial. Show
+  a lower bound only when positive counts are known.
+  Optional `cached_input_tokens` and `reasoning_tokens` preserve a
+  reported zero. An absent counter means the provider did not supply it.
+  Gemini, OpenCode and Antigravity report reasoning separately from output.
+  Codex and Claude include it in output. `provider_turn.turn_token_usage.cost_usd` is what the turn
   cost where the provider says (Claude `total_cost_usd`, ACP
   `usage_update.cost`, pi `usage.cost.total` — each the difference of a
   running total). A `dynamic_tool` item may list `image_files` (paths served

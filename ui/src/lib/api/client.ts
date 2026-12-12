@@ -8,6 +8,7 @@ import type {
 import { apiComponent, clientSpanName, startMeasurement, type SpanParent } from '../telemetry';
 import { serviceHealth } from '../stores/serviceHealth.svelte';
 import { inheritedLane, type Lane } from './lane';
+import { lsGet, lsRemove, lsSet, ssGet, ssRemove, ssSet } from '../storage';
 
 export class ApiError extends Error {
   code: string;
@@ -24,25 +25,12 @@ function isProviderPath(path: string): boolean {
   return /\/repos\/[^/]+\/(prs|collaborators)([/?]|$)/.test(path);
 }
 
-/** Guarded storage (see lib/storage.ts — inlined: this is the base module). */
-function storedItem(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function sessionItem(key: string): string | null {
-  try {
-    return sessionStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
 function defaultBase(): string {
-  if (location.port === '5173' || location.protocol === 'tauri:' || location.protocol === 'file:') {
+  // Remote Otto can serve its own UI on any port, including Vite's default.
+  // Never point that page's sign-in or sockets at the visiting computer.
+  const localDev = location.port === '5173' && location.protocol === 'http:' &&
+    ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+  if (localDev || location.protocol === 'tauri:' || location.protocol === 'file:') {
     return 'http://127.0.0.1:7700';
   }
   return location.origin;
@@ -68,35 +56,37 @@ export function baseUrl(): string {
   // Native app + remote browser both talk to the daemon. When the SPA is
   // served BY the daemon, same-origin works; the localStorage override is for
   // dev mode (vite on :5173, daemon on :7700).
-  if (cachedBaseUrl === undefined) cachedBaseUrl = storedItem('otto_base') ?? defaultBase();
+  if (cachedBaseUrl === undefined) cachedBaseUrl = lsGet('otto_base') ?? defaultBase();
   return cachedBaseUrl;
 }
 
-export function setBaseUrl(url: string | null): void {
+/** Show the destination even before /meta replies. A development override
+ *  may include a path or userinfo, neither belongs in the UI or a cache key. */
+export function daemonOrigin(): string {
   try {
-    if (url === null) localStorage.removeItem('otto_base');
-    else localStorage.setItem('otto_base', url);
+    return new URL(baseUrl(), location.href).origin;
   } catch {
-    /* blocked storage */
+    return '';
   }
+}
+
+export function setBaseUrl(url: string | null): void {
+  if (url === null) lsRemove('otto_base');
+  else lsSet('otto_base', url);
   cachedBaseUrl = url ?? defaultBase();
 }
 
 /** This tab's impersonation bearer, or null when not impersonating (S13-303). */
 export function getImpersonationToken(): string | null {
-  if (impTokenMem === undefined) impTokenMem = sessionItem(IMP_TOKEN_KEY);
+  if (impTokenMem === undefined) impTokenMem = ssGet(IMP_TOKEN_KEY);
   return impTokenMem;
 }
 
 /** Start (token) or end (null) THIS tab's impersonation without touching `otto_token`. */
 export function setImpersonationToken(token: string | null): void {
   impTokenMem = token;
-  try {
-    if (token === null) sessionStorage.removeItem(IMP_TOKEN_KEY);
-    else sessionStorage.setItem(IMP_TOKEN_KEY, token);
-  } catch {
-    /* blocked storage: the in-memory copy still drives this document */
-  }
+  if (token === null) ssRemove(IMP_TOKEN_KEY);
+  else ssSet(IMP_TOKEN_KEY, token);
   if (typeof window !== 'undefined' && typeof Event === 'function') window.dispatchEvent(new Event('otto:auth-changed'));
 }
 
@@ -104,18 +94,14 @@ export function setImpersonationToken(token: string | null): void {
 export function getToken(): string | null {
   const imp = getImpersonationToken();
   if (imp !== null) return imp;
-  if (cachedToken === undefined) cachedToken = storedItem('otto_token');
+  if (cachedToken === undefined) cachedToken = lsGet('otto_token');
   return cachedToken;
 }
 
 export function setToken(token: string | null): void {
   cachedToken = token;
-  try {
-    if (token === null) localStorage.removeItem('otto_token');
-    else localStorage.setItem('otto_token', token);
-  } catch {
-    /* blocked storage: the token cannot persist; callers still proceed */
-  }
+  if (token === null) lsRemove('otto_token');
+  else lsSet('otto_token', token);
   if (typeof window !== 'undefined' && typeof Event === 'function') window.dispatchEvent(new Event('otto:auth-changed'));
 }
 

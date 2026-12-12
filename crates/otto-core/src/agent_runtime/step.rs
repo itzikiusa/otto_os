@@ -8,7 +8,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::TurnTokenUsage;
+use super::{TurnTokenUsage, UnreportedTokens};
 use crate::Id;
 
 /// Why a step has not started yet: the machine's admission gate holds it
@@ -171,6 +171,15 @@ pub struct SubThreadUse {
 }
 
 impl TurnTokenUsage {
+    pub fn missing_counts(input: Option<u64>, output: Option<u64>) -> Option<UnreportedTokens> {
+        match (input, output) {
+            (None, None) => Some(UnreportedTokens::Both),
+            (None, _) => Some(UnreportedTokens::Input),
+            (_, None) => Some(UnreportedTokens::Output),
+            (Some(_), Some(_)) => None,
+        }
+    }
+
     /// Add `other` into `self` (optional counts stay `None` until one side has them).
     pub fn add(&mut self, other: &TurnTokenUsage) {
         fn opt<T: Copy + std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
@@ -180,6 +189,10 @@ impl TurnTokenUsage {
                 (None, b) => b,
             }
         }
+        self.unreported = match (self.unreported, other.unreported) {
+            (Some(a), Some(b)) if a != b => Some(UnreportedTokens::Both),
+            (a, b) => a.or(b),
+        };
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
         self.cached_input_tokens = opt(self.cached_input_tokens, other.cached_input_tokens);
@@ -201,11 +214,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn usage_missing_counts_serialize_only_for_incomplete_packets() {
+        let legacy = serde_json::json!({"input_tokens":0,"output_tokens":0});
+        let mut counts: TurnTokenUsage = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&counts).unwrap(), legacy);
+        assert_eq!(TurnTokenUsage::missing_counts(Some(0), Some(0)), None);
+        counts.unreported = TurnTokenUsage::missing_counts(None, Some(0));
+        assert_eq!(
+            serde_json::to_value(&counts).unwrap()["unreported"],
+            "input"
+        );
+        counts.add(&TurnTokenUsage {
+            unreported: TurnTokenUsage::missing_counts(Some(4), None),
+            input_tokens: 4,
+            ..Default::default()
+        });
+        assert_eq!(counts.unreported, Some(UnreportedTokens::Both));
+        assert_eq!(counts.input_tokens, 4);
+    }
+
+    #[test]
     fn usage_adds_and_keeps_unknown_counts_unknown() {
         let mut a = TurnTokenUsage {
             input_tokens: 10,
             output_tokens: 2,
             cached_input_tokens: None,
+            unreported: None,
             reasoning_tokens: Some(1),
             cost_usd: None,
         };
@@ -213,6 +247,7 @@ mod tests {
             input_tokens: 5,
             output_tokens: 3,
             cached_input_tokens: Some(4),
+            unreported: None,
             reasoning_tokens: Some(2),
             cost_usd: None,
         });

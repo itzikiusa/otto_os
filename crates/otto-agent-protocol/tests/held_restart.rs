@@ -508,7 +508,8 @@ async fn a_pending_approval_stays_answerable_across_a_restart() {
     }
 }
 
-/// A message queued behind the running turn goes out after it, once.
+/// Both messages queued behind the running turn go out after it, once each
+/// and in order. No client has to reopen the thread or poke the queue.
 async fn queued_follow_up(provider: RuntimeProvider) {
     let d = Dirs::new();
     let pool = pool().await;
@@ -519,24 +520,33 @@ async fn queued_follow_up(provider: RuntimeProvider) {
         .await
         .unwrap();
     host.wait(streamed("c2 ")).await;
-    let r = rt
-        .prompt_with(
-            &s.id,
-            &RuntimePromptReq {
-                delivery: Some(PromptDelivery::Queue),
-                ..RuntimePromptReq::of("after")
-            },
-        )
-        .await
-        .unwrap();
-    assert!(r.queued_id.is_some());
+    for text in ["after B", "after C"] {
+        let r = rt
+            .prompt_with(
+                &s.id,
+                &RuntimePromptReq {
+                    delivery: Some(PromptDelivery::Queue),
+                    ..RuntimePromptReq::of(text)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(r.queued_id.is_some());
+    }
     rt.shutdown_for_restart().await;
     drop(rt);
 
     let host2 = d.host();
     let rt2 = runtime(&pool, &host2);
     rt2.recover_and_adopt().await.unwrap();
-    host2.wait_n(is_terminal, 2).await;
+    host2.wait_n(is_terminal, 3).await;
+    host2
+        .wait(|e| {
+            matches!(&e.body,
+                RuntimeEventBody::QueueUpdated { queued_prompts } if queued_prompts.is_empty()
+            )
+        })
+        .await;
     let answers = host2.answers();
     assert_eq!(
         answers.iter().filter(|a| **a == expected(30)).count(),
@@ -544,13 +554,13 @@ async fn queued_follow_up(provider: RuntimeProvider) {
         "{provider:?}: {answers:?}"
     );
     assert!(
-        answers.last().is_some_and(|a| a.contains("after")),
-        "{provider:?}: the queued message went out after the turn: {answers:?}"
+        answers.len() == 3 && answers[1].contains("after B") && answers[2].contains("after C"),
+        "{provider:?}: queued replies out of order: {answers:?}"
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         host2.all().iter().filter(|e| is_terminal(e)).count(),
-        2,
+        3,
         "{provider:?}: sent once"
     );
     assert_eq!(host2.spawns(), 0, "{provider:?}");

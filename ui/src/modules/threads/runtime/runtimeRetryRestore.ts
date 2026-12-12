@@ -6,6 +6,7 @@ import { snapshotDraft } from '../../../lib/stores/runtimeDraftPersistence';
 import { runtimeDrafts, type ComposerFile } from '../../../lib/stores/runtimeDrafts.svelte';
 import { toastError } from '../../../lib/toastError';
 import { hydrateRetryAttachments, mergeQueuedAttachments, mergeQueuedEdit } from './runtimeComposer';
+import type { QueuedExecutionSettings } from './runtimeThreads.svelte';
 
 async function fetchRuntimeSessionAttachmentBytes(sessionId: string, attachmentId: string): Promise<Uint8Array> {
   const r = await authedResponse(
@@ -58,6 +59,7 @@ export function restorePoppedQueuedMessageToDraft(opts: {
   editedSessionId: string;
   text: string;
   restoredAtts: ComposerFile[];
+  settings?: QueuedExecutionSettings;
   transformText?: (text: string) => string;
   focusComposer: () => void;
 }): void {
@@ -68,6 +70,16 @@ export function restorePoppedQueuedMessageToDraft(opts: {
       : opts.text;
   targetDraft.text = mergeQueuedEdit(targetDraft.text, cleanText);
   if (opts.restoredAtts.length > 0) targetDraft.images = mergeQueuedAttachments(targetDraft.images, opts.restoredAtts);
+  const s = opts.settings;
+  // The daemon always returns plan (even false) with a complete payload.
+  // Missing overrides then mean inherit, not "reuse the current draft's".
+  if (s?.plan !== undefined) {
+    targetDraft.model = s.model === '' ? null : s.model;
+    targetDraft.effort = (s.effort ?? null) as typeof targetDraft.effort;
+    targetDraft.pickedMode = s.access_mode ?? null;
+    targetDraft.freshContext = false;
+    targetDraft.provider = null;
+  }
   targetDraft.flushSave();
   if (opts.editedSessionId === opts.activeSessionId) opts.focusComposer();
 }

@@ -1,7 +1,7 @@
 // Per-device Threads prefs, kept in localStorage and set from Settings ›
 // Threads (ThreadsSettings.svelte) and the toolbar ⋯ › View shortcuts
-// (threadsPageMenu.ts): what a send does while the agent works (Queue, the
-// default, or Steer — composerSend.ts), how many tool calls the timeline
+// (threadsPageMenu.ts): what a send does while the agent works (Steer
+// where supported by default, or Queue), how many tool calls the timeline
 // shows (workLog.ts visibleTools; default all), and where a subagent opens
 // (the subagent views read it; default the side panel).
 import type { MidTurn } from './composerSend';
@@ -13,14 +13,14 @@ const TOOLS: readonly ToolVisibility[] = ['all', 'hide-ok', 'none'];
 export type SubagentOpenIn = 'panel' | 'main';
 
 class ThreadPrefs {
-  midTurn = $state<MidTurn>('queue');
+  midTurn = $state<MidTurn>('steer');
   tools = $state<ToolVisibility>('all');
   subagentIn = $state<SubagentOpenIn>('panel');
 
   constructor() {
     try {
       const v = JSON.parse(localStorage.getItem(KEY) ?? '{}') as { midTurn?: unknown; tools?: unknown; subagentIn?: unknown };
-      if (v.midTurn === 'steer') this.midTurn = 'steer';
+      if (v.midTurn === 'queue' || v.midTurn === 'steer') this.midTurn = v.midTurn;
       if (TOOLS.includes(v.tools as ToolVisibility)) this.tools = v.tools as ToolVisibility;
       if (v.subagentIn === 'main') this.subagentIn = 'main';
     } catch {

@@ -13,11 +13,12 @@ export function esc(v: unknown): string {
 
 /** Full integer with thousands separators (report tables want exact counts). */
 export function fmtInt(n: number): string {
-  return Math.round(n || 0).toLocaleString('en-US');
+  return Number.isFinite(n) ? Math.round(n).toLocaleString('en-US') : 'Not reported';
 }
 
 /** "$12.34" / "<$0.01" / "$0". */
 export function fmtUsd(n: number): string {
+  if (!Number.isFinite(n)) return 'Not reported';
   if (!n) return '$0';
   if (n < 0.01) return '<$0.01';
   return '$' + n.toFixed(2);
@@ -124,7 +125,7 @@ export function buildReportHtml(report: UsageReport): string {
       'By session',
       ['Session', 'Workspace', 'Provider / model', 'Last active'],
       report.sessions.map((s) => ({
-        lead: [s.title || s.session_id, s.workspace_name || (s.workspace_id === 'external' ? 'External' : s.workspace_id), `${s.provider} · ${s.model || 'unknown'}`, s.last_active],
+        lead: [s.title || s.session_id, s.workspace_name || (s.workspace_id === 'external' ? 'External' : s.workspace_id), [s.provider, s.account_label, s.model || 'unknown'].filter(Boolean).join(' · '), s.last_active],
         r: s,
       })),
     ),

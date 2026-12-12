@@ -5,27 +5,13 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import { armedSwitchLine } from './providerSwitch';
 
-  interface Props {
-    kind: 'switch' | 'fresh';
-    draft: { provider: string | null; model: string | null | undefined; effort: unknown; freshContext: boolean };
-    onfocus: () => void;
-  }
-  let { kind, draft, onfocus }: Props = $props();
-  const text = $derived(kind === 'switch' && draft.provider ? armedSwitchLine(draft.provider) : 'Next message starts fresh');
-
-  function cancel(): void {
-    if (kind === 'switch') {
-      draft.provider = null;
-      draft.model = undefined;
-      draft.effort = null;
-    } else draft.freshContext = false;
-    onfocus();
-  }
+  let { provider, oncancel }: { provider: string | null; oncancel: () => void } = $props();
+  const text = $derived(provider ? armedSwitchLine(provider) : 'Next message starts fresh');
 </script>
 
-<div class="rt-fresh" data-testid={kind === 'switch' ? 'runtime-switch-notice' : 'runtime-fresh-notice'} use:announceShown={text}>
+<div class="rt-fresh" data-testid={provider ? 'runtime-switch-notice' : 'runtime-fresh-notice'} use:announceShown={text}>
   <span>{text}</span>
-  <button type="button" class="btn small ghost" onclick={cancel}>Cancel</button>
+  <button type="button" class="btn small ghost" onclick={oncancel}>Cancel</button>
 </div>
 
 <style>

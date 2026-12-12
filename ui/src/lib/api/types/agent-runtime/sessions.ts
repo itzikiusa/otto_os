@@ -9,6 +9,20 @@ import type { RuntimeProvider, RuntimeProviderOrSlug, ProviderSession, RuntimeCa
 export type RuntimeSessionStatus =
   | 'starting' | 'idle' | 'working' | 'awaiting_permission' | 'dormant' | 'closed';
 
+/** GET /runtime-sessions?browse=true. Use the last row's exact timestamp and id for the next page. */
+export interface RuntimeThreadMatch {
+  id: Id;
+  title: string;
+  cwd: string;
+  provider: string;
+  last_active_at: string;
+}
+
+export interface RuntimeThreadPage {
+  rows: RuntimeThreadMatch[];
+  more: boolean;
+}
+
 export interface RuntimeSession {
   id: Id;
   workspace_id: Id;
@@ -39,6 +53,7 @@ export interface RuntimeSession {
     origin?: EmbeddedOrigin;
     council?: CouncilMeta;
     provider_slug?: string;
+    account_id?: string;
     /** Derived, never stored (RFC 3339): when the latest turn ended / started (kept while it runs). */
     last_turn_ended_at?: string;
     last_turn_started_at?: string;
@@ -84,7 +99,7 @@ export interface OpenPeerReq {
   effort?: string;
 }
 
-/** `meta.council` of a council thread: seat 1–4 (`0` = the synthesis). */
+/** `meta.council` of a council thread: seat 1–10 (`0` = the synthesis). */
 export interface CouncilMeta {
   id: Id;
   seat: number;
@@ -100,13 +115,14 @@ export interface CouncilMeta {
 
 /** One seat of a council; the same provider may sit more than once. */
 export interface CouncilSeatReq {
+  account_id?: string;
   provider: RuntimeProviderOrSlug;
   provider_slug?: string;
   model?: string;
   effort?: string;
 }
 
-/** Body of `POST /workspaces/{id}/runtime-sessions/council` (2–4 seats, all or none). */
+/** Body of `POST /workspaces/{id}/runtime-sessions/council` (2–10 seats, all or none). */
 export interface CreateCouncilReq {
   prompt: string;
   title?: string;
@@ -284,6 +300,7 @@ export interface RuntimePromptReq {
   stop_background?: boolean;
   text: string;
   model?: string;
+  /** Empty string explicitly clears the stored level, omitted inherits it. */
   effort?: string;
   images?: PromptImage[];
   /** Non-image files (`application/pdf` only); providers that can't take
@@ -293,7 +310,8 @@ export interface RuntimePromptReq {
   access_mode?: RuntimeAccessMode;
   /** Plan mode for this turn (`capabilities.plan`). */
   plan?: boolean;
-  /** While a turn runs; omitted = refused (409). */
+  /** While a turn runs, omitted = refused (409). A steer may queue, including
+   *  during Claude's own follow-up turn after a background task. */
   delivery?: PromptDelivery;
 }
 
@@ -348,7 +366,8 @@ export interface RuntimeDraftContent {
   model: string | null | undefined;
   /** True when user explicitly picked "Default model" (`model === null`) rather than inherit (`undefined`). */
   model_default?: boolean;
-  effort: import('../../../providerModels').EffortLevel | null;
+  /** null inherits the thread effort, '' explicitly clears the pin. */
+  effort: import('../../../providerModels').EffortLevel | '' | null;
   access_mode: RuntimeAccessMode | null;
   fresh_context: boolean;
   /** An armed provider switch (`RuntimePromptReq.provider` of the next send). */

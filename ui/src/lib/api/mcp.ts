@@ -9,6 +9,7 @@
 //    names (cp-prefixed) so the legacy config CRUD above is never disturbed.
 
 import { api } from './client';
+import { appLive } from '../live';
 import type {
   CreateMcpControlServerReq,
   CreateMcpPolicyReq,
@@ -71,15 +72,33 @@ function qs(params: Record<string, string | number | undefined | null>): string 
 }
 
 /** The governed MCP Control Plane surface (registry → tools → governance). */
-let _paP: Promise<McpApproval[]> | null = null;
-let _paC: { at: number; rows: McpApproval[] } | null = null;
-function fetchPendingApprovals(opts: { signal?: AbortSignal; force?: boolean } = {}): Promise<McpApproval[]> {
-  if (!opts.force && _paC && Date.now() - _paC.at < 2_000) return Promise.resolve(_paC.rows);
-  if (!opts.force && _paP) return _paP;
-  const p = api.get<McpApproval[]>('/mcp/approvals?status=pending', opts.signal).then((r) => ((_paC = { at: Date.now(), rows: r ?? [] }).rows)).finally(() => { if (_paP === p) _paP = null; });
-  return (_paP = p);
+let pendingRead: { promise: Promise<McpApproval[]>; signal?: AbortSignal } | null = null;
+let pendingCache: { at: number; rows: McpApproval[] } | null = null;
+
+// The phone has no Navigator watcher. Invalidate at the source before any
+// debounced live query runs, even if the initial (empty) read just finished.
+function invalidatePendingApprovals(): void {
+  pendingRead = null;
+  pendingCache = null;
 }
-const invalidatePendingApprovals = (): void => { _paC = null; };
+appLive.on(['mcp_approval_changed'], invalidatePendingApprovals);
+appLive.onResync(invalidatePendingApprovals);
+
+function fetchPendingApprovals(opts: { signal?: AbortSignal; force?: boolean } = {}): Promise<McpApproval[]> {
+  if (opts.force) invalidatePendingApprovals();
+  if (pendingCache && Date.now() - pendingCache.at < 2_000) return Promise.resolve(pendingCache.rows);
+  if (pendingRead && !pendingRead.signal?.aborted) return pendingRead.promise;
+  // Share this generation here. The generic GET coalescer could join a
+  // pre-event request that cannot yet contain the new approval.
+  const promise = api.get<McpApproval[]>('/mcp/approvals?status=pending', opts.signal, { noDedupe: true })
+    .then((rows) => {
+      if (pendingRead?.promise === promise) pendingCache = { at: Date.now(), rows: rows ?? [] };
+      return rows ?? [];
+    })
+    .finally(() => { if (pendingRead?.promise === promise) pendingRead = null; });
+  pendingRead = { promise, signal: opts.signal };
+  return promise;
+}
 
 export const mcpCpApi = {
   // --- registry / health / discovery ---

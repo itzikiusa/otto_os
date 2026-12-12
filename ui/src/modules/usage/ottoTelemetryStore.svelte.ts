@@ -25,7 +25,13 @@ class OttoTelemetryStore {
   }
 
   status = $state<TelemetryStatus | null>(null);
-  overview = $state<TelemetryOverview | null>(null);
+  // Snapshots are replaced wholesale. Keep thousands of historical points
+  // out of deep proxies and retain the settings used to read each snapshot.
+  overview = $state.raw<TelemetryOverview | null>(null);
+  operationHours = $state(0);
+  slowThresholdMs = $state(0);
+  operationModule = $state('');
+  slowOnly = $state(false);
   suggestions = $state<TelemetrySuggestion[]>([]);
   loading = $state(true);
   loadedOnce = $state(false);
@@ -105,7 +111,8 @@ class OttoTelemetryStore {
         api.get<TelemetryStatus>('/telemetry/status'),
       ]);
       if (seq !== this.loadSeq) return;
-      if (!this.config || forceInitial || !this.dirty) {
+      // Retry requests the loading state, never permission to discard edits.
+      if (!this.config || !this.dirty) {
         this.config = cfg;
         this.savedConfig = JSON.stringify(cfg);
       }
@@ -117,6 +124,8 @@ class OttoTelemetryStore {
         ]);
         if (seq !== this.loadSeq) return;
         this.overview = data;
+        this.operationHours = Math.min(data.hours, cfg.traces_days * 24);
+        this.slowThresholdMs = cfg.slow_threshold_ms;
         this.suggestions = items;
       }
       this.loadedOnce = true;
@@ -300,6 +309,10 @@ class OttoTelemetryStore {
     this.savedConfig = '';
     this.status = null;
     this.overview = null;
+    this.operationHours = 0;
+    this.slowThresholdMs = 0;
+    this.operationModule = '';
+    this.slowOnly = false;
     this.suggestions = [];
     this.loading = true;
     this.loadedOnce = false;

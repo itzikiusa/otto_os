@@ -2,6 +2,7 @@
 // collapsed to one row per category ("Git · 5 of 10 on"), the tools of the
 // open categories under it, a search that opens every category it matches,
 // and each tool's state in words. One flat list, so the view can window it.
+import { personalSlackTool, slackBotTool } from '../../lib/mcpApprovals.ts';
 
 export interface CatalogTool {
   name: string;
@@ -10,7 +11,8 @@ export interface CatalogTool {
   enabled: boolean;
   mutating: boolean;
   approval_exempt?: boolean;
-  auto_approved_by?: unknown[];
+  person_only?: boolean;
+  auto_approved_by?: { scope: string; narrowed?: boolean }[];
 }
 
 export type CatalogRow<T extends CatalogTool> =
@@ -47,12 +49,34 @@ export function catalogRows<T extends CatalogTool>(tools: readonly T[], open: Re
   return rows;
 }
 
-/** A tool's state in words: Off · Allowed · Asks first · Runs without asking. */
-export function toolState(t: CatalogTool, approvalsOn: boolean): 'Off' | 'Allowed' | 'Asks first' | 'Runs without asking' {
+/** Rules are listed across all scopes. A grant on a single thread, workspace
+ *  or argument set must never read like a global exemption. */
+export function toolState(t: CatalogTool, approvalsOn: boolean): string {
   if (!t.enabled) return 'Off';
   if (!t.mutating) return 'Allowed';
-  if (!approvalsOn || t.approval_exempt || (t.auto_approved_by?.length ?? 0) > 0) return 'Runs without asking';
+  if (t.person_only || personalSlackTool(t.name)) return 'Asks first';
+  const rules = t.auto_approved_by ?? [];
+  const bot = slackBotTool(t.name);
+  if (!approvalsOn || t.approval_exempt || rules.some((r) => r.scope === 'global' && !r.narrowed)) {
+    return bot ? 'Bot auto-approved' : 'Runs without asking';
+  }
+  if (rules.length) return bot ? 'Scoped bot rules' : 'Scoped rules';
   return 'Asks first';
+}
+
+/** An incomplete filter must block the save, never become a broader rule.
+ *  Split on the first equals sign so a value such as a URL stays intact. */
+export function parseRuleFilter(input: string): Record<string, string> | null | undefined {
+  if (!input.trim()) return undefined;
+  const pairs = new Map<string, string>();
+  for (const item of input.split(',')) {
+    const sep = item.indexOf('=');
+    const key = item.slice(0, sep).trim();
+    const value = item.slice(sep + 1).trim();
+    if (sep < 1 || !key || !value || pairs.has(key)) return null;
+    pairs.set(key, value);
+  }
+  return Object.fromEntries(pairs);
 }
 
 /** The description's first sentence (the rest is behind Details). */

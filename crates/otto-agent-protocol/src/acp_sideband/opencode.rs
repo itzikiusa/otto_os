@@ -435,16 +435,19 @@ fn parse_opencode_tokens(tok: Option<&Value>) -> Option<TurnTokenUsage> {
     let cache_read = tok
         .get("cache")
         .and_then(|c| c.get("read"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if input == 0 && output == 0 && reasoning == 0 && cache_read == 0 {
+        .and_then(Value::as_u64);
+    if input == 0 && output == 0 && reasoning == 0 && cache_read.unwrap_or(0) == 0 {
         return None;
     }
     Some(TurnTokenUsage {
-        input_tokens: input.saturating_add(cache_read),
+        unreported: TurnTokenUsage::missing_counts(
+            tok.get("input").and_then(Value::as_u64),
+            tok.get("output").and_then(Value::as_u64),
+        ),
+        input_tokens: input.saturating_add(cache_read.unwrap_or(0)),
         output_tokens: output,
-        cached_input_tokens: (cache_read > 0).then_some(cache_read),
-        reasoning_tokens: (reasoning > 0).then_some(reasoning),
+        cached_input_tokens: cache_read,
+        reasoning_tokens: tok.get("reasoning").and_then(Value::as_u64),
         cost_usd: None,
     })
 }

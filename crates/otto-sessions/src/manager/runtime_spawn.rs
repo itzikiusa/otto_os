@@ -391,6 +391,25 @@ pub(super) async fn wrap_process_sandbox(
 }
 
 impl SessionManager {
+    /// Resolve the account through its owner, just as at spawn. Never probe
+    /// the default CLI's home when the named login has no cache.
+    pub async fn codex_account_models(
+        &self,
+        owner: &Id,
+        id: &Id,
+    ) -> Result<Vec<otto_core::api::ProviderModelOption>> {
+        let (repo, root) = self
+            .provider_accounts
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("provider account support is unavailable".into()))?;
+        let account = repo.get(owner, id).await?;
+        if account.provider != "codex" {
+            return Err(Error::Invalid("expected a Codex account".into()));
+        }
+        let home = crate::accounts::account_home(root, &account.id)?;
+        Ok(crate::provider_models::account_codex_models(home).await)
+    }
+
     pub(super) async fn load_process_sandbox(&self) -> SandboxSetting {
         if !otto_sandbox::is_supported() {
             return SandboxSetting::Unsupported;

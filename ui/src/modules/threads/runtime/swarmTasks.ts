@@ -6,6 +6,18 @@ export interface SwarmMemberLite {
   name: string;
   killed: boolean;
   phase?: string;
+  model?: string;
+}
+
+function memberState(member: SwarmMemberLite): AgentTask['status'] {
+  if (member.killed) return 'stopped';
+  switch (member.phase?.toUpperCase()) {
+    case 'COMPLETED': case 'FINISHED': case 'DONE': return 'done';
+    case 'ERROR': case 'FAILED': return 'failed';
+    case 'KILLED': case 'STOPPED': case 'CANCELLED': case 'CANCELED': return 'stopped';
+    case 'AWAITING_PERMISSION': case 'WAITING_INPUT': return 'needs-you';
+    default: return 'running';
+  }
 }
 
 /** `swarm:<name>`: a swarm member row with no card of its own. */
@@ -30,7 +42,7 @@ export function withSwarm(tasks: AgentTasks, members: readonly SwarmMemberLite[]
     id: `${SWARM_ROW}${m.name}`,
     kind: 'agent',
     label: m.name,
-    status: m.killed ? 'stopped' : 'running',
+    status: memberState(m),
     background: true,
     startedAt: null,
     endedAt: null,
@@ -38,15 +50,18 @@ export function withSwarm(tasks: AgentTasks, members: readonly SwarmMemberLite[]
     childSessionId: null,
     taskId: null,
     stepSummary: null,
-    sublabel: null,
+    sublabel: m.model ?? null,
     prompt: null,
     output: null,
     error: null,
     toolUses: 0,
     detailOmitted: false,
   });
-  return {
-    running: [...tasks.running, ...extra.filter((m) => !m.killed).map(row)],
-    finished: [...tasks.finished, ...extra.filter((m) => m.killed).map(row)],
-  };
+  const running = [...tasks.running];
+  const finished = [...tasks.finished];
+  for (const member of extra) {
+    const task = row(member);
+    (task.status === 'running' || task.status === 'needs-you' ? running : finished).push(task);
+  }
+  return { running, finished };
 }

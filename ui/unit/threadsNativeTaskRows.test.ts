@@ -4,8 +4,24 @@ import type { BackgroundTask, TurnItem } from '../src/lib/api/types';
 import { nativeTaskRows } from '../src/modules/threads/runtime/nativeTaskRows.ts';
 
 const card = { id: 'card1', type: 'subagent', description: 'Review', status: 'completed' } as TurnItem;
+
+test('native queued, waiting and failed children expose their own progress and evidence', () => {
+  const rows = nativeTaskRows([
+    { ...card, status: 'pending' },
+    { ...card, id: 'child', parent_item_id: 'card1', status: 'waiting', last_tool: 'Read report' } as TurnItem,
+    { ...card, id: 'error', status: 'failed', subagent_type: 'worker · gpt-5', error: 'Launch refused' } as TurnItem,
+  ], []);
+  assert.deepEqual(rows.map((r) => r.status), ['queued', 'needs-you', 'failed']);
+  assert.deepEqual([rows[1].parent, rows[1].stepSummary], ['card1', 'Read report']);
+  assert.deepEqual([rows[2].sublabel, rows[2].stepSummary], ['worker · gpt-5', 'Launch refused']);
+});
 const bg = (id: string, item_id?: string): BackgroundTask => ({
   id, item_id, kind: 'agent', label: 'Review', started_at: '2026-12-05T12:00:00Z',
+});
+test('a Codex launch does not count as a working agent before its receiver exists', () => {
+  const launch = { ...card, tool_name: 'spawn_agent', status: 'running' } as TurnItem;
+  assert.equal(nativeTaskRows([launch], [])[0].status, 'queued');
+  assert.equal(nativeTaskRows([launch], [bg('tid', 'card1')])[0].status, 'running');
 });
 const notice = (id: string, task_id?: string) => ({
   id, type: 'system_notice', message: 'Background agent finished: Review', status: 'completed',

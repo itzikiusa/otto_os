@@ -650,7 +650,7 @@
     class:app={inApp}
     class:win={!inApp}
     data-presence={presence}
-    data-testid="floating-bar"
+    data-testid="floating-bar" data-preserve-focus
     bind:this={rootEl}
     onfocusin={onFocusIn}
     onfocusout={onFocusOut}

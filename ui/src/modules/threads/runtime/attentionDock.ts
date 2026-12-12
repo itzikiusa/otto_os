@@ -26,7 +26,7 @@ export interface AttentionItem {
 export function attentionItems(
   requests: readonly Pick<RuntimeRequest, 'id' | 'kind' | 'status' | 'created_at' | 'response_capability'>[],
   secret: { request_id: string } | null,
-  mcp: readonly Pick<McpApproval, 'id' | 'created_at' | 'kind' | 'server_name' | 'tool' | 'title'>[] = [],
+  mcp: readonly Pick<McpApproval, 'id' | 'created_at' | 'kind' | 'server_id' | 'server_name' | 'tool' | 'title'>[] = [],
 ): AttentionItem[] {
   const out: AttentionItem[] = mcp.map((a) => ({ kind: 'approval', id: MCP_ASK + a.id, at: a.created_at, requestKind: 'permission', sentence: askSentence(a) }));
   for (const r of requests) {

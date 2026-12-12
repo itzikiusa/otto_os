@@ -76,7 +76,9 @@ fn row_to_rule(r: &sqlx::sqlite::SqliteRow) -> McpAutoApproveRule {
         enabled: r.get::<i64, _>("enabled") != 0,
         scope: r.get("scope"),
         workspace_id: r.get("workspace_id"),
-        session_id: r.get("session_id"),
+        session_id: r
+            .get::<Option<Id>, _>("session_id")
+            .or_else(|| r.get("runtime_session_id")),
         target_kind: r.get("target_kind"),
         target: r.get("target"),
         allow_irreversible: r.get::<i64, _>("allow_irreversible") != 0,
@@ -92,6 +94,14 @@ fn row_to_rule(r: &sqlx::sqlite::SqliteRow) -> McpAutoApproveRule {
     }
 }
 
+type Rules = std::sync::Arc<Vec<McpAutoApproveRule>>;
+#[derive(Default)]
+struct RulesCache {
+    generation: u64,
+    entries: std::collections::HashMap<u64, (std::time::Instant, Rules)>,
+}
+static RULES_CACHE: std::sync::OnceLock<std::sync::RwLock<RulesCache>> = std::sync::OnceLock::new();
+
 #[derive(Clone)]
 pub struct McpAutoApproveRepo {
     pool: DbPool,
@@ -100,6 +110,43 @@ pub struct McpAutoApproveRepo {
 impl McpAutoApproveRepo {
     pub fn new(pool: impl Into<DbPool>) -> Self {
         Self { pool: pool.into() }
+    }
+
+    /// The governed decision cache. Invalidate on each successful write,
+    /// including writes made before a multi-rule change fails partway.
+    pub async fn cached_list(&self) -> otto_core::Result<Rules> {
+        let key = self.pool.id();
+        let cache = RULES_CACHE.get_or_init(Default::default);
+        let generation = {
+            let g = cache.read().ok();
+            if let Some((at, rules)) = g.as_ref().and_then(|g| g.entries.get(&key)) {
+                if at.elapsed() < std::time::Duration::from_secs(5) {
+                    return Ok(std::sync::Arc::clone(rules));
+                }
+            }
+            g.map(|g| g.generation)
+        };
+        let rules = std::sync::Arc::new(self.list().await?);
+        if let Ok(mut g) = cache.write() {
+            // A grant or revocation may have completed during the read. Do
+            // not repopulate an invalidated entry from an older snapshot.
+            if generation == Some(g.generation) {
+                g.entries.insert(
+                    key,
+                    (std::time::Instant::now(), std::sync::Arc::clone(&rules)),
+                );
+            }
+        }
+        Ok(rules)
+    }
+
+    fn invalidate_rules_cache(&self) {
+        if let Some(cache) = RULES_CACHE.get() {
+            if let Ok(mut g) = cache.write() {
+                g.generation = g.generation.wrapping_add(1);
+                g.entries.remove(&self.pool.id());
+            }
+        }
     }
 
     /// Every rule, global first, then workspace, then session; oldest first
@@ -129,7 +176,7 @@ impl McpAutoApproveRepo {
              WHERE enabled = 1
                AND (scope = 'global'
                     OR (scope = 'workspace' AND workspace_id = ?)
-                    OR (scope = 'session' AND session_id = ?))
+                    OR (scope = 'session' AND COALESCE(session_id, runtime_session_id) = ?))
              ORDER BY created_at, id",
         )
         .bind(workspace_id.unwrap_or(""))
@@ -152,18 +199,35 @@ impl McpAutoApproveRepo {
     pub async fn create(&self, n: NewAutoApproveRule) -> Result<McpAutoApproveRule> {
         let id = new_id();
         let now = fmt(Utc::now());
+        // Both kinds of session use the same id on the wire. Keep the
+        // corresponding FK populated so a concurrent delete fails closed.
+        let (pty, thread) = match n.session_id.as_deref() {
+            Some(sid)
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM agent_runtime_sessions WHERE id = ?)",
+                )
+                .bind(sid)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(dberr("resolve auto-approve session"))? =>
+            {
+                (None, Some(sid))
+            }
+            sid => (sid, None),
+        };
         sqlx::query(
             "INSERT INTO mcp_auto_approve_rules
-               (id, name, enabled, scope, workspace_id, session_id, target_kind, target,
+               (id, name, enabled, scope, workspace_id, session_id, runtime_session_id, target_kind, target,
                 allow_irreversible, note, args_match, created_by, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&n.name)
         .bind(n.enabled as i64)
         .bind(&n.scope)
         .bind(&n.workspace_id)
-        .bind(&n.session_id)
+        .bind(pty)
+        .bind(thread)
         .bind(&n.target_kind)
         .bind(&n.target)
         .bind(n.allow_irreversible as i64)
@@ -182,6 +246,7 @@ impl McpAutoApproveRepo {
             "create auto-approve rule",
             "an auto-approve rule for this target already exists in that scope",
         ))?;
+        self.invalidate_rules_cache();
         self.get(&id).await
     }
 
@@ -201,6 +266,7 @@ impl McpAutoApproveRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("update auto-approve rule"))?;
+        self.invalidate_rules_cache();
         self.get(id).await
     }
 
@@ -214,6 +280,7 @@ impl McpAutoApproveRepo {
         if res.rows_affected() == 0 {
             return Err(otto_core::Error::NotFound("auto-approve rule".into()));
         }
+        self.invalidate_rules_cache();
         Ok(())
     }
 }
@@ -274,6 +341,7 @@ mod tests {
         let pool = mem_pool().await;
         let (ws, user) = seed(&pool).await;
         let repo = McpAutoApproveRepo::new(pool.clone());
+        assert!(repo.cached_list().await.unwrap().is_empty());
         let g = repo
             .create(new_rule("global", None, "create_pr", &user))
             .await
@@ -283,6 +351,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(repo.list().await.unwrap().len(), 2);
+        assert_eq!(repo.cached_list().await.unwrap().len(), 2);
 
         // Another workspace sees only the global rule.
         let other = repo.list_applicable(Some("elsewhere"), None).await.unwrap();
@@ -305,6 +374,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!w2.enabled);
+        assert!(repo.cached_list().await.unwrap().contains(&w2));
         assert_eq!(
             repo.list_applicable(Some(&ws), None).await.unwrap().len(),
             1
@@ -317,6 +387,7 @@ mod tests {
         assert!(matches!(dup, Err(otto_core::Error::Conflict(_))));
 
         repo.delete(&g.id).await.unwrap();
+        assert_eq!(repo.cached_list().await.unwrap().len(), 1);
         assert!(matches!(
             repo.delete(&g.id).await,
             Err(otto_core::Error::NotFound(_))

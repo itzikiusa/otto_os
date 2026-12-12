@@ -1,6 +1,8 @@
 // Shell UI state: rail, right panel, palette, theme, zoom. Persisted bits go
 // to localStorage.
 
+import { lsGet, lsSet } from '../storage';
+import { railKey, savedRail, workspaceLook, type WorkspaceLook } from '../workspaceLooks';
 import { accentFill, accentText } from '../accent';
 import { ambientImage, isAmbientMode, type AmbientMode } from '../ambient';
 import {
@@ -48,11 +50,11 @@ const TERM_FONT_STACKS: Record<TermFontKey, string> = {
 };
 
 const LS = {
-  rail: 'otto_rail_expanded',
   right: 'otto_right_open',
   rightTab: 'otto_right_tab',
   rightWidth: 'otto_right_width',
   railWidth: 'otto_rail_width',
+  look: 'otto_workspace_look',
   theme: 'otto_theme',
   scheme: 'otto_scheme',
   direction: 'otto_direction',
@@ -96,21 +98,6 @@ export const RAIL_MAX = 420;
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
-function lsGet(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-function lsSet(key: string, val: string): void {
-  try {
-    localStorage.setItem(key, val);
-  } catch {
-    /* private mode */
-  }
-}
-
 /** Read a JSON-encoded value from localStorage, falling back on miss/parse-error. */
 function lsGetJson<T>(key: string, fallback: T): T {
   const raw = lsGet(key);
@@ -152,10 +139,6 @@ function clampRight(px: number): number {
 function clampRail(px: number): number {
   return Math.max(RAIL_MIN, Math.min(RAIL_MAX, Math.round(px)));
 }
-/** DB Explorer "auto-Vertical past N columns" threshold: 0 = never, capped so
- *  a typo can't disable the feature by accident; NaN → the default (10). */
-/** Git graph LEFT refs sidebar (LOCAL/REMOTE/TAGS/…). Floor keeps the section
- *  headers legible; cap stops it from crowding out the commit graph. */
 /** API client builder pane height (above the response pane). */
 function clampApiBuilder(px: number): number {
   const vh = typeof window !== 'undefined' ? window.innerHeight : 900;
@@ -163,13 +146,23 @@ function clampApiBuilder(px: number): number {
 }
 
 class UiStore {
-  railExpanded = $state(lsGet(LS.rail) !== '0');
+  look = $state.raw(workspaceLook(lsGet(LS.look)));
+  private preferredRail = $state(savedRail(workspaceLook(lsGet(LS.look)), lsGet));
+  railOverride = $state<{ folded: boolean; set: (fold: boolean) => void } | null>(null);
+  get railExpanded(): boolean { return this.preferredRail && !this.railOverride?.folded; }
+
+  setLook(look: WorkspaceLook): void {
+    this.look = look;
+    this.preferredRail = savedRail(look, lsGet);
+    lsSet(LS.look, look.id);
+    this.applyTheme();
+  }
   rightOpen = $state(lsGet(LS.right) === '1');
   /** Compact overlays are temporary, never a restored desktop preference. */
   rightOverlayMode = $state(false);
   rightOverlayOpen = $state(false);
   rightTab: RightPanelTab = $state((lsGet(LS.rightTab) as RightPanelTab) ?? 'git');
-  rightWidth = $state(clampRight(Number(lsGet(LS.rightWidth)) || 300));
+  rightWidth = $state(clampRight(Number(lsGet(LS.rightWidth)) || 440));
   railWidth = $state(clampRail(Number(lsGet(LS.railWidth)) || 240));
   /** Agent-mode right panel: which Browser implementation to show (Settings →
    *  Browser). The Browser module (v2) by default; a desktop app that
@@ -465,10 +458,13 @@ class UiStore {
   private media: MediaQueryList | null = null;
 
   toggleRail(): void {
-    this.railExpanded = !this.railExpanded;
-    lsSet(LS.rail, this.railExpanded ? '1' : '0');
+    this.preferredRail = !this.railExpanded;
+    if (this.railOverride) {
+      this.railOverride.folded = !this.preferredRail;
+      this.railOverride.set(!this.preferredRail);
+    }
+    lsSet(railKey(this.look), this.railExpanded ? '1' : '0');
   }
-
   /** A page's own, NON-persisted view of the Side panel (the Vault showing
    *  its Note details by default): wins over the saved open/tab until the
    *  person acts on the panel or the page goes away, and is never written to
@@ -483,11 +479,12 @@ class UiStore {
     return this.rightTransient?.tab ?? this.rightTab;
   }
 
-  /** Close compact overlays without changing the desktop preference. */
-  resetDrawers(compact: boolean): void {
+  /** Cold compact layouts stay closed. A live reader survives a resize. */
+  resetDrawers(compact: boolean, resizing = false): void {
+    const keepReader = resizing && compact && this.rightOpenNow;
     this.navDrawerOpen = false;
     this.rightOverlayMode = compact;
-    this.rightOverlayOpen = false;
+    this.rightOverlayOpen = keepReader;
   }
 
   toggleRight(): void { this.setRight(!this.rightOpenNow, this.rightTabNow); }
@@ -714,6 +711,7 @@ class UiStore {
           : this.scheme;
     this.resolvedScheme = resolved;
     const el = document.documentElement;
+    el.setAttribute('data-look', this.look.id);
     el.setAttribute('data-theme', this.theme);
     el.setAttribute('data-scheme', resolved);
     // Document direction (RTL support). CSS uses logical properties so the
@@ -721,19 +719,20 @@ class UiStore {
     el.dir = this.direction;
     // Clear stale inline --accent before the single style read so computed
     // --accent reflects the active theme when no custom accent is set.
-    if (!this.accent) el.style.removeProperty('--accent');
+    const override = this.accent || (resolved === 'dark' ? this.look.darkAccent : this.look.accent);
+    if (!override) el.style.removeProperty('--accent');
 
     // Single computed-style pass: read all tokens before mutating inline styles.
     const colors = getComputedStyle(el);
     const bg = colors.getPropertyValue('--bg').trim();
-    const accent = this.accent || colors.getPropertyValue('--accent').trim();
-    const fill = this.accent ? accentFill(this.accent) : null;
-    const accentLabel = this.accent
-      ? accentText(this.accent, colors.getPropertyValue('--text').trim(),
+    const accent = override || colors.getPropertyValue('--accent').trim();
+    const fill = override ? accentFill(override) : null;
+    const accentLabel = override
+      ? accentText(override, colors.getPropertyValue('--text').trim(),
           [bg, '--bg-sidebar', '--surface', '--surface-2', '--surface-3'].map((k, i) => (i === 0 ? k : colors.getPropertyValue(k).trim())))
       : null;
 
-    if (this.accent) el.style.setProperty('--accent', this.accent);
+    if (override) el.style.setProperty('--accent', override);
     // A custom accent carries its own contrast-checked button fill/text pair.
     for (const [prop, v] of [['--accent-solid', fill?.solid], ['--accent-contrast', fill?.contrast], ['--accent-text', accentLabel]] as const) {
       if (v) el.style.setProperty(prop, v);
@@ -761,6 +760,7 @@ class UiStore {
    */
   reloadAppearance(key: string | null): boolean {
     const keys: string[] = [
+      LS.look,
       LS.theme,
       LS.scheme,
       LS.direction,
@@ -772,6 +772,11 @@ class UiStore {
       LS.termFontFamily,
     ];
     if (key !== null && !keys.includes(key)) return false;
+    const look = workspaceLook(lsGet(LS.look));
+    if (look.id !== this.look.id) {
+      this.look = look;
+      this.preferredRail = savedRail(look, lsGet);
+    }
     this.theme = (lsGet(LS.theme) as ThemeName) ?? 'native';
     this.scheme = (lsGet(LS.scheme) as SchemePref) ?? 'auto';
     this.direction = (lsGet(LS.direction) as Direction) ?? 'ltr';

@@ -84,9 +84,8 @@ export function limitReachedShown(a: Pick<AccountLimits, 'limit_reached' | 'wind
 
 /** The percent line for one window. */
 export function windowText(w: WindowLimit, stale: boolean, takenAt: string | null, now: number): string {
-  if (windowReset(w, now) || w.left_percent === null) {
-    return 'Reset since the last reading — no newer numbers yet';
-  }
+  if (windowReset(w, now)) return 'Reset since the last reading — no newer numbers yet';
+  if (w.left_percent === null) return 'Allowance not reported';
   const line = percentLine(w, stale, takenAt, now);
   return w.active === false ? `${line} · not in effect now` : line;
 }
@@ -149,7 +148,7 @@ export function creditsLine(a: Pick<AccountLimits, 'windows' | 'credits' | 'take
   const credits = creditsText(a.credits);
   if (!credits) return '';
   const age = ageText(a.taken_at, now);
-  if (usingCredits(a, now)) {
+  if (!stale && usingCredits(a, now)) {
     const hit = a.windows.filter((w) => windowGroup(w) === '' && isExhausted(w, now)).map((w) => w.name);
     const what = `${hit.join(' and ')} ${pluralNoun(hit.length, 'limit')} reached`;
     return `${what} — now using credits · ${credits}${age ? ` (read ${age})` : ''}`;

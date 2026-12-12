@@ -187,7 +187,7 @@ pub async fn summary(
     };
     let mut summary = summary.map_err(ApiError)?;
     active_providers.0.canonicalize_summary(&mut summary);
-    enrich_sessions(&ctx, &mut summary.sessions, &all_sessions).await;
+    enrich_sessions(&ctx, &user.id, &mut summary.sessions, &all_sessions).await;
     summary.by_kind =
         by_kind_rollup_with(&ctx, days, otto_only, &all_sessions, own.as_deref()).await;
     Ok(Json(summary))
@@ -238,7 +238,7 @@ pub async fn report(
         .report_with(days, otto_only, scope, opts)
         .await
         .map_err(ApiError)?;
-    enrich_sessions(&ctx, &mut report.sessions, &all_sessions).await;
+    enrich_sessions(&ctx, &user.id, &mut report.sessions, &all_sessions).await;
     Ok(Json(report))
 }
 
@@ -312,6 +312,7 @@ fn feature_label(labels: &HashMap<String, String>, t: &SessionTotals) -> String 
 
 async fn enrich_sessions(
     ctx: &ServerCtx,
+    caller: &str,
     sessions: &mut [otto_usage::SessionUsage],
     all_sessions: &[otto_state::UsageLabelRow],
 ) {
@@ -319,37 +320,15 @@ async fn enrich_sessions(
         return;
     }
     let needed_ids: HashSet<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+    let mut names = otto_state::SessionsRepo::new(ctx.pool.clone())
+        .usage_display_names(caller, &needed_ids)
+        .await
+        .unwrap_or_default();
     let sess_map: HashMap<&str, &otto_state::UsageLabelRow> = all_sessions
         .iter()
         .filter(|s| needed_ids.contains(s.id.as_str()))
         .map(|s| (s.id.as_str(), s))
         .collect();
-    let ws_ids: Vec<&str> = sessions
-        .iter()
-        .filter_map(|s| {
-            sess_map
-                .get(s.session_id.as_str())
-                .map(|r| r.workspace_id.as_str())
-        })
-        .filter(|id| !id.is_empty())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let ws_names: HashMap<String, String> = match (!ws_ids.is_empty())
-        .then(|| serde_json::to_string(&ws_ids).ok())
-        .flatten()
-    {
-        Some(json_ids) => sqlx::query_as::<_, (String, String)>(
-            "SELECT id, name FROM workspaces WHERE id IN (SELECT value FROM json_each(?))",
-        )
-        .bind(json_ids)
-        .fetch_all(&ctx.pool)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect(),
-        None => HashMap::new(),
-    };
     for s in sessions.iter_mut() {
         let Some(sess) = sess_map.get(s.session_id.as_str()) else {
             continue;
@@ -362,8 +341,11 @@ async fn enrich_sessions(
         if !s.model.is_empty() && s.cost_usd > 0.0 {
             s.fallback_priced = !otto_usage::is_priced(&s.model);
         }
-        if let Some(name) = ws_names.get(&sess.workspace_id) {
-            s.workspace_name = Some(name.clone());
+        if let Some(row) = names.remove(&s.session_id) {
+            if row.provider == s.provider {
+                s.account_label = row.account_label;
+            }
+            s.workspace_name = row.workspace_name;
         }
     }
 }

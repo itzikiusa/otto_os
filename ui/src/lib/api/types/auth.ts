@@ -233,6 +233,9 @@ export interface ApiTokenInfo {
   session_exists?: boolean | null;
 }
 
+/** GET /auth/provider-accounts/{id}/models — the named Codex login only. */
+export type ProviderAccountModels = ProviderModelOption[];
+
 export interface ProviderAccount {
   id: string;
   provider: 'claude' | 'codex';

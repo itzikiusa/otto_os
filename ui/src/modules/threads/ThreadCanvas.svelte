@@ -48,7 +48,17 @@
   let dragSourceId = $state<string | null>(null);
   let dragOverId = $state<string | null>(null);
 
-  const panes = $derived(threads.paneIds);
+  // A phone gets a seat switcher, never four stacked timelines. Preserve
+  // the saved grid so rotating back to a larger canvas restores it.
+  const compactCouncil = $derived.by(() => {
+    if (!viewport.isPhone && !viewport.isShort) return null;
+    const id = threads.focusedSessionId;
+    if (!id) return null;
+    const group = councilOf(runtimeThreads.get(id))?.id;
+    return group && threads.paneIds.includes(id) &&
+      threads.paneIds.every((other) => councilOf(runtimeThreads.get(other))?.id === group) ? id : null;
+  });
+  const panes = $derived(compactCouncil ? [compactCouncil] : threads.paneIds);
   const zoomedId = $derived(
     panes.length > 1 && threadsChrome.zoomedPaneId && panes.includes(threadsChrome.zoomedPaneId)
       ? (threads.focusedSessionId && panes.includes(threads.focusedSessionId)
@@ -81,7 +91,7 @@
   });
 
   const effectiveMode = $derived.by(() => {
-    if (zoomedId) return 'single';
+    if (zoomedId || compactCouncil) return 'single';
     if (threads.layoutMode === 'grid' || panes.length >= 3) return 'grid';
     if (threads.layoutMode === 'split' || panes.length === 2) return 'split';
     return 'single';
@@ -215,7 +225,7 @@
 
 <div class="tc-root">
 {#if showPaneStrip}
-<LazyMount lazy={PaneStrip} what="the pane strip" quiet props={{ paneIds: viewport.isPhone ? (threads.focusedSessionId ? [threads.focusedSessionId] : panes.slice(0, 1)) : panes, focusedId: threads.focusedSessionId, phone: viewport.isPhone }} />
+<LazyMount lazy={PaneStrip} what="the pane strip" quiet props={{ paneIds: viewport.isPhone ? (threads.focusedSessionId ? [threads.focusedSessionId] : panes.slice(0, 1)) : panes, focusedId: threads.focusedSessionId, phone: viewport.isPhone || !!compactCouncil }} />
 {/if}
 <div
   class="tc-canvas"

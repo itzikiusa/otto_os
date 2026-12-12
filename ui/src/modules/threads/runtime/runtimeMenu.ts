@@ -18,7 +18,6 @@ import { toastError } from '../../../lib/toastError';
 import { closeWithChildrenDialog, openDescendants } from '../threadClosePlan';
 import { threads } from '../threadsStore.svelte';
 import { phoneHandoff } from '../../../lib/stores/phoneHandoff.svelte';
-import { openProjectInIde } from '../ideProjects.svelte';
 import { councilMenuItems } from './councilStore.svelte';
 import { mcpServersSheet } from './mcpServersSheet.svelte';
 import { runtimeThreads } from './runtimeThreads.svelte';
@@ -31,31 +30,26 @@ export const MOVE_TO_ACTIVE = 'Move back to Active';
 
 async function copyRuntimeTranscript(id: string): Promise<void> {
   const r = runtimeThreads.get(id);
-  const had = !!runtimeViews.projections[id];
-  const release = had ? null : runtimeViews.open(id);
+  const owner = auth.me?.id;
   try {
-    for (let i = 0; i < 40 && !runtimeViews.projections[id] && !runtimeViews.loadError[id]; i++) {
-      await new Promise((res) => setTimeout(res, 100));
-    }
-    const proj = runtimeViews.projections[id];
-    if (!proj || !proj.items.length) {
-      toasts.info('Nothing to copy yet', 'This thread has no messages yet.');
-      return;
-    }
-    const lines: string[] = [`# ${r?.title ?? 'Thread'}`, ''];
-    for (const item of proj.items) {
+    // An unopened thread needs one bounded read, never a live subscription
+    // or a draft sync. Keep the live pane's older pages when they exist.
+    const loaded = runtimeViews.projections[id] ?? await import('../copyRecentTranscript').then((m) => m.recentRuntimeMessages(id));
+    if (owner !== auth.me?.id || !runtimeThreads.get(id)) return;
+    const partial = loaded?.hasOlder;
+    const lines: string[] = [];
+    for (const item of loaded?.items ?? []) {
       if (item.type === 'user_message' && item.text?.trim()) lines.push('## User', '', item.text.trim(), '');
       else if (item.type === 'assistant_message' && item.text?.trim()) lines.push('## Assistant', '', item.text.trim(), '');
     }
-    if (lines.length <= 2) {
+    if (!lines.length) {
       toasts.info('Nothing to copy yet', 'This thread has no messages yet.');
       return;
     }
-    await copyWithToast(lines.join('\n').trim(), 'Copied transcript');
+    const scope = partial ? '> Excerpt from the loaded messages. Earlier turns omitted.\n\n' : '';
+    await copyWithToast(`# ${r?.title ?? 'Thread'}\n\n${scope}${lines.join('\n').trim()}`, partial ? 'Copied loaded messages' : 'Copied transcript');
   } catch (e) {
     toastError('Couldn’t copy transcript', e);
-  } finally {
-    release?.();
   }
 }
 
@@ -87,10 +81,13 @@ export function runtimeThreadMenu(id: string, { onselectmany }: { onselectmany?:
     ...(cwd && cwd !== '~'
       ? [
           { label: 'Start another in same folder', icon: 'plus' as const, action: () => threads.startNewThread({ workspaceId: r?.workspace_id ?? null, cwd }) },
-          { label: 'Open in IDE', icon: 'ide' as const, action: () => openProjectInIde(cwd, id) },
+          { label: 'Open in IDE', icon: 'ide' as const, action: () => void import('../ideProjects.svelte')
+            .then(({ openProjectInIde }) => openProjectInIde(cwd, id))
+            .catch((error) => toastError('Couldn’t open project in IDE', error)) },
         ]
       : []),
-    { label: 'Copy transcript', icon: 'copy', action: () => void copyRuntimeTranscript(id) },
+    { label: !runtimeViews.projections[id] ? 'Copy recent messages' : runtimeViews.projections[id].hasOlder ? 'Copy loaded messages' : 'Copy transcript',
+      icon: 'copy', action: () => void copyRuntimeTranscript(id) },
     { label: 'Rename…', icon: 'edit', action: () => void renameThread(id) },
     {
       label: 'Terminal drawer',

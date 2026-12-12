@@ -21,7 +21,9 @@
   import { formatEffortShort } from '../../../lib/providerModels';
   import { latestTurn, workLabel, type TurnOutcome } from './timeline';
   import type { FailureView } from './turnFailure';
-  import { turnUsageText } from './turnUsage';
+  import { turnUsageBreakdown, turnUsageText } from './turnUsage';
+  import { runtimeThreads } from './runtimeThreads.svelte';
+  import { providerAccounts } from '../../../lib/stores/providerAccounts.svelte';
 
   interface Props {
     projection?: RuntimeProjection | null;
@@ -79,7 +81,12 @@
   const retryText = $derived(outcome?.retryText ?? '');
   const retryAttachments = $derived(outcome?.retryAttachments);
   const canRetry = $derived(Boolean(retryText || (retryAttachments && retryAttachments.length > 0)));
-  const tokens = $derived(turnUsageText(turn));
+  const provider = $derived(projection?.session?.provider ?? runtimeThreads.get(sessionId)?.provider);
+  const tokens = $derived(turnUsageText(turn, provider));
+  const account = $derived.by(() => {
+    const id = runtimeThreads.get(sessionId)?.meta?.account_id;
+    return id ? providerAccounts().find((a) => a.id === id)?.label ?? 'Named account' : null;
+  });
 
   // A turn this view saw running is announced once when it ends.
   let watching: string | null = null;
@@ -173,13 +180,48 @@
       {#each outcome.failed as f (f.id)}<li dir="auto">{workLabel(f)}</li>{/each}
     </ul>
   {/if}
-{:else if ranOn && turn?.status === 'completed'}
-  <p class="ts" data-testid="runtime-ran-on">Ran on {ranOn}{tokens ? ` · ${tokens}` : ''}</p>
-{:else if tokens && turn?.status === 'completed'}
-  <p class="ts" data-testid="runtime-ran-on">{tokens}</p>
+{:else if turn?.status === 'completed' && (ranOn || tokens)}
+  {#key turn.id}
+    <details class="turn-counts">
+      <summary><span data-testid="runtime-ran-on">{ranOn ? `Ran on ${ranOn}` : agentName}</span> · {tokens || 'Tokens not reported'}</summary>
+      <div class="turn-provider">{agentName}{#if account} · <bdi>{account}</bdi>{/if}</div>
+      {#if turn.turn_token_usage}
+        <dl>
+          {#each turnUsageBreakdown(turn.turn_token_usage, provider) as part (part.label)}
+            <dt>{part.label}</dt><dd>{part.value}</dd>
+          {/each}
+        </dl>
+      {/if}
+    </details>
+  {/key}
 {/if}
 
 <style>
+  .turn-counts {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+    margin-block-start: var(--sp-2);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+  .turn-counts summary {
+    inline-size: fit-content;
+    cursor: pointer;
+    line-height: 1.8;
+  }
+  .turn-counts summary:hover, .turn-provider { color: var(--text); }
+  .turn-counts dl {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+    gap: var(--sp-2) var(--sp-4);
+    max-inline-size: 300px;
+    margin: var(--sp-3) 0;
+  }
+  .turn-counts dd { text-align: end; margin: 0; color: var(--text); }
+  .turn-counts dt:nth-of-type(even) { padding-inline-start: var(--sp-4); }
+  @media (pointer: coarse) {
+    .turn-counts summary { line-height: 44px; }
+  }
   .ts {
     display: flex;
     align-items: center;
@@ -264,21 +306,9 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
-  /* Touch: the per-turn "Ran on … · N tokens" line stays for screen readers
-     only — the model is on the chip, the context meter and details hold the rest. */
-  @media (hover: none) {
-    p.ts[data-testid='runtime-ran-on'] {
-      position: absolute;
-      inline-size: 1px;
-      block-size: 1px;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
-  }
   @media (pointer: coarse) {
     .ts-btn {
-      min-block-size: calc(var(--hit-min) + 8px);
+      min-block-size: calc(44px + 8px);
       padding-inline: 14px;
     }
   }

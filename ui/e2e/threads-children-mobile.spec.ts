@@ -57,6 +57,7 @@ test('a child thread on a phone: its row in the parent, Open, and back', async (
 
   await back.tap();
   await expect(page.getByTestId('runtime-thread-rt_ph_lead')).toBeVisible();
+  await expect(lead.getByTestId('runtime-child-answer-rt_ph_kid')).toBeVisible();
 
   const strip = page.getByTestId('thread-pane-rt_ph_lead').getByRole('region', { name: 'Delegated work' });
   const external = strip.getByRole('button', { name: /Check the changelog.*External · Codex.*Done/ });

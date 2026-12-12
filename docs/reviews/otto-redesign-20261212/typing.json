@@ -1,0 +1,126 @@
+{
+  "at": "2026-12-12T13:31:19.276Z",
+  "open60": {
+    "firstContentMs": 16,
+    "interactiveMs": 48,
+    "longTasks": 0,
+    "longTaskMs": 0,
+    "domNodes": 1593,
+    "counts": {
+      "projectionMissingRead": 8,
+      "minimapTicks": 2,
+      "agentTasks": 2,
+      "subagentChildren": 2,
+      "agentTasksChanged": 1,
+      "timelineRows": 1,
+      "turnSubagents": 1,
+      "minimapMeasure": 1
+    }
+  },
+  "open300": {
+    "firstContentMs": 16,
+    "interactiveMs": 52,
+    "longTasks": 0,
+    "longTaskMs": 0,
+    "domNodes": 1597,
+    "counts": {
+      "projectionMissingRead": 7,
+      "minimapTicks": 2,
+      "agentTasks": 2,
+      "subagentChildren": 2,
+      "agentTasksChanged": 1,
+      "timelineRows": 1,
+      "turnSubagents": 1,
+      "minimapMeasure": 1
+    }
+  },
+  "typing300": {
+    "plain": {
+      "n": 43,
+      "p50": 1,
+      "p95": 1.2999999821186066,
+      "max": 2.4000000059604645
+    },
+    "slash": {
+      "n": 6,
+      "p50": 1.9000000059604645,
+      "p95": 2.9000000059604645,
+      "max": 2.9000000059604645
+    },
+    "mention": {
+      "n": 6,
+      "p50": 1.7000000178813934,
+      "p95": 35.5,
+      "max": 35.5
+    }
+  },
+  "sidebar500": {
+    "firstRenderMs": 986,
+    "sidebarNodes": 2241,
+    "eventReads": 13,
+    "searchKey": {
+      "n": 7,
+      "p50": 4.000000029802322,
+      "p95": 8.700000017881393,
+      "max": 8.700000017881393
+    },
+    "switchMs": {
+      "n": 10,
+      "p50": 41,
+      "p95": 44,
+      "max": 44
+    }
+  },
+  "phoneOpen60": {
+    "firstContentMs": 162,
+    "interactiveMs": 213,
+    "longTasks": 0,
+    "longTaskMs": 0,
+    "domNodes": 847,
+    "counts": {
+      "projectionMissingRead": 8,
+      "agentTasks": 2,
+      "subagentChildren": 2,
+      "agentTasksChanged": 1,
+      "minimapTicks": 2,
+      "timelineRows": 1,
+      "turnSubagents": 1
+    }
+  },
+  "phoneOpen300": {
+    "firstContentMs": 116,
+    "interactiveMs": 137,
+    "longTasks": 0,
+    "longTaskMs": 0,
+    "domNodes": 847,
+    "counts": {
+      "projectionMissingRead": 7,
+      "minimapTicks": 2,
+      "agentTasks": 2,
+      "subagentChildren": 2,
+      "agentTasksChanged": 1,
+      "timelineRows": 1,
+      "turnSubagents": 1
+    }
+  },
+  "phoneTyping300": {
+    "plain": {
+      "n": 43,
+      "p50": 3.699999988079071,
+      "p95": 4.4000000059604645,
+      "max": 8.300000011920929
+    },
+    "slash": {
+      "n": 5,
+      "p50": 5.799999982118607,
+      "p95": 17.400000005960464,
+      "max": 17.400000005960464
+    },
+    "mention": {
+      "n": 5,
+      "p50": 8.900000005960464,
+      "p95": 29.999999970197678,
+      "max": 29.999999970197678
+    }
+  }
+}

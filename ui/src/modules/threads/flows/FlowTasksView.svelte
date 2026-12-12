@@ -7,7 +7,8 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
-  import { BET, TASK_STATUS, betLedger, betOutcome, compactNumber, taskMeta, taskCheckState, taskProgress, timesLabel } from './flowModel';
+  import { taskProgress } from './flowCapacity';
+  import { BET, TASK_STATUS, betLedger, betOutcome, compactNumber, taskMeta, taskCheckState, timesLabel } from './flowModel';
   import { harnessLabel, modelLabel } from './flowProviders';
   import { plural } from '../../../lib/plural';
 
