@@ -57,3 +57,15 @@ test('the history is read-only and Continue opens a filled Goal form', async ({ 
   await expect(page.getByText('Earlier person verifications are not carried over')).toBeVisible();
   expect(writes).toEqual([]);
 });
+
+test('a failed legacy history read still offers Workflows and Retry', async ({ page }) => {
+  const { ctx, base } = await apiCtx();
+  const ws = await seedWorkspace(ctx, base);
+  await ctx.dispose();
+  await page.addInitScript(id => localStorage.setItem('otto_workspace', id), ws);
+  await page.route('**/api/v1/workspaces/*/goal-loops', route => route.fulfill({ status: 503, json: { message: 'Unavailable' } }));
+  await page.goto('/#/loops');
+  await expect(page.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Go to Workflows' }).click();
+  await expect(page).toHaveURL(/#\/workflows/);
+});

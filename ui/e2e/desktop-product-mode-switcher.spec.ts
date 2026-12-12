@@ -69,3 +69,37 @@ const strip = ({ defaultBrowserType: _, ...d }: (typeof devices)[string]) => d;
 steadyAcross('desktop', { viewport: { width: 1280, height: 800 } });
 steadyAcross('tablet', strip(devices['iPad Pro 11']));
 steadyAcross('phone', strip(devices['iPhone 14 Pro Max']));
+
+test('Learnings keeps a draft and reveals the saved kind under a filter', async ({ page }) => {
+  await page.goto('/#/product/learnings');
+  const filters = page.getByRole('group', { name: 'Show learnings' });
+  const avoid = filters.getByRole('button', { name: 'Cases to avoid' });
+  const follow = filters.getByRole('button', { name: 'Patterns to follow' });
+  const open = page.getByRole('button', { name: 'Add learning', exact: true });
+  const form = page.locator('.learnings-view .form-card');
+  const kind = form.getByLabel('Kind');
+  const name = `Keep drafts ${wsId}`;
+  const edit = page.getByRole('button', { name: `Edit ${name}`, exact: true });
+
+  await avoid.click();
+  await open.click();
+  await expect(kind).toHaveValue('avoid');
+  await form.getByLabel('Title').fill(name);
+  if (shots) await page.screenshot({ path: `${shots}/learning-avoid.png` });
+  await kind.selectOption('pattern');
+  await open.click();
+  await open.click();
+  await expect(kind).toHaveValue('pattern');
+  await expect(form.getByLabel('Title')).toHaveValue(name);
+  await form.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(follow).toHaveAttribute('aria-pressed', 'true');
+  await expect(edit).toBeVisible();
+
+  await edit.click();
+  await page.locator('.edit-form').getByLabel('Kind').selectOption('avoid');
+  await page.locator('.edit-form').getByRole('button', { name: 'Save' }).click();
+  await expect(avoid).toHaveAttribute('aria-pressed', 'true');
+  await expect(edit).toBeFocused();
+  await open.click();
+  await expect(kind).toHaveValue('avoid');
+});

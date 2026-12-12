@@ -137,7 +137,7 @@
   <div class="col-left">
     <div class="draft-section">
       <div class="draft-hint">
-        Refine this draft with the Analysis / Questions / Rewrite tabs, then publish when ready.
+        Open Discover for analysis and questions. Use Rewrite under Story to revise the draft before publishing.
       </div>
 
       <div class="field">

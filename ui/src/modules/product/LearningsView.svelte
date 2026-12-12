@@ -31,10 +31,8 @@
     { value: 'avoid', label: 'Cases to avoid' },
   ];
 
-  // ── Local state ───────────────────────────────────────────────────────────────
   let loaded = $state(false);
 
-  // Add-form
   let addOpen = $state(false);
   let addKind = $state<'pattern' | 'avoid'>('pattern');
   let addTitle = $state('');
@@ -43,7 +41,6 @@
   let addRefs = $state('');
   let adding = $state(false);
 
-  // Edit state: id → draft fields
   let editingId = $state<string | null>(null);
   let editKind = $state<'pattern' | 'avoid'>('pattern');
   let editTitle = $state('');
@@ -52,11 +49,9 @@
   let editRefs = $state('');
   let editSaving = $state(false);
 
-  // Per-card busy flags
   let acceptingId = $state<string | null>(null);
   let deletingId = $state<string | null>(null);
   let togglingId = $state<string | null>(null);
-
 
   // Load all learnings on mount / when workspace changes.
   let loadSeq = 0;
@@ -85,15 +80,21 @@
     }
   }
 
-  // ── Derived ───────────────────────────────────────────────────────────────────
-
   const patterns = $derived(product.learnings.filter((l) => l.kind === 'pattern'));
   const avoids = $derived(product.learnings.filter((l) => l.kind === 'avoid'));
 
   const showPatterns = $derived(filter === 'all' || filter === 'pattern');
   const showAvoids = $derived(filter === 'all' || filter === 'avoid');
 
-  // ── CRUD actions ──────────────────────────────────────────────────────────────
+  function toggleAdd(): void {
+    // A fresh form follows the filter. Reopening a draft keeps its chosen kind.
+    if (!addOpen && !addTitle && !addBody && !addTags && !addRefs) addKind = filter === 'avoid' ? 'avoid' : 'pattern';
+    addOpen = !addOpen;
+  }
+
+  function revealSaved(saved: ProductLearning, previous: LearningFilter): void {
+    if (filter === previous && filter !== 'all' && (saved.kind === 'pattern' || saved.kind === 'avoid')) filter = saved.kind;
+  }
 
   async function addLearning(): Promise<void> {
     if (!addTitle.trim() || adding) return;
@@ -109,14 +110,14 @@
         tags: addTags.trim() || null,
         refs: refsArr,
       };
-      await product.addLearning(req);
+      const previous = filter;
+      revealSaved(await product.addLearning(req), previous);
       toasts.success('Learning added');
       addOpen = false;
       addTitle = '';
       addBody = '';
       addTags = '';
       addRefs = '';
-      addKind = 'pattern';
     } catch (e) {
       toastError('Couldn’t add learning', e);
     } finally {
@@ -130,7 +131,6 @@
     editTitle = l.title;
     editBody = l.body;
     editTags = l.tags ?? '';
-    // Pretty-print refs for editing
     try {
       const parsed = JSON.parse(l.refs_json || '[]');
       editRefs = JSON.stringify(parsed, null, 2);
@@ -139,8 +139,7 @@
     }
   }
 
-  // Inline-edit focus contract (lib/inlineEdit.ts): the form takes focus on
-  // open; Cancel and a successful save hand it back to the row's Edit button.
+  // Cancel and successful saves return keyboard focus to the row's Edit button.
   function cancelEdit(): void {
     const id = editingId;
     editingId = null;
@@ -162,7 +161,8 @@
         tags: editTags.trim() || null,
         refs: refsVal,
       };
-      await product.updateLearning(id, req);
+      const previous = filter;
+      revealSaved(await product.updateLearning(id, req), previous);
       toasts.success('Learning updated');
       editingId = null;
       void refocusEditTrigger(`learning-${id}`);
@@ -233,7 +233,7 @@
       <span class="spacer"></span>
       <button
         class="btn small"
-        onclick={() => (addOpen = !addOpen)}
+        onclick={toggleAdd}
         title="Add a new learning"
       >
         <Icon name="plus" size={13} />

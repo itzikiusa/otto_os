@@ -56,3 +56,21 @@ test('a cron schedule reads in words; Fires next folds the repeated list', async
   await radar.getByRole('button', { name: /Next \d+ upcoming/ }).click();
   await expect(radar.locator('.radar-list')).toBeVisible();
 });
+
+test('correcting a room invitation clears the old error and still requires confirmation', async ({ page }) => {
+  await page.route('**/api/v1/rooms', r => r.fulfill({ json: [] }));
+  await openPage(page, 'rooms');
+  await page.getByRole('button', { name: 'Join room…' }).click();
+  const input = page.getByLabel('Invitation link');
+  await input.fill('https://team.example/#/room/review');
+  const next = page.getByRole('button', { name: 'Continue', exact: true });
+  await next.click();
+  const error = page.getByRole('dialog').getByText(/Paste the complete room invitation/);
+  await expect(error).toBeVisible();
+  await input.fill('https://team.example/#/room/review/preview-example-code');
+  await expect(error).toBeHidden();
+  await next.click();
+  await expect(page.getByText('Connect to https://team.example?', { exact: false })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(input).toBeVisible();
+});
