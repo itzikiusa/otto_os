@@ -141,7 +141,7 @@ These are follow-up review entries, including coverage gaps and test fixes. Some
 135. **Work** · A routines outage repeated the warning and pushed New task below the fold. The 320 px case verifies one notice and an unobstructed action.
 136. **Work** · The offline workflow queue ignored search, workflow and status filters. Failed now excludes completed rows.
 
-## Final review · 50 entries
+## Final review · 51 entries
 
 1. **Connections** · A browser could silently add the lazy session strip’s height to a restored offset. The regression observed scrollTop 199 instead of 96. Disabling scroll anchoring only on the Connections page body retained 96 with the newly mounted strip.
 2. **Connections** · Reserving all of the healthy state for screen readers made the phone badge zero-width. A small check with an accessible Connected label now retains visible health and the query scope. The 320 and 390 tests require a visible badge.
@@ -193,3 +193,4 @@ These are follow-up review entries, including coverage gaps and test fixes. Some
 48. **Providers** · The custom provider changes took the registry builder over the function size limit. Session flag detection is now a separate helper. The original size check passed.
 49. **Documentation** · The full workspace documentation build found stale symbol references and misread loop notation and IPv6 literals as links. Corrected documentation comments in 13 source files.
 50. **Team Performance** · Two estimate tests stopped finding June tickets once their six-month eligibility expired. The server fixture now starts at June 1, 2026. Real rolling windows and the estimate assertions are unchanged.
+51. **Pi** · A held session without reported cost could write null where the previous release expects a number. The numeric field now survives rollback and a separate flag preserves an explicit zero. The new test reproduced the old reader error before the fix.

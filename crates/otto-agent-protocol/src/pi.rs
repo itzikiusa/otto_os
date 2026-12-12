@@ -164,7 +164,11 @@ struct Spent {
     missing_input: bool,
     #[serde(default)]
     missing_output: bool,
-    cost: Option<f64>,
+    // The 0.7.18 holder reader requires a number. Track an explicit zero
+    // separately so older readers can still adopt the process on rollback.
+    cost: f64,
+    #[serde(default)]
+    cost_reported: bool,
 }
 
 /// Serialized whole for a daemon restart ([`StructuredDriver::snapshot_state`]):
@@ -448,7 +452,11 @@ impl PiDriver {
             .and_then(Value::as_f64)
             .filter(|c| c.is_finite() && *c >= 0.0)
         {
-            self.spent.cost = Some(self.spent.cost.unwrap_or(0.0) + c);
+            let total = self.spent.cost + c;
+            if total.is_finite() {
+                self.spent.cost = total;
+                self.spent.cost_reported = true;
+            }
         }
         let sp = self.spent;
         step.push(DriverEvent::Usage(TurnTokenUsage {
@@ -461,7 +469,7 @@ impl PiDriver {
             cached_input_tokens: sp.cached,
             cache_write_tokens: sp.written,
             reasoning_tokens: None,
-            cost_usd: sp.cost,
+            cost_usd: (sp.cost_reported || sp.cost > 0.0).then_some(sp.cost),
         }));
         step.push(DriverEvent::ContextUsage(ThreadTokenUsage {
             used_tokens: input.saturating_add(n("output")),
