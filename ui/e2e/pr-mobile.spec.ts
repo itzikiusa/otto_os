@@ -212,5 +212,8 @@ test('Files keeps adjacent basenames readable and tools reachable on touch', asy
   const menu = page.locator('.ctx-menu');
   await expectFullyInViewport(page, menu, 'file actions');
   await expect(menu.getByRole('menuitem', { name: 'Copy path', exact: true })).toBeVisible();
-  await expect(menu.getByRole('menuitem', { name: 'Open in IDE', exact: true })).toBeVisible();
+  const open = menu.getByRole('menuitem', { name: 'Open in IDE', exact: true });
+  await expect(open).toBeVisible();
+  await open.tap();
+  await expect(page).toHaveURL(/#\/ide.*vip-program\.routes\.ts/);
 });

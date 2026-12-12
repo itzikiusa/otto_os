@@ -47,6 +47,7 @@
   import { api, isAbortError } from '../../lib/api/client';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { router } from '../../lib/router.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { focusFirstField } from '../../lib/inlineEdit';
@@ -78,7 +79,6 @@
   import { registerFindProvider } from '../../lib/findProviders';
   import { DeferredHighlighter } from '../../lib/diff/diff-highlight.svelte';
   import { SvelteSet } from 'svelte/reactivity';
-
   interface Props {
     diff: DiffResp;
     prMode?: boolean;

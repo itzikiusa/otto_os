@@ -156,3 +156,4 @@ The first inspection used 63 entry routes and Settings sections at seven sizes. 
 - [x] On small phones, New thread and Attach were too small, a long command could push Copy offscreen and a synthesized mouse movement interrupted long presses. Expand targets, wrap commands, preserve the working directory and track the initiating pointer. Let long titles use two lines.
 - [x] Announce All workspaces alongside the selected workspace. Name the unavailable language server in the IDE. Keep the Git comment composer in view when a tap interrupts scrolling.
 - [x] The combined production rerun passed 21 desktop cases and 54 phone and tablet cases, including first menus, effort levels, API drafts, filter labels and pod names.
+- [x] Git’s phone file menu lacked the navigation import. Tap Open in IDE and verify the selected filename in the destination on four phone and tablet profiles.
