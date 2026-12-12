@@ -281,12 +281,16 @@
     };
   });
 
-  function focusAgentComposer(tries = 15): void {
+  function focusAgentComposer(tries = 15, opener = document.activeElement): void {
     IdeAgentPanelLazy.prefetch();
     requestAnimationFrame(() => {
+      // A user may already have moved to the divider or another control
+      // while the agent view was mounting. Do not undo that focus change.
+      const active = document.activeElement;
+      if (!ideAgent.panelOpen || (active && active !== opener && active !== document.body)) return;
       const el = document.querySelector<HTMLElement>('[data-testid="ide-agent-composer"]');
-      if (el) el.focus();
-      else if (tries > 0 && ideAgent.panelOpen) focusAgentComposer(tries - 1);
+      if (el) el.focus({ preventScroll: true });
+      else if (tries > 0) focusAgentComposer(tries - 1, opener);
     });
   }
 

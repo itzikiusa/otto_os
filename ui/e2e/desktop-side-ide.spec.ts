@@ -156,8 +156,21 @@ test('IDE agent uses the available editor row and a clamped divider responds to 
   await splitter.press('ArrowRight');
   await expect.poll(width).toBe(visible - 10);
   await page.getByTestId('ide-agent-close').click();
-  await page.getByTestId('ide-toggle-agent').click();
+  // Move focus as soon as the divider mounts, before the queued composer
+  // autofocus frame. Enter must still go to the divider, even on a busy frame.
+  await page.getByTestId('ide-toggle-agent').evaluate(button => {
+    const observer = new MutationObserver(() => {
+      const grip = document.querySelector<HTMLElement>('[role="separator"][aria-label="Resize AI coding agent"]');
+      if (!grip) return;
+      observer.disconnect();
+      grip.focus();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    button.click();
+  });
   await expect.poll(width).toBe(visible - 10);
+  await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  await expect(splitter).toBeFocused({ timeout: 1000 });
   await splitter.press('Enter');
   await expect.poll(width).toBe(Math.min(start, visible));
   await page.setViewportSize({ width: 1920, height: 980 });

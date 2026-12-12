@@ -44,6 +44,7 @@ Proposed acceptance targets include a 100 ms p95 for local feedback, a 250 ms p9
 - [x] Apply Commented only to both PR panes, count S3 data rows correctly, keep the chosen Learning type after save, clear outdated room validation and offer a route out of a failed goal archive.
 - [ ] Run all partial and blocked journeys with their prerequisites. For each item in the scorecard repeat setup, use, reversal, retry and return. Check slow providers separately from outright failures.
 - [ ] Keep the Git Pull requests label readable and reduce toolbar crowding. Distinguish similar connection names. Compare one, two and many open connections with long names.
+- [x] Preserve keyboard focus if someone moves to the IDE divider before the composer mounts. Reopen the panel, focus the divider in the first frame and reset its width with Enter.
 - [x] Resolve a second resize bug in Widen mode. A 994 px thread panel reported 520 px to the divider. Keyboard resizing now starts at 994 px, changes by 10 px and preserves the result through Widen and Restore.
 - [ ] Check every resizing boundary with mouse, touch, keyboard, RTL and zoom. Preserve useful editor space and restore preferred widths after a narrow layout. Include multiple simultaneous panels and a maximized view.
 - [ ] Review all dropdowns with enough entries to overflow. Verify top and bottom choices, keyboard focus and outside dismissal above browser bars and the software keyboard. Check every visible action for occlusion, clipped labels and overlap.
