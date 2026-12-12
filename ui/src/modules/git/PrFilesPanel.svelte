@@ -39,9 +39,25 @@
     try { localStorage.setItem(HIDE_KEY, hideViewed ? '1' : '0'); } catch { /* not persisted */ }
   }
   let filter = $state('');
-  let commentedOnly = $state(false);
+  const commentedOnly = $derived(prFilesBridge.commentedKey === key);
+  $effect(() => {
+    const owner = key;
+    if (collapsed) return;
+    return () => {
+      if (prFilesBridge.commentedKey === owner) prFilesBridge.commentedKey = null;
+    };
+  });
+  function toggleCommented(): void {
+    const source = feed;
+    if (!source) return;
+    const path = commentedOnly ? source.current : order.find((p) =>
+      (!shown || shown.has(p)) && source.commentCounts.has(p));
+    prFilesBridge.commentedKey = commentedOnly ? null : key;
+    if (path) open(path);
+  }
 
   const files = $derived(feed?.files ?? []);
+  const showFilter = $derived((feed?.unfilteredCount ?? files.length) > 8 || !!filter);
   const repoPath = $derived(
     git.allRepos.find((r) => r.id === repoId)?.path ?? git.repos.find((r) => r.id === repoId)?.path ?? null,
   );
@@ -50,14 +66,13 @@
   );
   const viewedCount = $derived(feed ? files.reduce((n, f) => n + (feed.viewed.has(f.path) ? 1 : 0), 0) : 0);
   const tree = $derived(buildNavTree(files));
-  /** Files left by the filter, "Commented only", and "Hide viewed" (null = every file). The
+  /** Files left by the name filter and "Hide viewed" (null = every file). The
    *  current file stays while it is open, even once ticked. */
   const shown = $derived.by(() => {
     const q = filter.trim().toLowerCase();
-    if (!feed || (!q && !hideViewed && !commentedOnly)) return null;
+    if (!feed || (!q && !hideViewed)) return null;
     return new Set(files.filter((f) =>
       (!hideViewed || !feed.viewed.has(f.path) || f.path === feed.current)
-      && (!commentedOnly || (feed.commentCounts.get(f.path) ?? 0) > 0)
       && (!q || f.path.toLowerCase().includes(q))).map((f) => f.path));
   });
 
@@ -174,17 +189,17 @@
       {#if feed.error}
         <LoadState variant="compact" what="the files" error={feed.error} empty={false} onretry={feed.onretry} />
       {/if}
-      {#if files.length > 8 || commentedCount > 0}
+      {#if showFilter || commentedCount > 0 || commentedOnly}
         <div class="pfp-filter">
-          {#if files.length > 8}
+          {#if showFilter}
             <div class="side-search"><Icon name="search" size={14} /><input class="pfp-filter-input" type="search" dir="ltr" placeholder="Filter files" aria-label="Filter files" bind:value={filter} /></div>
           {/if}
-          {#if commentedCount > 0}
+          {#if commentedCount > 0 || commentedOnly}
             <button
               type="button"
               class="chip pfp-commented"
               aria-pressed={commentedOnly}
-              onclick={() => (commentedOnly = !commentedOnly)}
+              onclick={toggleCommented}
               title={commentedOnly ? 'Show all files' : 'Show only files with inline comments'}
             >
               <Icon name="comment" size={12} /> Commented only <span class="num">({commentedCount})</span>
@@ -193,7 +208,7 @@
         </div>
       {/if}
       <div class="pfp-list">
-        {#if shown?.size === 0}
+        {#if shown?.size === 0 || (commentedOnly && !files.length)}
           <p class="pfp-note">{filter ? 'No file matches.' : commentedOnly ? 'No commented files match.' : 'Every file is viewed.'}</p>
         {:else}
           <DiffFileTree {tree} matchSet={shown} viewed={feed.viewed} commentCounts={feed.commentCounts} current={feed.current}

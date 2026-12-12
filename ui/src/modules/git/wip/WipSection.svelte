@@ -121,6 +121,7 @@
   {@const key = `f:${path}`}
   {@const sel = selected(path)}
   {@const stat = counts?.get(path)}
+  {@const ext = file.name.lastIndexOf('.')}
   <div use:rowMenu {@attach contextMenu((e) => onfilemenu(e, file.change))}
     class="wp-file"
     class:selected={sel}
@@ -147,7 +148,7 @@
       aria-controls={sel ? diffId : undefined}
     >
       {@render kindBadge(file.change.kind)}
-      <span class="wp-fname" dir="ltr">{file.name}</span>
+      <span class="wp-fname" dir="ltr">{#if ext > 0}{file.name.slice(0, ext)}<wbr />{file.name.slice(ext)}{:else}{file.name}{/if}</span>
       {#if !tree && file.dir}<span class="wp-dir" dir="ltr">{file.dir}</span>{:else}<span class="wp-fill"></span>{/if}
       {#if waiting && busy?.has(path)}<span class="wp-wait" title="Waiting for another git operation in this repository to finish">Waiting…</span>{/if}
       {#if partial.has(path)}
@@ -532,6 +533,17 @@
   @media (pointer: coarse) {
     .wp-section {
       --wp-row-h: 44px;
+    }
+    /* A long common prefix can make adjacent files indistinguishable.
+       Use both lines of the existing touch row before truncating. */
+    .wp-fname {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      line-clamp: 2;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.35;
     }
     .wp-sec-btn {
       inline-size: 44px;

@@ -433,3 +433,35 @@ test('the list row and the status line read the same checks; a green, approved P
   await primary.click();
   await expect(page.getByRole('dialog', { name: 'Merge pull request' })).toBeVisible();
 });
+
+test('Commented only opens the first matching file and filters both the tree and the PR diff', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 840 });
+  await page.goto('/#/git/rep_otto/pr/51');
+  await page.getByRole('tab', { name: 'Files', exact: true }).click();
+  const panel = page.getByRole('region', { name: 'Files in pull request #51' });
+  const toggle = panel.getByRole('button', { name: /Commented only/ });
+  const heads = page.locator('.prd-code .dfile-head');
+  const file = heads.filter({ hasText: 'players-vip.effects.ts' });
+  await expect(heads).toHaveCount(23);
+  await expect(toggle).toBeVisible();
+  const initial = await toggle.boundingBox();
+  await toggle.click();
+  await expect(panel.locator('.nav-file')).toHaveCount(1);
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  expect((await toggle.boundingBox())?.y).toBe(initial?.y);
+  await expect(page.locator('.pt-stats')).toContainText('1 file');
+  await expect(page.locator('.pt-stats')).toContainText('+41');
+  await expect(heads).toHaveCount(1);
+  await expect(file).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('.prd-code').getByText(/this effect swallows the error/)).toBeInViewport();
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/commented-only.png`, animations: 'disabled' });
+  await toggle.click();
+  await expect(heads).toHaveCount(23);
+  await expect(file).toBeInViewport();
+  await toggle.click();
+  await expect(heads).toHaveCount(1);
+  await page.getByRole('tab', { name: 'Conversation', exact: true }).click();
+  await page.getByRole('tab', { name: 'Files', exact: true }).click();
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+  await expect(heads).toHaveCount(23);
+});

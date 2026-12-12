@@ -27,7 +27,7 @@
   import { tick, untrack, type Snippet } from 'svelte';
   import { isTestPath } from './testFiles';
   import { loadViewed, saveViewed, staleViewed } from './diff-viewed-store';
-  import { prFeedKey, publishPrFiles } from './prFilesBridge.svelte';
+  import { prFeedKey, prFilesBridge, publishPrFiles } from './prFilesBridge.svelte';
   import { PrefetchScheduler, SEARCH_CAP, neighbours, searchPlan } from './diff-prefetch';
   import { lineWords, markWords, type WordRange } from '../../lib/diff/diff-words';
   import {
@@ -161,9 +161,10 @@
   let ignoreWs = $state(untrack(() => (prMode ? prIgnoreWhitespace() : localWs.get())));
   function toggleWs(): void { ignoreWs = !ignoreWs; (prMode ? setPrIgnoreWhitespace : localWs.set)(ignoreWs); }
   const wsNoStage = $derived(!prMode && canIgnoreWs && ignoreWs); // a -w patch can't be staged by hunk index
-  /** The files this view shows: everything, minus test files when hidden (PR mode). */
-  const visibleFiles = $derived(prMode && hideTests ? diff.files.filter((f) => !isTestPath(f.path)) : diff.files);
-  const hiddenTests = $derived(diff.files.length - visibleFiles.length);
+  const candidates = $derived(prMode && hideTests ? diff.files.filter((f) => !isTestPath(f.path)) : diff.files);
+  const hiddenTests = $derived(diff.files.length - candidates.length);
+  const commentedOnly = $derived(prMode && viewedStorageKey && prFilesBridge.commentedKey === prFeedKey(viewedStorageKey));
+  const visibleFiles = $derived(commentedOnly ? candidates.filter((f) => commentCounts.has(f.path)) : candidates);
   let mode = $state<'unified' | 'split'>(readPref(PREF_SPLIT, false) ? 'split' : 'unified');
   $effect(() => writePref(PREF_SPLIT, mode === 'split')); // remembered per device, like wrap and whitespace
   let hlReady = $state(false), hlGen = $state(0);
@@ -293,7 +294,7 @@
 
   // ── Stats + collapse defaults (derived — never an after-render effect) ────
   const totals = $derived.by(() => {
-    if (hiddenTests === 0 && diff.total_added != null && diff.total_deleted != null) {
+    if (!commentedOnly && hiddenTests === 0 && diff.total_added != null && diff.total_deleted != null) {
       return { add: diff.total_added, del: diff.total_deleted };
     }
     let add = 0;
@@ -367,7 +368,6 @@
 
   // ── PR comments: indexed by path once per comment list ────────────────────
   const commentIdx = $derived(prMode ? indexComments(comments) : new Map());
-  // Per-file comment counts in one pass (nav + file headers).
   const commentCounts = $derived.by(() => {
     const m = new Map<string, number>();
     if (!prMode) return m;
@@ -1009,10 +1009,8 @@
     if (prMode && viewedStorageKey) saveViewed(viewedStorageKey, diff.files, next, diff.whitespace_ignored === true ? undefined : vs.loaded);
   }
 
-  /** The file at the top of the view (null = none). */
   const currentPath = $derived(layout.rowAtIdx(layout.rowAt(view.top + 1))?.file.path ?? null);
-  // The PR workspace's Files panel and the phone's file stepper mirror these files, marks and jumps (prFilesBridge).
-  publishPrFiles(() => (prMode && viewedStorageKey ? { key: prFeedKey(viewedStorageKey), files: visibleFiles, viewed, commentCounts, current: currentPath, jump: scrollToFile, toggleViewed, setAllViewed } : null));
+  publishPrFiles(() => (prMode && viewedStorageKey ? { key: prFeedKey(viewedStorageKey), files: visibleFiles, unfilteredCount: candidates.length, viewed, commentCounts, current: currentPath, jump: scrollToFile, toggleViewed, setAllViewed } : null));
 
   // ── Neighbour prefetch + search loading (diff-prefetch.ts), PR mode ──────
   // Warms the files around the one being read; a search loads the files it
@@ -1365,7 +1363,7 @@
       </span>
       <span class="grow"></span>
       <div class="toolbar-search-wrap">
-          <input dir="auto" class="toolbar-search input" class:has-match-count={!!search} type="text" placeholder="Search files & diff…" bind:value={rawSearch} aria-label="Search files and diff content"
+          <input dir="auto" class="toolbar-search input" class:has-match-count={!!search} type="text" placeholder={diff.files.length === 1 ? 'Find in diff' : 'Search files & diff…'} bind:value={rawSearch} aria-label="Search files and diff content"
             onkeydown={(e) => { if (e.key === 'Escape' && rawSearch) { e.preventDefault(); rawSearch = ''; search = ''; } }} />
           {#if search}<span class="toolbar-match-count">{matchCount} match{matchCount === 1 ? '' : 'es'}</span>{/if}
           {#if rawSearch}<button type="button" class="toolbar-search-clear" aria-label="Clear search" title="Clear search" onclick={() => { rawSearch = ''; search = ''; }}><Icon name="x" size={12} /></button>{/if}
@@ -1400,6 +1398,8 @@
           <button type="button" class="btn small ghost" onclick={() => { rawSearch = ''; search = ''; hiddenJumpPath = null; }}>
             Clear search
           </button>
+        {:else if commentedOnly}
+          No files with comments match these filters.
         {:else if hiddenTests > 0}
           Only test files changed — they’re hidden.
         {:else}

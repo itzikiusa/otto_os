@@ -2,6 +2,9 @@
   // The WIP panel's per-file diff (WipPanel): beside the file list when the
   // pane is wide, under it when narrow (WipPanel's container query).
   import type { ComponentProps } from 'svelte';
+  import { on } from 'svelte/events';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
+  import { backCloses } from '../../../lib/backCloses';
   import type { DiffResp } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
   import Skeleton from '../../../lib/components/Skeleton.svelte';
@@ -33,11 +36,44 @@
   let { path, id, both, stagedView = $bindable(), diff, loading, error, refreshError = null, repoId, loadFile, wip, onretry, onclose, onpickhunks }: Props = $props();
   const parts = $derived(splitPath(path));
   $effect(() => localWs.on(onretry)); // "Hide whitespace changes" re-reads the diff
+
+  // Phone reading uses this same pane. Back returns to the initiating file
+  // without dismissing Changes or clearing the draft under it.
+  let reader: HTMLElement;
+  function closeDiff(): void {
+    const panel = reader.closest('.wip-panel');
+    const original = panel?.querySelector<HTMLElement>('.wp-name[aria-expanded="true"]');
+    const key = original?.dataset.wpNav;
+    onclose();
+    // Wait for the hidden list to be laid out. A live status refresh may
+    // have replaced the initiating row before the next paint.
+    if (panel && key) requestAnimationFrame(() => {
+      if (!panel.isConnected || panel.querySelector('.wp-diff')) return;
+      const row = original?.isConnected ? original : panel.querySelector<HTMLElement>(`[data-wp-nav="${CSS.escape(key)}"]`);
+      row?.focus();
+    });
+  }
+  $effect(() => {
+    if (!viewport.navDrawer) return;
+    reader.focus({ preventScroll: true });
+    function key(e: KeyboardEvent): void {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+      e.preventDefault();
+      closeDiff();
+    }
+    // Run after nested controls have had a chance to consume Escape.
+    const unlisten = on(reader, 'keydown', key);
+    const release = backCloses(closeDiff);
+    return () => {
+      unlisten();
+      release();
+    };
+  });
 </script>
 
-<div class="wp-diff" {id}>
+<div class="wp-diff" {id} bind:this={reader} role="region" aria-label="Changes in {path}" tabindex="-1">
   {#snippet toolbarLead()}
-    <div class="wp-diff-head">
+    <div class="wp-diff-head" class:reading={viewport.navDrawer}>
       {#if both}
         <div class="segmented wp-target" role="group" aria-label="Diff side">
           <button class:active={!stagedView} aria-pressed={!stagedView} onclick={() => (stagedView = false)}>Unstaged</button>
@@ -47,7 +83,11 @@
       {#if onpickhunks}
         <button type="button" class="btn small ghost" title="Choose individual hunks to commit instead of including every file" onclick={onpickhunks}>Pick hunks</button>
       {/if}
-      <button class="icon-btn wp-close" onclick={onclose} title="Close diff" aria-label="Close diff"><Icon name="x" size={14} /></button>
+      {#if viewport.navDrawer}
+        <button type="button" class="btn ghost small wp-close" onclick={closeDiff} aria-label="Close diff and return to files"><Icon name="chevronLeft" size={14} />Files</button>
+      {:else}
+        <button class="icon-btn wp-close" onclick={closeDiff} title="Close diff" aria-label="Close diff"><Icon name="x" size={14} /></button>
+      {/if}
     </div>
   {/snippet}
   {#if !diff?.files.length}
@@ -127,6 +167,8 @@
   .wp-diff-empty { padding: 8px 14px; font-size: var(--fs-s); color: var(--text-dim); }
   .wp-target > button { height: 20px; padding: 0 6px; font-size: var(--fs-xs); }
   .wp-close { flex-shrink: 0; }
+  .wp-diff-head.reading { display: contents; }
+  .reading .wp-close { order: -1; }
   /* Loaded files already have a filename and counts. Keep the controls in
      their toolbar so the code starts one row higher. */
   .wp-diff :global(.diff-toolbar) {
