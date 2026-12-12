@@ -567,6 +567,9 @@
   function moreMenu(e: MouseEvent): void {
     if (!pr) return;
     const open = pr.state === 'open';
+    const links: MenuItem[] = [{ label: `Open on ${providerName}`, icon: 'external', action: () => openExternal(pr?.url) }];
+    if (previewUrls.length) links.push({ label: 'Preview in Browser', icon: 'globe', action: () => openPreview(e) });
+    if (phoneFiles && status?.next === 'fix-checks') links.unshift({ label: NEXT_LABEL['fix-checks'], icon: 'external', disabled: busy !== '', action: runNext });
     const items: MenuItem[] = [
       { label: 'Refresh', icon: 'refresh', action: refreshAll },
       { separator: true },
@@ -585,12 +588,8 @@
         { label: 'Link', icon: 'link', action: () => void copyWithToast(pr?.url ?? '', 'Link') },
         { label: 'PR number', icon: 'copy', action: () => void copyWithToast(`#${pr?.number}`, 'PR number') },
       ] },
-      ...(previewUrls.length > 0 ? [{ label: 'Preview in Browser', icon: 'globe', action: () => openPreview(e) } as MenuItem] : []),
-      { label: `Open on ${providerName}`, icon: 'external', action: () => openExternal(pr?.url) },
+      links.length === 1 ? links[0] : { label: 'Open', icon: 'external', children: links },
     ];
-    if (phoneFiles && status?.next === 'fix-checks') {
-      items.unshift({ label: NEXT_LABEL['fix-checks'], icon: 'external', disabled: busy !== '', action: runNext });
-    }
     if (open) {
       items.push({ separator: true }, { label: closeCopy.menu, icon: 'x', danger: true, action: () => void action('decline') });
     }

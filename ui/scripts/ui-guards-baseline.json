@@ -171,7 +171,7 @@
     "src/modules/git/FocusView.svelte": 821,
     "src/modules/git/GraphView.svelte": 931,
     "src/modules/git/LocalReviewPanel.svelte": 983,
-    "src/modules/git/PrDetail.svelte": 902,
+    "src/modules/git/PrDetail.svelte": 901,
     "src/modules/git/ReviewPanel.svelte": 1575,
     "src/modules/git/WipPanel.svelte": 1065,
     "src/modules/ide/store/ideBufferPerf.ts": 829,

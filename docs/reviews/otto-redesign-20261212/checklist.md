@@ -157,3 +157,4 @@ The first inspection used 63 entry routes and Settings sections at seven sizes. 
 - [x] Announce All workspaces alongside the selected workspace. Name the unavailable language server in the IDE. Keep the Git comment composer in view when a tap interrupts scrolling.
 - [x] The combined production rerun passed 21 desktop cases and 54 phone and tablet cases, including first menus, effort levels, API drafts, filter labels and pod names.
 - [x] Git’s phone file menu lacked the navigation import. Tap Open in IDE and verify the selected filename in the destination on four phone and tablet profiles.
+- [x] The PR menu test lacked the phone state. Keep up to nine actions even with a failed check and preview links by grouping multiple external destinations under Open. Test both variants.
