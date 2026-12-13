@@ -3,6 +3,7 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { ResponseDiffHistory } from './responseDiff';
   const LazyResponseDiffView = lazyComponent(() => import('./ResponseDiffView.svelte'));
+  const StreamConsole = lazyComponent(() => import('./StreamConsole.svelte'));
   const diffHistory = new ResponseDiffHistory();
   const lastRespByTab = new Map<string, ApiResponse>();
   const filterByTab = new Map<string, string>();
@@ -60,7 +61,6 @@
   import ContextPacketDialog from '../../lib/components/ContextPacketDialog.svelte';
   import StatusChip from './StatusChip.svelte';
   import JsonTree from './JsonTree.svelte';
-  import StreamConsole from './StreamConsole.svelte';
   import { snapshotFromResponse } from './responseDiff';
   import { looksBinary, mimeOf } from './responseKind';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
@@ -528,7 +528,7 @@
 
 <div class="viewer" class:compact>
   {#if isStream}
-    <StreamConsole streamKind={streamKind as 'sse' | 'websocket'} tabId={apiClient.draft.tabId} />
+    <LazyMount lazy={StreamConsole} what="the event console" variant="panel" props={{ streamKind, tabId: apiClient.draft.tabId }} />
   {:else if failure}
     {#if fromHistory}{@render historyBanner(fromHistory)}{/if}
     <div class="failure" use:announceShown={{ text: `${failureTitle}. ${failure}`, assertive: true }}>

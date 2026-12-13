@@ -9,6 +9,7 @@
   import { accessMenu } from './accessModes';
 
   interface Props {
+    extraItems?: () => MenuItem[];
     canImages: boolean;
     canFiles: boolean;
     /** Plan mode is offered (`caps.plan`) and whether it is on. */
@@ -26,7 +27,7 @@
     onplan: (on: boolean) => void;
     onaccess: (m: RuntimeAccessMode) => void;
   }
-  let { canImages, canFiles, canPlan, planOn, access, agent, cwd, disabled, attachTestId, onfiles, onmention, onemoji, onplan, onaccess }: Props = $props();
+  let { extraItems, canImages, canFiles, canPlan, planOn, access, agent, cwd, disabled, attachTestId, onfiles, onmention, onemoji, onplan, onaccess }: Props = $props();
   let fileEl = $state<HTMLInputElement | null>(null);
 
   function open(e: MouseEvent): void {
@@ -37,7 +38,9 @@
       ...(canPlan ? [{ separator: true }, { label: 'Plan mode', icon: 'compass', hint: '⌃⇧P', checked: planOn, title: 'Plan first: the agent researches and proposes, and changes nothing', action: () => onplan(!planOn) }] : []),
       ...(access ? [{ separator: true }, ...accessMenu(access, agent, cwd, onaccess).map((i) => ({ ...i, label: `Access: ${i.label}` }))] : []),
     ];
-    ctxMenu.showAt(e.currentTarget as HTMLElement, items);
+    const context = extraItems?.();
+    if (context?.length) items.push({ separator: true }, ...context);
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { filter: !!context && items.length > 14 });
   }
 </script>
 

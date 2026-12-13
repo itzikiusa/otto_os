@@ -64,8 +64,43 @@ test('a failed legacy history read still offers Workflows and Retry', async ({ p
   await ctx.dispose();
   await page.addInitScript(id => localStorage.setItem('otto_workspace', id), ws);
   await page.route('**/api/v1/workspaces/*/goal-loops', route => route.fulfill({ status: 503, json: { message: 'Unavailable' } }));
+  let starts = 0;
+  await page.route('**/api/v1/workspaces/*/goals', r => { starts++; return r.abort(); });
   await page.goto('/#/loops');
   await expect(page.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'New goal in Workflows' }).click();
+  await expect(page.getByTestId('wf-goal-field-goal')).toBeEditable();
+  await expect(page.getByRole('dialog')).toHaveCount(1);
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(page).toHaveURL(/#\/loops$/);
+  expect(starts).toBe(0);
   await page.getByRole('button', { name: 'Go to Workflows' }).click();
   await expect(page).toHaveURL(/#\/workflows/);
+});
+
+test.describe('archive shortcuts on touch screens', () => {
+  test.use({ isMobile: true, hasTouch: true });
+
+  test('on phones an unavailable archive still opens a goal in one tap', async ({ page }) => {
+    const { ctx, base } = await apiCtx();
+    const ws = await seedWorkspace(ctx, base);
+    await ctx.dispose();
+    await page.addInitScript(id => localStorage.setItem('otto_workspace', id), ws);
+    await page.setViewportSize({ width: 375, height: 732 });
+    await page.route('**/api/v1/workspaces/*/goal-loops', route => route.fulfill({ status: 503, json: { message: 'Unavailable' } }));
+    let starts = 0;
+    await page.route('**/api/v1/workspaces/*/goals', r => { starts++; return r.abort(); });
+    await page.goto('/#/loops');
+    await expect(page.getByText(/Retry reloads older goals/)).toBeVisible();
+    await page.getByRole('button', { name: 'New goal' }).tap();
+    await expect(page).toHaveURL(/#\/workflows\/runs$/);
+    await expect(page.getByTestId('wf-goal-field-goal')).toBeEditable();
+    await expect(page.getByRole('dialog')).toHaveCount(1);
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(page).toHaveURL(/#\/loops$/);
+    await expect(page.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
+    await expectNoHorizontalOverflow(page);
+    expect(starts).toBe(0);
+  });
 });

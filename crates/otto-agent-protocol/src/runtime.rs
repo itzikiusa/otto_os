@@ -1415,13 +1415,16 @@ impl AgentRuntime {
             .driver
             .prompt(&turn_id, &sent)
             .map_err(|e| Error::Invalid(e.0))?;
+        let confirms_effort = proc.driver.confirms_effort();
         if work.is_some() {
             st.personal_chat_work = work;
         }
         if req.fresh_context {
             self.commit_fresh(live, &mut st, &turn_id);
         }
-        selection::accept_effort(&self.inner, live, &mut st, req);
+        if !confirms_effort {
+            selection::accept_effort(&self.inner, live, &mut st, req);
+        }
         let now = Utc::now();
         st.proj.next_turn_ordinal += 1;
         let turn = ProviderTurn {
@@ -1433,7 +1436,11 @@ impl AgentRuntime {
             turn_token_usage: None,
             origin: TurnOrigin::User,
             model: st.session.model.clone(),
-            effort: req.effort.clone(),
+            effort: if confirms_effort {
+                st.session.effort.clone()
+            } else {
+                req.effort.clone()
+            },
         };
         st.turn = Some(ActiveTurn {
             id: turn_id.clone(),
@@ -1482,6 +1489,7 @@ impl AgentRuntime {
             sequence,
             queued_id: None,
             steered: false,
+            pending_steer_id: None,
         })
     }
 
@@ -2529,6 +2537,7 @@ fn set_session_status(
         p.status == status
             && p.last_error == last_error
             && p.background_tasks == background_tasks
+            && p.effort == st.session.effort
             && p.capabilities == capabilities
             && p.title == title
             && p.provider == Some(st.session.provider)
@@ -2540,6 +2549,7 @@ fn set_session_status(
     attention::on_status(inner, st, status);
     let provider_session = ProviderSession {
         status,
+        effort: st.session.effort.clone(),
         cwd,
         model: prev.and_then(|p| p.model.clone()).or(model),
         updated_at: Utc::now(),
@@ -2852,7 +2862,14 @@ fn settle_item(item: &mut TurnItem, status: TurnItemStatus, now: chrono::DateTim
         item.started_at = Some(now);
     }
     if item.status.is_open() {
-        item.status = status;
+        // Ending the prompt is not an acknowledgement of a Grok interjection.
+        item.status = if item.status == TurnItemStatus::Pending
+            && matches!(item.kind, TurnItemKind::UserMessage { .. })
+        {
+            TurnItemStatus::Interrupted
+        } else {
+            status
+        };
         item.completed_at = Some(now);
     } else if item.completed_at.is_none() {
         item.completed_at = Some(now);
@@ -3141,6 +3158,58 @@ pub(super) fn apply_step_opts(
     );
 }
 
+fn provider_ready(
+    inner: &Inner,
+    live: &Live,
+    st: &mut State,
+    native_thread_id: Option<String>,
+    model: Option<String>,
+) {
+    if let Some(native) = native_thread_id {
+        if st.session.native_thread_id.as_deref() != Some(native.as_str()) {
+            st.session.native_thread_id = Some(native.clone());
+            if !st.fresh_starting {
+                let _ = live.persist.send(PersistOp::NativeThreadId(native));
+            }
+        }
+    }
+    if model.is_some() && (st.session.model.is_none() || st.model_from_provider) {
+        st.session.model = model;
+        st.model_from_provider = true;
+    }
+    // What the agent reported it takes in its handshake.
+    if let Some(p) = st.proc.as_ref() {
+        st.session.capabilities = p.driver.capabilities();
+        if p.driver.confirms_effort() {
+            selection::reconcile_effort(inner, live, st);
+        }
+    }
+    // A failed resume can fall back to a brand new native thread.
+    let previous = st
+        .proj
+        .thread
+        .as_ref()
+        .filter(|t| t.native_thread_id == st.session.native_thread_id);
+    let provider_thread = ProviderThread {
+        native_thread_id: st.session.native_thread_id.clone(),
+        goal: previous.and_then(|t| t.goal.clone()),
+        context_usage: previous.and_then(|t| t.context_usage.clone()),
+        updated_at: Utc::now(),
+    };
+    emit(
+        inner,
+        live,
+        st,
+        RuntimeEventBody::ProviderThreadUpdated { provider_thread },
+    );
+    let status = if st.turn.is_some() {
+        ProviderSessionStatus::Running
+    } else {
+        ProviderSessionStatus::Ready
+    };
+    set_session_status(inner, live, st, status, None);
+}
+
 fn apply_step_with_activity(
     inner: &Inner,
     live: &Live,
@@ -3163,46 +3232,25 @@ fn apply_step_with_activity(
                 native_thread_id,
                 model,
             } => {
-                if let Some(native) = native_thread_id {
-                    if st.session.native_thread_id.as_deref() != Some(native.as_str()) {
-                        st.session.native_thread_id = Some(native.clone());
-                        if !st.fresh_starting {
-                            let _ = live.persist.send(PersistOp::NativeThreadId(native));
-                        }
-                    }
+                provider_ready(inner, live, st, native_thread_id, model);
+            }
+            DriverEvent::CapabilitiesChanged => {
+                if let Some(proc) = st.proc.as_ref() {
+                    st.session.capabilities = proc.driver.capabilities();
+                    selection::reconcile_effort(inner, live, st);
+                    let (status, last_error) = current_status(st);
+                    set_session_status(inner, live, st, status, last_error);
                 }
-                if model.is_some() && (st.session.model.is_none() || st.model_from_provider) {
-                    st.session.model = model;
-                    st.model_from_provider = true;
-                }
-                // What the agent reported it takes in its handshake.
-                if let Some(p) = st.proc.as_ref() {
-                    st.session.capabilities = p.driver.capabilities();
-                }
-                // A failed resume can fall back to a brand new native thread.
-                let previous = st
-                    .proj
-                    .thread
-                    .as_ref()
-                    .filter(|t| t.native_thread_id == st.session.native_thread_id);
-                let provider_thread = ProviderThread {
-                    native_thread_id: st.session.native_thread_id.clone(),
-                    goal: previous.and_then(|t| t.goal.clone()),
-                    context_usage: previous.and_then(|t| t.context_usage.clone()),
-                    updated_at: Utc::now(),
-                };
-                emit(
-                    inner,
-                    live,
-                    st,
-                    RuntimeEventBody::ProviderThreadUpdated { provider_thread },
-                );
-                let status = if st.turn.is_some() {
-                    ProviderSessionStatus::Running
-                } else {
-                    ProviderSessionStatus::Ready
-                };
-                set_session_status(inner, live, st, status, None);
+            }
+            DriverEvent::EffortApplied {
+                turn_id,
+                level,
+                latest,
+            } => {
+                selection::confirm_effort(inner, live, st, &turn_id, level, latest);
+            }
+            DriverEvent::Interjection { item_id, status } => {
+                steer::settle_interjection(inner, live, st, &item_id, status);
             }
             DriverEvent::TurnItem(mut item) => {
                 if item.turn_id.is_none() {

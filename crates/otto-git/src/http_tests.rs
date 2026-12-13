@@ -2643,6 +2643,38 @@ async fn clone_into_workspace_rejects_unsafe_names_and_broad_destinations_before
     );
 }
 
+#[tokio::test]
+async fn detached_git_writes_keep_the_callers_credential_and_root_restrictions() {
+    use otto_core::auth::{
+        request_credential, with_request_credential, RequestCredential, OUTSIDE_REQUEST,
+    };
+    use tower::ServiceExt;
+
+    let person = RequestCredential::default();
+    let agent = RequestCredential {
+        agent: true,
+        root_withheld: true,
+    };
+    for caller in [person, agent, OUTSIDE_REQUEST] {
+        let app = Router::new()
+            .route(
+                "/repos/{id}/worktrees/setup",
+                axum::routing::post(move || async move {
+                    assert_eq!(request_credential(), caller);
+                    StatusCode::NO_CONTENT
+                }),
+            )
+            .layer(axum::middleware::from_fn(invalidate_status_after_write));
+        let req = axum::http::Request::post("/repos/test-identity/worktrees/setup")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = with_request_credential(caller, app.oneshot(req))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+}
+
 /// G-050: a write the client abandons still bumps the status generation once
 /// its handler finishes, so the memo can't serve the tree from before it.
 #[tokio::test]

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { capToShow, rowFindText } from '../src/modules/threads/runtime/threadFind.ts';
+import { threadFindProvider, rowFindText } from '../src/modules/threads/runtime/threadFind.ts';
 
 test('a thread search reads message text only', () => {
   const msg = { kind: 'message', item: { type: 'assistant_message', id: 'a', text: 'Found it' } };
@@ -9,7 +9,14 @@ test('a thread search reads message text only', () => {
   assert.equal(rowFindText(undefined), '');
 });
 
-test('revealing an old row widens the mounted window just past it', () => {
-  assert.equal(capToShow(450, 500, 200), 200, 'already mounted');
-  assert.equal(capToShow(10, 500, 200), 510, 'row 10 plus context');
+test('search reveals the exact result through a bounded window for both old and recent rows', async () => {
+  const hits: number[] = [];
+  const provider = threadFindProvider({
+    root: () => null, rows: () => Array(500), cap: () => 200, reveal: i => hits.push(i),
+  });
+  assert.equal(provider.active?.(), true);
+  assert.equal(provider.count(), 500);
+  await provider.reveal(10);
+  await provider.reveal(450);
+  assert.deepEqual(hits, [10, 450]);
 });

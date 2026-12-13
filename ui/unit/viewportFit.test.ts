@@ -228,3 +228,40 @@ test('data-kb is never stuck open if focus leaves while zoomed', () => {
   assert.equal(h.dataset.kb, undefined, 'BottomNav must not stay hidden');
   assert.equal(h.props['--kb-h'], '0px');
 });
+
+test('a shorter split view before focus is the new baseline on repeated focus', () => {
+  const h = harness({ width: 390, vvHeight: 844 });
+  h.doc.activeElement = field('TEXTAREA');
+  h.winHandlers.focusin();
+  h.doc.activeElement = null;
+  h.winHandlers.focusout();
+  h.win.innerHeight = h.vv.height = 380;
+  h.handlers.resize();
+  for (let i = 0; i < 10; i++) {
+    h.doc.activeElement = field('TEXTAREA');
+    h.winHandlers.focusin();
+    h.handlers.resize();
+    assert.equal(h.dataset.kb, undefined);
+    assert.equal(h.dataset.kbShort, undefined);
+    assert.equal(h.props['--app-h'], '380px');
+    h.doc.activeElement = null;
+    h.winHandlers.focusout();
+    h.handlers.resize();
+  }
+  h.doc.activeElement = field('TEXTAREA');
+  h.winHandlers.focusin();
+  h.win.innerHeight = h.vv.height = 180;
+  h.handlers.resize();
+  assert.equal(h.props['--kb-h'], '200px');
+  assert.equal(h.dataset.kb, 'open');
+  assert.equal(h.dataset.kbShort, '');
+  // A transient blur and refocus while the Android keyboard is still up
+  // must not overwrite the keyboard-free height.
+  h.doc.activeElement = null;
+  h.winHandlers.focusout();
+  h.handlers.resize();
+  h.doc.activeElement = field('INPUT');
+  h.winHandlers.focusin();
+  h.handlers.resize();
+  assert.equal(h.props['--kb-h'], '200px');
+});

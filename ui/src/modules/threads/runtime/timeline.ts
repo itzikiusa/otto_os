@@ -10,6 +10,7 @@
 //   calls grouped under one summary line, approvals folded into their tool.
 
 import type {
+  ApprovalDecision,
   ApprovalOption,
   ContextHandoff,
   MessageAttachment,
@@ -213,7 +214,8 @@ export function turnOutcome(p: RuntimeProjection, turn: ProviderTurn | null): Tu
   }
   if (turn.status !== 'completed') return null;
   const answered = own.some((i) => i.type === 'assistant_message' && i.text.trim() !== '');
-  const failed = own.filter((i) => i.type !== 'system_notice' && !isLostConversation(i) && (i.status === 'failed' || i.type === 'error'));
+  // A refused steer has its own retry. Never offer to resend the original prompt for it.
+  const failed = own.filter((i) => i.type !== 'user_message' && i.type !== 'system_notice' && !isLostConversation(i) && (i.status === 'failed' || i.type === 'error'));
   if (!answered || failed.length === 0) return null;
   // Retry re-sends the message that started it (none for the agent's own turn).
   return {
@@ -407,6 +409,9 @@ export function timelineRows(items: readonly TurnItem[], turns: readonly Provide
   let tailSpans: Array<[number, number]> | null = null;
   for (let i = startIdx; i < items.length; i++) {
     const it = items[i];
+    // Prepending keeps the old first item alive. Release its superseded
+    // full timeline instead of retaining a copy for every previous page.
+    if (!memo && i > 0) lastTimeline.delete(it);
     if (!isTimelineVisible(it)) continue;
     if (isTool(it) && !tailTools.has(it.id)) tailTools.set(it.id, i);
     else if (it.type === 'approval_request') hasTailApproval = true;
@@ -647,22 +652,21 @@ export function groupSummary(entries: readonly WorkEntry[]): string {
   return parts.length < 3 ? parts.join(' and ') : `${parts.slice(0, -1).join(', ')}, and ${parts.at(-1)}`;
 }
 
-/** What became of an approval that is no longer pending, or null when there
- *  is nothing worth saying (approved). `agent` names the provider. */
+const decisionLabels: Record<ApprovalDecision, string> = {
+  accept: 'Allowed once', accept_for_session: 'Allowed for this thread', accept_always: 'Always allowed',
+  decline: 'Denied', decline_always: 'Always denied', cancel: 'Denied and stopped',
+};
+
+/** The recorded permission decision, independent of the tool result. */
 export function approvalOutcome(item: ApprovalItem, request: RuntimeRequest | undefined, agent: string): string | null {
   const reason = item.cancel_reason ?? request?.cancel_reason;
   if (item.status === 'cancelled' || request?.status === 'cancelled') {
-    return reason === 'agent'
-      ? `Withdrawn by ${agent}`
-      : reason === 'interrupt'
-        ? 'Canceled when the turn stopped'
-        : reason === 'closed'
-          ? 'Canceled when the thread closed'
-          : 'Canceled';
+    if (reason === 'agent') return `Withdrawn by ${agent}`;
+    if (reason === 'interrupt') return 'Canceled when the turn stopped';
+    return reason === 'closed' ? 'Canceled when the thread closed' : 'Canceled';
   }
   if (request?.status === 'expired') return 'Expired';
-  if (request?.decision === 'decline' || request?.decision === 'decline_always' || request?.decision === 'cancel') return 'Denied'; // the dock's word (Allow once · Deny)
-  return null;
+  return request?.decision ? decisionLabels[request.decision] ?? null : null;
 }
 
 /** A failed tool's error text (`error` on tool items). */

@@ -461,9 +461,39 @@
     ws.needsYouFilter = false;
     clearSearch();
   }
+  let refreshing = $state(false);
+  let failedThreadScope = $state<string | null>(null);
+  const staleThreads = $derived(!hideThreads && failedThreadScope === usageWs && (!rt || !!rt.loadErrors[usageWs]));
+  const staleGroups = $derived([multiWorkspace && ws.otherWsStale && 'other workspaces', staleThreads && 'threads'].filter(Boolean).join(' and '));
+
+  async function refreshThreads() {
+    const scope = usageWs;
+    try {
+      if (!rt) {
+        const [m, n] = await startThreadFeeds();
+        if (hideThreads) return;
+        rt = m.runtimeThreads;
+        nav = n;
+      }
+      await rt.loadAll({ force: true, workspaces: [scope] });
+      failedThreadScope = null;
+    } catch {
+      failedThreadScope = scope;
+    }
+  }
+  async function refreshInbox() {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      await Promise.all([ws.refreshSessions(), multiWorkspace && ws.refreshOtherSessions(), !hideThreads && refreshThreads()]);
+    } finally {
+      refreshing = false;
+    }
+  }
   // ⋯ after "Hide Sessions ⌘B" (the pane adds it).
   function paneMenu(): MenuItem[] {
     return [
+      { label: 'Refresh sessions', icon: 'refresh', disabled: refreshing, action: () => void refreshInbox() },
       ...(tileMenuItem ? [tileMenuItem, { separator: true }] : []),
       { label: 'New session (no workspace)…', icon: 'home', action: newScratchSession },
       { label: 'Usage', icon: 'chart', action: () => router.go('usage') },
@@ -497,9 +527,12 @@
 
 {#snippet row(s: Session, showWorkspace = true, child = false)}
   {@const thread = isThread(s)}
+  {@const other = s.workspace_id !== ws.currentId && s.workspace_id !== SCRATCH_WORKSPACE_ID}
+  {@const staleRow = thread ? staleThreads : other ? ws.otherWsStale : !!ws.sessionsError}
   {@const st = stateOf(s)}
   {@const groupingState = st.key === 'stale' && grouped ? stateOf(s, false) : st}
   {@const word = s.archived ? { word: 'Stopped', tone: '' as const }
+    : staleRow ? { word: 'Stale', tone: '' as const }
     : st.key === 'suspended' ? { word: st.label, tone: '' as const }
     : sessionWord(st, { unread: unread(s), kinds: kindsOf(s) })}
   {@const cls = s.archived ? 'rest' : classOf(s, groupingState)}
@@ -508,13 +541,13 @@
     {child}
     project={showWorkspace && (ws.allWorkspaces || s.workspace_id !== ws.currentId) ? wsName(s.workspace_id) : null}
     status={word}
-    strong={cls === 'needs' || cls === 'done'}
+    strong={!staleRow && (cls === 'needs' || cls === 'done')}
     kind={s.archived ? 'archived' : thread ? 'chat' : 'terminal'}
     branch={s.archived ? null : branchOf(s)}
     selected={!sel.active && ws.activeSessionId === s.id && router.module !== 'threads'}
     inPane={ws.panes.includes(s.id)}
     tip={[s.title, st.hint ?? st.label, s.cwd].filter(Boolean).join('\n')}
-    stateKey={s.archived ? 'archived' : st.key}
+    stateKey={s.archived ? 'archived' : staleRow ? 'stale' : st.key}
     select={sel.active && canSelect(s) ? { on: true, checked: sel.has(s.id), ontoggle: () => sel.toggle(s.id) } : null}
     drag={dragFor(s)}
     onclick={(e) => open(e, s)}
@@ -538,6 +571,7 @@
   count={ptyRows.length + threadRows.length}
   primary={viewport.navDrawer ? { icon: 'plus', label: 'New session (⌘T)', onclick: () => (ui.newSessionOpen = true), testid: 'agents-inbox-new' } : undefined}
   menu={paneMenu}
+  onrefresh={sel.active ? undefined : refreshInbox}
   selection={sel.active ? selectionBar : undefined}
   loading={ws.sessionsLoading && ptyRows.length === 0 && threadRows.length === 0}
   rows=".tr-main"
@@ -578,6 +612,9 @@
   {/snippet}
 
   <div class="ai-lists" class:grouped bind:this={listsEl} onkeydown={onListKeydown} role="presentation">
+    {#if staleGroups}
+      <LoadState variant="compact" what={staleGroups} loading={refreshing} error="Status may be stale." onretry={refreshInbox} />
+    {/if}
     {#if bulkFailed && sel.active}
       <div data-testid="agents-bulk-retry-bar">
         <LoadState variant="compact" what="selected sessions" loading={bulkBusy} error={`Couldn’t ${bulkFailed.action} ${plural(bulkFailed.ids.length, 'session')}.`} empty onretry={retryBulkFailed} />
@@ -742,6 +779,13 @@
   .ai-history-scope { margin: 4px 8px 0; font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
   .ai-ws-group { position: relative; }
   .ai-ws-new { position: absolute; inset-block-start: 2px; inset-inline-end: 24px; z-index: var(--z-sticky); width: 22px; height: 22px; }
+  @media (pointer: coarse), (max-width: 640px) {
+    .ai-ws-group :global(.if-fold.folder), .ai-ws-group :global(.if-head) {
+      min-block-size: 44px;
+      padding-inline-end: 52px;
+    }
+    .ai-ws-new { inset-block-start: 0; inset-inline-end: 0; inline-size: 44px; block-size: 44px; opacity: 1; }
+  }
   .ai-list { display: flex; flex-direction: column; gap: 2px; }
   .ai-empty { margin: 0; padding: 20px 8px; text-align: start; font-size: var(--fs-s); color: var(--text-dim); display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
   .ai-empty p { margin: 0; }

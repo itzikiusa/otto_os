@@ -169,7 +169,11 @@ test('K2: a draft syncs only while a view holds it, and idle drafts past the LRU
     };
   });
   // Opening a thread: the view holds its draft, which starts the live sync.
+  assert.equal(store.hasContent('unopened'), false);
+  assert.equal(afters.size, 0, 'checking the sidebar does not start a draft writer');
   const t0 = store.for('T0');
+  t0.text = 'Unsent changes';
+  assert.equal(store.hasContent('T0'), true);
   const release0 = store.hold('T0');
   assert.deepEqual([...live], ['T0']);
   assert.equal(store.held('T0'), true);
@@ -186,10 +190,12 @@ test('K2: a draft syncs only while a view holds it, and idle drafts past the LRU
   }
   assert.deepEqual(disposed, [['T0', true]], 'the oldest idle draft is saved, then dropped');
   assert.equal(store.owns('T0', t0), false);
+  assert.equal(store.hasContent('T0'), true, 'the cue outlives the evicted draft');
   assert.ok(store.owns('ERR', store.for('ERR')));
 
   // Back on T0 while its last save still runs: the new root reads after it lands.
-  store.for('T0');
+  const reloaded = store.for('T0');
+  assert.equal(store.hasContent('T0'), true, 'the cue remains until recovery completes');
   const after = afters.get('T0');
   assert.ok(after, 'reload waits for the evicted save');
   let landed = false;
@@ -199,6 +205,8 @@ test('K2: a draft syncs only while a view holds it, and idle drafts past the LRU
   finishSave();
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(landed, true);
+  reloaded.recovered = true;
+  assert.equal(store.hasContent('T0'), false, 'a recovered blank draft clears the cue');
 
   // An identity change hard-stops everything.
   store.setIdentity('other');

@@ -129,6 +129,9 @@ pub enum ProviderSessionStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderSession {
     pub status: ProviderSessionStatus,
+    /// Confirmed session effort. Null clears an earlier selection on clients.
+    #[serde(default)]
+    pub effort: Option<String>,
     pub cwd: String,
     pub model: Option<String>,
     pub updated_at: DateTime<Utc>,
@@ -282,7 +285,7 @@ pub enum UnreportedTokens {
     Both,
 }
 
-/// `TurnTokenUsage` (the turn's own usage; input includes cache reads).
+/// A turn's input includes both cache reads and cache writes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnTokenUsage {
     pub input_tokens: u64,
@@ -291,6 +294,9 @@ pub struct TurnTokenUsage {
     pub unreported: Option<UnreportedTokens>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u64>,
+    /// Cache creation tokens included in input, distinct from reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
     /// What the turn cost in US dollars, when the provider reports it
@@ -669,70 +675,102 @@ impl TurnItem {
         if self.status.is_open() || self.is_streaming() {
             return self.clone();
         }
-        let mut out = self.clone();
-        match &mut out.kind {
+        // Build only the fields the reader will receive. In particular, never
+        // clone a tool's base64 images or its JSON input before dropping them.
+        let kind = match &self.kind {
             TurnItemKind::FileChange {
+                file_name,
                 diff_str,
                 old_str,
                 new_str,
-                ..
-            } => {
-                if diff_str.is_some() || old_str.is_some() || new_str.is_some() {
-                    *diff_str = None;
-                    *old_str = None;
-                    *new_str = None;
-                    out.detail_omitted = true;
+            } if diff_str.is_some() || old_str.is_some() || new_str.is_some() => {
+                TurnItemKind::FileChange {
+                    file_name: file_name.clone(),
+                    diff_str: None,
+                    old_str: None,
+                    new_str: None,
                 }
             }
-            TurnItemKind::CommandExecution { input, output, .. } => {
-                let long_input = input.len() > 240;
-                if long_input {
-                    *input = truncate_compact_str(input, 240);
-                }
-                if output.is_some() || long_input {
-                    *output = None;
-                    out.detail_omitted = true;
-                }
-            }
+            TurnItemKind::CommandExecution {
+                input,
+                output,
+                exit_code,
+            } if output.is_some() || input.len() > 240 => TurnItemKind::CommandExecution {
+                input: truncate_compact_str(input, 240),
+                output: None,
+                exit_code: *exit_code,
+            },
             TurnItemKind::DynamicTool {
                 tool_name,
                 input,
                 output,
                 images,
-                ..
+                image_files,
+            } if !is_thread_link_tool(tool_name)
+                && (output.is_some() || !images.is_empty() || json_value_exceeds(input, 256)) =>
+            {
+                TurnItemKind::DynamicTool {
+                    tool_name: tool_name.clone(),
+                    input: Value::Null,
+                    output: None,
+                    images: Vec::new(),
+                    image_files: image_files.clone(),
+                }
+            }
+            TurnItemKind::Reasoning { text, streaming } if text.len() > 600 => {
+                TurnItemKind::Reasoning {
+                    text: truncate_compact_markdown(text, 560),
+                    streaming: *streaming,
+                }
+            }
+            TurnItemKind::Subagent {
+                tool_name,
+                description,
+                subagent_type,
+                prompt,
+                output,
+                background,
+                last_tool,
+                tool_uses,
             } => {
-                if !is_thread_link_tool(tool_name)
-                    && (output.is_some() || !images.is_empty() || json_value_exceeds(input, 256))
-                {
-                    *input = Value::Null;
-                    *output = None;
-                    images.clear();
-                    out.detail_omitted = true;
-                }
-            }
-            TurnItemKind::Reasoning { text, .. } => {
-                if text.len() > 600 {
-                    *text = truncate_compact_markdown(text, 560);
-                    out.detail_omitted = true;
-                }
-            }
-            TurnItemKind::Subagent { prompt, output, .. } => {
                 let first_line = output
                     .as_deref()
                     .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
                     .map(|l| truncate_compact_str(l.trim(), 200));
-                let had_large_output = output
-                    .as_deref()
-                    .is_some_and(|s| first_line.as_deref() != Some(s.trim()));
-                if prompt.is_some() || had_large_output {
-                    *prompt = None;
-                    *output = first_line;
-                    out.detail_omitted = true;
+                if prompt.is_none()
+                    && output
+                        .as_deref()
+                        .is_none_or(|s| first_line.as_deref() == Some(s.trim()))
+                {
+                    return self.clone();
+                }
+                TurnItemKind::Subagent {
+                    tool_name: tool_name.clone(),
+                    description: description.clone(),
+                    subagent_type: subagent_type.clone(),
+                    prompt: None,
+                    output: first_line,
+                    background: *background,
+                    last_tool: last_tool.clone(),
+                    tool_uses: *tool_uses,
                 }
             }
-            _ => {}
+            _ => return self.clone(),
+        };
+        Self {
+            id: self.id.clone(),
+            turn_id: self.turn_id.clone(),
+            ordinal: self.ordinal,
+            status: self.status,
+            title: self.title.clone(),
+            started_at: self.started_at,
+            completed_at: self.completed_at,
+            updated_at: self.updated_at,
+            error: self.error.clone(),
+            parent_item_id: self.parent_item_id.clone(),
+            detail_omitted: true,
+            kind,
         }
-        out
     }
 }
 
@@ -1479,12 +1517,15 @@ pub struct EmbeddedOrigin {
 }
 
 /// `POST /workspaces/{id}/runtime-sessions` body: the create fields plus the
-/// four a client may set on the server-owned meta (`source`, `origin`,
+/// fields a client may set on the server-owned meta (`source`, `origin`, `usage_surface`,
 /// `account_id`, `network_profile_id`), and a custom provider slug
 /// (`provider: "claudework"`). Nothing else in the body reaches `meta`
 /// (`CreateRuntimeSessionReq::meta` stays `serde(skip)`).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateRuntimeSessionBody {
+    /// Usage-only label. An IDE thread has ordinary thread lifecycle rules.
+    #[serde(default)]
+    pub usage_surface: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -1537,6 +1578,14 @@ impl CreateRuntimeSessionBody {
         F: FnOnce(&str) -> Option<RuntimeProvider>,
     {
         let mut meta = embedded_meta(self.source.as_deref(), self.origin)?;
+        if let Some(surface) = self.usage_surface {
+            if surface != "ide" || meta.is_some() {
+                return Err(crate::Error::Invalid(
+                    "usage_surface must be ide on an ordinary thread".into(),
+                ));
+            }
+            meta = Some(serde_json::json!({"usage_surface":"ide"}));
+        }
         let provider = match self
             .provider
             .as_deref()
@@ -2045,6 +2094,9 @@ impl<'de> Deserialize<'de> for CouncilSeatReq {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateCouncilReq {
     pub prompt: String,
+    /// Usage attribution for all seats and any comparison opened from them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_surface: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
     /// Every seat's folder; omitted = the workspace root.
@@ -2426,6 +2478,9 @@ pub struct RuntimePromptResp {
     /// Set when the message was steered into the running turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steered: bool,
+    /// Delivery awaits an interjection acknowledgement. Follow this user item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_steer_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2545,6 +2600,7 @@ mod tests {
             RuntimeEventBody::ProviderSessionUpdated {
                 provider_session: ProviderSession {
                     status: ProviderSessionStatus::Ready,
+                    effort: None,
                     cwd: "/w".into(),
                     model: None,
                     updated_at: ts(),
@@ -2806,6 +2862,14 @@ mod tests {
             .unwrap();
         assert_eq!(plain.provider, Some(RuntimeProvider::Codex));
         assert!(plain.meta.is_none());
+        let ide = parse(json!({"provider":"codex","usage_surface":"ide"}))
+            .into_req()
+            .unwrap();
+        assert_eq!(ide.meta, Some(json!({"usage_surface":"ide"})));
+        assert!(!is_embedded_thread(ide.meta.as_ref()));
+        assert!(parse(json!({"usage_surface":"workflow"}))
+            .into_req()
+            .is_err());
         // A source without an origin; a blank label is dropped.
         let bare = embedded_meta(Some("connection-diagnose"), None).unwrap();
         assert_eq!(bare, Some(json!({"source": "connection-diagnose"})));

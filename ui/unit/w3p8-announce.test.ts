@@ -54,13 +54,13 @@ test('VersionsPanel: a refresh failure is announced once, assertively, with the 
 });
 
 test('Walkthroughs: the count region is empty until a search, then says the first count', () => {
-  const { searchCountText } = componentFunctions(WALKTHROUGHS, ['searchCountText'], {});
+  const { searchCountText } = componentFunctions(WALKTHROUGHS, ['searchCountText'], { GUIDES: Array(12) });
   // Mounted with the rail before any typing: nothing to say (a change later is spoken).
   assert.equal(searchCountText('', 12), '');
   assert.equal(searchCountText('   ', 12), '', 'whitespace is not a search');
   // The first keystroke changes the always-mounted region's text: that is the announcement.
-  assert.equal(searchCountText('g', 7), '7 guides');
-  assert.equal(searchCountText('git', 1), '1 guide');
+  assert.equal(searchCountText('g', 7), '7 of 12 guides');
+  assert.equal(searchCountText('git', 1), '1 of 12 guides');
   assert.equal(searchCountText(' zzz ', 0), 'No guides match “zzz”');
   // The guide text (one lazy chunk) is still on its way: the region says so.
   assert.equal(searchCountText('git', 0, false), 'Loading the guides…');

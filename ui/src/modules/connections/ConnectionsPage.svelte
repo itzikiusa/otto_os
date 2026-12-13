@@ -2,6 +2,7 @@
   // Preserve search query and section filter across module switches.
   let savedQuery = '';
   let savedSection: string | null = null;
+  let libraryPosition: { workspace: string | null; scrollTop: number; id: string | null } | null = null;
 </script>
 
 <script lang="ts">
@@ -23,10 +24,8 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { connectionList } from '../../lib/stores/connectionList.svelte';
-  import { sftp } from '../../lib/stores/sftp.svelte';
   import { brokers } from '../../lib/stores/brokers.svelte';
   import { workbenchOpenState } from '../../lib/stores/workbenchOpenState.svelte';
-  import { orderedWorkbenchTabs, workbenchTabCloseMenuItems, type WorkbenchTabRef } from '../../lib/database/workbenchTabs';
   import { ws, DB_PANE_ID } from '../../lib/stores/workspace.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
@@ -52,7 +51,7 @@
     DATABASE_KINDS as DB_KINDS, KIND_LABEL, KIND_ORDER, buildSectionIndex, fromCluster, fromConnection, groupItems, liveRowWord, rankItems,
     resolveActiveSearchItem, stepSearchSelection, type ListItem,
   } from './connectionRows';
-  import OpenSessionsStrip, { type OpenSessionItem } from './OpenSessionsStrip.svelte';
+  const SessionsLazy = lazyComponent(() => import('./OpenSessionsStrip.svelte'));
 
   const FormLazy = lazyComponent(() => import('./ConnectionForm.svelte'));
   const ImportLazy = lazyComponent(() => import('./ConnectionImportDialog.svelte'));
@@ -68,9 +67,8 @@
     { id: 'export', label: 'Export connections…', icon: 'external', disabled: !auth.isRoot, action: () => router.go('settings/backup') },
     { id: 'refresh', label: 'Refresh connections', icon: 'refresh', disabled: !ws.currentId || connectionList.loading || brokers.loading, action: refreshConnections },
   ] as const);
-  function refreshConnections(): void {
-    void connectionList.refresh();
-    if (ws.currentId) void brokers.load(ws.currentId, { withSections: false });
+  async function refreshConnections(): Promise<void> {
+    await Promise.all([connectionList.refresh(), ws.currentId && brokers.load(ws.currentId, { withSections: false })]);
   }
   function moreItems(): MenuItem[] { return tools.filter(({ id }) => !pinned.includes(id)); }
 
@@ -117,34 +115,6 @@
   const openDbSet = $derived(new Set(workbenchOpenState.openConnIds));
   const openKafkaSet = $derived(new Set(brokers.openIds));
   const liveSshSet = $derived(new Set(workbenchOpenState.sshTabs.filter((t) => workbenchOpenState.sshLiveness.get(t.sessionId) !== 'exited').map((t) => t.connId)));
-  const connById = $derived(new Map(connectionList.rows.map((c) => [c.id, c])));
-
-  const openSessions = $derived.by((): OpenSessionItem[] => {
-    const out: OpenSessionItem[] = [];
-    for (const id of workbenchOpenState.openConnIds) {
-      const c = connById.get(id);
-      if (!c) continue;
-      const st = workbenchOpenState.connStatus.get(id);
-      const status = st?.phase === 'ready' ? 'connected' : st?.phase === 'connecting' ? 'connecting' : st?.phase === 'error' ? 'error' : 'idle';
-      const statusTitle = st?.phase === 'error' ? (st.error || 'Can’t connect') : st?.phase === 'ready' ? 'Connected' : st?.phase === 'connecting' ? 'Connecting…' : 'Open tab';
-      out.push({ kind: 'db', id: c.id, name: c.name, engineKind: c.kind, status, statusTitle, prod: c.environment === 'prod' });
-    }
-    for (const cl of brokers.openClusters) {
-      const chk = connectionList.checks[cl.id];
-      const status = chk ? (chk.ok ? 'connected' : 'error') : 'idle';
-      const statusTitle = chk
-        ? (chk.ok ? 'Connected' : (chk.message || 'Can’t connect'))
-        : 'Open tab';
-      out.push({ kind: 'kafka', id: cl.id, name: cl.name, engineKind: 'kafka', status, statusTitle, prod: cl.environment === 'prod' });
-    }
-    for (const t of workbenchOpenState.sshTabs) {
-      const ended = workbenchOpenState.sshLiveness.get(t.sessionId) === 'exited';
-      const sc = connById.get(t.connId);
-      out.push({ kind: 'ssh', id: t.connId, name: t.name, engineKind: t.kind, status: ended ? 'ended' : 'connected', statusTitle: ended ? 'Session ended' : 'Connected', prod: sc?.environment === 'prod' });
-    }
-    return out;
-  });
-
   function liveStateOf(item: ListItem): { live: 'connected' | 'connecting' | null; latencyMs?: number | null } {
     if (item.kind === 'kafka') {
       if (!openKafkaSet.has(item.id)) return { live: null };
@@ -166,66 +136,6 @@
     return false;
   }
 
-  async function closeDbHome(id: string): Promise<void> {
-    if (!workbenchOpenState.dbStoreLoaded) {
-      workbenchOpenState.removePersistedDbId(id);
-      return;
-    }
-    const { database } = await import('../../lib/stores/database.svelte');
-    database.closeConnection(id);
-  }
-
-  async function closeKafkaHome(id: string): Promise<void> {
-    brokers.close(id);
-    if (!workbenchOpenState.dbStoreLoaded) return;
-    const { database } = await import('../../lib/stores/database.svelte');
-    if (database.activePane?.kind === 'kafka' && database.activePane.id === id) {
-      database.activePane = brokers.selectedId ? { kind: 'kafka', id: brokers.selectedId } : null;
-    }
-  }
-
-  async function closeSshHome(id: string): Promise<void> {
-    const { sshTabs } = await import('../../lib/stores/sshTabs.svelte');
-    await sshTabs.close(id);
-  }
-
-  function openSessionTab(s: OpenSessionItem): void {
-    connectionList.stampOpened(s.id);
-    if (s.kind === 'kafka') brokers.select(s.id);
-    if (workbenchOpenState.dbStoreLoaded && (s.kind === 'kafka' || s.kind === 'ssh')) {
-      void import('../../lib/stores/database.svelte').then(({ database }) => {
-        if (s.kind === 'kafka') database.focusKafka(s.id);
-        else database.focusSsh(s.id);
-      });
-    }
-    router.go(`database/${s.id}`);
-  }
-
-  function closeSessionTab(s: OpenSessionItem): void {
-    if (s.kind === 'db') void closeDbHome(s.id);
-    else if (s.kind === 'kafka') void closeKafkaHome(s.id);
-    else void closeSshHome(s.id);
-  }
-
-  function sessionTabMenu(e: MouseEvent, s: OpenSessionItem): void {
-    const all = orderedWorkbenchTabs(
-      openSessions.filter((x) => x.kind === 'db').map((x) => x.id),
-      openSessions.filter((x) => x.kind === 'kafka').map((x) => x.id),
-      openSessions.filter((x) => x.kind === 'ssh').map((x) => x.id),
-    );
-    const target: WorkbenchTabRef = { kind: s.kind, id: s.id };
-    ctxMenu.show(e, [
-      { label: 'Open', icon: engineGlyph(s.engineKind), action: () => openSessionTab(s) },
-      { separator: true },
-      ...workbenchTabCloseMenuItems(all, target, {
-        selectedDbId: workbenchOpenState.selectedConnId,
-        closeDb: (id) => void closeDbHome(id),
-        closeKafka: (id) => void closeKafkaHome(id),
-        closeSsh: closeSshHome,
-      }),
-    ]);
-  }
-
   const allItems = $derived([
     ...connectionList.rows.map(fromConnection),
     ...brokers.clusters.map(fromCluster),
@@ -240,16 +150,32 @@
       : groupItems(shown, connectionList.sections, narrowed, isConnectedItem),
   );
   let listEl = $state<HTMLDivElement | null>(null);
-  let activeSearchId = $state<string | null>(null);
-  $effect(() => {
-    void q;
-    activeSearchId = null;
-  });
+  const prior = untrack(() => libraryPosition?.workspace === ws.currentId ? libraryPosition : null);
+  let activeSearchId = $state<string | null>(untrack(() => workbenchOpenState.focusedId()) ?? prior?.id ?? null);
+  let detailsId = $state<string | null>(null);
+  const details = $derived(allItems.find(item => item.id === detailsId));
   const activeSearchItem = $derived(hasQuery ? resolveActiveSearchItem(shown, activeSearchId) : null);
-  let previewId = $state<string | null>(null);
-  const preview = $derived(viewport.isDesktop ? activeSearchItem ?? shown.find((item) => item.id === previewId) ?? shown[0] : undefined);
+  const preview = $derived(viewport.isDesktop ? activeSearchItem ?? shown.find((item) => item.id === activeSearchId) ?? shown[0] : undefined);
+  function selectRow(id: string): void {
+    activeSearchId = id;
+    if (libraryPosition) libraryPosition.id = id;
+  }
+  // PageBody owns scrolling. The list may mount later, after the first fetch.
+  function rememberBody(el: HTMLElement) {
+    const body = el.closest<HTMLElement>('.page-body');
+    if (!body) return;
+    const position = { workspace: ws.currentId, id: activeSearchId, scrollTop: libraryPosition?.workspace === ws.currentId ? libraryPosition.scrollTop : 0 };
+    libraryPosition = position;
+    body.scrollTop = position.scrollTop;
+    const remember = () => { position.scrollTop = body.scrollTop; };
+    body.addEventListener('scroll', remember, { passive: true });
+    return { destroy: () => body.removeEventListener('scroll', remember) };
+  }
   function previewAction(id: string): MenuItem[] {
-    return preview ? [{ label: 'Show details', icon: 'eye', action: () => { if (hasQuery) activeSearchId = id; else previewId = id; } }] : [];
+    return [{ label: 'Show details', icon: 'eye', action: () => {
+      selectRow(id);
+      if (!viewport.isDesktop) detailsId = id;
+    } }];
   }
   const searchOptionId = (id: string): string => `conn-search-opt-${id}`;
   async function scrollSearchRowIntoView(id: string): Promise<void> {
@@ -267,7 +193,7 @@
       e.preventDefault();
       const nextId = stepSearchSelection(shown, activeSearchId, e.key === 'ArrowDown' ? 1 : -1);
       if (nextId) {
-        activeSearchId = nextId;
+        selectRow(nextId);
         void scrollSearchRowIntoView(nextId);
       }
     } else if (e.key === 'Enter' && activeSearchItem) {
@@ -301,6 +227,7 @@
   }
 
   function open(item: ListItem): void {
+    selectRow(item.id);
     connectionList.stampOpened(item.id);
     router.go(`database/${item.id}`);
   }
@@ -314,19 +241,17 @@
   let sftpFor = $state<Connection | null>(null);
   let accessFor = $state<Connection | null>(null);
   function closeSftp(): void {
-    const id = sftpFor?.id;
-    sftpFor = null;
-    if (id) sftp.reset(id);
+    sftpFor = null; // SftpBrowser releases its state and in-flight operations on destroy.
   }
   $effect(() =>
     resourceAccess.subscribe((change) => {
       if (change.type !== 'reset' || !change.identity) return;
       form = clusterForm = null;
-      if (sftpFor) sftp.reset(sftpFor.id);
       sftpFor = accessFor = null;
       importOpen = false;
       q = '';
-      section = previewId = null;
+      section = detailsId = activeSearchId = null;
+      libraryPosition = null;
     }),
   );
 
@@ -398,18 +323,19 @@
 
   async function test(c: Connection): Promise<void> {
     if (testing[c.id]) return;
+    const current = connectionList.captureRevision(c);
     testing = { ...testing, [c.id]: true };
     try {
       if (isDb(c)) {
         const r = await api.post<DbTestResult>(`/connections/${c.id}/db/test`, {});
-        connectionList.recordCheck(c.id, { ok: r.ok, message: r.message, latencyMs: r.latency_ms ?? null, serverVersion: r.server_version ?? null });
+        if (current()) connectionList.recordCheck(c.id, { ok: r.ok, message: r.message, latencyMs: r.latency_ms ?? null, serverVersion: r.server_version ?? null });
       } else {
         const r = await api.post<TestConnectionResp>(`/connections/${c.id}/test`, {});
-        connectionList.recordCheck(c.id, { ok: r.ok, message: r.message, latencyMs: r.latency_ms });
+        if (current()) connectionList.recordCheck(c.id, { ok: r.ok, message: r.message, latencyMs: r.latency_ms });
       }
     } catch (e) {
       const reason = loadErrorText(e);
-      connectionList.recordCheck(c.id, { ok: false, message: `Test couldn’t complete — ${reason}`, latencyMs: null });
+      if (current()) connectionList.recordCheck(c.id, { ok: false, message: `Test couldn’t complete — ${reason}`, latencyMs: null });
     } finally {
       const { [c.id]: _, ...rest } = testing;
       testing = rest;
@@ -596,10 +522,12 @@
     {/if}
   {/snippet}
 </PageHeader>
-<PageBody>
+<PageBody onrefresh={refreshConnections}>
   <div class="conn-layout" class:split={preview}>
   <div class="list-col conn-page">
-    <OpenSessionsStrip sessions={openSessions} onopen={openSessionTab} onclose={closeSessionTab} onmenu={sessionTabMenu} />
+    {#if openDbSet.size || openKafkaSet.size || workbenchOpenState.sshTabs.length}
+      <LazyMount lazy={SessionsLazy} what="open sessions" quiet props={{ selectRow }} />
+    {/if}
     {#if !isEmpty}
       <div class="conn-find" role="search">
         <div class="input-group conn-search-field">
@@ -612,6 +540,7 @@
             aria-controls={hasQuery && shown.length > 0 ? 'conn-search-listbox' : undefined}
             aria-activedescendant={activeSearchItem ? searchOptionId(activeSearchItem.id) : undefined}
             bind:value={q}
+            oninput={() => (activeSearchId = null)}
             onkeydown={onSearchKeydown}
             placeholder="Search connections"
             aria-label="Search connections"
@@ -626,8 +555,7 @@
       {#if activeSearchItem}
         {@const activeEnv = envWord(activeSearchItem)}
         <div class="conn-search-hint">
-          <span class="kbd-hint">↑↓</span>
-          <span class="kbd-hint">↵</span>
+          {#if viewport.isDesktop}<span class="kbd-hint">↑↓</span><span class="kbd-hint">↵</span>{/if}
           <span class="ellipsis">
             Open <strong>{activeSearchItem.name}</strong>{#if activeEnv} · <span class:prod={activeSearchItem.environment === 'prod'}>{activeEnv}</span>{/if}{#if activeSearchItem.host} · <span class="mono">{activeSearchItem.host}</span>{/if}
           </span>
@@ -685,6 +613,7 @@
         <div
           class="conn-list"
           bind:this={listEl}
+          use:rememberBody
           id={hasQuery ? 'conn-search-listbox' : undefined}
           role={hasQuery ? 'listbox' : undefined}
           aria-label={hasQuery ? 'Matching connections' : undefined}
@@ -711,11 +640,22 @@
   </div>
   {#if preview}
     {@const item = preview}
-    <ConnectionOverview {item} status={rowStatus(item)} environment={envWord(item)} onopen={() => open(item)} />
+    {@render overview(item)}
   {/if}
   </div>
 </PageBody>
 </div>
+
+{#snippet overview(item: ListItem)}
+  <ConnectionOverview {item} status={rowStatus(item)} environment={envWord(item)} onopen={() => open(item)}
+    check={connectionList.checks[item.id]} ontest={item.conn ? () => item.conn && void test(item.conn) : undefined} />
+{/snippet}
+
+{#if details}
+  <Modal title="Connection details" width={480} onclose={() => (detailsId = null)}>
+    {@render overview(details)}
+  </Modal>
+{/if}
 
 {#snippet rows(items: ListItem[])}
   {#each items as item (item.id)}
@@ -736,33 +676,45 @@
         strong
         selected={(preview ?? activeSearchItem)?.id === item.id}
         title={item.name}
-        word={testing[item.id] ? 'Testing…' : w?.word}
-        tone={w?.tone ?? ''}
+        word={viewport.isMobile ? undefined : testing[item.id] ? 'Testing…' : w?.word}
+        tone={viewport.isMobile ? '' : w?.tone ?? ''}
         tip={w?.tip}
         state={w?.word}
         onclick={() => open(item)}
         oncontextmenu={(e) => itemMenu(e, item)}
       >
         {#snippet titleEnd()}
-          {#if env}
+          {#if env && !viewport.isMobile}
             <EnvBadge env={item.environment} readOnly={item.readOnly} label={env} />
           {/if}
         {/snippet}
         {#snippet line3()}
+          {#if viewport.isMobile}
+            <span class="conn-compact-info">
+              <span>{KIND_LABEL[item.kind]}</span>
+              {#if env}<EnvBadge env={item.environment} readOnly={item.readOnly} label={env} />{/if}
+              <span>{testing[item.id] ? 'Testing…' : w?.word}{w?.latency ? ` · ${w.latency}` : ''}</span>
+            </span>
+          {:else}
           <Icon name={engineGlyph(item.kind)} size={12} />
           <span class="conn-meta ellipsis" dir="auto">
             {KIND_LABEL[item.kind]}{item.host ? ` · ${item.host}` : ''}{secLabel ? ` · ${secLabel}` : ''} · {w?.reason ?? (item.lastOpened ? `opened ${rel(item.lastOpened)}` : 'never opened')}
           </span>
           {#if w?.latency}<span class="conn-latency">{w.latency}</span>{/if}
+          {/if}
         {/snippet}
         {#snippet actions()}
-          <button class="icon-btn" aria-label="Actions for {item.name}" title="Actions" onpointerenter={() => warmRowAccess(item.conn)} onfocus={() => warmRowAccess(item.conn)} onclick={(e) => itemMenu(e, item)}><Icon name="more" size={14} /></button>
+          {#if viewport.isMobile && item.conn && !check && !liveStateOf(item).live}
+            {@const target = item.conn}
+            <button class="btn ghost small row-test" disabled={!!testing[item.id]} aria-label="Test {item.name}" onclick={() => void test(target)}>Test</button>
+          {/if}
+          <button class="icon-btn" aria-label="Actions for {item.name}"  title="Actions" onpointerenter={() => warmRowAccess(item.conn)} onfocus={() => warmRowAccess(item.conn)} onclick={(e) => itemMenu(e, item)}><Icon name="more" size={14} /></button>
         {/snippet}
       </InboxRow>
       {#if !testing[item.id] && check && !check.ok && item.conn}
         {@const failedConn = item.conn}
         <div class="conn-check-err">
-          <span class="conn-check-msg ellipsis" title={check.message}>{check.message || 'Test couldn’t complete'}</span>
+          <span class="conn-check-msg" title={check.message}>{check.message || 'Test couldn’t complete'}</span>
           <span class="conn-check-at">{rel(check.at)}</span>
           <button type="button" class="btn small ghost" onclick={() => void test(failedConn)}>Test again</button>
         </div>
@@ -794,6 +746,9 @@
 
 <style>
   .conn-root { height: 100%; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  /* The lazy sessions strip appears above the rows after the saved offset
+     has been restored. Native anchoring must not add its height a second time. */
+  .conn-root > :global(.page-body) { overflow-anchor: none; }
   .conn-root > :global(.page-header-bar .ph-sub) { font-variant-numeric: tabular-nums; }
   .conn-layout { min-inline-size: 0; } .conn-layout.split { display: grid; grid-template-columns: minmax(360px, 42%) minmax(0, 1fr); align-items: start; }
   .conn-page { display: flex; flex-direction: column; gap: var(--sp-3); padding-block: var(--sp-4) var(--sp-8); min-inline-size: 0; }
@@ -822,11 +777,23 @@
   .conn-search-hint .prod { color: var(--danger); font-weight: 600; }
   .kbd-hint { flex-shrink: 0; padding: 0 var(--sp-1); border: 1px solid var(--border); border-radius: var(--radius-s); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
   .conn-check-err { display: flex; align-items: center; gap: var(--sp-2); min-inline-size: 0; max-inline-size: 100%; padding: var(--sp-1) var(--sp-4) var(--sp-2); font-size: var(--fs-xs); color: var(--danger); }
-  .conn-check-msg { min-width: 0; flex: 1; }
+  .conn-check-msg { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+  .conn-compact-info { display: flex; flex-wrap: wrap; gap: 2px 6px; align-items: center; white-space: normal; }
+  .row-test { min-inline-size: 44px; min-block-size: 44px; padding-inline: 4px; }
+  @media (max-width: 1024px) {
+    .conn-page { padding: 0; }
+    .conn-row :global(.tr-row.two-line .tr-line) { height: auto; overflow: visible; }
+    .conn-row :global(.tr-title) { display: block; white-space: normal; text-wrap: balance; overflow-wrap: anywhere; }
+    .conn-row :global(.tr-status) { display: none; }
+    .conn-row :global(.tr-main) { padding-inline: var(--sp-2); }
+    .conn-check-err { display: grid; grid-template-columns: 1fr auto; }
+    .conn-check-msg { grid-column: 1 / -1; }
+    .conn-check-err button { min-block-size: 44px; }
+  }
   .conn-check-at { flex-shrink: 0; color: var(--text-dim); font-variant-numeric: tabular-nums; }
   .conn-latency { flex-shrink: 0; margin-inline-start: auto; padding-inline: 6px; border-radius: 999px; background: var(--surface-2); font-variant-numeric: tabular-nums; }
   @media (hover: hover) {
-    .conn-row:is(:hover, :focus-within) :global(.tr-l3) { padding-inline-end: calc(24px + var(--sp-2) + var(--sp-3) - var(--sp-5)); }
+    .conn-row:is(:hover, :focus-within) :global(.tr-l3) { padding-inline-end: var(--hit-min); }
   }
   .conn-empty-sec { margin: 0; padding: var(--sp-2) var(--sp-5); font-size: var(--fs-s); color: var(--text-dim); }
   .empty-alt { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--sp-2); margin-block-start: var(--sp-3); }

@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import { buildRepoPathMap, findRepoByPath, nextNeedsYouSession } from '../src/modules/agents/agentsInbox.ts';
-import { KEYMAP, keyContext, installKeyMap, routeFind } from '../src/lib/keys.ts';
+import { KEYMAP } from '../src/lib/shortcutSheet.ts';
+import { keyContext, installKeyMap, routeFind } from '../src/lib/keys.ts';
 import type { Repo, Session } from '../src/lib/api/types';
 
 function makeSession(id: string, workspace_id: string, title = `Session ${id}`, extra: Partial<Session> = {}): Session {

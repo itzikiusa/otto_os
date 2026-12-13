@@ -10,6 +10,7 @@
   // pane (a Grid pane, a phone with the keyboard up), never the window, and
   // always leaves the composer room.
   import { announceEdge } from '../../../lib/announce.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
   import { isTouchFirst } from '../../../lib/enterSends';
   import type { ApprovalDecision, RuntimeRequest } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -109,7 +110,12 @@
       const share = coarse ? (cur?.kind === 'question' ? 1 : 0.6) : 0.45;
       const h = pane.clientHeight;
       const room = h - (composer?.offsetHeight ?? 0) - 48;
-      maxH = Math.max(120, Math.round(Math.min(h * share, room)));
+      const approvalOnPhone = cur?.kind === 'approval' && (coarse || viewport.isPhone);
+      // Keep the command legible above a full touch row, even with an
+      // expanded path. The timeline can yield space on short screens.
+      maxH = approvalOnPhone
+        ? Math.min(Math.max(146, h - (composer?.offsetHeight ?? 0) - 16), Math.max(210, Math.round(h * share)))
+        : Math.max(120, Math.round(Math.min(h * share, room)));
     };
     measure();
     // Measured on the next frame: setting the cap inside the observer's own
@@ -193,15 +199,11 @@
         <strong>{headline}</strong>{#if question}{@const q = question.question_title ?? question.questions?.[0]?.header}{#if q}<span class="ad-what"> · {q}</span>{/if}{/if}
         {#if cwd && approval?.kind === 'command'}
           {@const base = cwd.replace(/\/+$/, '').split('/').at(-1)}
-          {#if cwd.length > 24 && base && base !== cwd}
-            <button type="button" class="ad-folder ellipsis" data-testid="approval-folder"
+          <button type="button" class="ad-folder ellipsis" data-testid="approval-folder"
               aria-label="Thread folder · {cwd}" aria-expanded={folderFor === curId} title="Thread folder · {cwd}"
               onclick={() => folderFor = folderFor === curId ? null : curId}>
-              <bdi dir="ltr">…/{base}</bdi>
-            </button>
-          {:else}
-            <span class="ad-folder ellipsis" data-testid="approval-folder" title="Thread folder · {cwd}"><bdi dir="ltr">{cwd}</bdi></span>
-          {/if}
+              <bdi dir="ltr">{cwd.length > 24 && base && base !== cwd ? '…/' + base : cwd}</bdi>
+          </button>
         {/if}
       </span>
       {#if cur.at}<time class="ad-when" datetime={cur.at}>{rel(cur.at)}</time>{/if}
@@ -329,6 +331,11 @@
     min-block-size: 0;
     min-inline-size: 0;
     overflow: hidden;
+  }
+  @media (pointer: coarse), (max-width: 640px) {
+    .ad-jump { min-block-size: 36px; }
+    .ad-approval { gap: 4px; padding-block: 4px; }
+    .ad-approval .ad-path { max-block-size: 2lh; }
   }
   .ad-body.ad-form {
     flex: 1 1 auto;

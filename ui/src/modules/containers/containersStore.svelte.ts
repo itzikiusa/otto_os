@@ -22,6 +22,7 @@ import type {
 import {
   applyPullStreamEvent,
   computeStackStats,
+  stackMemberSummary,
   containerActionConfirm,
   engineKindLabel,
   pickInitialContainer,
@@ -497,7 +498,7 @@ export class ContainersController {
       computeStackStats(this.containers).get(project),
     );
     if (prompt) {
-      const ok = await confirmer.ask(prompt.body, {
+      const ok = await confirmer.ask(prompt.body + stackMemberSummary(this.containers, project), {
         title: prompt.title,
         confirmLabel: prompt.confirmLabel,
         danger: prompt.danger,

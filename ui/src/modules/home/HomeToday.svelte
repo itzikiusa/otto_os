@@ -11,7 +11,7 @@
   // the cards.
   import { untrack } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
-  import ApprovalActions from '../../lib/components/ApprovalActions.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import InboxRow from '../../lib/components/InboxRow.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -22,9 +22,14 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { now, rel } from '../../lib/stores/now.svelte';
   import { today, type TodayRow } from './today.svelte';
+  import { isSlackPost } from '../../lib/slackMessage';
+  import { router } from '../../lib/router.svelte';
 
   let { paused = false }: { paused?: boolean } = $props();
 
+  // Most visits have no pending decisions. Load the decision sheet only
+  // when an actionable approval is present. The row itself always opens.
+  const actions = lazyComponent(() => import('../../lib/components/ApprovalActions.svelte'));
   const ROWS = 5;
   let expanded = $state<Record<string, boolean>>({});
 
@@ -132,6 +137,8 @@
       {:else}
         <div class="sec-card">
           {#each sec.rows.slice(0, expanded[sec.id] ? undefined : ROWS) as r (r.id)}
+            {@const post = r.approval && isSlackPost(r.approval) ? r.approval : null}
+            {@const review = post ? () => router.go(`mcp/home/${encodeURIComponent(post.id)}`) : null}
             <div class="sec-row" class:has-actions={!!r.approval}>
               <InboxRow
                 title={r.title}
@@ -144,7 +151,7 @@
                 onPage
                 testid="home-row-{r.id}"
                 state={sec.id}
-                onclick={r.open}
+                onclick={review ?? r.open}
               >
                 {#snippet context()}
                   {#if !r.project && r.kind}<span class="sec-kind ellipsis">{r.kind}</span>{/if}
@@ -153,21 +160,31 @@
                   <span class="sec-detail ellipsis" title={r.detail}>{r.detail}</span>
                 {/snippet}
               </InboxRow>
-              {#if r.approval}
+              {#if review}
+                <div class="sec-actions">
+                  <button type="button" class="btn" onclick={review}>Review message</button>
+                </div>
+              {:else if r.approval}
                 {@const appr = r.approval}
                 {@const err = today.decideErrors[appr.id]}
                 <div class="sec-actions">
-                  <ApprovalActions
-                    size="small"
-                    busy={today.deciding[appr.id] ?? null}
-                    disabled={!today.canDecideApproval(appr)}
-                    disabledReason={today.decideBlockedReason(appr)}
-                    denyTarget={appr.title}
-                    denyTitle="Deny approval request"
-                    testid={`home-approval-${appr.id}`}
-                    onapprove={() => void today.decideApproval(appr, true)}
-                    ondeny={(reason) => void today.decideApproval(appr, false, reason)}
-                  />
+                  {#if actions.component}
+                    <actions.component
+                      size="small"
+                      busy={today.deciding[appr.id] ?? null}
+                      disabled={!today.canDecideApproval(appr)}
+                      disabledReason={today.decideBlockedReason(appr)}
+                      denyTarget={appr.title}
+                      denyTitle="Deny approval request"
+                      testid={`home-approval-${appr.id}`}
+                      onapprove={() => void today.decideApproval(appr, true)}
+                      ondeny={(reason) => void today.decideApproval(appr, false, reason)}
+                    />
+                  {:else if actions.error}
+                    <LoadState variant="compact" what="approval actions" error={actions.error} onretry={() => actions.retry()} />
+                  {:else}
+                    <button class="btn small" disabled>Loading actions…</button>
+                  {/if}
                 </div>
                 {#if err}
                   <p class="sec-err" use:announceShown={{ text: err, assertive: true }}>{err}</p>

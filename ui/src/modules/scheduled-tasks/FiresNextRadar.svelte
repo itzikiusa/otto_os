@@ -98,11 +98,12 @@
 
 {#if upcoming.length > 0 || active.total > 0 || agentsLoadError}
   <section class="radar" aria-label="Fires next" data-testid="fires-next-radar">
+    {#if upcoming.length || active.total}
     <div class="radar-head">
       <Icon name="clock" size={13} />
       <h3>Fires next</h3>
       <!-- The tasks are listed right below: say what fires first, fold the rest. -->
-      <span class="radar-count" dir="auto">{#if upcoming.length}<button type="button" class="radar-first" onclick={() => openItem(upcoming[0])}>{upcoming[0].title}</button> · <RelTime iso={upcoming[0].nextAt} />{:else if agentsLoadError}Personal agent routines unavailable{:else}No upcoming runs scheduled{/if}</span>
+      <span class="radar-count" dir="auto">{#if upcoming.length}<button type="button" class="radar-first" onclick={() => openItem(upcoming[0])}>{upcoming[0].title}</button> · <RelTime iso={upcoming[0].nextAt} />{:else if !agentsLoadError}No upcoming runs scheduled{/if}</span>
       <span class="grow"></span>
       {#if active.total > 0}
         <button
@@ -117,6 +118,7 @@
         </button>
       {/if}
     </div>
+    {/if}
     {#if agentsLoadError}
       <LoadState what="personal agent routines" variant="compact" error={agentsLoadError} empty={!hasCachedRoutine} onretry={() => void loadWsAgents(wsId)} />
     {/if}

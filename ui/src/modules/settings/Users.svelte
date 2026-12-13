@@ -77,14 +77,7 @@
   let members: MemberEntry[] = $state([]);
   let matrixLoading = $state(false);
 
-  // ---- membership axis ----------------------------------------------------
-  //
-  // "By workspace" answers *who is in this workspace*; "By user" answers *which
-  // workspaces does this user reach* — the question you actually have when
-  // onboarding a shared account, which otherwise means re-picking the workspace
-  // dropdown once per workspace. Both drive the same
-  // `PUT /workspaces/{id}/members` (a full replace, so we keep every
-  // workspace's member list in hand).
+  // Both views use a full membership replacement for each workspace.
   let membershipAxis: 'workspace' | 'user' = $state('workspace');
   /** Selected user for the by-user view. */
   let memberUserId: string = $state('');
@@ -94,24 +87,32 @@
   let allMembersError = $state('');
   /** Workspace ids currently mid-save (disables that row's buttons). */
   let savingWs: string[] = $state([]);
+  let roleSaving = $state(false);
+  const savingRoles = $derived(roleSaving || savingWs.length > 0);
+  // Both views replace a complete member list. A late read from an inactive
+  // view must never replace a list accepted by the active editor.
+  let membershipRead = 0;
+  // Reopening A after B must not join A’s superseded request.
+  const readMembers = (id: string) => api.get<MemberEntry[]>(`/workspaces/${id}/members`, undefined, { noDedupe: true });
 
   /** Load every workspace's member list (by-user view needs them all). */
   async function loadAllMembers(): Promise<void> {
+    const read = ++membershipRead;
     allMembersLoading = true;
     allMembersError = '';
     try {
       const pairs = await Promise.all(
         ws.workspaces.map(async (w) =>
-          [w.id, await api.get<MemberEntry[]>(`/workspaces/${w.id}/members`)] as const,
+          [w.id, await readMembers(w.id)] as const,
         ),
       );
-      allMembers = Object.fromEntries(pairs);
+      if (read === membershipRead) allMembers = Object.fromEntries(pairs);
     } catch (e) {
       // Membership updates replace the full list. Never substitute an empty
       // list for an unreadable workspace, or the next edit removes its users.
-      allMembersError = loadErrorText(e);
+      if (read === membershipRead) allMembersError = loadErrorText(e);
     } finally {
-      allMembersLoading = false;
+      if (read === membershipRead) allMembersLoading = false;
     }
   }
 
@@ -125,7 +126,7 @@
     userId: string,
     role: WorkspaceRole | 'none',
   ): Promise<boolean> {
-    if (allMembersLoading || allMembersError || !allMembers[wsId] || savingWs.includes(wsId)) return false;
+    if (membershipAxis !== 'user' || roleSaving || allMembersLoading || allMembersError || !allMembers[wsId] || savingWs.includes(wsId)) return false;
     if (roleIn(wsId, userId) === role) return true;
     const current = allMembers[wsId] ?? [];
     const next = current.filter((m) => m.user_id !== userId);
@@ -181,34 +182,13 @@
   );
 
   // ---- feature grant matrix -----------------------------------------------
-  const FEATURE_LABELS: Record<Feature, string> = {
-    agents: 'Agents', connections: 'Connections', database: 'Database',
-    git: 'Git', issues: 'Issues', product: 'Product',
-    api_client: 'API Client', workflows: 'Workflows', channels: 'Channels',
-    skill_eval: 'Skills Evaluator', skills: 'Skills', insights: 'Insights',
-    usage: 'Usage', self_improvement: 'Self-Improvement', context: 'Context',
-    settings: 'Settings', users: 'Users', canvas: 'Canvas', design: 'Design Hall',
-    mcp: 'MCP Control Plane', scheduled_tasks: 'Scheduled Tasks',
-    browser: 'Browser',
-    aws: 'AWS — accounts', aws_s3: 'AWS — S3', aws_sqs: 'AWS — SQS', aws_ec2: 'AWS — EC2',
-    aws_athena: 'AWS — Athena', aws_eks: 'AWS — EKS', aws_rds: 'AWS — RDS', kubernetes: 'Kubernetes', containers: 'Containers', ci: 'CI/CD',
-  };
-  // Derived, never hand-listed: the grants PUT is a full replace, so a
-  // `Feature` missing from a hand-kept list was wiped on the next save. The
-  // `Record<Feature, …>` type makes a new feature a compile error here instead.
-  const ALL_FEATURES = Object.keys(FEATURE_LABELS) as Feature[];
-  const CAP_OPTIONS: Capability[] = ['none', 'view', 'edit', 'admin'];
-
+  import { FEATURE_LABELS, ALL_FEATURES, CAP_OPTIONS } from './featureGrants';
   /** Selected user for the grant matrix (non-root only). */
   let grantUserId: string = $state('');
   /** Working copy of grants for the selected user: feature → capability. */
   let grantMap: Record<string, Capability> = $state({});
   let grantLoading = $state(false);
-  // Grants apply on click, like the workspace roles above (one saving model
-  // per page — this used to be the one matrix with its own Save button, and
-  // an unsaved grant was silently lost on navigation). One PUT at a time: the
-  // endpoint replaces the whole grant list, so overlapping writes could
-  // interleave.
+  // Grants replace the entire feature list. Only allow one write at a time.
   let grantSaving = $state(false);
   // A failed grants load must never show every feature as "None" — the next
   // click would then write that over the user's real grants.
@@ -238,47 +218,47 @@
   });
 
   $effect(() => {
-    const id = matrixWs;
-    if (id === '') return;
-    void loadMatrix(id);
+    if (membershipAxis === 'workspace') {
+      if (matrixWs) void loadMatrix(matrixWs);
+    } else if (ws.workspaces.some(w => !allMembers[w.id])) {
+      void loadAllMembers();
+    }
+    return () => { membershipRead++; };
   });
 
   async function loadMatrix(id: string): Promise<void> {
+    const read = ++membershipRead;
     matrixLoading = true;
     matrixError = '';
     try {
-      const m = await api.get<MemberEntry[]>(`/workspaces/${id}/members`);
-      if (matrixWs === id) members = m;
+      const m = await readMembers(id);
+      if (read !== membershipRead || matrixWs !== id) return;
+      members = m;
+      if (allMembers[id]) allMembers = { ...allMembers, [id]: m };
     } catch (e) {
-      if (matrixWs === id) {
+      if (read === membershipRead && matrixWs === id) {
         members = [];
         matrixError = loadErrorText(e);
       }
     } finally {
-      if (matrixWs === id) matrixLoading = false;
+      if (read === membershipRead && matrixWs === id) matrixLoading = false;
     }
   }
 
-  // Auto-select first non-root user for the grant matrix when the list loads.
-  // Root only: a Users:Admin sees the section, but the grants routes stay root.
   $effect(() => {
-    if (auth.isRoot && grantUserId === '' && nonRootUsers.length > 0) {
-      grantUserId = nonRootUsers[0].id;
-    }
+    const first = nonRootUsers[0];
+    if (!first) return;
+    if (auth.isRoot && !grantUserId) grantUserId = first.id;
+    if (!memberUserId) memberUserId = first.id;
   });
 
-  // Auto-select the same user for the by-user membership view.
+  // Moving to another user or view also dismisses the previous save receipt.
   $effect(() => {
-    if (memberUserId === '' && nonRootUsers.length > 0) {
-      memberUserId = nonRootUsers[0].id;
-    }
-  });
-
-  // Load every workspace's members the first time the by-user view is opened.
-  $effect(() => {
-    if (membershipAxis === 'user' && ws.workspaces.length > 0 && Object.keys(allMembers).length === 0) {
-      void loadAllMembers();
-    }
+    void grantUserId;
+    void membershipAxis;
+    void memberUserId;
+    void matrixWs;
+    savedIn = null;
   });
 
   // Reload the grant map whenever the selected grant user changes.
@@ -288,20 +268,23 @@
     void loadGrants(id);
   });
 
+  let grantRead = 0;
   async function loadGrants(id: string): Promise<void> {
+    const read = ++grantRead;
+    const active = () => grantUserId === id && grantRead === read;
     grantLoading = true;
     grantError = '';
     grantMap = {};
     try {
-      const resp = await api.get<UserGrantsResp>(`/users/${id}/grants`);
-      if (grantUserId !== id) return;
+      const resp = await api.get<UserGrantsResp>(`/users/${id}/grants`, undefined, { noDedupe: true });
+      if (!active()) return;
       const m: Record<string, Capability> = {};
       for (const g of resp.grants) m[g.feature] = g.capability as Capability;
       grantMap = m;
     } catch (e) {
-      if (grantUserId === id) grantError = loadErrorText(e);
+      if (active()) grantError = loadErrorText(e);
     } finally {
-      if (grantUserId === id) grantLoading = false;
+      if (active()) grantLoading = false;
     }
   }
 
@@ -380,9 +363,8 @@
 
   /** A role write in flight (members PUT is a full replace: a second click
    *  racing the first would undo it), with the workspace it was made for. */
-  let roleSaving = $state(false);
   async function setRole(userId: string, role: WorkspaceRole | 'none'): Promise<void> {
-    if (roleSaving || matrixLoading || matrixError) return;
+    if (membershipAxis !== 'workspace' || savingRoles || matrixLoading || matrixError || !matrixWs) return;
     // Capture the workspace: the picker can change while the PUT is in flight,
     // and A's reply must never be cached or shown as B's (the next click
     // would then PUT A's members into B, dropping B's users).
@@ -420,7 +402,7 @@
   /** Apply one feature's capability now; revert the cell if the write fails. */
   async function setGrantCap(feature: Feature, cap: Capability): Promise<void> {
     const userId = grantUserId;
-    if (!userId || grantError || grantSaving || grantCapOf(feature) === cap) return;
+    if (!userId || grantLoading || grantError || grantSaving || grantCapOf(feature) === cap) return;
     const before = grantMap;
     const next = { ...grantMap, [feature]: cap };
     grantMap = next;
@@ -430,7 +412,7 @@
         .filter((f) => next[f] && next[f] !== 'none')
         .map((f) => ({ feature: f, capability: next[f] }));
       await api.put(`/users/${userId}/grants`, { grants });
-      flashSaved('grants');
+      if (grantUserId === userId) flashSaved('grants');
     } catch (e) {
       if (grantUserId === userId) grantMap = before;
       toastError(`Couldn’t change access to ${FEATURE_LABELS[feature]}`, e);
@@ -441,6 +423,8 @@
 
   function userMenu(e: MouseEvent, u: User): void {
     const items: MenuItem[] = [
+      { label: `@${u.username}`, disabled: true },
+      { separator: true },
       { label: 'Copy @username', icon: 'copy', action: () => void copyUsername(u) },
       { label: 'Copy as JSON', icon: 'copy', action: () => void copyUserJson(u) },
     ];
@@ -538,6 +522,7 @@
           class:active={membershipAxis === 'workspace'}
           aria-pressed={membershipAxis === 'workspace'}
           onclick={() => (membershipAxis = 'workspace')}
+          disabled={savingRoles}
           data-testid="membership-axis-workspace"
         >
           By workspace
@@ -546,6 +531,7 @@
           class:active={membershipAxis === 'user'}
           aria-pressed={membershipAxis === 'user'}
           onclick={() => (membershipAxis = 'user')}
+          disabled={savingRoles}
           data-testid="membership-axis-user"
         >
           By user
@@ -558,7 +544,7 @@
           {/each}
         </select>
       {:else}
-        <select class="input picker" bind:value={memberUserId} aria-label="User">
+        <select class="input picker" bind:value={memberUserId} aria-label="User" disabled={grantSaving || savingRoles} onchange={e => { if (auth.isRoot) grantUserId = e.currentTarget.value; }}>
           {#each nonRootUsers as u (u.id)}
             <option value={u.id}>{u.display_name} (@{u.username})</option>
           {/each}
@@ -566,6 +552,14 @@
       {/if}
     </div>
 
+    <p class="dim" role="status">
+      {#if membershipAxis === 'user' && memberUserId === grantUserId && auth.isRoot}
+        Feature grants for @{nonRootUsers.find(u => u.id === memberUserId)?.username} ·
+        {grantLoading ? 'Checking…' : grantError ? 'Unknown. Retry under Feature grants.' : 'Loaded. Review individual features below.'}
+      {:else}
+        Workspace roles are only part of access. {auth.isRoot ? 'Check each user’s feature grants below.' : 'Ask the owner to verify feature grants.'}
+      {/if}
+    </p>
     {#if membershipAxis === 'workspace'}
       {#if matrixLoading}
         <Skeleton rows={3} height={32} />
@@ -607,7 +601,7 @@
           Member of {memberWsCount} of {plural(ws.workspaces.length, 'workspace')}
         </span>
         <span class="grow"></span>
-        <span class="dim">Set all to</span>
+        <span class="dim">Set all workspaces to</span>
         <div class="segmented" role="group" aria-label="Set the role in every workspace">
           {#each roleOptions.filter((r) => r !== 'none') as r (r)}
             <button
@@ -669,7 +663,7 @@
     </p>
 
     <div class="urow controls">
-      <select class="input picker" bind:value={grantUserId} aria-label="User to grant features to">
+      <select class="input picker" bind:value={grantUserId} aria-label="User to grant features to" disabled={grantSaving}>
         {#each nonRootUsers as u (u.id)}
           <option value={u.id}>{u.display_name} (@{u.username})</option>
         {/each}

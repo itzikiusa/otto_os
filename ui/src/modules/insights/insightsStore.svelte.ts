@@ -2,6 +2,7 @@ import { SvelteMap } from 'svelte/reactivity';
 import { insightsApi } from '../../lib/api/insights';
 import type { InsightKind, InsightReport, InsightRunPeriod, InsightsConfig } from '../../lib/api/types';
 import { confirmer } from '../../lib/confirm.svelte';
+import { insightsReadError } from '../../lib/insightsReadError';
 import { loadErrorText } from '../../lib/loadError';
 import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
@@ -78,7 +79,7 @@ class CapabilitiesStore {
       this.loadErr = '';
       this.loadedOnce = true;
     } catch (e) {
-      if (!background || this.caps.length === 0) this.loadErr = loadErrorText(e);
+      if (!background || this.caps.length === 0) this.loadErr = insightsReadError('health', e);
     } finally {
       if (!background) this.loading = false;
     }
@@ -182,13 +183,13 @@ class InsightsStore {
     if (nextErrors) this.summaryError = nextErrors;
   }
 
-  async load(routeKey: string | null = null, forceSpinner = false): Promise<void> {
+  async load(routeKey: string | null = null, forceSpinner = false, refreshSchedule = true): Promise<void> {
     const background = !forceSpinner && this.loadedOnce;
     if (!background) {
       this.loading = true;
       this.loadError = null;
     }
-    void insightsApi
+    if (refreshSchedule) void insightsApi
       .getConfig()
       .then((c) => {
         this.schedule = c;
@@ -219,7 +220,7 @@ class InsightsStore {
       this.loadedOnce = true;
       void this.loadIndex();
     } catch (e) {
-      if (!background || this.reports.length === 0) this.loadError = loadErrorText(e);
+      if (!background || this.reports.length === 0) this.loadError = insightsReadError('reports', e);
     } finally {
       if (!background) this.loading = false;
     }

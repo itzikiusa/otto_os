@@ -1,4 +1,5 @@
 <script lang="ts">
+  import './graph/narrow.css';
   // Branches, history, then one shared detail slot (commit, changes or file
   // history). On phones, Branches pushes history and detail opens in a sheet.
   // The state lives in graph/*.svelte.ts behind narrow hosts: the data and
@@ -306,7 +307,7 @@
 
   <div class="graphview" class:touch={!viewport.isDesktop}>
   <GraphSearchBar {repoId} scope={data.scope} onscope={(s) => void data.setScope(s)} />
-  <div class="graph-panel" bind:this={vp.panelEl} onscroll={vp.onScroll}>
+  <div class="graph-panel" class:tight={vp.tight} bind:this={vp.panelEl} onscroll={vp.onScroll}>
     {#if data.commitsError && data.commits.length === 0}
       <LoadState what="commits" error={data.commitsError} empty loading={data.commitsLoading} onretry={() => data.retryCommits()} />
     {:else if data.commitsLoading}
@@ -325,8 +326,6 @@
         </div>
       {/if}
       <div class="graph-list">
-        <!-- Sticky column header: orients the zones so the ref gutter isn't
-             read as part of the commit text. -->
         <div class="graph-head" aria-hidden="true">
           <span class="gh-branch" title="Branch / tag">BRANCH / TAG</span>
           <!-- The label is hidden (not clipped to "GRA") when a 1-lane gutter is
@@ -580,11 +579,12 @@
         <span class="ci-subject">{row.commit.subject}</span>
       </div>
       <div class="ci-meta">
+        {#if vp.tight}<span class="mono ci-sha" dir="ltr">{row.commit.short_sha}</span>{/if}
         <span class="dim ci-author">{row.commit.author}</span>
         <span class="dim ci-date" title={fmtDateTitle(row.commit.date)}>{fmtDate(row.commit.date)}</span>
       </div>
     </div>
-    <span class="mono ci-sha" dir="ltr">{row.commit.short_sha}</span>
+    {#if !vp.tight}<span class="mono ci-sha" dir="ltr">{row.commit.short_sha}</span>{/if}
     </button>
   </div>
 {/snippet}

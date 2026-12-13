@@ -33,6 +33,8 @@ pub struct PushPreflightReq {
     pub branch: Option<String>,
     #[serde(default)]
     pub force: bool,
+    #[serde(default)]
+    pub expected_target: Option<crate::push::PushTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,23 +286,37 @@ impl LocalGit {
             Self::guard_ref(r)?;
         }
 
-        // Determine target ref, branch name, and base ref via `git2` (0 spawns).
-        let (target_ref, branch_name, target_exists) = crate::plumbing::resolve_preflight_target(
-            self.path().to_path_buf(),
-            branch_opt.map(str::to_string),
-        )
-        .await?;
-        if !target_exists {
-            return Ok(PushPreflightResp::empty());
-        }
+        let (target_ref, base_ref) = if let Some(expected) = &req.expected_target {
+            // Scan the immutable source, never a local branch named after
+            // the remote destination (which may not even exist locally).
+            if self.push_target().await.as_ref().ok() != Some(expected) {
+                return Err(Error::Conflict(
+                    "push target changed — refresh and review again".into(),
+                ));
+            }
+            (expected.source_sha.clone(), expected.remote_sha.clone())
+        } else {
+            // Determine target ref, branch name, and base ref via `git2` (0 spawns).
+            let (target_ref, branch_name, target_exists) =
+                crate::plumbing::resolve_preflight_target(
+                    self.path().to_path_buf(),
+                    branch_opt.map(str::to_string),
+                )
+                .await?;
+            if !target_exists {
+                return Ok(PushPreflightResp::empty());
+            }
 
-        let base_ref = crate::plumbing::resolve_preflight_base(
-            self.path().to_path_buf(),
-            remote_opt.map(str::to_string),
-            branch_name,
-            target_ref.clone(),
-        )
-        .await;
+            let base_ref = crate::plumbing::resolve_preflight_base(
+                self.path().to_path_buf(),
+                remote_opt.map(str::to_string),
+                branch_name,
+                target_ref.clone(),
+            )
+            .await;
+
+            (target_ref, base_ref)
+        };
 
         let range_arg = match base_ref {
             Some(ref base) => format!("{base}..{target_ref}"),
@@ -522,8 +538,17 @@ impl LocalGit {
     /// through it; a person's push skips it only after the confirm listed the
     /// findings (`preflight_ack`).
     pub async fn refuse_secret_push(&self, branch: Option<&str>) -> Result<()> {
+        self.refuse_unreviewed_secrets(branch, None).await
+    }
+
+    pub(crate) async fn refuse_unreviewed_secrets(
+        &self,
+        branch: Option<&str>,
+        target: Option<&crate::push::PushTarget>,
+    ) -> Result<()> {
         let req = PushPreflightReq {
             branch: branch.map(str::to_string),
+            expected_target: target.cloned(),
             ..Default::default()
         };
         let found = self.push_preflight(&req).await?.secrets;

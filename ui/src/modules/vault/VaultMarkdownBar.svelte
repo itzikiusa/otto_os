@@ -83,8 +83,14 @@
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'start' });
   }
 
+  let width = $state(0);
+  // Reserve space for Heading, More and the entire Sync scroll control,
+  // including the larger touch targets used on tablets.
+  const visible = $derived(Math.max(0, Math.floor((width - (splitMode ? 222 : 122)) / 48)));
+
   function moreMenu(e: MouseEvent): void {
     ctxMenu.showAt(e.currentTarget as HTMLElement, [
+      ...BUTTONS.slice(visible).map(b => ({ label: b.label, icon: b.icon, hint: b.keys, action: () => run(b.cmd) })),
       {
         label: 'Format table',
         icon: 'format',
@@ -99,7 +105,7 @@
   const keepFocus = (e: Event): void => e.preventDefault();
 </script>
 
-<div class="vmd-row" role="toolbar" aria-label="Markdown formatting" data-testid="vault-md-toolbar">
+<div class="vmd-row" bind:clientWidth={width} role="toolbar" aria-label="Markdown formatting" data-testid="vault-md-toolbar">
   <button
     type="button"
     class="vmd-btn"
@@ -111,7 +117,7 @@
   >
     <span class="vmd-glyph">H</span><Icon name="chevronDown" size={12} />
   </button>
-  {#each BUTTONS as b (b.id)}
+  {#each BUTTONS.slice(0, visible) as b (b.id)}
     <button
       type="button"
       class="vmd-btn"

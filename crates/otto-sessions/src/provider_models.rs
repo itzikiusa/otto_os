@@ -593,7 +593,9 @@ fn fallback_claude_models() -> Vec<ProviderModelOption> {
 
 /// A named login has its own model list. An empty or missing cache means
 /// unknown, never the default login's list. Parse the large cache off-runtime.
-pub(crate) async fn account_codex_models(home: PathBuf) -> Vec<ProviderModelOption> {
+pub(crate) async fn account_codex_models(
+    home: PathBuf,
+) -> (Vec<ProviderModelOption>, Option<std::time::SystemTime>) {
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
         const MAX: u64 = 8 * 1024 * 1024;
@@ -601,16 +603,17 @@ pub(crate) async fn account_codex_models(home: PathBuf) -> Vec<ProviderModelOpti
         if !std::fs::symlink_metadata(&home).is_ok_and(|m| m.is_dir())
             || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX)
         {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let mut raw = String::new();
         let Ok(file) = std::fs::File::open(path) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
+        let modified = file.metadata().ok().and_then(|meta| meta.modified().ok());
         if file.take(MAX + 1).read_to_string(&mut raw).is_err() || raw.len() as u64 > MAX {
-            return Vec::new();
+            return (Vec::new(), None);
         }
-        parse_codex_models_cache_json(&raw)
+        (parse_codex_models_cache_json(&raw), modified)
     })
     .await
     .unwrap_or_default()

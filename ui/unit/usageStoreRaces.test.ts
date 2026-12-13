@@ -59,10 +59,11 @@ test('an export is named after the window its rows are from', () => {
   const files: string[] = [];
   const usage = store(async () => ({}), { files });
   usage.summary = summary(7, 'shown');
+  usage.summaryAt = Date.parse('2026-12-12T13:00:00Z');
   usage.days = 180; // picked, not loaded yet
   usage.exportProvidersCsv();
   usage.exportSummaryJson();
-  assert.deepEqual(files, ['otto-usage-providers-7d.csv', 'otto-usage-summary-7d.json']);
+  assert.deepEqual(files, ['otto-usage-providers-7d-otto-2026-12-12.csv', 'otto-usage-summary-7d-otto-2026-12-12.json']);
 });
 
 test('after an export, the page report reloads slim (no day×model table, 1000 sessions)', async () => {
@@ -79,7 +80,7 @@ test('saveConfig resolves false when the daemon refuses, and the sheet stays ope
   assert.equal(await usage.saveConfig({ enabled: true, retention_days: 30, metrics_interval_secs: 60, clickhouse_path: '' }), false);
   let closed = 0;
   const sheet = componentFunctions(new URL('../src/modules/usage/StorageSettings.svelte', import.meta.url), ['save'], {
-    usage, onclose: () => closed++, retention: 30, interval: 60, chPath: '/bad',
+    usage, onclose: () => closed++, retention: 30, retainTitles: false, interval: 60, chPath: '/bad',
   });
   await sheet.save();
   assert.equal(closed, 0);
@@ -128,6 +129,7 @@ test('an aborted limits read never replaces a newer answer or makes an old answe
   const first = deferred<unknown>();
   let tick!: (s: AbortSignal) => Promise<unknown>;
   const { limits } = loadSource(new URL('../src/lib/stores/usageLimits.svelte.ts', import.meta.url), {
+    './now.svelte': { nowMinute: () => Date.now() },
     '../api/client': { api: { get: () => first.promise } },
     '../loadError': { loadErrorText: String },
     '../poll': { pollWhileVisible: (fn: typeof tick) => { tick = fn; return { stop() {}, now() {} }; } },
@@ -177,4 +179,137 @@ test('a cached range older than the refresh interval fetches again, even with au
   t.mock.timers.tick(60_001);
   await usage.setDays(30);
   assert.equal(usage.summary.tag, '2');
+});
+
+test('a pending journal does not advance the confirmed time or replace the previous window', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  let pending = false;
+  const usage = store(async (path) => {
+    if (path === '/usage/status') return { available: true };
+    if (pending) throw new Error('Recent usage is still pending.');
+    return summary(30, 'confirmed');
+  });
+  usage.admin = false;
+  await usage.loadAll();
+  t.mock.timers.tick(20_000);
+  pending = true;
+  await usage.loadAll();
+  assert.equal(usage.summaryAt, 1000);
+  assert.equal(usage.summary.tag, 'confirmed');
+  assert.match(usage.summaryError, /pending/);
+  pending = false;
+  await usage.loadAll();
+  assert.equal(usage.summaryAt, 21_000);
+  assert.equal(usage.summaryError, null);
+});
+
+test('an unfocused minute advances the reset clock without a read or suppressing the focus refresh', async () => {
+  let minute = Date.now();
+  let tick!: (s: AbortSignal) => Promise<unknown>;
+  let count = 0;
+  const { limits } = loadSource(new URL('../src/lib/stores/usageLimits.svelte.ts', import.meta.url), {
+    './now.svelte': { nowMinute: () => minute },
+    '../api/client': { api: { get: async () => { count++; return { generated_at: new Date().toISOString(), accounts: [] }; } } },
+    '../loadError': { loadErrorText: String },
+    '../poll': { pollWhileVisible: (fn: typeof tick) => { tick = fn; return { stop() {}, now() {} }; } },
+  }, { document: { hasFocus: () => false } });
+  const off = limits.mount();
+  await tick(new AbortController().signal);
+  const successful = limits.lastReadAt;
+  minute = successful + 60_000;
+  await tick(new AbortController().signal);
+  assert.equal(limits.now, minute);
+  assert.equal(limits.lastReadAt, successful);
+  assert.equal(count, 1);
+  off();
+});
+
+test('a newer envelope cannot roll back a profile, restore a removed account or outlive sign-out', () => {
+  const { limits } = loadSource(new URL('../src/lib/stores/usageLimits.svelte.ts', import.meta.url), {
+    './now.svelte': { nowMinute: () => Date.now() },
+    '../api/client': { api: {} }, '../loadError': { loadErrorText: String }, '../poll': {},
+  });
+  const time = (hour: number) => new Date(Date.UTC(2026, 11, 12, hour)).toISOString();
+  const row = (key: string, hour: number) => ({ key, provider: 'codex', source: 'account', account_id: key, taken_at: time(hour), status: 'ok' });
+  limits.set({ generated_at: time(14), accounts: [row('work', 14), row('home', 13)] });
+  limits.set({ generated_at: time(15), accounts: [row('work', 12)] });
+  assert.equal(limits.data.accounts.length, 1);
+  assert.equal(limits.data.accounts[0].taken_at, time(14));
+  assert.equal(limits.data.accounts[0].status, 'stale');
+  limits.resetAuthContext();
+  assert.equal(limits.data, null);
+  limits.set({ generated_at: time(16), accounts: [row('work', 12)] });
+  assert.equal(limits.data.accounts[0].taken_at, time(12));
+});
+
+test('provider projections stay Otto-only after scope changes and a budget save clears the stale status', async () => {
+  const cap = { rows: [{ scope: 'provider', key: 'codex' }], config: { window_days: 30 } };
+  const calls: string[] = [];
+  const usage = store(async path => {
+    calls.push(path);
+    if (path === '/usage/status') return { available: true };
+    if (path === '/usage/budgets') return cap;
+    return { ...summary(30, 'confirmed'), daily_models: [{ provider: 'codex', cost_usd: path.includes('otto_only=true') ? 10 : 910 }] };
+  }, { put: async () => cap });
+  await usage.loadAll();
+  assert.equal(usage.budgetHistory[0].cost_usd, 10);
+  await usage.setOttoOnly(false);
+  assert.equal(usage.summary.daily_models[0].cost_usd, 910);
+  await usage.loadAll();
+  await flush();
+  assert.equal(usage.budgetHistory[0].cost_usd, 10);
+  assert.equal(calls.filter(path => path.includes('otto_only=true')).length, 2);
+  usage.budgetsError = 'unavailable';
+  await usage.saveBudgets(cap.config);
+  assert.equal(usage.budgetsError, null);
+});
+
+test('a recovering database keeps the last confirmed reading, but disabling it or changing accounts clears it', async () => {
+  let status: { available: boolean; enabled: boolean; outage_since?: string } = { available: true, enabled: true };
+  const usage = store(async path => path === '/usage/status' ? status : summary(path.includes('days=7&') ? 7 : 30, 'confirmed'));
+  usage.admin = false;
+  await usage.loadAll();
+  const at = usage.summaryAt;
+  status = { available: false, enabled: true, outage_since: new Date().toISOString() };
+  await usage.loadAll();
+  assert.equal(usage.summary.days, 30);
+  assert.equal(usage.summaryAt, at);
+  assert.match(usage.summaryError, /unavailable/);
+  status = { available: true, enabled: true };
+  await usage.setDays(7);
+  assert.equal(usage.summaryError, null);
+  assert.equal(usage.summary.days, 7);
+  status = { available: false, enabled: false };
+  await usage.loadAll();
+  assert.equal(usage.summary, null);
+  assert.equal(usage.summaryAt, null);
+  status = { available: true, enabled: true };
+  await usage.loadAll();
+  usage.resetAuthContext();
+  assert.equal(usage.summary, null);
+  assert.equal(usage.summaryAt, null);
+});
+
+test('anonymous provider roots may change and must trust the daemon’s home-scoped snapshot', () => {
+  const { limits } = loadSource(new URL('../src/lib/stores/usageLimits.svelte.ts', import.meta.url), {
+    './now.svelte': { nowMinute: () => Date.now() },
+    '../api/client': { api: {} }, '../loadError': { loadErrorText: String }, '../poll': {},
+  });
+  const home = { key: 'codex:default', provider: 'codex', source: 'default', account_id: null, status: 'ok' };
+  limits.set({ generated_at: '2026-12-12T15:00:00Z', accounts: [{ ...home, taken_at: '2026-12-12T14:30:00Z' }] });
+  limits.set({ generated_at: '2026-12-12T16:00:00Z', accounts: [{ ...home, taken_at: '2026-12-12T12:30:00Z' }] });
+  assert.equal(limits.data.accounts[0].taken_at, '2026-12-12T12:30:00Z');
+});
+
+test('opting out cannot expose an old title through a stale summary or report if the replacement fails', async () => {
+  const status = { available: true, retain_session_titles: false };
+  const usage = store(async path => {
+    if (path === '/usage/status') return status;
+    throw new Error('offline');
+  }, { put: async () => status });
+  usage.status = { available: true };
+  usage.summary = usage.report = { sessions: [{ title: 'Sensitive name', historical: true }] };
+  assert.equal(await usage.saveConfig({ retain_session_titles: false }), true);
+  assert.equal(usage.summary, null);
+  assert.equal(usage.report, null);
 });

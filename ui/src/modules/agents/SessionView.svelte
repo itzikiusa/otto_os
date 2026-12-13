@@ -210,8 +210,8 @@
   const kbFocused = $derived(focused || (!showClose && ws.activeSessionId === sessionId));
   let termRef = $state<LazyTerminal | null>(null);
   $effect(() => {
-    // A late terminal mount must not steal input from the command bar or a dialog.
-    if (kbFocused && !readOnly && !untrack(() => viewport.isPhone) && canAutoFocus(headEl)) termRef?.focus();
+    // The same leaf can switch sessions without changing kbFocused. Respect dialogs on either entry path.
+    if (kbFocused && sessionId && !readOnly && !untrack(() => viewport.isPhone) && canAutoFocus(headEl)) termRef?.focus();
   });
   let draftTitle = $state('');
   let attachIssueOpen = $state(false);

@@ -6,18 +6,21 @@
   // `database.setVar` and re-runs. Opened by Run when a value is missing and
   // when a saved query containing placeholders is opened.
   import { untrack } from 'svelte';
+  import { announceShown } from '../../lib/announce.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { defaultVarSpec, type VarSpec } from '../../lib/database/sql-util';
 
   interface Props {
     /** The names still lacking a value, in statement order. */
     names: string[];
+    destination: string;
+    changed: boolean;
     /** The tab's current specs (type / escape are kept even when the value is empty). */
     vars: Record<string, VarSpec>;
     onsubmit: (vals: Record<string, VarSpec>) => void;
     oncancel: () => void;
   }
-  let { names, vars, onsubmit, oncancel }: Props = $props();
+  let { names, destination, changed, vars, onsubmit, oncancel }: Props = $props();
 
   // Local drafts seeded ONCE from the tab's specs (the owner mounts a fresh
   // prompt per run, so the initial props are the whole story) — nothing is
@@ -25,10 +28,11 @@
   let drafts = $state<Record<string, VarSpec>>(
     untrack(() => Object.fromEntries(names.map((n) => [n, { ...(vars[n] ?? defaultVarSpec()) }]))),
   );
+  const changedMessage = 'Target changed. Close this prompt and run again to confirm the new destination.';
   const missing = $derived(names.filter((n) => !drafts[n]?.skip && !(drafts[n]?.value ?? '').trim()));
 
   function submit(): void {
-    if (missing.length > 0) return;
+    if (changed || missing.length > 0) return;
     onsubmit(drafts);
   }
   function onKeydown(e: KeyboardEvent): void {
@@ -41,6 +45,8 @@
 
 <Modal title="Query variables" width={480} onclose={oncancel}>
   <div class="vp" data-testid="vars-prompt">
+    <strong class="vp-target">{destination}</strong>
+    {#if changed}<p class="vp-changed" use:announceShown={{ text: changedMessage, assertive: true }}>{changedMessage}</p>{/if}
     <p class="vp-hint">
       This query references {names.length === 1 ? 'a variable' : `${names.length} variables`} without a
       value. Fill them in to run, or tick skip to leave one in the query as written — values are
@@ -79,7 +85,7 @@
 
   {#snippet footer()}
     <button class="btn" onclick={oncancel}>Cancel</button>
-    <button class="btn primary" disabled={missing.length > 0} onclick={submit} title={missing.length > 0 ? `Still missing: ${missing.join(', ')}` : 'Run with these values (Enter)'}>Run</button>
+    <button class="btn primary" disabled={changed || missing.length > 0} onclick={submit} title={missing.length > 0 ? `Still missing: ${missing.join(', ')}` : 'Run with these values (Enter)'}>Run</button>
   {/snippet}
 </Modal>
 
@@ -89,6 +95,8 @@
     flex-direction: column;
     gap: 8px;
   }
+  .vp-target { overflow-wrap: anywhere; }
+  .vp-changed { color: var(--danger); }
   .vp-hint {
     margin: 0 0 4px;
     font-size: var(--fs-s);
@@ -121,5 +129,12 @@
     gap: 4px;
     font-size: var(--fs-xs);
     color: var(--text-dim);
+  }
+  @media (max-width: 640px) {
+    .vp-row { flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); }
+    .vp-name { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; }
+    .vp-input { flex: 1 1 112px; min-width: 96px; }
+    .vp-esc, .vp-type, .vp-input { min-height: 44px; }
+    .vp-esc { min-width: 44px; }
   }
 </style>

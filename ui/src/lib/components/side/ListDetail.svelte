@@ -36,6 +36,7 @@
   //   </ListDetail>
   import { getContext, setContext, tick, untrack, type Snippet } from 'svelte';
   import { canAutoFocus } from '../../dialogFocus';
+  import Drawer from '../../../shell/Drawer.svelte';
   import PaneDivider from '../PaneDivider.svelte';
   import { viewport } from '../../stores/viewport.svelte';
   import { pageNav } from './pageNav.svelte';
@@ -60,6 +61,9 @@
     empty?: boolean;
     /** Rich rows (pull requests): 420 · 280–720 instead of 280 · 220–420. */
     wide?: boolean;
+    /** Keep the editor mounted and offer the list as a drawer when space is tight. */
+    drawerBelow?: number;
+    drawerOpen?: boolean;
     /** A default inside the range (Settings 240). */
     defaultWidth?: number;
     /** Old storage keys, read once. */
@@ -70,7 +74,7 @@
     testid?: string;
     children: Snippet;
   }
-  let { module, pane = 'list', name, open, onback, title, empty = false, wide = false, defaultWidth, legacy, list, detail, testid, children }: Props = $props();
+  let { module, pane = 'list', name, open, onback, title, empty = false, wide = false, drawerBelow = 0, drawerOpen = $bindable(false), defaultWidth, legacy, list, detail, testid, children }: Props = $props();
 
   // svelte-ignore state_referenced_locally
   const range = wide ? WIDE_LIST_PANE : LIST_PANE;
@@ -87,6 +91,8 @@
   // A phone, or a phone on its side (viewport.navDrawer), or a nested list
   // with no room beside its content (nestedPush): the list pushes.
   const phone = $derived(viewport.navDrawer || nestedPush(rowW, range, !!parent));
+  const drawer = $derived(!phone && drawerBelow > 0 && (rowW ? rowW < drawerBelow : viewport.isTablet));
+  $effect(() => { if (!drawer && drawerOpen) drawerOpen = false; });
   const max = $derived(fitPaneMax(rowW, range));
   const listShown = $derived(!empty && (phone ? !open : !hidden));
   const contentShown = $derived(empty || !phone || open);
@@ -133,6 +139,7 @@
   });
 
   function setHidden(h: boolean): void {
+    if (drawer) { drawerOpen = !h; return; }
     hidden = h;
     savePaneHidden(store, module, pane, h);
   }
@@ -145,7 +152,7 @@
     },
     depth,
     get canHide() {
-      return !phone && !empty;
+      return !phone && !empty && !drawer;
     },
     get phoneList() {
       return phoneList;
@@ -169,15 +176,19 @@
       depth,
       active: () => visible() && rowW > 0,
       back: () => (phone && open && !empty ? { label: name, onclick: onback, title } : null),
-      show: () => (!phone && hidden && !empty ? { label: name, onclick: () => setHidden(false) } : null),
-      toggle: () => (!phone && !empty ? () => setHidden(!hidden) : null),
+      show: () => (!phone && (drawer || hidden) && !empty ? { label: name, onclick: () => setHidden(false) } : null),
+      toggle: () => (!phone && !empty ? () => setHidden(drawer ? drawerOpen : !hidden) : null),
       listPage: () => (phoneList ? header : null),
     }),
   );
 </script>
 
 <div class="ld" class:phone bind:clientWidth={rowW} data-testid={testid}>
-  {#if !empty}
+  {#if !empty && drawer}
+    <Drawer bind:open={drawerOpen} side="left" label={name} title={name}>
+      <ListHost {ctx}>{@render list()}</ListHost>
+    </Drawer>
+  {:else if !empty}
     <div
       bind:this={listEl}
       class="ld-list"

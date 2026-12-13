@@ -13,6 +13,7 @@
   import AgentChip from '../../lib/components/AgentChip.svelte';
   import { personalAgents } from '../../lib/stores/personalAgents.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
@@ -139,14 +140,21 @@
     phoneOpen = true;
   }
 
+  const channelName = { allowEmpty: true, validate: (value: string) => value.trim() ? null : 'Enter a channel name.' };
   /** The list pane's +: name the channel, then open it. */
   async function createRoom(): Promise<void> {
-    const name = (await confirmer.promptText('Channel name', { title: 'New channel', confirmLabel: 'Create' }))?.trim();
-    if (!name || !ws.currentId || busy) return;
+    const workspaceId = ws.currentId;
+    if (!workspaceId) return;
+    const name = (await confirmer.promptText('Channel name', {
+      ...channelName, title: 'New channel', confirmLabel: 'Create',
+      validate: value => channelName.validate(value) ?? (busy ? 'The previous channel is still being created. Try again in a moment.' : null),
+    }))?.trim();
+    if (!name || workspaceId !== ws.currentId || busy) return;
     busy = true;
     createError = '';
     try {
-      open(await personalAgents.createRoom(ws.currentId, name));
+      const id = await personalAgents.createRoom(workspaceId, name);
+      if (workspaceId === ws.currentId) open(id);
     } catch (e) {
       createError = `Couldn’t create the channel. ${loadErrorText(e)}`;
     } finally {
@@ -160,7 +168,7 @@
         label: 'Rename',
         icon: 'edit',
         action: async () => {
-          const name = await confirmer.promptText('Channel name', { title: 'Rename channel', confirmLabel: 'Rename', initial: r.room.name });
+          const name = await confirmer.promptText('Channel name', { ...channelName, title: 'Rename channel', confirmLabel: 'Rename', initial: r.room.name });
           // A blank (or whitespace-only) name is not a rename.
           const trimmed = name?.trim();
           if (trimmed && trimmed !== r.room.name) {
@@ -230,7 +238,8 @@
 <div class="rooms">
 <ListDetail module="personal-agents" pane="channels" name="Channels" open={phoneOpen} onback={() => (phoneOpen = false)} empty={!roomsLoading && !roomsError && rooms.length === 0} legacy={{ w: 'personalAgents.rooms.listW' }}>
   {#snippet list()}
-    <ListPane count={roomsLoading || roomsError ? null : rooms.length} primary={canEdit ? { icon: 'plus', label: 'New channel', onclick: () => void createRoom(), testid: 'pa-new-channel' } : undefined} testid="pa-channels">
+    <ListPane loading={viewport.navDrawer && roomsLoading} error={viewport.navDrawer ? roomsError : null} onretry={reloadRooms}
+      count={roomsLoading || roomsError ? null : rooms.length} primary={canEdit ? { icon: 'plus', label: 'New channel', onclick: () => void createRoom(), testid: 'pa-new-channel' } : undefined} testid="pa-channels">
       {#if createError}<div class="err" use:announceShown={{ text: createError, assertive: true }}>{createError}</div>{/if}
       {#each rooms as r (r.room.id)}
         <SideRow

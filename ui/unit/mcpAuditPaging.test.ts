@@ -14,7 +14,7 @@ test('Load more pages the applied filters, not the half-typed tool box', async (
       PAGE: 200, generation: 0, nextOffset: 0, hasMore: false, loading: false, loadingMore: false,
       moreError: null, loadError: null, rows: [],
       applied: { server: '', tool: '', decision: '' }, filtered: false,
-      fServer: 'srv', fTool: ' fs.read ', fDecision: 'denied',
+      fServer: 'srv', fTool: ' fs.read ', fDecision: 'denied', fRule: 'rule-one',
       loadErrorText: (e: Error) => e.message,
       mcpCpApi: {
         cpAudit: async (q: Record<string, unknown>) => {
@@ -27,7 +27,9 @@ test('Load more pages the applied filters, not the half-typed tool box', async (
   await s.load();
   s.fTool = 'shell.ex'; // typed, not applied
   s.fDecision = '';
+  s.fRule = 'rule-two';
   await s.loadMore();
+  assert.deepEqual(calls.map((c) => c.rule_id), ['rule-one', 'rule-one']);
   assert.deepEqual(calls.map((c) => [c.server_id, c.tool, c.decision, c.offset]), [
     ['srv', 'fs.read', 'denied', 0],
     ['srv', 'fs.read', 'denied', 200],
@@ -47,7 +49,7 @@ test('a filter change during Load more does not leave Load more stuck', async ()
       PAGE: 200, generation: 0, nextOffset: 0, hasMore: false, loading: false, loadingMore: false,
       moreError: null, loadError: null, rows: [],
       applied: { server: '', tool: '', decision: '' }, filtered: false,
-      fServer: '', fTool: '', fDecision: '',
+      fServer: '', fTool: '', fDecision: '', fRule: '',
       loadErrorText: (e: Error) => e.message,
       mcpCpApi: {
         cpAudit: (q: Record<string, unknown>) => {

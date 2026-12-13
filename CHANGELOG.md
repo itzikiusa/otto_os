@@ -5,6 +5,16 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.19
+
+- **Move between phone and desktop.** The device typing in an Agents terminal controls its grid. The other device follows without resizing it. Pull down to refresh the Agents list, Threads inbox, Connections and Git changes.
+- **Keep your place in Threads.** Read older messages while output arrives, change the reading layout, and open files at the linked line. Effort choices stay reachable on narrow screens.
+- **See where your tokens went.** Usage leads with tokens and plan limits. Filter history by provider, named account or feature, and load older sessions beyond the first 1,000. Sessions with no reported counters have a separate label. Codex subagents with known parents, IDE sessions and Git drafts are easier to trace.
+- **Keep the context for older work.** When recording is on, deleting a session keeps usage metadata. Settings in Usage let you hide past titles and stop saving new ones. A title can include part of your first message. Earlier deletions may lack these details.
+- **Compare layouts.** In Settings → Appearance, compare desktop and phone previews, try a palette independently of the layout, and undo a change.
+- **Check before acting.** Review plugin permissions and replacements before installing. Review the full Slack message, sender and destination from Home or MCP. Git and Connections keep drafts and destinations visible in compact layouts.
+- **Return to work across Otto.** Vault restores the reading position in Split. Settings keeps actions reachable when you resize. Insights shows which reports are due in your time zone. Remote computers can have a name and always show the destination before you open a separate sign-in.
+
 ### What's new in 0.7.18
 
 - **Threads keeps your place.** Opening a link, clicking the side panel button and pressing ⌘J use the same panel. Reopen it to return to the same file and scroll position. Workspace tools are available from the View menu.

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { announce } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
+  import { pullToRefresh } from '../../lib/pullToRefresh';
   // The working tree, shared by History, Threads and the Git side panel.
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { onDestroy, tick, untrack } from 'svelte';
@@ -18,7 +19,7 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { repoDiffFileLoader } from '../../lib/diff/diff-load';
-  import Badge from '../../lib/components/Badge.svelte';
+  import WipConflicts from './wip/WipConflicts.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { lsGet, lsSet } from '../../lib/storage';
@@ -27,14 +28,14 @@
   import { wipRowNav } from './wip/wipRowNav';
   import { wipLineCounts } from './wip/wipLineCounts.svelte';
   import {
-    AUTO_COLLAPSE_FILES, KIND_WORD, bucketChanges, conflictWord, buildTree, discardConfirm, filterChanges, optimisticStage, listRows, splitCommitMessage, splitPath, treeRows, wipCountInputs,
+    AUTO_COLLAPSE_FILES, bucketChanges, buildTree, discardConfirm, filterChanges, optimisticStage, listRows, splitCommitMessage, treeRows, wipCountInputs,
     type LineCounts, type Row, type TFolder, type WipSection as Section,
   } from './wip/wipTree';
   import { openWipFileMenu, openWipFolderMenu } from './wip/wipMenus';
-  import { takeSide } from './wip/wipConflict';
+  import WipReviewBar from './wip/WipReviewBar.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { cancelDraft, composerMessage, draftInFlight, draftText, liveDraftText, onDraftText, readComposer, startDraft, streamCommitDraft, takePendingDraft, undoCommit, watchComposer, writeComposer } from './commitComposer';
+  import { activateComposer, cancelDraft, composerMessage, draftInFlight, draftText, liveDraftText, onDraftText, readComposer, startDraft, streamCommitDraft, takePendingDraft, undoCommit, watchComposer, writeComposer } from './commitComposer';
   import { createPushPreview } from './pushPreview.svelte';
   import { formatPushTargetLabel, runPush } from './pushFlow';
 
@@ -61,12 +62,44 @@
 
   // Single-pass classification over `status.changes` (wip/wipTree.ts).
   const changeBuckets = $derived(bucketChanges(status.changes));
-
   const conflicted = $derived(changeBuckets.conflicted);
   const unstaged = $derived(changeBuckets.unstaged);
   const untracked = $derived(changeBuckets.untracked);
   const staged = $derived(changeBuckets.staged);
+  // Optional review-first layout. Its count comes from git, so partial files
+  // stay in the queue until the last unstaged hunk is actually included.
+  const reviewKey = 'otto_git_review_first';
+  let reviewFirst = $state(lsGet(reviewKey) === '1');
+  let reviewing = $state(false);
   let materialized = $state(false);
+  const remaining = $derived([...unstaged, ...untracked]);
+  function nextChange(start = false): void {
+    const index = start ? -1 : remaining.findIndex((file) => file.path === selectedPath);
+    const file = remaining[index + 1] ?? remaining[0];
+    if (!file) { selectedPath = null; return; }
+    stagedView = false;
+    selectedPath = file.path;
+  }
+  function beginReview(): void {
+    reviewing = true;
+    materialized = true;
+    filter = '';
+    nextChange(true);
+  }
+  function toggleReview(): void {
+    reviewFirst = !reviewFirst;
+    lsSet(reviewKey, reviewFirst ? '1' : '0');
+    if (reviewFirst) beginReview();
+  }
+  function finishReview(): void {
+    selectedPath = null;
+    reviewing = false;
+    void tick().then(() => {
+      const edit = panelEl?.querySelector<HTMLButtonElement>('.wc-resume');
+      if (edit) edit.click();
+      else panelEl?.querySelector<HTMLElement>('.subject-input')?.focus();
+    });
+  }
   let indexRev = $state(0); // bumped per hunk action: re-read the staged +/− (G-099)
   const virtualAll = $derived(includeAll && !materialized && staged.length === 0 && conflicted.length === 0 && unstaged.length + untracked.length > 0);
   // What the lists show: in the virtual "all included" state every open change sits under Included.
@@ -113,6 +146,9 @@
   // were away, and resume the spinner on one still running. Declared before the
   // `wipRequest` effect so a "Commit with message…" prefill still wins.
   let composerRepo = '';
+  const stagedSample = $derived(inStaged.slice(0, 32).map((c) => c.path));
+  const branchName = $derived(status.branch);
+  let otherDraft = $state.raw<ReturnType<typeof activateComposer>>();
   /** False once unmounted: a draft landing after that must not reach the
    *  confirmer (its ask() supersedes — cancels — whatever dialog is open) or
    *  toast; the commitComposer parking slot delivers it to the next panel. */
@@ -120,10 +156,18 @@
   let draftTick: ReturnType<typeof setInterval> | null = null;
   onDestroy(() => { alive = false; if (draftTick !== null) { clearInterval(draftTick); draftTick = null; } });
   $effect(() => {
-    const repo = repoId;
+    const repo = repoId, branch = branchName;
     const unwatch = untrack(() => {
+      if (composerRepo) {
+        draftGen++; drafting = false; streamed = null; draftError = null;
+        amend = false; commitError = null; selectedPath = null; materialized = reviewing;
+      }
       composerRepo = repo;
+      otherDraft = activateComposer(repo, branch);
       const saved = readComposer(repo);
+      // A rapid external checkout can leave the daemon's three-second
+      // overview memo on the old branch. Revalidate when restoring edits.
+      if (saved.subject || saved.body || otherDraft) void git.refreshStatus(repo, { force: true });
       subject = saved.subject;
       body = saved.body;
       draftedAt = saved.draftedAt;
@@ -145,7 +189,7 @@
   $effect(() => {
     const text = { subject, body, draftedAt, agent: streamed !== null && subject === streamed.s && body === streamed.b };
     untrack(() => {
-      if (composerRepo) writeComposer(composerRepo, text);
+      if (composerRepo) writeComposer(composerRepo, text, stagedSample, inStaged.length);
     });
   });
 
@@ -313,6 +357,7 @@
         stagedView = req.staged ?? false;
         selectedPath = req.path;
       }
+      if (req.subject !== undefined || req.body !== undefined) reviewing = false;
       if (req.subject !== undefined) subject = req.subject;
       if (req.body !== undefined) body = req.body;
     });
@@ -373,10 +418,13 @@
   async function stagePaths(paths: string[], stage: boolean, origin?: Origin): Promise<void> {
     if (paths.length === 0 || paths.some((p) => busy.has(p))) return;
     const virtual = virtualAll && !stage;
+    // Materializing the virtual selection changes the meaning of every
+    // checkbox, including the unchecked path omitted from the write.
+    const affected = virtual ? inStaged.map((c) => c.path) : paths;
     if (virtual) {
       // Leaving a file out of the virtual "all included" stages the rest (read before materializing empties inStaged).
       const excluded = new Set(paths);
-      paths = inStaged.map((c) => c.path).filter((p) => !excluded.has(p));
+      paths = affected.filter((p) => !excluded.has(p));
       materialized = true;
       if (paths.length === 0) {
         await settleFocus(origin, 0, 'No files included');
@@ -387,7 +435,7 @@
     const before = indexOf(origin), prev = status;
     // The row moves now (G-088); the daemon's status replaces the guess, a failure restores the old one.
     const guess = optimisticStage(status, paths, stage);
-    busy = new Set([...busy, ...paths]);
+    busy = new Set([...busy, ...affected]);
     const slow = setTimeout(() => (waiting = true), 400);
     onstatus(guess);
     void settleFocus(origin, before, `${stage ? 'Staged' : 'Unstaged'} ${pathsLabel(paths)}`);
@@ -400,7 +448,7 @@
     } finally {
       clearTimeout(slow);
       const remaining = new Set(busy);
-      for (const path of paths) remaining.delete(path);
+      for (const path of affected) remaining.delete(path);
       busy = remaining;
       if (busy.size === 0) waiting = false;
     }
@@ -464,11 +512,14 @@
   // AUTO_COLLAPSE_FILES (wipTree.ts). Both views window, so a 20k-file
   // list costs what a 50-file one does.
   const VIEW_KEY = 'otto.git.wip.view';
-  let treeView = $state(lsGet(VIEW_KEY) !== 'list');
+  // On a short phone, two ancestor folders can fill the visible list.
+  // Preserve an explicit grouping preference through rotation.
+  let chosenView = $state(lsGet(VIEW_KEY));
+  const treeView = $derived(chosenView ? chosenView === 'tree' : !viewport.isShort);
   const folders = $derived(changeBuckets.folders);
   function toggleView(): void {
-    treeView = !treeView;
-    lsSet(VIEW_KEY, treeView ? 'tree' : 'list');
+    chosenView = treeView ? 'list' : 'tree';
+    lsSet(VIEW_KEY, chosenView);
   }
   let folds = $state.raw<Map<string, boolean>>(new Map());
   function isCollapsed(key: string, node: TFolder): boolean {
@@ -621,22 +672,27 @@
           ? 'Write a summary to commit'
           : '',
   );
-  /** ⌘/Ctrl+Enter in the summary or description commits — the standard
-   *  composer shortcut; plain Enter keeps its meaning (newline / nothing). */
+  /** ⌘/Ctrl+Enter follows the primary button. Plain Enter keeps its usual meaning. */
   function commitKey(e: KeyboardEvent): void {
     if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.isComposing) return;
     e.preventDefault();
-    if (canCommit) void commit(!!pushTo);
+    if (canCommit && !reviewing) void commit(!!pushTo);
   }
   const preview = createPushPreview(() => ({
-    repoId, branch: status.branch, upstream: status.upstream, enabled: !!status.upstream || remote,
+    revision: git.refsRev[repoId], repoId, branch: status.branch, upstream: status.upstream, enabled: !!status.upstream || remote,
   }));
-  const pushTo = $derived(formatPushTargetLabel(preview(), status.branch, status.upstream, remote));
+  const pushTo = $derived(formatPushTargetLabel(preview.target, status.branch, status.upstream, false));
 
   // History opens the WIP panel on the first file's diff (once per mount).
   let firstPicked = false;
   $effect(() => {
-    if (!selectFirst || firstPicked) return;
+    if (firstPicked) return;
+    if (reviewFirst && remaining.length && !conflicted.length) {
+      firstPicked = true;
+      if (untrack(() => selectedPath === null)) untrack(beginReview);
+      return;
+    }
+    if (!selectFirst) return;
     const first = inStaged[0] ?? inUnstaged[0] ?? inUntracked[0];
     if (!first) return;
     firstPicked = true;
@@ -709,6 +765,7 @@
     const text = d.message.trim();
     // Never overwrite what the person already typed without asking (the
     // fields holding exactly what streamed in are the agent's, not theirs).
+    const generation = draftGen;
     const ours = streamed !== null && subject === streamed.s && body === streamed.b;
     streamed = null;
     if (!ours && (subject.trim() || body.trim())) {
@@ -716,7 +773,7 @@
         'The agent’s message will replace the summary and description you have typed.',
         { title: 'Replace your title and description?', confirmLabel: 'Replace', cancelLabel: 'Keep mine', danger: false },
       );
-      if (!alive) return;
+      if (!alive || generation !== draftGen) return;
       if (!ok) { draftedAt = null; return; }
     }
     draftedAt = Date.now();
@@ -726,7 +783,8 @@
   async function commit(push = false): Promise<void> {
     if (committing || staging) return;
     committing = true;
-    let pushed: { branch: string; upstream: string | null } | null = null;
+    const target = preview.target, branch = branchName;
+    let pushed: { branch: string; upstream: string | null; sha: string } | null = null;
     const submitted = { subject, body, draftedAt };
     const rewrote = amend && amendPublished !== null;
     try {
@@ -743,14 +801,14 @@
       amend = false;
       onstatus(r.status);
       selectedPath = null;
-      if (push && r.status.branch) pushed = { branch: r.status.branch, upstream: r.status.upstream };
+      if (push && r.status.branch) pushed = { branch, upstream: r.status.upstream, sha: r.sha };
       oncommitted(r.sha);
     } catch (e) {
       toasts.error('Couldn’t commit the changes', (commitError = loadErrorText(e)).split('\n')[0]);
     } finally {
       committing = false;
     }
-    if (pushed) await runPush(repoId, pushed, onstatus, { rewrote });
+    if (pushed) await runPush(repoId, pushed, onstatus, { rewrote, sourceSha: pushed.sha, preview: target });
   }
 </script>
 
@@ -788,7 +846,7 @@
   {/if}
 {/snippet}
 
-<div class="wip-panel" class:reading={viewport.navDrawer && selectedPath !== null} bind:this={panelEl}>
+<div class="wip-panel" class:reading={(viewport.navDrawer || reviewing) && selectedPath !== null} bind:this={panelEl}>
   <div class="sr-only" role="status" aria-live="polite">{announcement}</div>
   <!-- The Changes badge counts the files and the Included header carries the
        +/− totals; the row holds only what it can do here (never a lone icon). -->
@@ -817,50 +875,37 @@
   </div>
   {/if}
 
+  {#if reviewing && !selectedPath}
+    <WipReviewBar count={remaining.length} onready={finishReview} onnext={() => nextChange()} />
+  {/if}
   <div class="wp-body" class:has-diff={selectedPath !== null}>
-    <div class="wp-scroll" {@attach rowNav}>
-      <!-- Conflicts (own section, resolve actions instead of stage checkboxes) -->
-      {#if conflicted.length > 0}
-        <section class="wp-conflicts" aria-label="Conflicts">
-          <div class="wp-conflict-head">
-            <Icon name="merge" size={12} />
-            <span>Conflicts</span>
-            <Badge tone="warn"><span class="num">{conflicted.length}</span></Badge>
-            <span class="grow"></span>
-            {#if onresolve}
-              <button type="button" class="btn ghost small" onclick={() => onresolve?.()}>Open resolver</button>
-            {/if}
-          </div>
-          {#each conflicted as c (c.path)}
-            {@const parts = splitPath(c.path)}
-            <div class="wp-crow">
-              <span class="wp-ckind" title={KIND_WORD.conflicted} aria-hidden="true">!</span>
-              <button class="wp-cname" onclick={() => onresolve?.()} title="Resolve {c.path} in the conflict resolver">
-                <span class="wp-cfile" dir="ltr">{parts.name}</span>
-                {#if parts.dir}<span class="wp-cdir" dir="ltr">{parts.dir}</span>{/if}{#if conflictWord(c.xy)}<span class="wp-cdir">{conflictWord(c.xy)}</span>{/if}
-              </button>
-              <button class="btn small ghost" title="Keep your version (ours)" onclick={() => void takeSide(repoId, c.path, 'ours', onstatus)}>Ours</button>
-              <button class="btn small ghost" title="Keep their version (theirs)" onclick={() => void takeSide(repoId, c.path, 'theirs', onstatus)}>Theirs</button>
-            </div>
-          {/each}
-        </section>
+    <div class="wp-scroll" {@attach rowNav} use:pullToRefresh={committing || staging || (viewport.navDrawer && selectedPath !== null) ? undefined : git.refreshStatus.bind(git, repoId, { force: true })}>
+      {#if conflicted.length}
+        <WipConflicts {conflicted} {repoId} {onstatus} {onresolve} />
       {/if}
 
       <!-- Checked = in the commit (staged); uncheck to leave a file out. -->
-      {@render section('staged', 'Included', vStaged, stagedRows, stagedWin, filter.trim() ? 'No matching files.' : 'Nothing included yet — check a file below.', virtualAll ? counts.unstaged : counts.staged)}
+      {#snippet included()}
+        {@render section('staged', 'Included', vStaged, stagedRows, stagedWin, filter.trim() ? 'No matching files.' : 'Nothing included yet — check a file below.', virtualAll ? counts.unstaged : counts.staged)}
+      {/snippet}
+      {#if !reviewing}{@render included()}{/if}
       {#if inUnstaged.length > 0}
         {@render section('unstaged', 'Not included', vUnstaged, unstagedRows, unstagedWin, filter.trim() ? 'No matching files.' : 'Everything is included.', counts.unstaged)}
       {/if}
       {#if inUntracked.length > 0 || (hiddenUntracked > 0 && !virtualAll)}
         {@render section('untracked', 'New files, not included', vUntracked, untrackedRows, untrackedWin, filter.trim() ? 'No matching files.' : 'No new files shown.', null)}
       {/if}
+      {#if reviewing}{@render included()}{/if}
     </div>
 
     <!-- Sibling scroll regions keep the diff reachable on long changesets. -->
     {#if selectedPath !== null}
       {@const path = selectedPath}
       <LazyMount lazy={DiffPane} what="the diff" variant="panel">{#snippet children(Pane)}
-        <Pane {path} id={diffId} both={partial.has(path)} bind:stagedView {diff} loading={diffLoading} error={diffError} refreshError={diffRefreshError} {repoId}
+        <Pane {path} review={reviewing ? {
+          count: remaining.length, onnext: () => nextChange(), onready: finishReview,
+          oninclude: selTarget !== 'staged' && !staging && !conflicted.length ? () => void stagePaths([path], true) : undefined,
+        } : undefined} id={diffId} both={partial.has(path)} bind:stagedView {diff} loading={diffLoading} error={diffError} refreshError={diffRefreshError} {repoId}
           loadFile={loadWipFile} wip={selTarget === 'working' || virtualAll || diffRefreshError || diffLoading ? undefined : { target: selTarget, onapplied }}
           onretry={() => { diffRefreshError = null; diffRetry++; }} onclose={() => (selectedPath = null)} onpickhunks={virtualAll && selTarget !== 'working' ? () => (materialized = true) : undefined} />
       {/snippet}</LazyMount>
@@ -869,13 +914,15 @@
   </div>
 
   <!-- Outside the scroll regions so the action follows the files at any list size. -->
-  <WipComposer
-    bind:subject bind:body bind:amend bind:signOn
-    {amendSubject} {amendPublished} {drafting} {draftElapsed} {draftable} {draftedAt} draftPreview={previewShown ? draftPreview : ''} {draftError}
-    {committing} {staging} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} {signCfg} {signError} {repoId} {commitError} ondismisserror={() => (commitError = null)}
-    onkey={commitKey} ondraft={draftMessage} onstopdraft={stopDraft} oncommit={(push) => void commit(push)}
-    onoptions={() => (signCfg || signCfgLoading ? undefined : loadSignCfg(repoId))}
-  />
+  {#if !reviewing}
+    <WipComposer {reviewFirst} ontogglereview={toggleReview} {otherDraft} reading={selectedPath !== null}
+      bind:subject bind:body bind:amend bind:signOn
+      {amendSubject} {amendPublished} {drafting} {draftElapsed} {draftable} {draftedAt} draftPreview={previewShown ? draftPreview : ''} {draftError}
+      {committing} {staging} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} {signCfg} {signError} {repoId} {commitError} ondismisserror={() => (commitError = null)}
+      onkey={commitKey} ondraft={draftMessage} onstopdraft={stopDraft} oncommit={(push) => void commit(push)}
+      onoptions={() => (signCfg || signCfgLoading ? undefined : loadSignCfg(repoId))}
+    />
+  {/if}
 </div>
 
 <style>
@@ -924,7 +971,9 @@
   /* A phone cannot stack three scroll regions. Keep the files and draft
      mounted behind the reader, preserving the list position on return. */
   .reading { position: relative; }
+  .wip-panel:has(:global(.wp-composer.editor-only)) :is(.wp-head, .wp-body) { display: none; }
   .reading:has(:global(.wp-diff)) :is(.wp-head, .wp-scroll, :global(.wp-composer)) { visibility: hidden; }
+  .reading .wp-body.has-diff { display: flex; }
   .reading .wp-body.has-diff .wp-scroll { flex: 1; max-height: none; }
   .reading .wp-body.has-diff :global(.wp-diff) { position: absolute; inset: 0; background: var(--surface); }
   .wp-body {
@@ -966,77 +1015,6 @@
   }
 
 
-  /* Conflicts: a warning-tinted header and side-pick buttons instead of the
-     stage checkbox (staging an unresolved file would bury its markers). */
-  .wp-conflicts { padding-block-end: 4px; }
-  .wp-conflict-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 30px;
-    padding-inline: 10px 4px;
-    background: var(--warning-soft);
-    color: var(--text);
-    font-size: var(--fs-s);
-    font-weight: 600;
-  }
-  .wp-conflict-head > :global(svg) { color: var(--warning); }
-  .wp-crow {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 30px;
-    margin-inline: 4px;
-    padding-inline: 8px 4px;
-    border-radius: var(--radius-s);
-  }
-  .wp-crow:hover { background: var(--hover); }
-  .wp-ckind {
-    flex-shrink: 0;
-    display: grid;
-    place-items: center;
-    width: 16px;
-    height: 16px;
-    border-radius: var(--radius-s);
-    background: var(--danger-soft);
-    color: var(--danger);
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-  }
-  .wp-cname {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex: 1;
-    min-width: 0;
-    height: 100%;
-    padding: 0;
-    border: none;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    cursor: pointer;
-    text-align: start;
-  }
-  .wp-cfile,
-  .wp-cdir {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    unicode-bidi: isolate;
-  }
-  .wp-cfile {
-    flex: 0 1 auto;
-    font-size: var(--fs-m);
-  }
-  .wp-cdir {
-    flex: 1 1 0;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-
   .wp-untracked-cap {
     display: flex;
     align-items: flex-start;
@@ -1051,9 +1029,7 @@
   }
   .wp-untracked-cap code { font-size: var(--fs-xs); }
 
-  /* Touch: finger-height conflict rows. */
   @media (pointer: coarse) {
-    .wp-crow { height: 36px; }
     .wp-head { padding-block: 0; }
     .wp-filter-box { block-size: 36px; }
     .wp-view-btn, .wp-stage-all { min-block-size: 44px; }

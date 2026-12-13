@@ -241,6 +241,7 @@ pub struct NewCallLog {
 /// Filters for the audit list.
 #[derive(Debug, Clone, Default)]
 pub struct CallLogQuery {
+    pub rule_id: Option<String>,
     pub workspace_ids: Option<Vec<String>>, // None = all (root); Some = restrict
     /// With `workspace_ids` set (a non-root caller): the caller's user id. A
     /// workspace-less `otto.*` row (`server_id IS NULL`) is then only visible
@@ -1286,7 +1287,18 @@ impl McpCallLogRepo {
             sql.push_str(" AND server_id = ?");
         }
         if q.tool.is_some() {
-            sql.push_str(" AND tool = ?");
+            sql.push_str(if q.rule_id.is_some() {
+                " AND tool IN (?, ?)"
+            } else {
+                " AND tool = ?"
+            });
+        }
+        if q.rule_id.is_some() {
+            // audit_reason always ends in this exact marker. Substring or
+            // LIKE matching would let one rule's name match a different ID.
+            sql.push_str(
+                " AND decision = 'auto_approved' AND substr(decision_reason, -length(?)) = ?",
+            );
         }
         if q.decision.is_some() {
             sql.push_str(" AND decision = ?");
@@ -1306,6 +1318,13 @@ impl McpCallLogRepo {
         }
         if let Some(v) = &q.tool {
             query = query.bind(v);
+            if q.rule_id.is_some() {
+                query = query.bind(v.trim_start_matches("otto."));
+            }
+        }
+        if let Some(id) = &q.rule_id {
+            let suffix = format!("[rule {id}]");
+            query = query.bind(suffix.clone()).bind(suffix);
         }
         if let Some(v) = &q.decision {
             query = query.bind(v);

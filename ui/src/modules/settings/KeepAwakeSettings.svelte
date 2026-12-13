@@ -6,19 +6,21 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import { isTauri } from '../../lib/desktop';
   import { sectionLabel } from './sections';
+  const host = location.hostname;
+  const destination = isTauri ? 'this Mac' : host && !['localhost', '127.0.0.1', '[::1]'].includes(host) ? `the Mac running Otto at ${host}` : 'the Mac running Otto';
   import SectionIntro from './SectionIntro.svelte';
   import ShortcutRow from './ShortcutRow.svelte';
 </script>
 
 <div class="settings-section">
-  <PageHeader title={sectionLabel('keep-awake')} subtitle="Keep this Mac and its display awake" />
+  <PageHeader title={sectionLabel('keep-awake')} subtitle="Prevent display and system sleep" />
   <PageBody width="readable">
     <SectionIntro>Prevent idle and display sleep for a duration you choose from the menu bar or ⌘K.</SectionIntro>
     <div class="card ka-card">
       {#if isTauri}
         <ShortcutRow id="keep-awake" desc="Turns keep awake on indefinitely, or off, from any app." />
       {:else}
-        <span class="row-desc">Keep awake is available in the Otto desktop app.</span>
+        <span class="row-desc">Open the Otto desktop app on {destination} to choose a duration or check the current timer.</span>
       {/if}
     </div>
   </PageBody>
@@ -39,6 +41,7 @@
     gap: 12px;
   }
   .row-desc {
+    overflow-wrap: anywhere;
     color: var(--text-dim);
     font-size: var(--fs-s);
   }

@@ -102,9 +102,9 @@ fn governed_as_me_write(bare: &str, args: &Value) -> bool {
 /// connected. So the REQUESTING credential's own grant is checked here,
 /// before the approval is asked: `Some(reason)` refuses the call outright.
 /// A session the person runs directly may use any team ([`AsMe::All`]). A
-/// personal agent must NAME one of the teams its owner allowed — a default
-/// team is resolved only on the replay, among all of the person's teams —
-/// and that name must pick the same team among all of them.
+/// personal agent must NAME one of the teams its owner allowed. The
+/// name must identify that team unambiguously before the approval is
+/// created. The governed write then carries its ID through replay.
 pub async fn team_refusal(
     s: &dyn ChannelsCtx,
     auth: &AuthContext,

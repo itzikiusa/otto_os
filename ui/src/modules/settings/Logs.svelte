@@ -5,7 +5,7 @@
   import { sectionLabel } from './sections';
   import SettingToggle from './SettingToggle.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api } from '../../lib/api/client';
   import type { DaemonLogs } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
@@ -14,7 +14,9 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { escapeHtml } from '../../lib/html';
-  import { COPY_FAILED_BODY, copyText } from '../../lib/clipboard';
+  import { settingsUi } from './settingsUiState.svelte';
+  import { router } from '../../lib/router.svelte';
+  import { COPY_FAILED_BODY, copyText, copyWithToast } from '../../lib/clipboard';
 
   type LogMode = 'all' | 'tail';
 
@@ -57,7 +59,8 @@
   let activeReadAbort: AbortController | null = null;
   // True when older lines were dropped — by the ring cap, byte cap, or daemon cap.
   let clipped = $state(false);
-  let payload: DaemonLogs | null = $state(null);
+  let payload = $state<DaemonLogs | null>(null);
+  const logDir = $derived.by(() => payload?.log_dir || '~/Library/Logs/Otto');
   let logEl: HTMLDivElement | null = $state(null);
   let loadError = $state('');
   let wrap = $state(true);
@@ -243,7 +246,9 @@
     return ctrl;
   }
 
-  $effect(() => {
+  // Run once. A reactive initial read would subscribe to the selected
+  // file and mode, cancel the explicit refresh and leave Live paused.
+  onMount(() => {
     void loadInitial();
     return () => {
       readGen++;
@@ -366,12 +371,14 @@
     return api.get<DaemonLogs>(`/logs/daemon?${params.toString()}`, signal);
   }
 
-  async function onFileChange(): Promise<void> {
+  async function onFileChange(file: string): Promise<void> {
+    selected = file;
     if (selected === ALL_FILES) mode = 'all';
     await refreshFull();
   }
 
-  async function onModeChange(): Promise<void> {
+  async function onModeChange(value: string): Promise<void> {
+    mode = value === 'tail' ? 'tail' : 'all';
     await refreshFull();
   }
 
@@ -383,15 +390,23 @@
 </script>
 
 <div class="settings-section logs-section">
-  <PageHeader title={sectionLabel('logs')} subtitle={payload?.log_dir ?? '~/Library/Logs/Otto'}>
+  <PageHeader title={sectionLabel('logs')} subtitle={`${location.hostname || 'Otto daemon'} · ${payload?.log_dir ? '' : 'Default folder · '}${logDir}`}>
+    {#snippet leading()}
+      {#if settingsUi.daemonLogOrigin}
+        <button class="btn small ghost" onclick={() => router.backTo('settings/daemon')}><Icon name="chevronLeft" size={12} /> Daemon</button>
+      {/if}
+    {/snippet}
     {#snippet actions()}
+      <button class="btn small" data-icon="copy" data-overflow="-2" title={logDir} onclick={() => void copyWithToast(logDir, 'the log folder path')}>Copy folder path</button>
       <button class="btn small" data-icon="copy" data-overflow="-1" disabled={loading || !hasVisibleContent} onclick={() => void copyLog()}>
-        <Icon name="copy" size={12} /> Copy
+        <Icon name="copy" size={12} /> Copy logs
       </button>
-      <button class="btn small" data-icon="refresh" disabled={refreshing || loading} onclick={() => (loadError ? void loadInitial() : void refreshFull())}>
-        <Icon name="refresh" size={12} />
-        {refreshing ? 'Refreshing…' : 'Refresh'}
-      </button>
+      {#if !loadError}
+        <button class="btn small" data-icon="refresh" disabled={refreshing || loading} onclick={() => void refreshFull()}>
+          <Icon name="refresh" size={12} />
+          {refreshing ? 'Refreshing…' : 'Refresh'}
+        </button>
+      {/if}
     {/snippet}
   </PageHeader>
   <PageBody padded={false} fill>
@@ -406,7 +421,7 @@
     <div class="toolbar">
       <label class="field compact">
         <span>File</span>
-        <select class="input mono" bind:value={selected} onchange={onFileChange}>
+        <select class="input mono" value={selected} onchange={(e) => onFileChange(e.currentTarget.value)}>
           <option value={ALL_FILES}>All log files</option>
           {#each payload?.files ?? [] as file (file.name)}
             <option value={file.name}>{file.name}</option>
@@ -420,8 +435,8 @@
              byte-capped by the daemon), so Tail is only offered for a single file. -->
         <select
           class="input"
-          bind:value={mode}
-          onchange={onModeChange}
+          value={mode}
+          onchange={(e) => onModeChange(e.currentTarget.value)}
           disabled={selected === ALL_FILES}
           title={selected === ALL_FILES ? 'Pick one file to tail it' : undefined}
         >

@@ -28,7 +28,7 @@ export interface GridSyncHost {
   /** The session's primary pane (claims on attach). */
   primary(): boolean;
   connected(): boolean;
-  send(frame: WsTermClaimFrame): void;
+  send(frame: WsTermClaimFrame | ({ type: 'resize' } & Grid)): void;
   /** Record the grid this socket last sent to the PTY (`lastCols/lastRows`). */
   sent(g: Grid): void;
   /** Rebuild the screen from ONE server snapshot. */
@@ -41,10 +41,10 @@ export interface GridSyncHost {
 /** Agent TUI panes measure while their box settles and resize xterm only
  *  once the grid is stability-confirmed (Terminal's `confirmResizeStep`): the
  *  passing sizes of a tab switch, a split animation or a window restore never
- *  touch the buffer. Shells (their scrollback reflows natively) and phones
- *  (the soft keyboard must not wait) resize immediately. */
+ *  touch the buffer. A phone keyboard animates through many heights. Keep
+ *  its cursor visible locally until the same final fit is confirmed. */
 export function shouldDeferLocalResize(s: { preferDom: boolean; connected: boolean; phone: boolean }): boolean {
-  return s.preferDom && s.connected && !s.phone;
+  return s.connected && (s.preferDom || s.phone);
 }
 
 /** What one `sendResize` call does (architecture-2-01, the resize half):
@@ -126,7 +126,24 @@ export class TermGridSync {
     if (next?.cols !== cur?.cols || next?.rows !== cur?.rows) this.host.setForeign(next ? { ...next } : null);
     // Not while our own snapshot request is on its way: the attach already
     // claims (primary pane) and resizes with that request.
-    if (autoClaim && step.claim && !this.snapshotAsked) this.claim();
+    if (autoClaim && !this.snapshotAsked) {
+      if (step.claim) this.reclaimVacant();
+      else if (this.owner === 'self' && this.owed && step.foreign) this.resize();
+    }
+  }
+
+  private resize(): void {
+    const t = this.host.term();
+    if (!t) return;
+    this.host.send({ type: 'resize', cols: t.cols, rows: t.rows });
+    this.host.sent({ cols: t.cols, rows: t.rows });
+  }
+
+  private reclaimVacant(): void {
+    // The lease may have changed since we received "none". A bare claim
+    // followed by a guarded resize cannot evict a newer attached owner.
+    this.host.send({ type: 'claim' });
+    this.resize();
   }
 
   onFrame(f: WsTermGridFrame): void {
@@ -135,12 +152,10 @@ export class TermGridSync {
     this.settle(true);
   }
 
-  /** The window came back (focus / visible): the primary pane re-takes a
-   *  grid another viewer changed meanwhile — the "looked at it from another
-   *  computer, came back, terminal broken" case. An arrow property, so it is
-   *  passed to add/removeEventListener as is. */
+  /** Focus and visibility also fire when a phone wakes, a parked tab
+   * remounts or a sheet closes. None is evidence of keyboard intent. */
   onWindowBack = (): void => {
     if (document.visibilityState !== 'visible' || !this.host.primary() || this.host.readOnly() || !this.host.connected()) return;
-    if (this.differs()) this.claim();
+    if (this.owner === 'none' && !this.snapshotAsked && this.differs()) this.reclaimVacant();
   };
 }

@@ -48,7 +48,7 @@ export interface WsTermCreditFrame {
  *  NEXT frame — one binary frame of `len` bytes. That frame is the snapshot,
  *  not live output: it is never counted against the credit window. An empty
  *  snapshot still uses the JSON form (`data: ""`). */
-export interface WsTermBinarySnapshotHeader {
+export interface WsTermBinarySnapshotHeader extends Partial<WsTermSnapshotGrid> {
   type: 'scrollback';
   epoch: number;
   binary: true;
@@ -92,9 +92,23 @@ export interface WsTermScrollbackRequestFrame {
   rows?: number;
 }
 
-/** Client → server `/ws/term` size-authority claim (docs/contracts/ws.md §1
- *  "Size authority"): sent on focus, when the window comes back and on
- *  Redraw. With `cols` + `rows` the server also resizes the PTY to them. */
+/** Screen geometry at capture, carried on JSON and binary snapshot headers. */
+export interface WsTermSnapshotGrid {
+  cols: number;
+  rows: number;
+  grid_revision: number;
+}
+
+/** A real key may hand off the grid atomically. Terminal replies never do. */
+export interface WsTermInputFrame {
+  type: 'input';
+  data: string;
+  user?: boolean;
+  cols?: number;
+  rows?: number;
+}
+
+/** Bare on passive attach. With both dimensions for explicit takeover. */
 export interface WsTermClaimFrame {
   type: 'claim';
   cols?: number;

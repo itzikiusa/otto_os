@@ -11,19 +11,8 @@
   // Shared diff renderer (Changes / commit / PR views): unified or side-by-side, collapse,
   // highlight; PR mode adds threads, composer and a file tree + toolbar (lazy chunks).
   //
-  // Huge diffs (100k+ changed lines) stay O(viewport):
-  //  • the whole diff is flattened into ONE row model (file header, hunk
-  //    header, line / split row, comment, composer, "show more", …) and a
-  //    single variable-height window renders only the rows that intersect the
-  //    visible part of whatever scrolls us (any ancestor or the page). Row
-  //    heights are measured (ResizeObserver) so wrapped code lines keep the
-  //    same wrapping UX as before — rows are never forced to a fixed height;
-  //  • collapse state is DERIVED (unknown ⇒ its default), never filled in by
-  //    an effect after a first render of everything;
-  //  • counts come from the server's `added`/`deleted`; a `summary=true` diff
-  //    lists files first and each file's hunks are fetched (`loadFile`) only
-  //    once it is expanded and near the viewport, abortable;
-  //  • syntax highlighting is deferred to rAF slices for mounted rows only.
+  // Variable-height virtual rows, lazy hunks and syntax highlighting keep
+  // huge diffs proportional to the viewport. Collapse defaults are derived.
   import { tick, untrack, type Snippet } from 'svelte';
   import { isTestPath } from './testFiles';
   import { loadViewed, saveViewed, staleViewed } from './diff-viewed-store';
@@ -294,12 +283,12 @@
 
   // ── Stats + collapse defaults (derived — never an after-render effect) ────
   const totals = $derived.by(() => {
-    if (!commentedOnly && hiddenTests === 0 && diff.total_added != null && diff.total_deleted != null) {
+    if (!search && !commentedOnly && hiddenTests === 0 && diff.total_added != null && diff.total_deleted != null) {
       return { add: diff.total_added, del: diff.total_deleted };
     }
     let add = 0;
     let del = 0;
-    for (const f of visibleFiles) {
+    for (const f of filteredFiles) {
       const s = fileStat(f);
       add += s.add;
       del += s.del;
@@ -320,7 +309,13 @@
   function isCollapsed(f: FileDiff): boolean {
     return vs.overrides[f.path] ?? defaultCollapsed(f);
   }
+  let reading = $state<string | null>(null);
+  const reader = $derived(viewport.navDrawer && reading && visibleFiles.some((f) => f.path === reading && !isCollapsed(f)) ? reading : null);
   function toggleCollapsed(f: FileDiff): void {
+    if (prMode) {
+      reading = isCollapsed(f) ? f.path : null;
+      if (reading && viewport.navDrawer) { void clearSearchAndReveal(reading); return; }
+    }
     patchVs({ overrides: { ...vs.overrides, [f.path]: !isCollapsed(f) } });
   }
   const allCollapsed = $derived(visibleFiles.every((f) => isCollapsed(f)));
@@ -392,7 +387,7 @@
     if (rowCacheFor !== diff) { rowCache = new Map(); rowCacheFor = diff; }
     if (measuredFor !== diff || measuredMobile !== mob) { measured = new Map(); measuredFor = diff; measuredMobile = mob; }
     const st = vs, split = effMode === 'split', canLoad = !!loadFile;
-    const out: FileBlock[] = [], next = new Map<string, FileBlock>(), files = filteredFiles;
+    const out: FileBlock[] = [], next = new Map<string, FileBlock>(), files = reader && !search ? filteredFiles.filter((f) => f.path === reader) : filteredFiles;
     for (let fi = 0; fi < files.length; fi++) {
       const file = files[fi], eff = st.loaded.get(file.path) ?? file, collapsed = st.overrides[file.path] ?? defaultCollapsed(file);
       const fc = prMode ? commentIdx.get(file.path) : undefined, composer = st.composer && st.composer.path === file.path ? st.composer : null;
@@ -999,18 +994,18 @@
     if (prMode && viewedStorageKey) saveViewed(viewedStorageKey, diff.files, next, diff.whitespace_ignored === true ? undefined : vs.loaded);
   }
 
-  function setAllViewed(mark: boolean): void {
+  function setAllViewed(mark: boolean, scope: readonly FileDiff[] = visibleFiles): void {
     // UX #49: merge visibleFiles into the existing viewed set so hidden files
     // (e.g., already-viewed tests when Hide tests is on) are never lost.
     const next = new Set(viewed);
-    for (const f of visibleFiles) { if (mark) next.add(f.path); else next.delete(f.path); }
+    for (const f of scope) { if (mark) next.add(f.path); else next.delete(f.path); }
     viewedRaw = { for: diff, key: stateKey, v: next };
-    if (prMode) patchVs({ overrides: { ...vs.overrides, ...Object.fromEntries(visibleFiles.map((f) => [f.path, mark])) } });
+    if (prMode) patchVs({ overrides: { ...vs.overrides, ...Object.fromEntries(scope.map((f) => [f.path, mark])) } });
     if (prMode && viewedStorageKey) saveViewed(viewedStorageKey, diff.files, next, diff.whitespace_ignored === true ? undefined : vs.loaded);
   }
 
   const currentPath = $derived(layout.rowAtIdx(layout.rowAt(view.top + 1))?.file.path ?? null);
-  publishPrFiles(() => (prMode && viewedStorageKey ? { key: prFeedKey(viewedStorageKey), files: visibleFiles, unfilteredCount: candidates.length, viewed, commentCounts, current: currentPath, jump: scrollToFile, toggleViewed, setAllViewed } : null));
+  publishPrFiles(() => (prMode && viewedStorageKey ? { key: prFeedKey(viewedStorageKey), files: filteredFiles, unfilteredCount: diff.files.length, viewed, commentCounts, current: currentPath, jump: scrollToFile, toggleViewed, setAllViewed } : null));
 
   // ── Neighbour prefetch + search loading (diff-prefetch.ts), PR mode ──────
   // Warms the files around the one being read; a search loads the files it
@@ -1036,7 +1031,7 @@
   /** This search began with more unloaded files than it loads by itself (counted once per term). */
   const searchCapped = $derived(!!search && untrack(() => searchLeft) > SEARCH_CAP);
 
-  const viewedCount = $derived(visibleFiles.reduce((n, f) => n + (viewed.has(f.path) ? 1 : 0), 0));
+  const viewedCount = $derived(filteredFiles.reduce((n, f) => n + (viewed.has(f.path) ? 1 : 0), 0));
   const totalFiles = $derived(visibleFiles.length);
   const lazyCount = $derived(diff.files.reduce((n, f) => n + (f.hunks_omitted ? 1 : 0), 0));
 
@@ -1320,7 +1315,9 @@
   <div class="diff">
     {#if prMode}
       {@const DiffPrToolbar = DiffPrToolbarLazy.component}{#if DiffPrToolbar}<DiffPrToolbar
-        lead={toolbarLead}
+        lead={toolbarLead} unfilteredCount={diff.files.length}
+        {reader} unresolved={reader ? comments.filter((c) => c.path === reader && !c.resolved).length : 0}
+        onreturn={(path, close) => { if (close) reading = null; void clearSearchAndReveal(path); }}
         {totalFiles}
         {matchCount}
         searching={!!search}
@@ -1612,8 +1609,6 @@
     background: var(--accent-soft-strong);
     color: var(--accent-text);
   }
-  /* Small ghost actions in the sticky hunk header — accent, never louder than
-     the code they sit above. */
   .hunk-btn {
     flex-shrink: 0;
     padding: 1px 6px;
@@ -1624,6 +1619,11 @@
     font-size: var(--fs-xs);
     cursor: pointer;
     white-space: nowrap;
+  }
+  .hunk-header > span:first-child { overflow-wrap: anywhere; min-inline-size: 0; }
+  @media (pointer: coarse) {
+    .hunk-header:has(.hunk-btn) { flex-wrap: wrap; }
+    .hunk-btn { min-block-size: 44px; padding-inline: 10px; font-size: var(--fs-s); }
   }
   .hunk-btn:hover:not(:disabled) {
     background: var(--accent-soft);

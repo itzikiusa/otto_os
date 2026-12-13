@@ -57,7 +57,19 @@
   const htmlCache = new WeakMap<BrowserPage, string>();
   function render(p: BrowserPage): string {
     let h = htmlCache.get(p);
-    if (h === undefined) htmlCache.set(p, (h = renderNote(p.markdown, { resolve: () => null, assetUrl: () => null })));
+    if (h === undefined) {
+      h = renderNote(p.markdown, { resolve: () => null, assetUrl: () => null });
+      // Compare the rendered heading, including entities and inline emphasis.
+      // Parse only the first heading, never the full article a second time.
+      const first = h.match(/^\s*<h([1-6])\b[^>]*>[\s\S]*?<\/h\1>/i);
+      if (p.title && first) {
+        const fragment = document.createElement('template');
+        fragment.innerHTML = first[0];
+        const clean = (s: string) => s.trim().replace(/\s+/g, ' ');
+        if (clean(fragment.content.textContent ?? '') === clean(p.title)) h = h.slice(first[0].length);
+      }
+      htmlCache.set(p, h);
+    }
     return h;
   }
   let html = $state('');
@@ -279,7 +291,7 @@
   }
 </script>
 
-{#if page?.degraded && !loading && !error && !rendering}
+{#if page?.degraded && !(browser.summary && browser.summaryDegraded) && !loading && !error && !rendering}
   <Notice tone="warn" title="Some content may be missing">This page was fetched without running JavaScript.</Notice>
 {/if}
 

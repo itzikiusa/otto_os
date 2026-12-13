@@ -171,6 +171,7 @@ export interface ProductLearning {
   /** JSON-as-string TEXT column. */
   refs_json: string;
   source_story_id: string | null;
+  suggestion_state?: 'pending' | 'accepted' | null;
   active: boolean;
   created_by: string;
   created_at: string;

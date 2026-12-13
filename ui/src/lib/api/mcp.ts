@@ -168,6 +168,7 @@ export const mcpCpApi = {
   cpAudit: async (q: McpAuditQuery = {}): Promise<McpAuditPage> => {
     const res = await api.get<McpAuditPage | McpCallLogRow[]>(
       `/mcp/audit${qs({
+        rule_id: q.rule_id,
         server_id: q.server_id,
         tool: q.tool,
         decision: q.decision,
@@ -178,10 +179,12 @@ export const mcpCpApi = {
     );
     // An older daemon ignores `paged` and returns the bare array: the best it
     // allows is "a non-empty page may have more".
-    if (Array.isArray(res)) {
-      return { rows: res, next_offset: (q.offset ?? 0) + (q.limit ?? 200), has_more: res.length > 0 };
-    }
-    return res;
+    const page = Array.isArray(res)
+      ? { rows: res, next_offset: (q.offset ?? 0) + (q.limit ?? 200), has_more: res.length > 0 }
+      : res;
+    // Older daemons ignore rule_id. Never label another rule's rows as this one.
+    return q.rule_id ? { ...page, rows: page.rows.filter((r) =>
+      r.decision === 'auto_approved' && r.decision_reason?.endsWith(`[rule ${q.rule_id}]`)) } : page;
   },
   cpStats: () => api.get<McpToolStats[]>(`/mcp/stats`),
 

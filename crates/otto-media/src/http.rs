@@ -20,6 +20,7 @@
 //! - `DELETE /product/tts/providers/{id}`                  (Product:Admin + RouteClass::Admin + non-agent)
 //! - `POST   /product/tts/providers/{id}/test`             (Product:Admin + RouteClass::Admin + non-agent)
 //! - `GET    /product/tts/providers/{id}/voices`           (Product:View)
+//! - `POST   /product/tts/preview`                         (Product:Edit + ws Editor)
 //! - `POST   /product/tts/synthesize`                      (Product:Edit + ws Editor)
 //! - `GET    /product/tts/clips`                           (Product:View + ws Viewer)
 //! - `GET    /product/tts/clips/{id}`                      (Product:View + ws Viewer)
@@ -219,6 +220,7 @@ pub fn api_router(ctx: Arc<dyn MediaCtx>) -> Router {
         )
         .route("/product/tts/providers/{id}/test", post(test_tts_provider))
         .route("/product/tts/providers/{id}/voices", get(list_tts_voices))
+        .route("/product/tts/preview", post(preview_tts))
         .route("/product/tts/synthesize", post(synthesize_tts))
         .route("/product/tts/clips", get(list_tts_clips))
         .route(
@@ -476,6 +478,23 @@ async fn list_tts_voices(
 ) -> ApiResult<Response> {
     let voices = ctx.media().list_tts_voices(&id).await?;
     Ok(Json(voices).into_response())
+}
+
+async fn preview_tts(
+    State(ctx): State<Arc<dyn MediaCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Json(req): Json<SynthesizeTtsReq>,
+) -> ApiResult<Response> {
+    ctx.roles()
+        .check(&user, &req.workspace_id, WorkspaceRole::Editor)
+        .await?;
+    let (mime, bytes) = ctx.media().preview_tts(req).await?;
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(bytes))
+        .map_err(|e| Error::Internal(format!("build audio preview: {e}")))?)
 }
 
 async fn synthesize_tts(

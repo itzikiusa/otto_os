@@ -2,15 +2,18 @@
   import Badge from '../../lib/components/Badge.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import type { ConnCheck } from '../../lib/stores/connectionList.svelte';
   import { rel } from '../../lib/stores/now.svelte';
   import { badgeTone } from '../../lib/status';
   import { KIND_LABEL, type ListItem, type RowWord } from './connectionRows';
 
-  let { item, status, environment, onopen }: {
+  let { item, status, environment, onopen, check, ontest }: {
     item: ListItem;
     status: RowWord | null;
     environment: string;
     onopen: () => void;
+    check?: ConnCheck;
+    ontest?: () => void;
   } = $props();
 
   const tone = $derived(badgeTone(status ? status.tone || 'neutral' : 'info'));
@@ -22,6 +25,11 @@
       <h2 dir="auto">{item.name}</h2>
       {#if status?.word || !status}<Badge {tone} dot label={status?.word ?? 'Testing…'} title={status?.tip} />{/if}
     </div>
+    {#if ontest}
+      <button class="btn small ghost" onclick={ontest} disabled={!status} aria-label="Test {item.name}">
+        {!status ? 'Testing…' : check && !check.ok ? 'Test again' : 'Test'}
+      </button>
+    {/if}
     <button class="btn small ghost" onclick={onopen} aria-label="Open {item.name} in workbench"><Icon name="external" size={13} /> Open</button>
   </header>
   <div class="context">
@@ -32,7 +40,11 @@
   <dl>
     {#if status?.latency}<div><dt>Latency</dt><dd><code>{status.latency}</code></dd></div>{/if}
     <div><dt>Last opened</dt><dd>{item.lastOpened ? rel(item.lastOpened) : 'Never'}</dd></div>
-    {#if status?.reason}<div><dt>Last test</dt><dd title={status.tip}>{status.reason}</dd></div>{/if}
+    {#if check}
+      <div><dt>Last check</dt><dd>{new Date(check.at).toLocaleString()}</dd></div>
+      {#if check.latencyMs != null && !status?.latency}<div><dt>Latency</dt><dd>{check.latencyMs} ms</dd></div>{/if}
+      {#if !check.ok}<div><dt>Reason</dt><dd>{check.message || 'Test couldn’t complete'}</dd></div>{/if}
+    {/if}
   </dl>
 </section>
 
@@ -52,7 +64,9 @@
     align-items: center;
     gap: 6px 8px;
   }
-  header { justify-content: space-between; align-items: flex-start; }
+  header { flex-wrap: wrap; align-items: flex-start; }
+  .identity { flex: 1 1 160px; }
+  @media (max-width: 640px) { .connection-overview { padding: 0; } }
   .identity, .context { min-inline-size: 0; flex-wrap: wrap; }
   h2 {
     margin: 0;

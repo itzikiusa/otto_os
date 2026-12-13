@@ -115,7 +115,13 @@ test('quote a passage, find past the mounted window, answer a secret request', a
   await expect(bar).toBeVisible();
   await page.keyboard.type('zanzibar');
   await expect(bar.locator('.find-count')).toHaveText('1 / 1');
-  await expect(thread.getByText(/zanzibar/)).toBeVisible();
+  await expect(thread.getByText(/zanzibar/)).toBeInViewport();
+  await expect(thread.locator('[data-rt-msg]')).toHaveCount(200);
+  await expect(thread.locator('[data-rt-msg="a299"]')).toHaveCount(0);
+  await bar.locator('input').fill('question 299');
+  await expect(thread.locator('[data-rt-msg="u299"]')).toBeInViewport();
+  await expect(thread.locator('[data-rt-msg]')).toHaveCount(200);
+  await expect(thread.locator('[data-rt-msg="a0"]')).toHaveCount(0);
   await page.keyboard.press('Escape');
 
   // Secret: the card shows for the owner; the value goes to the daemon only.

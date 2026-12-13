@@ -170,7 +170,16 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('backup')} subtitle="Archives, Git sync and exports" />
   <PageBody width="readable">
-  <SectionIntro>Backups stay on this Mac unless you push them to a Git remote.</SectionIntro>
+  <SectionIntro>Choose the data you want to recover. Review any archive or snapshot before applying it.</SectionIntro>
+  <details class="compare">
+    <summary>Compare backup and restore options</summary>
+    <dl>
+      <dt>Move Otto data</dt><dd>Download a private archive. Restore preserves existing records and files. Credentials, live processes and repository working trees stay out.</dd>
+      <dt>Keep version history</dt><dd>Write configuration and documents to a local Git repository. Review before pushing. Credentials and runtime history stay out.</dd>
+      <dt>Transfer connections</dt><dd>Export selected profiles to files for another tool. Including credentials makes passwords readable. This export does not restore Otto data.</dd>
+      <dt>Recover settings</dt><dd>Download a settings file. Restoring replaces included settings while keeping sessions, workspaces and credentials.</dd>
+    </dl>
+  </details>
 
   <FullBackup />
   <GitBackup />
@@ -240,6 +249,10 @@
 </div>
 
 <style>
+  .compare { max-inline-size: var(--settings-col); margin-block-end: 16px; }
+  .compare summary { cursor: pointer; color: var(--accent-text); }
+  .compare dt { font-weight: 600; }
+  .compare dd { margin: 4px 0 12px; color: var(--text-dim); }
   /* Section chrome: shared PageHeader bar + scrolling PageBody. */
   .settings-section {
     display: flex;

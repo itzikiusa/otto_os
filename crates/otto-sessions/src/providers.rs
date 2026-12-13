@@ -107,68 +107,7 @@ pub fn muse_update_command(program: &str) -> String {
     format!("MUSE_NO_AUTO_UPDATE=0 MUSE_SYNC_UPDATE=1 MUSE_UPDATE_INTERVAL_SECONDS=0 {program} --version")
 }
 
-/// Families with a model catalog (`provider_models`) and a `--model` flag.
-pub const MODEL_FAMILIES: [&str; 8] = [
-    "claude", "codex", "agy", "gemini", "grok", "opencode", "pi", "muse",
-];
-
-fn matches_family_token(candidate: &str, fam: &str) -> bool {
-    let lower = candidate.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    if lower == fam
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| tok == fam)
-    {
-        return true;
-    }
-    // Short 2-char names like `"pi"` must match on token/word boundaries only
-    // (`pi`, `pi-fast`, `my-pi`, `/usr/bin/pi`), never substrings/prefixes like
-    // `"api-agent"`, `"pipeline"`, or `"pilot"`.
-    if fam.len() <= 2 {
-        return false;
-    }
-    // Longer names: the family glued to `work` (`claudework`, `agywork`) or
-    // followed by a non-letter (`claude2`) — never a bare prefix: `museum-cli`
-    // is not Muse, `codexify` is not Codex.
-    lower.starts_with(fam)
-        && (lower.ends_with("work")
-            || lower
-                .as_bytes()
-                .get(fam.len())
-                .is_some_and(|b| !b.is_ascii_alphabetic()))
-}
-
-/// The catalog family a custom provider belongs to: its explicit
-/// `model_family` when that names a known family, else the first known family
-/// that its command's basename or its own name matches (`claude-work`,
-/// `claudework`, `/opt/bin/claude`, `claude-advisor` → `claude`).
-pub fn infer_model_family(explicit: Option<&str>, cmd: &str, name: &str) -> Option<String> {
-    let known = |s: &str| {
-        MODEL_FAMILIES
-            .iter()
-            .find(|f| s.eq_ignore_ascii_case(f))
-            .map(|f| (*f).to_string())
-    };
-    if let Some(f) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return known(f);
-    }
-    let base = cmd
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
-    [base, name].into_iter().find_map(|s| {
-        MODEL_FAMILIES
-            .iter()
-            .find(|f| matches_family_token(s, f))
-            .map(|f| (*f).to_string())
-    })
-}
+pub use otto_core::provider::{infer_model_family, MODEL_FAMILIES};
 
 /// Registry of available agent providers. Interior-mutable so the settings
 /// route can reload it live (custom providers apply without a daemon
@@ -288,6 +227,15 @@ fn normalize_override_command(
         }
     }
     (bin, inline_args, merged, env)
+}
+
+fn has_session_selector(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag),
+            "--session-id" | "--resume" | "--conversation"
+        )
+    })
 }
 
 fn prepend_missing_inline(inline: &[String], explicit: Vec<String>) -> Vec<String> {
@@ -735,16 +683,12 @@ impl ProviderRegistry {
                             .as_ref()
                             .map(|_| vec!["--model".into(), "{model}".into()]),
                     };
-                    let has_session_flag = base_args.iter().any(|a| {
-                        a == "--session-id"
-                            || a == "--resume"
-                            || a == "--conversation"
-                            || a.starts_with("--session-id=")
-                            || a.starts_with("--resume=")
-                            || a.starts_with("--conversation=")
-                    });
+                    let has_session_flag = has_session_selector(&base_args);
                     let mut args = base_args.clone();
-                    if matches!(model_family.as_deref(), Some("claude" | "pi")) && !has_session_flag
+                    if matches!(
+                        model_family.as_deref(),
+                        Some("claude" | "gemini" | "grok" | "pi")
+                    ) && !has_session_flag
                     {
                         args.push("--session-id".into());
                         args.push("{sid}".into());
@@ -754,7 +698,7 @@ impl ProviderRegistry {
                         .map(|r| prepend_missing_inline(&inline_args, r));
                     let resume_args = match (explicit_resume, model_family.as_deref()) {
                         (Some(r), _) => Some(r),
-                        (None, Some("claude")) => {
+                        (None, Some("claude" | "gemini" | "grok")) => {
                             if !has_session_flag {
                                 let mut r = base_args;
                                 r.push("--resume".into());

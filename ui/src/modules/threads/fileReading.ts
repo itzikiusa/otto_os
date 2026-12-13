@@ -2,6 +2,26 @@
 // creates a new tab object and intentionally reveals the requested line.
 import type { OpenFileTab } from './threadsStoreTypes';
 
+/** Most files need only a basename. Expand matching names until the
+ * shortest visible suffix identifies each tab, including to screen readers. */
+export function fileTabLabels(tabs: readonly Pick<OpenFileTab, 'path'>[]): string[] {
+  const parts = tabs.map(({ path }) => path.split('/'));
+  const groups = new Map<string, number>();
+  for (const path of parts) {
+    for (let i = path.length - 1; i >= 0; i--) {
+      const suffix = path.slice(i).join('/');
+      groups.set(suffix, (groups.get(suffix) ?? 0) + 1);
+    }
+  }
+  return parts.map((path) => {
+    for (let i = path.length - 1; i >= 0; i--) {
+      const suffix = path.slice(i).join('/');
+      if (groups.get(suffix) === 1) return suffix;
+    }
+    return path.join('/');
+  });
+}
+
 type Position = { left: number; top: number };
 const positions = new WeakMap<OpenFileTab, { source?: Position; preview?: Position }>();
 

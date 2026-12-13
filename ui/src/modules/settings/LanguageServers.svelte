@@ -1,5 +1,6 @@
 <script lang="ts">
   import PageHeader from '../../lib/components/PageHeader.svelte';
+  import { announceShown } from '../../lib/announce.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
   import { plural } from '../../lib/plural';
   import { sectionLabel } from './sections';
@@ -8,6 +9,7 @@
   // install missing servers via a spawned shell session.
   import { api } from '../../lib/api/client';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import type { LspCapabilities, LspServerStatus } from '../../lib/api/types';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -25,6 +27,24 @@
   let loading = $state(true);
   let error = $state('');
   let installing: Set<string> = $state(new Set());
+  let checking = $state('');
+  let checkingError = $state('');
+  async function recheck(lang: string): Promise<void> {
+    if (checking || loading) return;
+    checking = lang;
+    checkingError = '';
+    try {
+      const inventory = await api.get<LspCapabilities>('/lsp/capabilities');
+      const row = inventory.servers.find(server => server.lang === lang);
+      if (caps && row) caps.servers = caps.servers.map(server => server.lang === lang ? row : server);
+      else checkingError = 'Language no longer listed. Refresh the inventory.';
+    } catch (e) {
+      checkingError = `Couldn’t check ${langLabel(lang)}. ${loadErrorText(e)}`;
+    } finally {
+      checking = '';
+    }
+  }
+
   let installingAll = $state(false);
 
   // ── Load ───────────────────────────────────────────────────────────────────
@@ -35,6 +55,7 @@
 
   async function load(): Promise<void> {
     loading = true;
+    checkingError = '';
     error = '';
     try {
       caps = await api.get<LspCapabilities>('/lsp/capabilities');
@@ -94,6 +115,7 @@
   const missingWithInstall = $derived(
     (caps as LspCapabilities | null)?.servers.filter((s: LspServerStatus) => !s.available && s.install_command) ?? [],
   );
+  const installLabel = $derived(installingAll ? 'Starting…' : `Install missing (${missingWithInstall.length})…`);
 
   // Language display names
   const LANG_LABELS: Record<string, string> = {
@@ -127,21 +149,27 @@
 </script>
 
 <div class="settings-section">
-  <PageHeader title={sectionLabel('language-servers')} subtitle="Code intelligence for Otto’s editors">
+  <PageHeader title={sectionLabel('language-servers')} subtitle="Code intelligence for Otto’s editors"
+    more={viewport.isPhone && !error && missingWithInstall.length ? () => [
+      { label: installLabel, icon: 'download', disabled: installingAll, action: () => void installAll() },
+    ] : undefined}>
     {#snippet actions()}
-      <button class="btn small" data-icon="refresh" disabled={loading} onclick={() => void load()}>
-        <Icon name="refresh" size={13} /> {loading ? 'Checking…' : 'Refresh'}
+      {#if !error}
+      <button class="btn small" data-icon="refresh" aria-label="Refresh" title="Refresh" disabled={loading || !!checking} onclick={() => void load()}>
+        <Icon name="refresh" size={13} /> <span class="ph-action-label">{loading ? 'Checking…' : 'Refresh'}</span>
       </button>
-      {#if missingWithInstall.length > 0}
+      {/if}
+      {#if !viewport.isPhone && !error && missingWithInstall.length > 0}
         <button class="btn small primary" disabled={installingAll} onclick={installAll}>
-          {installingAll ? 'Starting…' : `Install missing (${missingWithInstall.length})…`}
+          {installLabel}
         </button>
       {/if}
     {/snippet}
   </PageHeader>
-  <PageBody width="readable">
+  <PageBody width="readable" onrefresh={loading || checking ? undefined : load}>
   <SectionIntro>Otto finds language servers for editor completion and navigation on the daemon’s shell PATH.</SectionIntro>
 
+  {#if checkingError}<p class="dim" use:announceShown={checkingError}>{checkingError}</p>{/if}
   <LoadState what="language servers" {loading} {error} empty={!caps || caps.servers.length === 0} onretry={() => void load()} rows={5}>
     {#snippet emptyView()}
       <EmptyState icon="function" title="No language servers configured" body="This daemon doesn’t list any supported languages." />
@@ -182,9 +210,15 @@
                   {/if}
                 </td>
                 <td class="action-cell">
+                  {#if !server.available}
+                    <button class="btn small ghost" disabled={!!checking || loading} aria-label={`Recheck ${langLabel(server.lang)}`} onclick={() => void recheck(server.lang)}>
+                      {checking === server.lang ? 'Checking…' : 'Recheck'}
+                    </button>
+                  {/if}
                   {#if !server.available && server.install_command}
                     <button
                       class="btn small"
+                      aria-label={`Install ${langLabel(server.lang)} server`}
                       disabled={installing.has(server.lang)}
                       onclick={() => installLang(server.lang, server.install_command ?? '')}
                     >
@@ -218,9 +252,9 @@
     clip: rect(0 0 0 0);
     white-space: nowrap;
   }
-  /* Wide paths scroll inside the card, never the page. */
+  /* Keep each action next to its language even beside two navigation rails. */
   .table-wrap {
-    overflow-x: auto;
+    container-type: inline-size;
     max-width: var(--settings-col);
   }
   .ls-table {
@@ -249,7 +283,7 @@
     width: 130px;
   }
   .ls-table th:nth-child(4) {
-    width: 96px;
+    width: 172px;
   }
   .ls-table td {
     height: 32px;
@@ -295,9 +329,32 @@
     white-space: nowrap;
     text-align: end;
   }
-  @media (max-width: 640px) {
-    .ls-table {
-      min-width: 520px;
+  @container (max-width: 640px) {
+    .ls-table, .ls-table tbody { display: block; }
+    .ls-table thead {
+      position: absolute;
+      inline-size: 1px;
+      block-size: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    .ls-table tbody tr {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: var(--sp-2) var(--sp-3);
+      padding: var(--sp-4);
+    }
+    .ls-table tbody tr + tr { border-block-start: 1px solid var(--border); }
+    .ls-table td { padding: 0; height: auto; border: 0; }
+    .cmd-cell, .action-cell { grid-column: 1 / -1; }
+    .lang-name, .path { overflow-wrap: anywhere; white-space: normal; }
+    .action-cell { display: flex; gap: var(--sp-2); }
+    .action-cell:not(:has(button)) { display: none; }
+    .action-cell button { flex: 1; min-block-size: 44px; }
+    .copy {
+      min-block-size: 44px;
+      color: var(--accent-text);
     }
   }
 </style>

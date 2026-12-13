@@ -181,6 +181,19 @@
   // Keep the visible panel through that handoff, including review notes.
   $effect(() => threads.setInspectorCompact(sheet, true));
 
+  function dismissPanel(): void {
+    const id = threads.focusedSessionId;
+    const filesOpen = active === 'files';
+    threads.setInspectorOpen(false);
+    if (!filesOpen || !id) return;
+    // DetailPane / Drawer restores the opener first. A streamed correction
+    // can have replaced that link while the reader was open.
+    requestAnimationFrame(() => {
+      if (document.activeElement !== document.body || threads.inspectorVisible || threads.focusedSessionId !== id) return;
+      document.querySelector<HTMLElement>(`[data-testid="thread-pane-${CSS.escape(id)}"] [data-testid="runtime-composer"]:enabled`)?.focus({ preventScroll: true });
+    });
+  }
+
   function paneMenu(): MenuItem[] {
     const items: MenuItem[] = [];
     if (active && contextThreadId) items.push({
@@ -287,7 +300,8 @@
   title="Thread details"
   inlineClose={false}
   open={threads.inspectorVisible}
-  onclose={() => threads.setInspectorOpen(false)}
+  onclose={dismissPanel}
+  menuLabel={active === 'files' ? 'Panel' : undefined}
   ontoggle={() => threads.toggleInspector()}
   range={SURFACE_RANGE}
   minContent={MIN_CONVERSATION_W}

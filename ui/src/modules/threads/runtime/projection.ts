@@ -144,9 +144,20 @@ export function mergeHistoryPage(p: RuntimeProjection, page: RuntimeSnapshot): R
 
 /** Trim older history turns from a live projection when returning to the live tail
  *  or exceeding the active-view byte ceiling, preserving `hasOlder` and cursor. */
-export function trimProjectionToTail(p: RuntimeProjection, keepTurns: number, selectedItemId?: string): RuntimeProjection {
+export function trimProjectionToTail(
+  p: RuntimeProjection, keepTurns: number, selectedItemId?: string, readingIds?: ReadonlySet<string>,
+): RuntimeProjection {
   if (p.turns.length <= keepTurns) return p;
-  const dropCount = p.turns.length - keepTurns;
+  let dropCount = p.turns.length - keepTurns;
+  // One projection is shared by layouts and split panes. Keep the contiguous
+  // suffix back to the oldest saved line, plus one turn for vertical context.
+  // The parked byte ceiling still applies when the last reader leaves.
+  if (readingIds?.size) {
+    const turns = new Set(p.items.filter(i => readingIds.has(i.id)).map(i => i.turn_id));
+    const first = p.turns.findIndex(t => turns.has(t.id));
+    if (first >= 0) dropCount = Math.min(dropCount, Math.max(0, first - 1));
+    if (!dropCount) return p;
+  }
   const keptTurns = p.turns.slice(dropCount);
   const keptTurnIds = new Set(keptTurns.map((t) => t.id));
   const minOrd = minTurnOrdinal(keptTurns);
@@ -436,6 +447,7 @@ function foldEventBatch(
   p: RuntimeProjection,
   events: readonly RuntimeEvent[],
   strictContiguous: boolean,
+  revisionStarts?: ReadonlyMap<RuntimeEvent, number>,
 ): { projection: RuntimeProjection; gap: boolean } {
   if (events.length === 0) return { projection: p, gap: false };
   const ordered = sortedEvents(events);
@@ -471,7 +483,7 @@ function foldEventBatch(
   for (let idx = 0; idx < ordered.length; idx++) {
     const ev = ordered[idx];
     if (ev.sequence <= lastSequence) continue;
-    if (strictContiguous && ev.sequence !== lastSequence + 1) {
+    if (strictContiguous && (revisionStarts?.get(ev) ?? ev.sequence) > lastSequence + 1) {
       gap = true;
       break;
     }
@@ -647,25 +659,6 @@ function foldEventBatch(
   };
 }
 
-/** Fast approximate heap byte estimate for projection eviction decisions. */
-export function estimateProjectionBytes(p: RuntimeProjection): number {
-  let bytes = 512 + (p.turns?.length ?? 0) * 128 + (p.requests?.length ?? 0) * 192 + (p.plans?.length ?? 0) * 256;
-  const items = p.items ?? [];
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i] as unknown as Record<string, unknown>;
-    if (!it) continue;
-    bytes += 160;
-    if (typeof it.text === 'string') bytes += it.text.length * 2;
-    if (typeof it.output === 'string') bytes += it.output.length * 2;
-    if (typeof it.diff_str === 'string') bytes += it.diff_str.length * 2;
-    if (typeof it.input === 'string') bytes += it.input.length * 2;
-    if (typeof it.error === 'string') bytes += it.error.length * 2;
-    if (typeof it.prompt === 'string') bytes += it.prompt.length * 2;
-  }
-  if (p.output) for (const out of Object.values(p.output)) if (typeof out === 'string') bytes += out.length * 2;
-  return bytes;
-}
-
 export function isCoalesceableStreamEvent(ev: RuntimeEvent): boolean {
   if (ev.type === 'command_output.delta') return true;
   if (ev.type === 'turn_item.updated') {
@@ -694,8 +687,9 @@ export function isStreamingMessageOverlay(p: RuntimeProjection | undefined, ev: 
 export function applyEvents(
   p: RuntimeProjection,
   events: readonly RuntimeEvent[],
+  revisionStarts?: ReadonlyMap<RuntimeEvent, number>,
 ): { projection: RuntimeProjection; gap: boolean } {
-  return foldEventBatch(p, events, true);
+  return foldEventBatch(p, events, true, revisionStarts);
 }
 
 /** Fold the latest buffered streaming-overlay event per item. Superseded

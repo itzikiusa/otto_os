@@ -3,6 +3,17 @@ import { headline, runContext, runTitle, type InboxRun } from './runWords.ts';
 
 export type RunStatusFilter = 'all' | 'failed' | 'running' | 'succeeded' | 'canceled';
 
+/** One visit to a run and back, held only by the surrounding Workflows page. */
+export interface RunQueuePosition {
+  workspaceId: string;
+  focusId: string;
+  scrollTop: number;
+  recent: InboxRun[];
+  recentKey: string;
+  next: string | null;
+  loadedMore: boolean;
+}
+
 export interface InboxFilterState {
   q: string;
   onlyFailed?: boolean;

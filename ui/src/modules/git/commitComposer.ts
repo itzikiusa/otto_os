@@ -28,6 +28,10 @@ export interface ComposerText {
 }
 
 interface Stored extends ComposerText {
+  branch?: string;
+  staged?: string[];
+  stagedCount?: number;
+  at?: number;
   /** A draft that finished while no panel was showing this repo. */
   pending?: DraftCommitMessageResp | null;
 }
@@ -36,35 +40,52 @@ const EMPTY: ComposerText = { subject: '', body: '', draftedAt: null };
 const key = (repoId: string): string => `otto_commit_composer:${repoId}`;
 const DRAFT_TTL_MS = 14 * 24 * 3600_000;
 
-function read(repoId: string): Stored {
+// The most recent entry stays at the old key, readable by older builds.
+// Keep siblings in the same atomic write so switching branches cannot make
+// one draft overwrite another, even if the two messages happen to match.
+const active = new Map<string, string>();
+function entries(repoId: string): Stored[] {
   try {
-    // sessionStorage: a draft saved before G-137 moved it.
     const raw = localStorage.getItem(key(repoId)) ?? sessionStorage.getItem(key(repoId));
-    if (!raw) return { ...EMPTY };
-    const v = JSON.parse(raw) as Partial<Stored> & { at?: number };
-    if (typeof v.at === 'number' && Date.now() - v.at > DRAFT_TTL_MS) return { ...EMPTY };
-    return {
-      subject: typeof v.subject === 'string' ? v.subject : '',
-      body: typeof v.body === 'string' ? v.body : '',
-      draftedAt: typeof v.draftedAt === 'number' ? v.draftedAt : null,
-      agent: v.agent === true,
-      pending: v.pending && typeof v.pending.message === 'string' ? v.pending : null,
-    };
-  } catch {
-    return { ...EMPTY };
-  }
+    if (!raw) return [];
+    const { others, ...first } = JSON.parse(raw) as Stored & { others?: Stored[] };
+    return [first, ...(Array.isArray(others) ? others : [])]
+      .filter((v) => v && (typeof v.at !== 'number' || Date.now() - v.at <= DRAFT_TTL_MS))
+      .map((v) => ({
+        ...v,
+        subject: typeof v.subject === 'string' ? v.subject : '',
+        body: typeof v.body === 'string' ? v.body : '',
+        draftedAt: typeof v.draftedAt === 'number' ? v.draftedAt : null,
+        agent: v.agent === true,
+        pending: v.pending && typeof v.pending.message === 'string' ? v.pending : null,
+      }));
+  } catch { return []; }
 }
 
-function write(repoId: string, s: Stored): void {
+function read(repoId: string, branch = active.get(repoId)): Stored {
+  const all = entries(repoId);
+  return (branch === undefined ? all[0] : all.find((s) => s.branch === branch || s.branch === undefined)) ?? { ...EMPTY };
+}
+
+function write(repoId: string, s: Stored, branch = active.get(repoId)): void {
   try {
+    const all = entries(repoId).filter((v) => v.branch !== undefined && v.branch !== branch);
+    if (s.subject || s.body || s.pending) all.unshift({ ...s, branch, at: Date.now() });
+    const [first, ...others] = all;
+    if (!first) localStorage.removeItem(key(repoId));
+    else localStorage.setItem(key(repoId), JSON.stringify({ ...first, others }));
     sessionStorage.removeItem(key(repoId));
-    if (!s.subject && !s.body && !s.pending) localStorage.removeItem(key(repoId));
-    else localStorage.setItem(key(repoId), JSON.stringify({ ...s, at: Date.now() }));
   } catch {
     /* blocked / over quota — the composer still works, it just won't persist */
   }
 }
 
+/** Only suggest a cross-branch copy, never silently apply it. */
+export function activateComposer(repoId: string, branch: string): Stored | undefined {
+  if (active.has(repoId) && active.get(repoId) !== branch && inflight.has(repoId)) cancelDraft(repoId);
+  active.set(repoId, branch);
+  return entries(repoId).find((d) => d.branch && d.branch !== branch && (d.subject || d.body));
+}
 
 /** The saved summary / description for `repoId` (empty when none). */
 export function readComposer(repoId: string): ComposerText {
@@ -73,8 +94,8 @@ export function readComposer(repoId: string): ComposerText {
 }
 
 /** Save what the composer shows now (empty text clears the entry). */
-export function writeComposer(repoId: string, text: ComposerText): void {
-  write(repoId, { ...text, pending: read(repoId).pending ?? null });
+export function writeComposer(repoId: string, text: ComposerText, staged?: string[], stagedCount = staged?.length): void {
+  write(repoId, { ...text, staged, stagedCount, pending: read(repoId).pending ?? null });
 }
 
 /** A draft that finished while the panel was away — handed out once. */
@@ -155,7 +176,12 @@ export function composerMessage(subject: string, body: string): string {
 // Status can unmount the panel before its reactive save runs. Retire the
 // submitted text synchronously on local success, before status or push, but
 // preserve a different draft typed while the request was in flight.
-onWipEnd((repoId, committed) => {
+onWipEnd((repoId, committed, branch) => {
+  if (branch && active.get(repoId) !== branch) {
+    const old = read(repoId, branch);
+    if (committed !== undefined && composerMessage(old.subject, old.body) === committed) write(repoId, EMPTY, branch);
+    return;
+  }
   cancelDraft(repoId);
   if (committed === undefined) return;
   const saved = read(repoId);

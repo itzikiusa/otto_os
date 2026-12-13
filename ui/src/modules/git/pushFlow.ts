@@ -56,29 +56,29 @@ export async function runPush(
   repoId: string,
   status: Pick<RepoStatusResp, 'branch' | 'upstream'>,
   onstatus: (s: RepoStatusResp) => void,
-  opts?: { forceWithLease?: boolean; target?: PushTarget; skipPreflight?: boolean; rewrote?: boolean },
+  opts?: { forceWithLease?: boolean; target?: PushTarget; skipPreflight?: boolean; rewrote?: boolean; sourceSha?: string; preview?: PushTarget | null },
 ): Promise<boolean> {
-  const resolvedTarget =
-    opts?.target ?? (await gitApi.pushTarget(repoId).catch(() => null)) ?? undefined;
-  // The safety check below runs first (a force retry follows one that did) and
-  // the person confirmed any findings, so the daemon need not refuse (G-009).
-  const body: PushReq = { preflight_ack: true };
-  if (opts?.forceWithLease) {
-    body.force_with_lease = true;
-    body.expected_target = resolvedTarget;
-  }
-  const resolvedDestBranch = resolvedTarget?.destination_ref
-    ? resolvedTarget.destination_ref.replace(/^refs\/heads\//, '')
-    : status.branch;
-  const resolvedDestLabel = resolvedTarget
-    ? `${resolvedTarget.remote}/${resolvedDestBranch}`
-    : (status.upstream ?? null);
+  let resolvedTarget: PushTarget | null = null;
   try {
+    resolvedTarget = opts?.target ?? await gitApi.pushTarget(repoId);
+    const seen = opts?.preview;
+    if (resolvedTarget.branch !== status.branch || (opts?.sourceSha && resolvedTarget.source_sha !== opts.sourceSha) ||
+      (seen && (seen.remote !== resolvedTarget.remote || seen.destination_ref !== resolvedTarget.destination_ref ||
+        seen.destination_hash !== resolvedTarget.destination_hash || seen.upstream_hash !== resolvedTarget.upstream_hash))) {
+      git.bumpRefs(repoId);
+      await git.refreshStatus(repoId, { force: true });
+      toasts.error('Push stopped', 'The branch, commit or destination changed. Review it before pushing again.');
+      return false;
+    }
+    const body: PushReq = { preflight_ack: true, expected_target: resolvedTarget };
+    if (opts?.forceWithLease) body.force_with_lease = true;
+    const resolvedDestBranch = resolvedTarget.destination_ref.replace(/^refs\/heads\//, '');
+    const resolvedDestLabel = `${resolvedTarget.remote}/${resolvedDestBranch}`;
     if (!opts?.skipPreflight && typeof runPushPreflight === 'function') {
-      const remote = resolvedTarget?.remote ?? (status.upstream?.includes('/') ? status.upstream.split('/')[0] : undefined);
       const gate = await runPushPreflight(repoId, {
-        remote,
+        remote: resolvedTarget.remote,
         branch: resolvedDestBranch,
+        expected_target: resolvedTarget,
         force: Boolean(opts?.forceWithLease),
       });
       if (!gate.ok) return false;
@@ -87,7 +87,7 @@ export async function runPush(
     onstatus(s);
     toasts.success(
       opts?.forceWithLease ? 'Force pushed' : status.upstream ? 'Pushed' : 'Branch published',
-      resolvedDestLabel ?? s.upstream ?? status.branch,
+      resolvedDestLabel,
     );
     return true;
   } catch (e) {
@@ -113,6 +113,10 @@ export async function runPush(
         return runPush(repoId, status, onstatus, { forceWithLease: true, target, skipPreflight: true });
       }
       return false;
+    }
+    if (e instanceof ApiError && e.status === 409) {
+      git.bumpRefs(repoId);
+      await git.refreshStatus(repoId, { force: true });
     }
     toasts.error('Couldn’t push', loadErrorText(e));
     return false;

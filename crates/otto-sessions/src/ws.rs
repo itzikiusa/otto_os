@@ -38,6 +38,7 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 
 use crate::grid::{grid_frame, next_grid, take_grid_frame};
+use crate::manager::ViewerGrid;
 use crate::share_throttle;
 
 use crate::http::SessionsCtx;
@@ -277,6 +278,8 @@ fn wakes_on_input(view_only: bool, user: bool, live: bool) -> bool {
 enum ClientFrame {
     Input {
         data: String,
+        cols: Option<u16>,
+        rows: Option<u16>,
         #[serde(default = "user_input_default")]
         user: bool,
     },
@@ -316,9 +319,8 @@ enum ClientFrame {
         #[serde(default)]
         regex: bool,
     },
-    // Claim size authority without typing — sent when the terminal gains
-    // FOCUS, so clicking into a pane reclaims the PTY size from a stale
-    // viewer (e.g. a phone tab that typed once and stayed attached).
+    // Bare claims on attach never take over another connected viewer.
+    // Explicit takeover includes the desired dimensions.
     // Optional `cols`/`rows`: the claimer's grid, applied in the same step
     // (a claim alone left the PTY at the old owner's grid until the client
     // happened to send a resize — it only does when ITS grid changes).
@@ -440,13 +442,25 @@ fn drain_backlog(rx: &mut broadcast::Receiver<Bytes>) -> bool {
     any
 }
 
-/// The `{"type":"scrollback","data":…,"epoch":…}` snapshot frame.
-fn scrollback_frame(data: &[u8], epoch: u64) -> String {
-    format!(
-        r#"{{"type":"scrollback","data":"{}","epoch":{}}}"#,
-        B64.encode(data),
-        epoch
-    )
+/// Snapshot dimensions belong to the copied emulator state, independently
+/// of which viewer owns the *current* grid when the async worker finishes.
+#[derive(Clone, Copy)]
+struct SnapshotGrid {
+    cols: u16,
+    rows: u16,
+    revision: u64,
+}
+
+impl SnapshotGrid {
+    fn fields(grid: Option<Self>) -> String {
+        grid.map(|g| {
+            format!(
+                r#","cols":{},"rows":{},"grid_revision":{}"#,
+                g.cols, g.rows, g.revision
+            )
+        })
+        .unwrap_or_default()
+    }
 }
 
 /// A built `scrollback` reply (perf 01 N3). A client that offered
@@ -456,20 +470,33 @@ fn scrollback_frame(data: &[u8], epoch: u64) -> String {
 /// empty snapshot) gets the original base64-in-JSON frame.
 enum Snap {
     Json(String),
-    Binary { data: Bytes, epoch: u64 },
+    Binary {
+        data: Bytes,
+        epoch: u64,
+        grid: Option<SnapshotGrid>,
+    },
 }
 
 impl Snap {
     /// Encode `data` for this connection. Runs inside [`off_worker`] so the
     /// base64 pass of the JSON form stays off the async workers.
     fn build(data: Vec<u8>, epoch: u64, binary: bool) -> Self {
+        Self::build_at(data, epoch, binary, None)
+    }
+
+    fn build_at(data: Vec<u8>, epoch: u64, binary: bool, grid: Option<SnapshotGrid>) -> Self {
         if binary && !data.is_empty() {
             Snap::Binary {
                 data: Bytes::from(data),
                 epoch,
+                grid,
             }
         } else {
-            Snap::Json(scrollback_frame(&data, epoch))
+            Snap::Json(format!(
+                r#"{{"type":"scrollback","data":"{}","epoch":{epoch}{}}}"#,
+                B64.encode(data),
+                SnapshotGrid::fields(grid)
+            ))
         }
     }
 
@@ -477,8 +504,11 @@ impl Snap {
     /// The very next frame on the socket is the binary payload of `len` bytes;
     /// the client must not count it against the credit window (it never went
     /// through the [`CreditGate`]).
-    fn header(len: usize, epoch: u64) -> String {
-        format!(r#"{{"type":"scrollback","epoch":{epoch},"binary":true,"len":{len}}}"#)
+    fn header(len: usize, epoch: u64, grid: Option<SnapshotGrid>) -> String {
+        format!(
+            r#"{{"type":"scrollback","epoch":{epoch},"binary":true,"len":{len}{}}}"#,
+            SnapshotGrid::fields(grid)
+        )
     }
 
     /// Send it into a split WebSocket sink. Header and payload go out back to
@@ -489,8 +519,8 @@ impl Snap {
     {
         match self {
             Snap::Json(frame) => send_sink(sink, Message::Text(frame.into())).await,
-            Snap::Binary { data, epoch } => {
-                let header = Self::header(data.len(), epoch);
+            Snap::Binary { data, epoch, grid } => {
+                let header = Self::header(data.len(), epoch, grid);
                 if send_sink(sink, Message::Text(header.into())).await.is_err() {
                     return Err(());
                 }
@@ -563,6 +593,7 @@ async fn next_search(
 
 struct BuiltSnapshot {
     snap: Snap,
+    captured: Option<SnapshotGrid>,
     output: Option<broadcast::Receiver<Bytes>>,
     status: Option<&'static str>,
     grid_force: bool,
@@ -594,10 +625,12 @@ async fn off_worker<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static)
 
 /// A `(snapshot bytes, epoch, subscription)` source for [`resync_frame`]: the
 /// subscription must start exactly where the snapshot ends.
+#[cfg(test)]
 type Capture = (Vec<u8>, u64, broadcast::Receiver<Bytes>);
 
 /// [`resync_frame`]'s capture for a live PTY: emulator copy + new
 /// subscription under one lock hold, formatted after it is released.
+#[cfg(test)]
 fn pty_capture(h: &Arc<PtyHandle>, lines: usize) -> impl FnOnce() -> Capture + Send + 'static {
     let h = Arc::clone(h);
     move || {
@@ -719,7 +752,7 @@ pub enum CreditStep {
     Idle,
     /// Send these bytes as one binary frame (already counted as sent).
     Send(Bytes),
-    /// Replace the skipped output with one snapshot ([`resync_frame`]).
+    /// Replace the skipped output with one snapshot.
     Resync,
 }
 
@@ -2065,16 +2098,28 @@ impl TerminalConn {
             prev.abort();
         }
         let binary = self.binary_snapshots;
-        let capture = pty_capture(&h, lines);
         self.snap_task = Some(tokio::spawn(async move {
+            let source = Arc::clone(&h);
             let built = off_worker(move || {
-                let (data, epoch, output) = capture();
-                (Snap::build(data, epoch, binary), output)
+                // Read the revision before cloning. A resize on either side
+                // of the copy invalidates this whole subscription boundary.
+                let revision = source.grid_revision();
+                let (screen, output) = source.capture_and_subscribe_lines(lines);
+                let (cols, rows) = screen.size();
+                let grid = SnapshotGrid {
+                    cols,
+                    rows,
+                    revision,
+                };
+                let snap =
+                    Snap::build_at(screen.format(lines), source.spawn_seq(), binary, Some(grid));
+                (snap, output, grid)
             })
             .await;
             match built {
-                Some((snap, output)) => BuiltSnapshot {
+                Some((snap, output, grid)) => BuiltSnapshot {
                     snap,
+                    captured: Some(grid),
                     output: Some(output),
                     status,
                     grid_force,
@@ -2082,6 +2127,7 @@ impl TerminalConn {
                     new_exit: None,
                 },
                 None => BuiltSnapshot {
+                    captured: None,
                     snap: Snap::build(Vec::new(), h.spawn_seq(), false),
                     output: Some(h.subscribe()),
                     status,
@@ -2100,11 +2146,26 @@ impl TerminalConn {
         if let Some(ex) = built.new_exit {
             self.exit_rx = Some(ex);
         }
+        // Sample BEFORE validating. Otherwise a later resize could slip
+        // between validation and this watch read, pairing a newer grid
+        // with an older replay. A resize after validation is instead a
+        // separate, still-pending watch event.
+        let grid = take_grid_frame(&mut self.grid_rx, self.conn_id, built.grid_force);
+        if let (Some(h), Some(captured)) = (&self.handle, built.captured) {
+            if h.grid_revision() != captured.revision {
+                self.start_snapshot_with_handle(
+                    Arc::clone(h),
+                    self.history,
+                    true, // The stale attempt may have consumed a grid update.
+                    built.status,
+                );
+                return Ok(());
+            }
+        }
         if let Some(output) = built.output {
             self.out_rx = Some(output);
         }
         self.snap_gen = self.snap_gen.wrapping_add(1);
-        let grid = take_grid_frame(&mut self.grid_rx, self.conn_id, built.grid_force);
         self.send_ctrl(WriterItem::Snapshot {
             gen: self.snap_gen,
             status: built.status,
@@ -2146,20 +2207,28 @@ impl TerminalConn {
         }
     }
 
-    /// Resize to the client's grid when this viewer holds size authority.
+    async fn viewer_grid(
+        &mut self,
+        action: ViewerGrid,
+        size: Option<(u16, u16)>,
+    ) -> otto_core::Result<Option<u64>> {
+        self.ctx
+            .manager()
+            .viewer_grid(
+                &self.session_id,
+                &self.input_user,
+                self.input_scoped,
+                self.conn_id,
+                action,
+                size,
+            )
+            .await
+    }
+
     async fn resize_if_owner(&mut self, cols: Option<u16>, rows: Option<u16>) {
-        if let (Some(c), Some(r)) = (cols, rows) {
-            if self.can_input
-                && self
-                    .ctx
-                    .manager()
-                    .may_resize(&self.session_id, self.conn_id)
-            {
-                let _ = self
-                    .ctx
-                    .manager()
-                    .human_resize(&self.session_id, &self.input_user, self.input_scoped, c, r)
-                    .await;
+        if self.can_input {
+            if let Some(size) = cols.zip(rows) {
+                let _ = self.viewer_grid(ViewerGrid::Resize, Some(size)).await;
             }
         }
     }
@@ -2169,13 +2238,26 @@ impl TerminalConn {
     // never wait on the state DB (investigation H2).
     async fn on_client_frame(&mut self, frame: ClientFrame) -> std::result::Result<(), ()> {
         match frame {
-            ClientFrame::Input { data, user } => self.on_input(data, user).await,
+            ClientFrame::Input {
+                data,
+                user,
+                cols,
+                rows,
+            } => self.on_input(data, user, cols.zip(rows)).await,
             ClientFrame::Resize { cols, rows } => {
-                self.on_resize(cols, rows).await;
+                self.resize_if_owner(Some(cols), Some(rows)).await;
                 Ok(())
             }
             ClientFrame::Claim { cols, rows } => {
-                self.on_claim(cols, rows).await;
+                if self.can_input {
+                    let size = cols.zip(rows);
+                    let action = if size.is_some() {
+                        ViewerGrid::Take
+                    } else {
+                        ViewerGrid::Attach
+                    };
+                    let _ = self.viewer_grid(action, size).await;
+                }
                 Ok(())
             }
             // Flow control is per-viewer and read-only safe: it only
@@ -2226,7 +2308,12 @@ impl TerminalConn {
         }
     }
 
-    async fn on_input(&mut self, data: String, user: bool) -> std::result::Result<(), ()> {
+    async fn on_input(
+        &mut self,
+        data: String,
+        user: bool,
+        size: Option<(u16, u16)>,
+    ) -> std::result::Result<(), ()> {
         if !self.can_input {
             if !self.warned_forbidden {
                 self.warned_forbidden = true;
@@ -2281,92 +2368,26 @@ impl TerminalConn {
         // authority NOW (perf 01 N7), not when the write lands: a `resize`
         // right behind the first keystroke must see this viewer as owner. A
         // failed write reverts it.
-        let prev_owner = if user {
+        let prev_owner = if !user {
+            None
+        } else if let Some(size) = size {
+            // A genuine keystroke may arrive without an intervening focus
+            // event. Complete its authorized grid handoff before queueing it.
+            // Keep room input authorization in human_input, even if a passive
+            // resize was refused by the room's current driver.
+            self.viewer_grid(ViewerGrid::Take, Some(size))
+                .await
+                .unwrap_or(Some(self.conn_id))
+        } else {
             self.ctx
                 .manager()
                 .claim_input_authority(&self.session_id, self.conn_id)
-        } else {
-            None
         };
         // Never dropped (N7): a frame that does not fit the byte budget (or
         // arrives behind one that did not) is deferred in order until the
         // writer frees room.
         self.deferred.push(&self.input_q, bytes, user, prev_owner);
         Ok(())
-    }
-
-    async fn on_resize(&mut self, cols: u16, rows: u16) {
-        if self.can_input
-            && self
-                .ctx
-                .manager()
-                .may_resize(&self.session_id, self.conn_id)
-        {
-            let _ = self
-                .ctx
-                .manager()
-                .human_resize(
-                    &self.session_id,
-                    &self.input_user,
-                    self.input_scoped,
-                    cols,
-                    rows,
-                )
-                .await;
-        } else if self.can_input {
-            // Forensic trail for the half-width bug class: a denied resize is
-            // a viewer that WOULD have re-pinned the grid under the old policy.
-            tracing::info!(
-                session = %self.session_id,
-                conn = self.conn_id,
-                "terminal resize denied (not size owner): {cols}x{rows}"
-            );
-        }
-    }
-
-    async fn on_claim(&mut self, cols: Option<u16>, rows: Option<u16>) {
-        // A bare claim is the automatic one a pane sends on every (re)connect.
-        // It must not take the size from another ATTACHED viewer: a second
-        // device's tab reconnecting re-pinned the working pane's grid every few
-        // seconds and garbled its TUI. Typing, focusing or "Use this pane"
-        // (a claim WITH a grid) still transfers authority.
-        if cols.is_none()
-            && rows.is_none()
-            && self
-                .ctx
-                .manager()
-                .grid_state(&self.session_id)
-                .owner
-                .is_some_and(|o| o != self.conn_id)
-        {
-            tracing::info!(
-                session = %self.session_id,
-                conn = self.conn_id,
-                "attach claim ignored: another attached viewer owns the size"
-            );
-            return;
-        }
-        if self.can_input
-            && self
-                .ctx
-                .manager()
-                .human_claim_size(
-                    &self.session_id,
-                    &self.input_user,
-                    self.input_scoped,
-                    self.conn_id,
-                )
-                .await
-                .is_ok()
-        {
-            if let (Some(c), Some(r)) = (cols, rows) {
-                let _ = self
-                    .ctx
-                    .manager()
-                    .human_resize(&self.session_id, &self.input_user, self.input_scoped, c, r)
-                    .await;
-            }
-        }
     }
 
     async fn on_resync(
@@ -4382,14 +4403,40 @@ mod snapshot_encoding_tests {
     use super::*;
 
     #[test]
+    fn replay_dimensions_are_copied_into_both_encodings() {
+        let grid = Some(SnapshotGrid {
+            cols: 60,
+            rows: 15,
+            revision: 9,
+        });
+        for binary in [true, false] {
+            let json = match Snap::build_at(b"marker".to_vec(), 7, binary, grid) {
+                Snap::Json(s) => s,
+                Snap::Binary { data, epoch, grid } => Snap::header(data.len(), epoch, grid),
+            };
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(v["cols"], 60);
+            assert_eq!(v["rows"], 15);
+            assert_eq!(v["grid_revision"], 9);
+            assert_eq!(v["epoch"], 7);
+        }
+    }
+
+    #[test]
     fn a_binary_capable_client_gets_raw_bytes_behind_a_header() {
         let data = b"\x1b[2J\x1b[Hhello \xff\x00 world".to_vec();
-        let Snap::Binary { data: raw, epoch } = Snap::build(data.clone(), 7, true) else {
+        let Snap::Binary {
+            data: raw,
+            epoch,
+            grid,
+        } = Snap::build(data.clone(), 7, true)
+        else {
             panic!("binary form expected");
         };
         assert_eq!(&raw[..], &data[..], "bytes travel unencoded");
         assert_eq!(epoch, 7);
-        let v: serde_json::Value = serde_json::from_str(&Snap::header(raw.len(), epoch)).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&Snap::header(raw.len(), epoch, grid)).unwrap();
         assert_eq!(v["type"], "scrollback");
         assert_eq!(v["binary"], true);
         assert_eq!(v["len"], data.len());
@@ -4414,10 +4461,15 @@ mod snapshot_encoding_tests {
     fn the_binary_form_saves_the_base64_overhead() {
         let data = vec![b'x'; 1_500_000];
         let json = Snap::build(data.clone(), 1, false).json().len();
-        let Snap::Binary { data: raw, epoch } = Snap::build(data, 1, true) else {
+        let Snap::Binary {
+            data: raw,
+            epoch,
+            grid,
+        } = Snap::build(data, 1, true)
+        else {
             panic!("binary form expected");
         };
-        let binary = raw.len() + Snap::header(raw.len(), epoch).len();
+        let binary = raw.len() + Snap::header(raw.len(), epoch, grid).len();
         let ratio = json as f64 / binary as f64;
         assert!(
             ratio > 1.33,

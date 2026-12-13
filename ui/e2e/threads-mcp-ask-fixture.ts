@@ -1,5 +1,6 @@
 import { expect, type Page } from '@playwright/test';
 import { expectFullyInViewport } from './helpers';
+import { checkApprovalFixture } from './mcp-catalog-fixture';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // An app's (MCP) approval in a thread's dock (MOCK mode; the pending card is
@@ -18,6 +19,7 @@ const CARD = {
 };
 
 async function open(page: Page, request = CARD): Promise<void> {
+  await checkApprovalFixture(request);
   await page.addInitScript((card) => {
     localStorage.setItem('otto_mock', '1');
     localStorage.setItem('otto_workspace', 'wsp_otto');
@@ -62,7 +64,7 @@ export async function checkPersonalSlackAsk(page: Page): Promise<void> {
   await open(page, {
     ...CARD, tool: 'otto.slack_post_message', title: 'Slack post',
     detail: 'Post as you in Slack to #daily. This needs your approval.',
-    args_redacted_json: JSON.stringify({ as: 'user', text: 'Test only', channel: '#daily' }),
+    args_redacted_json: JSON.stringify({ workspace_id: CARD.workspace_id, as: 'user', team: 'T00000001', text: 'Test only', channel: '#daily' }),
     risk_label: 'sensitive',
   });
   const card = page.getByTestId('runtime-approval-dock-mcp:apr_1');

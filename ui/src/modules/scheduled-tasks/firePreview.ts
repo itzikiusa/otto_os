@@ -19,8 +19,8 @@ export function fireLabel(at: string, tz: string): string {
 }
 
 /** What the preview says, as one sentence: the error, the next three fires, or none. */
-export function previewSpeech(p: FirePreview): string {
+export function previewSpeech(p: FirePreview, enabled = true): string {
   if (p.error) return p.error;
   if (!p.times.length) return 'This schedule has no upcoming run.';
-  return `Next fires: ${p.times.slice(0, 3).map((at) => fireLabel(at, p.tz)).join(', ')}`;
+  return `${enabled ? 'Next fires' : 'If enabled'}: ${p.times.slice(0, 3).map((at) => fireLabel(at, p.tz)).join(', ')}`;
 }

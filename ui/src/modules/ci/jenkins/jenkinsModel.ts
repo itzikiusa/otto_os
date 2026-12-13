@@ -2,7 +2,7 @@
 // visible rows, the build the page opens on, the stage the log lands on,
 // status words, exact rebuild correlation and popover clamping (design
 // jenkins-devops.md §3, §6).
-import type { JenkinsBuildSummary, JenkinsJob, JenkinsStage } from '../../../lib/api/types';
+import type { JenkinsBuildDetail, JenkinsBuildSummary, JenkinsJob, JenkinsStage } from '../../../lib/api/types';
 import type { StatusInfo } from '../../../lib/status';
 import { jobLabel } from '../../../lib/jenkins/replayModel.ts';
 
@@ -301,4 +301,33 @@ export function computePopoverPlacement(
   const preferred = above >= margin ? above : anchor.bottom + 6;
   const y = Math.max(margin, Math.min(preferred, vh - h - margin));
   return { x: Math.round(x), y: Math.round(y), maxH: Math.round(maxH) };
+}
+
+/** Group only when the repository and full commit are unambiguous. Older
+ * controllers may supply only a short revision or a checkout number. */
+export function checkoutGroups(changes: JenkinsBuildDetail['changes']) {
+  const groups = new Map<string, JenkinsBuildDetail['changes']>();
+  changes.forEach((c, index) => {
+    const key = c.repository_group != null && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(c.commit)
+      ? `${c.repository_group}/${c.commit.toLowerCase()}`
+      : `item/${index}`;
+    const group = groups.get(key);
+    if (group) group.push(c);
+    else groups.set(key, [c]);
+  });
+  return [...groups.values()];
+}
+
+/** Matrix cells often share their final stage name. Use node ids for the
+ * link and include all ancestors when identifying the source in the UI. */
+export function stageLocations(stages: readonly JenkinsStage[]) {
+  const index = new Map<string, { stage: JenkinsStage; path: string; depth: number }>();
+  function visit(nodes: readonly JenkinsStage[], parents: string[]) {
+    for (const stage of nodes) {
+      if (stage.id) index.set(stage.id, { stage, path: stageAccessiblePath(parents, stage.name), depth: parents.length });
+      visit(stage.children, [...parents, stage.name]);
+    }
+  }
+  visit(stages, []);
+  return index;
 }

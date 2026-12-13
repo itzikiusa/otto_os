@@ -13,6 +13,8 @@ export const PREFETCH_CAP = 6;
 /** Boot-time idle prefetch cap used by the main shell — warms the user's top
  *  favorites and visible modules one per idle slot after first paint. */
 export const BOOT_PREFETCH_CAP = 6;
+export const BOOT_PREFETCH_BYTES = 256 * 1024;
+export interface ChunkCosts { bytes: number[]; chunks: Record<string, number[]> }
 
 /** Page keys to warm, in order: the user's Favorites, then the rest of the
  *  visible sidebar order, then Settings — each mapped to its page key through
@@ -22,17 +24,29 @@ export function prefetchQueue(
   visibleIds: readonly string[],
   favorites: readonly string[],
   pageKeyOf: (id: string) => string | null,
-  opts: { cap?: number; skip?: readonly string[] } = {},
+  opts: { cap?: number; skip?: readonly string[]; recent?: readonly string[]; costs?: ChunkCosts; budget?: number } = {},
 ): string[] {
   const cap = opts.cap ?? PREFETCH_CAP;
   const skip = new Set(['plugin', 'snip', ...(opts.skip ?? [])]);
   const visible = new Set(visibleIds);
-  const ordered = [...favorites.filter((id) => visible.has(id)), ...visibleIds, 'settings'];
+  const preferred = [...favorites, ...(opts.recent ?? [])];
+  const ordered = [...preferred.filter((id) => visible.has(id)), ...visibleIds, 'settings'];
+  const costs = opts.costs;
+  const loaded = new Set((opts.skip ?? []).flatMap(key => costs?.chunks[key] ?? []));
+  let budget = opts.budget ?? BOOT_PREFETCH_BYTES;
   const out: string[] = [];
   for (const id of ordered) {
     if (out.length >= cap) break;
     const key = pageKeyOf(id);
     if (!key || skip.has(key) || out.includes(key)) continue;
+    if (costs) {
+      const files = costs.chunks[key];
+      if (!files) continue;
+      const bytes = files.reduce((sum, id) => sum + (loaded.has(id) ? 0 : costs.bytes[id]), 0);
+      if (!Number.isFinite(bytes) || bytes > budget) continue;
+      budget -= bytes;
+      for (const id of files) loaded.add(id);
+    }
     out.push(key);
   }
   return out;
@@ -41,7 +55,7 @@ export function prefetchQueue(
 /** Hosts whose daemon is on this machine (prefetch costs no network there). */
 export function isLoopbackHost(host: string): boolean {
   const h = host.replace(/^\[|\]$/g, '').toLowerCase();
-  return h === 'localhost' || h === '::1' || h.startsWith('127.') || h.endsWith('.localhost');
+  return h === 'localhost' || h === '::1' || /^127(?:\.\d{1,3}){3}$/.test(h) || h.endsWith('.localhost');
 }
 
 /** Whether idle prefetch should run at all. */
@@ -59,4 +73,14 @@ export function shouldPrefetch(env: {
   } catch {
     return false;
   }
+}
+
+export async function idleQueue(visible: string[], favorites: string[], pageKeyOf: (id: string) => string | null,
+  current: string, recent: string[], signal: AbortSignal): Promise<string[]> {
+  // Generated from this release's actual static-import closure. Missing or
+  // invalid measurements disable speculative downloads, never navigation.
+  const response = await fetch('/idle-costs.json', { signal });
+  if (!response.ok) return [];
+  const costs = await response.json() as ChunkCosts;
+  return prefetchQueue(visible, favorites, pageKeyOf, { recent, costs, skip: [current], cap: BOOT_PREFETCH_CAP });
 }

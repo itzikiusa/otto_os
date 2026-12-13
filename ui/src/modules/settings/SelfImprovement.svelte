@@ -49,6 +49,8 @@
   let cfg: SelfImprovementConfig | null = $state(null);
   let allowlistText = $state('');
   let runs: ImprovementRun[] = $state([]);
+  let reviewsError = $state('');
+  let runsError = $state('');
   let pending: ImprovementEdit[] = $state([]);
   // The SAVED on/off state drives the calm “off” page, not the form toggle.
   let savedEnabled = $state(false);
@@ -61,6 +63,7 @@
   // word. Now the form is only refreshed while it has no unsaved edits.
   let savedKey = $state('');
   let cfgWs: string | null = null;
+  let configRevision = 0;
   function formKey(c: SelfImprovementConfig, allow: string): string {
     return JSON.stringify([
       c.enabled,
@@ -68,7 +71,7 @@
       c.cadence_minutes,
       c.lookback_hours,
       c.autonomy,
-      [...c.providers].sort(),
+      c.providers, // Live evolve uses the first provider, so order matters.
       allow.split(',').map((x) => x.trim()).filter(Boolean),
     ]);
   }
@@ -116,13 +119,6 @@
     // Always keep at least one provider selected.
     cfg.providers = set.size > 0 ? [...set] : [defaultAgentProvider()];
   }
-
-  // ---------------------------------------------------------------------------
-  // Load on workspace change
-  // ---------------------------------------------------------------------------
-
-  // (The bus effect below also loads on a workspace change — a second
-  // `wsId` effect here loaded the page twice on every mount; O8.)
 
   // ---------------------------------------------------------------------------
   // Live-refresh driven by improvement_updated WS event (T1).
@@ -178,28 +174,38 @@
       // Another workspace's form/runs/edits never stay up while this one loads.
       cfg = null;
       cfgWs = null;
+      configRevision++;
+      savedEnabled = false;
+      loadError = '';
+      reviewsError = '';
+      runsError = '';
       runs = [];
       pending = [];
     }
+    const revision = configRevision;
     loading = true;
     try {
-      const [fresh, r, p] = await Promise.all([
+      const [config, recent, edits] = await Promise.allSettled([
         improveApi.getConfig(id),
         improveApi.listRuns(id),
         improveApi.listEdits(id, 'pending'),
       ]);
       if (!live()) return;
+      reviewsError = edits.status === 'rejected' ? loadErrorText(edits.reason) : '';
+      runsError = recent.status === 'rejected' ? loadErrorText(recent.reason) : '';
+      if (edits.status === 'fulfilled') pending = edits.value;
+      if (recent.status === 'fulfilled') runs = recent.value;
+      // Keep fresh run history, but a poll started before a completed
+      // save must never roll the form back to the old configuration.
+      if (revision !== configRevision) return;
+      if (config.status === 'rejected') {
+        loadError = loadErrorText(config.reason);
+        return;
+      }
+      const fresh = config.value;
       if (!cfg || cfgWs !== id || !dirty) adopt(id, fresh);
-      // Status fields always refresh (they aren't in the form).
       else cfg = { ...cfg, last_run_at: fresh.last_run_at, next_run_at: fresh.next_run_at };
-      runs = r;
-      pending = p;
       loadError = '';
-    } catch (e) {
-      if (!live()) return;
-      // Inline (first load) or a slim stale bar (background refresh) — never
-      // a toast every 30 s while the daemon is unreachable.
-      loadError = loadErrorText(e);
     } finally {
       if (t.current) loading = false;
     }
@@ -210,7 +216,8 @@
   // ---------------------------------------------------------------------------
 
   async function save(): Promise<void> {
-    if (!wsId || !cfg || formError) return;
+    if (!wsId || !cfg || cfgWs !== wsId || saving || formError) return;
+    const revision = configRevision;
     saving = true;
     try {
       const body = {
@@ -225,10 +232,15 @@
         providers: cfg.providers,
         live_evolve: cfg.live_evolve,
       };
-      adopt(wsId, await improveApi.putConfig(wsId, body));
+      const id = wsId;
+      const saved = await improveApi.putConfig(id, body);
+      if (wsId !== id || revision !== configRevision) return;
+      configRevision++;
+      adopt(id, saved);
+      loadError = '';
       toasts.success('Self-improvement settings saved', cfg.enabled ? 'Enabled' : 'Disabled');
     } catch (e) {
-      toastError('Couldn’t save self-improvement settings', e);
+      if (revision === configRevision) toastError('Couldn’t save self-improvement settings', e);
     } finally {
       saving = false;
     }
@@ -236,10 +248,11 @@
 
   /** The off state's “Turn on”: saves `enabled` with the rest as loaded. */
   async function turnOn(): Promise<void> {
-    if (!cfg) return;
+    if (!cfg || saving || cfgWs !== wsId) return;
+    const revision = configRevision;
     cfg.enabled = true;
     await save();
-    if (cfg && !savedEnabled) cfg.enabled = false; // the save failed (toasted)
+    if (revision === configRevision && cfg && !savedEnabled) cfg.enabled = false;
   }
 
   // ---------------------------------------------------------------------------
@@ -407,49 +420,19 @@
       {/if}
     {/snippet}
   </PageHeader>
-  <PageBody width="readable">
+  <PageBody width="readable" onrefresh={wsId && !loading && !saving ? () => load(wsId!) : undefined}>
   <WorkspaceScope />
   <SectionIntro>Otto reviews recent sessions to improve this workspace’s memory and skills.</SectionIntro>
 
-  {#if !wsId}
-    <!-- No workspace selected -->
-    <EmptyState
-      variant="page"
-      icon="folder"
-      title={NO_WORKSPACE}
-      body="Self-improvement is per workspace. Pick one from the workspace menu at the top of the sidebar to configure it."
-    />
-  {:else if !cfg}
-    <LoadState what="self-improvement settings" loading={loading || !loadError} error={loadError || null} empty rows={3} onretry={() => wsId && void load(wsId)} />
-  {:else}
-    {#if loadError}
-      <LoadState what="self-improvement" error={loadError} onretry={() => wsId && void load(wsId)} />
+  <div role="status">
+    {#if wsId}
+      Scheduled improvements · {loadError ? 'Unknown' : !cfg ? 'Checking…' : savedEnabled ? 'Enabled' : 'Disabled'}
     {/if}
-    {#if formError}
-      <p class="form-note error" use:announceShown={{ text: formError, assertive: true }}>{formError}</p>
-    {:else if dirty}
-      <p class="form-note unsaved">Unsaved changes — Save to apply them.</p>
-    {/if}
-    <!-- Evolve result — shown after an Evolve now completes. -->
-    {#if evolveResult !== null}
-      <div class="evolve-badge" class:no-change={evolveResult.length === 0} use:announceShown={evolveResult.length === 0 ? 'Evolve finished — no skill changes this session.' : `Evolve finished — ${plural(evolveResult.length, 'skill')} updated.`}>
-        <Icon name={evolveResult.length === 0 ? 'info' : 'check'} size={14} />
-        <span class="grow">
-          {#if evolveResult.length === 0}
-            Evolve finished — no skill changes this session.
-          {:else}
-            {plural(evolveResult.length, 'skill')} updated:
-            <span class="evolve-skills mono">{evolveResult.join(', ')}</span>
-          {/if}
-        </span>
-        <button
-          class="icon-btn"
-          aria-label="Dismiss evolve result"
-          title="Dismiss evolve result"
-          onclick={() => { evolveResult = null; void focusAppContent(); }}
-        ><Icon name="x" size={12} /></button>
-      </div>
-    {/if}
+  </div>
+  {#if wsId}
+    {#if reviewsError}
+      <LoadState what="pending approvals" error={reviewsError} empty variant="compact" onretry={() => wsId && void load(wsId)} />
+    {:else}
     <!-- Pending approvals — first, since they need you. -->
     {#if pending.length > 0}
       <SettingsGroup title="Pending approvals">
@@ -490,6 +473,48 @@
       </SettingsGroup>
     {/if}
 
+    {/if}
+  {/if}
+  {#if !wsId}
+    <!-- No workspace selected -->
+    <EmptyState
+      variant="page"
+      icon="folder"
+      title={NO_WORKSPACE}
+      body="Self-improvement is per workspace. Pick one from the workspace menu at the top of the sidebar to configure it."
+    />
+  {:else if !cfg}
+    <LoadState what="self-improvement settings" loading={loading || !loadError} error={loadError || null} empty rows={3} onretry={() => wsId && void load(wsId)} />
+  {:else}
+    {#if loadError}
+      <LoadState what="self-improvement" error={loadError} onretry={() => wsId && void load(wsId)} />
+    {/if}
+    {#if formError}
+      <p class="form-note error" use:announceShown={{ text: formError, assertive: true }}>{formError}</p>
+    {:else if dirty}
+      <p class="form-note unsaved">Unsaved changes — Save to apply them.</p>
+    {/if}
+    <!-- Evolve result — shown after an Evolve now completes. -->
+    {#if evolveResult !== null}
+      <div class="evolve-badge" class:no-change={evolveResult.length === 0} use:announceShown={evolveResult.length === 0 ? 'Evolve finished — no skill changes this session.' : `Evolve finished — ${plural(evolveResult.length, 'skill')} updated.`}>
+        <Icon name={evolveResult.length === 0 ? 'info' : 'check'} size={14} />
+        <span class="grow">
+          {#if evolveResult.length === 0}
+            Evolve finished — no skill changes this session.
+          {:else}
+            {plural(evolveResult.length, 'skill')} updated:
+            <span class="evolve-skills mono">{evolveResult.join(', ')}</span>
+          {/if}
+        </span>
+        <button
+          class="icon-btn"
+          aria-label="Dismiss evolve result"
+          title="Dismiss evolve result"
+          onclick={() => { evolveResult = null; void focusAppContent(); }}
+        ><Icon name="x" size={12} /></button>
+      </div>
+    {/if}
+    <fieldset class="schedule-form" disabled={saving} aria-busy={saving}>
     {#if !savedEnabled}
       <EmptyState variant="page" icon="sparkle" headingLevel={2} title="Self-improvement is off" actionLabel={saving ? 'Turning on…' : 'Turn on'} actionIcon="play" onaction={() => void turnOn()}
         body="Otto isn’t reviewing this workspace’s sessions. Turn it on to improve memory and skills from recent sessions; tune the schedule afterwards." />
@@ -569,20 +594,25 @@
           {/each}
         </div>
         <span class="hint">
-          Each selected agent CLI runs the scheduled / Run-now analysis independently with its own
-          default model, so you get a separate set of suggestions per provider (labeled in the
-          results). Evolve now and Live evolve use only the first one. At least one is required.
+          Choose at least one provider. Each reviews sessions separately with its default model.
+          Evolve now and Live evolve use the first one you selected ({cfg.providers[0] || 'claude'}).
         </span>
       </div>
       <SettingToggle
         label="Live evolve"
-        hint="Improve skills right after each interaction, using the first provider above."
+        hint="Improve skills right after each interaction."
         checked={cfg.live_evolve}
         testid="si-live-evolve"
         onchange={(v) => { if (cfg) cfg.live_evolve = v; }}
       />
     </SettingsGroup>
-
+    {/if}
+    </fieldset>
+  {/if}
+  {#if wsId}
+    {#if runsError}
+      <LoadState what="recent runs" error={runsError} empty variant="compact" onretry={() => wsId && void load(wsId)} />
+    {:else if runs.length || (savedEnabled && cfg)}
     <SettingsGroup title="Recent runs">
       {#if runs.length === 0}
         <EmptyState icon="clock" variant="panel" title="No runs yet" body="Turn on the schedule and save, or use Run now." />
@@ -608,6 +638,7 @@
 </div>
 
 <style>
+  .schedule-form { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
   .form-note {
     margin: 0 0 12px;
     font-size: var(--fs-s);
@@ -744,6 +775,7 @@
     color: var(--text-dim);
   }
   @media (max-width: 640px) {
+    .provider-chip { min-block-size: 36px; }
     .grid2 {
       grid-template-columns: 1fr;
     }

@@ -72,10 +72,13 @@
   import { FULL_PAGE_ROUTES, SIDE_PANEL } from '../lib/rightTabs';
   import { rightPanel, LS_PICKS, type RailTab } from '../lib/stores/rightPanel.svelte';
   import HeaderChrome from '../lib/components/side/HeaderChrome.svelte';
-  import { sidePanelChrome } from '../lib/stores/sidePanelChrome.svelte';
+  import { dialogFocusReturn } from '../lib/dialogFocus';
   import { sidePanelBadges } from './sidePanelBadges.svelte';
   import { getToken } from '../lib/api/client';
-  import { startMouseDrag } from '../lib/dragCursor';
+  import { paneDrag } from '../lib/paneDrag';
+  import { loadPaneWidth, savePaneWidth } from '../lib/paneResizer';
+  import { viewport } from '../lib/stores/viewport.svelte';
+  import { RIGHT_MAX } from '../lib/stores/ui.svelte';
 
   const FolderBarLazy = lazyComponent(() => import('./RightPanelFolderBar.svelte'));
   import { router } from '../lib/router.svelte';
@@ -98,15 +101,13 @@
   const shown = $derived(rightPanel.shown);
   const shownTab = $derived(tabs.find((t) => t.id === shown) ?? null);
   const pageTab = $derived(rightPanel.pageTabs.find((t) => t.id === shown) ?? null);
-  const open = $derived((ui.rightOpenNow || forceOpen) && shown !== null);
+  const open = $derived(ui.rightOpenNow && shown !== null);
 
   // One toggle at the outer edge. Keep the original until the lazy pane is ready.
   $effect.pre(() => {
-    if (!open || forceOpen) return;
+    if (!open) return;
     const transfer = document.activeElement?.matches('[data-testid="open-side-panel"], [data-testid="statusbar-side-panel"]');
-    sidePanelChrome.docked = true;
     if (transfer) void tick().then(() => asideEl?.querySelector<HTMLButtonElement>('[data-testid="open-side-panel"]')?.focus({ preventScroll: true }));
-    return () => { sidePanelChrome.docked = false; };
   });
 
   // Ensure any tab opened programmatically (⌘K, file link, StatusBar) joins openTabs.
@@ -117,49 +118,38 @@
     }
   });
 
-  // A single width for the whole panel. The conversation must not
-  // reflow each time a different tool takes focus.
+  // Read task preferences only on opening or changing screen class. A
+  // switch between tabs must never shift the conversation under the pointer.
+  const widthKey = () => `otto.pane.side.${viewport.mode}.${shown}.w`;
+  $effect.pre(() => {
+    if (!open || forceOpen) return;
+    void viewport.mode;
+    untrack(() => ui.setRightWidth(loadPaneWidth(widthKey(), ui.rightWidth, RIGHT_MIN, RIGHT_MAX), false));
+  });
   let resizing = $state(false);
   let snapCollapse = $state(false);
   const panelWidth = $derived(Math.min(maxWidth, Math.max(RIGHT_MIN, ui.rightWidth)));
 
-  function startResize(e: MouseEvent): void {
-    resizing = true;
-    snapCollapse = false;
-    const startX = e.clientX;
-    const startW = panelWidth;
+  function remember(w: number): void {
+    ui.setRightWidth(w);
+    savePaneWidth(widthKey(), ui.rightWidth);
+  }
+  function startResize(e: PointerEvent): () => void {
     const preferred = ui.rightWidth;
-    let rawW = startW;
-    const rtl = typeof document !== 'undefined' && getComputedStyle(document.documentElement).direction === 'rtl';
-    startMouseDrag(e, {
-      onMove: (ev) => {
-        rawW = startW + (rtl ? ev.clientX - startX : startX - ev.clientX);
-        snapCollapse = rawW < SNAP_COLLAPSE_PX;
-        const clamped = Math.min(maxWidth, Math.max(RIGHT_MIN, Math.round(rawW)));
-        ui.setRightWidth(clamped, false);
-      },
-      onEnd: () => {
-        resizing = false;
-        const shouldCollapse = snapCollapse;
-        snapCollapse = false;
-        if (shouldCollapse) {
-          ui.setRightWidth(preferred);
-          collapse();
-        } else {
-          ui.setRightWidth(ui.rightWidth);
-        }
-      },
+    resizing = true;
+    return paneDrag(e, true, panelWidth, raw => {
+      snapCollapse = raw < SNAP_COLLAPSE_PX;
+      ui.setRightWidth(Math.min(maxWidth, raw), false);
+    }, commit => {
+      resizing = false;
+      const hide = commit && snapCollapse;
+      snapCollapse = false;
+      if (!commit || hide) ui.setRightWidth(preferred, false);
+      else remember(ui.rightWidth);
+      if (hide) collapse();
     });
   }
-
-  function onWidthStep(w: number): void {
-    const clamped = Math.min(maxWidth, Math.max(RIGHT_MIN, Math.round(w)));
-    ui.setRightWidth(clamped);
-  }
-
-  function resetCurrentWidth(): void {
-    ui.setRightWidth(440);
-  }
+  const resetCurrentWidth = () => remember(440);
 
   function selectTab(id: string): void {
     rightPanel.ensureOpenTab(id);
@@ -206,24 +196,18 @@
     collapse();
   }
 
-  // Closing the panel hands focus back to the header Side panel toggle.
+  // A shortcut may open the panel from an editor or a local sheet. The
+  // compact Drawer handles its own focus return.
   let asideEl = $state<HTMLElement | null>(null);
-  let wasOpen = false;
   $effect.pre(() => {
-    const isOpen = open;
-    if (wasOpen && !isOpen && !forceOpen) {
+    if (!open || forceOpen) return;
+    const restore = dialogFocusReturn();
+    return () => {
       const active = document.activeElement;
-      const inPanel = !active || active === document.body || !!asideEl?.contains(active);
-      if (inPanel) {
-        queueMicrotask(() => {
-          const btn =
-            document.querySelector<HTMLButtonElement>('[data-testid="open-side-panel"]') ??
-            document.querySelector<HTMLButtonElement>('[data-testid="statusbar-side-panel"]');
-          btn?.focus({ preventScroll: true });
-        });
-      }
-    }
-    wasOpen = isOpen;
+      if (active === document.body || asideEl?.contains(active)) void tick().then(() => {
+        if (document.activeElement === document.body) restore();
+      });
+    };
   });
 
   // "+" picker menu: every tab available on this page (page tabs + shell tabs).
@@ -261,7 +245,7 @@
         rightWide: panelWidth === maxWidth,
         openTabCount: openTabs.length,
         openRoute: (r) => router.go(r),
-        toggleWide: () => ui.toggleRightWide(maxWidth),
+        toggleWide: () => { ui.toggleRightWide(maxWidth); savePaneWidth(widthKey(), ui.rightWidth); },
         resetWidth: resetCurrentWidth,
         closeTab,
         closeOtherTabs: (id) => rightPanel.closeOtherTabs(id),
@@ -466,7 +450,7 @@
         role="separator"
         aria-label="Resize the {SIDE_PANEL}"
         title={`${RESIZE_TITLE} · drag narrow to collapse`}
-        use:paneResizer={{ value: panelWidth, min: RIGHT_MIN, max: maxWidth, invert: true, onChange: onWidthStep, onReset: resetCurrentWidth, onDragStart: startResize, text: pxWide }}
+        use:paneResizer={{ value: panelWidth, min: RIGHT_MIN, max: maxWidth, invert: true, onChange: remember, onReset: resetCurrentWidth, onPointerStart: startResize, text: pxWide }}
       ></div>
     {/if}
     <header class="rpanel-head">
@@ -504,14 +488,7 @@
             <Icon name="more" size={14} />
           </button>
         {/if}
-        {#if forceOpen}
-          <button type="button" class="icon-btn" onclick={collapse} title="Hide {SIDE_PANEL} (⌘J)"
-            aria-keyshortcuts="Meta+J" aria-label="Hide {SIDE_PANEL}" data-testid="rpanel-close">
-            <Icon name="x" size={16} />
-          </button>
-        {:else if open}
-          <HeaderChrome part="panel" oncollapse={collapse} />
-        {/if}
+        {#if open}<HeaderChrome part="panel" oncollapse={collapse} />{/if}
       </div>
     </header>
 
@@ -573,7 +550,8 @@
   .rpanel[hidden], .browser-host[hidden] { display: none; }
   .rpanel.resizing { user-select: none; animation: none; }
   .rpanel.embedded { flex: 1; inline-size: 100%; border-inline-start: none; animation: none; }
-  .resize-handle { position: absolute; inset-inline-start: -3px; inset-block: 0; inline-size: 7px; cursor: col-resize; z-index: 5; transition: background var(--dur-fast) var(--ease-out); transition-delay: 100ms; }
+  .resize-handle { position: absolute; inset-inline-start: -5px; inset-block: 0; inline-size: 11px; touch-action: none; cursor: col-resize; z-index: 5; transition: background var(--dur-fast) var(--ease-out); transition-delay: 100ms; }
+  @media (any-pointer: coarse) { .resize-handle { inset-inline-start: -10px; inline-size: 21px; } }
   .resize-handle:hover, .rpanel.resizing .resize-handle { background: linear-gradient(to right, transparent 0, var(--accent-line) 45%, var(--accent-line) 55%, transparent 100%); }
   .rpanel.resizing .resize-handle { transition-delay: 0ms; }
   .rpanel-head { flex: none; display: flex; align-items: stretch; gap: 4px; block-size: var(--chrome-row-h); padding-inline: 10px 12px; box-shadow: inset 0 -1px 0 var(--separator); color: var(--text-dim); }

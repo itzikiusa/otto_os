@@ -16,6 +16,7 @@
     DEFAULT_MAX_WAIT_SECS,
     defaultMaxLive,
     defaultPressureFloor,
+    pressureSummary,
     type MachineErrors,
     type MachineForm,
   } from './machineSettings';
@@ -34,11 +35,9 @@
     const ceiling = typeof form.maxLive === 'number' && form.maxLive > 0 ? form.maxLive : defaultMaxLive(status.cores, status.ram_bytes);
     return `${defaultPressureFloor(ceiling)} on this Mac`;
   });
-  /** The load the threshold stands for on this Mac, once the cores are known. */
-  const loadLimit = $derived.by(() => {
-    const per = typeof form.maxLoadPerCore === 'number' && form.maxLoadPerCore > 0 ? form.maxLoadPerCore : DEFAULT_MAX_LOAD_PER_CORE;
-    return status ? ` — on ${status.cores} cores, a 1-minute load above ${(status.cores * per).toFixed(1)}` : '';
-  });
+  const loadLimit = $derived(status && !errors.maxLoadPerCore && !errors.maxWaitSecs
+    ? pressureSummary(status.cores, form.maxLoadPerCore ?? DEFAULT_MAX_LOAD_PER_CORE, form.maxWaitSecs ?? DEFAULT_MAX_WAIT_SECS)
+    : '');
 </script>
 
 <SettingsGroup title="Machine resources" testid="machine-resources">
@@ -205,7 +204,7 @@
       {#if errors.maxLoadPerCore}<span class="hint err" id="mr-load-err" use:announceShown={errors.maxLoadPerCore}>{errors.maxLoadPerCore}</span>{/if}
       <p class="hint-line" id="mr-load-hint">
         Blank = {DEFAULT_MAX_LOAD_PER_CORE}. Background agents wait while the load per core is above
-        this{loadLimit}, or memory pressure is high, once enough of them run (above).
+        this value or memory pressure is high, once enough of them run. {loadLimit}
       </p>
     </div>
     <div class="field num">

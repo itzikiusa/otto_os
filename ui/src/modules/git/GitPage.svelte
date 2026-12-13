@@ -363,7 +363,7 @@
         bind:this={toolbar}
         {repoId}
         status={activeStatus}
-        {pinnedActions}
+        pinnedActions={viewport.isTablet ? pinnedActions.filter((v) => v !== 'stash' && v !== 'pop') : pinnedActions}
         compact={compactToolbar}
         accent
         oncompose={() => openRepo(repoId, 'changes')}
@@ -490,6 +490,8 @@
     min-height: 0;
     font-variant-numeric: tabular-nums;
   }
+  /* The phone reader supplies its own sticky return control and file name. */
+  .gitpage:has(:global(.pr-reading)) :global(:is(.git-header, .prd-tabs-row, .prw-tabs)) { display: none; }
   .gitpage :global(.page-header-bar.compact-top) { --ph-h: 46px; }
   .gitpage :global(.git-header.phone-top .ph-title-block) { flex: 0 1 auto; }
   .gitpage :global(.git-header:not(.phone-top) .ph-title-block) { flex: none; min-inline-size: max-content; }
@@ -511,7 +513,7 @@
   .git-views {
     min-inline-size: 0;
     flex-shrink: 0;
-    max-inline-size: min(36%, 248px);
+    max-inline-size: min(60%, 248px);
   }
   .phone-views {
     flex: 1;

@@ -71,7 +71,7 @@ impl ServerCtx {
     }
 
     /// Switch this fixture's authenticator to the daemon's CACHED one (over
-    /// [`ServerCtx::auth_cache`]), for tests that must prove a revoke reaches
+    /// [`crate::state::ServerCtxInner::auth_cache`]), for tests that must prove a revoke reaches
     /// the shared auth cache (S8-302) — fixtures are uncached by default.
     pub fn with_cached_auth(mut self, pool: &DbPool) -> ServerCtx {
         self.authenticator = Arc::new(otto_rbac::RbacAuthenticator::new_with_cache(

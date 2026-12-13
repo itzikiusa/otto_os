@@ -121,13 +121,11 @@
       { label: 'Open topic', icon: 'layers', action: () => { activeJump = null; selected = t.name; } },
       { label: 'Copy topic name', icon: 'copy', action: () => void copyWithToast(t.name, 'topic name') },
       { label: 'Copy as kcat', icon: 'terminal', action: () => void copyWithToast(buildKcatSnippet(cluster, { topic: t.name, mode: 'consume' }), 'kcat command') },
-      ...(onreplayfrom ? [
+      ...(onreplayfrom && !cluster.read_only ? [
         { separator: true as const },
         {
           label: 'Replay from topic…',
           icon: 'send' as const,
-          disabled: cluster.read_only,
-          title: cluster.read_only ? 'Read-only cluster — replaying is disabled' : undefined,
           action: () => onreplayfrom({ sourceTopic: t.name, partition: 0, offset: 0 }),
         },
       ] : []),
@@ -383,15 +381,11 @@
 
 {#if selected}
   <div class="detail-wrap">
-    <button class="crumb" onclick={() => { selected = null; activeJump = null; }}>
-      <Icon name="chevronLeft" size={13} /> Topics
-      <span class="sep">/</span>
-      <span class="cur" title={selected}>{selected}</span>
-    </button>
     {#key selected}
       <TopicDetail
         {cluster}
         topic={selected}
+        onback={() => { selected = null; activeJump = null; }}
         {onreplayfrom}
         jumpTarget={activeJump && activeJump.topic === selected ? activeJump : null}
         ondeleted={() => {
@@ -432,14 +426,11 @@
       >
         <Icon name="refresh" size={13} />
       </button>
-      <button
-        class="btn small"
-        onclick={() => (creating = !creating)}
-        disabled={cluster.read_only}
-        title={cluster.read_only ? 'Read-only cluster — creating topics is disabled' : 'New topic'}
-      >
-        <Icon name="plus" size={13} /> New
-      </button>
+      {#if !cluster.read_only && topics.length}
+        <button class="btn small" onclick={() => (creating = !creating)} title="New topic">
+          <Icon name="plus" size={13} /> New
+        </button>
+      {/if}
     </div>
 
     {#if creating && !cluster.read_only}
@@ -472,7 +463,11 @@
            the last good list); a refresh keeps the rows on screen. -->
       <LoadState what="topics" {loading} error={loadError} empty={topics.length === 0} onretry={load} rows={6}>
         {#snippet emptyView()}
-          <EmptyState icon="layers" title="No topics on this cluster yet" actionLabel="New topic…" actionIcon="plus" actionKind="secondary" onaction={() => (creating = true)} />
+          {#if cluster.read_only}
+            <EmptyState icon="layers" title="No topics on this cluster yet" body="This cluster is read-only. Refresh after a topic is added." />
+          {:else if !creating}
+            <EmptyState icon="layers" title="No topics on this cluster yet" actionLabel="New topic…" actionIcon="plus" actionKind="secondary" onaction={() => (creating = true)} />
+          {/if}
         {/snippet}
       {#if filtered.length === 0}
         <!-- Filtered empty ≠ empty: say why and offer the way back. -->
@@ -589,37 +584,6 @@
     flex-direction: column;
     height: 100%;
     min-height: 0;
-  }
-  .crumb {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    border: none;
-    background: transparent;
-    color: var(--text-dim);
-    padding: 8px 12px;
-    cursor: pointer;
-    font-size: var(--fs-m);
-    border-bottom: 1px solid var(--border);
-  }
-  .crumb:hover {
-    color: var(--text);
-  }
-  .crumb > :global(svg),
-  .crumb .sep {
-    flex: none;
-  }
-  .crumb .sep {
-    opacity: 0.5;
-  }
-  .crumb .cur {
-    color: var(--text);
-    font-family: var(--font-mono);
-    /* Long topic names end in an ellipsis (full name in the title). */
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .toolbar {
     display: flex;

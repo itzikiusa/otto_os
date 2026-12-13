@@ -10,6 +10,7 @@
 
   interface Props {
     presets: CharacterVoicePreset[];
+    missing: Set<string>;
     activePresetId: string | null;
     clips: TtsClip[];
     selectedClipId: string | null;
@@ -24,6 +25,7 @@
   }
   let {
     presets,
+    missing,
     activePresetId,
     clips,
     selectedClipId,
@@ -41,7 +43,7 @@
 <ListPane primary={{ icon: 'plus', label: 'Save current voice as character preset', onclick: onSavePreset }} testid="tts-rail">
   <SideSection title="Character presets" count={presets.length || null}>
     {#each presets as p (p.id)}
-      <SideRow icon="user" title={p.name} meta="{p.voice_id} · {p.speed}×" selected={activePresetId === p.id} onclick={() => onSelectPreset(p)} />
+      <SideRow icon="user" title={p.name} meta="{p.voice_id} · {missing.has(p.id) ? 'Unavailable' : p.speed + '×'}" selected={activePresetId === p.id} onclick={() => onSelectPreset(p)} />
     {:else}
       <p class="tts-none">Save the current voice as a preset with ＋.</p>
     {/each}

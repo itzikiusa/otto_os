@@ -8,6 +8,7 @@
   // Below: the other modules' groups, folded History, and the footer (usage meter; Back while a stage view is open).
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import SelectionBar from '../../lib/components/side/SelectionBar.svelte';
   import { historyOrder, keepHistoryPosition } from './historyPosition';
   import { threadInboxScope } from './historyBrowseState.svelte';
@@ -43,14 +44,15 @@
   import { threadClass, threadRowState } from './threadNav.svelte';
   import {
     isThreadSession,
+    indexRepoFolders,
     projectName,
     projectNameFromCwd,
-    repoForCwd,
     sessionBranch,
   } from './threadsHelpers';
   import { FilterPopover, FolderPickerModal, OriginGroupsView, ProjectGroupsView } from './threadLazy.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
   import { buildSidebarLegacyThreadMenu, reviveLegacyThread } from './threadMenu';
+  import { pullToRefresh } from '../../lib/pullToRefresh';
   import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { threads } from './threadsStore.svelte';
   import { knownThread, threadSidebarFilters, THREAD_FOLDS, type ThreadFolds } from './threadReveal';
@@ -64,6 +66,9 @@
   let { onselect, onstartroom }: Props = $props();
 
   const search = $derived(threads.sidebarSearch);
+  const searchQuery = $derived(search.trim().toLowerCase());
+  const searchRepo = $derived(indexRepoFolders(git.repos));
+  const worktreeRepo = $derived(git.allRepos.length ? indexRepoFolders([...git.repos, ...git.allRepos]) : searchRepo);
   const onlyNeedsYou = $derived(threadsChrome.onlyNeedsYou);
   const hasFilter = $derived(!!search.trim() || threads.projectFilters.length > 0 || onlyNeedsYou);
   const historyExpanded = $derived(threads.historyExpanded);
@@ -134,13 +139,12 @@
   // A worktree thread files under its main checkout (worktreeProjects): learn
   // the worktrees of each repo a thread works in, once per repo.
   $effect(() => {
-    const repos = [...git.repos, ...git.allRepos];
     const seen = new Set<string>();
-    // Matching walks the repo roots. A busy project may have hundreds of
+    // A busy project may have hundreds of
     // conversations in the same checkout.
     const folders = new Set(allLiveThreads.map((s) => s.cwd));
     for (const cwd of folders) {
-      const r = cwd ? repoForCwd(cwd, repos) : null;
+      const r = cwd ? worktreeRepo(cwd) : null;
       if (r && !seen.has(r.id)) {
         seen.add(r.id);
         worktreeProjects.ensure(r);
@@ -192,16 +196,18 @@
     const parent = parentId ? liveFlowRoots.get(parentId) : undefined;
     if (!threads.inProjectFilter(s.cwd) && (!parent || !threads.inProjectFilter(parent.cwd))) return false;
     if (onlyNeedsYou && classOf(s) !== 'needs' && !threadNeedsYou(s.id)) return false;
-    const q = search.trim().toLowerCase();
+    const q = searchQuery;
     if (!q) return true;
-    const br = sessionBranch(s, git.repos, git.statusById) ?? '';
+    if (s.title.toLowerCase().includes(q) || s.provider.toLowerCase().includes(q) || s.cwd?.toLowerCase().includes(q)) return true;
+    const br = sessionBranch(s, searchRepo, git.statusById) ?? '';
+    if (br.toLowerCase().includes(q)) return true;
     const proj = folderLabel((s.cwd ?? '').replace(/\/+$/, ''));
     const run = flowRunState.forSession(s.id);
     const familyRoot = parent ?? (parentId && s.meta?.source === 'thread_flow' ? knownThread(parentId) : undefined);
     const preset = run?.presetName ?? flowPresetName(s) ??
       (familyRoot && (flowRunState.forSession(familyRoot.id)?.presetName ?? flowPresetName(familyRoot)));
     const flow = (s.meta?.source === 'thread_flow' || isFlowRootSession(s) || run) ? `flow ${preset ?? ''}` : '';
-    return [s.title, s.provider, s.cwd ?? '', proj, br, flow].some((value) => value.toLowerCase().includes(q));
+    return proj.toLowerCase().includes(q) || flow.toLowerCase().includes(q);
   }
 
   // Agent runs and module helpers stay out of projects and History.
@@ -438,19 +444,19 @@
 
   // ⋯: what used to be the top row's and the footer's icon buttons.
   let syncing = $state(false);
-  async function sync(): Promise<void> {
+  async function sync(includeGit = true): Promise<void> {
     if (syncing) return;
     syncing = true;
     try {
-      threadRepos.reset();
+      if (includeGit) threadRepos.reset();
       const tasks: Promise<unknown>[] = [
         ws.refreshSessions(),
         ws.refreshOtherSessions(),
         runtimeThreads.loadAll({ force: true, workspaces: [ws.currentId] }),
       ];
-      if (ws.currentId) tasks.push(git.loadRepos(ws.currentId, true));
+      if (includeGit && ws.currentId) tasks.push(git.loadRepos(ws.currentId, true));
       const results = await Promise.allSettled(tasks);
-      for (const id of Object.keys(git.statusById)) void git.refreshStatus(id);
+      if (includeGit) for (const id of Object.keys(git.statusById)) void git.refreshStatus(id);
       const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (firstRejected) toastError('Couldn’t refresh threads', firstRejected.reason);
     } catch (e) {
@@ -594,7 +600,10 @@
   {#if atInboxLimit}
     <button type="button" class="btn small ghost" data-testid="threads-browse-all" onclick={() => (browsing = true)}>Search all threads…</button>
   {/if}
-  <div class="th-scroll" use:keepHistoryPosition={`inbox:${inboxKey}`}>
+  <div class="th-scroll" use:pullToRefresh={selection.sel.active ? undefined : () => sync(false)} use:keepHistoryPosition={`inbox:${inboxKey}`}>
+    {#if ws.otherWsStale}
+      <LoadState variant="compact" what="other workspaces" loading={syncing} error="Status may be stale." onretry={() => void sync(false)} />
+    {/if}
     {#if sections.working.length > 0}
       <InboxFold label="Working" ariaLabel="Working threads" count={workingRows.filter((r) => !r.child).length} expanded={workingExpanded} testid="threads-working-toggle" ontoggle={() => threads.setWorkingExpanded(!workingExpanded)}>
         <div class="th-list" data-testid="threads-working-list">

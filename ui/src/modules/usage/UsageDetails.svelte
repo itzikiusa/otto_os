@@ -10,6 +10,8 @@
   import { pluralNoun } from '../../lib/plural';
   import { usage } from '../../lib/api/usage.svelte';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
+  import { localDay } from './usageOutlook';
+  import { outageTime } from './usageHealth';
   import { computeBudgetForecast } from './budgetForecast';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -26,6 +28,7 @@
   const budgets = $derived(usage.budgets);
   // Spend couldn't be read: rows carry 0, not a reading.
   const spendUnavailable = $derived(budgets?.spend_unavailable === true);
+  const stale = $derived(!!usage.budgetsError);
   const status = $derived(usage.status);
 </script>
 
@@ -33,20 +36,28 @@
   {#if admin}
   <div class="dc-group" aria-label="Budgets">
     <span class="dc-cap">Budgets</span>
+    {#if usage.budgetsError}
+      <LoadState what="budgets" variant="compact" error={usage.budgetsError} empty={!budgets?.rows.length} onretry={() => void usage.loadBudgets()} />
+      {#if budgets?.rows.length && usage.budgetsAt}<p class="dc-note dc-warn" data-testid="budget-stale">Last updated {outageTime(new Date(usage.budgetsAt).toISOString())}</p>{/if}
+    {/if}
     {#if budgets && budgets.rows.length > 0}
       {#if spendUnavailable}<p class="dc-note dc-warn">Spend unavailable: the usage engine couldn’t report spend for this window.</p>{/if}
       {#each budgets.rows as r (r.scope + ':' + r.key)}
         {@const name = r.scope === 'workspace' ? wsName(r.key) : (r.label ?? r.key)}
-        {@const fc = spendUnavailable ? null : computeBudgetForecast(r, { windowDays: budgets.config.window_days, summaryDays: usage.summary?.days, daily: usage.summary?.daily, dailyModels: usage.summary?.daily_models })}
+        {@const fc = spendUnavailable || stale || (r.scope === 'provider' && !usage.budgetHistory) ? null : computeBudgetForecast(r, {
+          windowDays: budgets.config.window_days,
+          dailyModels: usage.budgetHistory,
+          asOf: localDay(new Date(usage.budgetsAt ?? Date.now())),
+        })}
         {@const pct = Math.max(0, Math.round(r.used_fraction * 100))}
         {@const meterVal = Math.min(100, pct)}
         {@const overBudget = r.exceeded || pct > 100}
         {@const valueText = overBudget
           ? `${pct}% of budget (${formatUsd(r.spent_usd)} of ${formatUsd(r.limit_usd)}, over budget)`
           : `${pct}% of budget (${formatUsd(r.spent_usd)} of ${formatUsd(r.limit_usd)})`}
-        <div class="dc-row dc-static budget" class:warn={!spendUnavailable && r.warning && !r.exceeded} class:over={!spendUnavailable && r.exceeded}>
+        <div class="dc-row dc-static budget" class:warn={!stale && !spendUnavailable && r.warning && !r.exceeded} class:over={!stale && !spendUnavailable && r.exceeded}>
           <span class="dc-label" title="{r.scope === 'workspace' ? 'Workspace' : 'Provider'}: {name}">{name}</span>
-          <span class="dc-end">{spendUnavailable ? 'Unavailable' : formatUsd(r.spent_usd)} of {formatUsd(r.limit_usd)}{#if !spendUnavailable && (r.exceeded || r.warning)} · {r.exceeded ? (pct > 100 ? `${pct - 100}% over` : 'over') : `${pct}%`}{/if}</span>
+          <span class="dc-end">{spendUnavailable ? 'Unavailable' : formatUsd(r.spent_usd)} of {formatUsd(r.limit_usd)}{#if !stale && !spendUnavailable && (r.exceeded || r.warning)} · {r.exceeded ? (pct > 100 ? `${pct - 100}% over` : 'over') : `${pct}%`}{/if}</span>
         </div>
         {#if spendUnavailable}
           <p class="dc-note meter-unavailable" data-testid="budget-spend-unavailable">Spend unavailable — cap {formatUsd(r.limit_usd)}</p>
@@ -58,19 +69,19 @@
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={meterVal}
-            aria-valuetext={valueText}
+            aria-valuetext={stale ? 'Last known: ' + valueText : valueText}
           >
-            <span class:warn={r.warning && !r.exceeded} class:over={r.exceeded} style="inline-size: {Math.min(100, Math.max(0, r.used_fraction * 100))}%"></span>
+            <span class:warn={!stale && r.warning && !r.exceeded} class:over={!stale && r.exceeded} style="inline-size: {Math.min(100, Math.max(0, r.used_fraction * 100))}%"></span>
           </div>
         {/if}
         {#if fc}<p class="dc-note fc-{fc.tone}" data-testid="budget-forecast">{fc.label}</p>{/if}
       {/each}
-      {#if budgets.config.enforce}
+      {#if !stale && budgets.config.enforce}
         <p class="dc-note">{budgets.config.block_on_exceed ? 'Enforced: new work in an over-budget scope is refused.' : 'Enforced as a warning: over-budget scopes are flagged, not blocked.'}</p>
       {/if}
       {#if admin}<button class="dc-row" onclick={() => (usageUi.budgetsOpen = true)}><Icon name="edit" size={13} /><span class="dc-label">Edit budgets</span></button>{/if}
     {:else if usage.budgetsError}
-      <LoadState what="budgets" variant="compact" error={usage.budgetsError} empty onretry={() => void usage.loadBudgets()} />
+      <!-- Error and Retry are shown above, even when rows were retained. -->
     {:else if !budgets}
       <LoadState what="budgets" variant="compact" loading empty rows={1} />
     {:else}
@@ -92,9 +103,9 @@
         <Icon name="gear" size={13} /><span class="dc-label">Storage</span>
         <span class="dc-end">{formatBytes(status.disk_bytes)} · {formatCount(status.retention_days)} {pluralNoun(status.retention_days, 'day', 'days')}</span>
       </button>
-      {#if status.priced_as_of}<p class="dc-note">Costs are estimates at published rates as of {status.priced_as_of}; unknown models are priced at the Opus tier and marked “Est.”.</p>{/if}
+      {#if usageUi.chartMetric === 'cost' && status.priced_as_of}<p class="dc-note">Estimates use reported charges or rates from {status.priced_as_of}. Some models use fallback pricing or report tokens only.</p>{/if}
     </div>
-  {:else if status?.priced_as_of}
+  {:else if usageUi.chartMetric === 'cost' && status?.priced_as_of}
     <div class="dc-group"><p class="dc-note">Costs are estimates at published rates as of {status.priced_as_of}.</p></div>
   {/if}
 </DetailsCard>

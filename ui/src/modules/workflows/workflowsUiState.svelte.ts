@@ -11,6 +11,11 @@ class WorkflowsUiState {
   generating = $state(false);
   /** The Runs tab's workflow filter ("Runs of this workflow"); kept across visits. */
   runsFilter = $state<string | null>(null);
+  runsWorkspace = $state<string | null>(null);
+  setRunsFilter(workspace: string | null, value: string | null): void {
+    this.runsWorkspace = workspace;
+    this.runsFilter = value;
+  }
   /** The run the run page shows (the agent port's `currentRun`). */
   shownRun = $state.raw<WorkflowRun | null>(null);
 
@@ -111,6 +116,7 @@ class WorkflowsUiState {
     this.prompt = '';
     this.generating = false;
     this.runsFilter = null;
+    this.runsWorkspace = null;
     this.shownRun = null;
   }
 }

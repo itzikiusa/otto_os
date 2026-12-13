@@ -8,7 +8,7 @@
   import { git } from '../../lib/stores/git.svelte';
   import { api } from '../../lib/api/client';
   import { gitApi } from '../../lib/api/git';
-  import type { PullMode, PullModeResp, PushOutlook, RemoteInfo, RepoStatusResp, StashInfo } from '../../lib/api/types';
+  import type { PullMode, PullModeResp, PushOutlook, RepoStatusResp, StashInfo } from '../../lib/api/types';
   import { toasts } from '../../lib/toast.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -73,43 +73,14 @@
   // "You are not currently on a branch".
   const detached = $derived(status.branch === '(detached)');
   const clean = $derived(status.changes.length === 0);
-  // A repo with no remote can't pull or publish (git's "No configured push
-  // destination" / "no tracking information"). Re-read when refs move (a
-  // remote added in Remotes… bumps them). Unknown (null) keeps both enabled.
-  let remoteCount = $state<number | null>(null);
-  let remoteCountRepo = '';
-  $effect(() => {
-    const id = repoId;
-    void git.refsRev[id];
-    if (remoteCountRepo !== id) {
-      remoteCountRepo = id;
-      remoteCount = null;
-    }
-    // A repo with an origin has a remote: no request (most repos). Only one
-    // without it asks which remotes exist (an `upstream`-only clone).
-    if ((git.allRepos.find((r) => r.id === id) ?? git.repos.find((r) => r.id === id))?.remote_url) {
-      remoteCount = 1;
-      return;
-    }
-    const ctl = new AbortController();
-    api
-      .get<RemoteInfo[]>(`/repos/${id}/remotes`, ctl.signal)
-      .then((r) => {
-        if (!ctl.signal.aborted && id === repoId) remoteCount = r.length;
-      })
-      .catch(() => {});
-    return () => ctl.abort();
-  });
-  const noRemote = $derived(remoteCount === 0);
+  const preview = createPushPreview(() => ({
+    revision: git.refsRev[repoId], repoId, branch: status.branch, upstream: status.upstream, enabled: !detached,
+  }));
+  const pushTarget = $derived(preview.target);
+  const noRemote = $derived(preview.noRemote);
   const NO_REMOTE = 'Add a remote first (⋯ → Remotes…)';
   const syncWhy = $derived(detached ? 'HEAD is detached — check out a branch first' : noRemote ? NO_REMOTE : undefined);
 
-  // Wait for /remotes when there is no known origin. A local-only repo
-  // cannot resolve a push target and would otherwise return a 502 on open.
-  const preview = createPushPreview(() => ({
-    repoId, branch: status.branch, upstream: status.upstream, enabled: !detached && !!remoteCount,
-  }));
-  const pushTarget = $derived(preview());
   const effectivePushDest = $derived(
     pushTarget
       ? `${pushTarget.remote}/${pushTarget.destination_ref.replace(/^refs\/heads\//, '')}`
@@ -120,7 +91,7 @@
   );
   // What Push sends, read when the button is hovered or focused (G-194); a new HEAD forgets it.
   let outlook = $state.raw<{ key: string; o: PushOutlook } | null>(null);
-  const outlookKey = $derived(`${repoId}\0${status.branch}\0${status.ahead}\0${status.upstream}`);
+  const outlookKey = $derived(`${repoId}\0${status.branch}\0${status.ahead}\0${status.upstream}\0${git.refsRev[repoId]}`);
   const peekOutlook = (): void => { const key = outlookKey; if (outlook?.key !== key) void gitApi.pushOutlook(repoId).then((o) => (outlook = { key, o }), () => {}); };
   const pushTitle = $derived.by(() => {
     if (syncWhy) return syncWhy;
@@ -135,7 +106,7 @@
     return `Publish ${status.branch} to ${effectivePushDest}`;
   });
 
-  const pushPrimary = $derived(header && accent && clean && !detached && (status.upstream != null ? status.ahead > 0 : (remoteCount ?? 0) > 0));
+  const pushPrimary = $derived(header && accent && clean && !detached && (status.upstream != null ? status.ahead > 0 : !!pushTarget));
 
   // The stash list: the graph reports its count (gitBridge); where the graph
   // isn't loaded (Pull requests, Review) the toolbar reads it once, and after its own ops.
@@ -266,7 +237,7 @@
     const done = claimVerb(repoId, 'push');
     if (!done) return;
     try {
-      await runPush(repoId, { branch: status.branch, upstream: status.upstream }, onstatus);
+      await runPush(repoId, { branch: status.branch, upstream: status.upstream }, onstatus, { preview: pushTarget, sourceSha: outlook?.key === outlookKey ? outlook.o.target.source_sha : pushTarget?.source_sha });
       onrefresh?.();
     } finally {
       done();

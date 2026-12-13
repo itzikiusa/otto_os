@@ -2,6 +2,7 @@
 // === '1'` or `localStorage.otto_mock === '1'`. It monkey-patches window.fetch (for /api/v1/*) and
 // window.WebSocket (for /ws/*) so client.ts stays untouched.
 
+import { mockSelectedDiff, mockPushTarget, mockRefs } from './mock-git';
 import { MOCK_ME, mockCommitDiff, mockExtraPrs, mockIsMine, mockPrChecks, mockPrCommits, mockPrDiff, mockPrExtras, mockPrLive } from './mock-prs';
 import { prReviewMockRoutes, type MockPrRef } from './mock-pr-comments';
 import { slackMockRoutes } from './mock-slack';
@@ -1602,6 +1603,7 @@ const routes: Route[] = [
     handle: () => ({ json: { files: gitCollectionFiles } }),
   },
   { method: 'GET', re: /^\/repos\/([^/]+)\/status$/, handle: (m) => ({ json: repoStatus[m[1]] ?? problemStatus() }) },
+  { method: 'GET', re: /^\/repos\/([^/]+)\/refs$/, handle: (m) => ({ json: mockRefs(branches[m[1]] ?? [], logs[m[1]] ?? []) }) },
   { method: 'GET', re: /^\/repos\/([^/]+)\/branches$/, handle: (m) => ({ json: branches[m[1]] ?? [] }) },
   {
     method: 'GET',
@@ -1664,7 +1666,7 @@ const routes: Route[] = [
       return { json: rows.slice(skip, skip + limit) };
     },
   },
-  { method: 'GET', re: /^\/repos\/([^/]+)\/diff$/, handle: (_m, _b, q) => ({ json: mockCommitDiff(q.get('target'), q.get('path')) ?? sampleDiff }) },
+  { method: 'GET', re: /^\/repos\/([^/]+)\/diff$/, handle: (_m, _b, q) => ({ json: mockCommitDiff(q.get('target'), q.get('path')) ?? mockSelectedDiff(sampleDiff, q.get('path')) }) },
   {
     method: 'POST',
     re: /^\/repos\/([^/]+)\/(stage|unstage)$/,
@@ -1682,9 +1684,7 @@ const routes: Route[] = [
     },
   },
   {
-    // Hunk / line staging. The real server rebuilds the patch from its own
-    // fresh diff and refuses a header that no longer matches; the mock echoes
-    // exactly that check against `sampleDiff` so the UI's 409 path is demoable.
+    // Match against the fixture so stale hunk actions get the same 409 as real git.
     method: 'POST',
     re: /^\/repos\/([^/]+)\/stage-hunk$/,
     handle: (m, body) => {
@@ -1697,18 +1697,15 @@ const routes: Route[] = [
       if (!file) return problem(404, 'not_found', `no diff for ${body.path}`);
       const hunk = file.hunks[body.hunk_index as number];
       if (!hunk || hunk.header.trim() !== String(body.hunk_header).trim()) {
-        return problem(
-          409,
-          'conflict',
-          'the file changed since the diff was shown — refresh and retry',
-        );
+        return problem(409, 'conflict', 'the file changed since the diff was shown — refresh and retry');
+      }
+      const ch = st.changes.find((c) => c.path === file.path);
+      if (ch && !body.lines?.length && body.op !== 'discard') {
+        ch.staged = body.op === 'stage';
+        ch.unstaged = !ch.staged;
       }
       return {
-        json: {
-          status: st,
-          diff: sampleDiff,
-          backup_stash: body.op === 'discard' ? 'deadbeef' : null,
-        },
+        json: { status: st, diff: { files: [file] }, backup_stash: body.op === 'discard' ? 'deadbeef' : null },
       };
     },
   },
@@ -1738,16 +1735,18 @@ const routes: Route[] = [
           ...(logs[m[1]] ?? []),
         ];
       }
-      return { json: { sha: 'deadbeef'.padEnd(40, '0') } };
+      return { json: { sha: logs[m[1]]?.[0]?.sha } };
     },
   },
+  { method: 'GET', re: /^\/repos\/([^/]+)\/push-target$/, handle: (m) => repoStatus[m[1]] && logs[m[1]]?.[0] ? { json: mockPushTarget(repoStatus[m[1]], logs[m[1]][0].sha) } : problem(409, 'no_head', 'No commit to push') },
+  { method: 'POST', re: /^\/repos\/([^/]+)\/push\/preflight$/, handle: () => ({ json: { ok: true } }) },
   {
     method: 'POST',
     re: /^\/repos\/([^/]+)\/push$/,
     handle: (m) => {
       const st = repoStatus[m[1]];
       if (st) st.ahead = 0;
-      return { json: { output: 'To origin\n   a1b2c3d..e4f5a6b  branch -> branch' } };
+      return { json: st };
     },
   },
   {

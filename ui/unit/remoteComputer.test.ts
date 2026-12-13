@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRemote, savedRemotes, tailnetMacs } from '../src/modules/settings/remoteComputer.ts';
+import { parseRemote, remoteSuggestion, remoteLabels, savedRemotes, tailnetMacs } from '../src/modules/settings/remoteComputer.ts';
 import { availableSections, filterSections } from '../src/modules/settings/sections.ts';
 
 const here = 'https://desk.example';
@@ -57,4 +57,15 @@ test('tailnet suggestions contain only other online Macs in the current MagicDNS
   ];
   assert.deepEqual(tailnetMacs({ self_name: 'home.tail42.ts.net', devices }, 'https://lab.tail42.ts.net'), ['https://desk.tail42.ts.net']);
   assert.deepEqual(tailnetMacs({ self_name: null, devices }, here), []);
+});
+
+test('only plain HTTPS paths offer a correction and labels stay scoped to saved origins', () => {
+  assert.equal(remoteSuggestion('https://work.example/settings/appearance', here), 'https://work.example');
+  for (const path of ['https://a@work.example/settings', 'https://localhost/path', 'https://work.example/../',
+    'https://work.example/#/pair/private', 'https://work.example/?token=abc', here + '/settings']) {
+    assert.equal(remoteSuggestion(path, here), null);
+  }
+  const saved = ['https://work.example'];
+  assert.deepEqual(remoteLabels('{"https://work.example":" Studio ","https://gone.example":"Gone"}', saved), { [saved[0]]: 'Studio' });
+  assert.deepEqual(remoteLabels('{', saved), {});
 });

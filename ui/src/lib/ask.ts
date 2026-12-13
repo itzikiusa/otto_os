@@ -168,7 +168,7 @@ async function toReply(
       return {
         tone: 'pending',
         text: out.permanent
-          ? `Delete ${plural(out.ids.length, 'session')} for good? Their history goes too.${busy}`
+          ? `Delete ${plural(out.ids.length, 'session')} and the associated transcripts permanently? Usage may keep titles and times.${busy}`
           : `Archive ${plural(out.ids.length, 'session')}? They stop and stay under Agents › Archived.${busy}`,
         detail: out.titles.join(', '),
         closeIds: out.ids,

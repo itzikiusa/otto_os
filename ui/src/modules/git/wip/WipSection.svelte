@@ -191,6 +191,7 @@
       type="checkbox"
       class="wp-check"
       checked={isStaged}
+      disabled={!!busy?.size && node.files.some((file) => busy?.has(file.path))}
       data-row-key={key}
       onclick={(e) => (shift = e.shiftKey)}
       onchange={(e) => { e.currentTarget.checked = isStaged; onstage(pick(key, node.files.map((f) => f.path)), { section, key }); }}
@@ -528,8 +529,7 @@
       height: 32px;
     }
   }
-  /* Touch: 44 px targets — rows, the checkbox's label (its padding is the
-     hit area, the box stays 20 px) and the discard button. */
+  /* Each checkbox owns its whole target. Keep its trailing edge clear of Open. */
   @media (pointer: coarse) {
     .wp-section {
       --wp-row-h: 44px;
@@ -549,15 +549,37 @@
       inline-size: 44px;
       block-size: 44px;
     }
+    .wp-file, .wp-folder { padding-inline-start: min(40px, calc(var(--depth, 0) * 12px)); }
     .wp-check {
-      width: 20px;
-      height: 20px;
+      appearance: none;
+      display: grid;
+      place-items: center;
+      inline-size: 44px;
+      block-size: 44px;
+      background: transparent;
+      border: none;
+      cursor: pointer;
+      padding: 0;
     }
-    .wp-check-hit {
-      padding: 12px;
-      margin-block: -12px;
-      margin-inline: -12px -6px;
+    .wp-check::before {
+      grid-area: 1 / 1;
+      content: '';
+      inline-size: 18px;
+      block-size: 18px;
+      border-radius: var(--radius-s);
+      border: 1px solid var(--text-dim);
     }
+    .wp-check:checked::before { background: var(--accent-solid); border-color: var(--accent-solid); }
+    .wp-check:checked::after {
+      grid-area: 1 / 1;
+      content: '';
+      inline-size: 6px;
+      block-size: 11px;
+      border: solid var(--accent-contrast);
+      border-width: 0 2px 2px 0;
+      transform: translateY(-1px) rotate(45deg);
+    }
+    .wp-check:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
     .wp-discard {
       width: 44px;
       height: 44px;

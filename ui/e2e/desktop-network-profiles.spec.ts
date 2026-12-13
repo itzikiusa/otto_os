@@ -27,6 +27,11 @@ test('network profiles preserve conflict drafts, select saved endpoints, and sho
   await page.getByLabel('Endpoint 1 host environment').fill('PGHOST');
   await page.getByLabel('Endpoint 1 port environment').fill('PGPORT');
   await page.getByRole('button', {name:'Save network profile', exact:true}).click();
+  // Saving to the library never retargets the current session (#59).
+  const profile = page.getByRole('combobox', {name:'Network profile', exact:true});
+  await expect(profile.locator('option[value="p"]')).toHaveText('Private DB');
+  await expect(page.getByTestId('selected')).toHaveText('');
+  await profile.selectOption('p');
   await expect(page.getByTestId('selected')).toHaveText('p');
   expect(profiles[0].endpoints).toEqual([{name:'DB',remote_host:'db.internal',remote_port:5432,host_env:'PGHOST',port_env:'PGPORT'}]);
   await page.getByRole('button', {name:'Edit Private DB'}).click();
@@ -72,4 +77,41 @@ test('workspace changes ignore delayed profile responses and archived profiles c
   await expect(page.getByRole('option', {name:'Old workspace',exact:true})).toHaveCount(0);
   await expect(page.getByRole('option', {name:'Archived profile',exact:true})).toHaveCount(0);
   await expect(page.getByTestId('network-status')).toContainText(/stopped/i);
+});
+
+test('a failed poll retires copyable SSH addresses and a new session never reuses them', async ({ page }) => {
+  let bad = false;
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  await page.addInitScript(() => { localStorage.setItem('otto_base', location.origin); localStorage.setItem('otto_token', 'fixture'); });
+  await page.route('**/api/v1/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (!path.endsWith('/network')) return route.fulfill({ json: [] });
+    if (bad) return route.fulfill({ status: 504, json: { message: 'Gateway timeout' } });
+    const second = path.includes('/second/');
+    if (second) await wait;
+    return route.fulfill({ json: { profile_id: 'p', profile_name: second ? 'Second' : 'First', status: 'connected', endpoints: [
+      { name: 'DB', host: '127.0.0.1', port: second ? 43211 : 43210, remote_host: 'db.internal', remote_port: 5432 },
+    ] } });
+  });
+  await page.goto('/e2e/fixtures/network-profiles.html');
+  const status = page.getByTestId('network-status');
+  await status.locator('summary').click();
+  const refresh = status.getByRole('button', { name: 'Refresh network status' });
+  await expect(status).toContainText('127.0.0.1:43210');
+  bad = true;
+  await refresh.click();
+  await expect(status).toContainText('Status unavailable');
+  await expect(status).toContainText('Last successful check at');
+  await expect(status).not.toContainText('43210');
+  bad = false;
+  await refresh.click();
+  await expect(status).toContainText('43210');
+  await page.getByRole('button', { name: 'Other session' }).click();
+  try {
+    await expect(status).toContainText('Checking…');
+    await expect(status).not.toContainText('43210');
+    await expect(status.getByRole('button', { name: /Copy/ })).toHaveCount(0);
+  } finally { release(); }
+  await expect(status).toContainText('127.0.0.1:43211');
 });

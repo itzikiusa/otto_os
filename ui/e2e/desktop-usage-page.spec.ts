@@ -1,5 +1,5 @@
 // Usage, first screen in words (spec E): what is left, "This month ≈ $X · on
-// track for $Y", one chart (cost first), one "Where it went" table with a
+// track for $Y", one chart (tokens first), one "Where it went" table with a
 // switch and one Export; the forecast, attribution and system metrics are
 // fetched only when their view opens. Canned data (usage-page-fixture.ts).
 import { test, expect } from '@playwright/test';
@@ -15,8 +15,12 @@ test('opening Usage asks for four things and says the month in words', async ({ 
   const r = await routeUsage(page, { budgetRows: [{ scope: 'provider', key: 'claude', label: 'Claude', limit_usd: 500, spent_usd: 460, used_fraction: 0.92, warning: true, exceeded: false }] });
   await page.goto('/#/usage');
   const spend = page.getByTestId('usage-spend');
+  await expect(page.getByRole('heading', { name: 'Tokens per day' })).toBeVisible();
+  await expect(spend.locator('.headline')).not.toContainText('$');
+  await expect(page.getByTestId('usage-where')).not.toContainText('$');
+  await page.getByRole('button', { name: 'Est. cost' }).click();
   await expect(spend).toContainText(/This month ≈ \$[\d,.]+ · on track for \$[\d,.]+/);
-  await expect(spend).toContainText('Last 30 days ≈ $854.23');
+  await expect(spend).toContainText('≈ $854.23');
   await expect(spend).toContainText('Claude budget 92 % used');
   await expect(page.getByRole('heading', { name: 'Cost per day' })).toBeVisible();
   // Where it went: provider first, biggest cost on top, cost on the row.
@@ -38,28 +42,30 @@ test('each view fetches its own data only when it opens, and Export saves what i
 
   let download = page.waitForEvent('download');
   await page.getByTestId('usage-export').click();
-  expect((await download).suggestedFilename()).toBe('otto-usage-providers-30d.csv');
+  expect((await download).suggestedFilename()).toMatch(/^otto-usage-providers-30d-otto-\d{4}-\d{2}-\d{2}\.csv$/);
 
   await page.getByTestId('usage-where-feature').click();
   await expect(page.getByTestId('usage-where')).toContainText('Goal loop');
+  await expect(page.getByTestId('usage-where')).not.toContainText('Next agent run');
+  await page.getByRole('button', { name: 'Est. cost' }).click();
   await expect(page.getByTestId('usage-where')).toContainText('Next agent run on Claude Code ≈ $0.42');
   expect(r.calls).toContain('POST /usage/forecast');
 
   await page.getByTestId('usage-where-session').click();
   await expect(page.getByRole('button', { name: 'Open session Fix flaky clipboard tests 1', exact: true })).toBeVisible();
-  for (const [i, text] of [[1, 'codex · Work'], [2, 'claude · Team'], [3, 'codex · Personal']] as const) {
+  for (const [i, text] of [[1, 'Codex · Work'], [2, 'Claude Code · Team'], [3, 'Codex · Personal']] as const) {
     await expect(page.locator('.sess-row').filter({ hasText: `clipboard tests ${i}` }).first()).toContainText(text);
   }
   download = page.waitForEvent('download');
   await page.getByTestId('usage-export').click();
-  expect((await download).suggestedFilename()).toBe('otto-usage-sessions-30d.csv');
+  expect((await download).suggestedFilename()).toMatch(/^otto-usage-sessions-30d-otto-\d{4}-\d{2}-\d{2}\.csv$/);
 
   expect(r.calls.some((c) => c.includes('/usage/attribution'))).toBe(false);
   await page.getByTestId('usage-where-work').click();
   await expect(page.locator('.attribution-panel .attr-row')).toHaveCount(2);
   download = page.waitForEvent('download');
   await page.getByTestId('usage-export').click();
-  expect((await download).suggestedFilename()).toBe('otto-attribution-origin-30d.csv');
+  expect((await download).suggestedFilename()).toMatch(/^otto-attribution-origin-30d-otto-\d{4}-\d{2}-\d{2}\.csv$/);
 
   expect(r.calls.some((c) => c.includes('/usage/metrics'))).toBe(false);
   await page.getByTestId('usage-system-toggle').click();
@@ -194,7 +200,9 @@ test('the selected period drives the cost headline and a failed switch identifie
   await page.goto('/#/usage');
   const spend = page.getByTestId('usage-spend');
   const heading = spend.locator('.headline');
-  await expect(heading).toContainText('Last 30 days ≈ $854.23');
+  await page.getByRole('button', { name: 'Est. cost' }).click();
+  await expect(heading).toContainText('Last 30 days');
+  await expect(heading).toContainText('≈ $854.23');
   await expect(spend).toContainText('Otto sessions only');
   await page.getByRole('button', { name: '90d', exact: true }).click();
   await expect(heading).toContainText('Last 90 days');

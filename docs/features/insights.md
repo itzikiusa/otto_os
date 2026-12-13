@@ -106,18 +106,17 @@ Thu 2026-06-18, the due daily period is 2026-06-17; the due weekly period is
 Mon 2026-06-08 … Sun 2026-06-14; the due monthly period is 2026-05-01 …
 2026-05-31. January rolls a month report back to the previous December.
 
-> The Settings copy phrases these as "Daily — runs the next morning", "Weekly —
-> runs on Sunday", "Monthly — runs on the 1st". Mechanically there is no fixed
-> clock time: the supervisor checks **at most once per hour** and runs the due
-> period as soon as it sees the period has closed and is still un-reported.
+Settings shows the next eligible report in your device's time zone. The date
+range stays on the host calendar, including when you connect from another
+time zone. A report becomes eligible at the start of a new day, Monday or
+month on the host. Its actual start depends on the next scheduler check and
+whether another report is running.
 
 ### The supervisor (how scheduling actually fires)
 
 - The scheduler is started once at daemon boot (`InsightsScheduler::start()`).
-- It **ticks every 60 s**, but an internal **hourly gate** means the real
-  due-check runs **at most once per hour**. The first due-check runs
-  **immediately on startup** — this is the catch-up path after the app was
-  closed.
+- It checks **immediately on startup**, then hourly while idle. With work
+  pending it checks every five minutes and wakes when a run finishes.
 - On each due-check, if **no** scheduled run is in flight: take the first
   *enabled* cadence (daily → weekly → monthly) whose currently-due period is
   **not** already done (§5 idempotency) and may still be retried, and **spawn
@@ -139,17 +138,20 @@ Mon 2026-06-08 … Sun 2026-06-14; the due monthly period is 2026-05-01 …
 ### Enable / disable in Settings → Insights
 
 Open **Settings → Insights** (`#/settings/insights`). Each cadence is an
-independent toggle; all three are **off by default**. Toggling a row issues a
+independent toggle. All three are **off by default**. Toggling a row issues a
 `PUT /insights/config` immediately (optimistic, reverting on failure) and the UI
-confirms "Insights schedule updated". The config persists to
+confirms "Saved". The config persists to
 `<data_dir>/insights/config.json` as a flat object:
 
 ```json
 { "daily": false, "weekly": true, "monthly": false }
 ```
 
-The settings page also notes the dependency on the `insights` skill and links to
-**Skills Lab → Skills** (Bundled) and the **Insights view**.
+**Due on reopen** lists eligible reports for the latest closed periods.
+Running and paused reports appear separately. Completed and no-activity
+periods stay out of that list. Viewing it never requests a run. Older
+daemons without a preview show **Schedule unconfirmed**. **View report
+history** remains available even if the schedule cannot load.
 
 ---
 
@@ -321,8 +323,8 @@ TypeScript DTOs in `ui/src/lib/api/types.ts` mirror them.
 
 | Method & path | Effective auth (RBAC) | Request | Response |
 |---|---|---|---|
-| `GET /insights/config` | `Insights` · **View** | — | `InsightsConfig` `{daily, weekly, monthly}` (all booleans) |
-| `PUT /insights/config` | `Insights` · **Admin** + handler **root** | `InsightsConfig` | the persisted `InsightsConfig` |
+| `GET /insights/config` | `Insights` · **View** + handler **root** | — | Config with `schedule_status` and `schedule_preview` |
+| `PUT /insights/config` | `Insights` · **Admin** + handler **root** | `InsightsConfig` | Persisted config with refreshed status and preview |
 | `GET /insights/reports` | `Insights` · **View** | — | `ReportView[]` (newest first) |
 | `GET /insights/report` | `Insights` · **View** | query `?path=<absolute html_path>` (or its `summary-*.md` / `metrics-*.json` sibling, or `index.json`) | the artifact's text |
 | `POST /insights/run` | `Insights` · **Edit** + handler **root** | `{ period, offset? }` | `{ started, run_id?, reason? }` |
@@ -421,8 +423,6 @@ to all enabled integrations.
 - **Host-local periods** (the daemon machine's timezone, not the browser's);
   there is no per-cadence custom clock time — the hourly gate
   decides when within the day a due period actually runs.
-- **No fixed minute**: "next morning / Sunday / 1st" describes the period, not a
-  precise scheduled instant.
 - The `adhoc` kind exists in the UI filter but the generator currently writes
   only `daily`/`weekly`/`monthly` artifacts.
 - Otto never deletes report files; regeneration means removing artifacts +

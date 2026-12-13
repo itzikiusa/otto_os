@@ -27,9 +27,18 @@ function setup(overrides: Record<string, unknown> = {}) {
   };
   warned.length = 0; stored.length = 0;
   const source = readFileSync(new URL('../src/modules/vault/vault.svelte.ts', import.meta.url), 'utf8');
+  const $state = Object.assign((v: unknown) => v, { raw: (v: unknown) => v });
+  function sibling(name: string) {
+    const source = readFileSync(new URL(`../src/modules/vault/${name}.ts`, import.meta.url), 'utf8');
+    const ctx = { exports: {} as Record<string, unknown>, $state, require: strictRequire([['/api/client', {ApiError}]]) };
+    runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
+    return ctx.exports;
+  }
   const context = {
-    exports: {} as Record<string, any>, $state: Object.assign((v: unknown) => v, { raw: (v: unknown) => v }),
+    exports: {} as Record<string, any>, $state,
     require: strictRequire([
+      ['/vaultConflict', sibling('vaultConflict')],
+      ['/passages.svelte', sibling('passages.svelte')],
       ['/treeRefresh', {refreshVisibleTree}],
       ['/backlinkPaging', backlinkPaging],
       ['/vaultNavigation', vaultNavigation],

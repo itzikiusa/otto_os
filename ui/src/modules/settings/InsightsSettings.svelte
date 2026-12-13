@@ -7,10 +7,8 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import SectionIntro from './SectionIntro.svelte';
   import SettingToggle from './SettingToggle.svelte';
-  // Settings → Insights: opt-in toggles for scheduled HTML insight reports.
-  // All three are OFF by default. Runs are catch-up — if the app was closed at
-  // the scheduled time, the report is generated the next time the app is open,
-  // so a scheduled report is never silently missed.
+  import { REPORTS, schedulePreview } from '../../lib/insightsSchedulePreview';
+  import { pollWhileVisible } from '../../lib/poll';
   import { insightsApi } from '../../lib/api/insights';
   import type { InsightsConfig } from '../../lib/api/types';
   import { router } from '../../lib/router.svelte';
@@ -19,6 +17,7 @@
   import { agentProviders, defaultAgentProvider } from '../../lib/providers';
   import ModelPicker from '../../lib/components/ModelPicker.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import { insightsReadError } from '../../lib/insightsReadError';
   import { loadErrorText } from '../../lib/loadError';
 
   let cfg: InsightsConfig | null = $state(null);
@@ -56,6 +55,33 @@
   const anyOn = $derived.by(() => {
     const c = cfg as InsightsConfig | null;
     return !!c && (c.daily || c.weekly || c.monthly);
+  });
+  const preview = $derived(schedulePreview(cfg));
+  let previewError = $state(false);
+  // Refresh a visible forecast after a boundary or a report finishes. A
+  // save cancels the old read. Leave in-progress provider/model edits alone.
+  $effect(() => {
+    if (!anyOn || saving) return;
+    previewError = false;
+    const poll = pollWhileVisible(async signal => {
+      try {
+        const current = await insightsApi.getConfig(signal);
+        if (!cfg || signal.aborted || saving) return;
+        const { daily, weekly, monthly, schedule_preview, schedule_status } = current;
+        cfg = { ...cfg, daily, weekly, monthly, schedule_preview, schedule_status };
+        previewError = false;
+      } catch {
+        if (!signal.aborted) previewError = true;
+        return false;
+      }
+    }, {
+      immediate: false,
+      get ms() {
+        const remaining = preview.earliest - Date.now();
+        return Math.min(preview.running.length ? 15_000 : 60_000, remaining > 0 ? remaining + 250 : Infinity);
+      },
+    });
+    return () => poll.stop();
   });
   // A provider/model change made while another save is in flight is queued
   // (merged) and sent right after — it used to be dropped while the picker
@@ -96,7 +122,7 @@
       modelDraft = cfg.model || '';
     } catch (e) {
       loaded = false; // let Retry load again
-      loadError = loadErrorText(e);
+      loadError = insightsReadError('schedule', e);
     } finally {
       loading = false;
     }
@@ -177,7 +203,10 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('insights')} subtitle="Scheduled HTML reports about your Otto activity" />
   <PageBody width="readable">
-  <SectionIntro>Enable the reports you want, and Otto will catch up on any that were due while it was closed.</SectionIntro>
+  <SectionIntro>
+    Otto checks for the latest missed report of each kind when it opens, then about once an hour.
+    <button class="intro-link" onclick={() => router.go('insights')}>View report history</button>
+  </SectionIntro>
 
   {#if !cfg}
     <LoadState what="insights settings" loading={loading || !loadError} error={loadError || null} empty rows={3} onretry={() => void load()} />
@@ -191,12 +220,8 @@
     {/if}
     <h2 class="section-title">Schedule {#if savedIn === 'schedule'}<span class="saved">Saved</span>{/if}</h2>
     <div class="card toggles">
-      {#each [
-        { key: 'daily' as const, label: 'Daily', hint: 'Covers the previous day (UTC), generated once it has ended.', choice: 'day:1' },
-        { key: 'weekly' as const, label: 'Weekly', hint: 'Runs on Monday (UTC), covering the previous Monday–Sunday.', choice: 'week:1' },
-        { key: 'monthly' as const, label: 'Monthly', hint: 'Runs on the 1st (UTC), covering the previous month.', choice: 'month:1' },
-      ] as row (row.key)}
-        {@const st = cfg.schedule_status?.[row.key] as (typeof cfg.schedule_status extends Record<string, infer V> | undefined ? (V & { no_activity?: boolean }) | undefined : undefined)}
+      {#each REPORTS as row (row.key)}
+        {@const st = cfg.schedule_status?.[row.key]}
         <SettingToggle label={row.label} hint={row.hint} checked={cfg[row.key]} disabled={saving} onchange={() => toggle(row.key)} />
         {#if cfg[row.key] && st}
           <div class="sched-status" class:warn={!st.no_activity}>
@@ -207,13 +232,36 @@
                 {st.period}: {st.last_error || 'last scheduled run did not produce a report'} ({plural(st.attempts, 'attempt')}{st.gave_up ? ', paused' : ''}).
               {/if}
             </span>
-            {#if !st.no_activity}
-              <button class="link" onclick={() => router.go('insights')}>Open Insights</button>
-            {/if}
           </div>
         {/if}
       {/each}
     </div>
+    {#if anyOn}
+      <section aria-label="Schedule preview" class="forecast">
+        {#if saving || previewError}
+          <strong>Schedule unconfirmed</strong>
+          {saving ? 'Saving changes…' : 'Otto will check again automatically.'}
+        {:else}
+          {#if skillState === 'missing'}
+            <strong>Schedule unconfirmed</strong>
+            <p>Install the insights skill to run eligible reports.</p>
+          {:else if preview.next}
+            <strong>Next scheduled report</strong>
+            <p>{preview.labels.join(', ')} · eligible from {preview.next} <bdi>{preview.zone}</bdi></p>
+          {:else}
+            <strong>Schedule unconfirmed</strong> · {preview.unknown.join(', ')}
+          {/if}
+          {#if preview.due.length}
+            <strong>Due on reopen</strong>
+            <ul>{#each preview.due as period (period)}<li>{period}</li>{/each}</ul>
+          {:else if !preview.unknown.length}
+            <p>No reports due on reopen.</p>
+          {/if}
+          {#each preview.running as period (period)}<p>In progress · {period}</p>{/each}
+          {#each preview.paused as period (period)}<p>Paused · {period}</p>{/each}
+        {/if}
+      </section>
+    {/if}
 
     <h2 class="section-title">Report agent {#if savedIn === 'agent'}<span class="saved">Saved</span>{/if}</h2>
     {#if agentSaveError}
@@ -257,9 +305,6 @@
         Requires the <span class="mono">insights</span> skill to be installed
         (<button class="link" onclick={() => router.go('skills-eval/bundled')}>Skills Lab → Bundled</button>).
       {/if}
-      Generated reports appear in
-      <button class="link" onclick={() => router.go('insights')}>Insights</button>, where you
-      can also run a report on demand.
     </p>
   {/if}
   </PageBody>
@@ -309,7 +354,18 @@
   .sched-meta {
     flex: 1;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
+  .forecast {
+    margin-block-start: var(--sp-5);
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .forecast strong { color: var(--text); }
+  .forecast p, .forecast ul { margin: var(--sp-1) 0 var(--sp-4); }
+  .forecast ul { padding-inline-start: var(--sp-6); }
   .agent-row {
     display: flex;
     align-items: flex-start;
@@ -320,11 +376,12 @@
   }
   .agent-field {
     margin: 0;
-    min-width: 180px;
+    min-width: min(180px, 100%);
+    max-width: 100%;
   }
   .agent-field.model {
     flex: 1;
-    min-width: 240px;
+    min-width: min(240px, 100%);
   }
   .note {
     margin: 14px 0 0;
@@ -343,6 +400,7 @@
   }
   .skill-warn {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     margin: 0 0 14px;
@@ -359,7 +417,7 @@
     color: var(--warning);
   }
   .skill-warn > span {
-    flex: 1;
+    flex: 1 1 15em;
     min-width: 0;
   }
   .link {

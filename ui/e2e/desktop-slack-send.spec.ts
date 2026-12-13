@@ -71,7 +71,8 @@ test('Settings: a global default Slack workspace, overridden per Otto workspace,
   await page.goto('/#/settings/channels');
   const box = page.getByTestId('slack-as-me-defaults');
   await expect(box).toBeVisible({ timeout: 15_000 });
-  await box.getByRole('combobox', { name: 'Default Slack workspace' }).selectOption('T1');
+  await expect(page.getByTestId('settings-workspace-scope')).toContainText('default apply across Otto workspaces');
+  await box.getByRole('combobox', { name: 'Default Slack workspace across Otto' }).selectOption('T1');
   await expect(box).toContainText('in Acme');
   const wsPick = box.getByRole('combobox', { name: /^In / });
   await wsPick.selectOption('T2');

@@ -4,7 +4,7 @@
 // jump-to-commit scroll that lands a row which isn't rendered yet. GraphView
 // binds the scroller and the top spacer into it and renders `visibleRows`.
 
-import { tick } from 'svelte';
+import { tick, untrack } from 'svelte';
 import type { CommitInfo } from '../../../lib/api/types';
 import { listRange, type ListRange } from '../../../lib/listWindow.svelte';
 import { viewport } from '../../../lib/stores/viewport.svelte';
@@ -50,7 +50,10 @@ export function createGraphViewport(h: GraphViewportHost) {
   //  - phone / tablet 46px touch rows: these used to be CSS-only while the
   //    windowing math and the gutter stayed at 28 — lanes broke into dashes
   //    between rows and the spacers / jump-to-ref target drifted by 18px per row.
-  const rowH = $derived(viewport.isDesktop ? 32 : 46);
+  // Wrapping subjects in narrow panels still needs a single pitch for all
+  // rows, lane paths, keyboard jumps and the virtual spacers.
+  let tight = $state(false);
+  const rowH = $derived(tight ? (viewport.isDesktop ? 56 : 64) : viewport.isDesktop ? 32 : 46);
   let viewTop = $state(0);
   let viewH = $state(0);
 
@@ -58,6 +61,14 @@ export function createGraphViewport(h: GraphViewportHost) {
   function sync(): void {
     const el = panelEl;
     if (!el) return;
+    if (el.clientWidth > 0 && tight !== (el.clientWidth <= 480)) {
+      const index = el.scrollTop / rowH;
+      tight = !tight;
+      // Preserve the first visible commit if a pane resize changes density.
+      if (index > 0) requestAnimationFrame(() => {
+        if (el === panelEl) el.scrollTop = index * rowH;
+      });
+    }
     viewTop = el.scrollTop;
     viewH = el.clientHeight;
   }
@@ -72,7 +83,9 @@ export function createGraphViewport(h: GraphViewportHost) {
       scrollRestored = true;
       el.scrollTop = h.initialScrollTop;
     }
-    sync();
+    // Observer lifetime follows the panel. Tracking tight/rowH here would
+    // reinstall the observer during its own delivery on a density change.
+    untrack(sync);
     const ro = new ResizeObserver(() => {
       sync();
       h.flushResync();
@@ -258,6 +271,7 @@ export function createGraphViewport(h: GraphViewportHost) {
     set panelEl(v: HTMLDivElement | null) { panelEl = v; },
     get topSpacerEl() { return topSpacerEl; },
     set topSpacerEl(v: HTMLDivElement | null) { topSpacerEl = v; },
+    get tight() { return tight; },
     get rowH() { return rowH; },
     get laneRows() { return laneRows; },
     rowIndex: (sha: string | null) => sha ? (rowIndexBySha.get(sha) ?? -1) : -1,

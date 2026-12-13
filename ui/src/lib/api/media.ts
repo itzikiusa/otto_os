@@ -159,6 +159,18 @@ export function cancelAudioJob(id: Id) {
   return api.post<AudioJob>(`/product/audio/jobs/${enc(id)}/cancel`, {});
 }
 
+/** Preview bytes are never added to the clips library. */
+export async function previewTts(body: SynthesizeTtsReq, signal: AbortSignal): Promise<Blob> {
+  const token = getToken();
+  const resp = await fetch(`${baseUrl()}/api/v1/product/tts/preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body),
+    signal,
+  });
+  return readAudio(resp);
+}
+
 /** Fetch the authenticated raw audio bytes of a TTS clip. */
 export async function fetchTtsClipAudioBlob(clipId: Id, signal?: AbortSignal): Promise<Blob> {
   const token = getToken();
@@ -167,6 +179,10 @@ export async function fetchTtsClipAudioBlob(clipId: Id, signal?: AbortSignal): P
     headers,
     signal,
   });
+  return readAudio(resp);
+}
+
+async function readAudio(resp: Response): Promise<Blob> {
   if (!resp.ok) {
     let problem: Problem = { code: 'internal', message: resp.statusText };
     try {

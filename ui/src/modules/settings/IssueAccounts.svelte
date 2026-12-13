@@ -100,11 +100,14 @@
   let testResults: Record<string, TestResult> = $state({});
 
   async function testAccount(a: IssueAccount): Promise<void> {
+    if (testResults[a.id] === 'busy') return;
     testResults = { ...testResults, [a.id]: 'busy' };
     try {
       const projects = await listIssueProjects(a.id, { meta: false });
+      if (!accounts.includes(a)) return;
       testResults = { ...testResults, [a.id]: { ok: true, projects: projects.items.length } };
     } catch (e) {
+      if (!accounts.includes(a)) return;
       testResults = { ...testResults, [a.id]: { ok: false, error: loadErrorText(e) } };
     }
   }
@@ -120,6 +123,7 @@
     loadError = '';
     try {
       accounts = await issueAccounts.load(true);
+      testResults = {};
     } catch (e) {
       loadError = loadErrorText(e);
     } finally {
@@ -238,9 +242,12 @@
       {/if}
     {/snippet}
   </PageHeader>
-  <PageBody width="readable">
+  <PageBody width="readable" onrefresh={loading || busy || Object.values(testResults).includes('busy') ? undefined : load}>
 
-  <LoadState what="issue-tracker accounts" variant="page" {loading} error={loadError} empty={accounts.length === 0} onretry={() => void load()} rows={2}>
+  {#if loadError}
+    <p class="dim">Jira and Linear inventory unavailable. Existing connections may still work. Retry before adding another account.</p>
+  {/if}
+  <LoadState what="issue-tracker accounts"  variant="page" {loading} error={loadError} empty={accounts.length === 0} onretry={() => void load()} rows={2}>
     {#snippet emptyView()}
       <EmptyState
         variant="page"
@@ -286,6 +293,7 @@
             </div>
             {#if r}
               <div class="test-result" class:ok={r !== 'busy' && r.ok} class:bad={r !== 'busy' && !r.ok} use:announceShown={r === 'busy' ? 'Testing…' : { text: testLabel(a, r), assertive: !r.ok }}>
+                {#if r !== 'busy' && !r.ok}{providerName(a.provider)} · {/if}
                 {#if r !== 'busy'}<Icon name={r.ok ? 'check' : 'warning'} size={12} />{/if}
                 {r === 'busy' ? 'Testing…' : testLabel(a, r)}
               </div>

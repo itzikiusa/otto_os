@@ -290,10 +290,17 @@
       {/if}
     {/snippet}
   </PageHeader>
-  <PageBody width="readable">
+  <PageBody width="readable" onrefresh={wsId && !dirty && !loading && !saving ? () => load(wsId!) : undefined}>
   <WorkspaceScope />
   <SectionIntro>Workspace goals, instructions, memory and references apply across agent providers when sessions start or restart.</SectionIntro>
 
+  <div class="form-note" role="status">
+    {#if wsId && cfg}
+      {ws.current?.name} · Saved revision {cfg.context_version}. {dirty ? 'Preview includes unsaved edits.' : 'New and restarted sessions use the saved context.'}
+    {:else if wsId && loadError}
+      {ws.current?.name} · Saved revision unknown.
+    {/if}
+  </div>
   {#if !wsId}
     <!-- No workspace selected -->
     <EmptyState

@@ -5,7 +5,9 @@
   // secondary). Amend / Sign live in ⋯ and show as chips only when on.
   // Rendering only — the panel owns the message state, the draft lifecycle
   // (commitComposer.ts) and the commit itself.
-  import type { Snippet } from 'svelte';
+  import { tick, type Snippet } from 'svelte';
+  import { MediaQuery } from 'svelte/reactivity';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
   import type { CommitConfig, CommitInfo } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
@@ -16,6 +18,10 @@
   import { announceShown } from '../../../lib/announce.svelte';
 
   interface Props {
+    reading: boolean;
+    reviewFirst: boolean;
+    ontogglereview: () => void;
+    otherDraft?: { branch?: string; subject: string; body: string; stagedCount?: number };
     subject: string;
     body: string;
     amend: boolean;
@@ -55,11 +61,46 @@
     onoptions?: () => Promise<void> | void;
   }
   let {
-    subject = $bindable(), body = $bindable(), amend = $bindable(), signOn = $bindable(),
+    reading, reviewFirst, ontogglereview, otherDraft, subject = $bindable(), body = $bindable(), amend = $bindable(), signOn = $bindable(),
     amendSubject, amendPublished, drafting, draftElapsed, draftable, draftedAt, draftPreview, draftError, committing, staging, canCommit,
     commitHint, stagedCount, totalCount, pushTo, signCfg, signError, repoId, commitError = null, ondismisserror, onkey, ondraft, onstopdraft, oncommit, onoptions,
   }: Props = $props();
   const hintId = $props.id();
+  // Below this height the full editor plus the two file headers leaves
+  // less than a row. Give Files and the editor their own turn in the sheet.
+  const tight = new MediaQuery('(orientation: landscape) and (pointer: coarse) and (max-height: 375px)');
+  let folded = $state<boolean>();
+  let resume = $state<HTMLButtonElement>();
+  let summaryField: HTMLInputElement;
+  let lastField: HTMLInputElement | HTMLTextAreaElement | null = null;
+  let caret = [0, 0];
+  function remember(el: HTMLInputElement | HTMLTextAreaElement): void {
+    lastField = el;
+    caret = [el.selectionStart ?? 0, el.selectionEnd ?? 0];
+  }
+  $effect(() => {
+    if (reading) folded = true;
+  });
+  const compact = $derived(tight.current ? folded !== false : viewport.isShort && !!folded && !commitError && !draftError && !drafting);
+  async function showFiles(): Promise<void> {
+    folded = true;
+    await tick();
+    resume?.focus({ preventScroll: true });
+  }
+  async function edit(): Promise<void> {
+    folded = false;
+    await tick();
+    const el = lastField ?? summaryField;
+    el.focus();
+    if (lastField) el.setSelectionRange(caret[0], caret[1]);
+  }
+  function copyDraft(): void {
+    if (!otherDraft || subject || body) return;
+    subject = otherDraft.subject;
+    body = otherDraft.body;
+    lastField = null;
+    void edit();
+  }
   /** An identity saved from ⋯ here, newer than the panel's `signCfg`. */
   let identity = $state<CommitConfig | null>(null);
   const who = $derived(identity ?? signCfg);
@@ -107,6 +148,8 @@
     const recent = await recentItems(); // after onoptions: `who` names the author
     if (!target.isConnected) return;
     ctxMenu.showAt(target, [
+      { label: 'Review files first', checked: reviewFirst, disabled: committing || drafting || staging, action: ontogglereview,
+        title: 'Start with unstaged files, one diff at a time. Open the message when ready.' },
       { label: 'Amend the last commit', checked: amend, action: () => (amend = !amend) },
       {
         label: 'Sign this commit',
@@ -123,12 +166,26 @@
   }
 </script>
 
-<div class="wp-composer" data-testid="commit-card">
+<div class="wp-composer" class:compact class:editor-only={tight.current && !compact && !reading} data-testid="commit-card">
+  {#if compact}
+    <button type="button" class="wc-resume" bind:this={resume} onclick={edit}>
+      <span dir="auto">{commitError ? 'Commit failed' : draftError ? 'Draft failed' : drafting ? 'Drafting…' : subject.trim() || body.trim() || 'Commit message'}</span><strong>Edit</strong>
+    </button>
+  {:else if tight.current}
+    <button type="button" class="wc-files" onclick={showFiles}>
+      <Icon name="chevronLeft" size={14} /> Back to files
+    </button>
+  {/if}
+  {#if otherDraft && !subject && !body && !drafting}
+    <button type="button" class="wc-copy" onclick={copyDraft} title={otherDraft.subject || otherDraft.body}>
+      Copy draft from <bdi>{otherDraft.branch}</bdi>{otherDraft.stagedCount !== undefined ? ` · ${otherDraft.stagedCount} included` : ''}
+    </button>
+  {/if}
   <div class="wc-text">
     <div class="wc-subject">
       <input dir="auto"
         class="input subject-input"
-        bind:value={subject}
+        bind:this={summaryField} bind:value={subject} onblur={(e) => remember(e.currentTarget)}
         placeholder={amend
           ? amendSubject
             ? `Keep “${amendSubject}” — or type a new message`
@@ -147,7 +204,7 @@
     <textarea dir="auto"
       class="input body-input"
       rows="1"
-      bind:value={body}
+      bind:value={body} onblur={(e) => remember(e.currentTarget)}
       placeholder="Description (optional)"
       aria-label="Commit description (optional)"
       spellcheck="false"
@@ -163,8 +220,9 @@
     {:else if draftedAt && (subject.trim() || body.trim())}
       <span use:announceShown={{ text: 'Draft ready. Review the message before committing.' }} title="Drafted by the agent from the diff — edit it before you commit">Drafted from the diff ·</span>
     {/if}
+    <span class="wc-shortcut"><kbd>⌘ / Ctrl + Enter</kbd> {verb}{pushTo ? ' and push' : ''}</span>
     <span data-testid="commit-card-included">{included}</span>
-    {#if pushTo}<span class="wc-destination" title="Push to {pushTo}">· Push to <bdi class="mono" dir="ltr">{pushTo}</bdi></span>{/if}
+    {#if pushTo}<span class="wc-destination" title="Push to {pushTo}">Push to <bdi class="mono" dir="ltr">{pushTo}</bdi></span>{/if}
     {#if amend}<span class="chip wc-chip">Amend</span>{/if}
     {#if signOn}<span class="chip wc-chip">Signed</span>{/if}
   </p>
@@ -176,7 +234,7 @@
       <!-- The one way to get a drafted message: an agent turn, on request only. -->
       <button type="button" class="wc-link draft-btn" aria-label="Draft with agent" data-testid="commit-card-draft" aria-disabled={draftOff ? 'true' : undefined}
         title={draftOff || 'An agent writes a draft message from the included changes — you edit it before committing'}
-        onclick={() => { if (!draftOff) ondraft(); }}><Icon name="sparkle" size={12} /><span>Draft<span class="wc-agent"> with agent</span></span></button>
+        onclick={() => { if (!draftOff) ondraft(); }}><Icon name="sparkle" size={12} /><span>Draft<span class="wc-agent">&nbsp;with agent</span></span></button>
     {/if}
     <div class="wc-commit-group">
       <button type="button" class="icon-btn wc-more" aria-haspopup="menu" aria-label="Commit options" title="Amend, sign, recent messages" onclick={(e) => void moreMenu(e)}>
@@ -188,7 +246,7 @@
         </button>
       {/if}
       <button
-        class="btn primary small wc-btn wc-commit"
+        class="btn primary small wc-btn wc-commit" aria-keyshortcuts="Meta+Enter Control+Enter"
         disabled={!canCommit}
         onclick={() => oncommit(!!pushTo)}
         title={commitHint || (pushTo ? `${verb}, then push to ${pushTo} (⌘↵)` : `${verb} (⌘↵)`)}
@@ -242,6 +300,39 @@
     font-size: var(--fs-s);
   }
   .wp-composer > * + * { margin-block-start: 8px; }
+  .wp-composer.compact { padding-block: 0; }
+  .wp-composer.compact > :not(.wc-resume) { display: none; }
+  .wc-resume, .wc-copy {
+    color: var(--accent-text);
+    background: transparent;
+    border: 0;
+    inline-size: 100%;
+    padding: 0;
+    min-block-size: 32px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    text-align: start;
+    cursor: pointer;
+  }
+  .wc-resume { display: flex; align-items: center; gap: 12px; min-block-size: 44px; }
+  .wc-resume span { flex: 1; color: var(--text); overflow: hidden; text-overflow: ellipsis; }
+  .wp-composer.editor-only { flex: 1; max-block-size: 100%; padding-block-start: 0; border: none; }
+  .wc-files {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-block-size: 44px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--accent-text);
+    cursor: pointer;
+  }
+  .wc-files:dir(rtl) :global(svg) { transform: scaleX(-1); }
+  .wc-shortcut { display: none; }
+  .wc-text:focus-within + .wc-sub .wc-shortcut { display: inline; color: var(--text); }
+  .wc-text:focus-within + .wc-sub [data-testid="commit-card-included"] { display: none; }
   .wc-text {
     background: var(--surface-2);
     border: 1px solid var(--control-border);
@@ -395,7 +486,7 @@
   /* A second row of actions pushes Commit out of view on a phone on its
      side. Keep its full label and the destination above it. */
   @container wip (max-width: 490px) {
-    .wp-composer { padding: 6px 8px; max-block-size: max(52%, min(180px, 66%)); }
+    .wp-composer { padding: 6px 8px; max-block-size: max(52%, min(194px, 66%)); }
     .wp-composer > * + * { margin-block-start: 4px; }
     .wc-agent { display: none; }
     .wc-actions, .wc-commit-group { gap: 4px; }

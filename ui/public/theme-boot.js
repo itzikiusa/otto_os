@@ -21,7 +21,10 @@
             ? 'dark'
             : 'light';
     var el = document.documentElement;
-    el.setAttribute('data-look', ls.getItem('otto_workspace_look') || 'atlas');
+    var look = ls.getItem('otto_workspace_look') || 'atlas';
+    el.setAttribute('data-look', look);
+    el.setAttribute('data-palette', ls.getItem('otto_workspace_palette') || look);
+    el.setAttribute('data-corners', ls.getItem('otto_workspace_corners') || '');
     el.setAttribute('data-theme', theme);
     el.setAttribute('data-scheme', resolved);
     el.dir = dir;

@@ -25,6 +25,8 @@
   // A failed load renders inline with Retry (it used to toast and leave the
   // page blank under the intro).
   let loadError = $state('');
+  let loadedAt = $state('');
+  const activeTheme = $derived(resp?.themes.find(t => t.id === resp?.active));
   let saving = $state(false);
 
   // New custom-theme form.
@@ -43,6 +45,7 @@
     loadError = '';
     try {
       resp = await api.get<NameThemesResp>('/name-themes');
+      loadedAt = new Date().toLocaleString();
     } catch (e) {
       loadError = loadErrorText(e);
     } finally {
@@ -57,6 +60,7 @@
     if (resp) resp.active = id; // optimistic
     try {
       resp = await api.put<NameThemesResp>('/name-themes/active', { theme_id: id });
+      loadedAt = new Date().toLocaleString();
     } catch (e) {
       if (resp && prev) resp.active = prev; // revert
       toasts.error("Couldn’t switch the name theme", loadErrorText(e));
@@ -122,10 +126,27 @@
 </script>
 
 <div class="settings-section">
-  <PageHeader title={sectionLabel('session-names')} subtitle="Auto-names for new agent sessions" />
-  <PageBody width="readable">
+  <PageHeader title={sectionLabel('session-names')} subtitle="Auto-names for new agent sessions">
+    {#snippet actions()}
+      {#if !loadError}
+        <button class="btn small" disabled={loading || creating || saving} data-icon="refresh" onclick={() => void load()}>
+          <Icon name="refresh" size={12} /> Refresh
+        </button>
+      {/if}
+    {/snippet}
+  </PageHeader>
+  <PageBody width="readable" onrefresh={loading || saving || creating ? undefined : load}>
   <SectionIntro>New sessions get a unique name from your active theme, which you can address in ⌘I or Broadcast.</SectionIntro>
 
+  {#if loadError}
+    <p class="hint">
+      {#if resp && loadedAt}
+        Last confirmed {loadedAt} · {activeTheme?.label || 'Numbered'} · Example {activeTheme?.sample[0] || 'claude #1'}.
+      {:else}
+        Automatic naming is unknown until themes load.
+      {/if}
+    </p>
+  {/if}
   <LoadState what="name themes" {loading} error={loadError} empty={!resp} onretry={() => void load()} rows={3}>
   {#if resp}
     {#snippet themeCard(id: string, label: string, sample: string, cap: string, custom: boolean)}
@@ -135,7 +156,7 @@
         class="theme-card"
         class:active={on}
         aria-pressed={on}
-        disabled={saving}
+        disabled={saving || loading || !!loadError}
         onclick={() => setActive(id)}
       >
         <span class="theme-head">

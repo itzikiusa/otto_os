@@ -88,6 +88,9 @@
   }
   /** The open PR's view (PrDetail): the Files tree shows beside 'code' only. */
   let prView = $state('summary');
+  const tabletFiles = $derived(viewport.isTablet && !viewport.navDrawer && prView === 'code' && tabs.active !== null);
+  let queueShown = $state(false);
+  $effect(() => { void tabs.active; void prView; queueShown = false; });
   /** The tab strip earns its row with two or more open PRs. */
   const strip = $derived(tabs.open.length >= 2);
   /** Phone: an opened PR is the page (pushed from the list; a deep link lands on it); Back returns. */
@@ -187,7 +190,7 @@
   function openPr(pr: PrSummary, opts: { background: boolean }): void {
     remember(pr);
     prWorkspace.open(repoId, pr.number, opts.background);
-    if (!opts.background) phoneOpen = true;
+    if (!opts.background) { phoneOpen = true; queueShown = false; }
   }
   const selectionKey = $derived(`git.prs.${repoId}`);
   $effect(() => {
@@ -278,7 +281,7 @@
   /** "+": bring the list back (a phone: go back to it) and put the cursor in its search box. */
   function focusSearch(): void {
     if (viewport.navDrawer) phoneOpen = false;
-    else pageNav.show?.onclick();
+    else { pageNav.show?.onclick(); queueShown = true; }
     requestAnimationFrame(() => prwEl?.querySelector<HTMLInputElement>('.pr-search')?.focus());
   }
 </script>
@@ -308,6 +311,13 @@
     legacy={{ w: 'otto_pr_list_w', hidden: () => { try { const v = localStorage.getItem('otto_pr_list_hidden'); return v === null ? null : v === '1'; } catch { return null; } } }}
   >
     {#snippet list()}
+      {#if tabletFiles}
+        <button type="button" class="btn ghost prw-switch" onclick={() => (queueShown = !queueShown)}>
+          <Icon name={queueShown ? 'file' : 'chevronLeft'} size={14} />
+          {queueShown ? `Files in #${tabs.active}` : 'Back to pull requests'}
+        </button>
+      {/if}
+      <div class="prw-queue" hidden={tabletFiles && !queueShown}>
       <PrList
         {repoId}
         activeNumber={tabs.active}
@@ -318,9 +328,10 @@
         onfirst={openFirst}
         onempty={() => (listEmpty = true)}
       />
+      </div>
       <!-- The open PR's Files under the list (a phone: the diff's Files picker). -->
       {#if tabs.active !== null && prView === 'code' && !viewport.navDrawer}
-        {#if !filesFolded}
+        {#if !filesFolded && !tabletFiles}
           <div
             class="prw-files-resize"
             role="separator"
@@ -329,8 +340,8 @@
             use:paneResizer={{ value: filesH, min: 120, max: 900, orientation: 'horizontal', invert: true, onChange: setFilesH, onReset: () => setFilesH(320), onDragStart: startFilesResize, text: (v) => `${Math.round(v)} pixels tall` }}
           ></div>
         {/if}
-        <div class="prw-files" style={filesFolded ? undefined : `block-size:${filesH}px`}>
-          <PrFilesPanel {repoId} number={tabs.active} collapsed={filesFolded} ontogglecollapsed={toggleFilesFolded} />
+        <div class="prw-files" class:tablet={tabletFiles} hidden={tabletFiles && queueShown} style={filesFolded || tabletFiles ? undefined : `block-size:${filesH}px`}>
+          <PrFilesPanel {repoId} number={tabs.active} collapsed={!tabletFiles && filesFolded} ontogglecollapsed={tabletFiles ? () => (queueShown = true) : toggleFilesFolded} />
         </div>
       {/if}
     {/snippet}
@@ -464,6 +475,10 @@
     min-height: 0;
     min-width: 0;
   }
+  .prw-switch { min-block-size: 44px; flex: none; align-self: stretch; justify-content: flex-start; }
+  .prw-queue { display: contents; }
+  .prw-files.tablet { flex: 1; max-block-size: none; }
+  .prw-queue[hidden], .prw-files[hidden] { display: none; }
   .prw-files { flex: none; min-height: 0; max-block-size: 70%; display: flex; flex-direction: column; background: var(--bg-sidebar); }
   .prw-files-resize {
     flex: none;

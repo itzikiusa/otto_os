@@ -272,20 +272,35 @@ pub fn pick<'a>(teams: &'a [SlackMe], want: Option<&str>, scope: &AsMe) -> Resul
         };
     };
     let w = want.to_lowercase();
-    allowed
+    // A replay names the resolved team ID. A renamed workspace cannot
+    // intercept that ID as its display name, even after disconnection.
+    if let Some(team) = allowed
         .iter()
-        .find(|m| {
-            m.team_id.to_lowercase() == w
-                || m.team.to_lowercase() == w
-                || subdomain(&m.url).is_some_and(|s| s == w)
-        })
-        .copied()
-        .ok_or_else(|| {
-            Error::Invalid(format!(
-                "no connected Slack workspace '{want}' you may act in — available: {}",
-                names()
-            ))
-        })
+        .find(|m| m.team_id.eq_ignore_ascii_case(want))
+    {
+        return Ok(team);
+    }
+    let looks_like_id = want.starts_with('T')
+        && (want.len() >= 9 || want.contains(|c: char| c.is_ascii_digit()))
+        && want
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let mut aliases = allowed.iter().copied().filter(|m| {
+        !looks_like_id && (m.team.to_lowercase() == w || subdomain(&m.url).is_some_and(|s| s == w))
+    });
+    let team = aliases.next().ok_or_else(|| {
+        Error::Invalid(format!(
+            "no connected Slack workspace '{want}' you may act in — available: {}",
+            names()
+        ))
+    })?;
+    if aliases.next().is_some() {
+        return Err(Error::Invalid(format!(
+            "Several Slack workspaces match '{want}'. Choose a team ID from {}.",
+            names()
+        )));
+    }
+    Ok(team)
 }
 
 /// `acme` of `https://acme.slack.com/`.
@@ -325,6 +340,15 @@ mod tests {
             pick(&two, Some("initech"), &AsMe::All),
             Err(Error::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn a_label_cannot_steal_a_pinned_id_or_select_an_ambiguous_team() {
+        let teams = [me("T2", "T1"), me("T1", "Acme")];
+        assert_eq!(pick(&teams, Some("T1"), &AsMe::All).unwrap().team_id, "T1");
+        assert!(pick(&teams[..1], Some("T1"), &AsMe::All).is_err());
+        let duplicate = [me("T1", "Acme"), me("T2", "ACME")];
+        assert!(pick(&duplicate, Some("acme"), &AsMe::All).is_err());
     }
 
     #[test]

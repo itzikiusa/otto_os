@@ -1286,7 +1286,22 @@ impl MediaService {
         Ok(voices)
     }
 
-    pub async fn synthesize_tts(&self, req: SynthesizeTtsReq, user_id: &str) -> Result<TtsClip> {
+    pub async fn preview_tts(&self, req: SynthesizeTtsReq) -> Result<(String, Vec<u8>)> {
+        if req.text.chars().count() > 160 {
+            return Err(Error::Invalid(
+                "Voice previews are limited to 160 characters".into(),
+            ));
+        }
+        let (_, synth, _) = self.render_tts(&req).await?;
+        let mime = tts_mime_for_format(&synth.format)
+            .ok_or_else(|| Error::Invalid("Unsupported preview format".into()))?;
+        Ok((mime.to_string(), synth.bytes))
+    }
+
+    async fn render_tts(
+        &self,
+        req: &SynthesizeTtsReq,
+    ) -> Result<(TtsProviderRecord, crate::tts::TtsSynthOutput, String)> {
         let provider_id = req
             .provider_id
             .as_deref()
@@ -1321,16 +1336,6 @@ impl MediaService {
         if voice_id.is_empty() || voice_id.len() > 128 {
             return Err(Error::Invalid("voice_id is required (≤ 128 chars)".into()));
         }
-        let artifact_id = clean_opt_str(req.artifact_id);
-        if let Some(aid) = &artifact_id {
-            let a = self.design_service().store().require_artifact(aid).await?;
-            if a.workspace_id != req.workspace_id {
-                return Err(Error::Forbidden(
-                    "artifact_id belongs to a different workspace".into(),
-                ));
-            }
-        }
-
         let format = req
             .format
             .as_deref()
@@ -1367,14 +1372,31 @@ impl MediaService {
                     text: text.clone(),
                     speed,
                     format: format.clone(),
-                    model: clean_opt_str(req.model),
-                    voice_settings: req.voice_settings,
+                    model: clean_opt_str(req.model.clone()),
+                    voice_settings: req.voice_settings.clone(),
                 },
                 &provider,
                 api_key.as_deref(),
             )
             .await?;
 
+        Ok((provider, synth, text))
+    }
+
+    pub async fn synthesize_tts(&self, req: SynthesizeTtsReq, user_id: &str) -> Result<TtsClip> {
+        let artifact_id = clean_opt_str(req.artifact_id.clone());
+        if let Some(aid) = &artifact_id {
+            let a = self.design_service().store().require_artifact(aid).await?;
+            if a.workspace_id != req.workspace_id {
+                return Err(Error::Forbidden(
+                    "artifact_id belongs to a different workspace".into(),
+                ));
+            }
+        }
+
+        let (provider, synth, text) = self.render_tts(&req).await?;
+        let voice_id = req.voice_id.trim();
+        let speed = req.speed.unwrap_or(1.0);
         let clip_id = new_id();
         let file_name = format!("{clip_id}.{}", synth.format);
         let clip_path = self.write_clip_file(&file_name, &synth.bytes).await?;

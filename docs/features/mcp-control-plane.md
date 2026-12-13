@@ -309,12 +309,12 @@ names **what** and **where**:
 Manage rules in **MCP → Tools → Auto-approve** (**New rule**; on/off switch and
 delete per rule) — MCP Admin, signed in as a person: an agent session's own credential
 (or any MCP token) is refused, so an agent can never auto-approve its own calls. The **Otto tools** catalog shows the effect: **Scoped rules** means the call must match a workspace, session or argument filter.
-**Details** shows those rules separately from the **Auto-approve everywhere** switch.
+**Details** shows the name, scope and exact arguments for each rule beside the separate all-workspaces switch. Select a rule to inspect it. Use its **Audit** button to view calls covered by that rule, then **Back to tools** to return to the same search.
 A category's ⋯ menu offers **Auto-approve eligible _category_ writes** (a global category rule).
 
 - **Off by default.** No rule ⇒ the call is gated exactly as before.
 - **Nothing is silent.** An auto-approved call still runs every other gate (per-token
-  scope, enable, workspace pin, RBAC) and is written to **Activity → Audit** with the
+  scope, enable, workspace pin, RBAC) and is written to **Audit** with the
   decision **Auto approved** and a reason naming the rule — e.g. `auto-approved by
   policy 'Agents open PRs' (global, tool otto.create_pr) [rule 01J…]`. The governed
   reply carries `auto_approved_by: {id, name, scope, …}`. Every rule create / change
@@ -336,8 +336,14 @@ A category's ⋯ menu offers **Auto-approve eligible _category_ writes** (a glob
   (audited `allowed`). Sensitive actions and explicit agent rules can still require approval.
 - **Slack identity matters.** Agent posts and reactions as the bot can match a rule.
   Agent calls acting as you (`as=user`, `as=me` or `slack_mark_unread`) always ask.
-  If a bot call still asks, check the rule's scope and argument filters. **Activity → Audit**
-  names the rule for auto-approved calls. A provider can also request its own permission.
+  If a bot call still asks, open the Slack tool's **Details → Check Slack approval rules**.
+  Choose the sender, channel and optional session, then **Check policy**. This can read
+  Slack's directory but sends no message and creates no approval or rule.
+  Exact rules distinguish an omitted sender from `as=bot`, and `daily` from `#daily`.
+  To allow both spellings, confirm **Allow this bot channel…** after checking the
+  resolved channel ID and Otto workspace. The rule covers eligible bot calls to
+  that channel from any session in scope. Existing filters stay unchanged.
+  A provider can also request its own permission.
 
 Upgrading: migration 0146 turned each tool of the old per-tool **Ask before each
 call** switch (`mcp_approval_exempt_tools`) into a global per-tool rule (keeping an

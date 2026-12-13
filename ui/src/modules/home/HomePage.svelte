@@ -10,7 +10,7 @@
   // views, shared with the floating bar through lib/stores/spaces.svelte.ts;
   // they slide (tabs, ←/→, swipe, ⌘K) and can cycle every 30 s. Any widget
   // zooms to fill the page. Layout is per device (see home.svelte.ts).
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { onTabKey } from '../../lib/tabKeys';
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -53,6 +53,9 @@
   let picking = $state(false);
   let hovering = $state(false);
   let focusInside = $state(false);
+  // A completed job can remove a row while someone is using a pinned widget.
+  // Hold the space until they leave the widgets. A new approval can still grow Today.
+  let todayHeight = $state(0);
   $effect(() => {
     const on = home.rotating && !picking && !hovering && !focusInside;
     void home.rotationEpoch;
@@ -182,6 +185,15 @@
     });
   });
 
+  async function showPinned(id: string): Promise<void> {
+    picking = false;
+    if (home.zoomedId && home.zoomedId !== id) home.zoomedId = null;
+    await tick();
+    const box = document.querySelector<HTMLElement>(`[data-box-id="${CSS.escape(id)}"]`);
+    box?.scrollIntoView({ block: 'nearest' });
+    box?.querySelector<HTMLButtonElement>('.hb-head button')?.focus({ preventScroll: true });
+  }
+
   function addBox(kind: HomeBoxKind): void {
     const v = home.active;
     if (!v) return;
@@ -253,7 +265,13 @@
          too: the zoomed box fills the desk and everything else is hidden,
          inert and paused — no second copy, no re-fetch. -->
     <div class="desk" class:phone={viewport.isPhone} class:zooming={!!zoomId}>
-      <div class="today" hidden={!!zoomId} inert={!!zoomId}><HomeToday paused={!!zoomId} /></div>
+      <div
+        class="today"
+        hidden={!!zoomId}
+        inert={!!zoomId}
+        bind:offsetHeight={todayHeight}
+        style:min-block-size={focusInside || hovering || picking ? todayHeight + 'px' : null}
+      ><HomeToday paused={!!zoomId} /></div>
       <div class="pinned-head read-col" hidden={!!zoomId} inert={!!zoomId}>
         <h2 class="pinned-title">Pinned</h2>
         <div class="spaces-bar">
@@ -382,13 +400,21 @@
   <Modal title="Add widget" width={520} onclose={() => (picking = false)}>
     <div class="kinds">
       {#each kinds as k (k.kind)}
-        <button class="kind" onclick={() => addBox(k.kind)}>
-          <span class="ki"><Icon name={k.icon} size={16} /></span>
-          <span class="kt">
-            <b>{k.label}</b>
-            <small>{k.blurb}</small>
-          </span>
-        </button>
+        {@const copies = home.active?.boxes.filter(b => b.kind === k.kind) ?? []}
+        <div class="widget-choice">
+          <button class="kind" disabled={full} onclick={() => addBox(k.kind)}>
+            <span class="ki"><Icon name={k.icon} size={16} /></span>
+            <span class="kt">
+              <b>{copies.length ? `Add another ${k.label}` : k.label}</b>
+              <small>{k.blurb}</small>
+            </span>
+          </button>
+          {#if copies.length}
+            <button class="btn small ghost" aria-label="Show pinned {k.label}" onclick={() => showPinned(copies[0].id)}>
+              Show pinned {k.label}{copies.length > 1 ? ` (1 of ${copies.length})` : ''}
+            </button>
+          {/if}
+        </div>
       {:else}
         <p class="dim">No widgets are available to your role.</p>
       {/each}
@@ -611,11 +637,14 @@
   }
   .kinds {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
     gap: 8px;
   }
+  .widget-choice { display: flex; flex-direction: column; gap: 4px; min-inline-size: 0; }
   .kind {
     display: flex;
+    flex: 1;
+    inline-size: 100%;
     align-items: flex-start;
     gap: 10px;
     padding: 10px;

@@ -17,6 +17,8 @@ export async function startChatPane(o: {
   home?: string | null;
   title: string;
   model: string;
+  effort?: string;
+  accountId?: string;
   prompt: string;
   meta?: MetaResp | null;
 }): Promise<boolean> {
@@ -33,6 +35,8 @@ export async function startChatPane(o: {
       title: o.title || `${harnessLabel(o.provider)} thread`,
       titleAuto: !o.title,
       model: o.model || null,
+      effort: o.effort,
+      accountId: o.accountId,
       prompt: o.prompt,
     });
     ws.openSession(created.id, 'thread');

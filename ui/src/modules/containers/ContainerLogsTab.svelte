@@ -2,7 +2,7 @@
   // Container Logs tab: tail selector, client-side timestamps toggle, stream
   // filter, pre-indexed in-buffer search, live Follow polling, soft-wrap
   // toggle, Jump to bottom, clipboard copy, and refresh.
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { announce } from '../../lib/announce.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -30,22 +30,28 @@
     gap?: boolean;
   }
 
+  import { diagnosticsFor } from './diagnostics';
+
   interface Props {
+    contextKey: string;
     containerId: string;
     containerName: string;
     running?: boolean;
   }
-  let { containerId, containerName, running = false }: Props = $props();
+  let { contextKey, containerId, containerName, running = false }: Props = $props();
 
   const TAILS = [100, 200, 500, 1000, 5000] as const;
 
-  let tail = $state<number>(200);
-  let timestamps = $state(true);
-  let softWrap = $state(false);
+  const session = untrack(() => diagnosticsFor(contextKey, containerId));
+  const saved = session.logs;
+  let anchor = saved?.anchor;
+  let tail = $state<number>(saved?.tail ?? 200);
+  let timestamps = $state(saved?.timestamps ?? true);
+  let softWrap = $state(saved?.softWrap ?? false);
   let follow = $state(false);
-  let streamFilter = $state<LogStreamFilter>('all');
-  let findQuery = $state('');
-  let debouncedFind = $state('');
+  let streamFilter = $state<LogStreamFilter>(saved?.streamFilter ?? 'all');
+  let findQuery = $state(saved?.findQuery ?? '');
+  let debouncedFind = $state(saved?.findQuery ?? '');
   let lines = $state.raw<IndexedLogLine[]>([]);
   let truncated = $state(false);
   let byteTrimmed = $state(false);
@@ -56,13 +62,15 @@
   let error = $state<string | null>(null);
   let staleError = $state<string | null>(null);
   let pinnedToBottom = $state(true);
-  let scrollIndex = $state(-1);
-  let scrollVersion = $state(0);
   let scrollerWrap: HTMLDivElement | undefined = $state();
   let loadSeq = 0;
   let nextLineId = 1;
   let activeAbort: AbortController | null = null;
   let followPoller: Poller | null = null;
+
+  onDestroy(() => {
+    session.logs = { tail, timestamps, softWrap, streamFilter, findQuery, anchor };
+  });
 
   // Debounce in-buffer log search so typing over 5,000 lines doesn't re-filter every keystroke.
   $effect(() => {
@@ -113,10 +121,9 @@
 
   function jumpToBottom(): void {
     pinnedToBottom = true;
-    if (visibleLines.length > 0) {
-      scrollIndex = visibleLines.length - 1;
-      scrollVersion += 1;
-    }
+    // This is a one-shot jump. A persistent VirtualList scrollIndex would
+    // re-pin readers when a debounced filter or viewport measurement lands.
+    anchor = undefined;
     const vp = scrollerWrap?.querySelector<HTMLElement>('.ct-logs-vlist');
     if (vp) vp.scrollTop = vp.scrollHeight;
   }
@@ -187,7 +194,15 @@
       }
       error = null;
       staleError = null;
-      if (shouldPin && appended) {
+      if (anchor && appended && !isBg && !pinnedToBottom) {
+        const savedAnchor = anchor;
+        await tick();
+        const vp = scrollerWrap?.querySelector<HTMLElement>('.ct-logs-vlist');
+        if (vp && seq === loadSeq && !signal?.aborted) {
+          const i = savedAnchor.timestamp ? visibleLines.findIndex((l) => l.timestamp === savedAnchor.timestamp) : -1;
+          vp.scrollTop = i < 0 ? savedAnchor.top : i * 19 + savedAnchor.top % 19;
+        }
+      } else if (shouldPin && appended) {
         await tick();
         if (seq === loadSeq && containerId === targetId && pinnedToBottom) {
           jumpToBottom();
@@ -224,8 +239,7 @@
       gapCount = 0;
       error = null;
       staleError = null;
-      pinnedToBottom = true;
-      scrollIndex = -1;
+      pinnedToBottom = !anchor;
     });
   });
 
@@ -271,6 +285,10 @@
     const onScroll = (): void => {
       const distance = vp.scrollHeight - (vp.scrollTop + vp.clientHeight);
       pinnedToBottom = distance <= 36;
+      anchor = pinnedToBottom ? undefined : {
+        top: vp.scrollTop,
+        timestamp: visibleLines[Math.floor(vp.scrollTop / 19)]?.timestamp ?? undefined,
+      };
     };
     vp.addEventListener('scroll', onScroll, { passive: true });
     return () => vp.removeEventListener('scroll', onScroll);
@@ -452,8 +470,6 @@
             items={visibleLines}
             estimateHeight={19}
             overscan={14}
-            {scrollIndex}
-            {scrollVersion}
             class="ct-logs-vlist"
             key={(line) => line.id}
             findText={(line) => (timestamps && line.timestamp ? `${line.timestamp} ${line.text}` : line.text)}

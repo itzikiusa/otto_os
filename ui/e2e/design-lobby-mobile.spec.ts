@@ -63,10 +63,36 @@ test('the lobby fits a phone: prompt, filters, grid and rail', async ({ page }) 
   await expect(menu.getByRole('menuitem', { name: /Draft only/ })).toBeVisible();
   await expectFullyInViewport(page, menu, 'prompt options');
   await page.keyboard.press('Escape');
-  await page.getByTestId('design-more').click();
+  await page.locator('.dh-header').getByRole('button', { name: 'More actions' }).click();
   await expect(menu.getByRole('menuitem', { name: 'Brand Kit' })).toBeVisible();
   await expectFullyInViewport(page, menu, 'header more');
   await page.keyboard.press('Escape');
+});
+
+test('one header menu and readable studio names and examples at 320px', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.goto('/#/design');
+  const menu = page.locator('.ctx-menu');
+  const header = page.locator('.dh-header');
+  await header.getByRole('button', { name: 'More actions' }).click();
+  await expect(menu.getByRole('menuitem', { name: 'Import' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Brand Kit' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  const picker = page.getByTestId('design-prompt-studio');
+  await picker.click();
+  await expect(menu.getByRole('menuitemcheckbox', { checked: true })).toContainText('App');
+  for (const name of ['Whiteboard', 'Graphics', 'Frames']) {
+    await expectFullyInViewport(page, menu, 'studio picker');
+    const clipped = await menu.locator('.ctx-label, .ctx-hint').evaluateAll((rows) => rows.filter((row) => {
+      const range = document.createRange();
+      range.selectNodeContents(row);
+      return range.getBoundingClientRect().width > row.getBoundingClientRect().width + 0.1;
+    }).map((row) => row.textContent));
+    expect(clipped).toEqual([]);
+    await menu.getByRole('menuitemcheckbox', { name: new RegExp(name) }).click();
+    await picker.click();
+    await expect(menu.getByRole('menuitemcheckbox', { checked: true })).toContainText(name);
+  }
 });
 
 test('Archived → Unarchive by touch on a phone', async ({ page }) => {

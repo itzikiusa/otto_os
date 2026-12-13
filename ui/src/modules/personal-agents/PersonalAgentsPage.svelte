@@ -266,7 +266,7 @@
     title={headerAgent?.name ?? (rooms ? 'Agent Channels' : 'Personal Agents')}
     subtitle={headerAgent && presence ? (headerAgent.enabled ? `${isMain(headerAgent.id) ? 'Main agent · ' : ''}${STATUS[presence]}` : 'Paused') : undefined}
     titleContent={headerAgent ? agentTitle : undefined}
-    more={headerAgent || (ws.currentId && !pinned.includes('new')) ? agentMenu : undefined}
+    more={headerAgent || (!rooms && ws.currentId && !pinned.includes('new')) ? agentMenu : undefined}
   >
     {#snippet tabs()}
       <Tabs label="Personal agents view" tabs={AUTOMATE_TASKS_TABS} value={rooms ? 'rooms' : 'agents'} onchange={(id) => void selectTab(id)} />
@@ -291,7 +291,7 @@
       {:else}
         <AutomateGuideButton current="personal-agents" />
       {/if}
-      {#if ws.currentId && (rooms || agents.length > 0) && pinned.includes('new')}
+      {#if ws.currentId && !rooms && agents.length > 0 && pinned.includes('new')}
         <button type="button" class="btn small" data-icon="plus" onclick={() => (creating = true)}><Icon name="plus" size={12} /> New agent</button>
       {/if}
     {/snippet}
@@ -303,7 +303,7 @@
         actionLabel="Add workspace" actionIcon="plus" onaction={() => (ui.newWorkspaceOpen = true)} />
     {:else if rooms}
       {#if RoomsLazy.component}
-        <RoomsLazy.component />
+        {#key ws.currentId}<RoomsLazy.component />{/key}
       {:else}
         <LoadState what="agent channels" variant="page" error={RoomsLazy.error} loading={!RoomsLazy.error} empty onretry={() => RoomsLazy.retry()} />
       {/if}
@@ -414,6 +414,9 @@
 
 <style>
   .pa-page { display: flex; flex-direction: column; block-size: 100%; min-block-size: 0; font-variant-numeric: tabular-nums; }
+  @media (max-width: 640px) {
+    .pa-page :global(.page-header-bar .otab) { min-block-size: 44px; }
+  }
   .pa-page :global(.page-header-bar) { --ph-h: 46px; background: var(--surface); }
   .pa-page :global(.otab.on) { background: var(--accent-soft); color: var(--accent-text); border-block-end-color: transparent; border-radius: var(--radius-s); }
   .pa-page :global(.ph-title), .agent-switcher { font-size: var(--fs-xl); font-weight: 600; }

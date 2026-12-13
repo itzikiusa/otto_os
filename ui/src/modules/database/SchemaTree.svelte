@@ -164,14 +164,8 @@
   function onClick(node: SchemaNode): void {
     if (OBJECT_KINDS.has(node.kind)) {
       if (database.capabilities?.sql === true && (node.kind === 'table' || node.kind === 'view')) void database.objects.previewRows(node); else if (node.kind === 'collection') void database.findRows(node); else openStructure(node); // one click shows rows; structure: right-click / the header ⋯
-    } else if (node.kind === 'database') {
-      // Clicking a database makes it the active one (queries scope to it, like
-      // Workbench's bold default schema) and expands it.
-      database.setActiveDb(node.label);
-      if (node.has_children) void expandNode(node);
     } else if (node.kind === 'keyspace') {
-      // A Redis keyspace (db0/db1/…) IS the active DB — commands run against it.
-      // Clicking selects it (so it's clear which DB you're on) and expands.
+      // Redis keyspace navigation also scopes commands. SQL expansion does not.
       database.setActiveDb(node.id);
       if (node.has_children) void expandNode(node);
     } else if (node.has_children) {
@@ -485,7 +479,7 @@
       if (database.activeDb === node.label) {
         items.push({ label: 'Clear active database', icon: 'db', action: () => database.setActiveDb(null) });
       } else {
-        items.push({ label: 'Set as active database', icon: 'db', action: () => database.setActiveDb(node.label) });
+        items.push({ label: 'Use for queries', icon: 'db', action: () => database.setActiveDb(node.label) });
       }
       items.push({ separator: true });
     }
@@ -497,7 +491,7 @@
     if (newIn) items.push({ separator: true });
 
     // Redis keyspace (db0/db1/…): the active DB commands run against.
-    if (node.kind === 'keyspace' && database.activeDb !== node.id) items.push({ label: 'Set as active database', icon: 'db', action: () => database.setActiveDb(node.id) });
+    if (node.kind === 'keyspace' && database.activeDb !== node.id) items.push({ label: 'Use for queries', icon: 'db', action: () => database.setActiveDb(node.id) });
     if (node.kind === 'keyspace') items.push({ label: 'New key…', icon: 'plus', action: () => newKeyMenu(e, node) }, { separator: true });
 
     // Redis key: read its value with the TYPE-correct command (GET only works on
@@ -871,6 +865,10 @@
         <span class="nl-detail ellipsis">{detail}</span>
       {/if}
     </button>
+    {#if node.kind === 'database'}
+      <button class="scope-btn" tabindex="-1" aria-label="Use {node.label} for queries" aria-pressed={database.activeDb === node.label}
+        onclick={() => database.setActiveDb(node.label)}>{database.activeDb === node.label ? 'In use' : 'Use for queries'}</button>
+    {/if}
   </div>
 {/snippet}
 
@@ -879,6 +877,8 @@
 {/if}
 
 <style>
+  .scope-btn { flex: none; color: var(--accent-text); font-size: var(--fs-xs); padding-inline: var(--sp-2); block-size: 100%; }
+  .scope-btn:hover { background: var(--hover); }
   .schema-tree {
     display: flex;
     flex-direction: column;

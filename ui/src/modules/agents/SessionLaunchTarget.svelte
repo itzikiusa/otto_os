@@ -1,8 +1,9 @@
 <script lang="ts">
   import Icon from '../../lib/components/Icon.svelte';
 
-  const { workspace, folder, disabled, onclick }: {
+  const { workspace, destination, folder, disabled, onclick }: {
     workspace: string;
+    destination: string;
     folder: string;
     disabled: boolean;
     onclick: () => void;
@@ -13,12 +14,12 @@
   type="button"
   class="launch-target"
   data-testid="ns-target"
-  title={`${workspace} · ${folder}`}
-  aria-label={`Working folder for ${workspace}, ${folder}`}
+  title={`${destination} · ${workspace} · ${folder}`}
+  aria-label={`Working folder for ${workspace}, ${folder}, ${destination}`}
   {disabled}
   {onclick}
 >
-  <span class="target-name"><Icon name="folder" size={12} /> {workspace}</span>
+  <span class="target-name"><Icon name="folder" size={12} /> {workspace} · {destination}</span>
   <span class="target-folder" dir="rtl"><bdi dir="ltr">{folder}</bdi></span>
 </button>
 
@@ -45,6 +46,9 @@
   /* Keep the folder name on screen, truncating ancestors first. */
   .target-folder { font-size: var(--fs-xs); color: var(--text-dim); text-align: match-parent; }
   :global(html[data-kb-short]) .launch-target { display: none; }
+  @media (max-width: 640px) {
+    .launch-target { flex-basis: 100%; }
+  }
   @media (pointer: coarse), (max-width: 640px) {
     .launch-target { min-block-size: 44px; }
   }

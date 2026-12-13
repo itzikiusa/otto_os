@@ -82,7 +82,7 @@
   import RuntimeQueueBar from './RuntimeQueueBar.svelte';
   import { linkedChildren } from './council';
   import { secretRequests } from '../../../lib/stores/secretRequests.svelte';
-  import { runtimeThreads } from './runtimeThreads.svelte';
+  import { confirmsEffort, runtimeThreads } from './runtimeThreads.svelte';
   import RuntimeTimelineRows from './RuntimeTimelineRows.svelte';
   import RuntimeTurnStatus from './RuntimeTurnStatus.svelte';
   import RuntimeUiControl from './RuntimeUiControl.svelte';
@@ -121,6 +121,7 @@
     formatAssistantText?: (item: Extract<TurnItem, { type: 'assistant_message' }>) => string;
     assistantFooter?: Snippet<[Extract<TurnItem, { type: 'assistant_message' }>]>;
     composerTopSlot?: Snippet<[{ focusComposer: () => void }]>;
+    contextItems?: (focus: () => void) => import('../../../lib/contextmenu.svelte').MenuItem[];
     composerFootLeadSlot?: Snippet<[{ focusComposer: () => void }]>;
     testIds?: RuntimeComposerTestIds;
   }
@@ -129,7 +130,7 @@
     sessionId, focused, onswitch, onopenchild, agentChat, hostCommands, compact = false, readOnly = false, accessModeOverride = null,
     onaccessmodechange, fallbackCwd = null, hasExternalContext = false, transformOutgoingText,
     transformRestoredQueuedText, onExternalContextConsumed, onopenpath, formatAssistantText,
-    assistantFooter, composerTopSlot, composerFootLeadSlot, testIds,
+    assistantFooter, composerTopSlot, composerFootLeadSlot, contextItems, testIds,
   }: Props = $props();
 
   const ownerId = untrack(() => sessionId);
@@ -171,16 +172,17 @@
     paneEl?.closest<HTMLElement>('[data-pane-key]')?.dataset.paneKey ??
       (onswitch ? 'embed' : compact ? 'child' : 'threads'),
   ]));
+  const positionScope = $derived(threadsChrome.reading && focused && paneEl?.closest('.tc-canvas') ? readingScope + ':reading' : readingScope);
   let pendingMinimapTargetId: string | null = null;
   const reading = timelineWindow({
     get sessionId() { return sessionId; },
-    get scope() { return readingScope; },
+    get scope() { return positionScope; },
     get rows() { return rows; },
     get scroller() { return scroller; },
     get follow() { return followRef; },
     trim() {
       const task = threadsChrome.subagentTask;
-      runtimeViews.trimHistoryToLiveTail(sessionId, task?.sessionId === sessionId ? task.itemId : undefined);
+      runtimeViews.trimHistoryToLiveTail(sessionId, task?.sessionId === sessionId ? task.itemId : undefined, positionScope);
     },
   });
   const visibleRows = $derived(reading.visible);
@@ -257,6 +259,9 @@
   const pickAccess = (m: RuntimeAccessMode): void => { draft.pickedMode = m; onaccessmodechange?.(m); };
   // What the agent takes, as the daemon reports it (live first).
   const caps = $derived(capsOf(p?.session?.capabilities ?? session?.capabilities, runtimeBaselineCaps(provider, auth.meta)));
+  $effect(() => {
+    if (p?.session?.capabilities && confirmsEffort(session?.provider) && !draft.provider && draft.effort && !caps.efforts?.includes(draft.effort)) draft.effort = null;
+  });
   const canSteer = $derived(canSteerTurn(!!caps.steer, session?.provider, ownTurn));
   const canImages = $derived(attachmentSupport(caps).images);
   const planOn = $derived(!!caps.plan && !!runtimeThreads.planIds[ownerId]); // every prompt, until turned off
@@ -292,9 +297,7 @@
         ? resolvePromptModelOverride(sent.model, sessionModel)
         : sent.model || undefined;
     try {
-      const resp = await runtimeThreads.prompt(
-        ownerId,
-        {
+      const resp = await runtimeThreads.prompt(ownerId, {
           text: finalPrompt,
           ...(modelOverride !== undefined ? { model: modelOverride } : {}),
           ...(sent.effort != null ? { effort: sent.effort } : {}),
@@ -304,14 +307,13 @@
           ...(sent.fresh_context ? { fresh_context: true, ...(typeof freshStopBg !== 'undefined' && freshStopBg === 'next' ? { stop_background: true } : {}) } : {}),
           ...(typeof switchPromptFields === 'function' ? switchPromptFields(sent, typeof provider === 'string' ? provider : '') : {}),
           ...(delivery ? { delivery } : {}),
-        },
-        sent.images,
-      );
+      }, sent.images);
       draft.awaitSeq = resp.queued_id ? null : resp.sequence;
       if (delivery === 'steer' && resp.queued_id) toasts.info('Queued instead', 'The agent couldn’t take it mid-turn; it goes when this turn ends.');
       if (resp.queued_id && typeof optimisticMessage !== 'undefined') optimisticMessage = null;
       if (!runtimeDrafts.owns(ownerId, draft)) return;
       acknowledgeComposer(draft, sent);
+      if (sent.effort != null && draft.effort === sent.effort && !draft.provider && !resp.queued_id && confirmsEffort(session?.provider)) draft.effort = null;
       if (usedExternal && typeof onExternalContextConsumed === 'function') onExternalContextConsumed();
       draft.flushSave();
       draft.startError = null;
@@ -534,7 +536,7 @@
     const el = composerEl;
     if (focused && el) untrack(() => {
       // A phone returning to a saved paragraph should not raise the keyboard.
-      if (isTouchFirst() && runtimeViews.getSavedScrollState(sessionId, readingScope)?.anchor) return;
+      if (isTouchFirst() && runtimeViews.getSavedScrollState(sessionId, positionScope)?.anchor) return;
       el.focus({ preventScroll: true });
     });
   });
@@ -564,7 +566,7 @@
               windowStart={reading.start} mountedRows={visibleRows.length} {scroller} {streamEl}
               onreleasebottom={() => followRef?.releaseBottom()}
               onprepended={reading.prepended}
-              onshowearlier={reading.showEarlierWindow} onjumptostart={reading.jumpToStartWindow} bind:rowCap={reading.cap}
+              onshowearlier={reading.showEarlierWindow} onjumptostart={reading.jumpToStartWindow}
             />
             {#key readingScope}
               <RuntimeTimelineRows
@@ -608,10 +610,10 @@
       </div>
     </div>
   </div>
-  <RuntimeFollow bind:this={followRef} {sessionId} {readingScope} onlatest={reading.returnToLiveTail} scroller={showInlineFlow ? null : scroller} seq={Math.max(p?.lastSequence ?? 0, liveSeq)} {messageIds} needs={attentionPillText(attention)} firstRow={visibleRows[0] ? timelineRowKey(visibleRows[0]) : null} bind:holdFrom={reading.holdFrom} />
+  <RuntimeFollow bind:this={followRef} {sessionId} readingScope={positionScope} onlatest={reading.returnToLiveTail} hasNewer={reading.newer > 0} scroller={showInlineFlow ? null : scroller} seq={Math.max(p?.lastSequence ?? 0, liveSeq)} {messageIds} needs={attentionPillText(attention)} firstRow={visibleRows[0] ? timelineRowKey(visibleRows[0]) : null} bind:holdFrom={reading.holdFrom} />
   </div>
   {#if MinimapView.component}<MinimapView.component {sessionId} {focused} items={p?.items ?? []} turns={p?.turns ?? []} {messageIds} {scroller} {paneEl} onexpand={expandForMinimap} />{/if}
-  <RuntimeStreamTools root={streamEl} {rows} bind:rowCap={reading.searchCap} bind:text={draft.text} composer={composerEl} />
+  <RuntimeStreamTools root={streamEl} {rows} rowCap={visibleRows.length} reveal={reading.revealSearchHit} bind:text={draft.text} composer={composerEl} />
 
   <div class="rt-dock">
     <RuntimeBannerStack blocks={banners} limit={failure?.cause === 'usage_limit' ? { sessionId, provider, detail: failure.detail, completedAt: turn?.completed_at, draft, onfocus: focusComposer, retryText: outcome?.retryText ?? '', retryAttachments: outcome?.retryAttachments } : null}>
@@ -727,6 +729,7 @@
       <div class="rt-foot">
         {#if composerFootLeadSlot}{@render composerFootLeadSlot({ focusComposer })}{/if}
         <RuntimeComposerPlus
+          extraItems={contextItems ? () => contextItems?.(focusComposer) ?? [] : undefined}
           {canImages} {canFiles} canPlan={!!caps.plan && !!session && !agentChat} {planOn}
           access={agentChat || session?.meta?.read_only ? null : accessMode} agent={harnessLabel(provider)}
           cwd={effectiveCwd ?? 'this folder'} disabled={draft.reopening || closed} attachTestId={testIds?.attach ?? 'runtime-attach'}
@@ -786,7 +789,10 @@
   }
   .rt-foot { display: flex; align-items: center; gap: var(--sp-2); min-inline-size: 0; margin-inline-start: calc(-1 * var(--sp-2)); }
   .rt-grow { flex: 1; min-inline-size: 0; }
-  @container (max-inline-size: 380px) { .rt-foot { flex-wrap: wrap; row-gap: 4px; } }
+  @container (max-inline-size: 380px) {
+    .rt-foot { flex-wrap: wrap; gap: 4px 2px; }
+    .rt-foot > :global(.rt-send:last-child) { margin-inline-start: auto; }
+  }
   @media (max-width: 640px) { .rt-col, .rt-dock { padding-inline: 10px; } }
   @media (max-width: 1024px) and (pointer: coarse) { .rt-composer textarea { font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */ } }
 </style>

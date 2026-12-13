@@ -315,10 +315,16 @@ pub(super) struct AcpDriverState {
     pub(super) effort_options: Vec<String>,
     pub(super) access: RuntimeAccessMode,
     pub(super) mode_req: Option<u64>,
-    pub(super) effort_req: Option<u64>,
-    /// In-flight interjections (`AcpFlavor::interject`).
     #[serde(default)]
-    pub(super) interject_reqs: Vec<u64>,
+    effort_advertised: bool,
+    #[serde(default)]
+    pending_efforts: HashMap<u64, (String, String)>,
+    #[serde(default)]
+    confirmed_effort_id: u64,
+    #[serde(default)]
+    interjections: HashMap<u64, String>,
+    #[serde(default)]
+    interject_disabled: bool,
     /// Older in-flight prompt IDs after a replacement takes over out of order.
     #[serde(default)]
     pub(super) superseded_prompt_ids: Vec<u64>,
@@ -406,6 +412,9 @@ pub(super) struct AcpDriverState {
     /// when the running turn started.
     pub(super) cost_total: Option<f64>,
     pub(super) cost_at_turn: Option<f64>,
+    /// Per-step usage from autonomous work, retained across driver checkpoints.
+    #[serde(default)]
+    pub(super) sideband_usage: TurnTokenUsage,
 }
 
 impl AcpDriverState {
@@ -471,8 +480,11 @@ impl AcpDriver {
                 effort_options: Vec::new(),
                 access: RuntimeAccessMode::default(),
                 mode_req: None,
-                effort_req: None,
-                interject_reqs: Vec::new(),
+                effort_advertised: false,
+                pending_efforts: HashMap::new(),
+                confirmed_effort_id: 0,
+                interjections: HashMap::new(),
+                interject_disabled: false,
                 superseded_prompt_ids: Vec::new(),
                 pending_steer_ids: VecDeque::new(),
                 prompt_fallback: None,
@@ -514,6 +526,7 @@ impl AcpDriver {
                 client_held: HashMap::new(),
                 cost_total: None,
                 cost_at_turn: None,
+                sideband_usage: TurnTokenUsage::default(),
                 lost_resume: false,
             },
         }
@@ -913,9 +926,9 @@ impl AcpDriver {
         }
     }
 
-    fn update_effort_options(&mut self, root: &Value) {
+    fn update_effort_options(&mut self, root: &Value) -> bool {
         let Some(config_id) = self.flavor.effort_config_id else {
-            return;
+            return false;
         };
         let Some(opts) = root
             .get("configOptions")
@@ -927,7 +940,7 @@ impl AcpDriver {
             .and_then(|c| c.get("options"))
             .and_then(Value::as_array)
         else {
-            return;
+            return false;
         };
         let vals: Vec<String> = opts
             .iter()
@@ -935,13 +948,16 @@ impl AcpDriver {
             // opencode's `default` is "no pick", not a tier.
             .filter(|v| v != "default")
             .collect();
-        if !vals.is_empty() {
-            self.state.effort_options = vals;
-        }
+        let changed = vals != self.state.effort_options || !self.state.effort_advertised;
+        self.state.effort_advertised = true;
+        self.state.effort_options = vals;
+        changed
     }
 
     fn efforts_for_model(&self, model: &str) -> Option<Vec<String>> {
-        if self.state.available_models.is_empty() {
+        if self.state.available_models.is_empty()
+            || (self.state.effort_advertised && self.state.effort_options.is_empty())
+        {
             return None;
         }
         const SUFFIXES: [(&str, &str); 7] = [
@@ -1004,7 +1020,7 @@ impl AcpDriver {
         // models takes none (Muse 1.4.25: "this session offers no option").
         if self.state.phase == Phase::Ready
             && options.is_empty()
-            && self.state.available_models.is_empty()
+            && (self.state.available_models.is_empty() || self.state.effort_advertised)
         {
             return Err(DriverError(format!(
                 "{name} does not take a reasoning effort"
@@ -1065,7 +1081,15 @@ impl AcpDriver {
                         M_SET_CONFIG_OPTION,
                         json!({"sessionId": sid, "configId": config_id, "value": val}),
                     );
-                    self.state.effort_req = Some(id);
+                    self.state
+                        .pending_efforts
+                        .insert(id, (turn_id.clone(), val));
+                    // A nonconforming provider may ignore configuration RPCs.
+                    if self.state.pending_efforts.len() > 128 {
+                        if let Some(first) = self.state.pending_efforts.keys().min().copied() {
+                            self.state.pending_efforts.remove(&first);
+                        }
+                    }
                     step.write(line);
                 }
             }
@@ -1312,6 +1336,8 @@ impl AcpDriver {
         let id = format!("auto-{}", self.state.auto_turns);
         self.state.turn_id = Some(id.clone());
         self.state.autonomous = true;
+        self.state.sideband_usage = TurnTokenUsage::default();
+        self.state.cost_at_turn = self.state.cost_total;
         self.state.segments = 0;
         self.state.steer_epoch = 0;
         self.state.closed_named.clear();
@@ -2050,14 +2076,19 @@ impl AcpDriver {
                     max_tokens: (u.size > 0).then_some(u.size),
                     ..ThreadTokenUsage::default()
                 }));
-                if let Some(c) = u
-                    .cost
-                    .as_ref()
-                    .filter(|c| c.currency.eq_ignore_ascii_case("USD"))
-                {
+                if let Some(c) = u.cost.as_ref().filter(|c| {
+                    c.currency.eq_ignore_ascii_case("USD")
+                        && c.amount.is_finite()
+                        && c.amount >= 0.0
+                }) {
                     self.state.cost_total = Some(c.amount);
-                    let at_turn = self.state.cost_at_turn.unwrap_or(c.amount);
-                    if self.state.turn_id.is_some() && c.amount >= at_turn {
+                    // On a resumed thread without a baseline the first amount is
+                    // a running session total, not proof this turn was free.
+                    if let Some(at_turn) = self
+                        .state
+                        .cost_at_turn
+                        .filter(|base| self.state.turn_id.is_some() && c.amount >= *base)
+                    {
                         step.push(DriverEvent::TurnCost(c.amount - at_turn));
                     }
                 }
@@ -2532,7 +2563,9 @@ impl AcpDriver {
         } else if Some(id) == self.state.config_req {
             self.state.config_req = None;
             if let Some(r) = &result {
-                self.update_effort_options(r);
+                if self.update_effort_options(r) {
+                    step.push(DriverEvent::CapabilitiesChanged);
+                }
             }
             if let Some(e) = error {
                 // -32602: the agent refused the value; anything else (an
@@ -2548,35 +2581,42 @@ impl AcpDriver {
                 }
                 step.push(DriverEvent::Error(failure));
             }
-        } else if let Some(pos) = self.state.interject_reqs.iter().position(|r| *r == id) {
-            self.state.interject_reqs.swap_remove(pos);
-            // Only `{status: "queued"}` reaches the running turn.
-            let queued = result
+        } else if let Some(item_id) = self.state.interjections.remove(&id) {
+            let reply = result
                 .as_ref()
                 .and_then(|r| r.get("status"))
-                .and_then(Value::as_str)
-                == Some("queued");
-            if !queued {
-                step.push(DriverEvent::Error(ProviderFailure {
-                    class: "provider_error".into(),
-                    message: format!(
-                        "{} did not take the message mid-turn; send it again once the turn ends.",
-                        self.provider.as_str()
-                    ),
-                    code: error
-                        .as_ref()
-                        .and_then(|e| e.get("code"))
-                        .map(|c| c.to_string()),
-                    retryable: Some(true),
-                }));
+                .and_then(Value::as_str);
+            let status = match reply {
+                Some("queued") => TurnItemStatus::Completed,
+                Some("rejected" | "refused") => TurnItemStatus::Failed,
+                _ if error.is_some() => TurnItemStatus::Failed,
+                // An unknown reply is not evidence of rejection. Never
+                // invite a duplicate send for an uncertain delivery.
+                _ => TurnItemStatus::Interrupted,
+            };
+            step.push(DriverEvent::Interjection { item_id, status });
+            if status == TurnItemStatus::Failed && !self.state.interject_disabled {
+                self.state.interject_disabled = true;
+                step.push(DriverEvent::CapabilitiesChanged);
             }
-        } else if Some(id) == self.state.effort_req {
-            self.state.effort_req = None;
-            if let Some(r) = &result {
-                self.update_effort_options(r);
-            }
+        } else if let Some((turn_id, level)) = self.state.pending_efforts.remove(&id) {
             if let Some(e) = error {
-                step.push(DriverEvent::Error(rpc_failure("provider_error", &e)));
+                let mut failure = rpc_failure("provider_error", &e);
+                failure.message = format!("Could not apply {level} reasoning. {}", failure.message);
+                step.push(DriverEvent::Error(failure));
+            } else if let Some(r) = &result {
+                let latest = id > self.state.confirmed_effort_id;
+                if latest {
+                    self.state.confirmed_effort_id = id;
+                    if self.update_effort_options(r) {
+                        step.push(DriverEvent::CapabilitiesChanged);
+                    }
+                }
+                step.push(DriverEvent::EffortApplied {
+                    turn_id,
+                    level,
+                    latest,
+                });
             }
         } else if Some(id) == self.state.mode_req {
             self.state.mode_req = None;
@@ -2613,6 +2653,42 @@ impl AcpDriver {
         self.state.pending.clear();
         self.state.questions.clear();
         self.state.client_held.clear();
+    }
+
+    /// Both standard prompt responses and raw turn_completed notifications
+    /// describe a turn total. A context-window update is never a bill.
+    fn turn_usage(&self, usage: Option<&Value>) -> Option<TurnTokenUsage> {
+        if self.provider == RuntimeProvider::Grok {
+            return crate::acp_sideband::grok::parse_grok_usage(usage);
+        }
+        let u = usage?;
+        let n = |k: &str| u.get(k).and_then(Value::as_u64);
+        let input = n("inputTokens");
+        let output = n("outputTokens");
+        let read = n("cachedReadTokens");
+        let write = n("cachedWriteTokens");
+        let thoughts = n("thoughtTokens").or_else(|| n("reasoningTokens"));
+        if [input, output, read, write, thoughts]
+            .iter()
+            .all(Option::is_none)
+        {
+            return None;
+        }
+        Some(TurnTokenUsage {
+            unreported: TurnTokenUsage::missing_counts(input, output),
+            input_tokens: crate::acp_sideband::input_with_cache(
+                input.unwrap_or(0),
+                read.unwrap_or(0).saturating_add(write.unwrap_or(0)),
+                output.unwrap_or(0),
+                thoughts.unwrap_or(0),
+                n("totalTokens"),
+            ),
+            output_tokens: output.unwrap_or(0),
+            cached_input_tokens: read,
+            cache_write_tokens: write,
+            reasoning_tokens: thoughts,
+            cost_usd: None,
+        })
     }
 
     fn on_prompt_response(
@@ -2655,30 +2731,8 @@ impl AcpDriver {
                 reason: None,
             },
             (Some(r), None) => {
-                // The draft `usage` of a prompt response (agy, gemini):
-                // input excludes the cache reads.
-                if let Some(u) = r.get("usage").filter(|u| {
-                    [
-                        "inputTokens",
-                        "outputTokens",
-                        "cachedReadTokens",
-                        "thoughtTokens",
-                    ]
-                    .iter()
-                    .any(|k| u.get(*k).and_then(Value::as_u64).is_some())
-                }) {
-                    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    step.push(DriverEvent::Usage(TurnTokenUsage {
-                        unreported: TurnTokenUsage::missing_counts(
-                            u.get("inputTokens").and_then(Value::as_u64),
-                            u.get("outputTokens").and_then(Value::as_u64),
-                        ),
-                        input_tokens: n("inputTokens") + n("cachedReadTokens"),
-                        output_tokens: n("outputTokens"),
-                        cached_input_tokens: u.get("cachedReadTokens").and_then(Value::as_u64),
-                        reasoning_tokens: u.get("thoughtTokens").and_then(Value::as_u64),
-                        cost_usd: None,
-                    }));
+                if let Some(usage) = self.turn_usage(r.get("usage")) {
+                    step.push(DriverEvent::Usage(usage));
                 }
                 let stop = serde_json::from_value::<PromptResponse>(r)
                     .map(|p| p.stop_reason)
@@ -3011,7 +3065,9 @@ impl AcpDriver {
                     .and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
                     .unwrap_or(Value::Null);
                 if let Some(up) = params.get("update") {
-                    self.update_effort_options(up);
+                    if self.update_effort_options(up) {
+                        step.push(DriverEvent::CapabilitiesChanged);
+                    }
                     if up.get("sessionUpdate").and_then(Value::as_str)
                         == Some("config_option_update")
                         && self.state.config_req.is_none()
@@ -3157,6 +3213,10 @@ impl AcpDriver {
 }
 
 impl StructuredDriver for AcpDriver {
+    fn confirms_effort(&self) -> bool {
+        true
+    }
+
     fn provider(&self) -> RuntimeProvider {
         self.provider
     }
@@ -3172,12 +3232,13 @@ impl StructuredDriver for AcpDriver {
                 c.efforts.clear();
             } else if !self.state.effort_options.is_empty() {
                 c.efforts = effort_levels(&self.state.effort_options);
-            } else if self.state.available_models.is_empty() {
+            } else if self.state.available_models.is_empty() || self.state.effort_advertised {
                 c.efforts.clear();
             }
             c.plan = self.state.modes.iter().any(|m| m == "plan");
         }
-        c.steer = self.flavor.interject.is_some() || self.flavor.steer_via_prompt;
+        c.steer = (self.flavor.interject.is_some() && !self.state.interject_disabled)
+            || self.flavor.steer_via_prompt;
         c
     }
 
@@ -3234,7 +3295,11 @@ impl StructuredDriver for AcpDriver {
             step.write(line);
             return Ok(step);
         }
-        let Some(method) = self.flavor.interject else {
+        let Some(method) = self
+            .flavor
+            .interject
+            .filter(|_| !self.state.interject_disabled && self.state.interjections.len() < 128)
+        else {
             return Err(DriverError(
                 "this agent cannot take a message mid-turn".into(),
             ));
@@ -3261,8 +3326,18 @@ impl StructuredDriver for AcpDriver {
                 .collect();
         }
         let (id, line) = self.request(method, params);
-        self.state.interject_reqs.push(id);
-        let mut step = DriverStep::default();
+        let item_id = format!(
+            "{}:steer:{id}",
+            self.state
+                .turn_id
+                .as_deref()
+                .ok_or_else(|| DriverError("no prompt is running".into()))?
+        );
+        self.state.interjections.insert(id, item_id.clone());
+        let mut step = DriverStep {
+            pending_steer_id: Some(item_id),
+            ..DriverStep::default()
+        };
         // What streams after the steer answers it: a new segment, after it.
         self.start_steer_segment(&mut step);
         step.write(line);
@@ -5166,6 +5241,40 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn config_updates_replace_effort_levels_including_default_only() {
+        let mut d = AcpDriver::grok();
+        d.start(&ctx(None));
+        d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","configOptions":[{"id":"reasoning_effort","options":[{"value":"low"},{"value":"medium"}]}]}}"#);
+        assert_eq!(d.capabilities().efforts, ["low", "medium"]);
+        for (id, values, expected) in [
+            (
+                "reasoning_effort",
+                vec!["high", "xhigh"],
+                vec!["high", "xhigh"],
+            ),
+            ("mode", vec!["plan"], vec!["high", "xhigh"]),
+            ("reasoning_effort", vec!["default"], vec![]),
+        ] {
+            let opts = values
+                .into_iter()
+                .map(|value| json!({"value":value}))
+                .collect::<Vec<_>>();
+            let step = d.on_line(&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":id,"options":opts}]}}}).to_string());
+            assert_eq!(
+                step.events.contains(&DriverEvent::CapabilitiesChanged),
+                id == "reasoning_effort"
+            );
+            assert_eq!(d.capabilities().efforts, expected);
+        }
+        let mut req = RuntimePromptReq::of("go");
+        req.effort = Some("high".into());
+        let prompt = d.prompt("t", &req).unwrap();
+        assert_eq!(prompt.writes.len(), 1);
+        assert_eq!(sent(&prompt, 0)["method"], "session/prompt");
+    }
+
     /// T3 Code #37335: Grok steers through `_x.ai/interject` (text and
     /// images); anything but `queued` is reported; other ACP agents refuse.
     #[test]
@@ -5196,16 +5305,22 @@ mod tests {
         assert_eq!(w["params"]["sessionId"], "s1");
         assert_eq!(w["params"]["text"], "Look at this");
         assert_eq!(w["params"]["content"][0]["mimeType"], "image/png");
+        let late = d.steer(&RuntimePromptReq::of("Late")).unwrap();
+        let w2 = sent(&late, 0);
+        assert!(w2["params"].get("content").is_none());
+        let no = d.on_line(
+            &json!({"jsonrpc":"2.0","id":w2["id"],"result":{"status":"rejected"}}).to_string(),
+        );
+        assert!(
+            matches!(&no.events[0], DriverEvent::Interjection { item_id, status: TurnItemStatus::Failed } if Some(item_id) == late.pending_steer_id.as_ref())
+        );
+        assert!(!d.capabilities().steer);
         let ok = d.on_line(
             &json!({"jsonrpc":"2.0","id":w["id"],"result":{"status":"queued"}}).to_string(),
         );
-        assert!(ok.events.is_empty());
-        let w = sent(&d.steer(&RuntimePromptReq::of("Late")).unwrap(), 0);
-        assert!(w["params"].get("content").is_none());
-        let no = d.on_line(
-            &json!({"jsonrpc":"2.0","id":w["id"],"result":{"status":"rejected"}}).to_string(),
+        assert!(
+            matches!(&ok.events[0], DriverEvent::Interjection { item_id, status: TurnItemStatus::Completed } if Some(item_id) == s.pending_steer_id.as_ref())
         );
-        assert!(matches!(&no.events[0], DriverEvent::Error(f) if f.message.contains("mid-turn")));
     }
 
     /// `agy acp` steers a running turn by sending another `session/prompt`
@@ -5410,6 +5525,35 @@ mod tests {
             .events
             .iter()
             .any(|e| matches!(e, DriverEvent::BackgroundTasks(tasks) if tasks.is_empty())));
+    }
+
+    #[test]
+    fn acp_usage_distinguishes_cache_counts_from_context_and_resumed_cost() {
+        let mut d = AcpDriver::gemini("gemini");
+        d.start(&ctx(None));
+        d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
+        d.state.cost_total = None;
+        let first = d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+        let context = d.on_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":500,"size":4000,"cost":{"amount":10.0,"currency":"USD"}}}}"#);
+        assert!(context
+            .events
+            .iter()
+            .any(|e| matches!(e,DriverEvent::ContextUsage(u) if u.used_tokens == 500)));
+        assert!(!context
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Usage(_) | DriverEvent::TurnCost(_))));
+        let result = d.on_line(&json!({
+            "jsonrpc":"2.0","id":sent(&first, 0)["id"],
+            "result":{"stopReason":"end_turn","usage":{"inputTokens":7,"cachedReadTokens":2,"cachedWriteTokens":4,"outputTokens":3,"thoughtTokens":1,"totalTokens":17}}
+        }).to_string());
+        assert!(result
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Usage(u)
+            if u.input_tokens == 13 && u.output_tokens == 3 && u.cached_input_tokens == Some(2)
+               && u.cache_write_tokens == Some(4) && u.reasoning_tokens == Some(1))));
     }
 
     #[test]
@@ -5763,7 +5907,7 @@ mod tests {
                 .any(|e| matches!(e, DriverEvent::Question { .. })));
             assert!(d.steer(&plan).is_err());
             assert!(d.state.pending_steer_ids.is_empty());
-            assert!(d.state.interject_reqs.is_empty());
+            assert!(d.state.interjections.is_empty());
         }
     }
 

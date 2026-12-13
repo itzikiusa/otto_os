@@ -553,7 +553,7 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('channels')} subtitle="Slack, Telegram and webhook bridges" />
   <PageBody width="readable">
-  <WorkspaceScope readonly={access.note} />
+  <WorkspaceScope readonly={access.note} hint="Bridges apply to this workspace. Your personal Slack accounts and default apply across Otto workspaces." />
   <SectionIntro>Configure workspace integrations for Slack, Telegram and webhooks, with credentials stored in the <strong>macOS Keychain</strong>.</SectionIntro>
 
   {#if !wsId}

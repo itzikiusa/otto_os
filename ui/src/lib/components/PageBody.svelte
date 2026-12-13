@@ -11,17 +11,20 @@
   // whose children scroll internally (split views, boards).
   import type { Snippet } from 'svelte';
 
+  import { pullToRefresh, type RefreshList } from '../pullToRefresh';
+
   interface Props {
+    onrefresh?: RefreshList;
     width?: 'full' | 'readable';
     padded?: boolean;
     fill?: boolean;
     class?: string;
     children: Snippet;
   }
-  let { width = 'full', padded = true, fill = false, class: klass = '', children }: Props = $props();
+  let { width = 'full', padded = true, fill = false, class: klass = '', onrefresh, children }: Props = $props();
 </script>
 
-<div class="page-body {klass}" class:padded class:fill>
+<div class="page-body {klass}" class:padded class:fill use:pullToRefresh={onrefresh}>
   <div class="page-body-inner" class:readable={width === 'readable'}>
     {@render children()}
   </div>

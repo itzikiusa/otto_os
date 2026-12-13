@@ -90,7 +90,7 @@ test('the lobby is one prompt, All designs and a rail; its menus stay inside the
   await page.keyboard.press('Escape');
 
   // Brand Kit and Team design rules live in the header ⋯.
-  await page.getByTestId('design-more').click();
+  await page.locator('.dh-header').getByRole('button', { name: 'More actions' }).click();
   await expectFullyInViewport(page, menu, 'More menu');
   await menu.getByRole('menuitem', { name: 'Team design rules' }).click();
   await expect(page).toHaveURL(/#\/design\/learned$/);

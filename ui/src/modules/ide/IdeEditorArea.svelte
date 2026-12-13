@@ -15,6 +15,7 @@
     registerIdeEditorCore(themeMod, histMod, smartMod);
   });
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import IdeAgentDestination from './editor/IdeAgentDestination.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -448,6 +449,9 @@
 </script>
 
 <section class="ide-editor-area" aria-label="Code editor" data-testid="ide-editor-area">
+  {#if ide.agentDestination}
+    <IdeAgentDestination primary={stagedPrimaryTab?.path} onreturn={(line, col) => primaryEditorRef?.goToLine(line, col)} />
+  {/if}
   {#if ide.tabs.length > 0}<IdeTabBar onsave={(p) => void saveWithOptionalFormat(p)} />{/if}
 
   {#if ide.activeTab}

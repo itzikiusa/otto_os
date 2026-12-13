@@ -27,9 +27,11 @@ export interface SessionUsage {
   session_id: string;
   workspace_id: string;
   provider: string;
+  /** The exact configured provider, where different from the canonical provider. */
+  provider_slug?: string | null;
   /** Named login owned by this viewer, only when known. */
   account_label?: string | null;
-  /** Most-common model used by this session (any(model) from ClickHouse). */
+  /** One recorded model from the session, empty if unavailable. */
   model: string;
   events: number;
   input_tokens: number;
@@ -38,7 +40,13 @@ export interface SessionUsage {
   cache_write_tokens: number;
   total_tokens: number;
   cost_usd: number;
+  /** Latest measurement in the window, or last recorded session activity
+   *  for unmetered rows. Daemon-local YYYY-MM-DD HH:mm:ss.SSS. */
   last_active: string;
+  /** A retained history entry has no live session to open. */
+  historical?: boolean;
+  /** Session creation time in the same daemon-local format, when available. */
+  first_active?: string | null;
   /** Otto session title (pane name) — null for external sessions. */
   title: string | null;
   /** "review" | "product" | "channel" | "agent" | … — null for external. */
@@ -94,6 +102,8 @@ export interface UsageSummary {
   sessions: SessionUsage[];
   /** Sessions with usage (tokens or cost) in the window and scope. */
   session_count: number;
+  /** Otto agent activity without a measured turn. Excluded from all token totals. */
+  unmetered_session_count?: number;
   /** Per-feature (by-kind) rollup — review / product / channel / agent / … */
   by_kind: FeatureUsage[];
   /** Per-(provider, model) token rollup over the window, biggest first. */
@@ -165,9 +175,13 @@ export interface UsageReport {
   models: ModelUsage[];
   /** Only with `include=daily_models` (the export); empty otherwise. */
   daily_models: DailyModelUsage[];
-  /** Up to `sessions_limit` (default 100, max 1000) sessions, biggest
-   *  first (enriched like the summary's). */
+  /** Up to `sessions_limit` (default 100, max 1000) measured sessions,
+   *  highest usage first. `sessions_offset` skips that many rows separately
+   *  in this list and in unmetered_sessions. */
   sessions: SessionUsage[];
+  /** Only on request with `include=unmetered_sessions`. */
+  unmetered_session_count?: number;
+  unmetered_sessions?: SessionUsage[];
 }
 
 export interface CcusageDiffRow {
@@ -207,6 +221,8 @@ export interface UsageStatus {
   version: string | null;
   data_dir: string;
   retention_days: number;
+  /** Retain and expose titles in Usage after session deletion. Defaults to true. */
+  retain_session_titles?: boolean;
   metrics_interval_secs: number;
   usage_rows: number;
   metric_rows: number;
@@ -228,6 +244,7 @@ export interface UsageStatus {
 export interface UsageConfigReq {
   enabled?: boolean;
   retention_days?: number;
+  retain_session_titles?: boolean;
   metrics_interval_secs?: number;
   clickhouse_path?: string;
 }

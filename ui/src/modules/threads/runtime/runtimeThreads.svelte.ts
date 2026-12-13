@@ -35,63 +35,24 @@ import type {
 } from '../../../lib/api/types';
 import { isRuntimeProvider, RUNTIME_PROVIDERS, sessionProviderSlug } from '../../../lib/providers';
 import { threads } from '../threadsStore.svelte';
-import { childOf, inWatchedFamily, isEngineThread } from './childThreads';
+import { asThreadSession, keepOutcome, turnOutcomeOf } from './runtimeThreadStatus';
+import { inWatchedFamily, isEngineThread } from './childThreads';
 
 import { rememberQueuedDraft, releaseQueuedDrafts, restoreQueuedDraft, type QueuedDraft } from './queuedDrafts';
 export type { QueuedExecutionSettings } from './queuedDrafts';
-export { isEngineThread, isRuntimeProvider, RUNTIME_PROVIDERS };
+export { isEngineThread, isRuntimeProvider, RUNTIME_PROVIDERS, asThreadSession, keepOutcome, turnOutcomeOf };
 
 const SESSION_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
   starting: 'starting', ready: 'idle', running: 'working', waiting: 'awaiting_permission', stopped: 'dormant', error: 'dormant',
 };
-const ROW_META_KEYS = [
-  'source', 'provider_slug', 'personal_agent', 'personal_agent_name', 'personal_agent_chat', 'flow_root', 'flow_preset',
-  'trigger', 'routine', 'agent_mode', 'run_id', 'read_only', 'delegated_by', 'delegated_by_agent', 'delegated_by_name', 'last_turn_started_at', 'parent_session_id', 'root_session_id',
-] as const;
-const threadSessionRowCache = new WeakMap<RuntimeSession, Session>();
-
-export function asThreadSession(r: RuntimeSession): Session {
-  const cached = threadSessionRowCache.get(r);
-  if (cached) return cached;
-  const kept: Record<string, unknown> = {};
-  for (const k of ROW_META_KEYS) if (r.meta && r.meta[k] !== undefined) kept[k] = r.meta[k];
-  const mapped: Session = {
-    id: r.id, workspace_id: r.workspace_id, kind: 'agent', provider: sessionProviderSlug(r), title: r.title,
-    status: r.status === 'working' || r.status === 'starting' || r.status === 'awaiting_permission' ? 'working' : r.status !== 'closed' && (r.background_tasks?.length ?? 0) > 0 ? 'running' : 'idle',
-    cwd: r.cwd, provider_session_id: r.native_thread_id ?? null, connection_id: null,
-    created_by: r.created_by, created_at: r.created_at, last_active_at: r.last_active_at, archived: r.status === 'closed',
-    meta: {
-      ...kept, surface: 'threads', runtime: 'structured',
-      parent_session_id: childOf(r)?.id ?? r.parent_id ?? kept.parent_session_id,
-      ...(r.meta?.council ? { council_seat: r.meta.council.seat } : {}),
-      ...(r.status === 'awaiting_permission' ? { runtime_waiting: true } : {}),
-      ...(r.last_turn_status ? { last_turn_status: r.last_turn_status } : {}),
-      ...(r.last_error_class ? { last_error_class: r.last_error_class } : {}),
-    },
-  };
-  threadSessionRowCache.set(r, mapped);
-  return mapped;
-}
-
-export function turnOutcomeOf(status: string, failure?: { class?: string; message?: string } | null): Pick<RuntimeSession, 'last_turn_status' | 'last_error_class'> {
-  if (status === 'failed') {
-    const cls = failure?.class ?? '';
-    const msg = failure?.message ?? '';
-    const errorClass = cls === 'usage_limit' || /usage limit|rate.?limit|quota|\b429\b|too many requests/i.test(msg)
-      ? 'usage_limit' : cls === 'auth' || /not (?:logged|signed) in|\/login|unauthori[sz]ed|\b401\b|invalid api key/i.test(msg) ? 'auth' : 'provider';
-    return { last_turn_status: 'failed', last_error_class: errorClass };
-  }
-  if (status === 'interrupted' || status === 'cancelled') return { last_turn_status: 'interrupted', last_error_class: null };
-  return { last_turn_status: 'completed', last_error_class: null };
-}
-
-export function keepOutcome(next: RuntimeSession, prev: RuntimeSession | undefined): RuntimeSession {
-  if ('last_turn_status' in next || !prev?.last_turn_status) return next;
-  return { ...next, last_turn_status: prev.last_turn_status, last_error_class: prev.last_error_class ?? null };
-}
-
 export function isRuntimeThread(s: Session | null | undefined): boolean {
   return s?.meta?.runtime === 'structured';
+}
+
+/** ACP sends a separate configuration RPC. The prompt HTTP acknowledgement
+ * alone cannot establish which reasoning level the provider applied. */
+export function confirmsEffort(provider?: string): boolean {
+  return provider === 'grok' || provider === 'agy' || provider === 'opencode' || provider === 'muse' || provider === 'gemini';
 }
 
 function providerPatch(row: Pick<RuntimeSession, 'provider' | 'meta' | 'model'>, provider: RuntimeProvider, slug: string | undefined, model: string | null): Partial<Pick<RuntimeSession, 'provider' | 'meta' | 'model' | 'effort'>> {
@@ -137,17 +98,17 @@ class RuntimeThreads {
   private loadAllPendingWs = new Set<string>();
   private loadedAllAt = 0;
   private queuedDrafts = new Map<string, QueuedDraft>();
-  private seqListeners = new Set<(id: string, seq: number | null | undefined) => void>();
+  private seqListeners = new Set<(id: string, seq: number | null | undefined, status?: RuntimeSessionStatus) => void>();
   private liveRefs = 0;
   private stopLive: (() => void) | null = null;
 
-  onSequence(fn: (id: string, seq: number | null | undefined) => void): () => void {
+  onSequence(fn: (id: string, seq: number | null | undefined, status?: RuntimeSessionStatus) => void): () => void {
     this.seqListeners.add(fn);
     return () => this.seqListeners.delete(fn);
   }
 
-  private emitSequence(id: string, seq: number | null | undefined): void {
-    for (const fn of this.seqListeners) fn(id, seq);
+  private emitSequence(id: string, seq: number | null | undefined, status?: RuntimeSessionStatus): void {
+    for (const fn of this.seqListeners) fn(id, seq, status);
   }
 
   /** Threads being deleted, deleted, or confirmed 404 in this window: never read again. */
@@ -238,6 +199,7 @@ class RuntimeThreads {
   /** (Re)load a workspace's sessions. `loaded` is set even on failure, so
    *  a failed list never holds Threads' pane bookkeeping back. */
   async load(workspaceId: string): Promise<void> {
+    const before = this.byId;
     try {
       const rows = await api.get<RuntimeSession[]>(`/workspaces/${workspaceId}/runtime-sessions`);
       const prev = this.byId;
@@ -245,7 +207,7 @@ class RuntimeThreads {
       const keptRoots = new Set<string>([...this.embedded.keys(), ...this.watchedGroups.keys()]);
       for (const id of Object.keys(next)) {
         const cur = next[id];
-        if (cur.workspace_id !== workspaceId) continue;
+        if (cur.workspace_id !== workspaceId || cur !== before[id]) continue;
         // Engine threads aren't returned by `/workspaces/{id}/runtime-sessions`:
         // keep ones actively viewed or belonging to a watched step family.
         if (isEngineThread(cur.meta) && inWatchedFamily(cur, prev, keptRoots)) continue;
@@ -253,10 +215,12 @@ class RuntimeThreads {
         if (rows.length === 500 && (threads.paneIds.includes(id) || (router.module === 'threads' && router.parts[1] === id))) continue;
         delete next[id];
       }
-      for (const r of rows) {
-        next[r.id] = keepOutcome(r, this.rawGet(r.id));
+      for (const incoming of rows) {
+        if (this.gone.has(incoming.id)) continue;
+        const r = this.acceptRow(incoming);
+        next[r.id] = r;
         noteRuntimeWaiting(r.id, r.status === 'awaiting_permission', r.title);
-        this.emitSequence(r.id, r.last_sequence);
+        this.emitSequence(r.id, r.last_sequence, r.status);
       }
       this.commitPartitioned(next);
       delete this.loadErrors[workspaceId];
@@ -284,17 +248,25 @@ class RuntimeThreads {
     if (this.loadAllInFlight) return this.loadAllInFlight;
     const run = (async () => {
       try {
+        const before = this.byId;
         const rows = await api.get<RuntimeSession[]>('/runtime-sessions');
         const next = { ...this.byId };
         const seenWs = new Set<string>(this.loadAllPendingWs);
         this.loadAllPendingWs.clear();
-        for (const r of rows) {
-          if (this.gone.has(r.id)) continue;
-          next[r.id] = keepOutcome(r, this.rawGet(r.id));
+        const listed = new Set<string>();
+        for (const incoming of rows) {
+          if (this.gone.has(incoming.id)) continue;
+          const r = this.acceptRow(incoming);
+          next[r.id] = r;
+          listed.add(r.id);
           seenWs.add(r.workspace_id);
-          this.emitSequence(r.id, r.last_sequence);
+          this.emitSequence(r.id, r.last_sequence, r.status);
         }
-        syncRuntimeWaiting(rows.filter((r) => r.status === 'awaiting_permission').map((r) => ({ id: r.id, title: r.title })));
+        // Include a new wait that arrived while this request was in flight,
+        // but drop old waiting flags for sessions omitted by the server.
+        syncRuntimeWaiting(Object.values(next)
+          .filter((r) => r.status === 'awaiting_permission' && (listed.has(r.id) || r !== before[r.id]))
+          .map(({ id, title }) => ({ id, title })));
         this.commitPartitioned(next);
         this.loadedAllAt = Date.now();
         if (seenWs.size > 0) {
@@ -331,9 +303,11 @@ class RuntimeThreads {
     if (this.gone.has(id)) throw Object.assign(new Error('Thread not found'), { status: 404 });
     if (this.unreadable.has(id)) throw Object.assign(new Error('Thread forbidden'), { status: 403 });
     try {
-      const r = keepOutcome(await api.get<RuntimeSession>(`/runtime-sessions/${encodeURIComponent(id)}`), this.rawGet(id));
+      const incoming = await api.get<RuntimeSession>(`/runtime-sessions/${encodeURIComponent(id)}`);
+      if (this.gone.has(id)) throw Object.assign(new Error('Thread not found'), { status: 404 });
+      const r = this.acceptRow(incoming);
       this.setRow(r); this.readAt.set(r.id, Date.now());
-      noteRuntimeWaiting(r.id, r.status === 'awaiting_permission', r.title); this.emitSequence(r.id, r.last_sequence);
+      noteRuntimeWaiting(r.id, r.status === 'awaiting_permission', r.title); this.emitSequence(r.id, r.last_sequence, r.status);
       return r;
     } catch (e) {
       const st = (e as { status?: unknown } | null)?.status;
@@ -454,11 +428,12 @@ class RuntimeThreads {
     this.fetching.add(id);
     void api
       .get<RuntimeSession>(`/runtime-sessions/${id}`)
-      .then((r) => {
+      .then((incoming) => {
         if (this.gone.has(id)) return;
-        this.put(r);
+        const r = this.acceptRow(incoming);
+        this.setRow(r);
         noteRuntimeWaiting(r.id, r.status === 'awaiting_permission', r.title);
-        this.emitSequence(r.id, r.last_sequence);
+        this.emitSequence(r.id, r.last_sequence, r.status);
       })
       .catch((e: unknown) => {
         const status = (e as { status?: unknown } | null)?.status;
@@ -484,12 +459,22 @@ class RuntimeThreads {
    *  is not here yet: a fast turn can end before the HTTP response that
    *  creates the row lands (a council's judge), and that response must not
    *  bring back a stale "working" (`put`). One small entry per thread. */
-  private seen: Record<string, { status: RuntimeSessionStatus; ts: string; outcome?: Pick<RuntimeSession, 'last_turn_status' | 'last_error_class'> }> = {};
+  private seen: Record<string, { status: RuntimeSessionStatus; ts: string; seq: number; outcome?: Pick<RuntimeSession, 'last_turn_status' | 'last_error_class'> }> = {};
 
-  /** Insert a row from an HTTP response, keeping a newer live status. */
-  put(r: RuntimeSession): void {
+  /** Both list endpoints and point reads can finish after a live event.
+   * Prefer sequence over wall time, including on first adoption of a row. */
+  private acceptRow(r: RuntimeSession): RuntimeSession {
+    const prev = this.rawGet(r.id);
+    if (prev && prev.last_sequence > r.last_sequence) return prev;
     const s = this.seen[r.id];
-    this.setRow(s && Date.parse(s.ts) > Date.parse(r.last_active_at) ? { ...r, status: s.status, ...s.outcome } : r);
+    if (s && (s.seq > r.last_sequence || (!Number.isFinite(r.last_sequence) && Date.parse(s.ts) > Date.parse(r.last_active_at)))) {
+      return { ...r, status: s.status, ...s.outcome, last_sequence: s.seq, last_active_at: s.ts };
+    }
+    return keepOutcome(r, prev);
+  }
+
+  put(r: RuntimeSession): void {
+    if (!this.gone.has(r.id)) this.setRow(this.acceptRow(r));
   }
 
   private onEvent(ev: RuntimeEvent): void {
@@ -499,23 +484,26 @@ class RuntimeThreads {
       return;
     }
     if (this.gone.has(ev.session_id)) return;
+    const held = this.rawGet(ev.session_id);
+    if (held && ev.sequence < held.last_sequence) return;
     if (ev.type === 'session.closed') {
-      this.seen[ev.session_id] = { status: 'closed', ts: ev.ts, outcome: this.seen[ev.session_id]?.outcome };
+      this.seen[ev.session_id] = { status: 'closed', ts: ev.ts, seq: ev.sequence, outcome: this.seen[ev.session_id]?.outcome };
       this.markRead(ev.session_id);
       noteRuntimeWaiting(ev.session_id, false);
       const cur = this.rawGet(ev.session_id);
       if (cur && cur.status !== 'closed') {
-        this.setRow({ ...cur, status: 'closed', background_tasks: [], last_active_at: ev.ts });
+        this.setRow({ ...cur, status: 'closed', background_tasks: [], last_active_at: ev.ts, last_sequence: ev.sequence });
       }
       return;
     }
-    if (ev.type === 'provider_session.updated') this.seen[ev.session_id] = { status: SESSION_STATUS[ev.provider_session.status], ts: ev.ts, outcome: this.seen[ev.session_id]?.outcome };
+    if (ev.type === 'provider_session.updated') this.seen[ev.session_id] = { status: SESSION_STATUS[ev.provider_session.status], ts: ev.ts, seq: ev.sequence, outcome: this.seen[ev.session_id]?.outcome };
     else if (ev.type === 'turn.terminal') {
+      noteRuntimeWaiting(ev.session_id, false);
       const outcome = turnOutcomeOf(ev.status, ev.failure);
       const prevSeen = this.seen[ev.session_id];
       const nextStatus: RuntimeSessionStatus =
         prevSeen?.status === 'closed' || prevSeen?.status === 'dormant' ? prevSeen.status : 'idle';
-      this.seen[ev.session_id] = { status: nextStatus, ts: ev.ts, outcome };
+      this.seen[ev.session_id] = { status: nextStatus, ts: ev.ts, seq: ev.sequence, outcome };
     }
     if (!this.rawGet(ev.session_id)) this.adopt(ev.session_id);
     if (ev.type === 'queue.updated') releaseQueuedDrafts(this.queuedDrafts, ev.session_id, ev.queued_prompts ?? []);
@@ -537,8 +525,8 @@ class RuntimeThreads {
         const fresh = status === 'working' || status === 'starting' ? { last_turn_status: null, last_error_class: null } : {};
         // A provider switch moves the row (title glyph, details card) to the new provider.
         const moved = ps.provider ? providerPatch(row, ps.provider, ps.provider_slug, ps.model) : {};
-        this.setRow({ ...row, ...fresh, ...moved, status, background_tasks: ps.background_tasks ?? [], capabilities: ps.capabilities ?? row.capabilities, title: ps.title ?? row.title, last_active_at: ev.ts });
-      } else this.setRow({ ...row, last_active_at: ev.ts });
+        this.setRow({ ...row, ...fresh, ...moved, ...(ps.effort !== undefined ? { effort: ps.effort } : {}), status, background_tasks: ps.background_tasks ?? [], capabilities: ps.capabilities ?? row.capabilities, title: ps.title ?? row.title, last_active_at: ev.ts, last_sequence: ev.sequence });
+      } else this.setRow({ ...row, last_active_at: ev.ts, last_sequence: ev.sequence });
     }
     // How the turn ended stays on the row until the next one starts — live,
     // so an older daemon (no `last_turn_status` on the row) still shows it
@@ -551,7 +539,7 @@ class RuntimeThreads {
         ...cur,
         ...(stoppedWorking ? { status: 'idle' as const } : {}),
         ...turnOutcomeOf(ev.status, ev.failure),
-        last_active_at: ev.ts,
+        last_active_at: ev.ts, last_sequence: ev.sequence,
       });
     }
   }
@@ -580,6 +568,7 @@ class RuntimeThreads {
       accessMode?: RuntimeAccessMode;
       /** An embedded thread's tag and what it is about (`meta.source` /
        *  `meta.origin`, docs/features/threads-structured-runtime.md). */
+      usageSurface?: 'ide';
       source?: EmbeddedThreadSource;
       origin?: EmbeddedOrigin;
     },
@@ -597,6 +586,7 @@ class RuntimeThreads {
     // names it), and an embed its tag.
     const full = {
       ...body,
+      ...(req.usageSurface ? { usage_surface: req.usageSurface } : {}),
       ...(req.effort ? { effort: req.effort } : {}),
       ...(req.source ? { source: req.source, ...(req.origin ? { origin: req.origin } : {}) } : {}),
     };
@@ -712,7 +702,7 @@ class RuntimeThreads {
           changed = true;
         }
       }
-      if (req.effort !== undefined && (!req.effort || row.capabilities?.efforts?.includes(req.effort))) {
+      if (!confirmsEffort(row.provider) && req.effort !== undefined && (!req.effort || row.capabilities?.efforts?.includes(req.effort))) {
         const nextEffort = req.effort || null;
         if (row.effort !== nextEffort) {
           row = { ...row, effort: nextEffort };

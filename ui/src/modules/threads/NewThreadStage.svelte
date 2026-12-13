@@ -13,6 +13,7 @@
   import { transcript } from '../../lib/stores/transcript.svelte';
   import { SCRATCH_WORKSPACE_ID, ws } from '../../lib/stores/workspace.svelte';
   import { toastError } from '../../lib/toastError';
+  import { ACCESS } from './runtime/accessModes';
   import { accessCaution, canonicalPath, defaultStageFolder, folderLabel, stageAccess, threadsInCheckout } from './newThreadDefaults';
   import { buildFolderMenuItems, buildWorkspaceMenuItems } from './newThreadMenus';
   import NewThreadMetaRow from './NewThreadMetaRow.svelte';
@@ -52,7 +53,7 @@
   let folderPicker = $state(false);
   let openInBeside = $state(false);
   let worktree = $state<{ path: string; branch: string | null; repo: Repo } | null>(null);
-  let projectEl = $state<HTMLButtonElement | null>(null);
+
   // "New worktree": only the intent until the first message is sent — then
   // the branch is named from it (worktreeBranch.ts) and the worktree made,
   // with progress here and, on failure, the draft kept and Retry beside the error.
@@ -105,7 +106,7 @@
   const branch = $derived(onWorktree ? worktree!.branch : repo ? (git.statusById[repo.id]?.branch ?? null) : null);
   const isHome = $derived(!cleanCwd || cleanCwd === '~' || canonicalPath(cleanCwd) === canonicalPath(homePath));
   const folderName = $derived(folderLabel(cleanCwd, { homePath, repos: [...wsRepos, ...(repo ? [repo] : [])], workspaces: ws.workspaces }));
-  const projectName = $derived(isHome ? null : folderName);
+
   // What the first turn runs with, shown on the chip and sent with the start.
   const accessMode = $derived(stageAccess(pickedAccess, threadAccessDefault.skipPermissions));
   const caution = $derived(accessCaution(accessMode, { home: isHome, repo: repo ? true : threadRepos.checked(cleanCwd, targetWs) ? false : null }));
@@ -121,32 +122,6 @@
             : null))
       : null,
   );
-  const resolvedTargetLabel = $derived.by(() => {
-    const wsLabel = scratchActive ? 'No workspace' : (ws.current?.name ?? '');
-    if (newWt) {
-      const br = wtPreviewBranch ?? newWt.base ?? 'new branch';
-      return `${newWt.repo.name} · new worktree (${br})`;
-    }
-    const base = onWorktree
-      ? `${folderName}${worktree?.branch ? ` · ${worktree.branch}` : ''} (worktree)`
-      : `${folderName}${branch ? ` · ${branch}` : ''}`;
-    return wsLabel && wsLabel !== folderName ? `${wsLabel} · ${base}` : base;
-  });
-  const resolvedTargetTitle = $derived(cleanCwd || homePath);
-  const recentProjectChips = $derived.by(() => {
-    const seen = new Set<string>([canonicalPath(cleanCwd), canonicalPath(homePath)]);
-    const out: { path: string; label: string }[] = [];
-    for (const raw of recentCwds) {
-      const p = raw.trim().replace(/\/+$/, '');
-      const key = canonicalPath(p);
-      if (!p || seen.has(key)) continue;
-      seen.add(key);
-      out.push({ path: p, label: folderLabel(p, { homePath, repos: wsRepos, workspaces: ws.workspaces }) });
-      if (out.length >= 3) break;
-    }
-    return out;
-  });
-
   onMount(() => threadAccessDefault.ensure());
 
   /** Clear all project-scoped worktree and folder launch state atomically when
@@ -273,6 +248,19 @@
   function pickWorktree(path: string, br: string | null, r: Repo): void {
     worktree = { path, branch: br, repo: r };
     setCwd(path);
+  }
+
+  function showTemplates(anchor: HTMLElement): void {
+    ctxMenu.showAt(anchor, PROMPT_TEMPLATES.map(({ label, text }) => ({
+      label, action: async () => {
+        const key = stageDraftKey;
+        if (await confirmer.ask(text, { title: 'Append to your draft?', confirmLabel: 'Append template', danger: false })
+          && composer && key === stageDraftKey && !launching) {
+          const existing = composer.draftText();
+          composer.setDraft(existing ? existing + '\n\n' + text : text);
+        }
+      },
+    })));
   }
 
   function openProjectMenu(anchor: HTMLElement): void {
@@ -470,30 +458,13 @@
     </button>
   {/if}
   <div class="nt-inner">
-    <h1 class="nt-title">
-      {#if projectName}
-        What should we build in <button
-          bind:this={projectEl}
-          type="button"
-          class="nt-project"
-          aria-haspopup="menu"
-          title="Switch folder or workspace ({cleanCwd})"
-          data-testid="new-thread-project"
-          onclick={() => projectEl && openProjectMenu(projectEl)}><span class="nt-project-name">{projectName}</span><Icon name="chevronDown" size={14} /></button>?
-      {:else}
-        What should we work on?
-      {/if}
-    </h1>
+    <h1 class="nt-title">What should we build?</h1>
 
     <RuntimeStartComposer
       bind:this={composer}
       cwd={cleanCwd}
       pickerStart={homePath}
       draftKey={stageDraftKey}
-      targetLabel={resolvedTargetLabel}
-      targetTitle={resolvedTargetTitle}
-      ontargetclick={openProjectMenu}
-      hideCalmAccess
       rememberScope="threads:{targetWs}"
       error={cwdError}
       {accessMode}
@@ -506,7 +477,7 @@
       {flowSlash}
       flowActive={flowSelected}
     >
-      {#snippet below(m)}
+      {#snippet above(m)}
         <NewThreadMetaRow
           {repo}
           {cleanCwd}
@@ -528,6 +499,13 @@
           onOpenModeMenu={(anchor) => m.openModeMenu(anchor)}
           onTogglePlan={() => m.setMode(m.interactionMode === 'plan' ? 'full' : 'plan')}
         />
+      {/snippet}
+      {#snippet below(m)}
+        {#if m.accessShown}
+          <p class="nt-note" data-testid="new-thread-access-summary">
+            {pickedAccess ? 'This draft' : threadAccessDefault.skipPermissions == null ? 'Safe default' : 'Provider settings'} · {ACCESS[accessMode].description}
+          </p>
+        {/if}
         {#if caution && m.accessShown}
           <p class="nt-note" data-testid="new-thread-access-caution">{caution}</p>
         {/if}
@@ -559,11 +537,13 @@
             <Icon name="sparkle" size={12} />{tpl.label}
           </button>
         {/each}
-        {#each recentProjectChips as proj (proj.path)}
-          <button type="button" class="nt-chip nt-chip-proj" title="Switch folder to {proj.path}" onclick={() => setCwd(proj.path)}>
-            <Icon name="folder" size={12} /><span class="ellipsis">{proj.label}</span>
-          </button>
-        {/each}
+      </div>
+    {:else if !flowSelected}
+      <div class="nt-starters">
+        <button type="button" class="nt-chip" aria-haspopup="menu" data-testid="append-template"
+          onclick={(e) => showTemplates(e.currentTarget)}>
+          <Icon name="sparkle" size={12} /> Add prompt template <Icon name="chevronDown" size={12} />
+        </button>
       </div>
     {/if}
   </div>
@@ -622,9 +602,6 @@
     color: var(--text);
     border-color: var(--border-strong);
   }
-  .nt-chip-proj {
-    border-style: dashed;
-  }
   .nt-inner {
     inline-size: 100%;
     max-inline-size: var(--read-col);
@@ -642,40 +619,6 @@
     line-height: 1.25;
     color: var(--text);
     text-align: center;
-  }
-  .nt-project {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    vertical-align: baseline;
-    max-inline-size: 100%;
-    padding-block: 1px;
-    padding-inline: 8px 6px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    color: var(--text);
-    font: inherit;
-    font-weight: 500;
-    line-height: 1.2;
-    cursor: pointer;
-    transition: background var(--dur-fast) ease-out, border-color var(--dur-fast) ease-out;
-  }
-  .nt-project:hover {
-    background: var(--hover);
-    border-color: var(--border-strong);
-  }
-  .nt-project :global(svg) {
-    color: var(--text-dim);
-  }
-  .nt-project:hover :global(svg) {
-    color: var(--text);
-  }
-  .nt-project-name {
-    min-inline-size: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .nt-note {
     margin: -8px 0 0;
@@ -725,5 +668,15 @@
     .nt-starters {
       justify-content: flex-start;
     }
+  }
+  @media (pointer: coarse), (max-width: 640px) {
+    .nt-chip { min-block-size: 40px; }
+  }
+  @media (max-height: 420px) {
+    .nt-stage { padding-block: 4px; }
+    .nt-inner { gap: 8px; }
+    .nt-title { display: none; }
+    .nt-back { margin-block-end: 0; }
+    .nt-note { margin-block-start: 0; }
   }
 </style>

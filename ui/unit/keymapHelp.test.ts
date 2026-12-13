@@ -1,11 +1,11 @@
-// The `?` shortcut sheet (KEYMAP in lib/keys.ts) and the Help guide's tables
+// The `?` shortcut sheet (KEYMAP in lib/shortcutSheet.ts) and the Help guide's tables
 // (modules/help/sections/keyboard-shortcuts.md) list the same chords: same
 // groups, same rows, same order. A chord added to one and not the other — or a
 // label edited in one place — fails here instead of drifting.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { KEYMAP } from '../src/lib/keys.ts';
+import { KEYMAP } from '../src/lib/shortcutSheet.ts';
 
 const md = readFileSync(new URL('../src/modules/help/sections/keyboard-shortcuts.md', import.meta.url), 'utf8');
 

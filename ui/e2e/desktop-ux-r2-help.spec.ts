@@ -19,7 +19,7 @@ test.beforeEach(async ({ page }) => {
   await page.addInitScript((id) => localStorage.setItem('otto_workspace', id), workspace);
   await page.route('**/walkthroughs/resolve**', (route) => route.fulfill({ json: { url: `${new URL(page.url()).origin}/__r2tour.mp4` } }));
   // Keep screenshots independent of release-host availability.
-  await page.route('**/otto-tour-poster.jpg', (route) => route.abort());
+  await page.route('https://github.com/**', (route) => route.abort());
 });
 async function media(page: Page) {
   test.skip(!videoPath, 'Set OTTO_E2E_TOUR_VIDEO to test actual playback');
@@ -57,6 +57,23 @@ test('chapter activation reveals the player; passive chapter changes preserve re
   await chapter.focus();
   await chapter.press('Enter');
   await expectFullyInViewport(page, video);
+});
+
+test('inline chapter links fit tablet readers and open the offline chapters', async ({ page }) => {
+  await page.route('**/__r2tour.mp4', route => route.abort());
+  await page.setViewportSize({ width: 820, height: 1180 });
+  await page.goto('/#/walkthroughs/git');
+  const watch = page.getByTestId('guide-watch-part');
+  await expect(watch).toBeVisible();
+  expect((await watch.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expectNoHorizontalOverflow(page);
+  await watch.click();
+  await expect(page.getByTestId('tour-film-unavailable')).toBeVisible();
+  const expand = page.getByRole('button', { name: /^\d+ chapters$/ });
+  await expand.click();
+  expect((await expand.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expect(page.locator('.chapter-play').first()).toBeVisible();
+  expect((await page.locator('.chapter-play').first().boundingBox())!.height).toBeGreaterThanOrEqual(44);
 });
 
 const variants = [
@@ -97,6 +114,19 @@ for (const variant of variants) {
     expect(await video.evaluate((el: HTMLVideoElement) => el.paused)).toBe(true);
     const search = page.getByTestId('guide-search');
     await search.fill('keyboard shortcuts');
+    const count = page.getByRole('heading', { name: /\d+ of \d+ guides/ });
+    await expect(count).toBeVisible();
+    if (variant.dir === 'rtl') {
+      expect(await count.evaluate(el => {
+        const text = el.firstChild!;
+        const range = document.createRange();
+        const x = (i: number) => {
+          range.setStart(text, i); range.setEnd(text, i + 1);
+          return range.getBoundingClientRect().x;
+        };
+        return x(0) < x(text.textContent!.indexOf('of'));
+      })).toBe(true);
+    }
     await search.press('ArrowDown');
     await expect(page.locator('[data-guide="keyboard-shortcuts"]')).toBeFocused();
     await page.keyboard.press('Enter');
@@ -114,6 +144,7 @@ test('pending chapter selection survives media recovery and ordinary Retry never
   await page.route('**/__r2tour.mp4', (route) => route.abort());
   await page.goto('/#/walkthroughs');
   await expect(page.getByTestId('tour-film-unavailable')).toBeVisible();
+  await page.getByRole('button', { name: /24 chapters/ }).click();
   await page.unroute('**/__r2tour.mp4');
   await media(page);
   await page.getByRole('button', { name: insights.label, exact: true }).click();
@@ -142,7 +173,9 @@ test('long chapter names remain readable in desktop columns', async ({ page }) =
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.route('**/__r2tour.mp4', (route) => route.abort());
   await page.goto('/#/walkthroughs');
-  const title = page.locator('.chapter-title').filter({ hasText: 'Workflows and Scheduled Tasks' });
-  await expect(title).toBeVisible();
-  expect(await title.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await page.getByRole('button', { name: /24 chapters/ }).click();
+  const titles = page.locator('.chapter-title');
+  await expect(titles).toHaveCount(24);
+  await expect(titles.filter({ hasText: 'Product and Design Hall' })).toBeVisible();
+  expect(await titles.evaluateAll(els => Math.max(...els.map(el => el.scrollWidth - el.clientWidth)))).toBeLessThanOrEqual(1);
 });

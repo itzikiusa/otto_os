@@ -224,6 +224,10 @@ test('overview before any scan is 404', async () => {
 });
 
 test('scan 409s while running, then completes', async () => {
+  // The serial estimate and override checks use tickets completed in June
+  // 2026. Anchor eligibility to the fixture so those tickets cannot age out.
+  const config = await api('PUT', '/config', { estimate_since: '2026-06-01' });
+  assert.equal(config.status, 200);
   mockJira.delayMs = 60; // slow Jira so the double-POST races reliably
   const first = await api('POST', '/scan', { account: 'acc1', project: 'TP' });
   assert.equal(first.status, 200);

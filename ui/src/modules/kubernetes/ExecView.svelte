@@ -22,7 +22,7 @@
     clusterId: string;
     ns: string;
     pod: string;
-    containers: K8sContainer[];
+    containers: Pick<K8sContainer, 'name' | 'init'>[];
     /** Open the shell immediately (the `s` shortcut). */
     autoOpen?: boolean;
     /** Called once `autoOpen` was acted on, so the owner can consume the flag —

@@ -433,7 +433,7 @@ pub enum IdeRunnerKind {
     #[serde(alias = "expo", alias = "rn")]
     ReactNative,
     /// One Kotest spec, container or test through Gradle or Maven
-    /// ([`IdeQuickRunSpec::test_path`] / [`IdeRunConfig::test_path`]).
+    /// ([`IdeQuickRunSpec::test_path`] / [`super::IdeRunConfig::test_path`]).
     Kotest,
     /// Debug-only: attach to the Unity Editor that has the project open
     /// (`target_path: "unity://editor"`). Run refuses it.

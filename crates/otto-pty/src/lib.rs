@@ -570,6 +570,8 @@ pub(crate) struct Mirror {
     echo: Arc<echo::EchoClock>,
     /// Packed `((cols as u32) << 16) | (rows as u32)` for lock-free size reads.
     grid_size: Arc<AtomicU32>,
+    // Separate from output churn so an in-flight replay detects A → B → A resizes.
+    grid_rev: Arc<AtomicU64>,
     /// Monotonic screen revision bumped on output, reset, or resize.
     screen_rev: Arc<AtomicU64>,
     /// Initial/maximum scrollback cap for this mirror.
@@ -620,6 +622,7 @@ impl Mirror {
             last_resize_ms: Arc::new(AtomicU64::new(0)),
             echo: Arc::new(echo::EchoClock::new()),
             grid_size: Arc::new(AtomicU32::new(pack_grid(cols, rows))),
+            grid_rev: Arc::new(AtomicU64::new(1)),
             screen_rev: Arc::new(AtomicU64::new(1)),
             scrollback_cap,
         }
@@ -704,8 +707,10 @@ impl Mirror {
         {
             let mut parser = lock_unpoisoned(&self.parser);
             *parser = fresh;
-            self.grid_size
-                .store(pack_grid(cols, rows), Ordering::Release);
+            let next = pack_grid(cols, rows);
+            if self.grid_size.swap(next, Ordering::AcqRel) != next {
+                self.grid_rev.fetch_add(1, Ordering::Release);
+            }
             self.screen_rev.fetch_add(1, Ordering::Release);
             let _ = self.tx.send(broadcast_payload);
         }
@@ -1117,6 +1122,11 @@ impl PtyHandle {
         unpack_grid(self.mirror.grid_size.load(Ordering::Acquire))
     }
 
+    /// Changes only when replay geometry changes, including failed-resize rollback.
+    pub fn grid_revision(&self) -> u64 {
+        self.mirror.grid_rev.load(Ordering::Acquire)
+    }
+
     /// Resize the terminal (PTY + the screen emulator).
     ///
     /// Same-size calls are dropped lock-free — no emulator rewrap and no
@@ -1141,6 +1151,7 @@ impl PtyHandle {
                 self.mirror
                     .grid_size
                     .store(pack_grid(cols, rows), Ordering::Release);
+                self.mirror.grid_rev.fetch_add(1, Ordering::Release);
                 self.mirror.screen_rev.fetch_add(1, Ordering::Release);
                 Some((old_rows, old_cols))
             };
@@ -1171,6 +1182,7 @@ impl PtyHandle {
                     self.mirror
                         .grid_size
                         .store(pack_grid(old_cols.get(), old_rows.get()), Ordering::Release);
+                    self.mirror.grid_rev.fetch_add(1, Ordering::Release);
                     self.mirror.screen_rev.fetch_add(1, Ordering::Release);
                 }
             }

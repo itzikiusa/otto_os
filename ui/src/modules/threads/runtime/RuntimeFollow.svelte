@@ -8,7 +8,7 @@
   import { captureReadingAnchor, restoreReadingAnchor, revealReadingAnchor, type ReadingAnchor } from '../../../lib/readingAnchor';
   import { untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
-  import { didScrollUpByUser, END_BAND, followAfterScroll, followPillText, unreadSince } from './follow';
+  import { didScrollUpByUser, END_BAND, layoutPosition, followAfterScroll, followPillText, unreadSince } from './follow';
   import { runtimeViews } from './runtimeView.svelte';
 
   interface Props {
@@ -16,6 +16,7 @@
     readingScope: string;
     onlatest: () => void;
     scroller: HTMLDivElement | null;
+    hasNewer?: boolean;
     /** The projection's last applied sequence: any change is new activity. */
     seq: number | undefined;
     /** The timeline's message ids, oldest first. */
@@ -28,7 +29,7 @@
     /** Something waits on the person (attentionDock.ts `attentionPillText`). */
     needs?: string | null;
   }
-  let { sessionId, readingScope, onlatest, scroller, seq, messageIds, firstRow = null, holdFrom = $bindable(null), needs = null }: Props = $props();
+  let { sessionId, readingScope, onlatest, scroller, seq, hasNewer = false, messageIds, firstRow = null, holdFrom = $bindable(null), needs = null }: Props = $props();
 
   /** Pinned to the end. Only the reader's own scroll lets go (follow.ts). */
   let atBottom = $state(true);
@@ -37,7 +38,10 @@
 
   $effect(() => {
     if (atBottom) lastSeenId = messageIds[messageIds.length - 1] ?? null;
-    if (scroller) scroller.dataset.atBottom = atBottom ? '1' : '0';
+    if (scroller) {
+      scroller.dataset.atBottom = atBottom ? '1' : '0';
+      if (atBottom) delete scroller.dataset.paged;
+    }
   });
   // Scrolled up: hold the render window's start where the reader left it.
   $effect(() => {
@@ -60,12 +64,14 @@
   // reading scrollHeight after each event forced a layout every time.
   let pinFrame = 0;
   let lastTop = 0;
+  let consumePendingScroll = (): void => {};
   let anchor: ReadingAnchor | null = null;
   let cancelRestore = (): void => {};
   function pinNextFrame(): void {
     if (pinFrame) return;
     pinFrame = requestAnimationFrame(() => {
       pinFrame = 0;
+      consumePendingScroll();
       if (untrack(() => atBottom)) pin();
     });
   }
@@ -76,7 +82,7 @@
     const sid = sessionId;
     if (!el) return;
     const scope = readingScope;
-    const savedState = sid ? untrack(() => runtimeViews.getSavedScrollState(sid, scope)) : null;
+    const savedState = sid ? untrack(() => layoutPosition(scope, key => runtimeViews.getSavedScrollState(sid, key))) : null;
     anchor = savedState?.anchor ?? null;
     // Restore either bottom-trailing (`atBottom`) or the exact scrolled-up offset.
     // If rows haven't laid out yet at mount time (`scrollHeight <= clientHeight`),
@@ -136,6 +142,7 @@
     };
 
     atBottom = savedState?.atBottom ?? true;
+    if (anchor) el.dataset.paged = '1';
     const releaseRow = anchor ? revealReadingAnchor(el, anchor) : null;
     applyPendingRestore();
     // content-visibility first lays out offscreen rows at an estimated height.
@@ -162,9 +169,11 @@
     // The reader's input; a scroll within this window of it is theirs
     // (iOS momentum keeps scrolling after the finger lifts).
     let gestureAt = -Infinity;
+    let gestureTop: number | null = null;
     let scrollbarPointer: number | null = null;
     const gesture = (event?: Event): void => {
       gestureAt = performance.now();
+      gestureTop = el.scrollTop;
       cancelRestore();
       // A pin queued by the stream can race the first scroll event. Give the
       // browser one frame to report movement. If an inner block consumed the
@@ -185,6 +194,7 @@
       // Ignore synthetic scroll=0 events emitted while detached or hidden (`display: none`).
       if (!el.isConnected || el.clientHeight === 0) return;
       if (restoreFrame) return;
+      gestureTop = null;
       // WebKit can clamp scrollTop and fire scroll before ResizeObserver
       // when a rotation halves the wrapped source's height. Do not replace
       // the saved line with whichever line now occupies its old pixel.
@@ -219,18 +229,24 @@
       lastTop = el.scrollTop;
       lastScrollHeight = el.scrollHeight;
       lastClientHeight = el.clientHeight;
-      atBottom = followAfterScroll(atBottom, gap, byUser, up);
+      atBottom = !hasNewer && followAfterScroll(atBottom, gap, byUser, up);
       anchor = atBottom ? null : captureReadingAnchor(el);
       if (gap < END_BAND) unseen = 0;
       if (el.scrollHeight > el.clientHeight) {
         scheduleSave(el.scrollTop, atBottom);
       }
     };
+    // Compositor input can land after scroll dispatch and before ResizeObserver
+    // or a queued pin. Never undo that first movement using the previous line.
+    consumePendingScroll = () => {
+      if (gestureTop !== null && el.scrollTop !== gestureTop && performance.now() - gestureAt < 600) onScroll();
+    };
     // Observe both `.rt-scroll` (viewport height changes when `.rt-dock` banners
     // mount/unmount) and `.rt-stream` (all streaming rows, images, and folds
     // added after mount) so bottom-following never misses late layout growth.
     const grown = new ResizeObserver(() => {
       if (!el.isConnected || el.clientHeight === 0) return;
+      consumePendingScroll();
       const sh = el.scrollHeight;
       const ch = el.clientHeight;
       const changed = sh !== lastScrollHeight || ch !== lastClientHeight;
@@ -289,6 +305,7 @@
     return () => {
       flushSave();
       cancelRestore();
+      consumePendingScroll = () => {};
       grown.disconnect();
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('wheel', gesture);
@@ -324,21 +341,24 @@
   export function capturePageAnchor(keep: ReadonlySet<string>): () => void {
     const el = scroller;
     if (!el) return () => {};
-    const top = el.getBoundingClientRect().top;
-    let anchor: { id: string; offset: number } | undefined;
-    for (const node of el.querySelectorAll<HTMLElement>('[data-rt-msg]')) {
-      const id = node.dataset.rtMsg;
-      if (!id || !keep.has(id)) continue;
-      const rect = node.getBoundingClientRect();
-      anchor = { id, offset: rect.top - top };
-      if (rect.bottom >= top) break;
+    let current = captureReadingAnchor(el);
+    if (!current || !keep.has(current.id)) {
+      current = null;
+      const top = el.getBoundingClientRect().top;
+      for (const node of el.querySelectorAll<HTMLElement>('[data-rt-msg],[data-rt-work]')) {
+        const attribute = node.hasAttribute('data-rt-msg') ? 'data-rt-msg' : 'data-rt-work';
+        const id = node.getAttribute(attribute);
+        if (!id || !keep.has(id)) continue;
+        const rect = node.getBoundingClientRect();
+        current = { attribute, id, rowTop: rect.top - top };
+        if (rect.bottom >= top) break;
+      }
     }
     return () => {
-      if (!el.isConnected || !anchor) return;
-      const target = el.querySelector<HTMLElement>(`[data-rt-msg="${CSS.escape(anchor.id)}"]`);
-      if (!target) return;
-      const delta = target.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset;
-      if (Math.abs(delta) >= 0.5) el.scrollTop += delta;
+      if (restoreReadingAnchor(el, current)) {
+        anchor = current;
+        lastTop = el.scrollTop;
+      }
     };
   }
 

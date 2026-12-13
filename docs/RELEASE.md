@@ -27,9 +27,10 @@ commit, and nothing reads or writes a cache.
      `X.Y.Z-rc.N` also needs its own `#### X.Y.Z-rc.N` part inside it, newest
      first: its release text and the update dialog show only that part (a
      final `X.Y.Z` shows the whole section). A missing part fails the build.
-   - Then UI → `ottod --release --features embed-ui` → sidecar → `tauri build
-     --bundles app`, as `deploy.sh` does. Kiri is not embedded; a default
-     `deploy.sh` build doesn't embed it either.
+   - Both macOS jobs check the tag and notes before compiling. Each builds the
+     UI, then one compiles `ottod` with `embed-ui` while the other builds the
+     Tauri shell with a placeholder sidecar. Assembly checks every UI path and
+     SHA-256 digest before it replaces that placeholder. Neither includes Kiri.
    - The Tauri CLI comes from `packaging/signer`'s committed lockfile
      (`npm ci --ignore-scripts`), here and in the sign job.
 3. **sign** runs in the GitHub Environment `release`. It waits for your approval
@@ -52,6 +53,10 @@ commit, and nothing reads or writes a cache.
    - `release-artifacts.sh update` signs the archive with the update key,
      bound to `<v>`, and writes `latest.json`. The two private keys are never
      on the runner at the same time.
+   - A disposable client checks those files against the release public key.
+     It rejects a partial copy and a changed signature, downloads a fresh
+     local copy and checks the staged bundle version. The probe only writes
+     under a temporary directory and never launches an app.
 4. **publish** creates a **draft** release with those five files. It is the
    only job with a write token, and it has no secrets and no checkout. A `-rc`
    version becomes a prerelease draft.
@@ -62,6 +67,34 @@ which resolves only to the newest published release that is not a prerelease.
 A copy with **Settings ▸ Updates ▸ Include release candidates** on reads the
 newest published release of any kind instead (GitHub's API list), so a
 published pre-release reaches those copies and no others.
+
+### Watch a release and investigate waits
+
+From the repository root with Python 3.13 and an authenticated GitHub CLI,
+run `python3.13 packaging/release-monitor.py itzikiusa/otto_os RUN_ID --watch`.
+The table refreshes every minute. Omit `--watch` for a single summary.
+It shows queuing time, start time, the current step and the last recorded
+step transition. A quiet log during compilation need not indicate a stall.
+Warnings begin at 10 minutes in the runner queue, 45 minutes in a build step
+and 75 minutes in the combined signing and notarization step.
+
+Add `--retry-runner` to permit **one** job retry if the initial run concluded
+with a confirmed runner allocation failure before any steps ran. The monitor
+checks the tag and commit again first. It refuses to replay started jobs,
+approval waits, signing or publication. GitHub schedules previously skipped
+dependents through the usual checks and approval. The default command only
+reads GitHub.
+
+The daemon job publishes wall time, peak process RSS, final link duration and
+the five most expensive dependencies in the job summary and the
+`otto-daemon-profile` artifact. To compare three downloaded profiles, run
+`python3.13 packaging/release-profile.py compare a.json b.json c.json`.
+The commit and runner image must match and all three attempts must differ.
+
+To repeat the offline update probe, put the downloaded `latest.json` and
+its matching `.app.tar.gz` in one directory. From the matching tagged checkout
+run `python3.13 -I packaging/release-update-probe.py DIST_DIR itzikiusa/otto_os VERSION`
+with the numeric version (omit the leading `v`) and Node on PATH.
 
 ### One-time setup (owner)
 

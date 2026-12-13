@@ -239,3 +239,17 @@ test('oversized (>200 KB) tab bodies never silently restore as runnable empty bo
   assert.equal(store2.draft.body, '');
   assert.match(store2.replayIssue() ?? '', /200 KB/);
 });
+
+test('matching requests identify their safe destination in the preview, including address templates', async () => {
+  const { v, confirmCalls } = setup(false);
+  v.draft = { ...v.draft, name: 'Health check', url: 'https://private:password@staging.invalid:4040/status?token=secret#hidden' };
+  v.openTab();
+  v.draft = { ...v.draft, name: 'Health check', url: '{{production}}/status?token=private' };
+  v.openTab();
+  v.draft = { ...v.draft, name: 'Health check', method: 'POST', url: 'https://single.invalid/status' };
+  assert.doesNotMatch(v.tabLabel(v.draft), /single/);
+  assert.equal(await v.closeAllTabs(), false);
+  assert.match(confirmCalls[0].message, /Health check · GET \/status · staging.invalid:4040/);
+  assert.match(confirmCalls[0].message, /Health check · GET \/status · \{\{production\}\}/);
+  assert.doesNotMatch(confirmCalls[0].message, /private|password|secret|hidden|token/);
+});

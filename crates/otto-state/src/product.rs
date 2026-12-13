@@ -183,6 +183,8 @@ pub struct ProductLearning {
     pub tags: String,
     pub refs_json: String,
     pub source_story_id: Option<Id>,
+    #[serde(default)]
+    pub suggestion_state: Option<String>,
     pub active: bool,
     pub created_by: Id,
     pub created_at: DateTime<Utc>,
@@ -581,6 +583,7 @@ fn row_to_learning(r: &sqlx::sqlite::SqliteRow) -> Result<ProductLearning> {
         tags: r.get("tags"),
         refs_json: r.get("refs_json"),
         source_story_id: r.get("source_story_id"),
+        suggestion_state: r.get("suggestion_state"),
         active: r.get::<i64, _>("active") != 0,
         created_by: r.get("created_by"),
         created_at: ts(&r.get::<String, _>("created_at"))?,
@@ -1709,13 +1712,21 @@ impl ProductRepo {
     // -----------------------------------------------------------------------
 
     pub async fn create_learning(&self, l: NewLearning) -> Result<ProductLearning> {
+        self.insert_learning(l, false).await
+    }
+
+    pub async fn suggest_learning(&self, l: NewLearning) -> Result<ProductLearning> {
+        self.insert_learning(l, true).await
+    }
+
+    async fn insert_learning(&self, l: NewLearning, pending: bool) -> Result<ProductLearning> {
         let id = new_id();
         let now = fmt(Utc::now());
         sqlx::query(
             "INSERT INTO product_learnings
              (id, workspace_id, kind, title, body, tags, refs_json, source_story_id,
-              active, created_by, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+              active, suggestion_state, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&l.workspace_id)
@@ -1725,6 +1736,8 @@ impl ProductRepo {
         .bind(&l.tags)
         .bind(&l.refs_json)
         .bind(&l.source_story_id)
+        .bind(!pending)
+        .bind(pending.then_some("pending"))
         .bind(&l.created_by)
         .bind(&now)
         .bind(&now)
@@ -1768,11 +1781,11 @@ impl ProductRepo {
         let body = p.body.as_deref().unwrap_or(&existing.body);
         let tags = p.tags.as_deref().unwrap_or(&existing.tags);
         let refs_json = p.refs_json.as_deref().unwrap_or(&existing.refs_json);
-        let active = p.active.unwrap_or(existing.active);
         let now = fmt(Utc::now());
         sqlx::query(
             "UPDATE product_learnings
-             SET kind = ?, title = ?, body = ?, tags = ?, refs_json = ?, active = ?,
+             SET kind = ?, title = ?, body = ?, tags = ?, refs_json = ?, active = COALESCE(?, active),
+                 suggestion_state = CASE WHEN ? AND suggestion_state = 'pending' THEN 'accepted' ELSE suggestion_state END,
                  updated_at = ?
              WHERE id = ?",
         )
@@ -1781,7 +1794,8 @@ impl ProductRepo {
         .bind(body)
         .bind(tags)
         .bind(refs_json)
-        .bind(i64::from(active))
+        .bind(p.active)
+        .bind(p.active == Some(true))
         .bind(&now)
         .bind(id)
         .execute(&self.pool)
@@ -2328,6 +2342,47 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[tokio::test]
+    async fn accepted_suggestion_stays_reviewed_when_paused() {
+        let pool = mem_pool().await;
+        let repo = ProductRepo::new(pool.clone());
+        let user = seed_user(&pool).await;
+        let ws = seed_workspace(&pool, &user).await;
+        let rule = repo
+            .suggest_learning(NewLearning {
+                workspace_id: ws,
+                kind: "pattern".into(),
+                title: "Pending".into(),
+                body: "Check this".into(),
+                tags: String::new(),
+                refs_json: "[]".into(),
+                source_story_id: None,
+                created_by: user,
+            })
+            .await
+            .unwrap();
+        assert!(!rule.active);
+        assert_eq!(rule.suggestion_state.as_deref(), Some("pending"));
+        for active in [true, false] {
+            let updated = repo
+                .update_learning(
+                    &rule.id,
+                    LearningPatch {
+                        kind: None,
+                        title: None,
+                        body: None,
+                        tags: None,
+                        refs_json: None,
+                        active: Some(active),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(updated.active, active);
+            assert_eq!(updated.suggestion_state.as_deref(), Some("accepted"));
+        }
+    }
+
+    #[tokio::test]
     async fn list_learnings_active_only_excludes_inactive() {
         let pool = mem_pool().await;
         let repo = ProductRepo::new(pool.clone());
@@ -2362,6 +2417,7 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(l2.suggestion_state, None);
         // Deactivate l2
         repo.update_learning(
             &l2.id,

@@ -58,9 +58,9 @@ test('a new device steers where supported and a saved Queue choice survives a re
   const { loadSource } = await import('./sourceHarness.ts');
   const path = new URL('../src/modules/threads/runtime/threadPrefs.svelte.ts', import.meta.url);
   let saved: string | null = null;
-  const prefs = () => loadSource(path, {}, {
-    localStorage: { getItem: () => saved, setItem: (_key: string, value: string) => { saved = value; } },
-  }).threadPrefs;
+  const storage = { localStorage: { getItem: () => saved, setItem: (_key: string, value: string) => { saved = value; } } };
+  const delivery = loadSource(new URL('../src/lib/threadDelivery.ts', import.meta.url), {}, storage);
+  const prefs = () => loadSource(path, { '../../../lib/threadDelivery.ts': delivery }, storage).threadPrefs;
   const first = prefs();
   assert.equal(first.midTurn, 'steer');
   assert.equal(midTurnDelivery(first.midTurn, false, true).delivery, 'steer');

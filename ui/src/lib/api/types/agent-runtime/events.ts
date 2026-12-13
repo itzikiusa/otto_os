@@ -13,6 +13,8 @@ export type ProviderSessionStatus = 'starting' | 'ready' | 'running' | 'waiting'
 
 export interface ProviderSession {
   status: ProviderSessionStatus;
+  /** Confirmed reasoning pin. Old daemons omit this field. */
+  effort?: string | null;
   cwd: string;
   model: string | null;
   updated_at: string;
@@ -184,7 +186,7 @@ export interface ProviderThread {
 export type ProviderTurnStatus = 'pending' | 'running' | 'completed' | 'interrupted' | 'failed' | 'cancelled';
 
 export interface TurnTokenUsage {
-  /** Includes cache reads. */
+  /** Includes cache reads and writes. */
   input_tokens: number;
   /** Add reasoning for Gemini, OpenCode and Antigravity only. */
   output_tokens: number;
@@ -193,6 +195,7 @@ export interface TurnTokenUsage {
   unreported?: 'input' | 'output' | 'both';
   /** Optional counters distinguish missing from explicitly reported zero. */
   cached_input_tokens?: number;
+  cache_write_tokens?: number;
   reasoning_tokens?: number;
   /** What the turn cost in USD, where the provider says. */
   cost_usd?: number;
@@ -242,7 +245,7 @@ export interface ProviderFailure {
 
 /** The type-specific part of a turn item. */
 export type TurnItemKind =
-  | { type: 'user_message'; text: string; attachments?: MessageAttachment[] }
+  | { type: 'user_message'; text: string; attachments?: MessageAttachment[]; error?: string }
   | { type: 'assistant_message'; message_id: string; text: string; streaming: boolean }
   | { type: 'reasoning'; text: string; streaming: boolean }
   | { type: 'todo_list'; plan_id: string; steps: PlanStep[]; explanation?: string }

@@ -120,10 +120,19 @@
     }
   }
 
+  const examples: Record<string, string> = {
+    frames: 'App', graphics: 'Poster', site: 'Shop', '3d': 'Model',
+    whiteboard: 'Map', brand: 'Logo',
+  };
   function studioMenu(e: MouseEvent): void {
     ctxMenu.show(
       e,
-      studios.map((s) => ({ label: s.name, icon: s.icon, checked: s.id === studio, hint: s.blurb, action: () => (studio = s.id) })),
+      // Use the leading icon slot for the check. A second icon between
+      // the name and its short example can truncate even "App" on phones.
+      studios.map((s) => ({
+        label: s.name, icon: s.id === studio ? undefined : s.icon,
+        checked: s.id === studio, hint: examples[s.id], action: () => (studio = s.id),
+      })),
     );
   }
 

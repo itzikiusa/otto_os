@@ -130,3 +130,43 @@ export async function downloadS3BlobCapped(
   }
   return { blob: new Blob(chunks, { type: contentType }), filename, contentType };
 }
+
+/** The daemon caps previews in bytes, possibly inside a field. Never count
+ *  that final fragment or a newline inside a quoted field as a record. */
+export function s3CsvPreview(text: string, sep: ',' | '\t', truncated: boolean, limit = 200) {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let quoted = false;
+  let started = false;
+  let clipped = false;
+  function completeRecord() {
+    // Stop retaining records at the display limit, but scan the rest of the
+    // bounded preview for a truncated final field.
+    if (rows.length <= limit) rows.push([...row, field]);
+    else clipped = true;
+  }
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c !== '"') field += c;
+      else if (text[i + 1] === '"') { field += '"'; i++; }
+      else quoted = false;
+    } else if (c === '\n' || c === '\r') {
+      if (!started) continue;
+      completeRecord();
+      field = '';
+      row = [];
+      started = false;
+      continue;
+    } else if (c === sep) {
+      row.push(field);
+      field = '';
+    } else if (c === '"' && field === '') quoted = true;
+    else field += c;
+    started = true;
+  }
+  const partial = started && (truncated || quoted);
+  if (started && !partial) completeRecord();
+  return { rows, clipped, partial };
+}

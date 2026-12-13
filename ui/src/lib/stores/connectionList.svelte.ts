@@ -54,7 +54,37 @@ function readJsonMap<T>(key: string): Record<Id, T> {
   }
 }
 
+// Compare connection settings in memory only. Pins, section moves and recent
+// opens change display order but must not invalidate a test in progress.
+function settings(c: Connection): string {
+  return JSON.stringify([c.kind, c.params, c.secret_ref, c.environment, c.read_only]);
+}
+
 class ConnectionListStore {
+  private revisions = new Map<Id, number>();
+
+  /** An opaque edit counter also catches a password replacement behind the
+   *  same secret reference, or moving away from a target and back again. */
+  captureRevision(c: Connection): () => boolean {
+    const id = c.id, revision = this.revisions.get(id), initial = settings(c);
+    const workspace = ws.currentId;
+    return () => {
+      const row = this.rows.find((r) => r.id === id);
+      return workspace === ws.currentId && revision === this.revisions.get(id) && !!row && settings(row) === initial;
+    };
+  }
+
+  private invalidateChecks(ids: Id[]): void {
+    if (!ids.length) return;
+    const next = { ...this.checks };
+    for (const id of ids) {
+      this.revisions.set(id, (this.revisions.get(id) ?? 0) + 1);
+      delete next[id];
+    }
+    this.checks = next;
+    lsSet(CHECKS_KEY, JSON.stringify(next));
+  }
+
   rows: Connection[] = $state([]);
   sections: ConnectionSection[] = $state([]);
   /** The first load for the current workspace has finished (ok or failed). */
@@ -112,6 +142,11 @@ class ConnectionListStore {
         api.get<ConnectionSection[]>(`/workspaces/${wid}/connection-sections`, undefined, { noDedupe: true }).catch(() => null),
       ]);
       if (seq !== this.seq) return;
+      const byId = new Map(rows.map(c => [c.id, c]));
+      this.invalidateChecks(this.rows.filter(c => {
+        const incoming = byId.get(c.id);
+        return !incoming || settings(c) !== settings(incoming);
+      }).map(c => c.id));
       this.rows = rows.map((c) => this.withLocalOpened(c));
       if (sections) this.sections = sections;
       this.error = null;
@@ -150,19 +185,16 @@ class ConnectionListStore {
   /** Replace one row in place (after a save/move) without a refetch; a saved
    *  `edit` may have fixed (or broken) it, so its old health verdict goes. */
   upsert(c: Connection, edited = false): void {
-    if (edited) {
-      const { [c.id]: _, ...rest } = this.checks;
-      this.checks = rest;
-      lsSet(CHECKS_KEY, JSON.stringify(rest));
-    }
     const row = this.withLocalOpened(c);
     const i = this.rows.findIndex((x) => x.id === row.id);
+    if (edited || (i >= 0 && settings(this.rows[i]) !== settings(c))) this.invalidateChecks([c.id]);
     this.rows = i === -1 ? [...this.rows, row] : this.rows.map((x) => (x.id === row.id ? row : x));
     this.notify();
   }
 
   /** A deleted connection: drop it, its open stamp and its saved drafts (C-130). */
   remove(id: Id): void {
+    this.invalidateChecks([id]);
     forgetConnectionDrafts(id);
     if (id in this.openedAt) {
       const { [id]: _, ...rest } = this.openedAt;

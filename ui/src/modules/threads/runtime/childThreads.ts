@@ -14,6 +14,21 @@ import { backgroundTasks } from './backgroundTasks.ts';
 import { latestTurn, workLabel } from './timeline';
 import { perfCount } from '../../../lib/perfCount.ts';
 
+/** Retain the views of unanswered approvals when another child finishes.
+ *  Pass an empty list on teardown to release the remaining subscriptions. */
+export function waitingChildViews(open: (id: string) => () => void): (ids: readonly string[]) => void {
+  const subscriptions = new Map<string, () => void>();
+  return (ids) => {
+    const next = new Set(ids);
+    for (const [id, close] of subscriptions) {
+      if (next.has(id)) continue;
+      subscriptions.delete(id);
+      close();
+    }
+    for (const id of next) if (!subscriptions.has(id)) subscriptions.set(id, open(id));
+  };
+}
+
 export type ChildEvent = 'started' | 'finished' | 'failed' | 'stopped' | 'removed';
 
 /** A `system_notice` the daemon wrote about child threads. */

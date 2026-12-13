@@ -217,3 +217,50 @@ test('Files keeps adjacent basenames readable and tools reachable on touch', asy
   await open.tap();
   await expect(page).toHaveURL(/#\/ide.*vip-program\.routes\.ts/);
 });
+
+test('reviewing one file on a phone gives the code room and returns from search and checks', async ({ page }) => {
+  test.skip(page.viewportSize()!.width > 640, 'phone layout');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openCode(page);
+  await page.locator('.dfile-head').first().tap();
+  const reader = page.locator('.pr-reading');
+  await expect(reader).toContainText('vip-program.routes.ts');
+  await expect(reader).toContainText('unresolved');
+  await expect(page.getByTestId('pr-review').first()).toBeInViewport();
+  const firstCode = page.locator('.diff-body .vrow.dline .code').first();
+  await expect(firstCode).toBeVisible();
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/pr-reader.png`, scale: 'css' });
+  expect((await firstCode.boundingBox())!.y).toBeLessThan(220);
+  await reader.getByRole('button', { name: 'Search diff' }).tap();
+  await page.getByRole('textbox', { name: /search files/i }).fill('no such result');
+  await reader.getByRole('button', { name: 'Close search' }).tap();
+  await expect(firstCode).toBeInViewport();
+  await page.getByTestId('pr-details-toggle').tap();
+  await page.getByRole('button', { name: 'Close Pull request details' }).tap();
+  await expect(reader).toContainText('vip-program.routes.ts');
+  await expect(firstCode).toBeInViewport();
+  await reader.getByRole('button', { name: 'Return to files' }).tap();
+  await expect(page.locator('.dfile-head').nth(1)).toBeVisible();
+});
+
+test('tablet Files and PR queue retain independent scroll positions and file selection', async ({ page }) => {
+  test.skip(page.viewportSize()!.width < 641 || page.viewportSize()!.width > 1024, 'portrait tablet');
+  await page.setViewportSize({ width: 834, height: 690 });
+  await openCode(page);
+  await expect(page.locator('.prw-queue')).toBeHidden();
+  const file = page.locator('.prw-files .nav-file').filter({ hasText: 'players-vip.effects.ts' });
+  await file.tap();
+  await expect(page.locator('.dfile-head[aria-expanded=true]')).toContainText('players-vip.effects.ts');
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/pr-tree.png`, scale: 'css' });
+  const top = (await file.boundingBox())!.y;
+  await page.getByRole('button', { name: 'Back to pull requests' }).tap();
+  await expect(page.locator('.pr-row').first()).toBeVisible();
+  await page.locator('.pr-row').last().scrollIntoViewIfNeeded();
+  const queue = (await page.locator('.pr-row').last().boundingBox())!.y;
+  await page.getByRole('button', { name: 'Files in #51' }).tap();
+  await expect(file).toBeInViewport();
+  expect(Math.round((await file.boundingBox())!.y)).toBe(Math.round(top));
+  await expect(page.locator('.dfile-head[aria-expanded=true]')).toContainText('players-vip.effects.ts');
+  await page.getByRole('button', { name: 'Back to pull requests' }).tap();
+  expect(Math.round((await page.locator('.pr-row').last().boundingBox())!.y)).toBe(Math.round(queue));
+});

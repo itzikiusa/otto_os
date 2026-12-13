@@ -1,11 +1,11 @@
 # Usage & Cost Tracking
 
-Otto records **real, per-turn token usage and USD cost** for the coding-agent CLIs
-it runs (Claude Code and Codex) without any manual instrumentation. A background
-**tailer** reads the transcript files those CLIs already write to disk; an embedded
-**ClickHouse** engine (managed locally on loopback) stores every turn as a row,
-with the four token classes broken out — **input, output, cache-read, cache-write** —
-plus an estimated cost. The same engine samples **system CPU / memory** telemetry,
+Otto shows **tokens, plan limits and session history**. A background reader
+imports Claude Code, Codex, Antigravity, Grok and Muse records. Gemini, OpenCode
+and Pi send counters through Threads. Sessions without counters still appear
+in history. Estimated cost is optional and can differ from subscription billing.
+The embedded **ClickHouse** engine (managed locally on loopback) stores reported
+**input, output, cache-read and cache-write** counts. It also samples **system CPU / memory** telemetry,
 exposes per-provider / per-day / per-session / per-feature rollups, and feeds
 **opt-in spend budgets** with a live `budget_exceeded` WebSocket alert.
 
@@ -28,14 +28,14 @@ exact endpoints, columns, setting keys, on-disk paths, and UI labels.
 | | |
 |---|---|
 | **What it is** | A local usage/cost meter + system-metrics store for the agent CLIs Otto runs. |
-| **How usage is captured** | A background **tailer** imports local Claude/custom-account, Codex, Grok and Antigravity history. Zero manual instrumentation. |
+| **How usage is captured** | A background **tailer** imports local Claude Code, Codex, Grok, Antigravity and Muse history. Threads also records usage reported by Gemini, OpenCode and Pi. Session history includes Otto activity on any provider, even without token counts. |
 | **What is recorded** | One row per agent turn: `input / output / cache-read / cache-write` tokens, model, provider, an estimated `cost_usd`, and work-graph attribution. |
 | **Storage engine** | Otto manages one local **ClickHouse** server on a loopback HTTP port. Degrades to a no-op if the binary is missing. |
 | **On disk** | `~/Library/Application Support/Otto/clickhouse/` (data) · `~/Library/Application Support/Otto/bin/clickhouse` (Otto-installed binary). |
 | **Retention** | A `MergeTree` `TTL`, default **180 days**, changeable live (no restart). |
 | **System metrics** | CPU %, memory, 1-min load, the `ottod` process's own RSS/CPU, and the live-session count — sampled every **60 s** by default. |
 | **Budgets** | Per-workspace / per-provider USD spend caps. **Opt-in** (`enforce` defaults off) — informational until you turn them on. |
-| **Where it lives** | The **Usage** page has an estimate, remaining plan limits, a token breakdown, a **Report** view with a downloadable self-contained HTML report, and (root) an opt-in **ccusage cross-check**. Needs `Usage:View`; root sees every session, everyone else their own. |
+| **Where it lives** | The **Usage** page shows token activity, remaining plan limits, optional API price estimates, a **Report** view with a downloadable self-contained HTML report, and (root) an opt-in **ccusage cross-check**. Needs `Usage:View`; root sees every session, everyone else their own. |
 | **Daemon** | `ottod` on `127.0.0.1:7700`; routes under `/api/v1/usage/*` (reads `Usage:View`, scoped; config/install/budget writes/metrics/ccusage root) plus the per-session `/api/v1/ingest/usage`. |
 | **WS events** | `usage_metrics_tick` (after each metrics sample) and `budget_exceeded` (on a cap crossing). |
 
@@ -66,7 +66,7 @@ Two storage layers cooperate:
 | **Metrics sampler** | `crates/otto-usage/src/metrics.rs` + `crates/otto-server/src/monitor.rs` | Host/process telemetry via `sysinfo`, sampled on a loop. |
 | **Budgets** | `crates/otto-server/src/budget/` (`BudgetGate`) + `crates/otto-usage/src/budget_dedup.rs` | Spend caps, status rows, the admission check, and de-duplicated crossing events. The `/usage/budgets` routes in `routes/usage.rs` are its HTTP faces. |
 | **HTTP routes** | `crates/otto-server/src/routes/usage.rs` | All `/usage/*` endpoints + `/ingest/usage`. |
-| **UI** | `ui/src/modules/usage/` (`UsagePage.svelte` frame, `UsageOverview.svelte`, `DailyChart.svelte`, `WhereItWent.svelte`, `UsageDetails.svelte`, `AttributionDrilldown.svelte`, `CostForecastChip.svelte`) | The first screen in words — what is left per login (`RemainingLimits`), "This month ≈ $X · on track for $Y" (`usageOutlook.ts`), one chart (cost by default), one "Where it went" table switched by Provider · Model · Feature · Session · Work item with one Export — and the details card (budgets, system load, storage). Opening the dashboard requests status, summary, limits and, for root, budgets; the forecast, attribution and system metrics load only when their view opens. Report and Diagnostics are reached from ⋯ (Diagnostics also from the link at the bottom). |
+| **UI** | `ui/src/modules/usage/` (`UsagePage.svelte` frame, `UsageOverview.svelte`, `DailyChart.svelte`, `WhereItWent.svelte`, `UsageDetails.svelte`, `AttributionDrilldown.svelte`, `CostForecastChip.svelte`) | The dashboard shows tokens, daily peaks, remaining allowance per login, and a breakdown by provider, model, feature, session or work item. Select **Est. cost** to see API price estimates. Opening requests status, summary, limits and, for root, budgets. Provider caps can require a separate Otto-only history read. Attribution and system metrics load when opened. Report and Diagnostics are reached from ⋯ (Diagnostics also from the link at the bottom). |
 
 The engine is started once at daemon boot
 (`UsageEngine::start(usage_config, data_dir)` in `crates/otto-server/src/boot/build.rs`) and
@@ -88,12 +88,18 @@ sessions, and daemon restarts.
 | **Claude Code and custom Claude providers** | `~/.claude/projects/<enc_cwd>/<session-uuid>.jsonl`, `~/.claude-*/projects/` (including `claude-work`), `~/.config/claude/projects/`, and Otto subscription-account `projects/` directories, plus subagent transcripts `<session-uuid>/subagents/*.jsonl` (billed to the parent session) | `type=="assistant"` lines carry `message.usage.*`; model at `message.model`. Each API response is counted once by its `message.id:requestId` key, so a subagent response that also appears in the parent file is not double counted. |
 | **Codex** | `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl` (else `~/.codex/sessions/…`), plus every Otto subscription-account `sessions/` directory | `type=="event_msg"` + `payload.type=="token_count"` lines; counts from `payload.info.total_token_usage`, differenced against a persisted per-session baseline. Model from `session_meta` and `turn_context` (else `"codex"`). |
 | **Grok** | `~/.grok/sessions/**/updates.jsonl` | Completed-turn model usage; cache is split out of input and reasoning is already included in output. Reported `costUsdTicks` is used when available; otherwise cost is estimated. |
+| **Muse** | `~/.local/share/muse/sessions/YYYY/MM/DD/<session-id>/session.jsonl` and subagent logs | One `model_completed` record per model call. Subagents count toward the parent. Muse reports tokens without a price. |
 | **Antigravity (`agy`)** | `~/.gemini/{antigravity-cli,antigravity,antigravity-ide}/conversations/*.db` | Read-only per-step SQLite metadata supplies historical dates, models, and disjoint input/output/cache counts. JSONL mirrors are not summed again. |
 
-The Claude and Codex roots come from `otto_transcript::roots::TranscriptRoots::discover`,
-the same set History indexes, so a new root (another config dir, an account kind)
-reaches Usage and History together. `OTTO_TRANSCRIPT_ROOTS=<claude>:<codex>` replaces
-them; an isolated E2E daemon (`OTTO_E2E=1|true`) reads only `<data dir>/e2e-transcripts/`.
+Usage starts with the Claude and Codex directories indexed by History.
+It also checks configured providers, account-specific homes and Otto's Codex
+workspace directories. Multiple links to one directory count once.
+For a registered alias such as `claudeoffice`, the conventional lookup checks
+`~/.claude-office` before `~/.claudeoffice`. Use `CLAUDE_CONFIG_DIR` or
+`CODEX_HOME` in the provider settings to select a different location.
+Set the model family explicitly when a wrapper name gives no clue about its CLI.
+An `OTTO_TRANSCRIPT_ROOTS=<claude>:<codex>` override replaces normal discovery.
+An isolated E2E daemon (`OTTO_E2E=1|true`) reads only `<data dir>/e2e-transcripts/`.
 `GROK_HOME` and `ANTIGRAVITY_DATA_DIR` override/add provider roots for the
 normal daemon. Isolated E2E daemons ignore those environment overrides. Additional
 Antigravity backup/ACP and `~/.config/antigravity` roots are discovered as well.
@@ -157,15 +163,17 @@ transcript / store under its own id, the thread's `native_thread_id`
 Grok, Antigravity or Muse thread's turns bill to the thread and its workspace instead
 of `external`. A terminal session that holds the same id keeps it.
 
-Custom Claude sessions keep the provider name stored on their Otto session, such
-as `claude-work`. Unmatched transcripts in `~/.claude-work/projects` use the
+For providers with local history, Otto matches the CLI family and exact native
+ID, then keeps the provider name stored on the session, such as `claude-work`.
+Unmatched transcripts in `~/.claude-work/projects` use the
 `claude-work` label and are visible in the **All** view.
 
 A turn that maps to an Otto session inherits that session's `workspace_id` and id.
 A turn that maps to nothing is recorded under the special workspace id
 **`external`** (constant `EXTERNAL_WORKSPACE`) with the transcript UUID as the
-session id: a CLI run outside Otto. External usage gives a complete machine-wide picture but is excluded by
-default in the dashboard (the **Otto / All** toggle — see §6).
+session id. The dashboard calls this activity **Unattributed**. It can include a CLI
+run outside Otto or activity Otto could not link to a session. Root can include
+it by turning off **⋯ → Otto sessions only**.
 
 **Codex / Antigravity owner grace.** Their provider session id is learnt only
 after the CLI starts (the session manager finds the conversation it spawned), so
@@ -190,9 +198,9 @@ agent's own counts — an ACP prompt response's `usage`, pi's summed
 |---|---|
 | `session_id` / `workspace_id` | the thread's id and workspace |
 | `provider` / `model` | the thread's provider; the model the turn ran on (else the thread's) |
-| `input_tokens` / `cache_read_tokens` | fresh input / cached input (the runtime's input includes the cache) |
+| `input_tokens` / `cache_read_tokens` / `cache_write_tokens` | fresh input, cache reads and cache writes. Otto subtracts the cache amounts from the reported input so each token counts once. |
 | `output_tokens` | output **plus** reported thinking tokens (billed as output; the agents report them apart) |
-| `cost_usd` | the agent's reported cost; else the rate card for a priced model; else 0 (no Opus-tier fallback for a model Otto cannot price) |
+| `cost_usd` | the agent's reported cost, including an explicit zero, or the rate card for a priced model; else 0 (no Opus-tier fallback for a model Otto cannot price) |
 | `origin` | `thread` |
 | `ts` | the turn's settle time |
 
@@ -205,9 +213,10 @@ count the turn twice. A turn that reports no tokens and no cost (an agent that
 sends neither) records nothing. A turn cut off by a daemon restart is not
 recorded.
 
-**Terminal sessions** on gemini, opencode and pi are **not measured**: the
-Usage page's *Where it went › Provider* view names those providers (when used or installed)
-instead of letting a missing bar read as zero.
+Gemini, OpenCode and Pi terminal sessions appear in **Session history**.
+The terminal integrations supply no readable usage records. Look for
+**No token data** on these rows. Only their structured Threads turns
+that report usage contribute to the charts.
 
 ### 3.4 No double-counting, true-time stamping
 
@@ -458,6 +467,8 @@ tooltip *"Estimated — model not in the rate table; priced at the Opus tier."*
   the slim shape (100 sessions, no day×model table); **Show more sessions** and
   **Download HTML** fetch the full one once (`sessions_limit=1000&include=daily_models`)
   and write every table to one self-contained file (inline CSS, light/dark).
+  The report includes up to 1,000 measured sessions. Its totals cover the full
+  window. For a longer list, use **Session** in the overview and load more history.
 - **Compare with ccusage** (root, opt-in, `POST /usage/ccusage-check {days}`):
   the daemon runs `npx --yes ccusage@20.0.26 daily --json --breakdown --since … --until …`
   only when a person clicks **Compare with ccusage** — never on its own. The
@@ -483,10 +494,52 @@ The window is "last N days inclusive of today" (`event_date >= today() - (N-1)`)
 
 The visible dashboard refreshes every minute by default. Use **More actions**
 to pause automatic refresh or switch between **Otto only** and **All sessions**
-as root. The overview timestamps the last successful read. A range cached for
-less than a minute opens immediately. A manual refresh clears cached ranges.
-A sign-out or impersonation change clears cached totals and limits. Only
-a mounted report requests the larger tables.
+as root. The overview timestamps the last successful read. Until a requested
+window loads, the selected range, chart and export describe the last successful
+window. If a refresh fails, use **Retry** beside that reading. A range cached
+for less than a minute opens immediately. A manual refresh clears cached
+ranges. Signing out or changing accounts clears cached totals and limits.
+
+**Read the chart.** The overview starts with tokens. Tap **Peak** for the
+busiest date. Use the date picker or arrows to inspect individual days.
+**Est. cost** shows the API equivalent. A subscription can have different terms.
+
+**Find past work.** Select a provider or feature under **Where it went** to
+open its session history. Search by title, model, workspace, provider, account
+or date, for example `2026-12-03`. Provider charts group aliases by family.
+The session provider filter also lists configured aliases when available.
+Choose **Codex** and filter by a named account to separate two logins.
+Only the owner sees that account label. In **Model**, choose a provider to
+filter both the chart and the table. The chart follows **Tokens** or **Est. cost**.
+
+**Sessions without token data.** Click this count to see Otto agents and
+Threads active during the window without recorded tokens or spend. This works
+for custom providers too. A missing reading can mean a provider supplied no
+usage, an import is pending or a session had no billable turns. Otto lists
+these sessions separately from measured activity and leaves their CSV token
+and cost fields blank. Charts and totals include measured activity only.
+When all sessions lack readings, Usage opens the history directly.
+
+**How much history is loaded?** The overview starts with the 50 largest
+measured sessions. A filter, **Show more history** or opening **Session**
+when there are sessions without readings requests up to 1,000 measured
+sessions by token volume and up to 1,000 other sessions by recent activity.
+The table shows the loaded rows in order of latest activity. Choose **Load
+more history** for the next page. Filters and the session CSV apply to the
+loaded rows. The summary JSON includes only the top 50 measured sessions.
+The headline always covers the entire window.
+
+Dates follow the time zone of the Mac running Otto, including over a remote
+connection. The start time (`first_active`) is the session creation time.
+The end (`last_active`) is its latest measurement in the window or, for a
+session without readings, its last recorded activity. The CSV preserves both
+times in `YYYY-MM-DD HH:mm:ss.SSS` format.
+
+A row marked **History** keeps its activity dates and can no longer open a
+conversation. The Usage record contains no transcript. A title can contain
+words from the first message. Root can turn off **⋯ → Storage and retention →
+Keep titles in Usage after deleting sessions** to hide past titles and stop
+saving new titles on deletion. Turning this off does not erase existing titles.
 
 The three core rollups use the same date window.
 
@@ -509,20 +562,17 @@ providers.
   stay un-enriched (and aren't click-through navigable in the UI).
 - **By feature (`by_kind`)** — `GET /usage/by-kind` (and embedded in the summary) —
   folds every session's raw sums into per-feature buckets using a classifier over the
-  session's SQLite metadata. Labels: `review` (Code review), `product` (Product AI),
-  `channel` (Channels), `agent` (Ad-hoc agents), `connection` (Connections), `swarm`
-  (Swarm), `thread` (Threads), `external` (External), `deleted` (Deleted sessions).
-  The label prefers the session meta `source` tag set by the review/product/channel
-  runners, else the session kind (`thread` for a Threads session). The review
-  summarizer's sessions (`source: review_summarizer`) count as `review`. A session
-  with no row is `external` only when it ran outside Otto (workspace `external`,
-  shown only in the **All** view); an Otto session or thread whose row was deleted
-  keeps its workspace and counts as `deleted`.
+  session's SQLite metadata. The feature list includes Threads, Agents,
+  Workflows, IDE, Personal agents, commit messages, pull requests, reviews
+  and channels when their activity can be linked. A deleted session with
+  retained metadata stays under its original feature. The legacy `deleted`
+  key means **Unmatched sessions** where Otto has a workspace but no matching
+  session record. The `external` key means **Unattributed** in the All view.
 
 ### 6.1 Work-graph attribution & forecast (the drilldown)
 
-`GET /usage/attribution?by=<dim>&days=N` answers *"why did this cost so much?"* by
-`GROUP BY` one work-graph dimension over the window, returning cost / tokens / distinct
+`GET /usage/attribution?by=<dim>&days=N&otto_only=B` follows the dashboard scope and groups activity by
+one work-graph dimension over the window, returning cost / tokens / distinct
 sessions per group (empty "not set" keys filtered out). Dimensions (`by=`):
 `repo`, `branch`, `pr`, `story`, `swarm_task`, `workflow`, `channel`, `review`,
 `origin` (default). The columns are populated from each session's
@@ -591,7 +641,12 @@ says why (the live check's failure, or that Codex has not reported yet) and that
 the numbers are from the login's last turn Otto saw — use since then, in a
 terminal or on another device, is not counted; a window whose reset time passed
 after the reading shows no percent at all ("Reset since the last reading"). The page re-reads once a minute while
-visible. The daemon caches a limits response for 15 seconds. The Codex
+visible and focused. A visible window without focus can wait five minutes
+between provider reads. Reset labels still advance every minute. **Refresh**
+or a pull from the top of the overview waits for both the summary and the
+plan readings. A provider failure marks retained numbers stale. If saving
+fails, Otto warns that the new reading is unsaved and retries on the next
+read for that login. The daemon normally caches a limits response for 15 seconds. The Codex
 rollout scan compares reading times across recently changed files and
 checks the file and directory metadata before reusing its 90-second cache.
 Live Codex, agy, grok and muse answers have a five-minute cache.
@@ -725,7 +780,8 @@ contract: `docs/contracts/api.md` (§ "Usage tracking & system metrics") and
 | Method & path | Request | Response |
 |---|---|---|
 | `GET /usage/status` | — | `UsageStatus` (available, enabled, binary, version, data_dir, retention_days, metrics_interval_secs, usage_rows, metric_rows, disk_bytes, priced_as_of). |
-| `GET /usage/summary` | `days?` (def 30), `otto_only?` (def true) | `UsageSummary` (totals + providers + daily + sessions + by_kind). |
+| `GET /usage/summary` | `days?` (def 30), `otto_only?` (def true) | `UsageSummary` (totals, providers, daily activity, sessions, by_kind and separate measured and unmetered session counts). |
+| `GET /usage/report` | `days?`, `otto_only?`, `sessions_limit?`, `sessions_offset?`, `include?` | `UsageReport`. Use `include=unmetered_sessions` for session history. Limit and offset apply independently to each session list. |
 | `GET /usage/by-kind` | `days?`, `otto_only?` | `FeatureUsage[]` (per-feature rollup). |
 | `GET /usage/metrics` | `minutes?` (def 60) | `MetricPoint[]` (system metrics series). |
 | `GET /usage/limits` | — | `LimitsResp` (remaining plan allowance per provider login; Usage:View, non-root sees only their own subscription profiles). See §6.2. |
@@ -779,9 +835,10 @@ last fetch) so sparklines update in near-real-time without blind polling.
 
 **Limitations**
 
-- **Cost is an estimate**, not billing. Unknown models are deliberately over-estimated
-  at the Opus tier (flagged "est."). Rate table is a point-in-time snapshot
-  (`PRICED_AS_OF`).
+- **Cost estimates** can differ from a subscription bill. They use reported
+  costs or a snapshot of model rates (`PRICED_AS_OF`). Some imports use the
+  Opus rate for unknown models. Muse and some structured providers have
+  token counts without prices.
 - **Backfill depends on readable transcript history.** Runtime-only providers
   have no local transcript for Otto to import.
 - Legacy Antigravity `.pb` archives are not imported; SQLite conversation histories are supported.
@@ -834,7 +891,7 @@ Default Claude/Codex legacy baselines remain intact to avoid importing previousl
 counted turns twice. Check the date range and switch to **All** to include CLI
 sessions not linked to Otto. Allow a scan interval (up to 20 seconds) for new turns.
 
-**Usage lands under "External" instead of a session.** Attribution requires the
+**Usage appears under “Unattributed”.** Attribution requires the
 exact provider session ID recorded by Otto. A shared working directory does not
 establish ownership. Antigravity subagents can inherit their recorded parent/root
 conversation's Otto attribution. Unmatched history remains visible in **All**.

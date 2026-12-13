@@ -4,6 +4,7 @@
   // goal…", and opens the form filled from a staged draft (Insights, the
   // Automate guide, an older loop's Continue). Nothing starts until Start goal.
   import { onMount } from 'svelte';
+  import { router } from '../../../lib/router.svelte';
   import { api } from '../../../lib/api/client';
   import type { GoalLoopDetail, Repo } from '../../../lib/api/types';
   import { loadErrorText } from '../../../lib/loadError';
@@ -18,8 +19,26 @@
   let { workspaceId }: { workspaceId: string } = $props();
 
   let alive = true;
+  let fromArchive = false;
+  function closeForm(started = false) {
+    goalLauncher.close();
+    if (!fromArchive) return;
+    fromArchive = false;
+    if (!started) {
+      // A touch overlay has its own history entry above the page.
+      if (history.state?.ottoSheet) router.replace('loops');
+      else router.backTo('loops');
+    }
+  }
   onMount(() => {
-    const draft = takeStagedGoalDraft();
+    // Consume the archive shortcut once. A page reload must not launch a
+    // second goal or consume another producer's staged handoff.
+    if (router.parts[1] === 'runs' && router.parts[2] === 'goal-from-loops') {
+      fromArchive = true;
+      router.replace('workflows/runs');
+      goalLauncher.open();
+    }
+    const draft = fromArchive ? null : takeStagedGoalDraft();
     if (draft?.loopId) void continueLoop(draft.loopId);
     // A blank draft (the Automate guide's Goal row) opens an empty form.
     // goalForm loads with the form itself (off the Workflows first paint).
@@ -56,7 +75,7 @@
   $effect(() => {
     if (goalLauncher.isOpen && GoalForm.error) {
       toasts.error('Couldn’t open the goal form', GoalForm.error);
-      goalLauncher.close();
+      closeForm();
       GoalForm.retry();
     }
   });
@@ -64,6 +83,6 @@
 
 {#if goalLauncher.isOpen && GoalForm.component}
   {#key goalLauncher.generation}
-    <GoalForm.component {workspaceId} initial={goalLauncher.fields} onclose={() => goalLauncher.close()} />
+    <GoalForm.component {workspaceId} initial={goalLauncher.fields} onclose={closeForm} />
   {/key}
 {/if}

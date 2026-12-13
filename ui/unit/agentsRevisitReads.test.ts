@@ -34,6 +34,7 @@ test('usage limits: a remount inside the cadence waits for it instead of reading
   const polls: { immediate?: boolean }[] = [];
   let run: ((s: AbortSignal) => Promise<unknown>) | null = null;
   const { limits } = loadSource(new URL('../src/lib/stores/usageLimits.svelte.ts', import.meta.url), {
+    './now.svelte': { nowMinute: () => Date.now() },
     '../api/client': { api: { get: async () => ({ accounts: [], stale_after_secs: 600 }) } },
     '../loadError': { loadErrorText: (e: unknown) => String(e) },
     '../poll': { pollWhileVisible: (fn: typeof run, o: { immediate?: boolean }) => { run = fn; polls.push(o); return { stop() {}, now() {} }; } },
@@ -60,7 +61,7 @@ test('an unfocused window re-reads usage limits and machine status at a slow pac
     }, { document });
     return { m, tick: () => run!(new AbortController().signal), calls: () => calls };
   };
-  const lim = make('../src/lib/stores/usageLimits.svelte.ts', { '../api/client': 0, '../loadError': { loadErrorText: String }, '../poll': 0 });
+  const lim = make('../src/lib/stores/usageLimits.svelte.ts', { './now.svelte': { nowMinute: () => Date.now() }, '../api/client': 0, '../loadError': { loadErrorText: String }, '../poll': 0 });
   const mac = make('../src/modules/settings/machineStatus.svelte.ts', { '../../lib/api/client': 0, '../../lib/loadError': { loadErrorText: String }, '../../lib/poll': 0, svelte: { untrack: (f: () => unknown) => f() } });
   lim.m.limits.mount(); mac.m.machineStatus.watch();
   for (const p of [lim, mac]) {
@@ -80,6 +81,7 @@ test('an explicit refresh while unfocused reads (no stuck loading); focus after 
   let run: ((s: AbortSignal) => Promise<unknown>) | null = null;
   let calls = 0;
   const { limits } = loadSource(new URL('../src/lib/stores/usageLimits.svelte.ts', import.meta.url), {
+    './now.svelte': { nowMinute: () => Date.now() },
     '../api/client': { api: { get: async () => (calls++, { accounts: [], stale_after_secs: 600 }) } },
     '../loadError': { loadErrorText: String },
     '../poll': { pollWhileVisible: (fn: typeof run) => { run = fn; return { stop() {}, now: (o: unknown) => nows.push(o) }; } },
@@ -95,7 +97,7 @@ test('an explicit refresh while unfocused reads (no stuck loading); focus after 
   await run!(new AbortController().signal); // the refresh's run
   assert.equal(calls, 2, 'the explicit refresh read');
   assert.equal(limits.loading, false, 'loading cleared');
-  limits.now = Date.now() - 10 * 60_000; // ten minutes behind other apps
+  limits.lastReadAt = Date.now() - 10 * 60_000; // ten minutes behind other apps
   focused = true; onFocus!();
   assert.equal(nows.length, 2, 'focus asked for a read at once');
 });

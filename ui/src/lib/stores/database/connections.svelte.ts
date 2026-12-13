@@ -867,34 +867,32 @@ export class DbConnectionsStore {
   }
 
   /** Test the selected connection. */
-  async testConnection(): Promise<void> {
-    const id = this.db.selectedConnId;
+  async testConnection(id = this.db.selectedConnId): Promise<void> {
     if (!id) return;
+    const target = this.db.connections.find(c => c.id === id);
+    if (!target || this.db.testing) return;
+    const current = connectionList.captureRevision(target);
     this.db.testing = true;
-    this.db.testResult = null;
+    if (this.db.selectedConnId === id) this.db.testResult = null;
     try {
-      this.db.testResult = await api.post<DbTestResult>(`${this.db.connBase(id)}/test`, {});
-      if (this.db.testResult.ok) {
+      const result = await api.post<DbTestResult>(`${this.db.connBase(id)}/test`, {});
+      if (!current()) return;
+      if (id === this.db.selectedConnId) this.db.testResult = result;
+      if (result.ok) {
         this.touchActivity(id);
         if (this.db.connStatus.get(id)?.phase === 'ready') {
           this.mergeConnStatus(id, {
-            ...(this.db.testResult.server_version ? { serverVersion: this.db.testResult.server_version } : {}),
-            ...(this.db.testResult.latency_ms != null ? { latencyMs: this.db.testResult.latency_ms } : {}),
+            ...(result.server_version ? { serverVersion: result.server_version } : {}),
+            ...(result.latency_ms != null ? { latencyMs: result.latency_ms } : {}),
           });
-        } else {
-          connectionList.recordCheck(id, {
-            ok: true,
-            latencyMs: this.db.testResult.latency_ms ?? null,
-            serverVersion: this.db.testResult.server_version ?? null,
-          });
-        }
-        toasts.success('Connection OK', this.db.testResult.message || `${this.db.testResult.latency_ms ?? '?'} ms`);
+        } else connectionList.recordCheck(id, { ok: true, latencyMs: result.latency_ms ?? null, serverVersion: result.server_version ?? null });
+        toasts.success(`${target.name} connected`, result.message || `${result.latency_ms ?? '?'} ms`);
       } else {
-        connectionList.recordCheck(id, { ok: false, message: this.db.testResult.message });
-        toasts.error('Couldn’t connect', this.db.testResult.message);
+        connectionList.recordCheck(id, { ok: false, message: result.message });
+        toasts.error(`Couldn’t connect to ${target.name}`, result.message);
       }
     } catch (e) {
-      toastError('Couldn’t run the test', e);
+      if (current()) toastError('Couldn’t run the test', e);
     } finally {
       this.db.testing = false;
     }

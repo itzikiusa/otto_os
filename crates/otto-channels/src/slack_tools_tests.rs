@@ -559,3 +559,44 @@ async fn a_default_never_widens_a_personal_agents_teams() {
         .unwrap();
     assert_eq!(bearer, "xoxp-T2");
 }
+
+#[tokio::test]
+async fn governed_targets_are_frozen_before_any_outward_action() {
+    let (base,calls)=mock::serve(vec![
+        ("users.list",json!({"ok":true,"members":[{"id":"U00000009","name":"sam","profile":{"display_name":"Sam"}}]})),
+        ("conversations.list",json!({"ok":true,"channels":[{"id":"C00000001","name":"daily","is_channel":true}]}))
+    ],"users:read,channels:read").await;
+    let dir = std::env::temp_dir().join(format!("otto-slack-bind-{}", otto_core::new_id()));
+    let pool = otto_state::open(&dir.join("otto.db")).await.unwrap();
+    let ctx = Ctx {
+        integrations: IntegrationsRepo::new(pool.clone()),
+        workspaces: WorkspacesRepo::new(pool),
+        secrets: Arc::new(MemSecrets::default()),
+        roles: Arc::new(AllowAll),
+        base,
+        as_me: AsMe::All,
+    };
+    ctx.secrets.put("chan-bot-ws1-slack", "fixture").unwrap();
+    let auth = AuthContext::automation(&user("alice"), "test");
+    for (channel, id) in [
+        ("@sam", "U00000009"),
+        ("daily", "C00000001"),
+        ("#daily", "C00000001"),
+    ] {
+        let args = json!({"workspace_id":"ws1","channel":channel,"text":"hello"});
+        let bound = super::bind_write(&ctx, &auth, "slack_post_message", &args, true)
+            .await
+            .unwrap();
+        assert_eq!(bound.arguments["channel"], id);
+        if channel.starts_with('@') {
+            assert!(bound.display.contains("@sam"));
+            assert_eq!(bound.bot_channel_id, None);
+        } else {
+            assert_eq!(bound.bot_channel_id.as_deref(), Some(id));
+        }
+    }
+    assert_eq!(
+        mock::methods(&calls),
+        ["users.list", "conversations.list", "conversations.list"]
+    );
+}

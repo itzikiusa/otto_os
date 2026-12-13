@@ -1,10 +1,6 @@
 <script lang="ts">
+  import { setDraftNavigation } from './draftNavigation';
   import { rowMenu } from '../../lib/rowMenu';
-  // Product Story Analysis page — left sidebar (Stories | Learnings toggle +
-  // story list + import) and a per-story workspace: ONE header band buckets the
-  // 13 sub-views into 4 workflow GROUPS (Story · Discover · Deliver · Log) —
-  // group tabs inline-start, the active group's sub-views as pills inline-end —
-  // with the selected sub-view's content below.
   import Icon from '../../lib/components/Icon.svelte';
   import { toastError } from '../../lib/toastError';
   import { tabKeys } from '../../lib/tabKeys';
@@ -246,10 +242,7 @@
     }
   }
 
-  // Learnings is one full-width view (its own filter control): ListDetail's
-  // empty rule gives it the page, so the Stories list keeps its phone state.
-
-  // Story search + tag filter state
+  // Stories retain their filters and phone selection while Learnings takes the full width.
   let storyQuery = $state('');
   let activeTagFilter = $state<string | null>(null);
 
@@ -257,6 +250,10 @@
   const allTags = $derived(collectAllTags(storyTagsMap));
   const filteredStories = $derived(filterStories(product.stories, storyTagsMap, storyQuery, activeTagFilter));
   const tree = $derived(buildTree(filteredStories));
+  setDraftNavigation({
+    outside: id => (!!storyQuery.trim() || !!activeTagFilter) && !filteredStories.some(s => s.id === id),
+    showCurrent: () => { activeTagFilter = null; storyQuery = ''; },
+  });
 
   /** Stories view with nothing at all to list: the empty list pane is hidden
    *  (≥641px) and the page EmptyState owns the ONE import CTA. */
@@ -281,10 +278,8 @@
     }
   });
 
-  // List/detail never opens onto an empty "pick one" pane: once a workspace's
-  // stories are in, restore the last story opened here (or the first in the
-  // tree). Once per workspace, so closing a story is respected. Not on phone —
-  // there the accordion's list panel is the landing view.
+  // Restore the last or first story once per workspace so closing a story sticks.
+  // Phones land on the list unless opening a specific story link.
   let autoPickedFor: string | null = null;
   $effect(() => {
     const w = ws.currentId;
@@ -623,7 +618,7 @@
               <Icon name="search" size={12} />
               <input
                 dir="auto"
-                type="search"
+                type="text" role="searchbox"
                 bind:value={storyQuery}
                 placeholder="Filter stories…"
                 aria-label="Filter stories"
@@ -755,7 +750,9 @@
     <!-- Content -->
     <div class="product-body">
       {#if product.view === 'learnings'}
-        <LazyMount lazy={LearningsLazy} what="the learnings" variant="panel" />
+        {#key JSON.stringify([auth.realUser?.id, auth.me?.id, ws.currentId])}
+          <LazyMount lazy={LearningsLazy} what="the learnings" variant="panel" />
+        {/key}
       {:else if storiesError && product.stories.length === 0}
         <LoadState what="stories" variant="page" loading={product.loadingStories} error={storiesError} empty onretry={() => void loadStories()} />
       {:else if noStories}

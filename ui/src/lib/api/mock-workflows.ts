@@ -116,16 +116,21 @@ export const workflowsMockRoutes: MockRoute[] = [
   { method: 'GET', re: /^\/workspaces\/([^/]+)\/workflow-runs\/queue$/, handle: () => ({ json: { max_parallel_runs: 4, queued: [] } }) },
   {
     method: 'GET', re: /^\/workspaces\/([^/]+)\/workflow-runs$/,
-    handle: (m) => ({
-      json: {
-        items: workflowsOf(m[1]).flatMap((w) => runsOf(w).map((r): RunListItem => ({
+    handle: (m, _body, q) => {
+      const status = q.get('status');
+      const workflow = q.get('workflow_id');
+      const terms = (q.get('q') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+      const items = workflowsOf(m[1]).flatMap((w) => runsOf(w).map((r): RunListItem => ({
           id: r.id, workflow_id: w.id, workflow_name: w.name, status: r.status, started_at: r.started_at, finished_at: r.finished_at ?? null,
           duration_ms: r.finished_at ? Date.parse(r.finished_at) - Date.parse(r.started_at) : null, trigger: 'manual',
           message: 'checkout times out on slow networks', current_step: r.status === 'running' ? 'Review' : null, error: r.error ?? null,
-        }))).sort((a, b) => b.started_at.localeCompare(a.started_at)),
-        next_cursor: null,
-      },
-    }),
+        }))).filter(r => {
+          if ((status && status !== r.status) || (workflow && workflow !== r.workflow_id)) return false;
+          const text = [r.id, r.workflow_name, r.message, r.error, r.current_step].join(' ').toLowerCase();
+          return terms.every(term => text.includes(term));
+        }).sort((a, b) => b.started_at.localeCompare(a.started_at));
+      return { json: { items, next_cursor: null } };
+    },
   },
   { method: 'GET', re: /^\/k8s\/monitor\/overview$/, handle: (_m, _b, q) => ({ json: k8sMonitorOverview(q.get('window') ?? '24h') }) },
   // Home's "Today" strip reads these three on every load; unmocked they made

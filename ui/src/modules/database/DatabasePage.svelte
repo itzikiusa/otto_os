@@ -33,7 +33,10 @@
   import { sshTabs } from './ssh-tabs.svelte';
   import { editorBar } from './workbenchBar.svelte';
   import { comparePin, toggleCompare } from './comparePin.svelte';
-  import { closeDbWithGuard } from './conn-close';
+  import { closeDbWithGuard } from '../../lib/database/conn-close';
+  import { connectionState, followTabs } from './workbenchTargets';
+  import { databaseName } from '../../lib/database/connectionTarget';
+  import CompactTargets from './CompactTargets.svelte';
   import { KIND_LABEL, type KindWithLabel } from '../../lib/database/kindLabel';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { buildDbCliSnippet, cliLabelForKind } from '../../lib/database/cliSnippet';
@@ -114,6 +117,11 @@
     const cliCmd = buildDbCliSnippet(c, { activeDb: database.selectedConnId === c.id ? database.activeDb : null });
     const cliName = cliLabelForKind(c.kind);
     return [
+      { label: c.name, disabled: true, hint: KIND_LABEL[c.kind] },
+      { label: database.testing ? 'Testing…' : 'Test', icon: 'plug', disabled: database.testing, action: () => void database.testConnection(c.id) },
+      ...(connectionAccess(c,'configure','admin') ? [{ label: 'Edit…', icon: 'edit', action: () => editConnection(c) }] : []),
+      ...tabCloseItems({ kind: 'db', id: c.id }),
+      { separator: true },
       { label: 'Open beside agents (split)', icon: 'split', action: () => openConnInAgents(c) },
       ...(connectionAccess(c,'shell') ? [{ label: 'Open terminal client', icon: 'terminal', action: () => void openTerminal(c) }] : []),
       ...(cliCmd && cliName ? [{ label: `Copy as ${cliName}`, icon: 'copy', action: () => void copyWithToast(cliCmd, `${cliName} command`) }] : []),
@@ -122,13 +130,13 @@
       ...popoutItems(`database/${c.id}`, c.name),
       ...(['mysql', 'clickhouse', 'postgres', 'mongodb'].includes(c.kind) ? [{ label: 'Processes…', icon: 'gauge', action: () => (processesFor = c) }] : []), // = processEngine (process-list stays out of this chunk)
       { separator: true },
-      ...(connectionAccess(c,'configure','admin') ? [{ label: 'Edit…', icon: 'edit', action: () => editConnection(c) }] : []),
       ...(auth.isRoot || connectionAccess(c,'manage_access','admin') ? [{ label: 'Access', icon: 'key', action: () => {accessFor=c;} }] : []),
     ];
   }
-  const tabCloseItems = (target: WorkbenchTabRef): MenuItem[] => workbenchTabCloseMenuItems(allWorkbenchTabs, target, { selectedDbId: database.selectedConnId, closeDb: (id) => void closeDbWithGuard(id), closeKafka: closeKafkaTab, closeSsh: (id) => sshTabs.close(id) });
+  const tabCloseItems = (target: WorkbenchTabRef): MenuItem[] => workbenchTabCloseMenuItems(allWorkbenchTabs, target, { selectedDbId: database.selectedConnId, closeDb: (id) => void closeDbWithGuard(id), closeKafka: closeKafkaTab, closeSsh: (id) => sshTabs.close(id) }, { includeRight: false })
+    .filter(item => !item.disabled && item.label !== 'Close all');
   function connMenu(e: MouseEvent, c: Connection): void {
-    ctxMenu.show(e, [...connItems(c), { separator: true }, ...tabCloseItems({ kind: 'db', id: c.id })]);
+    ctxMenu.show(e, connItems(c), { wide: true });
   }
 
   // ── The header's one ⋯ (grouped): view, query, connection, sidebar ───────
@@ -148,13 +156,7 @@
       ...(viewport.isMobile ? [...VIEWS.filter((v) => v.show()).map((v) => ({ label: v.label, checked: database.mainTab === v.id, action: () => database.setMainTab(v.id) })), { separator: true }] : []),
       ...query,
       { label: comparePin.value ? 'Clear comparison' : 'Compare results', icon: 'columns', title: 'Keep loaded results beside the current query', action: toggleCompare },
-      { separator: true },
-      { label: database.testing ? 'Testing connection…' : 'Test connection', icon: 'plug', disabled: database.testing, action: () => void database.testConnection() },
       ...(['mysql', 'postgres'].includes(c.kind) ? [{ label: 'Database changes', icon: 'branch', title: 'Reviewed database changes for this connection', action: () => (changesOpen = true) }] : []),
-      // Connection-specific tools live on the persistent tab, even for one DB.
-      { separator: true },
-      ...(viewport.navDrawer ? [{ label: 'All connections', icon: 'plug' as const, action: showConnections }] : []),
-      { label: 'Close connection', icon: 'x', title: 'Close this connection (its query tabs come back when you open it again)', action: () => void closeDbWithGuard(c.id) },
     ];
   }
 
@@ -192,24 +194,7 @@
     });
   });
 
-  // The state, in words: Connected · MySQL 8.0.36 · 14 ms / Connecting… /
-  // Can't connect — reason. Never a bare dot, never a spinner beside a Run
-  // that cannot work.
-  const connState = $derived.by(() => {
-    const st = database.activeConnStatus;
-    const c = database.selectedConn;
-    const engine = c ? (KIND_LABEL[c.kind as KindWithLabel] ?? c.kind) : '';
-    if (st?.phase === 'error') {
-      const reason = (st.error ?? '').replace(/\s+/g, ' ').trim();
-      return { word: 'Can’t connect', tone: 'danger', detail: reason.length > 70 ? `${reason.slice(0, 67)}…` : reason, tip: st.error ?? '' };
-    }
-    if (st?.phase === 'ready') {
-      const detail = [st.serverVersion ? `${engine} ${st.serverVersion}` : engine, st.latencyMs != null ? `${Math.round(st.latencyMs)} ms` : ''].filter(Boolean).join(' · ');
-      return { word: 'Connected', tone: 'success', detail, tip: detail };
-    }
-    if (st?.phase === 'idle') return { word: 'Not connected yet', tone: '', detail: engine, tip: '' };
-    return { word: 'Connecting…', tone: '', detail: engine, tip: '' };
-  });
+  const connState = $derived(connectionState());
   let retrying = $state(false);
   let errDetails = $state(false);
   async function retryConn(): Promise<void> {
@@ -227,12 +212,12 @@
     ctxMenu.show(e, items, { filter: items.length > 12, filterPlaceholder: 'Find a database' });
   }
   const dbChoice = $derived(database.isRedis ? database.keyspaces.length > 0 : !!database.capabilities?.sql && database.databaseNames.length > 0);
-  const activeDbLabel = $derived(database.isRedis ? (database.keyspaces.find((k) => k.id === database.activeDb)?.label ?? database.keyspaces[0]?.label ?? '') : (database.activeDb ?? 'default database'));
+  const activeDbLabel = $derived(database.isRedis ? (database.keyspaces.find((k) => k.id === database.activeDb)?.label ?? database.keyspaces[0]?.label ?? '') : databaseName(database.selectedConn, database.activeDb));
 
   /** A Kafka cluster's menu — its sidebar row and its open tab (right-click or ⋯). */
   function clusterMenu(e: MouseEvent, cl: BrokerCluster): void {
     ctxMenu.show(e, [
-      { label: 'Open', icon: 'split', action: () => openCluster(cl) },
+      { label: cl.name, disabled: true, hint: 'Kafka' },
       { label: 'Open in Message Brokers page', icon: 'split', action: () => openClusterStandalone(cl) },
       { separator: true },
       { label: 'Edit', icon: 'edit', action: () => editCluster(cl) },
@@ -244,6 +229,7 @@
   function sshMenu(e: MouseEvent, s: SshTab): void {
     const sc = sshConn(s.connId);
     ctxMenu.show(e, [
+      { label: s.name, disabled: true, hint: KIND_LABEL[s.kind as KindWithLabel] ?? s.kind },
       ...(sc ? [{ label: 'Reconnect', icon: 'refresh' as const, action: () => void openTerminal(sc, true) }, ...(connectionAccess(sc, 'configure', 'admin') ? [{ label: 'Edit…', icon: 'edit' as const, action: () => editConnection(sc) }] : []), { separator: true as const }] : []),
       ...tabCloseItems({ kind: 'ssh', id: s.connId }),
     ]);
@@ -430,8 +416,6 @@
   );
   const allWorkbenchTabs = $derived(orderedWorkbenchTabs(openConns.map((c) => c.id), brokers.openClusters.map((c) => c.id), database.sshTabs.map((s) => s.connId)));
 
-  // The unified workbench renders three kinds of tab: DB connections (openConns),
-  // Kafka clusters (brokers store), and ssh/custom terminals (database.sshTabs).
   const hasAnyTab = $derived(
     openConns.length > 0 || brokers.openClusters.length > 0 || database.sshTabs.length > 0,
   );
@@ -480,22 +464,12 @@
   );
   const connTabStop = (on: boolean, key: string): number => (on || (!connTabActive && firstConnTab === key) ? 0 : -1);
 
-  // The open-connections strip scrolls sideways with its scrollbar hidden, so a
-  // tab opened (or focused) past the right edge would be selected but invisible —
-  // with nothing hinting the strip scrolls. Bring the active tab into view
-  // whenever the selection or the set of open tabs changes.
   let connTabsEl = $state<HTMLElement | null>(null);
   $effect(() => {
     void database.selectedConnId;
     void database.activePane;
-    void openConns.length;
-    void brokers.openClusters.length;
-    void database.sshTabs.length;
-    const strip = connTabsEl;
-    if (!strip) return;
-    requestAnimationFrame(() =>
-      strip.querySelector<HTMLElement>('.conn-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }),
-    );
+    void allWorkbenchTabs;
+    if (connTabsEl) return followTabs(connTabsEl);
   });
 
   // Close a Kafka cluster tab; follow the brokers store's neighbour reselection
@@ -533,10 +507,16 @@
 <!-- Keep the active connection and its health beside Run. The tabs below
      always carry per-connection tools, even with a single connection. -->
 {#snippet viewTabs()}<Tabs size="s" label="Workbench view" tabs={VIEWS.filter((v) => v.show())} value={database.mainTab} onchange={(id) => database.setMainTab(id)} />{/snippet}
-<PageHeader title={workbenchTitle} more={headerMenu} tabs={viewport.isDesktop && database.selectedConn && database.activePane === null ? viewTabs : undefined}>
+{#snippet scopeTitle()}
+  {#if dbChoice}
+    <button class="compact-scope ellipsis" onclick={dbMenu} aria-haspopup="menu" title="Query database: {activeDbLabel}">{activeDbLabel} ▾</button>
+  {:else}
+    {activeDbLabel}
+  {/if}
+{/snippet}
+<PageHeader titleContent={viewport.isMobile && database.selectedConn && !database.activePane ? scopeTitle : undefined} title={workbenchTitle} more={headerMenu} tabs={viewport.isDesktop && database.selectedConn && database.activePane === null ? viewTabs : undefined}>
   {#snippet leading()}
-    <!-- A phone's lead is the list's Back (or ☰); All connections is under ⋯ there. -->
-    {#if !viewport.navDrawer}
+    {#if viewport.isDesktop}
       <button class="icon-btn" onclick={showConnections} aria-label="All connections" title="All connections">
         <Icon name="chevronLeft" size={16} />
       </button>
@@ -545,7 +525,10 @@
   {#snippet badge()}
     {#if database.selectedConn && database.activePane === null}
       <span class="db-conn-state" data-testid="db-conn-state" title={connState.tip}>
-        <span class="db-word {connState.tone}">{connState.word}</span>
+        <span class="db-word {connState.tone}">
+          {#if viewport.isPhone && connState.tone === 'success'}<Icon name="check" size={14} /><span class="sr-only">{connState.word}</span>
+          {:else}{connState.word}{/if}
+        </span>
         {#if connState.detail}<span class="db-sub ellipsis">{connState.tone === 'danger' ? '—' : '·'} {connState.detail}</span>{/if}
         {#if connState.tone === 'danger' && !viewport.isPhone}
           <!-- Can't connect: this one line says it; the raw error and the ways
@@ -557,7 +540,7 @@
         {#if database.isGuarded}
           <span class="db-sub" class:db-prod={database.isProd} data-testid="db-guard-chip">· {database.isProd ? 'Production' : 'Read-only'}</span>
         {/if}
-        {#if dbChoice}
+        {#if dbChoice && viewport.isDesktop}
           <button class="db-link" onclick={dbMenu} aria-haspopup="menu" title="Active database — queries run scoped to it">· {activeDbLabel}</button>
         {/if}
         {#if database.mainTab !== 'query'}
@@ -602,7 +585,8 @@
     {#snippet list()}
       <!-- Tables · Saved · History are the pane's views (its header); ⋯ holds
            Hide Tables ⌘B and Refresh schema. -->
-      <ListPane menu={sideMenu} testid="db-side">
+      <ListPane menu={sideMenu} testid="db-side"
+        onrefresh={database.sideTab === 'schema' ? () => database.refreshSchema() : undefined}>
         {#snippet views()}
           <Tabs size="s" label="Sidebar view" tabs={SIDE_TABS} value={database.sideTab === 'connections' ? 'schema' : database.sideTab} onchange={(id) => database.setSideTab(id)} />
         {/snippet}
@@ -617,6 +601,9 @@
       <!-- Restoring the open tabs, or about to go to the connection list. -->
       <LoadState what="the workbench" loading empty variant="page" />
     {:else}
+      {#if viewport.isMobile}
+        <CompactTargets {openConns} {sshConn} {openCluster} {connMenu} {clusterMenu} {sshMenu} onlibrary={showConnections} />
+      {:else}
       <!-- Unified tab strip: DB connections, Kafka clusters, and SSH/custom terminals -->
       <!-- Each tab is the main <button role="tab">; the status glyph, the ⋯ menu
            (the right-click menu, reachable without a mouse) and the close button
@@ -642,7 +629,7 @@
               <span class="conn-tab-word" aria-hidden="true" title={st.error}>Can’t connect</span>
             {/if}
             <button class="conn-tab-more" onclick={(e) => connMenu(e, c)} aria-haspopup="menu" aria-label="More actions for {c.name}" title="More actions for {c.name}"><Icon name="more" size={12} /></button>
-            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); void closeDbWithGuard(c.id); }} aria-label="Close connection tab" title="Close connection tab"><Icon name="x" size={12} /></button>
+            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); void closeDbWithGuard(c.id); }} aria-label="Close connection tab {c.name}" title="Close connection tab {c.name}"><Icon name="x" size={12} /></button>
           </div>
         {/each}
         {#each brokers.openClusters as cl (cl.id)}
@@ -654,7 +641,7 @@
               {#if envBadge(cl)}<EnvBadge env={cl.environment} readOnly={cl.read_only} />{/if}
             </button>
             <button class="conn-tab-more" onclick={(e) => clusterMenu(e, cl)} aria-haspopup="menu" aria-label="More actions for {cl.name}" title="More actions for {cl.name}"><Icon name="more" size={12} /></button>
-            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); closeKafkaTab(cl.id); }} aria-label="Close cluster tab" title="Close cluster tab"><Icon name="x" size={12} /></button>
+            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); closeKafkaTab(cl.id); }} aria-label="Close cluster tab {cl.name}" title="Close cluster tab {cl.name}"><Icon name="x" size={12} /></button>
           </div>
         {/each}
         {#each database.sshTabs as s (s.connId)}
@@ -669,10 +656,11 @@
             </button>
             {#if ended}<span id="ssh-st-{s.connId}" class="sr-only">Session ended</span><span class="conn-tab-word" aria-hidden="true" title="Session ended — click the connection or Reconnect to start a new one" data-testid="ssh-tab-ended">Ended</span>{/if}
             <button class="conn-tab-more" onclick={(e) => sshMenu(e, s)} aria-haspopup="menu" aria-label="More actions for {s.name}" title="More actions for {s.name}"><Icon name="more" size={12} /></button>
-            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); void sshTabs.close(s.connId); }} aria-label="Close terminal tab" title="Close terminal tab"><Icon name="x" size={12} /></button>
+            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); void sshTabs.close(s.connId); }} aria-label="Close terminal tab {s.name}" title="Close terminal tab {s.name}"><Icon name="x" size={12} /></button>
           </div>
         {/each}
       </div>
+      {/if}
 
       {#if database.activePane?.kind === 'kafka'}
         {#if activeCluster}
@@ -833,6 +821,18 @@
   .qe-stop {
     font-weight: 600;
   }
+  .compact-scope {
+    border: 0;
+    padding: 0;
+    max-width: 100%;
+    min-height: 44px;
+    background: none;
+    color: var(--accent-text);
+    font: inherit;
+    font-size: var(--fs-s);
+    cursor: pointer;
+  }
+  .conn-tab:global([data-clipped]):not(.active) :is(.conn-tab-close, .conn-tab-more) { visibility: hidden; }
   .db-link {
     border: 0;
     padding: 0;

@@ -388,3 +388,38 @@ async fn auth_test_reads_identity_and_granted_scopes() {
     assert_eq!(id.scopes, ["search:read", "im:history"]);
     assert!(id.bot_id.is_none());
 }
+
+#[tokio::test]
+async fn ambiguous_dm_never_opens_a_conversation_regardless_of_order() {
+    let mut members = vec![
+        json!({"id":"U00000001","name":"samuel","profile":{"display_name":"Sam"}}),
+        json!({"id":"U00000002","name":"sam","profile":{"display_name":"Other"}}),
+        json!({"id":"U00000003","name":"samantha","profile":{"display_name":"SAM"}}),
+    ];
+    for _ in 0..2 {
+        let (base, calls) = mock::serve(
+            vec![("users.list", json!({"ok":true,"members":members}))],
+            "users:read",
+        )
+        .await;
+        let api = SlackApi::with_base("fixture", &base);
+        let error = api.resolve_channel(false, "@sam").await.unwrap_err();
+        for id in ["U00000001", "U00000002", "U00000003"] {
+            assert!(error.code.contains(id), "{error}");
+        }
+        assert_eq!(mock::methods(&calls), ["users.list"]);
+        members.reverse();
+    }
+    let (base, calls) = mock::serve(
+        vec![(
+            "users.list",
+            json!({"ok":true,"members":[members[0]], "response_metadata":{"next_cursor":"more"}}),
+        )],
+        "users:read",
+    )
+    .await;
+    let api = SlackApi::with_base("fixture", &base);
+    let error = api.resolve_channel(false, "@sam").await.unwrap_err();
+    assert!(error.code.contains("Incomplete"));
+    assert!(mock::methods(&calls).iter().all(|m| m == "users.list"));
+}

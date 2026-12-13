@@ -1,4 +1,4 @@
-//! Bind a force-push decision to immutable source and destination identities.
+//! Bind a push decision to immutable source and destination identities.
 //! Only local reads happen before confirmation; the final command cannot follow
 //! a later checkout, commit, upstream edit or background tracking-ref update.
 
@@ -16,6 +16,9 @@ pub struct PushTarget {
     pub destination_ref: String,
     /// Hash instead of a URL: Git URLs can contain credentials.
     pub destination_hash: String,
+    /// Also bind upstream changes that leave push.default=current unchanged.
+    #[serde(default)]
+    pub upstream_hash: String,
     pub remote_sha: Option<String>,
 }
 
@@ -193,22 +196,19 @@ impl LocalGit {
         Ok(GitConfigMap::parse_null(&out))
     }
 
-    /// Read one branch's ordinary single-ref push destination. Ambiguous or
-    /// multi-ref modes can still use normal push, but never the force dialog.
+    /// Read the checked-out branch's single-ref push destination.
     pub async fn push_target(&self) -> Result<PushTarget> {
         Ok(self.push_target_with_url().await?.0)
     }
 
     /// The target, its single push URL and the local tracking ref the
-    /// destination maps to (if any).
-    async fn push_target_with_url(&self) -> Result<(PushTarget, String, Option<String>)> {
+    /// destination maps to (if any), and whether the branch has no upstream.
+    async fn push_target_with_url(&self) -> Result<(PushTarget, String, Option<String>, bool)> {
         let (cfg, branch) = tokio::join!(self.read_config(), self.current_branch());
         let cfg = cfg?;
         let branch = branch?;
         if branch == "HEAD" {
-            return Err(Error::Conflict(
-                "check out a branch before force pushing".into(),
-            ));
+            return Err(Error::Conflict("check out a branch before pushing".into()));
         }
         let source_ref = format!("refs/heads/{branch}");
         let source_sha = self
@@ -244,9 +244,7 @@ impl LocalGit {
             .await?;
         let urls: Vec<_> = urls.lines().filter(|s| !s.is_empty()).collect();
         if urls.len() != 1 {
-            return Err(Error::Conflict(
-                "force retry requires exactly one push URL".into(),
-            ));
+            return Err(Error::Conflict("push requires exactly one push URL".into()));
         }
         let url = urls[0].to_string();
         // A resolved URL handed back to `git push` can be rewritten a second
@@ -263,7 +261,7 @@ impl LocalGit {
             url.starts_with(prefix) || raw_urls.iter().any(|raw| raw.starts_with(prefix))
         });
         if rewrite_applies {
-            return Err(Error::Conflict("force retry cannot pin a URL with Git URL rewriting configured — review and push with your Git client".into()));
+            return Err(Error::Conflict("push cannot pin a URL with Git URL rewriting configured — review and push with your Git client".into()));
         }
         let destination_hash = hex::encode(Sha256::digest(url.as_bytes()));
         // Reverse the fetch mapping to locate this destination's tracking ref.
@@ -289,6 +287,12 @@ impl LocalGit {
                 }
             }
         }
+        let upstream_hash = hex::encode(Sha256::digest(format!(
+            "{}\0{}\0{}",
+            upstream_remote.as_deref().unwrap_or_default(),
+            merge.as_deref().unwrap_or_default(),
+            tracking.as_deref().unwrap_or_default()
+        )));
         let remote_sha = match &tracking {
             Some(r) => {
                 let (ok, out, _, _) = self
@@ -309,11 +313,89 @@ impl LocalGit {
                 remote,
                 destination_ref,
                 destination_hash,
+                upstream_hash,
                 remote_sha,
             },
             url,
             tracking,
+            merge.is_none(),
         ))
+    }
+
+    /// A normal push keeps git's fast-forward and submodule checks. Name both
+    /// endpoints explicitly so neither HEAD nor a remote edit can redirect it
+    /// between local validation and the network process starting.
+    pub(crate) async fn push_reviewed(
+        &self,
+        token: Option<TransportCredential>,
+        expected: &PushTarget,
+    ) -> Result<()> {
+        let (fresh, url, tracking, publish) =
+            self.push_target_with_url().await.map_err(|_| changed())?;
+        if &fresh != expected {
+            return Err(changed());
+        }
+        let refspec = format!("{}:{}", fresh.source_sha, fresh.destination_ref);
+        let askpass = token.as_ref().map(AskPass::new).transpose()?;
+        let envs = askpass.as_ref().map(AskPass::envs).unwrap_or_default();
+        let (ok, out, err, code) = self
+            .run_raw_class(
+                &[
+                    "push",
+                    "--no-follow-tags",
+                    "--no-mirror",
+                    "--recurse-submodules=check",
+                    "--",
+                    &url,
+                    &refspec,
+                ],
+                &envs,
+                SpawnClass::Remote,
+            )
+            .await?;
+        if !ok {
+            return Err(push_err(&err, &out, code));
+        }
+        // A URL push does not maintain tracking refs. Only advance the
+        // observed remote ref if it still has the value reviewed locally.
+        if let Some(reference) = tracking.filter(|r| r.starts_with("refs/remotes/")) {
+            let old = fresh.remote_sha.as_deref().unwrap_or_default();
+            let advanced = self
+                .run_raw_class(
+                    &[
+                        "update-ref",
+                        "--no-deref",
+                        &reference,
+                        &fresh.source_sha,
+                        old,
+                    ],
+                    &[],
+                    SpawnClass::LocalWrite,
+                )
+                .await
+                .is_ok_and(|(ok, ..)| ok);
+            if publish && advanced {
+                // SHA:ref cannot use push -u. Never reconfigure another
+                // checkout or overwrite an upstream set during the push.
+                let mut landed = fresh;
+                landed.remote_sha = Some(landed.source_sha.clone());
+                if self.push_target().await.is_ok_and(|now| now == landed) {
+                    let _ = self
+                        .run_raw_class(
+                            &[
+                                "branch",
+                                &format!("--set-upstream-to={reference}"),
+                                "--",
+                                &landed.branch,
+                            ],
+                            &[],
+                            SpawnClass::LocalWrite,
+                        )
+                        .await;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Prepare exact argv without sending anything. An explicit lease binds the
@@ -325,7 +407,7 @@ impl LocalGit {
         &self,
         expected: &PushTarget,
     ) -> Result<(Vec<String>, String)> {
-        let (fresh, url, tracking) = self.push_target_with_url().await.map_err(|_| changed())?;
+        let (fresh, url, tracking, _) = self.push_target_with_url().await.map_err(|_| changed())?;
         if &fresh != expected {
             return Err(changed());
         }

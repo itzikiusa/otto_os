@@ -23,10 +23,13 @@ export async function confirmRun(
   sql: string,
   conn: Pick<Connection, 'kind' | 'name' | 'environment' | 'read_only'> | null = database.selectedConn,
   connId?: string | null,
+  target?: { label: string; activeDb: string | null; current: () => boolean; onChanged: () => void },
 ): Promise<boolean> {
   const kind = conn?.kind ?? null;
+  const node = target ? target.activeDb : database.activeDb;
+  const destination = target ? target.label + '\n\n' : '';
   if ((kind === 'mysql' || kind === 'postgres') && txShape(sql, kind)?.unclosed) {
-    const ok = await confirmer.ask(txUnclosedWarning(kind), {
+    const ok = await confirmer.ask(destination + txUnclosedWarning(kind), {
       title: 'The transaction will be rolled back',
       confirmLabel: 'Run anyway',
       cancelLabel: 'Cancel',
@@ -38,20 +41,25 @@ export async function confirmRun(
   if (!runSafety.confirmDestructive || guarded) return true;
   const risky = destructiveStatements(sql, kind);
   if (risky.length === 0) return true;
-  const message = destructiveMessage(risky, conn?.name ?? 'this connection');
+  const message = destination + destructiveMessage(risky, conn?.name ?? 'this connection');
   const title = risky.length === 1 ? 'Run a destructive statement?' : 'Run destructive statements?';
   const ask = (m: string) => confirmer.ask(m, { title, confirmLabel: 'Run', cancelLabel: 'Cancel', danger: true });
   const preview = connId && risky.length === 1 ? previewSelect(risky[0].sql, kind) : null;
   if (!preview) return ask(message);
   const options = [{ label: 'Count rows', value: 'count' }, { label: 'Run', value: 'run', kind: 'danger' as const }];
   const pick = (await confirmer.choose(message, { title, options })).value;
-  return pick === 'count' ? ask(`${message}\n\n${await countRows(connId!, preview.count)}`) : pick === 'run';
+  if (pick !== 'count') return pick === 'run';
+  // Check again before sending even a read-only preview.
+  if (target && !target.current()) { target.onChanged(); return false; }
+  const count = await countRows(connId!, preview.count, node);
+  if (target && !target.current()) { target.onChanged(); return false; }
+  return ask(`${message}\n\n${count}`);
 }
 
 /** "It touches 1,204 rows right now." — the read-only COUNT of a preview. */
-async function countRows(connId: string, sql: string): Promise<string> {
+async function countRows(connId: string, sql: string, node: string | null): Promise<string> {
   try {
-    const res = await api.post<QueryResult>(`${database.connBase(connId)}/query`, { statement: sql, node: database.activeDb || null, read_only: true, max_rows: 1 });
+    const res = await api.post<QueryResult>(`${database.connBase(connId)}/query`, { statement: sql, node: node || null, read_only: true, max_rows: 1 });
     const n = Number(res.rows?.[0]?.[0]);
     return Number.isFinite(n) ? `It touches ${plural(n, 'row')} right now.` : 'Couldn’t read the row count.';
   } catch (e) {

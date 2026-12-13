@@ -51,6 +51,8 @@ export function gridStep(v: GridView): GridStep {
     // The viewer that sized the PTY left: authority is sticky server-side,
     // so only a claim moves it — the visible primary pane takes it back.
     claim: acts && v.visible && v.differs && v.owner === 'none',
-    foreign: acts && v.differs && v.owner === 'other',
+    // A server may acknowledge ownership before applying dimensions. Keep
+    // the mismatch visible through that intermediate step.
+    foreign: acts && v.differs && (v.owner === 'other' || (v.owner === 'self' && owed)),
   };
 }

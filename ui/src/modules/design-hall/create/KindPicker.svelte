@@ -1,5 +1,5 @@
 <script lang="ts">
-  // "Choose what to make myself": four big choices. Character and Object show
+  // "Choose what to make myself": available choices. Character and Object show
   // real pictures Otto Forge made (a knight and a chest); Voice and Sound show
   // plain icons — nothing drawn that could pass for a result.
   import { untrack } from 'svelte';
@@ -13,7 +13,7 @@
   const KINDS = [
     { id: 'character', label: 'Person', hint: 'Someone who can move and talk', img: knight, icon: null, to: createHref('new', 'character') },
     { id: 'object', label: 'Thing', hint: 'Like a sword or a chest', img: chest, icon: null, to: createHref('new', 'object') },
-    { id: 'voice', label: 'Voice', hint: 'Make someone talk', img: null, icon: 'mic', to: createHref('voice') },
+    { id: 'voice', label: 'Voice', hint: 'Write a line, then generate speech', img: null, icon: 'mic', to: createHref('voice') },
     { id: 'sound', label: 'Sound & music', hint: 'Noises and songs for a place', img: null, icon: 'volume', to: createHref('sound') },
   ] as const;
 
@@ -27,13 +27,13 @@
 <h1 class="cr-h1">What do you want to make?</h1>
 <p class="cr-sub">Pick one thing.</p>
 <div class="kp">
-  {#each KINDS as k (k.id)}
-    <button type="button" class="kp-card" class:kp-later={k.id === 'sound' && createStore.soundReady === false} onclick={() => router.go(k.to)} data-testid={`create-kind-${k.id}`}>
+  {#each KINDS.filter((item) => item.id !== 'sound' || createStore.soundReady) as k (k.id)}
+    <button type="button" class="kp-card" onclick={() => router.go(k.to)} data-testid={`create-kind-${k.id}`}>
       <span class="kp-pic" aria-hidden="true">
         {#if k.img}<img src={k.img} alt="" />{:else if k.icon}<Icon name={k.icon} size={24} />{/if}
       </span>
       <b>{k.label}</b>
-      <small>{k.id === 'sound' && createStore.soundReady === false ? 'Not ready yet' : k.hint}</small>
+      <small>{k.hint}</small>
     </button>
   {/each}
 </div>
@@ -41,7 +41,7 @@
 <style>
   .kp {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
     gap: var(--sp-3);
   }
   .kp-card {
@@ -58,9 +58,6 @@
     text-align: center;
     cursor: pointer;
     box-shadow: var(--shadow-card);
-  }
-  .kp-later {
-    opacity: 0.6;
   }
   .kp-card:hover,
   .kp-card:focus-visible {
@@ -96,7 +93,7 @@
   }
   @media (max-height: 500px) and (orientation: landscape) {
     .kp {
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
     }
     .kp-pic {
       aspect-ratio: 4 / 3;

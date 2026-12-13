@@ -1,7 +1,13 @@
+<script module lang="ts">
+  // A quick return to this sheet makes its last success message obsolete.
+  let lastSaveNotice: number | undefined;
+</script>
+
 <script lang="ts">
   // Skills Lab → Evaluator → ⋯ → Evaluator defaults: the validations, improver
   // agent, iterations and validation passes pre-filled into the start form
   // (was Settings → Skills evaluator; that route now opens this sheet).
+  import { onMount } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { toastError } from '../../lib/toastError';
   import { guardUnsaved } from '../../lib/leaveGuard';
@@ -46,8 +52,12 @@
     return '';
   });
 
-  $effect(() => {
+  onMount(() => {
+    if (lastSaveNotice !== undefined) toasts.dismiss(lastSaveNotice);
+    lastSaveNotice = undefined;
     void load();
+    // Keep feedback, including failed saves, clear of Cancel and Save.
+    return toasts.setPhoneLift(92);
   });
 
   async function load(): Promise<void> {
@@ -105,7 +115,7 @@
       };
       cfg = await skillsEvalApi.putConfig(body);
       savedKey = formKey(cfg);
-      toasts.success('Skills evaluator defaults saved', 'New runs start from these.');
+      lastSaveNotice = toasts.success('Skills evaluator defaults saved', 'New runs start from these.');
       onclose();
     } catch (e) {
       toastError('Couldn’t save the evaluator defaults', e);
@@ -115,6 +125,7 @@
   }
 
   async function close(): Promise<void> {
+    if (saving) return;
     if (dirty && !(await confirmer.ask('Your changes to the evaluator defaults are not saved.', { title: 'Discard unsaved changes?', danger: true, confirmLabel: 'Discard', cancelLabel: 'Keep editing' }))) return;
     onclose();
   }
@@ -122,7 +133,7 @@
 
 <Modal title="Evaluator defaults" width={640} height={620} onclose={close} dismissable={!saving}>
   <p class="intro">Each validation runs as its own agent (one per CLI selected); the improver edits the skill between iterations. New runs in the Evaluator start from these, and you can change them per run.</p>
-  <div class="eval-body" data-testid="eval-defaults">
+  <div class="eval-body" data-testid="eval-defaults" inert={saving} aria-busy={saving}>
   {#if !cfg}
     <LoadState what="Skills evaluator defaults" {loading} error={loadError} empty onretry={() => void load()} rows={3} />
   {:else}

@@ -1,4 +1,21 @@
 import { expect, type APIRequestContext } from '@playwright/test';
+import { validateMcpApprovalFixture } from './mcp-fixture-contract';
+import type { McpOttoServerStatus } from '../src/lib/api/types/mcp';
+import { apiCtx } from './seed';
+
+/** Uses only the test slot's disposable daemon, before any mock interception. */
+export async function checkApprovalFixture(fixture: unknown): Promise<McpOttoServerStatus> {
+  const { ctx, base } = await apiCtx();
+  try {
+    const response = await ctx.get(`${base}/api/v1/mcp/otto-server`);
+    expect(response.ok(), 'MCP fixture gap — isolated catalog unavailable').toBeTruthy();
+    const catalog = await response.json() as McpOttoServerStatus;
+    validateMcpApprovalFixture(catalog, fixture);
+    return catalog;
+  } finally {
+    await ctx.dispose();
+  }
+}
 
 // All real catalog writers on the shared isolated daemon add the SAME set.
 // PATCH replaces the catalog, so separate read/union/write calls with different

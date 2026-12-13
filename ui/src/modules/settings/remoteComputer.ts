@@ -64,3 +64,24 @@ export function tailnetMacs(status: Pick<PhoneAccessStatus, 'self_name' | 'devic
   }
   return [...results];
 }
+
+/** Offer to remove a plain subpath. Never interpret an invite, userinfo or
+ * credentials as an address suggestion. Revalidate the host independently. */
+export function remoteSuggestion(raw: string, current: string): string | null {
+  const match = /^(https:\/\/[^/]+)\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)*\/?$/i.exec(raw.trim());
+  return match ? parseRemote(match[1], current).origin : null;
+}
+
+// Keep labels local, per account, separate from the validated URL list so
+// older clients can still open saved computers.
+export function remoteLabels(raw: string | null, origins: string[]): Record<string, string> {
+  try {
+    const values = JSON.parse(raw || '{}');
+    return Object.fromEntries(origins.flatMap((origin) => {
+      const name = values?.[origin];
+      return typeof name === 'string' && name.trim() ? [[origin, name.trim().slice(0, 64)]] : [];
+    }));
+  } catch {
+    return {};
+  }
+}

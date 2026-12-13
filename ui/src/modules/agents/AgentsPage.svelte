@@ -17,7 +17,6 @@
   import { lsGet, lsSet } from '../../lib/storage';
   import { initialSelection, rememberSelection } from '../../lib/lastSelection';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
-  import Splits from './Splits.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { startThreadFeeds, threadFeeds } from './threadFeeds.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -40,6 +39,10 @@
   import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
   import { layout } from '../../lib/stores/splitLayout.svelte';
 
+  // The empty coach, tiled mode and the phone inbox need no split renderer.
+  // Start a restored pane's import during workspace discovery.
+  const Splits = lazyComponent(() => import('./Splits.svelte'));
+  $effect(() => { if (ws.viewMode === 'tabs' && (ws.panes.length || router.parts[1])) Splits.prefetch(); });
   const TiledView = lazyComponent(() => import('./TiledView.svelte'));
   const FirstRunCoach = lazyComponent(() => import('./FirstRunCoach.svelte'));
 
@@ -374,7 +377,7 @@
       />
     {/if}
   {:else}
-    <Splits />
+    <LazyMount lazy={Splits} what="session panes" variant="panel" props={{}} />
   {/if}
   </div>
   </ListDetail>

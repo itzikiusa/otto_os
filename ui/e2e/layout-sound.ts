@@ -96,3 +96,55 @@ export async function expectLayoutSound(page: Page, root = '.center', opts: { mi
   const problems = await layoutReport(page, root, opts);
   if (problems.length) throw new Error(`layout not sound at ${page.viewportSize()?.width} px:\n  ${problems.join('\n  ')}`);
 }
+
+/** Check actual browser hit testing as well as layout rectangles. Pass a
+ *  specific set of visible actions so an absent control cannot pass silently.
+ *  Record every receiving element, including transparent interceptors. */
+export async function pointerDestinations(actions: import('@playwright/test').Locator, revealTabs = false) {
+  return actions.evaluateAll((nodes, revealTabs) => {
+    function label(node: Element | null) {
+      if (!node) return '(outside viewport)';
+      const name = node.getAttribute('data-testid') || node.getAttribute('aria-label')
+        || node.id || node.textContent?.trim().slice(0, 48) || node.getAttribute('class') || '';
+      return node.tagName.toLowerCase() + ' ' + name;
+    }
+    return nodes.flatMap(target => {
+      // A long horizontal tab strip exposes More tabs while later choices
+      // are scrolled out. Bring each tab into its own scroller for the probe,
+      // then put it back. Never move the page or dismiss an overlay.
+      let r = target.getBoundingClientRect();
+      let restore: (() => void) | undefined;
+      if (revealTabs && target.matches('[role=tab]')) {
+        for (let p = target.parentElement; p; p = p.parentElement) {
+          if (!/auto|scroll/.test(getComputedStyle(p).overflowX) || p.scrollWidth <= p.clientWidth) continue;
+          const strip = p;
+          const frame = strip.getBoundingClientRect();
+          if (r.left < frame.left || r.right > frame.right) {
+            const left = strip.scrollLeft;
+            strip.scrollTo({ left: left + r.left - frame.left - (frame.width - r.width) / 2, behavior: 'instant' });
+            restore = () => strip.scrollTo({ left, behavior: 'instant' });
+            r = target.getBoundingClientRect();
+          }
+          break;
+        }
+      }
+      const inset = Math.min(r.width, r.height) * 0.23;
+      const points = [
+        ['center', r.left + r.width / 2, r.top + r.height / 2],
+        ['top left', r.left + inset, r.top + inset],
+        ['top right', r.right - inset, r.top + inset],
+        ['bottom left', r.left + inset, r.bottom - inset],
+        ['bottom right', r.right - inset, r.bottom - inset],
+      ] as const;
+      const probes = points.map(([point, x, y]) => {
+        const hit = document.elementFromPoint(x, y);
+        const vv = window.visualViewport;
+        const visible = !vv || (x >= vv.offsetLeft && y >= vv.offsetTop && x < vv.offsetLeft + vv.width && y < vv.offsetTop + vv.height);
+        const ok = visible && !!hit && (target.contains(hit) || (hit.closest('label')?.control === target));
+        return { target: label(target), point, x: Math.round(x), y: Math.round(y), received: label(hit), visible, revealed: !!restore, ok };
+      });
+      restore?.();
+      return probes;
+    });
+  }, revealTabs);
+}

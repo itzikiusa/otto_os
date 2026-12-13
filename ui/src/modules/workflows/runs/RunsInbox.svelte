@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import InboxFold from '../../../lib/components/InboxFold.svelte';
@@ -13,7 +13,7 @@
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import type { ActiveWorkflowRun, RunListPage } from '../../../lib/api/types';
   import RunRow from './RunRow.svelte';
-  import { matchesRunFilter, mergeRecentPage, type RunStatusFilter } from './inboxFilter';
+  import { matchesRunFilter, mergeRecentPage, type RunQueuePosition, type RunStatusFilter } from './inboxFilter';
   import { fromActive, fromHistory, inboxFold, inboxFolds, type InboxRun } from './runWords';
   import { markInboxSeen, seenRuns } from './seenRuns';
 
@@ -21,19 +21,33 @@
     workspaceId: string;
     active: readonly ActiveWorkflowRun[];
     workflows: readonly { id: string; name: string }[];
-    onopen: (workflowId: string, runId: string) => void;
+    onopen: (workflowId: string, runId: string, position: RunQueuePosition) => void;
+    restore: RunQueuePosition | null;
+    query: string;
+    statusFilter: RunStatusFilter;
     menu?: (run: InboxRun) => MenuItem[];
     onrun?: () => void;
     onnewworkflow?: () => void;
     workflowFilter?: string | null;
     refreshKey?: number;
   }
-  let { workspaceId, active, workflows, onopen, menu, onrun, onnewworkflow, workflowFilter = $bindable(null), refreshKey = 0 }: Props = $props();
+  let { workspaceId, restore, query = $bindable(), statusFilter = $bindable(), active, workflows, onopen, menu, onrun, onnewworkflow, workflowFilter = $bindable(null), refreshKey = 0 }: Props = $props();
 
   const unread = seenRuns();
   onDestroy(markInboxSeen);
   const isUnread = (r: InboxRun) => unread(r.id, r.finishedAt);
-  const openRow = (r: InboxRun) => onopen(r.workflowId, r.id);
+  const saved = untrack(() => restore);
+  const openRow = (r: InboxRun) => onopen(r.workflowId, r.id, {
+    workspaceId, focusId: r.id,
+    scrollTop: searchEl?.closest('.page-body')?.scrollTop ?? 0,
+    recent, recentKey, next, loadedMore,
+  });
+  onMount(() => {
+    if (!saved) return;
+    const scroller = searchEl?.closest('.page-body');
+    if (scroller) scroller.scrollTop = saved.scrollTop;
+    focusRunRow(saved.focusId);
+  });
 
   const STATUS_CHIPS: { id: RunStatusFilter; label: string; apiStatus?: string }[] = [
     { id: 'all', label: 'All' },
@@ -43,16 +57,15 @@
     { id: 'canceled', label: 'Canceled', apiStatus: 'canceled' },
   ];
 
-  let query = $state('');
-  let q = $state('');
-  let statusFilter = $state<RunStatusFilter>('all');
-  let recent = $state<InboxRun[]>([]);
-  let recentKey = $state('');
-  let next = $state<string | null>(null);
+  let q = $state(untrack(() => query.trim()));
+  let recent = $state<InboxRun[]>(saved?.recent ?? []);
+  let recentKey = $state(saved?.recentKey ?? '');
+  let next = $state<string | null>(saved?.next ?? null);
   let loading = $state(true);
   let error = $state<string | null>(null);
   let moreError = $state<string | null>(null);
   let loadingMore = $state(false);
+  let restoring = saved?.loadedMore ?? false;
   let loadedMore = $state(false);
   let reload = $state(0);
   let searchEl = $state<HTMLInputElement | null>(null);
@@ -87,7 +100,11 @@
     moreAc?.abort();
     moreAc = null;
     loading = true;
-    loadedMore = false;
+    // Keep the pages already read across one trip to the detail. The live
+    // query refreshes page one as usual. Further filter changes reset paging.
+    const resumeTail = restoring && saved?.recentKey === key;
+    restoring = false;
+    loadedMore = resumeTail;
     loadingMore = false;
     error = null;
     moreError = null;
@@ -100,7 +117,7 @@
       loading = false;
       return;
     }
-    let firstFetch = true;
+    let firstFetch = !resumeTail;
     const poller = liveQuery({
       on: ['workflow_run_updated'],
       match: (ev: LiveEvent) => ev.workspace_id === wid && typeof ev.status === 'string' && TERMINAL.has(ev.status),
@@ -209,7 +226,7 @@
     focusedRunId = id;
     const rowEl = document.querySelector<HTMLElement>(`[data-run-id="${CSS.escape(id)}"]`);
     const btn = rowEl?.querySelector<HTMLButtonElement>('button.tr-main') ?? rowEl;
-    btn?.focus();
+    btn?.focus({ preventScroll: true });
     rowEl?.scrollIntoView({ block: 'nearest' });
   }
 

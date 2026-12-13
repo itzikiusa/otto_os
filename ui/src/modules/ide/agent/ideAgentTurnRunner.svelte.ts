@@ -171,6 +171,7 @@ export async function ensureIdeRuntimeSession(opts: {
     }
   }
   const created = await runtimeThreads.start(opts.wsId, {
+    usageSurface: 'ide',
     provider: opts.targetProvider,
     cwd: opts.localCwd,
     title: summarizeIdeThreadTitle(opts.seedTitle, opts.targetProvider),
@@ -286,6 +287,7 @@ export async function executeIdePromptSend(opts: {
   if (!opts.currentSessionId && composerUi?.council.ready) {
     const seats = await composerUi.council.start(opts.wsId, {
       prompt: opts.fullPrompt,
+      usage_surface: 'ide',
       title: summarizeIdeThreadTitle(opts.seedText, opts.provider),
       cwd: opts.localCwd,
       ...(pics.length > 0 ? { images: pics } : {}),
@@ -332,6 +334,7 @@ export async function executeIdePromptSend(opts: {
 
   const meta: Record<string, unknown> = {
     surface: 'threads',
+    usage_surface: 'ide',
     interaction_mode: opts.interactionMode,
     ...(opts.localCwd ? { ide_root: opts.localCwd } : {}),
     ...(opts.model ? { model: opts.model } : {}),

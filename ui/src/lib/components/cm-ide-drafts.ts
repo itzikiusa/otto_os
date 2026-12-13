@@ -434,34 +434,54 @@ function normalizeDiagPathKey(rootPath: string | null | undefined, filePath: str
   return cleanRoot ? `${cleanRoot}::${absFile}` : absFile;
 }
 
-/** Record that a live pooled/direct LSP session has published authoritative diagnostics for `(rootPath, filePath)`. */
-export function markLiveLspDiagnostics(rootPath: string | null | undefined, filePath: string): void {
+// A ready client owns live diagnostics before the first server report. This
+// suppresses duplicate CLI checks but cannot yet justify a green status.
+const reportedDiagnostics = new Set<string>();
+export const IDE_DIAGNOSTICS_CHANGED = 'otto-ide-diagnostics-changed';
+function notifyDiagnosticsChange(): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(IDE_DIAGNOSTICS_CHANGED));
+  }
+}
+
+export function hasReportedLspDiagnostics(rootPath: string | null | undefined, filePath: string): boolean {
+  return reportedDiagnostics.has(resolveDiagAbsPath(rootPath, filePath));
+}
+
+export function markLiveLspDiagnostics(rootPath: string | null | undefined, filePath: string, published = true): void {
   if (!filePath) return;
   const absFile = resolveDiagAbsPath(rootPath, filePath);
   liveLspDiagKeys.add(normalizeDiagPathKey(rootPath, filePath));
   liveLspDiagKeys.add(absFile);
+  if (published && !reportedDiagnostics.has(absFile)) {
+    reportedDiagnostics.add(absFile);
+    notifyDiagnosticsChange();
+  }
 }
 
 /** Clear live LSP diagnostic ownership for a specific file, a root, or all sessions. */
 export function clearLiveLspDiagnostics(rootPath?: string | null, filePath?: string | null): void {
+  const count = reportedDiagnostics.size;
   if (!rootPath && !filePath) {
     liveLspDiagKeys.clear();
-    return;
-  }
-  if (filePath) {
+    reportedDiagnostics.clear();
+  } else if (filePath) {
     const absFile = resolveDiagAbsPath(rootPath, filePath);
     liveLspDiagKeys.delete(normalizeDiagPathKey(rootPath, filePath));
     liveLspDiagKeys.delete(absFile);
-    return;
-  }
-  const cleanRoot = (rootPath ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
-  const prefix = `${cleanRoot}::`;
-  const pathPrefix = `${cleanRoot}/`;
-  for (const k of [...liveLspDiagKeys]) {
-    if (k.startsWith(prefix) || (cleanRoot && (k === cleanRoot || k.startsWith(pathPrefix)))) {
-      liveLspDiagKeys.delete(k);
+    reportedDiagnostics.delete(absFile);
+  } else {
+    const cleanRoot = (rootPath ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const prefix = `${cleanRoot}::`;
+    const pathPrefix = `${cleanRoot}/`;
+    for (const k of liveLspDiagKeys) {
+      if (k.startsWith(prefix) || (cleanRoot && (k === cleanRoot || k.startsWith(pathPrefix)))) {
+        liveLspDiagKeys.delete(k);
+        reportedDiagnostics.delete(k.startsWith(prefix) ? k.slice(prefix.length) : k);
+      }
     }
   }
+  if (reportedDiagnostics.size !== count) notifyDiagnosticsChange();
 }
 
 /** True when an active LSP client already owns diagnostics for `(rootPath, filePath)`. */

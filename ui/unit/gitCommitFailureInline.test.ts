@@ -13,7 +13,7 @@ function harness(fail: boolean) {
   const ctx = componentFunctions(WIP, ['commit'], {
     composerMessage: (subject: string) => subject,
     repoId: 'r1', committing: false, staging: false, subject: 'feat: x', body: '', virtualAll: false, inStaged: [], amend: false,
-    signCfg: null, signOn: false, pushTarget: null, commitError: 'an older failure', draftedAt: null, selectedPath: null,
+    signCfg: null, signOn: false, preview: () => null, branchName: "feature", commitError: 'an older failure', draftedAt: null, selectedPath: null,
     git: { commit: async () => { if (fail) throw { status: 409, message: REPORT }; return { sha: 'a'.repeat(40), status: { branch: null } }; } },
     loadErrorText: (e: { message: string }) => e.message,
     toasts: { error: (t: string, b: string) => errors.push([t, b]), success: () => {}, push: () => {} }, amendPublished: null,

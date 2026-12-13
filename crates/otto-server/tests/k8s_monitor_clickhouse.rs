@@ -85,6 +85,7 @@ async fn every_query_builder_runs_on_a_real_clickhouse() {
     let tmp = tempfile::tempdir().unwrap();
     let engine = UsageEngine::start(
         UsageConfig {
+            retain_session_titles: true,
             enabled: true,
             retention_days: 7,
             metrics_interval_secs: 3600,
@@ -444,6 +445,7 @@ async fn start_engine(tmp: &tempfile::TempDir) -> Option<Arc<UsageEngine>> {
     }
     let engine = UsageEngine::start(
         UsageConfig {
+            retain_session_titles: true,
             enabled: true,
             retention_days: 7,
             metrics_interval_secs: 3600,

@@ -40,7 +40,7 @@ use crate::state::ServerCtx;
 // ===========================================================================
 
 /// `otto-plugin.json` on disk.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PluginManifestFile {
     pub slug: String,
     pub name: String,
@@ -743,7 +743,8 @@ pub fn api_routes() -> Router<ServerCtx> {
         .route("/plugins/{slug}", any(proxy))
         .route("/plugins/{slug}/{*rest}", any(proxy))
         .route("/plugin-admin", get(admin_list))
-        .route("/plugin-admin/install", post(install))
+        .route("/plugin-admin/preview", post(install::<true>))
+        .route("/plugin-admin/install", post(install::<false>))
         .route("/plugin-admin/{slug}/enable", post(enable))
         .route("/plugin-admin/{slug}/disable", post(disable))
         .route("/plugin-admin/{slug}", delete(remove))
@@ -1077,16 +1078,44 @@ async fn plugin_logs(
 struct InstallReq {
     /// A local directory path or a git URL.
     source: String,
+    /// Optional for older clients. Refuse a changed manifest or replacement
+    /// after a person reviewed it, before stopping an existing helper.
+    expected_preview: Option<String>,
+}
+
+async fn install_preview(
+    repo: &PluginsRepo,
+    m: &PluginManifestFile,
+    req: &InstallReq,
+) -> ApiResult<serde_json::Value> {
+    use sha2::{Digest, Sha256};
+    let installed = repo.get(&m.slug).await.map_err(ApiError)?;
+    let mut preview = serde_json::json!({
+        "manifest": m,
+        "installed_version": installed.as_ref().map(|r| &r.version),
+        "installed_at": installed.as_ref().map(|r| &r.installed_at),
+        "enabled": installed.is_some_and(|r| r.enabled),
+    });
+    let digest = hex::encode(Sha256::digest(
+        serde_json::json!([req.source.trim(), preview]).to_string(),
+    ));
+    if req.expected_preview.as_ref().is_some_and(|x| *x != digest) {
+        return Err(ApiError(Error::Conflict(
+            "Plugin or installed version changed. Review the source again.".into(),
+        )));
+    }
+    preview["preview_id"] = digest.into();
+    Ok(preview)
 }
 
 /// `POST /api/v1/plugin-admin/install` — install from a local path or git URL.
 /// Copies/clones into the plugins home, reads the manifest, registers it (disabled).
-async fn install(
+async fn install<const PREVIEW: bool>(
     State(ctx): State<ServerCtx>,
     auth: crate::auth::CurrentAuthContext,
     CurrentUser(user): CurrentUser,
     Json(req): Json<InstallReq>,
-) -> ApiResult<Json<PluginRecord>> {
+) -> ApiResult<Json<serde_json::Value>> {
     require_root(&user)?;
     crate::auth::require_human(&auth.0)?;
     let _guard = ctx.plugins.lifecycle.lock().await;
@@ -1157,6 +1186,13 @@ async fn install(
                 return Err(ApiError(Error::Invalid(e)));
             }
         };
+        if PREVIEW || req.expected_preview.is_some() {
+            let preview = install_preview(ctx.plugins.repo(), &staged_manifest, &req).await;
+            if PREVIEW || preview.is_err() {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return preview.map(Json);
+            }
+        }
         // Stop/disable any existing plugin under this slug before swapping files.
         let _ = ctx
             .plugins
@@ -1173,6 +1209,14 @@ async fn install(
     } else {
         let srcp = PathBuf::from(src);
         let m = load_manifest(&srcp).map_err(|e| ApiError(Error::Invalid(e)))?;
+        if PREVIEW {
+            return install_preview(ctx.plugins.repo(), &m, &req)
+                .await
+                .map(Json);
+        }
+        if req.expected_preview.is_some() {
+            install_preview(ctx.plugins.repo(), &m, &req).await?;
+        }
         // Disable credentials and stop the old process before replacing files
         // it may still execute. A failed copy leaves an honestly disabled row.
         ctx.plugins
@@ -1210,7 +1254,7 @@ async fn install(
         .map_err(ApiError)?;
     let detail = Some(serde_json::json!({ "source": src }));
     audit(&ctx, Some(&user), "plugin.installed", &rec.slug, detail).await;
-    Ok(Json(rec))
+    Ok(Json(serde_json::json!(rec)))
 }
 
 /// `POST /api/v1/plugin-admin/{slug}/enable` — enable + spawn.
@@ -1720,6 +1764,32 @@ fn replace_dir(src: &Path, dst: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod proxy_timeout_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preview_is_read_only_and_install_requires_the_reviewed_manifest() {
+        let repo = PluginsRepo::new(otto_state::db::test_pool().await);
+        let mut manifest: PluginManifestFile = serde_json::from_value(serde_json::json!({
+            "slug": "demo", "name": "Example", "exec": ["demo"]
+        }))
+        .unwrap();
+        let mut req = InstallReq {
+            source: "/tmp/a".to_owned(),
+            expected_preview: None,
+        };
+        let preview = install_preview(&repo, &manifest, &req).await.unwrap();
+        assert!(repo.get("demo").await.unwrap().is_none());
+        req.expected_preview = Some(preview["preview_id"].as_str().unwrap().into());
+        assert!(install_preview(&repo, &manifest, &req).await.is_ok());
+        manifest.agent_tools = true;
+        assert!(matches!(
+            install_preview(&repo, &manifest, &req).await,
+            Err(ApiError(Error::Conflict(_)))
+        ));
+        manifest.agent_tools = false;
+        req.source = "/tmp/b".into();
+        assert!(install_preview(&repo, &manifest, &req).await.is_err());
+        assert!(repo.get("demo").await.unwrap().is_none());
+    }
 
     #[test]
     fn a_ui_dir_outside_the_plugin_is_refused() {

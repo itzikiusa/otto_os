@@ -32,9 +32,9 @@ export const ITEMS = [
   item('a1', 9, 134, 134, { type: 'assistant_message', message_id: 'a1', text: ANSWER, streaming: false }),
 ];
 
-export async function mockThread(page: Page, workspaceId: string, id: string, items: unknown[], turns: unknown[]): Promise<void> {
+export async function mockThread(page: Page, workspaceId: string, id: string, items: unknown[], turns: unknown[], cwd = '/tmp/harbor'): Promise<void> {
   const row = {
-    id, workspace_id: workspaceId, provider: 'claude', title: 'Sync offline edits on reconnect', cwd: '/tmp/harbor', status: 'idle',
+    id, workspace_id: workspaceId, provider: 'claude', title: 'Sync offline edits on reconnect', cwd, status: 'idle',
     access_mode: 'approval-required', created_by: 'root', created_at: at(0), last_active_at: at(134), last_sequence: 3, parent_id: null, meta: {}, model: null,
     capabilities: { steer: true, images: true, files: true, efforts: ['low', 'medium', 'high'] },
   };
@@ -45,10 +45,18 @@ export async function mockThread(page: Page, workspaceId: string, id: string, it
   await page.route(`**/api/v1/workspaces/${workspaceId}/runtime-sessions`, (r) => r.fulfill({ json: [row] }));
   await page.route('**/api/v1/runtime-sessions', (r) => r.fulfill({ json: [row] }));
   await page.route(`**/api/v1/runtime-sessions/${id}`, (r) => r.fulfill({ json: row }));
-  await page.route(`**/api/v1/runtime-sessions/${id}/draft`, (r) => r.fulfill({ json: { revision: 0, draft: null } }));
+  let draft: { revision: number; draft: unknown } = { revision: 0, draft: null };
+  await page.route(`**/api/v1/runtime-sessions/${id}/draft`, (r) => {
+    if (r.request().method() === 'PUT') {
+      const update = r.request().postDataJSON();
+      if (update.revision !== draft.revision) return r.fulfill({ status: 409 });
+      draft = { revision: draft.revision + 1, draft: update.draft };
+    }
+    return r.fulfill({ json: draft });
+  });
   await page.route(`**/api/v1/runtime-sessions/${id}/events**`, (r) => r.fulfill({ json: {
     kind: 'snapshot', snapshot_sequence: 3, snapshot: {
-      provider_session: { status: 'ready', cwd: '/tmp/harbor', model: null, updated_at: at(134), last_error: null },
+      provider_session: { status: 'ready', cwd, model: null, updated_at: at(134), last_error: null },
       provider_thread: null, turns, turn_items: items, runtime_requests: [], plans: [],
     },
   } }));

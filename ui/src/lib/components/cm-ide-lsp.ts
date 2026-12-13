@@ -733,13 +733,13 @@ function buildLoadedPooledLspExtensions(opts: AttachPooledLspOptions, mod: Marim
       pooled.refCount += 1;
       pooled.openViews.set(documentUri, [...(pooled.openViews.get(documentUri) ?? []), view]);
       if (pooled.client.ready) {
-        markLiveLspDiagnostics(pooled.rootPath, absFile);
-        if (opts.rootPath && opts.rootPath !== pooled.rootPath) markLiveLspDiagnostics(opts.rootPath, absFile);
+        markLiveLspDiagnostics(pooled.rootPath, absFile, false);
+        if (opts.rootPath && opts.rootPath !== pooled.rootPath) markLiveLspDiagnostics(opts.rootPath, absFile, false);
       } else {
         void pooled.client.initializePromise?.then(() => {
           if (!pooled.disposed && pooled.client.ready && pooled.openViews.get(documentUri)?.includes(view)) {
-            markLiveLspDiagnostics(pooled.rootPath, absFile);
-            if (opts.rootPath && opts.rootPath !== pooled.rootPath) markLiveLspDiagnostics(opts.rootPath, absFile);
+            markLiveLspDiagnostics(pooled.rootPath, absFile, false);
+            if (opts.rootPath && opts.rootPath !== pooled.rootPath) markLiveLspDiagnostics(opts.rootPath, absFile, false);
           }
         }).catch(() => {});
       }
@@ -760,7 +760,7 @@ function buildLoadedPooledLspExtensions(opts: AttachPooledLspOptions, mod: Marim
     destroy() {
       const rest = (pooled.openViews.get(documentUri) ?? []).filter((v) => v !== this.view);
       if (rest.length) pooled.openViews.set(documentUri, rest);
-      else pooled.openViews.delete(documentUri);
+      else { pooled.openViews.delete(documentUri); clearLiveLspDiagnostics(pooled.rootPath, absFile); }
       this.unsubDiag?.();
       this.unsubDiag = null;
       pooled.refCount = Math.max(0, pooled.refCount - 1);

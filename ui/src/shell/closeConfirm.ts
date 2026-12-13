@@ -31,7 +31,7 @@ export function closeConfirm({ titles, working, permanent }: CloseAsk): CloseCon
     working > 0 ? `\n\n${plural(working, 'session')} ${working === 1 ? 'is' : 'are'} working right now and will stop mid-turn.` : '';
   if (permanent) {
     return {
-      message: `Delete ${plural(n, 'session')} and ${n === 1 ? 'its' : 'their'} history permanently?\n\n${shown}${more}${busyNote}`,
+      message: `Delete ${plural(n, 'session')} and ${n === 1 ? 'its transcript' : 'their transcripts'} permanently? Usage may keep ${n === 1 ? 'the title and time' : 'titles and times'}.\n\n${shown}${more}${busyNote}`,
       title: n === 1 ? 'Delete session?' : 'Delete sessions?',
       confirmLabel: 'Delete',
       danger: true,

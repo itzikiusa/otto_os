@@ -418,7 +418,7 @@
       <FiresNextRadar wsId={ws.currentId} tasks={list} onopentask={expandLinked} />
       <LoadState what="scheduled tasks" variant="page" loading={scheduledTasks.loadingList} error={scheduledTasks.listError} empty={list.length === 0} onretry={() => ws.currentId && void scheduledTasks.loadList(ws.currentId)}>
         {#snippet emptyView()}
-          <EmptyState variant="page" icon="calendar" title="No scheduled tasks yet" body="A workspace task runs a prompt on a cadence and delivers its report. Agent routines live with each agent under Agents." actionLabel={canEdit ? 'New task' : undefined} actionIcon="plus" onaction={startCreate}>
+          <EmptyState variant="page" icon="calendar" title="No scheduled tasks yet" body="Choose when to run a prompt and where to send the report." actionLabel={canEdit ? 'New task' : undefined} actionIcon="plus" onaction={startCreate}>
             <AutomateGuide current="scheduled-tasks" open />
           </EmptyState>
         {/snippet}
@@ -502,6 +502,12 @@
   /* Colors come from the app theme tokens (tokens.css) so the page adapts to
      light + dark. Buttons reuse the global `.btn`/`.btn.small/.primary/.danger`,
      fields the global `.input` / `.checkbox-row`. */
+  @media (max-width: 640px) {
+    .sched :global(.empty.page) { padding-block: var(--sp-3); }
+    .sched-page :global(.page-header-bar .otab),
+    .sched :global(.empty.page .btn), .task-actions button, .run button { min-block-size: 44px; }
+    .task-actions button, .run button { min-inline-size: 44px; }
+  }
   .sched-page { display: flex; flex-direction: column; block-size: 100%; min-block-size: 0; font-variant-numeric: tabular-nums; }
   .sched-page :global(.page-header-bar) { --ph-h: 46px; background: var(--surface); }
   .sched-page :global(.ph-title) { font-size: var(--fs-xl); font-weight: 600; }

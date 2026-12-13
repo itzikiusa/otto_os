@@ -8,6 +8,7 @@
   // so it also carries the two things a person must not lose there: agents working and
   // sessions that need them. The app bar still returns by itself while the daemon is
   // disconnected (StatusBar.svelte).
+  import { IDE_DIAGNOSTICS_CHANGED, hasReportedLspDiagnostics } from '../../../lib/components/cm-ide-drafts';
   import { IDE_LSP_LINK_EVENT, recentLspLinks, retryLspNow, type IdeLspLinkDetail } from '../../../lib/components/cm-ide-lsp-reconnect';
   import { IDE_PREFS_EVENT, readIdePreferences, writeIdePreferences } from '../../../lib/components/cm-ide-prefs';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -77,12 +78,27 @@
   const langSection = $derived(tab ? ideLanguageSettingsSection(tab.path, tab.language) : null);
   const langLabel = $derived(tab ? ideLanguageLabel(tab.path, tab.language) : '');
   const eol = $derived(tab ? ideEolLabel(tab) : null);
+  let diagnosticsRevision = $state(0);
+  $effect(() => {
+    const onDiagnostics = () => { diagnosticsRevision++; };
+    window.addEventListener(IDE_DIAGNOSTICS_CHANGED, onDiagnostics);
+    return () => window.removeEventListener(IDE_DIAGNOSTICS_CHANGED, onDiagnostics);
+  });
   const lsp = $derived.by(() => {
     if (!tab) return null;
     const lang = ideLspLangFor(tab.path, tab.language);
     const rec = lang ? ideLspRecordFor(lspRecords, lang, tab.path) : null;
     return lang ? ideLspItem(lang, rec, ideLspTrustedAt(ide.projectEnv?.env_vars, lang, rec, ide.target.root)) : null;
   });
+
+  const diagnostics = $derived.by(() => {
+    void diagnosticsRevision;
+    if (!tab || !ideLspLangFor(tab.path, tab.language)) return 'No reports';
+    if (lsp?.tone === 'bad' || lsp?.action === 'trust') return 'Diagnostics unavailable';
+    if (lsp?.tone !== 'ok' || !hasReportedLspDiagnostics(ide.target.root, tab.path)) return 'Awaiting diagnostics';
+    return 'No problems';
+  });
+  const reconnect = $derived(!counts.errors && !counts.warnings && diagnostics === 'Diagnostics unavailable');
 
   // "Jenkins: <controller> ▾" for a Jenkinsfile or shared-library Groovy file (ide/jenkins; the
   // editor area loads it, lints on save and syncs the step catalogue in every layout).
@@ -201,16 +217,17 @@
     <button
       type="button"
       class="st-item"
-      title="Open Problems"
-      aria-label={counts.errors || counts.warnings ? `${plural(counts.errors, 'error')}, ${plural(counts.warnings, 'warning')} — open Problems` : 'No problems — open Problems'}
-      onclick={() => ide.openBottomTab('problems')}
+      title={reconnect ? 'Language server options' : 'Open Problems'}
+      aria-label={counts.errors || counts.warnings ? `${plural(counts.errors, 'error')}, ${plural(counts.warnings, 'warning')} — open Problems` : diagnostics + (reconnect ? ' — language server options' : ' — open Problems')}
+      onclick={e => reconnect ? onLsp(e) : ide.openBottomTab('problems')}
       data-testid="ide-status-problems"
     >
       {#if counts.errors || counts.warnings}
         <span class="st-err" class:zero={!counts.errors}><Icon name="x" size={12} />{counts.errors}</span>
         <span class="st-warn" class:zero={!counts.warnings}><Icon name="warning" size={12} />{counts.warnings}</span>
       {:else}
-        <span class="st-ok"><Icon name="check" size={12} /></span><span class="st-text">No problems</span>
+        {#if diagnostics === 'No problems'}<span class="st-ok"><Icon name="check" size={12} /></span>
+        {:else}<Icon name={reconnect ? 'warning' : 'info'} size={12} />{/if}<span class="st-text">{diagnostics}</span>
       {/if}
     </button>
   </div>

@@ -115,7 +115,7 @@
       title={live ? 'Working activity — click to jump' : 'Working activity (last known — reconnecting) — click to jump'}
     >
       <span class="working-dot" class:on={totalWorking > 0} class:stale={!live} aria-hidden="true"></span>
-      {totalWorking} working
+      All activity · {totalWorking} working
     </button>
     <span class="sr-only" role="status" aria-live="polite">
       {triage.items.length > 0 ? `${triage.items.length} ${triage.items.length === 1 ? 'needs' : 'need'} you` : ''}

@@ -977,9 +977,12 @@ impl ClaudeDriver {
                     u.get("output_tokens").and_then(Value::as_u64),
                 ),
                 cost_usd: cost,
-                input_tokens: n("input_tokens") + cached + n("cache_creation_input_tokens"),
+                input_tokens: n("input_tokens")
+                    .saturating_add(cached)
+                    .saturating_add(n("cache_creation_input_tokens")),
                 output_tokens: n("output_tokens"),
                 cached_input_tokens: u.get("cache_read_input_tokens").and_then(Value::as_u64),
+                cache_write_tokens: u.get("cache_creation_input_tokens").and_then(Value::as_u64),
                 reasoning_tokens: u
                     .pointer("/output_tokens_details/thinking_tokens")
                     .and_then(Value::as_u64),
@@ -1015,7 +1018,9 @@ impl ClaudeDriver {
         let (model, u) = self.last_usage.take()?;
         let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
         let cached = n("cache_read_input_tokens");
-        let input = n("input_tokens") + cached + n("cache_creation_input_tokens");
+        let input = n("input_tokens")
+            .saturating_add(cached)
+            .saturating_add(n("cache_creation_input_tokens"));
         let output = n("output_tokens");
         let max_tokens = model.and_then(|m| {
             msg.get("modelUsage")?
@@ -1025,7 +1030,7 @@ impl ClaudeDriver {
                 .filter(|w| *w > 0)
         });
         Some(ThreadTokenUsage {
-            used_tokens: input + output,
+            used_tokens: input.saturating_add(output),
             max_tokens,
             input_tokens: Some(input),
             cached_input_tokens: Some(cached),

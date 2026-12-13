@@ -111,6 +111,11 @@ jobs:
       - name: Release config is not the TEST one
         run: python3 packaging/release-manifest.py check-release-config
 
+      - name: Validate the tag and release notes before compilation
+        run: |
+          version="$(python3 packaging/release-manifest.py check-version "$TAG")"
+          python3 packaging/release-manifest.py notes "$version" > /dev/null
+
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
         with:
@@ -142,15 +147,33 @@ jobs:
       - name: Build UI
         run: cd ui && npm ci && npm run build && rm -rf dist/.vite
 
+      - name: Fingerprint the embedded UI
+        run: python3 packaging/release-ui.py record ui/dist "$RUNNER_TEMP/ottod.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: otto-ui-ottod
+          path: ${{ runner.temp }}/ottod.json
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Build ottod (dist, embed-ui)
         run: |
-          cargo rustc --profile dist -p ottod --features embed-ui --bin ottod -- \
+          python3 packaging/release-profile.py record "$RUNNER_TEMP/daemon-profile.json" \
+            cargo rustc --timings --profile dist -p ottod --features embed-ui --bin ottod -- \
             -C link-arg=-Wl,-no_exported_symbols -C link-arg=-Wl,-dead_strip
           otool -L target/dist/ottod
           if otool -L target/dist/ottod | grep -qE '/opt/homebrew|/usr/local'; then
             echo "::error::ottod dynamically links a Homebrew/local library; shipped .dmg must be self-contained"
             exit 1
           fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: otto-daemon-profile
+          path: ${{ runner.temp }}/daemon-profile.json
+          retention-days: 30
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -182,6 +205,11 @@ jobs:
       - name: Release config is not the TEST one
         run: python3 packaging/release-manifest.py check-release-config
 
+      - name: Validate the tag and release notes before compilation
+        run: |
+          version="$(python3 packaging/release-manifest.py check-version "$TAG")"
+          python3 packaging/release-manifest.py notes "$version" > /dev/null
+
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
         with:
@@ -193,6 +221,16 @@ jobs:
 
       - name: Build UI
         run: cd ui && npm ci && npm run build && rm -rf dist/.vite
+
+      - name: Fingerprint the embedded UI
+        run: python3 packaging/release-ui.py record ui/dist "$RUNNER_TEMP/app.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: otto-ui-app
+          path: ${{ runner.temp }}/app.json
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Stage placeholder sidecar for Tauri bundle layout
         run: |
@@ -250,11 +288,22 @@ jobs:
 
       - name: Tag matches the version files
         id: ver
-        run: echo "version=$(python3 packaging/release-manifest.py check-version "$TAG")" >> "$GITHUB_OUTPUT"
+        run: |
+          version="$(python3 packaging/release-manifest.py check-version "$TAG")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       # A candidate needs its own "#### X.Y.Z-rc.N" part (docs/RELEASE.md).
       - name: Release notes exist
         run: python3 packaging/release-manifest.py notes "${{ steps.ver.outputs.version }}" > /dev/null
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: otto-ui-*
+          path: ${{ runner.temp }}/ui-manifests
+          merge-multiple: true
+
+      - name: Require identical daemon and desktop assets
+        run: python3 packaging/release-ui.py compare "$RUNNER_TEMP/ui-manifests"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -367,6 +416,10 @@ jobs:
           packaging/release-artifacts.sh update "$VERSION" "$RUNNER_TEMP/dist" \
             "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
 
+      # No signing secrets in this step. Never launch the staged app.
+      - name: Exercise latest.json against a disposable previous version
+        run: python3 -I packaging/release-update-probe.py "$RUNNER_TEMP/dist" "$GITHUB_REPOSITORY" "$VERSION"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: otto-release
@@ -394,6 +447,11 @@ jobs:
         run: |
           pre=""; case "$VERSION" in *-*) pre="--prerelease" ;; esac
           cd "$RUNNER_TEMP/dist"
+          # Approval and notarization can take hours. --verify-tag checks
+          # existence, so also resolve the tag again against the built commit.
+          tagged_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
+          [[ "$tagged_sha" == "$GITHUB_SHA" ]] \
+            || { echo "::error::$TAG no longer points to the built commit $GITHUB_SHA"; exit 1; }
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag $pre \
             --title "Otto $VERSION" --notes-file notes.md \
             "Otto_${VERSION}_aarch64.dmg" "Otto_${VERSION}_aarch64.dmg.sha256" \

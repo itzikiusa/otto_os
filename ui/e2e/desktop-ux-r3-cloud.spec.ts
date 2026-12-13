@@ -319,3 +319,145 @@ test('phone event classification and resource identity occupy separate readable 
   });
   expect(overlaps).toBe(false);
 });
+
+test('AWS account shortcuts and actions have touch-sized targets on a tablet', async ({ page }) => {
+  await page.setViewportSize({ width: 820, height: 900 });
+  await openPage(page, 'aws');
+  const card = page.getByTestId('aws-account-card');
+  await expect(card).toBeVisible();
+  const targets = card.locator('a.perm, button');
+  await expect(targets).toHaveCount(10);
+  const small = await targets.evaluateAll(nodes => nodes.filter(node => {
+    const rect = node.getBoundingClientRect();
+    return rect.height < 36 || rect.width < 36;
+  }).map(node => node.getAttribute('aria-label') ?? node.textContent));
+  expect(small).toEqual([]);
+  await expectNoHorizontalOverflow(page);
+  await card.getByRole('button', { name: 'Open', exact: true }).click();
+  await expect(page).toHaveURL(/#\/aws\/ux-account\/s3/);
+});
+
+test('Kubernetes logs distinguish a pod total from a measured container zero', async ({ page }) => {
+  await page.route('**/resources?*', r => r.fulfill({ json: { kind: 'pods', items: [{ ...pod, restarts: 14 }], has_metrics: false } }));
+  await page.route('**/resource?*', r => r.fulfill({ json: { manifest: {
+    metadata: { name: pod.name }, spec: { containers: [{ name: 'app' }, { name: 'proxy' }] },
+    status: { containerStatuses: [{ name: 'proxy', restartCount: 0 }] },
+  } } }));
+  await openPage(page, `kubernetes/ux-cluster/pods/default/${pod.name}`);
+  const drawer = page.getByTestId('k8s-drawer');
+  await drawer.getByRole('tab', { name: 'Logs', exact: true }).click();
+  const badge = drawer.locator('.instance span');
+  const container = drawer.getByRole('combobox', { name: 'Container', exact: true });
+  await expect(badge).toHaveText('Current instance · 14 pod restarts');
+  await container.selectOption('proxy');
+  await expect(badge).toHaveText('Current instance · 0 restarts');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await container.selectOption('app');
+  await expect(badge).toHaveText('Current instance · 14 pod restarts');
+  await expectFullyInViewport(page, badge);
+  await expectNoHorizontalOverflow(page);
+});
+
+test('Kubernetes log exports follow the filter and a previous log switches back to current', async ({ page }) => {
+  await page.route('**/resource?*', r => r.fulfill({ json: { manifest: {
+    metadata: { name: pod.name }, spec: { containers: [{ name: 'app' }] },
+    status: { containerStatuses: [{ name: 'app', restartCount: 14, ready: true }] },
+  } } }));
+  await page.route('**/logs?*', r => r.fulfill({ contentType: 'text/plain', body: new URL(r.request().url()).searchParams.get('previous') === 'true' ? 'previous crash\n' : 'current output\n' }));
+  await openPage(page, `kubernetes/ux-cluster/pods/default/${pod.name}`);
+  const drawer = page.getByTestId('k8s-drawer');
+  const logs = drawer.getByRole('tab', { name: 'Logs', exact: true });
+  await logs.click();
+  await expect(drawer).toContainText('current output');
+  await expect(drawer).toContainText('14 restarts');
+  const download = drawer.getByRole('button', { name: 'Download logs' });
+  await drawer.getByLabel('Search logs').fill('missing');
+  await expect(drawer).toContainText('No matching lines');
+  await expect(download).toBeDisabled();
+  await expect(drawer.getByRole('button', { name: 'Copy logs' })).toBeDisabled();
+  await drawer.getByRole('button', { name: 'Clear search' }).click();
+  await expect(download).toBeEnabled();
+  await expect(download).toHaveAttribute('title', 'Download 1 line');
+  await drawer.getByRole('button', { name: 'Previous', exact: true }).click();
+  await expect(drawer).toContainText('previous crash');
+  await drawer.getByRole('button', { name: 'View current logs' }).click();
+  await expect(drawer).toContainText('current output');
+  await page.route('**/logs?*', r => r.fulfill({ status: 404, json: {
+    code: 'unavailable', message: 'previous terminated container app not found',
+  } }), { times: 1 });
+  await drawer.getByRole('button', { name: 'Previous', exact: true }).click();
+  await expect(drawer.locator('.err-wrap')).toBeVisible();
+  await drawer.getByRole('button', { name: 'View current logs' }).click();
+  await expect(drawer).toContainText('current output');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const oldWidth = await drawer.evaluate(el => el.clientWidth);
+  await drawer.getByRole('button', { name: 'Expand logs' }).click();
+  await expect.poll(() => drawer.evaluate(el => el.clientWidth)).toBeGreaterThan(oldWidth);
+  await drawer.getByRole('button', { name: 'Restore split view' }).click();
+  for (const width of [1360, 834, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await drawer.getByRole('button', { name: 'All detail views' }).click();
+    await page.getByRole('menuitemcheckbox', { name: 'Events' }).click();
+    await expect(drawer.getByRole('tab', { name: 'Events' })).toHaveAttribute('aria-selected', 'true');
+    await drawer.getByRole('tab', { name: 'Events' }).press('ArrowRight');
+    await expect(logs).toHaveAttribute('aria-selected', 'true');
+    await expectFullyInViewport(page, logs);
+    await expect(drawer.locator('.instance')).toContainText('14 restarts');
+    await expectNoHorizontalOverflow(page);
+    await page.screenshot({ path: test.info().outputPath('worker-' + width + '.png'), animations: 'disabled' });
+    await logs.press('ArrowRight');
+    const terminal = drawer.getByRole('tab', { name: 'Terminal', exact: true });
+    await expect(terminal).toHaveAttribute('aria-selected', 'true');
+    await expectFullyInViewport(page, terminal);
+  }
+});
+
+test('mobile S3 source identifies the bucket and multiline records stay aligned', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route('**/s3/buckets/*/objects*', r => r.fulfill({ json: {
+    prefix: '', prefixes: [], is_truncated: false,
+    objects: [{ key: '2026/report.csv', size: 128, last_modified: '2026-09-25T12:00:00Z', storage_class: 'STANDARD' }],
+  } }));
+  await page.route('**/s3/buckets/*/preview?*', r => r.fulfill({ json: { binary: false, text: 'id,name,amount\r\n1,"north\r\nwest",15.5\r\n2,east,6.75', content_type: 'text/csv', truncated: false } }));
+  for (const bucket of ['review-artifacts', 'other-artifacts']) {
+    await openPage(page, 'aws/ux-account/s3/' + bucket);
+    await page.getByRole('row').filter({ hasText: 'report.csv' }).click();
+    const panel = page.getByTestId('aws-s3-preview');
+    await expect(panel.locator('summary')).toContainText('Cloud review account · ' + bucket);
+    await panel.locator('summary').click();
+    await expect(panel.getByText('2026/report.csv', { exact: true })).toBeVisible();
+    await expect(panel.locator('tbody tr')).toHaveCount(2);
+    await expect(panel.locator('tbody tr').first().locator('td').nth(2)).toHaveText('15.5');
+    await expectNoHorizontalOverflow(page);
+  }
+});
+
+for (const status of [403, 409]) {
+  test(`S3 delayed ${status} retains the original upload destination`, async ({ page }) => {
+    let resolvePending!: () => void;
+    const pending = new Promise<void>(resolve => { resolvePending = resolve; });
+    let resolveStart!: () => void;
+    const start = new Promise<void>(resolve => { resolveStart = resolve; });
+    await page.route('**/s3/buckets/*/objects*', r => r.fulfill({ json: { prefix: '', objects: [], prefixes: [], is_truncated: false } }));
+    await page.route('**/s3/buckets/review-artifacts/object?*', async r => {
+      resolveStart();
+      await pending;
+      await r.fulfill({ status, json: { code: 'upload_error', message: 'Denied by original bucket' } });
+    });
+    await openPage(page, 'aws/ux-account/s3/review-artifacts');
+    await page.getByLabel('Files to upload').setInputFiles({ name: 'demo.csv', mimeType: 'text/csv', buffer: Buffer.from('field') });
+    await start;
+    await page.evaluate(() => { location.hash = '#/aws/ux-account/s3/other-artifacts'; });
+    await expect(page.getByRole('navigation', { name: 'Prefix' })).toContainText('other-artifacts');
+    resolvePending();
+    if (status === 403) {
+      await expect(page.locator('.toast').filter({ hasText: 'review-artifacts on Cloud review account' })).toBeVisible();
+    } else {
+      const prompt = page.getByRole('dialog');
+      await expect(prompt).toContainText('s3://review-artifacts/demo.csv');
+      await expect(prompt).toContainText('Cloud review account');
+      await prompt.getByRole('button', { name: 'Cancel' }).click();
+    }
+    await expect(page.getByRole('button', { name: 'Upload', exact: true })).toBeEnabled();
+  });
+}

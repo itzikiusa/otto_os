@@ -12,7 +12,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
 
   /** `readonly`: one line saying why this page is read-only for you. */
-  let { readonly = '' }: { readonly?: string } = $props();
+  let { readonly = '', hint = 'Changes here apply to this workspace only.' }: { readonly?: string; hint?: string } = $props();
 
   const others = $derived(ws.workspaces.filter((w) => w.id !== ws.currentId));
 
@@ -53,7 +53,7 @@
         <span class="ws-scope-text">{ws.current.name}</span>
       </span>
     {/if}
-    <span class="ws-scope-hint">Changes here apply to this workspace only.</span>
+    <span class="ws-scope-hint">{hint}</span>
   </div>
   {#if readonly}
     <p class="ws-scope-readonly" role="note" data-testid="settings-readonly-note"><Icon name="lock" size={12} /> {readonly}</p>

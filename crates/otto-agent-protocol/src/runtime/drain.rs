@@ -99,6 +99,7 @@ impl AgentRuntime {
             sequence,
             queued_id: Some(queued_id),
             steered: false,
+            pending_steer_id: None,
         })
     }
 
@@ -168,6 +169,7 @@ impl AgentRuntime {
                     sequence,
                     queued_id: Some(queued_id.to_string()),
                     steered: false,
+                    pending_steer_id: None,
                 });
             }
             if delivery == PromptDelivery::Queue {
@@ -176,6 +178,7 @@ impl AgentRuntime {
                     sequence: st.session.last_sequence,
                     queued_id: Some(queued_id.to_string()),
                     steered: false,
+                    pending_steer_id: None,
                 });
             }
             (n, st.proj.queue[n].clone())

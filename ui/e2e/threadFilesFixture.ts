@@ -28,7 +28,7 @@ const report = `<!doctype html>
 <p>Open a long note, switch to another note and return to the same line.</p>
 <script>document.body.innerHTML = "unsafe"</script>` + '\n<!-- comment -->'.repeat(640);
 
-export async function setupFileThread(page: Page, workspaceId: string, phone: boolean): Promise<void> {
+export async function setupFileThread(page: Page, workspaceId: string, phone: boolean, preface = ''): Promise<void> {
   const id = 'older-files-thread';
   await page.addInitScript((small) => {
     localStorage.setItem('otto_scheme', small ? 'dark' : 'light');
@@ -36,7 +36,7 @@ export async function setupFileThread(page: Page, workspaceId: string, phone: bo
     localStorage.setItem('otto_right_open', '1');
     localStorage.setItem('otto_right_tab', 'files');
   }, phone);
-  const answer = { ...ITEMS.at(-1), text: 'Review `results/out.html` and `results/notes.md`.' };
+  const answer = { ...ITEMS.at(-1), text: preface + 'Review `results/out.html` and `results/notes.md`.' };
   await mockThread(page, workspaceId, id, [ITEMS[0], answer], TURNS);
   // This thread is outside the most recent page. Only its exact lookup works.
   await page.route('**/api/v1/runtime-sessions', (r) => r.fulfill({ json: [] }));

@@ -1,0 +1,25 @@
+[data-pull-refresh] {
+  overscroll-behavior-y: contain;
+}
+
+/* A fixed, non-interactive status pill keeps the first row under the finger
+   and doesn't displace a selected row or a neighbouring detail pane. */
+.pull-refresh-status {
+  position: fixed;
+  z-index: calc(var(--z-drawer) + 2);
+  pointer-events: none;
+  text-align: center;
+  color: var(--accent-text);
+  font-size: var(--fs-s);
+  font-weight: 600;
+  transform: translateX(-50%);
+  width: max-content;
+  padding-inline: 10px;
+  line-height: 28px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-l);
+}

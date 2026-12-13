@@ -15,9 +15,9 @@ import type {
 
 export const insightsApi = {
   /** Current opt-in toggles (daily / weekly / monthly). All off by default. */
-  getConfig: () => api.get<InsightsConfig>('/insights/config'),
-  putConfig: (body: InsightsConfig) =>
-    api.put<InsightsConfig>('/insights/config', body),
+  getConfig: (signal?: AbortSignal) => api.get<InsightsConfig>('/insights/config', signal),
+  putConfig: ({ daily, weekly, monthly, provider, model }: InsightsConfig) =>
+    api.put<InsightsConfig>('/insights/config', { daily, weekly, monthly, provider, model }),
 
   /** All generated reports, newest first. */
   listReports: (offset = 0, summaries = false) => api.get<InsightReport[]>(offset === 0 && !summaries ? '/insights/reports' : `/insights/reports?offset=${offset}&limit=200&summaries=${summaries}`),

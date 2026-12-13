@@ -71,10 +71,16 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('clipboard')} subtitle="Paste anything you copied again" />
   <PageBody width="readable">
-  <SectionIntro>Clipboard history stays on this Mac and excludes copies marked as passwords.</SectionIntro>
+  <SectionIntro>
+    {#if isTauri}
+      Clipboard history stays on this Mac and excludes copies marked as passwords.
+    {:else}
+      Clipboard history stays on the Mac where you enable it. This browser can’t view or change that history.
+    {/if}
+  </SectionIntro>
 
   {#if !isTauri}
-    <div class="card clip-card"><span class="row-desc">Clipboard history is available in the Otto desktop app.</span></div>
+    <div class="card clip-card"><span class="row-desc">On the Mac, open Otto and choose Settings → Clipboard history.</span></div>
   {:else if loadError}
     <LoadState what="clipboard history" error={loadError} empty onretry={() => void load()} />
   {:else if !status}

@@ -25,6 +25,9 @@ impl SessionsRepo {
                 UNION ALL
                 SELECT id, workspace_id, created_by, provider, meta
                   FROM agent_runtime_sessions WHERE id IN visible
+                UNION ALL
+                SELECT id, workspace_id, created_by, provider, json_object('account_id', account_id)
+                  FROM usage_session_history WHERE id IN visible
              )
              SELECT s.id, s.provider, w.name, a.label FROM ranked s
              LEFT JOIN workspaces w ON w.id = s.workspace_id
@@ -85,13 +88,26 @@ mod tests {
         let ids = ["pty", "t1", "t2", "t3", "t4", "t5", "t6"]
             .into_iter()
             .collect();
-        let repo = SessionsRepo::new(pool);
+        let repo = SessionsRepo::new(pool.clone());
         let rows = repo.usage_display_names("a", &ids).await.unwrap();
         assert_eq!(rows.len(), 7);
         assert_eq!(rows["pty"].workspace_name.as_deref(), Some("W"));
         assert_eq!(rows["pty"].account_label.as_deref(), Some("Work"));
         assert_eq!(rows["t1"].account_label.as_deref(), Some("Private"));
         assert_eq!(rows["t2"].account_label.as_deref(), Some("Team"));
+        sqlx::raw_sql("DELETE FROM sessions; DELETE FROM agent_runtime_sessions;")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let rows = repo.usage_display_names("a", &ids).await.unwrap();
+        assert_eq!(rows["pty"].account_label.as_deref(), Some("Work"));
+        assert_eq!(rows["t1"].account_label.as_deref(), Some("Private"));
+        assert!(repo
+            .usage_display_names("b", &ids)
+            .await
+            .unwrap()
+            .values()
+            .all(|r| r.account_label.is_none()));
         for id in ["t3", "t4", "t5", "t6"] {
             assert!(rows[id].account_label.is_none());
         }

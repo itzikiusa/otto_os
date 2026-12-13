@@ -19,10 +19,11 @@
   // (open/close) and ⇧F10 (field menu) — see VerticalTree.
   //
   // ⌘F searches inside closed branches and undrawn records too (json-find.ts).
-  import { tick, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import Icon from '../../lib/components/Icon.svelte';
   import { registerFindProvider } from '../../lib/findProviders';
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import VerticalTree from './VerticalTree.svelte';
   import type { QueryResult, DbEngine } from '../../lib/api/types';
   import type { EditFlow } from './EditFlow.svelte';
@@ -84,6 +85,26 @@
     oncompare,
     findRows,
   }: Props = $props();
+
+  // Keep source indexes for editing, keyboard navigation and selection.
+  // On a phone, put identifiers and state ahead of long free-text fields.
+  const fields = $derived.by(() => {
+    const indexes = result.columns.map((_, i) => i);
+    if (!viewport.isPhone) return indexes;
+    const rank = (i: number) => {
+      const name = result.columns[i].name;
+      return /^(?:_?id|key)$/i.test(name) ? 0 : /^(?:status|state)$/i.test(name) ? 1 : 2;
+    };
+    return indexes.sort((a, b) => rank(a) - rank(b));
+  });
+  onMount(() => {
+    // Wait for the lazy panel to take its final height before aligning the
+    // selected record. Keep the page and any parent panes at their offsets.
+    const frame = requestAnimationFrame(() => {
+      viewEl?.querySelector<HTMLElement>('.vrec.selected .vrec-head')?.scrollIntoView({ block: 'start', inline: 'nearest' });
+    });
+    return () => cancelAnimationFrame(frame);
+  });
 
   // ── Expansion plans ──────────────────────────────────────────────────────────
   const localExpansion = $state(newExpansionState());
@@ -430,7 +451,7 @@
     ctxMenu.show(e, items);
   }
 
-  function recordMenu(e: MouseEvent, obj: Record<string, unknown>, idx: number, ri: number): void {
+  function recordMenu(e: MouseEvent, obj: Record<string, unknown>, idx: number): void {
     const items: MenuItem[] = [];
     if (canEdit) {
       if (engine === 'mongodb') items.push({ label: 'Add field…', icon: 'plus', action: () => void addField(idx, -1, '') });
@@ -443,7 +464,7 @@
     items.push(
       { label: flow.rawDocLabel, icon: 'eye', action: () => flow.openRawDoc(idx) },
       { label: 'Copy as JSON', icon: 'file', action: () => copyWithToast(prettyJson(obj), ['Copied', 'Record JSON copied']) },
-      { label: 'Export…', icon: 'arrowDown', action: () => exportRecord(obj, ri) },
+      { label: 'Export…', icon: 'arrowDown', action: () => exportRecord(obj, idx) },
     );
     if (oncompare) {
       items.push({
@@ -469,6 +490,7 @@
 
 <div class="alt-view" bind:this={viewEl}>
   {#if !mini}
+    {#if !viewport.isPhone || objRows.some(r => Object.values(r.obj).some(isComplex))}
     <div class="vv-tools" data-find-skip>
       <button class="vv-tool" onclick={expandAll} title="Open every nested field of the drawn records">Expand all</button>
       <button class="vv-tool" onclick={() => setMode('none')} title="Close every nested field">Collapse all</button>
@@ -488,6 +510,7 @@
       {/if}
       {#if canEdit}<span class="vv-hint dim"><Icon name="edit" size={12} />double-click or Enter to edit · right-click, ⋯ or ⇧F10 for more</span>{/if}
     </div>
+    {/if}
   {/if}
   {#if comparePick !== null}
     <div class="compare-banner" data-find-skip>
@@ -500,20 +523,28 @@
   {#each objRows as { obj, idx }, ri (idx)}
     {@const plan = plans[ri] ?? new Set<string>()}
     {@const flim = fieldLimit(idx)}
-    <div class="vrec" class:compare-pick={comparePick === idx} data-jrec={ri}>
+    <div class="vrec" class:selected={flow.selected.has(idx)} class:compare-pick={comparePick === idx} data-jrec={ri}>
       <div class="vrec-head mono" data-find-skip>
-        <span>#{ri + 1}</span>
+        {#if !mini}
+          <label class="record-choice">
+            <input type="checkbox" checked={flow.selected.has(idx)} onclick={(e) => flow.toggleRow(idx, e)} aria-label="Select row {idx + 1}" />
+            <span>#{idx + 1}</span>
+          </label>
+        {:else}
+          <span>#{idx + 1}</span>
+        {/if}
         {#if comparePick === idx}<span class="vrec-tag">comparing</span>{/if}
         <span class="grow"></span>
         {#if canEdit}
           <button class="jrec-copy" title="Edit this record (opens a review before running)" aria-label="Edit record" onclick={() => flow.openDocEditor(idx)}><Icon name="edit" size={12} /></button>
         {/if}
         {#if !mini}
-          <button class="jrec-copy vrec-more" title="Record actions" aria-label="Record actions" onclick={(e) => recordMenu(e, obj, idx, ri)}><Icon name="more" size={14} /></button>
+          <button class="jrec-copy vrec-more" title="Record actions" aria-label="Record actions" onclick={(e) => recordMenu(e, obj, idx)}><Icon name="more" size={14} /></button>
         {/if}
       </div>
-      <div class="vfields" role="tree" aria-label="Record {ri + 1} fields">
-      {#each result.columns.slice(0, flim) as c, vci (vci)}
+      <div class="vfields" role="tree" aria-label="Record {idx + 1} fields">
+      {#each fields.slice(0, flim) as vci (vci)}
+        {@const c = result.columns[vci]}
         {@const cv = columnValue(idx, vci, obj[uniqueColNames[vci]])}
         <VerticalTree
           value={cv.value}
@@ -655,6 +686,13 @@
   }
   .compare-banner .vv-tool {
     margin-inline-start: auto;
+  }
+  .vrec.selected { border-color: var(--accent-line-strong); content-visibility: visible; }
+  .vrec.selected .vrec-head { color: var(--accent-text); background: var(--accent-soft); }
+  .record-choice { display: inline-flex; gap: var(--sp-1); align-items: center; cursor: pointer; }
+  @media (max-width: 640px) {
+    .record-choice, .jrec-copy, .vv-tool { min-height: 44px; min-width: 44px; }
+    .vv-hint { display: none; }
   }
   .vrec.compare-pick {
     border-color: var(--accent-line-strong);

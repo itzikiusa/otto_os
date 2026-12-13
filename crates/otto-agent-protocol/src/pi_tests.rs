@@ -702,6 +702,64 @@ fn restricted_modes_leave_out_the_users_mcp_servers_but_keep_ottos() {
 }
 
 #[test]
+fn pi_held_turn_cost_survives_upgrade_and_rollback() {
+    // The 0.7.18 reader requires a numeric field even before the first
+    // message. New readers must still distinguish silence from a free call.
+    #[derive(serde::Deserialize)]
+    struct PreviousSpent {
+        cost: f64,
+    }
+    for reported in [None, Some(0.0), Some(0.25)] {
+        let mut driver = PiDriver::with_program("pi");
+        if let Some(cost) = reported {
+            driver.on_usage(
+                &mut DriverStep::default(),
+                &json!({"usage":{"input":2,"output":1,"cost":{"total":cost}}}),
+            );
+        }
+        let mut snapshot: Value = serde_json::from_str(driver.snapshot_state_raw().get()).unwrap();
+        let old: PreviousSpent = serde_json::from_value(snapshot["spent"].clone()).unwrap();
+        assert_eq!(old.cost, reported.unwrap_or_default());
+        for legacy in [false, true] {
+            if legacy {
+                let spent = snapshot["spent"].as_object_mut().unwrap();
+                spent.remove("cost_reported");
+                spent.remove("written");
+            }
+            let mut restored = PiDriver::with_program("pi");
+            restored.restore_state(&snapshot).unwrap();
+            let mut step = DriverStep::default();
+            restored.on_usage(&mut step, &json!({"usage":{"input":1,"output":1}}));
+            let expected = reported.filter(|value| !legacy || *value > 0.0);
+            assert!(step
+                .events
+                .iter()
+                .any(|e| matches!(e, DriverEvent::Usage(u) if u.cost_usd == expected)));
+        }
+    }
+}
+
+#[test]
+fn pi_usage_preserves_writes_and_explicit_zero_cost_across_messages() {
+    let mut d = PiDriver::with_program("pi");
+    let mut step = DriverStep::default();
+    d.on_usage(
+        &mut step,
+        &json!({"usage":{"input":1,"cacheRead":2,"cacheWrite":3,"output":4,"cost":{"total":0}}}),
+    );
+    d.on_usage(
+        &mut step,
+        &json!({"usage":{"input":5,"output":2,"cost":{"total":0}}}),
+    );
+    assert!(step
+        .events
+        .iter()
+        .any(|e| matches!(e, DriverEvent::Usage(u) if
+        u.input_tokens == 11 && u.cached_input_tokens == Some(2) &&
+        u.cache_write_tokens == Some(3) && u.output_tokens == 6 && u.cost_usd == Some(0.0))));
+}
+
+#[test]
 fn thinking_multi_edits_usage_and_commands() {
     let mut d = PiDriver::with_program("pi");
     let s = d.start(&ctx(None, RuntimeAccessMode::FullAccess));

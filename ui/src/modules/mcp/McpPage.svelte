@@ -2,7 +2,8 @@
   import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs, type ViewCustomization } from '../../lib/stores/pagePrefs.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
-  import { untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
+  import { settingsReturn as settingsUi } from '../../lib/stores/settingsReturn.svelte';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
   import { plural } from '../../lib/plural';
@@ -30,7 +31,6 @@
   import { initialSelection, rememberSelection } from '../../lib/lastSelection';
   import type { McpServerDetail } from '../../lib/api/types';
   import { mcpUiState } from './mcpUiState.svelte';
-  import McpHome from './McpHome.svelte';
   import { mcpCpExtraApi } from './cp-api';
   import { pendingOf } from './mcpHome';
   import type { McpApproval, McpApprovalCursor } from '../../lib/api/types';
@@ -40,8 +40,9 @@
   // Profiles is its own section, behind a dynamic import so the editor and
   // tool-group tables don't ride on every MCP page open (bundle budget).
   const ProfilesTab = lazyComponent(() => import('./ProfilesTab.svelte'));
-  // Every section but the landing loads on first open: first paint is the
-  // Overview (what waits on you) only.
+  // Load only the selected section. A direct visit to Audit or Tools
+  // doesn't need the overview's inbox or approval detail components.
+  const McpHome = lazyComponent(() => import('./McpHome.svelte'));
   const OttoServerHome = lazyComponent(() => import('./OttoServerHome.svelte'));
   const ServersTab = lazyComponent(() => import('./ServersTab.svelte'));
   const ApprovalsTab = lazyComponent(() => import('./ApprovalsTab.svelte'));
@@ -177,7 +178,13 @@
       approvalsError = null;
       return true;
     } catch (e) {
-      // Keep the last list on a transient failure; the landing says why.
+      // An old empty list is not evidence that nothing is waiting. Withdraw
+      // the decisions, count and continuation until we have a current page.
+      approvals = null;
+      approvalsCount = null;
+      approvalsHasMore = false;
+      approvalsNextOffset = 0;
+      approvalsNextCursor = null;
       approvalsError = loadErrorText(e);
       return false;
     }
@@ -222,6 +229,36 @@
     servers = servers.map((server) => (server.id === updated.id ? updated : server));
     mcpUiState.patchServer(updated);
   }
+
+  onDestroy(() => { settingsUi.returnFromMcp = false; });
+  type InspectionSource = { tool: string; rule: string; name: string } | { server: string };
+  let inspection = $state<InspectionSource | null>(null);
+  let body = $state<HTMLDivElement>();
+  let restoreTop = 0;
+  let origin: HTMLElement | null = null;
+  function inspect(source: InspectionSource, view: 'audit' | 'approvals' = 'audit'): void {
+    origin = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    restoreTop = body?.querySelector('.page-body')?.scrollTop ?? 0;
+    inspection = source;
+    go(view);
+  }
+  $effect(() => {
+    void wsId;
+    void accessRevision;
+    inspection = null;
+  });
+  $effect(() => {
+    const from = untrack(() => inspection);
+    if (section === 'audit' || (section === 'approvals' && from && 'server' in from)) return;
+    if (!from) return;
+    inspection = null;
+    if (section !== ('server' in from ? 'servers' : 'otto')) return;
+    void tick().then(() => {
+      const pane = body?.querySelector('.page-body');
+      if (pane) pane.scrollTop = restoreTop;
+      if (origin?.isConnected) origin.focus({ preventScroll: true });
+    });
+  });
 
   function go(id: Section): void {
     if (id !== section) router.go('mcp/' + id);
@@ -269,12 +306,20 @@
   );
 </script>
 
-<div class="mcp-page">
+<div class="mcp-page" bind:this={body}>
   <PageHeader
     title="MCP Control Plane"
     more={hasMore ? headerMenu : undefined}
   >
-    {#snippet titleContent()}MCP<span class:sr-only={viewport.isPhone}>{' Control Plane'}</span>{/snippet}
+    {#snippet leading()}
+      {#if settingsUi.returnFromMcp}
+        <button class="btn small ghost" aria-label="Back to Settings" title="Back to Settings" onclick={() => {
+          settingsUi.restoreFocus = 'mcp-servers';
+          router.backTo('settings/' + settingsUi.lastPage);
+        }}><Icon name="chevronLeft" size={14} /> Settings</button>
+      {/if}
+    {/snippet}
+    {#snippet titleContent()}MCP<span class:sr-only={viewport.isPhone || viewport.isTablet}>{' Control Plane'}</span>{/snippet}
     {#snippet badge()}
       {#if ws.current}
         <span class="workspace-badge">
@@ -318,21 +363,18 @@
        Profiles fill the body: a list pane / Detail pane beside their content. -->
   <PageBody padded={section === 'otto'} fill={section === 'profiles' || section === 'home'}>
     {#key accessRevision}
+      {#if section === 'otto' || (section === 'audit' && inspection && 'tool' in inspection)}
+        <div hidden={section !== 'otto'}>
+          <LazyMount lazy={OttoServerHome} what="Otto’s tools" props={{ wsId, refreshKey, onaudit: (tool: string, rule: string, name: string) => inspect({tool, rule, name}) }} />
+        </div>
+      {/if}
       {#if section === 'home'}
-        <McpHome
-          {wsId}
-          {refreshKey}
-          {approvals}
-          {approvalsError}
-          pendingTotal={pending}
-          servers={scopedServers}
-          serversLoaded={mcpUiState.loaded && serversWsId === wsId}
-          serversError={loadError}
-          onretry={() => { reloadApprovals(); void loadServers(false); }}
-          ondecided={reloadApprovals}
-        />
-      {:else if section === 'otto'}
-        <LazyMount lazy={OttoServerHome} what="Otto’s tools" props={{ wsId, refreshKey }} />
+        <LazyMount lazy={McpHome} what="MCP overview" props={{
+          wsId, refreshKey, approvals, approvalsError, pendingTotal: pending,
+          servers: scopedServers, serversLoaded: mcpUiState.loaded && serversWsId === wsId,
+          serversError: loadError, onretry: () => { reloadApprovals(); void loadServers(false); },
+          ondecided: reloadApprovals,
+        }} />
       {:else if section === 'profiles'}
         <LazyMount lazy={ProfilesTab} what="MCP profiles" props={{ refreshKey }} />
       {:else if section === 'servers'}
@@ -351,21 +393,31 @@
               wsId, servers: scopedServers, loading, error: loadError, selectedServerId: mcpUiState.selectedServerId,
               rulesOpen, showRulesButton: !pinned.includes('rules'), onToggleRules: toggleRules,
               onReload: () => loadServers(false), onPatch: patchServer,
+              onInspect: (server: string, view: 'audit' | 'approvals') => inspect({server}, view),
               onSelect: (id: string | null) => (mcpUiState.selectedServerId = id),
             }}
           />
         {/if}
-      {:else}
+      {:else if section !== 'otto'}
         <div class="activity">
           {#if section !== 'audit'}
             <LazyMount lazy={ApprovalsTab} what="approvals" variant="panel" props={{
+              server: inspection && 'server' in inspection ? inspection.server : undefined,
+              servers: scopedServers, onback: () => router.backTo('mcp/servers'),
               pendingApprovals: approvals, pendingApprovalsError: approvalsError, pendingTotalCount: pending,
               pendingHasMore: approvalsHasMore, pendingNextOffset: approvalsNextOffset, pendingNextCursor: approvalsNextCursor,
               ondecided: reloadApprovals, refreshKey,
             }} />
           {/if}
           {#if section !== 'approvals'}
-            <LazyMount lazy={AuditTab} what="the audit log" variant="panel" props={{ servers: scopedServers, refreshKey }} />
+            <LazyMount lazy={AuditTab} what="the audit log" variant="panel" props={{
+              servers: scopedServers, refreshKey,
+              initialServer: inspection && 'server' in inspection ? inspection.server : undefined,
+              initialTool: inspection && 'tool' in inspection ? inspection.tool : undefined,
+              initialRule: inspection && 'rule' in inspection ? inspection.rule : undefined,
+              initialRuleName: inspection && 'rule' in inspection ? inspection.name : undefined,
+              onback: inspection ? () => router.backTo(inspection && 'server' in inspection ? 'mcp/servers' : 'mcp/otto') : undefined,
+            }} />
           {/if}
         </div>
       {/if}

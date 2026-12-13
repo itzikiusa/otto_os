@@ -7,7 +7,7 @@
 import type { MidTurn } from './composerSend';
 import type { ToolVisibility } from './workLog';
 
-const KEY = 'otto_threads_prefs_v1';
+import { readThreadPrefs, THREAD_PREFS_KEY as KEY } from '../../../lib/threadDelivery.ts';
 const TOOLS: readonly ToolVisibility[] = ['all', 'hide-ok', 'none'];
 
 export type SubagentOpenIn = 'panel' | 'main';
@@ -19,7 +19,7 @@ class ThreadPrefs {
 
   constructor() {
     try {
-      const v = JSON.parse(localStorage.getItem(KEY) ?? '{}') as { midTurn?: unknown; tools?: unknown; subagentIn?: unknown };
+      const v = readThreadPrefs();
       if (v.midTurn === 'queue' || v.midTurn === 'steer') this.midTurn = v.midTurn;
       if (TOOLS.includes(v.tools as ToolVisibility)) this.tools = v.tools as ToolVisibility;
       if (v.subagentIn === 'main') this.subagentIn = 'main';

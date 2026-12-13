@@ -90,6 +90,14 @@ export function composeProjectOf(c: Pick<ContainerSummary, 'compose_project' | '
   return fromLabel || null;
 }
 
+/** A stack operation applies to the full project, even when the list is filtered. */
+export function stackMemberSummary(containers: readonly ContainerSummary[], project: string): string {
+  const members = containers.filter((c) => composeProjectOf(c) === project);
+  const names = members.slice(0, 8).map((c) => c.name).join(', ');
+  const suffix = members.length > 8 ? ` and ${members.length - 8} more` : '';
+  return names ? `\n\n${names}${suffix}` : '';
+}
+
 /** Extract the Compose service name from a container summary (field or label). */
 export function composeServiceOf(c: Pick<ContainerSummary, 'compose_service' | 'labels'>): string | null {
   const direct = c.compose_service?.trim();

@@ -4,7 +4,7 @@
   // only while it is open: the next-run forecast under Feature and the
   // work-item attribution are requests of their own, never made on page open.
   // `exportShown()` is the page's one Export: a CSV of exactly this view.
-  import { usage, type UsageSummary } from '../../lib/api/usage.svelte';
+  import { usage, type UsageSummary, type UsageHistoryRow } from '../../lib/api/usage.svelte';
   import { exportCsv } from '../../lib/components/exporters';
   import { formatCount } from '../../lib/metric-format';
   import { pluralNoun } from '../../lib/plural';
@@ -17,7 +17,7 @@
   import { breakdownTitle, featureLabel } from './tokenParts';
   import { DIM_LABELS, type AttributionDim, type AttributionRow } from './types';
   import { costRows } from './usageOutlook';
-  import { usageUi, type WhereView } from './usageUiState.svelte';
+  import { usageUi, defaultSessionFilters, type SessionFilters, type WhereView } from './usageUiState.svelte';
 
   let { summary }: { summary: UsageSummary } = $props();
 
@@ -36,15 +36,16 @@
     { id: 'work', label: 'Work item', adminOnly: true },
   ];
   const views = $derived(admin ? ALL_VIEWS : ALL_VIEWS.filter((v) => !v.adminOnly));
-  const activeWhere = $derived<WhereView>(!admin && usageUi.where === 'work' ? 'provider' : usageUi.where);
+  const historyOnly = $derived(!summary.session_count && !summary.total_events && !summary.total_tokens && !!summary.unmetered_session_count);
+  const activeWhere = $derived<WhereView>(historyOnly ? 'session' : !admin && usageUi.where === 'work' ? 'provider' : usageUi.where);
   $effect(() => {
     if (!admin && usageUi.where === 'work') {
       usageUi.where = 'provider';
     }
   });
 
-  const providerRows = $derived(costRows(summary.providers, (p) => p.provider, (p) => usageProviderLabel(p.provider)));
-  const featureRows = $derived(costRows(summary.by_kind, (f) => f.feature, (f) => featureLabel(f.feature)));
+  const providerRows = $derived(costRows(summary.providers, (p) => p.provider, (p) => usageProviderLabel(p.provider), usageUi.chartMetric));
+  const featureRows = $derived(costRows(summary.by_kind, (f) => f.feature, (f) => featureLabel(f.feature), usageUi.chartMetric));
   const modelProviders = $derived([...new Set((summary.models ?? []).map((m) => m.provider))].sort());
   const activeModelProvider = $derived(
     usageUi.modelProvider === 'all' || modelProviders.includes(usageUi.modelProvider)
@@ -57,19 +58,56 @@
     return [...set].filter(Boolean);
   });
 
+  let sessionRows = $state.raw<UsageHistoryRow[]>([]);
+  let partialHistory = $state(false);
+  let filters = $state(defaultSessionFilters());
+  export function openHistory(selection: Partial<SessionFilters> = {}): void {
+    filters = { ...defaultSessionFilters(), ...selection };
+    usageUi.where = 'session';
+    section.scrollIntoView({ block: 'start' });
+  }
   let attrRows = $state<AttributionRow[]>([]);
   let attrDim = $state<AttributionDim>('origin');
+
+  let section: HTMLElement;
+  export function jump(): void {
+    section.scrollIntoView({ block: 'start' });
+    section.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus({ preventScroll: true });
+  }
+  export function exportLabel(): string {
+    if (activeWhere === 'model' && activeModelProvider !== 'all') return `Model · ${usageProviderLabel(activeModelProvider)}`;
+    if (activeWhere === 'session') return [
+      partialHistory ? 'Session · loaded only' : 'Session', filters.feature === 'all' ? '' : featureLabel(filters.feature),
+      filters.account || (filters.provider ? usageProviderLabel(filters.provider) : ''),
+      filters.coverage === 'all' ? '' : filters.coverage === 'unmetered' ? 'No token data' : 'Measured',
+      filters.query ? 'filtered' : '',
+    ].filter(Boolean).join(' · ');
+    if (activeWhere === 'work') return `Work item · ${DIM_LABELS[attrDim]}`;
+    return views.find(v => v.id === activeWhere)?.label ?? '';
+  }
+  export function exportReady(): boolean {
+    switch (activeWhere) {
+      case 'work': return !!attrRows.length;
+      case 'model': return !!summary.models?.length;
+      case 'session': return !!sessionRows.length;
+      case 'feature': return !!summary.by_kind.length;
+      default: return !!summary.providers.length;
+    }
+  }
+  $effect(() => {
+    if (activeWhere !== 'work') attrRows = [];
+    if (activeWhere !== 'session') sessionRows = [];
+  });
 
   /** What the one Export saves, or null when the view shows nothing. Returns
    *  the file name it wrote. */
   export function exportShown(): string | null {
-    const d = summary.days; // the period on screen, not one still loading
     const where = typeof admin === 'boolean' && !admin && usageUi.where === 'work' ? 'provider' : usageUi.where;
-    switch (where) {
+    switch (typeof historyOnly !== 'undefined' && historyOnly ? 'session' : where) {
       case 'provider':
         if (!summary.providers.length) return null;
         usage.exportProvidersCsv();
-        return `otto-usage-providers-${d}d.csv`;
+        return usage.exportName('usage-providers');
       case 'model': {
         const allModels = summary.models ?? [];
         if (!allModels.length) return null;
@@ -81,12 +119,12 @@
             : 'all';
         if (selectedProvider === 'all') {
           usage.exportModelsCsv();
-          return `otto-usage-models-${d}d.csv`;
+          return usage.exportName('usage-models');
         }
         const filtered = allModels.filter((m) => m.provider === selectedProvider);
         if (!filtered.length) return null;
         const slug = selectedProvider.replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, '') || 'provider';
-        const file = `otto-usage-models-${slug}-${d}d.csv`;
+        const file = usage.exportName(`usage-models-${slug}`);
         exportCsv(
           filtered.map((m) => ({
             provider: m.provider,
@@ -106,14 +144,19 @@
       case 'feature':
         if (!summary.by_kind.length) return null;
         usage.exportFeaturesCsv();
-        return `otto-usage-features-${d}d.csv`;
-      case 'session':
-        if (!summary.sessions.length) return null;
-        usage.exportSessionsCsv();
-        return `otto-usage-sessions-${d}d.csv`;
+        return usage.exportName('usage-features');
+      case 'session': {
+        if (!sessionRows.length) return null;
+        const parts = [filters.feature === 'all' ? '' : filters.feature, filters.provider,
+          filters.coverage === 'all' ? '' : filters.coverage, filters.query || filters.account ? 'filtered' : ''];
+        const suffix = parts.filter(Boolean).map(part => '-' + part.replace(/[^a-z0-9_-]+/gi, '-')).join('');
+        const file = usage.exportName('usage-sessions' + suffix);
+        usage.exportSessionsCsv(sessionRows, file);
+        return file;
+      }
       case 'work': {
         if (!attrRows.length) return null;
-        const file = `otto-attribution-${attrDim}-${d}d.csv`;
+        const file = usage.exportName(`attribution-${attrDim}`);
         exportCsv(attrRows.map((r) => ({ [DIM_LABELS[attrDim]]: r.key, cost_usd: r.cost_usd, tokens: r.tokens, sessions: r.sessions })), file);
         return file;
       }
@@ -121,19 +164,21 @@
   }
 </script>
 
-<section class="where" aria-labelledby="usage-where-title" data-testid="usage-where">
+<section bind:this={section} class="where" aria-labelledby="usage-where-title" data-testid="usage-where">
   <div class="where-head">
-    <h3 id="usage-where-title">Where it went</h3>
+    <h3 id="usage-where-title">{historyOnly ? 'Session history' : 'Where it went'}</h3>
+    {#if !historyOnly}
     <div class="segmented switch" role="group" aria-label="Where it went by">
       {#each views as v (v.id)}
         <button aria-pressed={activeWhere === v.id} data-testid="usage-where-{v.id}" onclick={() => (usageUi.where = v.id)}>{v.label}</button>
       {/each}
     </div>
+    {/if}
   </div>
 
   {#if activeWhere === 'provider'}
     {#each providerRows as r (r.key)}
-      <CostRow label={r.label} cost={r.item.cost_usd} share={r.share} title={breakdownTitle(r.item)} sub="{formatCount(r.item.total_tokens)} tokens · {formatCount(r.item.events)} {pluralNoun(r.item.events, 'event', 'events')}" />
+      <CostRow label={r.label} tokens={r.item.total_tokens} cost={r.item.cost_usd} share={r.percent} title={breakdownTitle(r.item)} action={() => openHistory({ provider: r.item.provider })} sub="{formatCount(r.item.events)} {pluralNoun(r.item.events, 'event', 'events')}" />
     {:else}
       <EmptyState variant="panel" icon="chart" title="No provider usage in this window" body="Providers appear here as agents run." headingLevel={4} />
     {/each}
@@ -141,16 +186,21 @@
   {:else if activeWhere === 'model'}
     <LazyMount lazy={ModelBreakdown} what="the models" variant="compact" props={{ models: summary.models ?? [], dailyModels: summary.daily_models ?? [], days: summary.days, provider: activeModelProvider, onprovider: (p: string) => (usageUi.modelProvider = p) }} />
   {:else if activeWhere === 'feature'}
+    <p class="dim small">Select a feature to see its session history.</p>
     {#each featureRows as r (r.key)}
-      <CostRow label={r.label} cost={r.item.cost_usd} share={r.share} title={breakdownTitle(r.item)} sub="{formatCount(r.item.sessions)} {pluralNoun(r.item.sessions, 'session', 'sessions')} · {formatCount(r.item.total_tokens)} tokens" />
+      <CostRow label={r.label} tokens={r.item.total_tokens} cost={r.item.cost_usd} share={r.percent} title={breakdownTitle(r.item)} action={() => openHistory({ feature: r.item.feature })}
+        sub="{formatCount(r.item.sessions)} {pluralNoun(r.item.sessions, 'session', 'sessions')}{['deleted','unmatched'].includes(r.item.feature) ? ' · No matching session record' : ''}" />
     {:else}
-      <EmptyState variant="panel" icon="chart" title="No feature usage in this window" body="Cost splits by feature appear here as work runs." headingLevel={4} />
+      <EmptyState variant="panel" icon="chart" title="No feature usage in this window" body="Usage by feature appears here as work runs." headingLevel={4} />
     {/each}
-    {#if admin && summary.providers.length > 0}
+    {#if admin && usageUi.chartMetric === 'cost' && summary.providers.length > 0}
       <div class="note"><LazyMount lazy={CostForecastChip} what="cost forecast" quiet props={{ feature: 'agent', provider: summary.providers[0].provider, lead: `Next agent run on ${usageProviderLabel(summary.providers[0].provider)} ≈` }} /></div>
     {/if}
   {:else if activeWhere === 'session'}
-    <LazyMount lazy={SessionsTable} what="the sessions" variant="compact" props={{ sessions: summary.sessions }} />
+    <LazyMount lazy={SessionsTable} what="the sessions" variant="compact" props={{ summary, filters,
+      onfilter: (change: Partial<SessionFilters>) => { filters = { ...filters, ...change }; },
+      onrows: (rows: UsageHistoryRow[], partial: boolean) => { sessionRows = rows; partialHistory = partial; },
+    }} />
   {:else if admin}
     <LazyMount lazy={AttributionDrilldown} what="the work items" variant="compact" props={{ days: summary.days, onrows: (rows: AttributionRow[], dim: AttributionDim) => { attrRows = rows; attrDim = dim; } }} />
   {/if}
@@ -176,6 +226,8 @@
     font-weight: 600;
   }
   .switch {
+    block-size: auto;
+    max-inline-size: 100%;
     flex-wrap: wrap;
   }
   .dim {

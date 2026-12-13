@@ -18,6 +18,7 @@ import {
 import {
   defaultMaxLive,
   defaultPressureFloor,
+  pressureSummary,
   machineBody,
   machineFormError,
   machineFormErrors,
@@ -28,6 +29,11 @@ import {
 import { usageHealthLines, outageTime } from '../src/modules/usage/usageHealth.ts';
 import { availableSections, filterSections, matchedSetting, findSection } from '../src/modules/settings/sections.ts';
 import type { MachineStatus } from '../src/lib/api/types/machine.ts';
+
+test('background queue conditions scale with core count, show wait seconds and mention stronger limits', () => {
+  assert.match(pressureSummary(8, 1.5, 300), /8 cores.*above 12.*300 seconds.*critical memory/);
+  assert.match(pressureSummary(12, 1.25, 60), /12 cores.*above 15.*60 seconds/);
+});
 
 const GIB = 1024 ** 3;
 const plain = <T>(x: T): T => JSON.parse(JSON.stringify(x));

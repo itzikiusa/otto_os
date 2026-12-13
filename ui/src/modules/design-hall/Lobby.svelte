@@ -13,7 +13,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ProductModeTabs from '../../lib/components/ProductModeTabs.svelte';
-  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { router } from '../../lib/router.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -68,8 +68,8 @@
   }
 
   let providers3dOpen = $state(false);
-  function moreMenu(e: MouseEvent): void {
-    ctxMenu.show(e, [
+  function moreMenu(): MenuItem[] {
+    return [
       { label: 'Voice Studio (TTS)', icon: 'volume', action: () => router.go('design/tts') },
       { label: '3D generation providers…', icon: 'box', action: () => (providers3dOpen = true) },
       { separator: true },
@@ -82,12 +82,26 @@
         title: 'Show only archived designs, to find or restore one',
         action: () => (filters = { ...filters, archived: !filters.archived, status: '' }),
       },
-    ]);
+    ];
   }
 
   // ── Global search (header field) ─────────────────────────────────────────
   const SEARCH_PAGE = 60;
   let q = $state('');
+  const searchActive = $derived(q.trim().length > 0);
+  let searchInput: HTMLInputElement;
+  let lobby: HTMLDivElement;
+  let browseTop = 0;
+  // Keep the paged grid mounted. Switching to search must not reset the loaded
+  // window or the prompt, and clearing should restore the same reading point.
+  $effect.pre(() => {
+    const searchingNow = searchActive;
+    const pane = lobby?.closest('.page-body');
+    if (!pane) return;
+    if (searchingNow) browseTop = pane.scrollTop;
+    const frame = requestAnimationFrame(() => { pane.scrollTop = searchingNow ? 0 : browseTop; });
+    return () => cancelAnimationFrame(frame);
+  });
   let results = $state<DesignSearchHit[]>([]);
   let searching = $state(false);
   let searchError = $state<string | null>(null);
@@ -98,7 +112,6 @@
   let ctl: AbortController | null = null;
   let moreCtl: AbortController | null = null;
   let debounce: ReturnType<typeof setTimeout> | null = null;
-  const searchActive = $derived(q.trim().length > 0);
 
   $effect(() => {
     const term = q.trim();
@@ -194,7 +207,7 @@
   <label class="search" data-keep>
     <Icon name="search" size={14} />
     <input dir="auto"
-      type="search"
+      type="text" role="searchbox" bind:this={searchInput}
       placeholder="Search designs, stories, references…"
       aria-label="Search all designs"
       bind:value={q}
@@ -202,14 +215,14 @@
       data-testid="design-search"
     />
     {#if q}
-      <button type="button" class="clear-search" onclick={() => (q = '')} aria-label="Clear search" title="Clear search" data-testid="design-search-clear">
+      <button type="button" class="clear-search" onclick={() => { q = ''; searchInput.focus({ preventScroll: true }); }} aria-label="Clear search" title="Clear search" data-testid="design-search-clear">
         <Icon name="x" size={12} />
       </button>
     {/if}
   </label>
 {/snippet}
 
-<PageHeader title="Product" subtitle="Stories, specs and design studios" class="dh-header" tabsPlacement="start">
+<PageHeader title="Product" subtitle="Stories, specs and design studios" class="dh-header" tabsPlacement="start" more={moreMenu}>
   {#snippet tabs()}
     <ProductModeTabs active="design" />
   {/snippet}
@@ -221,23 +234,18 @@
     <button class="btn small" class:primary={searchActive} onclick={onnew} aria-haspopup="menu" data-testid="design-new" data-keep>
       <Icon name="plus" size={12} /> New <Icon name="chevronDown" size={12} />
     </button>
-    <button class="icon-btn" onclick={moreMenu} aria-haspopup="menu" aria-label="More Design Hall pages" title="Brand Kit, team design rules, archived designs"
-      data-testid="design-more" data-keep>
-      <Icon name="more" size={14} />
-    </button>
   {/snippet}
 </PageHeader>
 
 <PageBody>
-  <div class="lobby-wrap" data-testid="design-lobby">
+  <div bind:this={lobby} class="lobby-wrap" data-testid="design-lobby">
   {#if viewport.isPhone}<div class="phone-search">{@render searchField()}</div>{/if}
   {#if searchActive}
     <section aria-labelledby="dh-results-h">
       <div class="sec-head">
         <h2 id="dh-results-h">Results</h2>
         <span class="dim">{searching ? 'Searching…' : `${results.length} for “${q.trim()}” · shipped first`}</span>
-        <span class="grow"></span>
-        <button class="btn small ghost" onclick={() => (q = '')}>Clear search</button>
+
       </div>
       <LoadState
         what="search results"
@@ -253,7 +261,14 @@
         {/snippet}
         <div class="cards">
           {#each results as h (h.artifact.id)}
-            <ArtifactCard artifact={h.artifact} stories={library.storyKeys(h.artifact.id)} referenceCount={h.reference_count} />
+            <div class="match">
+              <ArtifactCard artifact={h.artifact} stories={library.storyKeys(h.artifact.id)} referenceCount={h.reference_count} />
+              {#if h.snippet}
+                <div class="excerpt">{h.snippet}</div>
+              {:else if h.artifact.title.toLowerCase().includes(q.trim().toLowerCase())}
+                <div class="excerpt">Title contains “{q.trim()}”</div>
+              {/if}
+            </div>
           {/each}
         </div>
         {#if moreError}
@@ -269,7 +284,9 @@
         {/if}
       </LoadState>
     </section>
-  {:else if firstRun}
+  {/if}
+  <div hidden={searchActive}>
+  {#if firstRun}
     <section class="first" aria-labelledby="dh-first-h" data-testid="design-first-run">
       <h2 id="dh-first-h">What do you want to make?</h2>
       <LobbyPrompt {canEdit} />
@@ -307,6 +324,7 @@
     </div>
   {/if}
   </div>
+  </div>
 </PageBody>
 
 {#if providers3dOpen}
@@ -316,6 +334,8 @@
 <style>
   /* The rail stacks under the main column when the PAGE BODY is narrow (a
      container query on the wrapper — tablets, split windows, phones). */
+  .match { min-inline-size: 0; }
+  .excerpt { color: var(--text-dim); font-size: var(--fs-s); overflow-wrap: anywhere; margin-block-start: var(--sp-1); }
   .lobby-wrap {
     container-type: inline-size;
   }
@@ -350,9 +370,6 @@
   }
   .sec-head .dim {
     font-size: var(--fs-s);
-  }
-  .grow {
-    flex: 1;
   }
   .hero h2,
   .first h2 {

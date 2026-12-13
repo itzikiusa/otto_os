@@ -38,6 +38,7 @@ export interface PageMenuState {
   /** The focused thread's own actions (empty on the new-thread stage). */
   threadItems: MenuItem[];
   layout: ThreadsLayoutMode;
+  reading?: boolean;
   /** The page's terminal drawer (under the stage). */
   terminalOpen: boolean;
   /** Null where the card can't show (phone / tablet: it heads the right panel). */
@@ -61,6 +62,7 @@ export interface PageMenuActions {
   related(id: string): void;
   toggleCard(): void;
   layout(mode: ThreadsLayoutMode): void;
+  toggleReading?(): void;
   toggleTerminal(): void;
   /** Desktop / tablet: hide or show the Threads sidebar (⌘B). */
   toggleSidebar?(): void;
@@ -110,15 +112,20 @@ export function threadsPageMenu(s: PageMenuState, act: PageMenuActions): MenuIte
  *  prefs: one row, a flyout. A phone / tablet keeps only the prefs. */
 function viewMenu(s: PageMenuState, act: PageMenuActions): MenuItem[] {
   const layout: MenuItem[] = s.compact === true ? [] : [
-    { label: 'Single thread', hint: '1-up', checked: s.layout === 'single', action: () => act.layout('single') },
-    { label: 'Split', hint: '2-up', checked: s.layout === 'split', action: () => act.layout('split') },
-    { label: 'Grid', hint: '4-up', checked: s.layout === 'grid', action: () => act.layout('grid') },
+    { label: 'Single thread', hint: '1-up', checked: !s.reading && s.layout === 'single', action: () => act.layout('single') },
+    { label: 'Split', hint: '2-up', checked: !s.reading && s.layout === 'split', action: () => act.layout('split') },
+    { label: 'Grid', hint: '4-up', checked: !s.reading && s.layout === 'grid', action: () => act.layout('grid') },
     ...(s.cardOn !== null || (s.sidebarVisible !== false && act.toggleSidebar) ? [{ separator: true }] : []),
     ...(s.cardOn !== null
       ? [{ label: 'Thread details', icon: 'note', checked: s.cardOn, action: () => act.toggleCard() }] : []),
     ...(s.sidebarVisible !== false && act.toggleSidebar
       ? [{ label: 'Hide Threads sidebar', icon: 'sidebar', hint: '⌘B', action: () => act.toggleSidebar!() }] : []),
   ];
+  if (act.toggleReading) layout.unshift({
+    label: s.reading ? 'Leave reading layout' : 'Reading layout',
+    title: 'Read the focused conversation and keep a separate place in the working layout',
+    checked: s.reading, action: act.toggleReading,
+  });
   const prefs: MenuItem[] = s.midTurn && act.setMidTurn ? [
     { label: 'While working, messages queue', hint: s.compact ? undefined : '⌘↵ steers', title: 'A message sent while the agent works waits for the turn to end', checked: s.midTurn === 'queue', action: () => act.setMidTurn!('queue') },
     { label: 'While working, messages steer', hint: s.compact ? undefined : '⌘↵ queues', title: 'A message sent while the agent works goes into the running turn; the agent reads it at its next step', checked: s.midTurn === 'steer', action: () => act.setMidTurn!('steer') },

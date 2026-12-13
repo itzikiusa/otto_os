@@ -20,9 +20,10 @@
   import { threads } from './threadsStore.svelte';
 
   interface Props {
+    reading: boolean;
     onstartroom: (sessionId: string) => void;
   }
-  let { onstartroom }: Props = $props();
+  let { reading, onstartroom }: Props = $props();
 
   // The strip and its "Message every pane…" sheet only matter with several panes or a
   // council: their code loads after the page, not with it.
@@ -224,11 +225,12 @@
 {/snippet}
 
 <div class="tc-root">
-{#if showPaneStrip}
+{#if showPaneStrip && !reading}
 <LazyMount lazy={PaneStrip} what="the pane strip" quiet props={{ paneIds: viewport.isPhone ? (threads.focusedSessionId ? [threads.focusedSessionId] : panes.slice(0, 1)) : panes, focusedId: threads.focusedSessionId, phone: viewport.isPhone || !!compactCouncil }} />
 {/if}
 <div
   class="tc-canvas"
+  class:reading
   class:single={effectiveMode === 'single'}
   class:split={effectiveMode === 'split'}
   class:grid={effectiveMode === 'grid'}
@@ -247,7 +249,7 @@
       {@render pane(panes[0], true, false)}
     </div>
   {:else if effectiveMode === 'split'}
-    <div class="tc-split-slot" style:flex="0 0 calc({splitRatio}% - 5px)">
+    <div class="tc-split-slot" class:readingSlot={threads.focusedSessionId === panes[0]} style:flex="0 0 calc({splitRatio}% - 5px)">
       {#if panes[0]}
         {@render pane(panes[0], threads.focusedSessionId === panes[0], panes.length > 1)}
       {/if}
@@ -273,7 +275,7 @@
       }}
     ></div>
 
-    <div class="tc-split-slot tc-split-end">
+    <div class="tc-split-slot tc-split-end" class:readingSlot={threads.focusedSessionId === panes[1]}>
       {#if panes[1]}
         {@render pane(panes[1], threads.focusedSessionId === panes[1], true)}
       {:else}
@@ -326,7 +328,7 @@
     </div>
   {:else}
     {#each panes as id, i (id)}
-      <div class="tc-grid-cell tc-gc-{i}">
+      <div class="tc-grid-cell tc-gc-{i}" class:readingSlot={threads.focusedSessionId === id}>
         {@render pane(id, threads.focusedSessionId === id, panes.length > 1)}
       </div>
     {/each}
@@ -421,6 +423,17 @@
 {/if}
 
 <style>
+  /* Keep panes mounted so each composer, selection and source tab survives a
+     return to the working layout. The focused conversation owns the stage. */
+  .tc-root .tc-canvas.reading { display: flex; --read-col: 72ch; }
+  .tc-canvas.reading :is(.tc-grid-cell, .tc-split-slot) { flex: 1 !important; }
+  .tc-canvas.reading :is(.tc-grid-cell, .tc-split-slot):not(.readingSlot),
+  .tc-canvas.reading .tc-splitter, .tc-canvas.reading :global(.tp-head) { display: none; }
+  .tc-canvas.reading :global(.rt-user) {
+    border-inline-start: 2px solid var(--accent-solid);
+    padding-inline-start: var(--sp-2);
+    margin-inline-start: calc(-1 * var(--sp-2));
+  }
   .tc-root {
     flex: 1;
     min-width: 0;

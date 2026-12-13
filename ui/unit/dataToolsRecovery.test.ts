@@ -59,8 +59,8 @@ test('automation edits arriving during save keep the editor open', async () => {
 test('tail failures retain the buffer and cursors, clear new count and recover on empty success', async () => {
   let fail=true;
   const original={messages:[{partition:0,offset:10}],partitions:[],truncated:false};
-  const context=componentFunctions('../src/modules/brokers/TopicDetail.svelte', ['consumeWithTail'], {
-    tailOffsets:new Map([[0,10]]),tailSeededPartition:null,detail:null,tailPaused:false,tailCoversSelection,
+  const context=componentFunctions('../src/modules/brokers/TopicDetail.svelte', ['consumeWithTail', 'readMessages'], {
+    reads:new AbortController(),tailOffsets:new Map([[0,10]]),tailSeededPartition:null,detail:null,tailPaused:false,tailCoversSelection,
     tailAdded:4,tailError:null,tailLastSuccess:123,tailSeq:0,
     consuming:false,partition:'',decode:true,maskPayloads:false,result:original,
     lastReq:null,keyFilter:'',valueFilter:'',updateTailOffsets(){},
@@ -79,19 +79,21 @@ test('canceled automation navigation keeps the selected editor and request tab',
   const initial={kind:'automation',id:'a'};
   let switched=-1;
   const context=componentFunctions('../src/modules/api/ApiPage.svelte',['changeView','switchRequestTab'],{
-    view:initial,viewTransition:0,phoneOpen:true,automationEditor:{approveLeave:async()=>allow},
+    view:initial,viewTransition:0,phoneOpen:true,drawerOpen:true,automationEditor:{approveLeave:async()=>allow},
     apiClient:{tabs:[{tabId:'request'}],switchTab:(i:number)=>{switched=i;}},
   });
   await context.switchRequestTab(0);assert.equal(context.view,initial);assert.equal(switched,-1);
+  assert.equal(context.drawerOpen,true);
   allow=true;await context.switchRequestTab(0);assert.equal(context.view.kind,'request');assert.equal(switched,0);
+  assert.equal(context.drawerOpen,false);
 });
 
 test('a late tail response cannot revive another topic buffer or failure state', async () => {
   let release!: (value: unknown) => void;
   const pending=new Promise(resolve=>{release=resolve;});
   let url='/old';
-  const context=componentFunctions('../src/modules/brokers/TopicDetail.svelte',['consumeWithTail'],{
-    tailOffsets:new Map([[0,10]]),tailSeededPartition:null,detail:null,tailPaused:false,tailCoversSelection,
+  const context=componentFunctions('../src/modules/brokers/TopicDetail.svelte',['consumeWithTail', 'readMessages'],{
+    reads:new AbortController(),tailOffsets:new Map([[0,10]]),tailSeededPartition:null,detail:null,tailPaused:false,tailCoversSelection,
     tailAdded:0,tailError:null,tailLastSuccess:null,tailSeq:0,
     consuming:false,partition:'',decode:true,maskPayloads:false,result:null,
     lastReq:null,keyFilter:'',valueFilter:'',updateTailOffsets(){},

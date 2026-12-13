@@ -412,6 +412,7 @@
               {#key ctrl.activeContextKey}
                 <ContainerDetail
                   container={selectedContainer}
+                  contextKey={ctrl.activeContextKey}
                   tab={ctrl.detailTab}
                   busy={ctrl.busyIds.has(selectedContainer.id)}
                   dockerCliAvailable={ctrl.status.docker_cli_available}

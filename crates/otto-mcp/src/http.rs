@@ -1709,6 +1709,7 @@ async fn decide_approval(
 
 #[derive(Deserialize)]
 struct AuditQuery {
+    rule_id: Option<String>,
     server_id: Option<String>,
     tool: Option<String>,
     decision: Option<String>,
@@ -1739,6 +1740,7 @@ async fn list_audit(
     // A non-root caller's workspace-less `otto.*` rows are their own only.
     let me = ws.as_ref().map(|_| user.id.clone());
     let query = otto_state::CallLogQuery {
+        rule_id: q.rule_id,
         workspace_ids: ws,
         caller_user_id: me,
         server_id: q.server_id,

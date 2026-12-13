@@ -28,6 +28,11 @@ async function open(page: Page, state: VerbState, view = 'graph'): Promise<void>
 
 test('the four pinned verbs are visible, labelled and enabled by state at 1440', async ({ page }) => {
   test.setTimeout(120_000);
+  await page.addInitScript(() => {
+    window.addEventListener('error', (event) => {
+      if (/ResizeObserver loop/i.test(event.message)) sessionStorage.setItem('gitResizeError', event.message);
+    });
+  });
   await page.setViewportSize({ width: 1440, height: 900 });
   // Open all four as tabs first.
   for (const s of VERB_STATES) await open(page, s);
@@ -70,6 +75,15 @@ test('the four pinned verbs are visible, labelled and enabled by state at 1440',
       await page.emulateMedia({ colorScheme: 'light' });
     }
   }
+  // Changes and the graph share the row. Exercise both density transitions
+  // even on a fast machine where the initial mount settles in a single frame.
+  await open(page, 'dirty');
+  await expect(page.locator('.graph-panel.tight')).toBeVisible();
+  await page.setViewportSize({ width: 1800, height: 900 });
+  await expect(page.locator('.graph-panel:not(.tight)')).toBeVisible();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(page.locator('.graph-panel.tight')).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem('gitResizeError'))).toBeNull();
 });
 
 test('a running fetch shows Cancel in the toolbar without breaking the page', async ({ page }) => {

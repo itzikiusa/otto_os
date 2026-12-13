@@ -280,5 +280,6 @@ test('Connections MCP: real otto MCP server queries a live DB read-only', async 
   // on External servers), so open the Tools section first.
   await page.goto('/#/mcp');
   await page.getByRole('tablist', { name: 'MCP sections' }).getByRole('tab', { name: 'Tools' }).click();
+  await page.getByTestId('mcp-access-summary').click();
   await expect(page.locator('input[data-testid="mcp-session-attach"]')).toBeVisible({ timeout: 30_000 });
 });

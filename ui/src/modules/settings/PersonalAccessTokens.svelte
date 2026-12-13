@@ -11,6 +11,9 @@
   import { api, baseUrl } from '../../lib/api/client';
   import type { ApiTokenInfo, CreateApiTokenResp } from '../../lib/api/types';
   import { toasts } from '../../lib/toast.svelte';
+  import { auth } from '../../lib/stores/auth.svelte';
+  import { FEATURE_LABELS } from './featureGrants';
+  import { ws } from '../../lib/stores/workspace.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { rel } from '../../lib/stores/now.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -74,12 +77,27 @@
     }
   }
 
+  const permission = $derived.by(() => {
+    if (auth.isRoot) return 'Root · All workspaces and administrative access';
+    const role = ws.current?.my_role;
+    return role && ws.current ? `${role} in ${ws.current.name} · All your other workspace roles and feature grants also apply`
+      : 'All your workspace roles and feature grants apply';
+  });
+  const grants = $derived(Object.entries(auth.capabilities).filter(([, cap]) => cap !== 'none')
+    .map(([name, cap]) => `${FEATURE_LABELS[name as keyof typeof FEATURE_LABELS] ?? name.replaceAll('_', ' ')} · ${cap}`));
   async function mint(): Promise<void> {
-    if (minting || freshSecret) return;
+    if (minting || freshSecret || !auth.me) return;
+    const identity = auth.me.id;
+    const label = newLabel.trim();
     minting = true;
     try {
+      const ok = await confirmer.ask(
+        `Create “${label || 'Unlabelled token'}” as @${auth.me.username}? ${permission}. Anyone with the token inherits your permissions for 10 years unless revoked. Its label does not restrict access.`,
+        { title: 'Review token access', confirmLabel: 'Create token', danger: false },
+      );
+      if (!ok || auth.me?.id !== identity) return;
       const resp = await api.post<CreateApiTokenResp>('/auth/tokens', {
-        label: newLabel.trim() || null,
+        label: label || null,
       });
       freshSecret = resp.token;
       freshInfo = resp.info;
@@ -175,13 +193,24 @@
         type="text"
         placeholder="CI pipeline"
         bind:value={newLabel}
-        onkeydown={(e) => { if (e.key === 'Enter') void mint(); }}
+        onkeydown={(e) => {
+          if (e.key !== 'Enter' || e.isComposing) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) void mint();
+        }}
         maxlength={80}
       />
-      <button class="btn primary" disabled={minting || !!freshSecret} onclick={mint}>
-        <Icon name="plus" size={13} /> {minting ? 'Creating…' : 'Create token'}
+      <button class="btn primary" disabled={minting || !!freshSecret || !auth.me} onclick={mint}>
+        <Icon name="plus" size={13} /> {minting ? 'Pending…' : 'Review token…'}
       </button>
     </div>
+    <p class="hint">The label is for identification only. <strong>{permission}</strong>.</p>
+    {#if !auth.isRoot}
+      <details><summary>Review feature grants</summary>
+        {auth.capabilitiesError ? 'Grants unavailable' : grants.join(' · ') || 'No feature grants listed'}
+      </details>
+    {/if}
     <span class="hint">Tokens expire after 10 years unless revoked. Pass one as a <code>Bearer</code> header or in <code>OTTO_API_TOKEN</code>.</span>
   </div>
 
@@ -198,6 +227,7 @@
     {/if}
   </div>
 
+  {#if loadError}<p class="hint">Existing token inventory unknown. Previously issued tokens may still work.</p>{/if}
   <LoadState what="tokens" {loading} error={loadError} empty={tokens.length === 0} onretry={() => void load()} rows={3}>
     {#snippet emptyView()}
       <div class="card tok-card">

@@ -2,12 +2,12 @@
   // Keyboard-shortcut cheat sheet, triggered by `?` (handled in App.svelte).
   // A shared Modal: Esc / backdrop / ✕ close it, focus is trapped, and it
   // registers as an overlay (the live browser's native webview hides under
-  // it). The binding list is derived from the KEYMAP in lib/keys.ts so it
+  // it). The binding list is derived from the KEYMAP in lib/shortcutSheet.ts so it
   // stays in lockstep with the actual chords.
   import Modal from '../lib/components/Modal.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import { announceShown } from '../lib/announce.svelte';
-  import { KEYMAP } from '../lib/keys';
+  import { KEYMAP } from '../lib/shortcutSheet';
   import { shortcutChips } from '../lib/shortcutChips';
 
   interface Props {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { timedRoute, watchPageReady } from './pageTiming';
   import '../workspaceLooks.css';
   import { transcript as transcriptStore } from '../lib/stores/transcript.svelte';
   import { runtimeDrafts } from '../lib/stores/runtimeDrafts.svelte';
@@ -21,7 +22,7 @@
   import LoadState from '../lib/components/LoadState.svelte';
   import LazyMount from '../lib/components/LazyMount.svelte'; import { whenIdle } from '../lib/lazy-component.svelte';
   import {
-    SharePageChunk, HandoverChunk, AttachIssueChunk, AttachProductStoryChunk,
+    ContextMenuChunk, SharePageChunk, HandoverChunk, AttachIssueChunk, AttachProductStoryChunk,
     BroadcastModalChunk, NewSessionChunk, NewWorkspaceChunk, SlackSendChunk,
     PaletteChunk, TriageBarChunk, ShortcutsOverlayChunk, FloatingBarChunk, UpdateHostChunk, FindInPageChunk,
     SidePaneChunk,
@@ -36,7 +37,7 @@
   import { serviceHealth } from '../lib/stores/serviceHealth.svelte';
   import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
   import { slackSend } from '../lib/slackSend.svelte';
-  import ContextMenu from '../lib/components/ContextMenu.svelte';
+
   import { findInPage } from '../lib/findinpage.svelte';
   let findEverOpened = $state(false); $effect(() => { if (findInPage.open) findEverOpened = true; });
   import { plugins } from '../lib/stores/plugins.svelte';
@@ -46,6 +47,7 @@
   import { ui, isTauri, RIGHT_MIN, RIGHT_MAX } from '../lib/stores/ui.svelte';
   import { SIDE_PANEL } from '../lib/rightTabs';
   import { rightPanel } from '../lib/stores/rightPanel.svelte';
+  import { sidePanelChrome } from '../lib/stores/sidePanelChrome.svelte';
   import { startWindowDrag, windowDrag } from '../lib/windowDrag';
   import { isPopout, isEmbedded, popoutTitle, currentRoute, closePopoutWindow } from '../lib/desktop';
   import {
@@ -86,14 +88,13 @@
   import { openExternal, isExternalUrl } from '../lib/external';
   import { registry, type Command } from '../lib/commands.svelte';
   import { availableModules, groupLabel, moduleLabel, resolveOrder, visibleOrder } from '../lib/sidebar';
-  import { BOOT_PREFETCH_CAP, prefetchQueue, shouldPrefetch } from '../lib/prefetchPlan';
+  import { shouldPrefetch } from '../lib/prefetchPlan';
   import { api, baseUrl, getToken } from '../lib/api/client';
   import type { Session } from '../lib/api/types';
   import { toasts } from '../lib/toast.svelte';
   import { now } from '../lib/stores/now.svelte';
   import { notifications } from '../lib/stores/notifications.svelte';
 
-  // Effects that used to sit between the imports, in their original order.
   // Transcript store: follows page visibility; reset on unmount.
   $effect(() => {
     const onVis = (): void => transcriptStore.setVisible(!document.hidden);
@@ -124,23 +125,18 @@
     ui.newWorkspaceOpen = false;
   }
 
-  // ---- module pages: one lazy chunk each (shell/pages.svelte.ts) ----
-  // The router holds the current route until the next page's chunk is in
-  // (`prepareRoute`), so `pageKey` only ever names a page that can render now:
-  // the old page keeps painting until the new one mounts in the same frame.
-  // A pop-out / side pane loads only what it shows; the main window warms the
-  // rest at idle after first paint and on sidebar hover/focus.
   const pageKey = $derived(pageKeyOf(router.parts) ?? 'agents');
   const Page = $derived(loadedPage(pageKey));
   const pageFailed = $derived(Page ? undefined : pageError(pageKey));
   $effect(() => {
-    router.setPrepare(prepareRoute);
+    router.setPrepare(timedRoute(prepareRoute));
     return () => router.setPrepare(null);
   });
   $effect(() => {
     // The first page normally arrives with the shell (the root App preloads
     // it); a deep link to a page whose load failed retries from here.
-    if (!untrack(() => loadedPage(pageKey))) void showPage(pageKey);
+    const key = pageKey;
+    if (!untrack(() => loadedPage(key))) void showPage(key);
   });
   $effect(() => installNavPrefetch());
   // Boot timing marks (perf F1: e2e/desktop-boot-perf.spec.ts budgets them).
@@ -161,21 +157,23 @@
   });
   $effect(() => {
     if (isEmbedded || isPopout) return;
-    // Planned once per shell: the visible, permitted modules (Favorites
-    // first), capped — and nothing on a phone / Save-Data / remote daemon.
-    const queue = untrack(() => {
-      const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
-      if (!shouldPrefetch({ isPhone: viewport.isPhone, saveData: conn?.saveData, base: baseUrl(), href: location.href })) return [];
-      const visible = visibleOrder(resolveOrder(splitModules, ui.sidebarOrder), ui.sidebarHidden).map((m) => m.id);
-      return prefetchQueue(visible, ui.sidebarFavorites, (id) => pageKeyOf(id.split('/')), { cap: BOOT_PREFETCH_CAP, skip: [pageKey] });
-    });
-    return queue.length ? prefetchPagesWhenIdle(queue) : undefined;
+    const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+    if (!untrack(() => shouldPrefetch({ isPhone: viewport.isPhone, saveData: conn?.saveData, base: baseUrl(), href: location.href }))) return;
+    const stop = new AbortController();
+    const current = untrack(() => pageKey);
+    let cancel = whenIdle(() => {
+      void Promise.all([import('../lib/prefetchPlan'), import('./pagePerformance')]).then(async ([plan, perf]) => {
+        const visible = visibleOrder(resolveOrder(splitModules, ui.sidebarOrder), ui.sidebarHidden).map(m => m.id);
+        const queue = await plan.idleQueue(visible, ui.sidebarFavorites, id => pageKeyOf(id.split('/')), current, perf.recentPages(), stop.signal);
+        if (!stop.signal.aborted) cancel = prefetchPagesWhenIdle(queue);
+      }).catch(() => {});
+    }, 1500);
+    return () => { stop.abort(); cancel(); };
   });
+  $effect(() => Page && !isEmbedded && !isPopout ? watchPageReady(pageKey) : undefined);
   const compactShell = $derived(!viewport.isDesktop && !isPopout && !isEmbedded);
   // A tablet shows the Rail unless the person expanded the Navigator (persisted, viewport.tabletNavFolded).
   const navFolded = $derived(compactShell && viewport.isTablet && viewport.tabletNavFolded);
-  // The page draws its own PageHeader (the first registered header, in the
-  // centre column — not one inside the right panel's browser tab).
   // Never a class the compact layout toggles in the same update (`.mcenter`):
   // read before the DOM catches up, it stayed false after a resize to a phone
   // and the shell bar sat above the page's own header (two rows).
@@ -1060,9 +1058,8 @@
     <!-- Agents: the pane header (‹ · word · title) names the session; the bar says where you are. -->
     <span class="mtop-title">{moduleTitle}</span>
     <span class="grow"></span>
-    <!-- The bell lives in the Navigator / Rail, and on a phone at the top of the drawer
-         (BottomNav's "Menu" tab carries the unread dot). -->
-    {#if showRightPanel}
+
+    {#if showRightPanel && !sidePanelChrome.docked}
       <button
         class="mtop-btn"
         class:active={ui.sidePanelOpen}
@@ -1186,7 +1183,7 @@
 {#if isTauri && !isEmbedded}<LazyMount lazy={UpdateHostChunk} what="updates" quiet />{/if}
 <ConfirmDialog />
 {#if slackSend.req}<LazyMount lazy={SlackSendChunk} what="the Slack dialog" quiet onerror={() => slackSend.close()} />{/if}
-<ContextMenu />
+{#if ctxMenu.open}<LazyMount lazy={ContextMenuChunk} what="the menu" quiet onerror={() => ctxMenu.close()} />{/if}
 <PhoneHandoffHost />
 {#if findEverOpened}<LazyMount lazy={FindInPageChunk} what="find in page" quiet />{/if}
 {/if}

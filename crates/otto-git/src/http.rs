@@ -305,11 +305,14 @@ async fn invalidate_status_after_write(
     let Some(id) = write.then(|| repo_id_of(path)).flatten() else {
         return next.run(req).await;
     };
-    let run = tokio::spawn(async move {
+    // Keep the handler detached for cancellation safety, but carry the
+    // authenticated caller into it. In particular, a person's worktree
+    // setup and an agent's withheld root authority both depend on this.
+    let run = tokio::spawn(otto_core::auth::carry_request_credential(async move {
         let resp = next.run(req).await;
         crate::status_cache::bump_after_write(&id, worktree_only);
         resp
-    });
+    }));
     run.await
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -2599,27 +2602,33 @@ async fn repo_push(
     let branch = body.as_ref().and_then(|b| b.branch.clone());
     let branch = branch.as_deref().map(str::trim).filter(|b| !b.is_empty());
     let force = body.as_ref().is_some_and(|b| b.force_with_lease);
+    let mut expected = body.as_ref().and_then(|b| b.expected_target.clone());
+    // An empty request still pushes the checked-out branch. Capture it
+    // before the daemon's own scan. A force retry always needs the original.
+    if !force && branch.is_none() && expected.is_none() {
+        expected = Some(git.push_target().await?);
+    }
+    if expected
+        .as_ref()
+        .is_some_and(|t| branch.is_some_and(|b| b != t.branch))
+    {
+        return Err(Error::Conflict("push branch differs from the reviewed target".into()).into());
+    }
     if !body.as_ref().is_some_and(|b| b.preflight_ack) {
-        git.refuse_secret_push(branch).await?;
+        git.refuse_unreviewed_secrets(branch, expected.as_ref())
+            .await?;
     }
     if force {
-        let target = body
-            .as_ref()
-            .and_then(|b| b.expected_target.as_ref())
-            .ok_or_else(|| {
-                Error::Conflict(
-                    "force push requires a captured target — refresh and confirm again".into(),
-                )
-            })?;
-        if branch.is_some_and(|b| b != target.branch) {
-            return Err(Error::Conflict(
-                "force push branch differs from the confirmed target".into(),
+        let target = expected.as_ref().ok_or_else(|| {
+            Error::Conflict(
+                "force push requires a captured target — refresh and confirm again".into(),
             )
-            .into());
-        }
+        })?;
         // Rewriting shared history is rare and consequential — leave a trace.
         tracing::info!(repo = %id, user = %user.0.username, branch = ?branch, "force push (with lease)");
         git.push_confirmed(token, target).await?;
+    } else if let Some(target) = expected.as_ref() {
+        git.push_reviewed(token, target).await?;
     } else {
         // A failed push says why in the daemon log too (its message only
         // reached the toast: the three 93-128 s failures left no trace).

@@ -106,6 +106,12 @@ impl SlackError {
             | "already_reacted" | "too_many_reactions" | "is_archived" | "cant_dm_bot" => {
                 Error::Invalid(msg)
             }
+            code if self.method == "users.list"
+                && (code.starts_with("Ambiguous Slack recipient")
+                    || code.starts_with("Incomplete Slack directory")) =>
+            {
+                Error::Invalid(msg)
+            }
             _ => Error::Upstream(msg),
         }
     }
@@ -657,6 +663,55 @@ impl SlackApi {
             .ok_or_else(|| SlackError::new("conversations.open", "no channel in response"))
     }
 
+    /// A partial or cached directory cannot establish that a display name
+    /// belongs to just one person. Walk fresh pages, without opening any DM.
+    pub(crate) async fn unique_member(&self, handle: &str) -> SlackResult<DirUser> {
+        let needle = handle.trim().to_lowercase();
+        let mut cursor = None;
+        let mut matches = std::collections::BTreeMap::new();
+        for _ in 0..MAX_PAGES {
+            let mut params = vec![("limit", "200".to_owned())];
+            if let Some(c) = cursor {
+                params.push(("cursor", c));
+            }
+            let page = self.call("users.list", &params).await?;
+            if !page["members"].is_array() {
+                break;
+            }
+            for person in crate::slack_directory::parse_users(&page) {
+                if !needle.is_empty()
+                    && (person.handle.to_lowercase() == needle
+                        || person.name.to_lowercase() == needle)
+                {
+                    matches.insert(person.id.clone(), person);
+                }
+            }
+            cursor = next_cursor(&page);
+            if cursor.is_none() {
+                if matches.len() > 1 {
+                    let choices = matches
+                        .keys()
+                        .take(8)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(SlackError::new(
+                        "users.list",
+                        format!("Ambiguous Slack recipient. Choose a member ID from {choices}."),
+                    ));
+                }
+                return matches
+                    .into_values()
+                    .next()
+                    .ok_or_else(|| SlackError::new("users.list", "user_not_found"));
+            }
+        }
+        Err(SlackError::new(
+            "users.list",
+            "Incomplete Slack directory. Use the recipient’s member ID.",
+        ))
+    }
+
     /// A channel / DM argument → a conversation id: an id passes through,
     /// `@handle` / a member id opens the DM, `#name` / a bare name is looked
     /// up among the conversations the identity sees.
@@ -666,12 +721,7 @@ impl SlackApi {
             Target::Conversation(id) => Ok(id.to_string()),
             Target::Member(id) => self.open_dm(id).await,
             Target::Handle(h) => {
-                let users = self.users().await;
-                let h = h.to_lowercase();
-                let hit = users
-                    .iter()
-                    .find(|u| u.handle.to_lowercase() == h || u.name.to_lowercase() == h)
-                    .ok_or_else(|| SlackError::new("users.list", "user_not_found"))?;
+                let hit = self.unique_member(h).await?;
                 self.open_dm(&hit.id).await
             }
             Target::Name(n) => {

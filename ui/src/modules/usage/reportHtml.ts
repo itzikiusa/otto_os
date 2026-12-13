@@ -3,7 +3,7 @@
 // secondary column. Pure (no Svelte, no DOM) so it is unit-testable under
 // `node --test`; every interpolated string goes through `esc`.
 
-import type { UsageReport, TokenTotals } from '../../lib/api/usage.svelte';
+import type { SessionUsage, UsageReport, TokenTotals } from '../../lib/api/usage.svelte';
 import { escapeHtml } from '../../lib/html.ts';
 
 /** HTML-escape text for element content and double-quoted attributes. */
@@ -35,6 +35,14 @@ type Row = {
 
 /** The five token columns + cost, in ccusage's order. */
 export const TOKEN_HEADERS = ['Input', 'Output', 'Cache write', 'Cache read', 'Total tokens', 'Cost (est.)'];
+
+/** A missing label says nothing about whether a provider ran inside Otto. */
+export function reportSessionName(s: SessionUsage): string {
+  const name = s.title || s.session_id;
+  if (s.workspace_id === 'external' && !s.kind) return 'Unattributed · ' + name;
+  if (!s.kind && !s.title) return 'Unmatched · ' + name;
+  return s.historical ? 'History · ' + name : name;
+}
 
 export function tokenCells(r: Row): string[] {
   return [
@@ -125,7 +133,7 @@ export function buildReportHtml(report: UsageReport): string {
       'By session',
       ['Session', 'Workspace', 'Provider / model', 'Last active'],
       report.sessions.map((s) => ({
-        lead: [s.title || s.session_id, s.workspace_name || (s.workspace_id === 'external' ? 'External' : s.workspace_id), [s.provider, s.account_label, s.model || 'unknown'].filter(Boolean).join(' · '), s.last_active],
+        lead: [reportSessionName(s), s.workspace_name || (s.workspace_id === 'external' ? '—' : s.workspace_id), [s.provider_slug || s.provider, s.account_label, s.model || 'unknown'].filter(Boolean).join(' · '), s.last_active],
         r: s,
       })),
     ),

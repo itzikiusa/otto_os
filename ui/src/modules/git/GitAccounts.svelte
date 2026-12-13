@@ -1,4 +1,14 @@
+<script module lang="ts">
+  // In-memory only. Never persist the provider response or a draft credential.
+  const previousChecks = new Map<string, {
+    fingerprint: string;
+    checkedAt: string;
+    result: import('../../lib/api/types').GitAccountTestResp;
+  }>();
+</script>
+
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { rowMenu } from '../../lib/rowMenu';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -17,6 +27,8 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
 
+  let disposed = false;
+  onDestroy(() => { disposed = true; });
   let accounts: GitAccount[] = $state([]);
   let loading = $state(true);
   let loadError = $state('');
@@ -59,17 +71,30 @@
   };
   const PROVIDERS: GitProviderKind[] = ['github', 'bitbucket', 'gitlab'];
 
-  async function testAccount(a: GitAccount): Promise<void> {
-    testResults = { ...testResults, [a.id]: 'busy' };
-    try {
-      const r = await api.post<GitAccountTestResp>(`/git/accounts/${a.id}/test`, {});
-      testResults = { ...testResults, [a.id]: r };
-    } catch (e) {
-      testResults = {
-        ...testResults,
-        [a.id]: { ok: false, error: loadErrorText(e) },
-      };
+  const checkedAt = $state<Record<string, string>>({});
+  const fingerprint = (account: GitAccount) => JSON.stringify([
+    account.user_id, account.provider, account.api_base_url, account.username, account.token_ref, account.token_expires_at,
+  ]);
+  function accountHost(a: GitAccount): string {
+    if (a.api_base_url) {
+      try { return new URL(a.api_base_url).host; } catch { return a.api_base_url; }
     }
+    return a.provider === 'github' ? 'github.com' : a.provider === 'gitlab' ? 'gitlab.com' : 'bitbucket.org';
+  }
+  async function testAccount(a: GitAccount): Promise<void> {
+    if (testResults[a.id] === 'busy') return;
+    testResults[a.id] = 'busy';
+    let result: GitAccountTestResp;
+    try {
+      result = await api.post<GitAccountTestResp>(`/git/accounts/${a.id}/test`, {});
+    } catch (e) {
+      result = { ok: false, error: loadErrorText(e) };
+    }
+    // Editing or deleting this account invalidates an in-flight verdict.
+    if (disposed || !accounts.includes(a) || testResults[a.id] !== 'busy') return;
+    checkedAt[a.id] = new Date().toLocaleString();
+    testResults[a.id] = result;
+    previousChecks.set(a.id, { fingerprint: fingerprint(a), checkedAt: checkedAt[a.id], result });
   }
 
   /** Form variant: a typed token tests the DRAFT credentials; an edit form with
@@ -149,6 +174,16 @@
     loadError = '';
     try {
       accounts = await api.get<GitAccount[]>('/git/accounts');
+      testResults = {};
+      for (const account of accounts) {
+        const prior = previousChecks.get(account.id);
+        if (prior && prior.fingerprint === fingerprint(account)) {
+          testResults[account.id] = prior.result;
+          checkedAt[account.id] = prior.checkedAt;
+        } else {
+          previousChecks.delete(account.id);
+        }
+      }
     } catch (e) {
       loadError = loadErrorText(e);
     } finally {
@@ -225,6 +260,7 @@
       // A changed token/username makes an earlier verdict stale.
       const { [updated.id]: _stale, ...rest } = testResults;
       testResults = rest;
+      previousChecks.delete(updated.id);
       closeModal();
       toasts.success('Git account updated', updated.label);
     } catch (e) {
@@ -239,6 +275,7 @@
     try {
       await api.del(`/git/accounts/${a.id}`);
       accounts = accounts.filter((x) => x.id !== a.id);
+      previousChecks.delete(a.id);
       toasts.success('Git account deleted', a.label);
     } catch (e) {
       toasts.error("Couldn’t delete the Git account", loadErrorText(e));
@@ -255,7 +292,7 @@
       {/if}
     {/snippet}
   </PageHeader>
-  <PageBody width="readable">
+  <PageBody width="readable" onrefresh={loading || busy || Object.values(testResults).includes('busy') ? undefined : load}>
 
   <LoadState what="Git accounts" variant="page" {loading} error={loadError} empty={accounts.length === 0} onretry={() => void load()} rows={2}>
     {#snippet emptyView()}
@@ -294,9 +331,8 @@
               {/if}
             </div>
             <div class="acct-sub">
-              {a.username}
+              <bdi>{a.username}</bdi> · <span class="mono" dir="ltr">{accountHost(a)}</span>
               {#if a.namespace}· <span class="mono">{a.namespace}</span>{/if}
-              {#if a.api_base_url}· <span class="mono">{a.api_base_url}</span>{/if}
               {#if a.token_expires_at && !warn}
                 · <span class="expiry">{expiryLabel(a.token_expires_at)}</span>
               {/if}
@@ -307,12 +343,12 @@
                    interrupts), never a role="status" mounted with its words. -->
               <div class="test-result" use:announceShown={{ text: r === 'busy' ? 'Testing…' : testLabel(r), assertive: r !== 'busy' && !r.ok }} class:ok={r !== 'busy' && r.ok} class:bad={r !== 'busy' && !r.ok}>
                 {#if r !== 'busy'}<Icon name={r.ok && !r.warning ? 'check' : 'warning'} size={12} />{/if}
-                {r === 'busy' ? 'Testing…' : testLabel(r)}
+                {r === 'busy' ? 'Testing…' : `${testLabel(r)} · Checked ${checkedAt[a.id]}`}
               </div>
             {/if}
           </div>
           <button
-            class="btn small"
+            class="btn small acct-tool"
             title="Check the stored token against {PROVIDER_LABELS[a.provider] ?? a.provider}"
             disabled={testResults[a.id] === 'busy'}
             onclick={() => testAccount(a)}
@@ -476,9 +512,8 @@
   }
   .acct-name {
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
+    white-space: normal;
   }
   .acct-sub {
     font-size: var(--fs-s);
@@ -529,12 +564,16 @@
       max-width: none;
     }
     .acct {
+      flex-wrap: wrap;
+      justify-content: flex-end;
       gap: 10px;
       padding: 12px;
     }
+    .acct .grow { flex: 1 0 calc(100% - 44px); }
+    .acct-label { flex-wrap: wrap; }
     .acct-tool {
-      min-width: 36px;
-      min-height: 36px;
+      min-inline-size: var(--hit-min);
+      min-block-size: var(--hit-min);
     }
     /* Provider switch fills the row instead of overflowing a narrow modal. */
     .segmented {

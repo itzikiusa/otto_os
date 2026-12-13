@@ -52,3 +52,19 @@ test('typed quotes group words and never reach the CLI literally', () => {
     assert.deepEqual(splitArgs(joinArgs(list)), list);
   }
 });
+
+test('provider preview expands templates within their own argument boundaries', async () => {
+  const { previewProvider } = await import('../src/modules/settings/providerForm.ts');
+  const f = { cmd: '/My Apps/tool', args: '--cwd {cwd} --system "keep short"', resumeArgs: '--resume {sid}', modelArgs: '--pick={model}', updateCmd: '' };
+  const result = previewProvider(f, 'tool', '/My Work', 'model one');
+  assert.deepEqual(result.launch, ['/My Apps/tool', '--cwd', '/My Work', '--system', 'keep short', '--pick=model one']);
+  assert.deepEqual(result.resume, ['/My Apps/tool', '--resume', '00000000-0000-4000-8000-000000000001', '--pick=model one']);
+  const codex = previewProvider({ ...f, cmd: 'codex', args: '--project={cwd}', resumeArgs: '', modelArgs: '' }, 'codex', 'a $& b', 'dev one');
+  assert.deepEqual(codex.launch, ['codex', '--project=a $& b', '--model', 'dev one']);
+  assert.deepEqual(codex.resume?.slice(0, 3), ['codex', 'resume', '--project=a $& b']);
+  for (const cmd of ['claudeoffice', 'grok-office', 'gemini-office']) {
+    const office = previewProvider({ ...f, cmd, args: '', resumeArgs: '', modelArgs: '' }, 'office', '/repo', '');
+    assert.deepEqual(office.launch, [cmd, '--session-id', '00000000-0000-4000-8000-000000000001']);
+    assert.deepEqual(office.resume, [cmd, '--resume', '00000000-0000-4000-8000-000000000001']);
+  }
+});

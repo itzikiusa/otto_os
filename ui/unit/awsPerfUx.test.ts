@@ -12,7 +12,7 @@ const { s3Route, parseS3Route, splitBucketSegment } = loadSource(
   { URLSearchParams, decodeURIComponent, encodeURIComponent },
 );
 
-const { buildS3BaseIndex, mergeS3SearchRows } = loadSource(
+const { buildS3BaseIndex, mergeS3SearchRows, s3CsvPreview } = loadSource(
   new URL('../src/modules/aws/s3Model.ts', import.meta.url),
   {
     '../../lib/api/client': { ApiError: Error, getToken: () => null, laneFetch: async () => ({}) },
@@ -190,4 +190,25 @@ test('SQS attribute manager coalesces concurrent fetches, reports per-queue erro
   mgr.dispose();
   await mgr.fanOut('a1', ['q3', 'q4'], 'us-east-1', { force: true });
   assert.equal(calls.filter((u) => u === 'q3' || u === 'q4').length, 0);
+});
+
+test('S3 previews count logical CSV records and omit an incomplete tail', () => {
+  const csv = 'id,name,amount\r\n1,"north\r\n""west"", WA",15.5\r\n2,east,6.75';
+  const preview = s3CsvPreview(csv, ',', false);
+  assert.equal(preview.rows.length, 3);
+  assert.deepEqual([...preview.rows[1]], ['1', 'north\r\n"west", WA', '15.5']);
+  assert.equal(preview.rows[2][2], '6.75');
+  for (const truncated of [csv, csv + '\r\n3,"unfinished']) {
+    const part = s3CsvPreview(truncated, ',', true);
+    assert.equal(part.partial, true);
+    assert.equal(part.rows.length, truncated === csv ? 2 : 3);
+  }
+  assert.equal(s3CsvPreview('a\tb\n1\t"two\nlines"\n', '\t', true).rows[1][1], 'two\nlines');
+  const clipped = s3CsvPreview('h\n' + 'record\n'.repeat(201), ',', false);
+  assert.equal(clipped.rows.length, 201);
+  assert.equal(clipped.clipped, true);
+  const both = s3CsvPreview('h\n' + 'record\n'.repeat(201) + '"tail', ',', true);
+  assert.equal(both.partial, true);
+  assert.equal(both.clipped, true);
+  assert.equal(both.rows.length, 201);
 });

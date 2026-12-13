@@ -26,11 +26,26 @@ use serde_json::{json, Value};
 
 use crate::outward::{mutating_categories, tool_category, tool_is_dangerous, tool_is_irreversible};
 
+pub mod catalog;
+pub mod requests;
+
 pub const SCOPE_GLOBAL: &str = "global";
 pub const SCOPE_WORKSPACE: &str = "workspace";
 pub const SCOPE_SESSION: &str = "session";
 pub const TARGET_TOOL: &str = "tool";
 pub const TARGET_CATEGORY: &str = "category";
+
+/// A server-derived field only. Existing filters on "as" and "channel"
+/// still compare the original argument spelling exactly.
+pub const SLACK_BOT_CHANNEL: &str = "slack_bot_channel_id";
+
+pub fn valid_bot_channel_id(id: &str) -> bool {
+    id.len() >= 9
+        && id.starts_with(['C', 'G'])
+        && id
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
 
 /// The facts about one call that a rule is matched against.
 #[derive(Debug, Clone, Copy)]
@@ -75,6 +90,48 @@ pub fn covers(rule: &McpAutoApproveRule, call: &AutoApproveCall) -> bool {
     };
     want.iter()
         .all(|(k, v)| args.get(k).and_then(arg_text).as_ref() == Some(v))
+}
+
+/// Explain an applicable narrowed rule without leaking the rule values
+/// (which may include private message text or another person's session).
+pub fn slack_mismatch(rules: &[McpAutoApproveRule], call: &AutoApproveCall) -> Option<String> {
+    let args = call.args?;
+    let rule = rules
+        .iter()
+        .filter(|r| r.args_match.is_some() && targets(r, call) && !covers(r, call))
+        .max_by_key(|r| rank(r))?;
+    let fields = rule
+        .args_match
+        .as_ref()?
+        .iter()
+        .filter_map(|(k, v)| {
+            if args.get(k).and_then(arg_text).as_ref() == Some(v) {
+                return None;
+            }
+            Some(match k.as_str() {
+                "as" if args.get(k).is_none() => "as (omitted, defaults to bot)",
+                SLACK_BOT_CHANNEL => "resolved bot channel",
+                _ => k,
+            })
+        })
+        .collect::<Vec<_>>();
+    Some(format!(
+        "No bot rule matched. A rule requires an exact match on {}.",
+        fields.join(", ")
+    ))
+}
+
+pub fn resolve_explained(
+    rules: &[McpAutoApproveRule],
+    call: &AutoApproveCall<'_>,
+) -> (Option<McpAutoApproveRule>, Option<String>) {
+    let matched = resolve(rules, call).cloned();
+    let reason = if matched.is_none() && matches!(call.tool, "slack_post_message" | "slack_react") {
+        slack_mismatch(rules, call)
+    } else {
+        None
+    };
+    (matched, reason)
 }
 
 /// Catalog only. This checks the tool, scope and guardrail but not the
@@ -323,6 +380,12 @@ pub fn validate_args_match(
         .and_then(|s| s.pointer("/inputSchema/properties"))
         .and_then(Value::as_object);
     for (k, v) in &want {
+        if k == SLACK_BOT_CHANNEL
+            && matches!(target, "slack_post_message" | "slack_react")
+            && valid_bot_channel_id(v)
+        {
+            continue;
+        }
         if v.trim().is_empty() || !props.is_some_and(|p| p.contains_key(k)) {
             return Err(Error::Invalid(format!(
                 "args_match: '{k}' is not an argument of otto.{target}, or it has no value"
@@ -426,6 +489,39 @@ mod tests {
             c.args = Some(miss);
             assert!(resolve(&rules, &c).is_none(), "{miss}");
         }
+    }
+
+    #[test]
+    fn slack_exact_rules_keep_their_spelling_and_derived_rules_stay_scoped() {
+        let tool = "slack_post_message";
+        let mut exact = rule("legacy", SCOPE_WORKSPACE, TARGET_TOOL, tool);
+        exact.args_match = Some(BTreeMap::from([
+            ("channel".into(), "#daily".into()),
+            ("as".into(), "bot".into()),
+        ]));
+        let mut resolved = rule("resolved", SCOPE_WORKSPACE, TARGET_TOOL, tool);
+        resolved.args_match = Some(BTreeMap::from([(
+            SLACK_BOT_CHANNEL.into(),
+            "C00000001".into(),
+        )]));
+        let original = std::slice::from_ref(&exact);
+        for channel in ["daily", "#daily"] {
+            let args = serde_json::json!({"channel":channel, "slack_bot_channel_id":"C00000001"});
+            let mut c = call(tool, "Channels");
+            c.args = Some(&args);
+            assert!(resolve(original, &c).is_none());
+            let miss = slack_mismatch(original, &c).unwrap();
+            assert!(miss.contains("omitted"));
+            assert_eq!(miss.contains("channel"), channel == "daily");
+            assert!(covers(&resolved, &c));
+            c.workspace_id = Some("ws2");
+            assert!(!covers(&resolved, &c));
+        }
+        let mut c = call(tool, "Channels");
+        let explicit = serde_json::json!({"channel":"#daily", "as":"bot"});
+        c.args = Some(&explicit);
+        assert!(covers(&exact, &c));
+        assert!(!covers(&resolved, &c));
     }
 
     #[test]

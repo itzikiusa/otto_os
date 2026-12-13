@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import { GIT_CHORDS, gitChordFor } from '../src/lib/gitChords.ts';
-import { KEYMAP } from '../src/lib/keys.ts';
+import { KEYMAP } from '../src/lib/shortcutSheet.ts';
 
 const { gitRepoCommands } = loadSource(new URL('../src/modules/git/gitCommands.ts', import.meta.url), {
   '../../lib/gitChords': { GIT_CHORDS, gitShortcut: (id: string) => GIT_CHORDS.find((c) => c.id === id)?.keys },

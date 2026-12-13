@@ -167,3 +167,26 @@ test('inWatchedFamily retains watched roots, direct children, and multi-hop desc
   assert.equal(ct.isEngineThread({ source: 'pr' }), false);
   assert.equal(ct.isEngineThread(null), false);
 });
+
+test('waiting child views only open for arrivals and all release on teardown', () => {
+  const ids = Array.from({ length: 20 }, (_, i) => 'child-' + i);
+  const opened: string[] = [];
+  const closed: string[] = [];
+  const update = ct.waitingChildViews(id => {
+    opened.push(id);
+    return () => { closed.push(id); };
+  });
+  update(ids);
+  update([...ids].reverse());
+  for (let i = 1; i < ids.length; i++) {
+    update(ids.slice(i));
+    assert.deepEqual(closed, ids.slice(0, i));
+  }
+  assert.deepEqual(opened, ids);
+  update([]);
+  assert.deepEqual(closed, ids);
+  update([ids[0]]);
+  assert.deepEqual(opened, [...ids, ids[0]]);
+  update([]);
+  assert.deepEqual(closed, opened);
+});

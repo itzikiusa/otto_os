@@ -79,12 +79,13 @@ class CouncilStore {
    *  leaves the view as it is and toasts "Started N threads" with Show. */
   async start(
     workspaceId: string,
-    req: { prompt: string; title: string; cwd: string | null; images?: CreateCouncilReq['images'] },
+    req: Pick<CreateCouncilReq, 'prompt' | 'images' | 'usage_surface'> & { title: string; cwd: string | null },
     open: 'panes' | 'background',
     submittedSeats: readonly CouncilSeat[] = this.seats,
   ): Promise<RuntimeSession[]> {
     const body: CreateCouncilReq = {
       prompt: req.prompt,
+      ...(req.usage_surface ? { usage_surface: req.usage_surface } : {}),
       title: req.title,
       ...(req.cwd ? { cwd: req.cwd } : {}),
       seats: submittedSeats.map((s) => ({

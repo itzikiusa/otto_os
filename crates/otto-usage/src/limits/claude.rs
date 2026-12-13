@@ -122,7 +122,12 @@ pub fn record_claude_rate_limit(
         return false;
     };
     update(&dir, |e| {
-        e.windows.insert(id, window);
+        if e.windows
+            .get(&id)
+            .is_none_or(|old| old.observed_at <= observed_at)
+        {
+            e.windows.insert(id, window);
+        }
     });
     true
 }
@@ -421,6 +426,7 @@ pub(crate) fn served(
             let reset = w.resets_at.is_some_and(|r| r <= now);
             let used = (!reset).then_some(w.used_percent);
             WindowLimit {
+                observed_at: Some(w.observed_at),
                 id: id.clone(),
                 name: w.name.clone(),
                 window_minutes: w.minutes,

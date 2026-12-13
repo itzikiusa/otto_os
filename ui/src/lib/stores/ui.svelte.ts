@@ -52,6 +52,8 @@ const LS = {
   rightWidth: 'otto_right_width',
   railWidth: 'otto_rail_width',
   look: 'otto_workspace_look',
+  palette: 'otto_workspace_palette',
+  corners: 'otto_workspace_corners',
   theme: 'otto_theme',
   scheme: 'otto_scheme',
   direction: 'otto_direction',
@@ -136,11 +138,16 @@ function clampApiBuilder(px: number): number {
 
 class UiStore {
   look = $state.raw(workspaceLook(lsGet(LS.look)));
+  // No override means legacy installations follow their layout's palette.
+  palette = $state(lsGet(LS.palette) ?? '');
+  corners = $state(lsGet(LS.corners) ?? '');
   private preferredRail = $state(savedRail(workspaceLook(lsGet(LS.look)), lsGet));
   railOverride = $state<{ folded: boolean; set: (fold: boolean) => void } | null>(null);
   get railExpanded(): boolean { return this.preferredRail && !this.railOverride?.folded; }
 
-  setLook(look: WorkspaceLook): void {
+  setLook(look: WorkspaceLook, palette = this.palette, corners = this.corners): void {
+    if (palette !== this.palette) lsSet(LS.palette, this.palette = palette);
+    if (corners !== this.corners) lsSet(LS.corners, this.corners = corners);
     this.look = look;
     this.preferredRail = savedRail(look, lsGet);
     lsSet(LS.look, look.id);
@@ -162,7 +169,7 @@ class UiStore {
     lsGet(LS.browserPanelVersion) === 'v1' && isTauri && !isEmbedded ? 'v1' : 'v2',
   );
   /** Browser page: the agent (terminal + ask bar, the Detail pane's Agent view) is shown. */
-  browserAgentOpen = $state(lsGet(LS.browserAgentOpen) !== '0'); // default open
+  browserAgentOpen = $state(lsGet(LS.browserAgentOpen) === '1');
   // API client builder pane height (0 = unset → CSS default).
   apiBuilderHeight = $state(
     Number(lsGet(LS.apiBuilderH)) > 0 ? clampApiBuilder(Number(lsGet(LS.apiBuilderH))) : 0,
@@ -693,7 +700,10 @@ class UiStore {
           : this.scheme;
     this.resolvedScheme = resolved;
     const el = document.documentElement;
+    const palette = this.palette ? workspaceLook(this.palette) : this.look;
     el.setAttribute('data-look', this.look.id);
+    el.setAttribute('data-palette', palette.id);
+    el.setAttribute('data-corners', this.corners);
     el.setAttribute('data-theme', this.theme);
     el.setAttribute('data-scheme', resolved);
     // Document direction (RTL support). CSS uses logical properties so the
@@ -701,7 +711,7 @@ class UiStore {
     el.dir = this.direction;
     // Clear stale inline --accent before the single style read so computed
     // --accent reflects the active theme when no custom accent is set.
-    const override = this.accent || (resolved === 'dark' ? this.look.darkAccent : this.look.accent);
+    const override = this.accent || (resolved === 'dark' ? palette.darkAccent : palette.accent);
     if (!override) el.style.removeProperty('--accent');
 
     // Single computed-style pass: read all tokens before mutating inline styles.
@@ -743,6 +753,8 @@ class UiStore {
   reloadAppearance(key: string | null): boolean {
     const keys: string[] = [
       LS.look,
+      LS.palette,
+      LS.corners,
       LS.theme,
       LS.scheme,
       LS.direction,
@@ -754,6 +766,8 @@ class UiStore {
       LS.termFontFamily,
     ];
     if (key !== null && !keys.includes(key)) return false;
+    this.palette = lsGet(LS.palette) ?? '';
+    this.corners = lsGet(LS.corners) ?? '';
     const look = workspaceLook(lsGet(LS.look));
     if (look.id !== this.look.id) {
       this.look = look;

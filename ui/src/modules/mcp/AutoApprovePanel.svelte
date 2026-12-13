@@ -16,6 +16,8 @@
   import { mcpCpExtraApi } from './cp-api';
   import { slackBotTool } from '../../lib/mcpApprovals';
   import AutoApproveForm from './AutoApproveForm.svelte';
+  import { tick } from 'svelte';
+  import { viewport } from '../../lib/stores/viewport.svelte';
 
   interface Props {
     isMcpAdmin: boolean;
@@ -23,8 +25,13 @@
     revision: number;
     /** Tell the parent the rules changed (its catalog badges reload). */
     onchange: () => void;
+    onrules: (rules: McpAutoApproveRule[]) => void;
+    onaudit?: (tool: string, rule: string, name: string) => void;
   }
-  let { isMcpAdmin, revision, onchange }: Props = $props();
+  let { isMcpAdmin, revision, onchange, onrules, onaudit }: Props = $props();
+  let expanded = $state<boolean | null>(null);
+  let panel: HTMLElement;
+  let loadGeneration = 0;
 
   let data = $state<McpAutoApproveList | null>(null);
   let loading = $state(false);
@@ -34,16 +41,31 @@
 
   const rules = $derived(data?.rules ?? []);
   const activeCount = $derived(rules.filter((r) => r.enabled).length);
+  const open = $derived(expanded ?? (!!loadError || (!viewport.isPhone && rules.length < 4)));
+
+  export async function reveal(id: string): Promise<void> {
+    expanded = true;
+    await tick();
+    const el = panel.querySelector<HTMLElement>(`[data-rule-id="${CSS.escape(id)}"]`);
+    el?.focus({ preventScroll: true });
+    el?.scrollIntoView({ block: 'nearest' });
+  }
 
   async function load(): Promise<void> {
+    const generation = ++loadGeneration;
     loading = true;
     loadError = null;
     try {
-      data = await mcpCpExtraApi.autoApproveRules();
+      const fresh = await mcpCpExtraApi.autoApproveRules();
+      if (generation !== loadGeneration) return;
+      data = fresh;
+      onrules(fresh.rules);
     } catch (e) {
+      if (generation !== loadGeneration) return;
+      onrules([]);
       loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (generation === loadGeneration) loading = false;
     }
   }
 
@@ -110,15 +132,15 @@
   }
 </script>
 
-<section class="panel" data-testid="mcp-auto-approve-panel">
+<section class="panel" bind:this={panel} data-testid="mcp-auto-approve-panel">
   <div class="head">
-    <div class="title">
-      <Icon name="shield" size={14} />
-      <h4 class="sec">Auto-approve</h4>
-      {#if activeCount}<Badge tone="warn" label={`${activeCount} on`} />{/if}
-    </div>
+    <button class="title" type="button" aria-expanded={open} onclick={() => (expanded = !open)}>
+      <Icon name={open ? 'chevronDown' : 'chevronRight'} size={14} />
+      Auto-approve
+      {#if loadError}<span>Unavailable</span>{:else if data}<span>{activeCount} of {rules.length} on</span>{/if}
+    </button>
     <button
-      class="btn small"
+      class="btn small add-rule"
       data-testid="mcp-auto-approve-new"
       disabled={!isMcpAdmin || !data}
       onclick={() => (formOpen = true)}
@@ -126,10 +148,10 @@
       <Icon name="plus" size={12} /> New rule
     </button>
   </div>
+  {#if open}
   <p class="muted small intro">
     Rules let eligible calls run without asking. Sensitive actions still need your approval.
     Irreversible tools need a separate rule with a second confirmation.
-    See which rule allowed a call in <em>Activity → Audit</em>.
   </p>
 
   <LoadState what="auto-approve rules" {loading} error={loadError} empty={!!data && rules.length === 0} rows={2} onretry={() => void load()}>
@@ -144,7 +166,7 @@
       {#each rules as rule (rule.id)}
         {@const target = targetLabel(rule)}
         {@const scope = scopeLabel(rule)}
-        <li class="rule" class:off={!rule.enabled} data-testid={`mcp-auto-approve-rule-${rule.target}`}>
+        <li class="rule" class:off={!rule.enabled} tabindex="-1" data-rule-id={rule.id} data-testid={`mcp-auto-approve-rule-${rule.target}`}>
           <label class="switch" title={rule.enabled ? 'Disable this rule' : 'Enable this rule'}>
             <input
               type="checkbox"
@@ -169,6 +191,10 @@
               {#if rule.includes_production}<Badge tone="bad" label="Includes production" title="This rule can run actions on a production target without asking" />{/if}
             </span>
           </span>
+          {#if onaudit}
+            <button type="button" class="btn small" aria-label="Audit {rule.name}"
+              onclick={() => onaudit?.(rule.target_kind === 'tool' ? target : '', rule.id, rule.name)}>Audit</button>
+          {/if}
           <button
             class="icon-btn"
             aria-label={`Delete ${rule.name}`}
@@ -182,6 +208,7 @@
       {/each}
     </ul>
   </LoadState>
+  {/if}
 </section>
 
 {#if formOpen && data}
@@ -213,17 +240,22 @@
   }
   .title {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
     color: var(--text);
+    font-weight: 600;
+    border: none;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
   }
-  .sec {
-    margin: 0;
+  .title span {
     font-size: var(--fs-s);
-    text-transform: uppercase;
-    letter-spacing: .06em;
+    font-weight: 400;
     color: var(--text-dim);
   }
+  .rule:focus { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .intro {
     margin: 0;
   }
@@ -276,5 +308,15 @@
   }
   .small {
     font-size: var(--fs-s);
+  }
+  @media (max-width: 640px) {
+    .rule { flex-wrap: wrap; gap: var(--sp-2); padding-inline: var(--sp-3); }
+    .meta { flex-basis: 100%; order: -1; }
+    .add-rule { flex-shrink: 0; }
+    .switch { margin-inline-end: auto; }
+  }
+  @media (pointer: coarse) {
+    .title, .switch { min-block-size: 44px; }
+    .switch { display: grid; place-content: center; min-inline-size: 44px; }
   }
 </style>

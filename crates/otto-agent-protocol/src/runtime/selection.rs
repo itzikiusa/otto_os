@@ -425,6 +425,60 @@ pub fn check_effort(
     )))
 }
 
+/// A live list supersedes the old pin, including a default-only option.
+pub(super) fn reconcile_effort(inner: &Inner, live: &Live, st: &mut State) {
+    if st.session.effort.as_ref().is_some_and(|level| {
+        !st.session
+            .capabilities
+            .efforts
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(level))
+    }) {
+        set_effort(inner, live, st, None);
+    }
+}
+
+/// A prompt and its configuration can finish in either order. Update the
+/// original turn, and never let a late acknowledgement revert a newer pin.
+pub(super) fn confirm_effort(
+    inner: &Inner,
+    live: &Live,
+    st: &mut State,
+    turn_id: &Id,
+    level: String,
+    latest: bool,
+) {
+    if let Some(mut turn) = st
+        .proj
+        .turns
+        .get(turn_id)
+        .filter(|t| t.effort.as_ref() != Some(&level))
+        .cloned()
+    {
+        turn.effort = Some(level.clone());
+        emit(
+            inner,
+            live,
+            st,
+            RuntimeEventBody::ProviderTurnUpdated {
+                provider_turn: turn,
+            },
+        );
+    }
+    if latest
+        && st
+            .session
+            .capabilities
+            .efforts
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&level))
+    {
+        set_effort(inner, live, st, Some(level));
+        let (status, last_error) = current_status(st);
+        set_session_status(inner, live, st, status, last_error);
+    }
+}
+
 #[cfg(test)]
 #[path = "selection_tests.rs"]
 mod tests;

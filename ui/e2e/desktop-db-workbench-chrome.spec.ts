@@ -25,8 +25,8 @@ async function openWorkbench(page: Page): Promise<void> {
 
 test('closing the only tab, or a link to a connection that is gone, lands on the connection list', async ({ page }) => {
   await openWorkbench(page);
-  await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
-  await page.getByRole('menuitem', { name: /^Close connection/ }).click();
+  await page.locator('.conn-tab.active .conn-tab-more').click();
+  await page.getByRole('menuitem', { name: 'Close', exact: true }).click();
   await expect(page).toHaveURL(/#\/connections$/);
   await page.goto('/#/database/01NOSUCHCONNECTION0000000000');
   await expect(page).toHaveURL(/#\/connections$/);
@@ -39,8 +39,8 @@ test('the Database pane beside Agents keeps the window on Agents when its last t
   await expect(page).toHaveURL(/#\/agents/);
   const pane = page.locator('.db-root');
   await expect(pane.getByTestId('db-conn-state')).toBeVisible();
-  await pane.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
-  await page.getByRole('menuitem', { name: /^Close connection/ }).click();
+  await pane.locator('.conn-tab.active .conn-tab-more').click();
+  await page.getByRole('menuitem', { name: 'Close', exact: true }).click();
   await expect(pane.getByRole('button', { name: 'Open connections' })).toBeVisible();
   await expect(page).toHaveURL(/#\/agents/);
 });
@@ -72,7 +72,7 @@ test('375 px: the header ⋯ opens a menu that fits the window and scrolls to it
   await more.click();
   const menu = page.getByRole('menu');
   await expectFullyInViewport(page, menu, 'the workbench ⋯ menu');
-  const last = menu.getByRole('menuitem', { name: /^Close connection/ });
+  const last = menu.getByRole('menuitem', { name: 'Database changes' });
   await last.scrollIntoViewIfNeeded();
   await expectFullyInViewport(page, last, 'its last row');
 });

@@ -1,0 +1,17 @@
+export const THREAD_PREFS_KEY = 'otto_threads_prefs_v1';
+export type MidTurn = 'queue' | 'steer';
+
+export function readThreadPrefs(): { midTurn?: unknown; tools?: unknown; subagentIn?: unknown } {
+  try {
+    return JSON.parse(localStorage.getItem(THREAD_PREFS_KEY) ?? '{}') ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** A send while the turn runs. The alternate shortcut selects the opposite
+ * delivery, unless the connected agent cannot accept mid-turn messages. */
+export function midTurnDelivery(pref: MidTurn, alt: boolean, canSteer: boolean): { delivery: MidTurn; refused: boolean } {
+  const want = alt ? (pref === 'queue' ? 'steer' : 'queue') : pref;
+  return want === 'steer' && !canSteer ? { delivery: 'queue', refused: true } : { delivery: want, refused: false };
+}

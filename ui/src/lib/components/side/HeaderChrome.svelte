@@ -22,7 +22,7 @@
   let { part, oncollapse, drawer = false, back = null, show = null }: Props = $props();
   const touch = $derived(!viewport.isDesktop);
   // This header hosts the toggle: the status bar drops its duplicate.
-  $effect(() => (part === 'trail' ? sidePanelChrome.claimHeaderToggle() : undefined));
+  $effect(() => (part === 'lead' ? undefined : sidePanelChrome.claim(part)));
   // The tabs' live badges, aggregated while the panel is closed.
   const attention = $derived(ui.pagePanel || ui.sidePanelOpen ? null : (sidePanelChrome.badges?.attention ?? null));
 </script>

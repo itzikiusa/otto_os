@@ -85,7 +85,8 @@
       padding-inline: 2px;
       font-size: var(--fs-xs);
     }
-    :global(.th-page:not(.kb-tight)) .ac {
+    :global(.th-page:not(.kb-tight)) .ac,
+    :global(.ia-runtime-host) .ac {
       flex-shrink: 0;
     }
     :global(.rt-foot:has(.rt-alt)) .ac:is(.full, .static) > :global(svg) {

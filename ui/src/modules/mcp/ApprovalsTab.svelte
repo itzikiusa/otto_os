@@ -40,10 +40,14 @@
   import { userLabel } from '../../lib/userLabel';
   import { scrollBehavior } from '../../lib/motion';
   import { approvalTriageAction } from './approvalKeys';
-  import { canOfferRule } from '../../lib/mcpApprovals';
+  import { canOfferRule, slackBotTool } from '../../lib/mcpApprovals';
+  import { slackMessage } from '../../lib/slackMessage';
+  import SlackMessage from './SlackMessage.svelte';
+  import SlackRuleCheck from './SlackRuleCheck.svelte';
   import type { MemberEntry } from '../../lib/api/types';
 
   let {
+    server, servers, onback,
     pendingApprovals,
     pendingApprovalsError,
     pendingTotalCount,
@@ -53,6 +57,9 @@
     ondecided,
     refreshKey = 0,
   }: {
+    server?: string;
+    servers?: readonly { id: string; name: string }[];
+    onback?: () => void;
     pendingApprovals?: McpApproval[] | null;
     pendingApprovalsError?: string | null;
     pendingTotalCount?: number;
@@ -90,18 +97,20 @@
   let showAll = $state(false);
 
   const useSharedPending = $derived(!showAll && pendingApprovals !== undefined);
-  const approvals = $derived.by(() => {
+  const loaded = $derived.by(() => {
     if (!useSharedPending) return ownApprovals;
     const base = pendingApprovals ?? [];
     if (extraPending.length === 0) return base;
     const seen = new Set(base.map((a) => a.id));
     return [...base, ...extraPending.filter((a) => !seen.has(a.id))];
   });
+  // Keep triage keyboard shortcuts, row count and any extra pages on the same scope.
+  const approvals = $derived(server ? loaded.filter(a => a.server_id === server) : loaded);
   const loading = $derived(useSharedPending ? pendingApprovals === null && !pendingApprovalsError : ownLoading);
   const loadError = $derived(useSharedPending ? (pendingApprovalsError ?? null) : ownLoadError);
   const hasMore = $derived(useSharedPending ? (extraHasMore ?? pendingHasMore ?? false) : ownHasMore);
   const displayCount = $derived(
-    !showAll && pendingTotalCount != null ? pendingTotalCount : approvals.length,
+    !server && !showAll && pendingTotalCount != null ? pendingTotalCount : approvals.length,
   );
 
   const AGENT_REQUESTER_KINDS = ['mcp_server', 'gateway', 'agent'];
@@ -262,6 +271,8 @@
   // Event-fed when `showAll` is active or no shared pending feed is passed.
   $effect(() => {
     if (useSharedPending) {
+      // A failed first page also invalidates older pages and their decisions.
+      void pendingApprovalsError;
       resetExtra();
       return;
     }
@@ -388,10 +399,13 @@
   bind:this={queueEl}
 >
   <div class="bar">
-    <h2>Approvals</h2>
-    <Badge tone={!showAll && displayCount > 0 ? 'warn' : 'neutral'}>
-      <span class="num">{displayCount} {showAll ? 'total' : 'pending'}</span>
-    </Badge>
+    {#if server}<button type="button" class="btn small" onclick={onback}>Back to servers</button>{/if}
+    <h2>Approvals{server ? ' · ' + (servers?.find(s => s.id === server)?.name ?? server) : ''}</h2>
+    {#if !loading && !loadError}
+      <Badge tone={!showAll && displayCount > 0 ? 'warn' : 'neutral'}>
+        <span class="num">{displayCount} {server && hasMore ? 'loaded' : showAll ? 'total' : 'pending'}</span>
+      </Badge>
+    {/if}
     {#if pendingIds.length > 0}
       <span class="kbd-hint" data-testid="mcp-approvals-kbd" aria-label="Keyboard shortcuts when queue is focused: J and K select, A approves, D denies">
         <kbd>J</kbd>/<kbd>K</kbd> select · <kbd>A</kbd> approve · <kbd>D</kbd> deny (when focused)
@@ -412,10 +426,11 @@
        security queue never silently shows old data as current. -->
   <LoadState what="approvals" {loading} error={loadError} empty={approvals.length === 0} onretry={() => void load()}>
     {#snippet emptyView()}
-      <EmptyState variant="panel" icon="check" title={showAll ? 'No approvals yet' : 'No pending approvals'} />
+      <EmptyState variant="panel" icon="check" title={server && hasMore ? 'No match on the pages loaded so far' : showAll ? 'No approvals yet' : 'No pending approvals'} />
     {/snippet}
     <div class="list">
       {#each approvals as a (a.id)}
+        {@const post = slackMessage(a)}
         <div
           class="ap-card"
           class:triage-focus={a.status === 'pending' && a.id === focusedId}
@@ -454,9 +469,16 @@
             {/if}
             {#if a.expires_at}<span class="by" title={new Date(a.expires_at).toLocaleString()}>expires {rel(a.expires_at)}</span>{/if}
           </div>
-          {#if a.detail}<p class="detail">{a.detail}</p>{/if}
-          {#if a.args_redacted_json && a.args_redacted_json !== '{}'}
-            <pre class="args">{prettyArgs(a.args_redacted_json)}</pre>
+          {#if post}
+            <SlackMessage {post} raw={prettyArgs(a.args_redacted_json)} />
+          {:else}
+            {#if a.detail}<p class="detail">{a.detail}</p>{/if}
+            {#if a.args_redacted_json && a.args_redacted_json !== '{}'}
+              <pre class="args">{prettyArgs(a.args_redacted_json)}</pre>
+            {/if}
+          {/if}
+          {#if a.tool && a.workspace_id && slackBotTool(a.tool) && canAlwaysAllow(a) && auth.can('mcp', 'admin')}
+            <SlackRuleCheck tool={a.tool} approval={a} />
           {/if}
 
           {#if a.status === 'pending'}
@@ -556,6 +578,7 @@
     border-block-end: 1px solid var(--separator);
   }
   h2 {
+    overflow-wrap: anywhere;
     margin: 0;
     font-size: var(--fs-l);
     font-weight: 600;

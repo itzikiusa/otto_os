@@ -16,6 +16,14 @@
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import SlackAsMeDefaults from './SlackAsMeDefaults.svelte';
 
+  import { copyWithToast } from '../../lib/clipboard';
+  const scopes = [
+    ['Read conversation history', 'channels:history groups:history im:history mpim:history'],
+    ['Find people and conversations', 'channels:read groups:read im:read mpim:read users:read search:read'],
+    ['Send messages and reactions', 'chat:write reactions:write'],
+    ['Mark unread', 'channels:write groups:write im:write mpim:write'],
+  ] as const;
+
   let teams = $state<SlackMeTeam[]>([]);
   let loading = $state(true);
   let loadError = $state('');
@@ -104,7 +112,7 @@
       <p class="hint">
         Your own Slack user token (<span class="mono">xoxp-…</span>), one per Slack workspace — just for you, never shared with
         other Otto users. Agents can then read your channels and DMs, search, and post or mark messages unread
-        <strong>as you</strong>. Every post asks you first; personal agents need your permission per agent.
+        <strong>as you</strong>. Otto asks before each agent post as you. A bot can use a matching auto-approval rule. Your provider may also request permission.
       </p>
     </div>
     <button class="btn small primary" onclick={() => openSheet('')} data-testid="slack-as-me-add">
@@ -112,7 +120,7 @@
     </button>
   </div>
 
-  <LoadState what="your Slack workspaces" {loading} error={loadError} variant="compact" empty={false} onretry={() => void load()} rows={1}>
+  <LoadState what="your Slack workspaces" {loading} error={loadError} variant="compact" empty={teams.length === 0 && (loading || !!loadError)} onretry={() => void load()} rows={1}>
     {#if teams.length === 0}
       <p class="hint empty">No Slack workspace connected yet. Paste your User OAuth Token to start.</p>
     {:else}
@@ -146,7 +154,7 @@
           </li>
         {/each}
       </ul>
-      {#if teams.length > 1}<SlackAsMeDefaults {teams} />{/if}
+      <SlackAsMeDefaults {teams} />
     {/if}
   </LoadState>
 </section>
@@ -154,9 +162,15 @@
 {#if sheet !== null}
   <Modal title={sheet === '' ? 'Add a Slack workspace' : 'Replace the Slack token'} width={520} onclose={() => (sheet = null)}>
     <ol class="steps">
-      <li>In your Slack app (api.slack.com/apps) → <strong>OAuth &amp; Permissions</strong> → <strong>User Token Scopes</strong>, add:
-        <span class="mono small" dir="ltr">channels:history groups:history im:history mpim:history channels:read groups:read im:read mpim:read users:read search:read chat:write reactions:write channels:write groups:write im:write mpim:write</span>
-        (the <span class="mono">*:write</span> ones are what marking unread needs).</li>
+      <li>In your Slack app (api.slack.com/apps) → <strong>OAuth &amp; Permissions</strong> → <strong>User Token Scopes</strong>, add these permissions.
+        {#each scopes as [purpose, list]}
+          <details>
+            <summary>{purpose}</summary>
+            <span class="mono small" dir="ltr">{list}</span>
+            <button class="btn small" aria-label="Copy {purpose.toLowerCase()} scopes" onclick={() => void copyWithToast(list, 'Slack scopes')}>Copy scopes</button>
+          </details>
+        {/each}
+        <button class="btn small" onclick={() => void copyWithToast(scopes.map(([, list]) => list).join(' '), 'Slack scopes')}>Copy all scopes</button></li>
       <li>Install / reinstall the app to your workspace and copy the <strong>User OAuth Token</strong> (starts with <span class="mono">xoxp-</span>, not the <span class="mono">xoxb-</span> bot token). Keep token rotation off.</li>
     </ol>
     <label class="field-label" for="slack-as-me-token">User OAuth Token</label>
@@ -174,6 +188,8 @@
 {/if}
 
 <style>
+  .steps details { margin-block: 8px; overflow-wrap: anywhere; }
+  .steps summary { cursor: pointer; color: var(--accent-text); }
   .as-me {
     display: flex;
     flex-direction: column;

@@ -19,10 +19,12 @@
 //! can't be created it becomes a no-op recorder that still reports its status,
 //! so the rest of the daemon is unaffected.
 
+pub mod activity;
 pub mod budget_dedup;
 pub mod ccusage;
 mod clickhouse;
 mod engine;
+pub mod history;
 mod ingestion;
 pub mod limits;
 mod metrics;

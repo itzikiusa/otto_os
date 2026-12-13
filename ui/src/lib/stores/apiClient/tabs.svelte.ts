@@ -25,6 +25,7 @@ import {
   blankDraft, emptySlot, MAX_TAB_RESPONSE_BYTES, MAX_TAB_RESPONSES, sanitizeDraft, tabResponseBytes, tabsKey, TABS_FALLBACK_BODY_MAX, TABS_WRITE_DELAY_MS,
   type ApiDraft, type PersistedTabs, type TabResponse,
 } from './model';
+import { requestLabels } from './tabLabels';
 import { newId } from '../../id';
 
 /** Reason marker for clean saved requests whose >200 KB body was omitted from
@@ -125,13 +126,8 @@ export class ApiTabs {
   }
   /** A short label for a tab. */
   tabLabel(d: ApiDraft): string {
-    if (d.name?.trim()) return d.name;
-    try {
-      const u = new URL(d.url);
-      return `${d.method} ${u.pathname || u.host}`;
-    } catch {
-      return d.url?.trim() ? `${d.method} ${d.url}` : 'New Request';
-    }
+    const others = this.tabs.filter(tab => tab.tabId !== d.tabId);
+    return requestLabels([d, ...others])[0].title;
   }
   openTab(d: ApiDraft = blankDraft()): void {
     this.tabs = [...this.tabs, {...d, tabId: newId()}];

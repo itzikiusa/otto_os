@@ -9,11 +9,13 @@
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import { settingsReturn } from '../../lib/stores/settingsReturn.svelte';
   import { router } from '../../lib/router.svelte';
   import { movedSectionRoute, sectionLabel } from './sections';
 
   const to = movedSectionRoute('mcp-servers') ?? 'mcp/servers';
   $effect(() => {
+    settingsReturn.returnFromMcp = true;
     router.replace(to);
   });
 </script>

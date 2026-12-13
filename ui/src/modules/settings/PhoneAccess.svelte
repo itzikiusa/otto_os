@@ -37,7 +37,7 @@
   /** The note reads like an HTTPS certificate failure (the DNS clash). */
   const httpsFailed = $derived(!!status?.note && /https|certificate|cert|let.?s encrypt|dns/i.test(status.note));
 
-  async function load(): Promise<void> {
+  async function load(includeDevices = true): Promise<void> {
     loading = true;
     loadError = '';
     await phoneDevice.ensure();
@@ -55,7 +55,7 @@
         loading = false;
       }
     })();
-    await Promise.all([statusTask, loadDevices()]);
+    await Promise.all([statusTask, includeDevices ? loadDevices() : undefined]);
   }
 
   async function loadDevices(): Promise<void> {
@@ -183,12 +183,12 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('phone-access')} subtitle="Use Otto from your own phone over Tailscale">
     {#snippet actions()}
-      {#if status?.serving && !phoneDevice.isPairedPhone}
+      {#if status?.serving && !loading && !loadError && !phoneDevice.isPairedPhone}
         <button class="btn primary" onclick={() => (pairOpen = true)}><Icon name="phone" size={13} /> Pair phone</button>
       {/if}
     {/snippet}
   </PageHeader>
-  <PageBody width="readable">
+  <PageBody width="readable" onrefresh={loading || devicesLoading || phoneDevice.isPairedPhone ? undefined : () => load()}>
     {#if phoneDevice.isPairedPhone && phoneDevice.device}
       <SettingsGroup>
         <EmptyState icon="phone" variant="panel" title="You’re on a paired phone"
@@ -197,9 +197,9 @@
         </EmptyState>
       </SettingsGroup>
     {:else}
-      <SectionIntro>Pair a phone with a QR code to use Otto over your encrypted Tailscale network.</SectionIntro>
+      <SectionIntro>1. Connect the Mac and phone to the same Tailscale network. 2. Turn on Phone access. 3. Choose Pair phone and scan the QR code.</SectionIntro>
 
-      <LoadState what="phone access" {loading} error={loadError} empty={!status} onretry={() => void load()} rows={3}>
+      <LoadState what="Tailscale and pairing status" variant="compact" {loading} error={loadError} empty={!status || !!loadError} onretry={() => void load(false)} rows={3}>
         {#if status && !status.installed}
           <SettingsGroup title="Tailscale">
             <EmptyState icon="phone" variant="panel" title="Tailscale isn’t installed">
@@ -286,7 +286,7 @@
             <button class="btn small danger" onclick={() => void revokeAll()}>Revoke all…</button>
           {/if}
         {/snippet}
-        <LoadState what="paired phones" loading={devicesLoading} error={devicesError} empty={devices.length === 0}
+        <LoadState what="the paired phone list" variant="compact" loading={devicesLoading} error={devicesError} empty={devices.length === 0}
           onretry={() => void loadDevices()} rows={2}>
           {#snippet emptyView()}
             <EmptyState icon="phone" variant="panel" title="No paired phones"

@@ -26,7 +26,6 @@ use otto_usage::{
     UsageStatus, UsageSummary,
 };
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::auth::{require_root, CurrentUser};
 use crate::budget::{self, BudgetGate};
@@ -93,16 +92,18 @@ pub async fn status(
 
 const USAGE_LABELS_TTL: Duration = Duration::from_secs(5);
 type UsageLabels = Arc<Vec<otto_state::UsageLabelRow>>;
-static USAGE_LABELS_CACHE: Mutex<Option<(Instant, UsageLabels)>> = Mutex::new(None);
+type LabelsCache = (Instant, Weak<otto_usage::UsageEngine>, UsageLabels);
+static USAGE_LABELS_CACHE: Mutex<Option<LabelsCache>> = Mutex::new(None);
 
-async fn all_sessions(ctx: &ServerCtx) -> UsageLabels {
-    if let Some((at, rows)) = USAGE_LABELS_CACHE
+async fn all_sessions(ctx: &ServerCtx) -> ApiResult<UsageLabels> {
+    let engine = Arc::downgrade(&ctx.usage);
+    if let Some((at, owner, rows)) = USAGE_LABELS_CACHE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
     {
-        if at.elapsed() < USAGE_LABELS_TTL {
-            return Arc::clone(rows);
+        if at.elapsed() < USAGE_LABELS_TTL && Weak::ptr_eq(owner, &engine) {
+            return Ok(Arc::clone(rows));
         }
     }
     match otto_state::SessionsRepo::new(ctx.pool.clone())
@@ -112,12 +113,14 @@ async fn all_sessions(ctx: &ServerCtx) -> UsageLabels {
         Ok(rows) => {
             let rows = Arc::new(rows);
             *USAGE_LABELS_CACHE.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some((Instant::now(), Arc::clone(&rows)));
-            rows
+                Some((Instant::now(), engine, Arc::clone(&rows)));
+            Ok(rows)
         }
         Err(e) => {
             tracing::warn!("usage: could not list sessions for enrichment: {e}");
-            Arc::new(Vec::new())
+            Err(ApiError(otto_core::Error::internal_public(
+                "Couldn’t verify session ownership. Retry in a moment.",
+            )))
         }
     }
 }
@@ -165,31 +168,43 @@ pub async fn summary(
     // no scope from it, so the label read and both ClickHouse scans (the
     // grouped one + the per-session totals the by-kind rollup reuses) run
     // CONCURRENTLY (R4); a non-root scope must know its own ids first.
-    let (all_sessions, own, otto_only, summary, active_providers) = if user.is_root {
-        let otto_only = q.otto_only.unwrap_or(true);
-        let (all, summary, active) = tokio::join!(
+    let (all_sessions, snapshot, active_providers) = if user.is_root {
+        let (all, snapshot, active) = tokio::join!(
             all_sessions(&ctx),
-            ctx.usage.summary_scoped(days, otto_only, UsageScope::All),
+            ctx.usage
+                .summary_with_totals(days, q.otto_only.unwrap_or(true), UsageScope::All),
             active_limit_providers_cached(&ctx.manager),
         );
-        (all, None, otto_only, summary, active)
+        (all?, snapshot?, active)
     } else {
         let (all, active) = tokio::join!(
             all_sessions(&ctx),
             active_limit_providers_cached(&ctx.manager),
         );
-        let own = own_session_ids(&user, &all);
+        let all = all?;
+        let own = own_session_ids(&user, &all).unwrap_or_default();
         // A non-root view never includes external (machine-wide) sessions.
-        let otto_only = true;
-        let scope = UsageScope::Sessions(own.as_deref().unwrap_or_default());
-        let summary = ctx.usage.summary_scoped(days, otto_only, scope).await;
-        (all, own, otto_only, summary, active)
+        let snapshot = ctx
+            .usage
+            .summary_with_totals(days, true, UsageScope::Sessions(&own))
+            .await?;
+        (all, snapshot, active)
     };
-    let mut summary = summary.map_err(ApiError)?;
-    active_providers.0.canonicalize_summary(&mut summary);
+    let (mut summary, totals) = snapshot;
+    if ctx.usage.recording_enabled() {
+        summary.unmetered_session_count = otto_usage::history::unmetered_history(
+            &all_sessions,
+            &totals,
+            (!user.is_root).then_some(user.id.as_str()),
+            days,
+            0,
+            0,
+        )
+        .0;
+    }
     enrich_sessions(&ctx, &user.id, &mut summary.sessions, &all_sessions).await;
-    summary.by_kind =
-        by_kind_rollup_with(&ctx, days, otto_only, &all_sessions, own.as_deref()).await;
+    active_providers.0.canonicalize_summary(&mut summary);
+    summary.by_kind = classify_features(&totals, &all_sessions, &user);
     Ok(Json(summary))
 }
 
@@ -199,8 +214,8 @@ pub struct ReportQuery {
     pub otto_only: Option<bool>,
     /// Session leaderboard cap (default 100, max 1000 — the export's).
     pub sessions_limit: Option<u32>,
-    /// Comma list of opt-in tables; `daily_models` (the export's day×model
-    /// table) is the only one.
+    pub sessions_offset: Option<u32>,
+    /// Comma list of opt-in tables: daily_models, unmetered_sessions.
     pub include: Option<String>,
 }
 
@@ -226,19 +241,42 @@ pub async fn report(
             .as_deref()
             .is_some_and(|i| i.split(',').any(|t| t.trim() == "daily_models")),
     };
-    let all_sessions = all_sessions(&ctx).await;
+    let all_sessions = all_sessions(&ctx).await?;
     let own = own_session_ids(&user, &all_sessions);
     let otto_only = own.is_some() || q.otto_only.unwrap_or(true);
     let scope = match &own {
         Some(ids) => UsageScope::Sessions(ids),
         None => UsageScope::All,
     };
-    let mut report = ctx
+    let offset = q.sessions_offset.unwrap_or_default();
+    let history = q
+        .include
+        .as_deref()
+        .is_some_and(|i| i.split(',').any(|t| t.trim() == "unmetered_sessions"))
+        && ctx.usage.recording_enabled();
+    let (mut report, totals) = ctx
         .usage
-        .report_with(days, otto_only, scope, opts)
+        .report_snapshot(days, otto_only, scope, opts, history, offset)
         .await
         .map_err(ApiError)?;
     enrich_sessions(&ctx, &user.id, &mut report.sessions, &all_sessions).await;
+    if history {
+        let (count, mut rows) = otto_usage::history::unmetered_history(
+            &all_sessions,
+            &totals,
+            (!user.is_root).then_some(user.id.as_str()),
+            days,
+            opts.sessions_limit as usize,
+            offset as usize,
+        );
+        enrich_sessions(&ctx, &user.id, &mut rows, &all_sessions).await;
+        report.unmetered_sessions = Some(rows);
+        report.unmetered_session_count = Some(count);
+    }
+    active_limit_providers_cached(&ctx.manager)
+        .await
+        .0
+        .canonicalize_report(&mut report);
     Ok(Json(report))
 }
 
@@ -264,42 +302,35 @@ pub async fn by_kind(
     Query(q): Query<WindowDays>,
 ) -> ApiResult<Json<Vec<FeatureUsage>>> {
     let days = q.days.unwrap_or(30).clamp(1, 3650);
-    let all_sessions = all_sessions(&ctx).await;
+    let all_sessions = all_sessions(&ctx).await?;
     let own = own_session_ids(&user, &all_sessions);
-    let otto_only = own.is_some() || q.otto_only.unwrap_or(true);
-    Ok(Json(
-        by_kind_rollup_with(&ctx, days, otto_only, &all_sessions, own.as_deref()).await,
-    ))
+    let totals = if let Some(ids) = own {
+        ctx.usage
+            .summary_with_totals(days, true, UsageScope::Sessions(&ids))
+            .await?
+            .1
+    } else {
+        ctx.usage
+            .session_totals_shared(days, q.otto_only.unwrap_or(true))
+            .await?
+    };
+    Ok(Json(classify_features(&totals, &all_sessions, &user)))
 }
 
-async fn by_kind_rollup_with(
-    ctx: &ServerCtx,
-    days: u32,
-    otto_only: bool,
+/// The scoped query has already excluded other sessions. Only build labels
+/// for this caller, and never issue a second machine-wide query to classify.
+fn classify_features(
+    totals: &[SessionTotals],
     all_sessions: &[otto_state::UsageLabelRow],
-    own: Option<&[String]>,
+    user: &otto_core::domain::User,
 ) -> Vec<FeatureUsage> {
-    const SKIP: &str = "\u{0}skip";
-    let own: Option<HashSet<&str>> = own.map(|ids| ids.iter().map(String::as_str).collect());
+    let active: HashSet<&str> = totals.iter().map(|t| t.session_id.as_str()).collect();
     let labels: HashMap<String, String> = all_sessions
         .iter()
+        .filter(|s| (user.is_root || s.created_by == user.id) && active.contains(s.id.as_str()))
         .map(|s| (s.id.clone(), session_kind_label(s)))
         .collect();
-    ctx.usage
-        .feature_usage(days, otto_only, |t: &SessionTotals| {
-            if own
-                .as_ref()
-                .is_some_and(|o| !o.contains(t.session_id.as_str()))
-            {
-                return SKIP.to_string();
-            }
-            feature_label(&labels, t)
-        })
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|f| f.feature != SKIP)
-        .collect()
+    otto_usage::UsageEngine::classify_features(totals, |t| feature_label(&labels, t))
 }
 
 fn feature_label(labels: &HashMap<String, String>, t: &SessionTotals) -> String {
@@ -308,6 +339,18 @@ fn feature_label(labels: &HashMap<String, String>, t: &SessionTotals) -> String 
         None if t.workspace_id == otto_usage::EXTERNAL_WORKSPACE => "external".to_string(),
         None => "deleted".to_string(),
     }
+}
+
+// ClickHouse renders last_ts in the host's calendar with millisecond precision.
+// Apply the same clock to SQLite times, including when the browser is remote.
+fn host_time(stamp: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(stamp)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string()
+        })
+        .unwrap_or_else(|_| stamp.to_owned())
 }
 
 async fn enrich_sessions(
@@ -331,8 +374,19 @@ async fn enrich_sessions(
         .collect();
     for s in sessions.iter_mut() {
         let Some(sess) = sess_map.get(s.session_id.as_str()) else {
+            s.historical = s.workspace_id != otto_usage::EXTERNAL_WORKSPACE;
             continue;
         };
+        s.historical = sess.historical;
+        if sess.created_by == caller
+            && (s.provider == sess.provider || sess.provider_slug.as_ref() == Some(&s.provider))
+        {
+            s.provider_slug = sess.provider_slug.clone();
+        }
+        s.first_active = Some(host_time(&sess.created_at));
+        if s.last_active.contains('T') {
+            s.last_active = host_time(&s.last_active);
+        }
         let title = sess.title.trim();
         if !title.is_empty() {
             s.title = Some(title.to_string());
@@ -542,6 +596,7 @@ pub async fn limits_claude_run(
 
 #[derive(Debug, Deserialize)]
 pub struct UsageConfigReq {
+    pub retain_session_titles: Option<bool>,
     pub enabled: Option<bool>,
     pub retention_days: Option<u32>,
     pub metrics_interval_secs: Option<u64>,
@@ -557,6 +612,9 @@ pub async fn put_config(
     require_root(&user)?;
 
     let mut cfg = load_config(&ctx).await;
+    if let Some(v) = req.retain_session_titles {
+        cfg.retain_session_titles = v;
+    }
     if let Some(v) = req.enabled {
         cfg.enabled = v;
     }
@@ -571,6 +629,7 @@ pub async fn put_config(
     }
 
     save_config(&ctx, &cfg).await?;
+    *USAGE_LABELS_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
     // Bring the engine up/down for enabled+path changes, then apply TTL (an
     // ALTER — CREATE IF NOT EXISTS won't change an existing table's TTL) and the
     // sampling interval.
@@ -594,6 +653,7 @@ pub async fn install(
     cfg.enabled = true;
     cfg.clickhouse_path = Some(bin.display().to_string());
     save_config(&ctx, &cfg).await?;
+    *USAGE_LABELS_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
     let _ = ctx.usage.set_retention(cfg.retention_days).await;
     Ok(Json(ctx.usage.status().await))
 }
@@ -756,6 +816,8 @@ pub async fn ingest(
 
 #[derive(Debug, Deserialize)]
 pub struct AttributionQuery {
+    /// Include all sessions when absent for existing callers.
+    pub otto_only: Option<bool>,
     /// Dimension to group by: repo|branch|pr|story|swarm_task|workflow|channel|review|origin
     pub by: Option<String>,
     /// Look-back window in days (default 30).
@@ -773,7 +835,11 @@ pub async fn attribution(
     let by_str = q.by.as_deref().unwrap_or("origin");
     let dim = AttributionDimension::from_str(by_str).unwrap_or(AttributionDimension::Origin);
     let days = q.days.unwrap_or(30).clamp(1, 3650);
-    let rows = ctx.usage.attribution(&dim, days).await.map_err(ApiError)?;
+    let rows = ctx
+        .usage
+        .attribution_scoped(&dim, days, q.otto_only.unwrap_or(false))
+        .await
+        .map_err(ApiError)?;
     Ok(Json(rows))
 }
 
@@ -788,108 +854,7 @@ pub async fn forecast(
     Ok(Json(ctx.usage.forecast(&req).await))
 }
 
-/// Map a session's activity-trail entry to a usage row, mining token counts /
-/// model / cost from the entry's `detail` payload when present. Returns `None`
-/// for noise (task-tracker churn, human notes). This is the automatic path —
-/// every meaningful agent action becomes a usage event (with tokens when the
-/// provider reports them, otherwise an activity count).
-///
-/// The optional `work` reference is flattened into the work-graph attribution
-/// columns (B1). Pass `None` or `Some(&WorkRef::default())` for sessions that
-/// have no work attribution.
-pub fn trail_to_usage(
-    workspace_id: &Id,
-    session_id: &Id,
-    provider: &str,
-    event: &otto_core::domain::TrailEvent,
-) -> Option<UsageEvent> {
-    trail_to_usage_with_work(workspace_id, session_id, provider, event, None)
-}
-
-/// Like [`trail_to_usage`] but stamps work-graph dims from `work` when provided.
-/// Callers that have the session's `WorkRef` in scope should prefer this.
-pub fn trail_to_usage_with_work(
-    workspace_id: &Id,
-    session_id: &Id,
-    provider: &str,
-    event: &otto_core::domain::TrailEvent,
-    work: Option<&WorkRef>,
-) -> Option<UsageEvent> {
-    use otto_core::domain::TrailKind;
-
-    let kind = match event.kind {
-        TrailKind::Prompt => "prompt",
-        TrailKind::Command => "command",
-        TrailKind::Skill => "skill",
-        TrailKind::Tool => "tool",
-        TrailKind::File => "file",
-        TrailKind::Web => "web",
-        TrailKind::Session => "session",
-        TrailKind::Other => "other",
-        // Task-tracker updates and human notes aren't agent "usage".
-        TrailKind::Task | TrailKind::Note => return None,
-    };
-
-    let detail = event.detail.as_ref();
-    let usage = detail.and_then(|d| d.get("usage"));
-    let num = |obj: Option<&Value>, key: &str| -> u64 {
-        obj.and_then(|o| o.get(key))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
-    let input = num(usage, "input_tokens");
-    let output = num(usage, "output_tokens");
-    let cache_read = num(usage, "cache_read_input_tokens").max(num(usage, "cache_read_tokens"));
-    let cache_write =
-        num(usage, "cache_creation_input_tokens").max(num(usage, "cache_write_tokens"));
-    let model = detail
-        .and_then(|d| d.get("model"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let mut cost = detail
-        .and_then(|d| d.get("cost_usd"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    if cost == 0.0 && (input > 0 || output > 0 || cache_read > 0 || cache_write > 0) {
-        cost = otto_usage::estimate_cost(&model, input, output, cache_read, cache_write);
-    }
-
-    // Flatten work-ref dims (empty when no work ref supplied).
-    let empty = WorkRef::default();
-    let wr = work.unwrap_or(&empty);
-    let dims = wr.dimensions();
-    let dim_val = |key: &str| -> String {
-        dims.iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default()
-    };
-
-    Some(UsageEvent {
-        ts: None,
-        workspace_id: workspace_id.clone(),
-        session_id: session_id.clone(),
-        provider: provider.to_string(),
-        model,
-        kind: kind.to_string(),
-        input_tokens: input,
-        output_tokens: output,
-        cache_read_tokens: cache_read,
-        cache_write_tokens: cache_write,
-        cost_usd: cost,
-        duration_ms: 0,
-        repo_id: dim_val("repo_id"),
-        branch: dim_val("branch"),
-        pr_number: dim_val("pr_number"),
-        story_id: dim_val("story_id"),
-        swarm_task_id: dim_val("swarm_task_id"),
-        workflow_id: dim_val("workflow_id"),
-        channel: dim_val("channel"),
-        review_id: dim_val("review_id"),
-        origin: dim_val("origin"),
-    })
-}
+pub use otto_usage::activity::{trail_to_usage, trail_to_usage_with_work};
 
 // ---------------------------------------------------------------------------
 // Per-session tokens + cost (review A5)
@@ -1013,6 +978,14 @@ mod session_usage_tests {
     }
 
     #[test]
+    fn history_and_measurements_share_the_host_clock() {
+        let utc = host_time("2026-12-11T23:15:00.321Z");
+        assert_eq!(utc, host_time("2026-12-12T01:15:00.321+02:00"));
+        assert_eq!(utc.len(), 23);
+        assert_eq!(utc, host_time(&utc));
+    }
+
+    #[test]
     fn filter_keeps_only_visible_sessions() {
         let rows = vec![row("a", 10), row("b", 20), row("c", 30)];
         let visible: std::collections::HashSet<&str> = ["a", "c", "zzz"].into_iter().collect();
@@ -1029,6 +1002,11 @@ mod kind_label_tests {
     fn label(kind: &str, source: Option<&str>) -> String {
         session_kind_label(&otto_state::UsageLabelRow {
             id: "s".into(),
+            provider: "codex".into(),
+            provider_slug: None,
+            last_active_at: "time".into(),
+            historical: false,
+            created_at: "time".into(),
             workspace_id: "w".into(),
             title: "t".into(),
             created_by: "u".into(),
@@ -1079,7 +1057,17 @@ mod kind_label_tests {
 
 #[cfg(test)]
 mod scope_tests {
-    use super::own_ids;
+    use super::{all_sessions, own_ids, ServerCtx};
+
+    #[tokio::test]
+    async fn unavailable_session_labels_are_not_an_empty_scope() {
+        let pool = crate::test_support::mem_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ServerCtx::for_tests(&pool, tmp.path()).await;
+        pool.close().await;
+        let err = all_sessions(&ctx).await.unwrap_err();
+        assert!(err.0.public_message().contains("session ownership"));
+    }
 
     #[test]
     fn root_sees_everything_others_only_their_sessions() {

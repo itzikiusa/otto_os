@@ -122,3 +122,60 @@ test('leaving the paired thread cancels an outstanding editor link', async ({ pa
   await expect(editor).toContainText('Start here');
   await expect(page.getByTestId('rpanel-close')).not.toBeVisible();
 });
+
+for (const width of [1360, 820]) {
+  test(`IDE agent and global panel share one visible toggle at ${width}px`, async ({ page, project }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await openAgent(page, project);
+    const agent = page.getByTestId('ide-agent-composer');
+    await expect(agent).toBeVisible();
+    const toggle = page.getByTestId('open-side-panel');
+    await expect(toggle).toHaveCount(1);
+    await toggle.click();
+    await expect(page.locator('.rpanel')).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'AI coding agent' })).not.toBeVisible();
+    await expect(toggle).toHaveCount(1);
+    await toggle.click();
+    await expect(page.locator('.rpanel')).not.toBeVisible();
+    await expect(agent).toBeVisible();
+    await expect(toggle).toBeFocused();
+  });
+}
+
+test('a typed IDE question hides replacement prompts and a failed link retries in the sheet', async ({ page, project }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const editor = await openAgent(page, project);
+  const draft = page.getByTestId('ide-agent-composer');
+  const suggestions = page.getByTestId('ide-agent-suggestions');
+  await expect(suggestions).toBeVisible();
+  await draft.fill('Check `target.txt:3:7` and `missing.ts`.');
+  await expect(suggestions).not.toBeVisible();
+  await expect(draft).toHaveValue('Check `target.txt:3:7` and `missing.ts`.');
+  await page.getByTestId('ide-agent-send').click();
+  const thread = page.getByTestId('embedded-runtime-thread');
+  const link = thread.locator('.rt-user a.file-ref[data-path="target.txt"][data-anchor="3:7"]').first();
+  await expect(link).toHaveAttribute('data-resolved-path', join(project.root, 'target.txt'));
+  await expect(thread.locator('.rt-user a[data-path="missing.ts"]')).toHaveCount(0);
+  await thread.getByTestId('ide-agent-composer').fill('Keep this follow-up');
+  await expect(thread.locator('.rt-foot .rt-plus')).toHaveCount(1);
+  await expect(thread.getByTestId('ide-agent-add-context')).toHaveCount(0);
+  await thread.getByTestId('runtime-plus').click();
+  await expect(page.getByText('Mark current editor selection', { exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.route('**/api/v1/ide/fs/file?**', async route => {
+    if (new URL(route.request().url()).searchParams.get('path')?.endsWith('target.txt')) {
+      await route.fulfill({ status: 403, json: { code: 'forbidden', message: 'Sample read denied' } });
+    } else await route.continue();
+  });
+  await link.click();
+  const failure = page.getByTestId('ide-agent-panel').getByRole('alert');
+  await expect(failure).toContainText('target.txt');
+  await expect(editor).toContainText('Start here');
+  await expect(thread.getByTestId('ide-agent-composer')).toHaveValue('Keep this follow-up');
+  await page.unroute('**/api/v1/ide/fs/file?**');
+  await failure.getByRole('button', { name: 'Retry' }).click();
+  await expect(editor).toContainText('Third line target');
+  await expect(thread).not.toBeVisible();
+  await page.getByRole('button', { name: 'Back to a.txt' }).click();
+  await expect(editor).toContainText('Start here');
+});

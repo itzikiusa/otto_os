@@ -22,10 +22,12 @@
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import Sparkline from '../../lib/components/Sparkline.svelte';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
+  import { sha256Hex } from './sha256';
   import { sourceLabel, type SkillGroup } from './skillGroups';
 
   interface Props {
     group: SkillGroup;
+    savedBody: string | null;
     view: 'evals' | 'usage';
     wsId: string;
     onevaluate: () => void;
@@ -37,7 +39,7 @@
     /** Switch the detail pane to another tab (Usage → Evals). */
     onview?: (v: 'evals' | 'usage') => void;
   }
-  let { group, view, wsId, onevaluate, onreview, onopenrun, onopenreview, onview }: Props = $props();
+  let { group, savedBody, view, wsId, onevaluate, onreview, onopenrun, onopenreview, onview }: Props = $props();
 
   // This skill's runs only, as summary rows (was: every run of the workspace
   // with every iteration, filtered here).
@@ -106,6 +108,25 @@
   // Oldest → newest for the trend.
   const chrono = $derived([...myEvals].sort((a, b) => a.created_at.localeCompare(b.created_at)));
   const latest = $derived(chrono.at(-1) ?? null);
+  let evaluatedHash = $state<string | null>(null);
+  let checkingVersion = $state(false);
+  $effect(() => {
+    const id = latest?.id;
+    evaluatedHash = null;
+    checkingVersion = false;
+    if (!id || view !== 'evals') return;
+    let stale = false;
+    checkingVersion = true;
+    // The summary deliberately omits skill bodies. Fetch only the most recent
+    // run, and compare its original input rather than an improved iteration.
+    void skillsEvalApi.get(id).then(run => {
+      if (stale) return;
+      const first = [...run.iterations].sort((a, b) => a.iter - b.iter)[0];
+      if (first?.skill_before) evaluatedHash = sha256Hex(first.skill_before);
+    }).catch(() => {}).finally(() => { if (!stale) checkingVersion = false; });
+    return () => { stale = true; };
+  });
+  const versionMatches = $derived(savedBody != null && evaluatedHash === sha256Hex(savedBody));
   const latestScore = $derived(latest ? scoreOf(latest) : null);
   const passCount = $derived(myEvals.filter((e) => e.status === 'done').length);
   const failCount = $derived(myEvals.filter((e) => e.status === 'error').length);
@@ -180,6 +201,12 @@
     <div class="stats">
       <div class="card stat">
         <div class="stat-label">Latest score</div>
+        <div class="stat-sub">
+          {#if checkingVersion}Checking version…
+          {:else if evaluatedHash && savedBody != null}
+            Input {evaluatedHash.slice(0, 8)} · {versionMatches ? 'Matches saved file' : 'Different from saved file'}
+          {:else}Input version unavailable{/if}
+        </div>
         <div class="stat-value">{latestScore != null ? fmtScore(latestScore) : '—'}<span class="dim unit">{latestScore != null ? ' / 100' : ''}</span></div>
         {#if chrono.filter((e) => scoreOf(e) != null).length >= 2}
           <Sparkline values={chrono.map(scoreOf)} labels={chrono.map((e) => new Date(e.created_at).toLocaleDateString())} name="Evaluation score" format={fmtScore} width={140} height={26} />

@@ -36,3 +36,13 @@ test('only a local daemon on a non-phone without Save-Data prefetches', () => {
   assert.ok(isLoopbackHost('[::1]'));
   assert.ok(!isLoopbackHost('192.168.1.4'));
 });
+
+test('idle bytes are incremental and oversized favorites do not starve smaller pages', () => {
+  const costs = { bytes: [10, 20, 30, 40, 50], chunks: { home: [0], git: [0,1,2], aws: [2,3], api: [3,4], vault: [1] } };
+  const opts = { skip: ['home'], recent: ['aws', 'usage'], costs, budget: 90 };
+  const pages = ['home','git','vault','api','aws'];
+  assert.deepEqual(prefetchQueue(pages, ['git'], keyOf, opts), ['git', 'aws', 'vault']);
+  assert.deepEqual(prefetchQueue(pages, ['api'], keyOf, opts), ['api']);
+  assert.deepEqual(prefetchQueue(pages, ['api'], keyOf, { ...opts, budget: 70 }), ['aws']);
+  assert.equal(isLoopbackHost('127.external.example'), false);
+});

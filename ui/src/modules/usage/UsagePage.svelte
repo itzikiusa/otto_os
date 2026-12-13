@@ -37,12 +37,14 @@
    *  with Usage:View gets a read-only view of their own sessions. */
   const admin = $derived(auth.isRoot);
   const canView = $derived(auth.isRoot || auth.can('usage', 'view'));
+  // Read deep links during the initial render too, before any dashboard
+  // reader can mount and start provider checks on a Report visit.
+  const view = $derived<UsageSubView>(router.module === 'usage'
+    ? router.parts[1] === 'report' ? 'report' : router.parts[1] === 'otto' && admin ? 'otto' : 'overview'
+    : usageUi.view === 'otto' && !admin ? 'overview' : usageUi.view);
   $effect(() => {
-    if (router.module !== 'usage') return;
-    const sub = router.parts[1];
-    usageUi.view = sub === 'report' ? 'report' : sub === 'otto' && admin ? 'otto' : 'overview';
+    if (router.module === 'usage') usageUi.view = view;
   });
-  const view = $derived<UsageSubView>(usageUi.view === 'otto' && !admin ? 'overview' : usageUi.view);
   let ottoUsageChunk: Promise<typeof import('./OttoUsage.svelte')> | null = null;
   const ottoUsage = () => (ottoUsageChunk ??= import('./OttoUsage.svelte'));
   let ottoLoad = $state(0);
@@ -95,9 +97,13 @@
 
   // Track the settled (days, ottoOnly) scope of the currently loaded summary so
   // switching scopes never mislabels or exports stale totals.
-  const settledScope = $derived(usage.summary
-    ? { days: usage.summary.days, ottoOnly: admin ? usage.summaryOttoOnly : true }
+  const reportView = $derived(view === 'report');
+  const displayed = $derived(reportView ? usage.report : usage.summary);
+  const settledScope = $derived(displayed
+    ? { days: displayed.days, ottoOnly: !admin || (reportView ? !!usage.report?.otto_only : usage.summaryOttoOnly) }
     : null);
+  const busy = $derived(reportView ? usage.reportLoading : usage.loading);
+  const failure = $derived(reportView ? usage.reportError : usage.summaryError);
   function formatScope(days: number, ottoOnly: boolean, isAdmin: boolean): string {
     return isAdmin ? `${ottoOnly ? 'Otto' : 'All'} · ${days}d` : `${days}d`;
   }
@@ -106,27 +112,39 @@
   const scopeMismatch = $derived(
     !!settledScope && (settledScope.days !== usage.days || (admin && settledScope.ottoOnly !== usage.ottoOnly)),
   );
-  const showScope = $derived(!!usage.status?.available && view !== 'otto');
-  const scopeStatus = $derived(
-    showScope && view === 'overview' && scopeMismatch
-      ? usage.loading
-        ? `Showing ${settledScopeLabel} while loading ${requestedScopeLabel}…`
-        : usage.summaryError
-          ? `Showing ${settledScopeLabel} (${requestedScopeLabel} failed)`
-          : `Showing ${settledScopeLabel}`
-      : '',
-  );
+  const recovering = $derived(!!usage.status?.enabled && !usage.status.available && !!usage.status.outage_since);
+  const showScope = $derived(view !== 'otto' && (!!usage.status?.available || (!reportView && recovering && !!usage.summary)));
+  const scopeStatus = $derived(scopeMismatch
+    ? `${!admin || settledScope?.ottoOnly === usage.ottoOnly ? usage.days + 'd' : requestedScopeLabel} ${busy ? 'loading…' : failure ? 'failed' : 'requested'}`
+    : busy ? 'Refreshing…'
+      : failure?.includes('pending') ? 'Usage pending'
+      : failure ? 'Refresh failed' : '');
   const subtitle = $derived.by(() => {
     // Keep the scope with the numbers. The header truncates on phones and
     // the session filter does not apply to provider limits.
     if (showScope) return;
-    if (view === 'overview') return admin ? 'What is left on your plans and what it cost' : 'What your sessions used and cost';
+    if (view === 'overview') return admin ? 'Token activity and remaining plan limits' : 'Token activity in your sessions';
   });
-  const exportDisabled = $derived(!usage.summary || (scopeMismatch && usage.loading));
-
-  function refreshUsage(): void {
-    void usage.loadAll();
-    if (view === 'overview') limits.refresh();
+  let overview = $state<UsageOverview | undefined>();
+  const exportDisabled = $derived(reportView || !usage.summary || (scopeMismatch && busy));
+  const shownDisabled = $derived(exportDisabled || !overview?.exportReady() || (usageUi.where === 'work' && busy));
+  const grouping = $derived(reportView ? 'Report' : overview?.exportLabel());
+  const refreshing = $derived(busy || (!reportView && limits.loading));
+  const refreshTasks = new Map<UsageSubView, Promise<void>>();
+  function refreshUsage(): Promise<void> {
+    const target = view;
+    const pending = refreshTasks.get(target);
+    if (pending) return pending;
+    const task = reportView
+      ? usage.loadReport(usage.reportFull)
+      : Promise.all([usage.loadAll(), limits.refresh()]).then(() => undefined);
+    const settled = task.finally(() => { refreshTasks.delete(target); });
+    refreshTasks.set(target, settled);
+    return settled;
+  }
+  function retryScope(): void {
+    if (reportView) void usage.loadReport();
+    else void usage.loadAll();
   }
 
   const WINDOWS = [
@@ -164,7 +182,6 @@
     void focusAppContent();
   }
 
-  let overview = $state<UsageOverview | undefined>();
   /** The one Export: a CSV of what "Where it went" shows. */
   function exportShown(): void {
     const file = overview?.exportShown();
@@ -172,21 +189,21 @@
     else toasts.info('Nothing to export in this view yet');
   }
   function exportSummary(): void {
-    const days = (typeof settledScope !== 'undefined' ? settledScope?.days : undefined) ?? usage.summary?.days ?? usage.days;
+    if (!usage.summary) return;
     const scopeLabel = typeof settledScopeLabel !== 'undefined' ? settledScopeLabel : '';
     usage.exportSummaryJson();
     toasts.success(
       scopeLabel ? `Exported ${scopeLabel} usage summary as JSON` : 'Exported the usage summary as JSON',
-      `otto-usage-summary-${days}d.json`,
+      usage.exportName('usage-summary', 'json'),
     );
   }
   function exportDaily(): void {
-    const days = (typeof settledScope !== 'undefined' ? settledScope?.days : undefined) ?? usage.summary?.days ?? usage.days;
+    if (!usage.summary) return;
     const scopeLabel = typeof settledScopeLabel !== 'undefined' ? settledScopeLabel : '';
     usage.exportDailyCsv();
     toasts.success(
       scopeLabel ? `Exported ${scopeLabel} daily totals as CSV` : 'Exported daily totals as CSV',
-      `otto-usage-daily-${days}d.csv`,
+      usage.exportName('usage-daily'),
     );
   }
 
@@ -195,26 +212,26 @@
     { label: 'Report…', icon: 'list', action: () => void selectView('report') },
     ...(admin ? [{ label: 'Diagnostics', icon: 'gauge', action: () => void selectView('otto') }] : []),
     { separator: true },
-    ...(showScope && !pinned.includes('refresh') ? [{ label: 'Refresh', icon: 'refresh', disabled: usage.loading, action: refreshUsage }] : []),
+    ...(showScope && !pinned.includes('refresh') ? [{ label: 'Refresh', icon: 'refresh', disabled: refreshing, action: refreshUsage }] : []),
     ...(showScope && view === 'overview' && !pinned.includes('export')
-      ? [{ label: 'Export', icon: 'download', disabled: exportDisabled, action: exportShown }] : []),
-    {
+      ? [{ label: 'Export', icon: 'download', disabled: shownDisabled, action: exportShown }] : []),
+    ...(view === 'overview' ? [{
       label: scopeMismatch && settledScopeLabel ? `Export daily totals (${settledScopeLabel}, CSV)` : 'Export daily totals (CSV)',
       icon: 'download',
       disabled: exportDisabled,
       action: exportDaily,
     },
     {
-      label: scopeMismatch && settledScopeLabel ? `Export everything (${settledScopeLabel}, JSON)` : 'Export everything (JSON)',
+      label: scopeMismatch && settledScopeLabel ? `Export summary and top 50 sessions (${settledScopeLabel}, JSON)` : 'Export summary and top 50 sessions (JSON)',
       icon: 'download',
       disabled: exportDisabled,
       action: exportSummary,
-    },
+    }] as MenuItem[] : []),
     { separator: true },
     ...(admin && showScope ? [{
       label: 'Otto sessions only',
       checked: usage.ottoOnly,
-      title: 'Turn off to count all Claude and Codex sessions on this Mac',
+      title: 'Turn off to include unattributed provider activity on this Mac',
       action: () => void usage.setOttoOnly(!usage.ottoOnly),
     }] : []),
     { label: 'Refresh every minute', checked: usage.autoRefresh, action: () => usage.setAutoRefresh(!usage.autoRefresh) },
@@ -228,7 +245,7 @@
       { id: 'usage.view-overview', title: 'Show usage overview', group: 'Usage', keywords: 'dashboard charts', run: () => void selectView('overview') },
       { id: 'usage.view-report', title: 'Show usage report tables', group: 'Usage', keywords: 'ccusage daily monthly table', run: () => void selectView('report') },
       ...WINDOWS.map((w) => ({ id: `usage.window-${w.days}`, title: `Show the last ${w.days} days`, group: 'Usage', keywords: `usage window range ${w.label}`, run: () => usage.setDays(w.days) })),
-      { id: 'usage.export-summary', title: 'Export usage summary (JSON)', group: 'Usage', keywords: 'download save json report', run: exportSummary },
+      ...(view === 'overview' ? [{ id: 'usage.export-summary', title: 'Export usage summary (JSON)', group: 'Usage', keywords: 'download save json report', run: exportSummary }] : []),
       ...(admin ? [{ id: 'usage.view-otto', title: 'Show Otto diagnostics: performance and profiling', group: 'Usage', keywords: 'telemetry cpu ram slow traces', run: () => void selectView('otto') }, { id: 'usage.settings', title: 'Open usage storage and retention', group: 'Usage', keywords: 'clickhouse retention interval settings', run: () => (usageUi.configOpen = true) }] : []),
     ]),
   );
@@ -241,14 +258,17 @@
     };
   });
   // Switching to Report only needs its tables. The summary and budgets
-  // already loaded on the overview remain on the same refresh cadence.
+  // stay cached while the report loads and refreshes on its own cadence.
   const watchDashboard = $derived(canView && view !== 'otto');
   $effect(() => {
     usage.admin = admin;
     if (!watchDashboard) return;
+    const report = reportView;
     return untrack(() => {
       const release = usage.watchPage();
-      void usage.loadAll();
+      if (report) {
+        if (!usage.status) void usage.loadStatus();
+      } else void usage.loadAll();
       return release;
     });
   });
@@ -264,7 +284,7 @@
   <div class="usage-window">
     <div class="segmented" role="group" aria-label="Time window">
       {#each WINDOWS as w (w.days)}
-        <button aria-pressed={usage.days === w.days} title="Last {w.days} days" onclick={() => usage.setDays(w.days)}>{w.label}</button>
+        <button aria-pressed={(settledScope?.days ?? usage.days) === w.days} title="Last {w.days} days" onclick={() => usage.setDays(w.days)}>{w.label}</button>
       {/each}
     </div>
   </div>
@@ -275,19 +295,46 @@
     {#snippet actions()}
       {#if canView}<CustomizeViewButton {...customization} />{/if}
       {#if showScope && pinned.includes('refresh')}
-        <button class="icon-btn" onclick={refreshUsage} disabled={usage.loading} title={usage.loading ? 'Refreshing…' : 'Refresh'} aria-label="Refresh" data-icon="refresh" data-label="Refresh" data-overflow="1">
+        <button class="icon-btn" onclick={refreshUsage} disabled={refreshing} title={refreshing ? 'Refreshing…' : 'Refresh'} aria-label="Refresh" data-icon="refresh" data-label="Refresh" data-overflow="1">
           <Icon name="refresh" size={14} />
         </button>
       {/if}
       {#if showScope && view === 'overview' && pinned.includes('export')}
-          <button class="btn small" disabled={exportDisabled} onclick={exportShown} title={settledScopeLabel ? `Save what “Where it went” shows (${settledScopeLabel}) as CSV` : 'Save what “Where it went” shows as CSV'} data-icon="download" data-label="Export" data-testid="usage-export" data-keep>
+          <button class="btn small" disabled={shownDisabled} onclick={exportShown} title={settledScopeLabel ? `Save what “Where it went” shows (${settledScopeLabel}) as CSV` : 'Save what “Where it went” shows as CSV'} data-icon="download" data-label="Export" data-testid="usage-export" data-keep>
             <Icon name="download" size={12} /> Export
           </button>
       {/if}
     {/snippet}
   </PageHeader>
 
-  <PageBody>
+  {#if showScope && settledScope}
+    <div class="reading" class:issue={!!failure && !busy} data-testid="usage-export-summary">
+      {#if !reportView && (usage.summary?.total_events || usage.summary?.total_tokens)}
+        <div class="segmented metric" role="group" aria-label="Chart shows">
+          <button aria-pressed={usageUi.chartMetric === 'tokens'} onclick={() => (usageUi.chartMetric = 'tokens')}>Tokens</button>
+          <button aria-pressed={usageUi.chartMetric === 'cost'} onclick={() => (usageUi.chartMetric = 'cost')}>Est. cost</button>
+        </div>
+      {/if}
+      <div class="context">
+        <span class="group" title={grouping}>{reportView ? 'Report' : grouping ? `Export · ${grouping}` : 'Overview'}</span>
+        {#if !failure || busy}
+          <div class="scope-status" data-testid={scopeStatus ? 'usage-scope-status' : undefined}>
+            <span>{settledScopeLabel}</span>
+            {#if scopeStatus}<span use:announceShown={scopeStatus}> · {scopeStatus}</span>
+            {:else if !reportView && limits.loading}<span use:announceShown={'Refreshing limits'}> · Refreshing limits…</span>
+            {:else if !reportView && limits.error}<span> · Limits stale</span>{/if}
+          </div>
+        {/if}
+      </div>
+      {#if failure && !busy}
+        <div class="scope-alert" title={failure} data-testid="usage-scope-status">
+          <LoadState variant="compact" what="usage" errorTitle={`Showing ${settledScopeLabel}`} error={scopeStatus} empty onretry={retryScope} />
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  <PageBody onrefresh={showScope ? refreshUsage : undefined}>
     {#if view === 'otto' && admin}
       {#key ottoLoad}
         {#await ottoUsage()}<LoadState what="Otto diagnostics" loading empty />{:then module}<module.default />{:catch}
@@ -297,12 +344,6 @@
         {/await}
       {/key}
     {:else}
-    {#if scopeStatus}
-      <!-- While switching, the current range stays with the totals and the
-           refresh label shows progress. Only a failed switch needs a warning. -->
-      <p class={usage.loading ? 'sr-only' : 'scope-status'} use:announceShown={scopeStatus} data-testid="usage-scope-status">{scopeStatus}</p>
-    {/if}
-
     <!-- Ingestion health: tailer retrying/stopped, database down, journal filling. -->
     <UsageHealthBanner status={usage.status} />
 
@@ -322,7 +363,9 @@
 
     {#if !canView}
       <EmptyState variant="page" icon="chart" title="You don’t have access to usage" body="Token and cost history is visible to people granted Usage. Ask whoever set up this Otto for access." />
-    {:else if view === 'report' && usage.status?.available}
+    {:else if reportView && !usage.status?.available}
+      {@render gate()}
+    {:else if reportView}
       {#key reportLoad}
         {#await import('./UsageReportView.svelte')}
           <LoadState what="Usage report" loading empty />
@@ -335,7 +378,7 @@
     {:else}
       <!-- Remaining shows whatever the engine's state: limits come from the CLIs'
            own files, not from ClickHouse. -->
-      <UsageOverview bind:this={overview} {admin} ondiagnostics={() => void selectView('otto')} gate={usage.status?.available ? undefined : gate} />
+      <UsageOverview bind:this={overview} {admin} ondiagnostics={() => void selectView('otto')} gate={showScope ? undefined : gate} />
     {/if}
     {/if}
   </PageBody>
@@ -345,7 +388,9 @@
       {#if !usage.status}
         <!-- Status unknown (loading, or /usage/status failed): never fall through to
              the "Install ClickHouse" prompt — a failed load is not "not installed". -->
-        <LoadState what="usage" variant="page" rows={6} loading={usage.loading || !usage.statusError} error={usage.statusError} empty onretry={() => void usage.loadAll()} />
+        <LoadState what="usage" variant="page" rows={6} loading={usage.loading || !usage.statusError} error={usage.statusError} empty onretry={() => reportView ? usage.loadStatus() : usage.loadAll()} />
+      {:else if recovering}
+        <LoadState what="usage" variant="page" loading={usage.loading} error="Usage database unavailable. Otto is retrying." empty onretry={() => reportView ? usage.loadStatus() : usage.loadAll()} />
       {:else if !usage.status.available && !admin}
         <EmptyState variant="page" icon="chart" title="Usage tracking isn’t set up" body="Otto records token usage once the root account sets up usage tracking." />
       {:else if !usage.status.available}
@@ -401,11 +446,38 @@
       min-block-size: 44px;
     }
   }
-  .scope-status {
-    margin: 0 0 var(--sp-4);
-    color: var(--text);
-    font-weight: 500;
-    overflow-wrap: anywhere;
+  .reading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    padding-inline: var(--sp-6);
+    min-block-size: 42px;
+    flex-shrink: 0;
+    background: var(--surface);
+    border-block-end: 1px solid var(--separator);
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .context { display: flex; margin-inline-start: auto; min-inline-size: 0; gap: var(--sp-4); align-items: baseline; }
+  .metric { flex-shrink: 0; }
+  .group { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .scope-status { flex-shrink: 0; color: var(--text); font-weight: 500; }
+  .scope-alert { min-inline-size: 0; }
+  .scope-alert :global(.ls-compact) { flex-direction: row; align-items: center; padding: 0; }
+  .scope-alert :global(.ls-compact-text) { color: var(--text); }
+  .scope-alert :global(.ls-detail) { color: var(--warning); }
+  @media (max-width: 640px) {
+    .reading { padding-inline: var(--sp-4); min-block-size: 54px; }
+    .reading.issue .metric { display: none; }
+    .reading.issue .context { margin-inline-start: 0; flex: 1; }
+    .reading.issue .group { overflow-wrap: anywhere; white-space: normal; }
+    .scope-alert { max-inline-size: 62%; }
+    .context { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-1); }
+    .scope-status { overflow-wrap: anywhere; }
+  }
+  @media (pointer: coarse) {
+    .metric button { min-block-size: 44px; }
   }
   /* Live WS budget banner — top of the page body. */
   .budget-banner {

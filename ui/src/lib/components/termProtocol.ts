@@ -9,6 +9,7 @@ import type {
   SessionStatus,
   WsSearchResultFrame,
   WsTermGridFrame,
+  WsTermSnapshotGrid,
   WsTermProbeAckFrame,
 } from '../api/types';
 import { base64ToBytes } from '../b64';
@@ -22,7 +23,7 @@ export type TermFrame =
   | { type: 'output'; bytes: Uint8Array }
   /** A full rebuild: base64 `scrollback`, or a binary header's payload. A
    *  null/empty `bytes` still moves the snapshot epoch. */
-  | { type: 'snapshot'; epoch: number | null; bytes: Uint8Array | null }
+  | { type: 'snapshot'; epoch: number | null; bytes: Uint8Array | null; grid?: WsTermSnapshotGrid }
   /** Flow-control window grant (`window` undefined = the default). */
   | { type: 'credit'; window: number | undefined }
   | { type: 'status'; status: SessionStatus | undefined }
@@ -38,7 +39,7 @@ export type TermFrame =
 /** Binary snapshot headers (perf 01 N3) waiting for their payload — the NEXT
  *  binary frame on that socket. Keyed by socket, not by component: a
  *  park/adopt can swap the handler between the header and its payload. */
-const binarySnapHeaders = new WeakMap<object, { epoch?: number }>();
+const binarySnapHeaders = new WeakMap<object, { epoch?: number; grid?: WsTermSnapshotGrid }>();
 
 /** Decode one message from `sock`. Null for a frame with nothing to apply: a
  *  binary-snapshot header (its payload is the next binary frame, recorded
@@ -50,7 +51,7 @@ export function decodeTermFrame(ev: { data: unknown }, sock: object): TermFrame 
     const hdr = binarySnapHeaders.get(sock);
     if (hdr) {
       binarySnapHeaders.delete(sock);
-      return { type: 'snapshot', epoch: hdr.epoch ?? null, bytes };
+      return { type: 'snapshot', epoch: hdr.epoch ?? null, bytes, ...(hdr.grid && { grid: hdr.grid }) };
     }
     return { type: 'output', bytes };
   }
@@ -67,12 +68,15 @@ export function decodeTermFrame(ev: { data: unknown }, sock: object): TermFrame 
       return { type: 'credit', window: typeof msg.window === 'number' ? msg.window : undefined };
     case 'scrollback': {
       const epoch = msg.epoch as number | undefined;
+      const { cols, rows, grid_revision } = msg;
+      const grid = typeof cols === 'number' && cols > 0 && typeof rows === 'number' && rows > 0 && typeof grid_revision === 'number'
+        ? { cols, rows, grid_revision } : undefined;
       if (msg.binary) {
         // Header only; the bytes are the next (binary) frame.
-        binarySnapHeaders.set(sock, { epoch });
+        binarySnapHeaders.set(sock, { epoch, grid });
         return null;
       }
-      return { type: 'snapshot', epoch: epoch ?? null, bytes: msg.data ? base64ToBytes(msg.data as string) : null };
+      return { type: 'snapshot', epoch: epoch ?? null, ...(grid && { grid }), bytes: msg.data ? base64ToBytes(msg.data as string) : null };
     }
     case 'status':
       return { type: 'status', status: msg.status as SessionStatus | undefined };

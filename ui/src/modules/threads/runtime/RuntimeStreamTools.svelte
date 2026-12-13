@@ -13,12 +13,13 @@
     root: HTMLElement | null;
     rows: TimelineRow[];
     rowCap: number;
+    reveal: (index: number) => void;
     text: string;
     composer: HTMLTextAreaElement | null;
   }
-  let { root, rows, rowCap = $bindable(), text = $bindable(), composer }: Props = $props();
+  let { root, rows, rowCap, reveal, text = $bindable(), composer }: Props = $props();
 
-  $effect(() => registerFindProvider(threadFindProvider({ root: () => root, rows: () => rows, cap: () => rowCap, setCap: (n) => (rowCap = n) })));
+  $effect(() => registerFindProvider(threadFindProvider({ root: () => root, rows: () => rows, cap: () => rowCap, reveal: (i) => reveal(i) })));
 
   function quote(passage: string): void {
     text = withQuote(text, passage);

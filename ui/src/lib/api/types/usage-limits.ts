@@ -11,6 +11,7 @@ export interface LimitCredits {
 }
 
 export interface WindowLimit {
+  observed_at?: string;
   /** `primary` / `secondary`; `<limit_id>:<slot>` for a model-specific bucket. */
   id: string;
   /** `5-hour`, `Weekly`, `Monthly`, … */
@@ -72,6 +73,8 @@ export interface ClaudeRunReq {
 }
 
 export interface LimitsResp {
+  /** Retried on the next read. The latest passive readings are not durable yet. */
+  save_pending?: boolean;
   accounts: AccountLimits[];
   generated_at: string;
   /** A snapshot older than this is `stale`. */

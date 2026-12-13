@@ -2,7 +2,10 @@
   import { announceShown } from '../../lib/announce.svelte';
   import Modal from '../../lib/components/Modal.svelte';
 
+  import { previewProvider, type ProviderDef } from './providerForm';
+
   interface Props {
+    previous?: ProviderDef;
     editing: string | null;
     name: string;
     cmd: string;
@@ -19,6 +22,7 @@
 
   let {
     editing,
+    previous,
     name = $bindable(),
     cmd = $bindable(),
     args = $bindable(),
@@ -31,6 +35,9 @@
     onclose,
     onsave,
   }: Props = $props();
+  let sampleModel = $state('sample-model');
+  let sampleCwd = $state('/Users/example/My Project');
+  const preview = $derived(previewProvider({ cmd, args, resumeArgs, updateCmd, modelArgs, modelFamily }, name, sampleCwd, sampleModel, previous));
 </script>
 
 <Modal title={editing ? `Edit ${editing}` : 'New provider'} width={560} {onclose}>
@@ -50,42 +57,58 @@
       <label for="pv-cmd">Command</label>
       <input dir="ltr" id="pv-cmd" class="input mono-in" bind:value={cmd} placeholder="kilo" spellcheck="false" autocomplete="off" />
     </div>
-    <div class="field">
-      <label for="pv-args">Arguments (optional)</label>
-      <input dir="ltr" id="pv-args" class="input mono-in" bind:value={args} placeholder={'--session {sid}'} spellcheck="false" />
-    </div>
-    <div class="field">
-      <label for="pv-resume">Resume arguments (optional)</label>
-      <input dir="ltr" id="pv-resume" class="input mono-in" bind:value={resumeArgs} placeholder={'--resume {sid}'} spellcheck="false" />
-    </div>
-    <div class="field">
-      <label for="pv-update">Update command (optional)</label>
-      <input dir="ltr" id="pv-update" class="input mono-in" bind:value={updateCmd} placeholder={'npm i -g @kilocode/cli'} spellcheck="false" />
-    </div>
-    <div class="field">
-      <label for="pv-model">Model flag template (optional)</label>
-      <input dir="ltr" id="pv-model" class="input mono-in" bind:value={modelArgs} placeholder={'--model {model}'} spellcheck="false" />
-    </div>
-    <div class="field">
-      <label for="pv-family">CLI family (optional)</label>
-      <select id="pv-family" class="input" bind:value={modelFamily}>
-        <option value="">Auto-detect from name or command</option>
-        <option value="claude">Claude Code</option>
-        <option value="codex">Codex</option>
-        <option value="agy">Antigravity</option>
-        <option value="gemini">Gemini CLI</option>
-        <option value="grok">Grok</option>
-        <option value="opencode">OpenCode</option>
-        <option value="pi">Pi</option>
-        <option value="muse">Muse</option>
-      </select>
-    </div>
+    <details class="templates">
+      <summary>Arguments and optional templates</summary>
+      <div class="grid">
+        <div class="field">
+          <label for="pv-args">Arguments</label>
+          <input dir="ltr" id="pv-args" class="input mono-in" bind:value={args} placeholder={'--session {sid}'} spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="pv-resume">Resume arguments</label>
+          <input dir="ltr" id="pv-resume" class="input mono-in" bind:value={resumeArgs} placeholder={'--resume {sid}'} spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="pv-update">Update command</label>
+          <input dir="ltr" id="pv-update" class="input mono-in" bind:value={updateCmd} placeholder={'npm i -g @kilocode/cli'} spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="pv-model">Model flag template</label>
+          <input dir="ltr" id="pv-model" class="input mono-in" bind:value={modelArgs} placeholder={'--model {model}'} spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="pv-family">CLI family</label>
+          <select id="pv-family" class="input" bind:value={modelFamily}>
+            <option value="">Auto-detect from name or command</option>
+            <option value="claude">Claude Code</option>
+            <option value="codex">Codex</option>
+            <option value="agy">Antigravity</option>
+            <option value="gemini">Gemini CLI</option>
+            <option value="grok">Grok</option>
+            <option value="opencode">OpenCode</option>
+            <option value="pi">Pi</option>
+            <option value="muse">Muse</option>
+          </select>
+        </div>
+      </div>
+      <p class="hint">Use <code>{'{sid}'}</code> for the session ID, <code>{'{cwd}'}</code> for the folder and <code>{'{model}'}</code> in model flags. Quote arguments containing spaces.</p>
+    </details>
+    {#if preview.launch.length}
+      <fieldset class="preview">
+        <legend>Launch preview</legend>
+        <div class="grid">
+          <div class="field"><label for="example-cwd">Sample workspace</label><input class="input mono-in" dir="ltr" id="example-cwd" bind:value={sampleCwd} /></div>
+          <div class="field"><label for="example-model">Sample model</label><input class="input mono-in" dir="ltr" id="example-model" bind:value={sampleModel} /></div>
+        </div>
+        <p class="hint">Each quoted value is one argument. Sample values stay here. No command runs.</p>
+        <div class="argv" dir="ltr" data-testid="provider-launch">{#each preview.launch as arg}<code>{JSON.stringify(arg)}</code>{/each}</div>
+        {#if preview.resume}
+          <p class="hint">Resume</p>
+          <div class="argv" dir="ltr">{#each preview.resume as arg}<code>{JSON.stringify(arg)}</code>{/each}</div>
+        {/if}
+      </fieldset>
+    {/if}
   </form>
-  <p class="hint">
-    <code>{'{sid}'}</code> and <code>{'{cwd}'}</code> expand in arguments; <code>{'{model}'}</code> in the model flag
-    template. Quote an argument that contains spaces (<code>--system 'be terse'</code>). An empty model template
-    uses the CLI family’s default flag.
-  </p>
   {#if formError}<p class="field-err" use:announceShown={{ text: formError, assertive: true }}>{formError}</p>{/if}
   {#snippet footer()}
     <button class="btn" onclick={onclose}>Cancel</button>
@@ -96,9 +119,14 @@
 </Modal>
 
 <style>
+  .templates, .preview { grid-column: 1 / -1; min-width: 0; }
+  .preview { margin: 0; padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-s); }
+  .argv { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin-block: var(--sp-2); }
+  .argv code { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+  summary { cursor: pointer; padding-block: var(--sp-2); font-size: var(--fs-s); }
   .grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0 12px;
   }
   .mono-in {
@@ -125,7 +153,12 @@
     border-radius: var(--radius-s);
   }
   @media (max-width: 640px) {
-    .grid {
+    .templates, .preview { grid-column: 1 / -1; min-width: 0; }
+  .preview { margin: 0; padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-s); }
+  .argv { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin-block: var(--sp-2); }
+  .argv code { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+  summary { cursor: pointer; padding-block: var(--sp-2); font-size: var(--fs-s); }
+  .grid {
       grid-template-columns: 1fr;
     }
   }

@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 
 use crate::auth::{CurrentAuthContext, CurrentUser};
 use crate::error::{ApiError, ApiResult};
+use crate::mcp_auto_approve::slack;
 use crate::state::ServerCtx;
 
 use otto_assistant::personal_agent_admin::approval_detail as admin_detail;
@@ -52,7 +53,7 @@ const UI_TOOLS_KNOWN_KEY: &str = "mcp_otto_server_ui_tools_known";
 /// only bounds staleness for out-of-process writes.
 const SETTINGS_TTL: Duration = Duration::from_secs(2);
 
-async fn enabled_tools(ctx: &ServerCtx) -> Vec<String> {
+pub(crate) async fn enabled_tools(ctx: &ServerCtx) -> Vec<String> {
     let settings = SettingsRepo::new(ctx.pool.clone());
     let stored = settings
         .get_cached("mcp_otto_server_tools", SETTINGS_TTL)
@@ -80,7 +81,7 @@ async fn outward_enabled(ctx: &ServerCtx) -> bool {
         .unwrap_or(false)
 }
 
-async fn require_approval_dangerous(ctx: &ServerCtx) -> bool {
+pub(crate) async fn require_approval_dangerous(ctx: &ServerCtx) -> bool {
     SettingsRepo::new(ctx.pool.clone())
         .get_cached("mcp_require_approval_dangerous", SETTINGS_TTL)
         .await
@@ -430,6 +431,12 @@ pub(crate) async fn governed_invoke(
         .is_some_and(|scope| scope.allow_writes)
         && !GOVERNED_AS_PERSON.contains(&short.as_str())
         && trust_token_write_grant(ctx).await;
+    let slack = match slack::bind_call(ctx, auth, &short, arguments, &mut audit).await {
+        Ok(resolved) => resolved,
+        Err(Error::Forbidden(reason)) => return Ok(deny_audit(ctx, &mut audit, &reason).await),
+        Err(e) => return Ok(unresolved_audit(ctx, &mut audit, &e).await),
+    };
+    let arguments = slack.as_ref().map_or(arguments, |s| &s.write.arguments);
     let args_hash = canonical_hash(arguments);
     // The DECISION workspace (auto-approve scope, approval card, audit) is
     // established server-side, never taken from a caller's say-so: by here a
@@ -467,6 +474,8 @@ pub(crate) async fn governed_invoke(
         tool,
         short: &short,
         arguments,
+        slack: slack.as_ref(),
+        approval_explanation: None,
         ws: ws.as_deref(),
         args_hash: &args_hash,
         audit,
@@ -663,6 +672,8 @@ struct OttoStages<'a> {
     tool: &'a str,
     short: &'a str,
     arguments: &'a Value,
+    slack: Option<&'a slack::BoundWrite>,
+    approval_explanation: Option<String>,
     /// The decision workspace (auto-approve scope, approval card).
     ws: Option<&'a str>,
     args_hash: &'a str,
@@ -720,12 +731,12 @@ impl governance::Stages for OttoStages<'_> {
     /// the second toggle. A lookup failure resolves to None ⇒ the call stays
     /// gated (fail closed).
     async fn auto_approve(&mut self) -> bool {
-        self.auto_rule = crate::mcp_auto_approve::resolve_for_call(
+        (self.auto_rule, self.approval_explanation) = crate::mcp_auto_approve::resolve_for_call(
             self.ctx,
             self.auth,
             self.short,
             self.ws,
-            self.arguments,
+            self.slack.map_or(self.arguments, |s| &s.policy),
         )
         .await;
         if let Some(rule) = &self.auto_rule {
@@ -836,6 +847,10 @@ impl governance::Stages for OttoStages<'_> {
                             }
                             _ => detail,
                         };
+                        let detail = match &self.slack {
+                            Some(s) => format!("{}{detail}", s.write.display),
+                            None => detail,
+                        };
                         ctx.mcp
                             .approvals()
                             .create(NewApproval {
@@ -847,7 +862,10 @@ impl governance::Stages for OttoStages<'_> {
                                 title: format!("otto MCP server → {tool}"),
                                 detail: Some(match self.forced_approval {
                                     Some((why, _)) => format!("{why}. {detail}"),
-                                    None => detail,
+                                    None => match &self.approval_explanation {
+                                        Some(note) => format!("{note} {detail}"),
+                                        None => detail,
+                                    },
                                 }),
                                 args_redacted_json: self.audit.args_redacted_json.clone(),
                                 args_hash: Some(self.args_hash.to_string()),
@@ -1864,9 +1882,15 @@ pub async fn otto_server_config(
             requested_exempt.as_ref().unwrap_or(&current_exempt),
             &enabled_now,
         );
-        crate::mcp_auto_approve::sync_catalog_toggles(&ctx, &user, &next, &enabled_now)
-            .await
-            .map_err(ApiError)?;
+        aa::catalog::sync_toggles(
+            &otto_state::McpAutoApproveRepo::new(ctx.pool.clone()),
+            &user,
+            &next,
+            &enabled_now,
+            |entry| ctx.audit(entry),
+        )
+        .await
+        .map_err(ApiError)?;
         if next != current_exempt {
             ctx.audit(otto_state::NewAuditEntry {
                 user_id: Some(user.id.clone()),

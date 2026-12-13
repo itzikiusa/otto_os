@@ -61,6 +61,7 @@
     formatAssistantText,
     assistantFooter,
     composerTopSlot,
+    contextItems,
     composerFootLeadSlot,
     testIds,
   }: RuntimeThreadViewProps = $props();
@@ -272,6 +273,7 @@
           {formatAssistantText}
           {assistantFooter}
           {composerTopSlot}
+          {contextItems}
           {composerFootLeadSlot}
           {testIds}
           agentChat={shown === sessionId ? agentName : undefined}

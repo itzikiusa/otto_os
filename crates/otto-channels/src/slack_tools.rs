@@ -182,9 +182,117 @@ async fn identity(
         Some(_) => None,
         None => default_team(s, &user.0.id, Some(ws_id), &teams, &scope).await?,
     };
-    let me = store::pick(&teams, team.or(fallback.as_deref()), &scope)?.clone();
+    let me = store::pick(&teams, fallback.as_deref().or(team), &scope)?.clone();
     let token = store::token(s.secrets(), &user.0.id, &me.team_id).await?;
     Ok((SlackApi::with_base(token, base), Some(me)))
+}
+
+/// A governed Slack write carries the resolved recipient through approval,
+/// hashing and execution. Names are for display only. Resolving a member
+/// must never open a DM before the person approves.
+pub struct SlackWrite {
+    pub arguments: Value,
+    pub display: String,
+    pub bot_channel_id: Option<String>,
+}
+
+pub async fn bind_write(
+    s: &dyn ChannelsCtx,
+    auth: &AuthContext,
+    tool: &str,
+    args: &Value,
+    resolve_bot_channel: bool,
+) -> Result<SlackWrite, Error> {
+    use slack_api::Target;
+    let ws = args["workspace_id"]
+        .as_str()
+        .ok_or_else(|| Error::Invalid("Choose an Otto workspace.".into()))?
+        .to_string();
+    s.roles()
+        .check(&auth.effective_user, &ws, WorkspaceRole::Editor)
+        .await?;
+    for key in ["team", "as"] {
+        if !args[key].is_null() && !args[key].is_string() {
+            return Err(Error::Invalid(format!("`{key}` must be a string")));
+        }
+    }
+    let personal = tool == "slack_mark_unread" || as_user(args["as"].as_str())?;
+    let channel = args["channel"].as_str().unwrap_or("").trim();
+    if channel.is_empty() {
+        return Err(Error::Invalid("Choose a Slack destination.".into()));
+    }
+    let target = slack_api::classify_target(channel);
+    let mut bound = SlackWrite {
+        arguments: args.clone(),
+        display: String::new(),
+        bot_channel_id: None,
+    };
+    let need_name = matches!(target, Target::Handle(_))
+        || (resolve_bot_channel && matches!(target, Target::Name(_)));
+    let api = if personal || need_name {
+        let (api, me) = identity(
+            s,
+            &ws,
+            &AuthUser(auth.effective_user.clone()),
+            auth,
+            personal,
+            args["team"].as_str(),
+        )
+        .await?;
+        if let Some(me) = me {
+            bound.arguments["team"] = json!(me.team_id);
+            bound.display = format!("Slack workspace {} ({}). ", me.team, me.team_id);
+        }
+        Some(api)
+    } else {
+        None
+    };
+    match (target, api) {
+        (Target::Handle(h), Some(api)) => {
+            let user = api
+                .unique_member(h)
+                .await
+                .map_err(slack_api::SlackError::into_otto)?;
+            if !matches!(slack_api::classify_target(&user.id), Target::Member(_)) {
+                return Err(Error::Invalid(
+                    "Slack returned an invalid member ID.".into(),
+                ));
+            }
+            bound.display.push_str(&format!(
+                "Direct message to {} (@{}, {}). ",
+                user.name, user.handle, user.id
+            ));
+            bound.arguments["channel"] = json!(user.id);
+        }
+        (Target::Member(id), _) => {
+            bound
+                .display
+                .push_str(&format!("Direct message to Slack member {id}. "));
+            bound.arguments["channel"] = json!(id);
+        }
+        (Target::Name(_), Some(api)) if resolve_bot_channel && !personal => {
+            let id = api
+                .resolve_channel(false, channel)
+                .await
+                .map_err(slack_api::SlackError::into_otto)?;
+            if !matches!(slack_api::classify_target(&id), Target::Conversation(_)) {
+                return Err(Error::Invalid(
+                    "Slack returned an invalid channel ID.".into(),
+                ));
+            }
+            bound.display = format!("Slack channel {channel} ({id}). ");
+            bound.arguments["channel"] = json!(id);
+            bound.bot_channel_id = Some(id);
+        }
+        (Target::Conversation(id), _) if !personal => bound.bot_channel_id = Some(id.into()),
+        (Target::Name(_) | Target::Handle(_), None) if need_name => {
+            return Err(Error::Invalid(
+                "Could not verify this Slack destination.".into(),
+            ));
+        }
+        _ => {}
+    }
+    Ok(bound)
 }
 
 /// The default team (workspace override, else global) if it is still

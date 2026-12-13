@@ -10,6 +10,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import RelTime from '../../../lib/components/RelTime.svelte';
   import Skeleton from '../../../lib/components/Skeleton.svelte';
   import { k8s } from '../../../lib/stores/k8s.svelte';
   import { k8sApi } from '../../../lib/api/k8s';
@@ -31,11 +32,12 @@
      *  is zoomed): the poller stops, the data stays (review 06 F3). */
     active?: boolean;
   }
-  let { box, viewId, zoomed: _zoomed, tick, active = true }: Props = $props();
+  let { box, viewId, zoomed, tick, active = true }: Props = $props();
 
   const win = $derived(isWindow(String(box.config.window ?? '')) ? (box.config.window as (typeof WINDOWS)[number]) : '24h');
 
   let rows = $state<K8sMonitorOverviewRow[]>([]);
+  let reading = $state<{ range: string; at: number } | null>(null);
   let loading = $state(true);
   let error = $state('');
   let booted = false;
@@ -49,15 +51,12 @@
     try {
       const boot = booted ? null : Promise.all([k8s.loadStatus(), k8s.loadClusters()]);
       booted = true;
-      const overview = k8sApi.monitorOverview(win, signal);
-      if (boot) await boot;
-      if (k8s.unavailable) {
-        overview.catch(() => undefined);
-        return true;
-      }
-      const next = await overview;
-      if (mine !== seq) return true;
+      const range = win;
+      const [next] = await Promise.all([k8sApi.monitorOverview(range, signal), boot]);
+      if (signal?.aborted || mine !== seq || range !== win) return false;
+      if (k8s.unavailable) return true;
       rows = next;
+      reading = { range, at: Date.now() };
       error = '';
       return true;
     } catch (e) {
@@ -103,15 +102,15 @@
   // Overview rows keyed by cluster id; clusters with no row fall back to the
   // registry entry so every saved cluster shows.
   const byId = $derived(new Map(rows.map((r) => [r.cluster.id, r])));
-  const monitored = $derived(rows.some((r) => r.enabled && r.status));
+  const monitored = $derived(rows.some((r) => r.enabled && r.status && !r.restricted && !r.status.restricted));
 </script>
 
-<div class="k8s">
+<div class="k8s" class:zoomed>
   <!-- The count + time window only mean something once there are clusters;
        the empty / off states below stand alone. -->
   {#if k8s.clusters.length > 0 && !k8s.unavailable}
     <div class="bar">
-      <span class="dim">{plural(k8s.clusters.length, 'cluster')}</span>
+      <span class="dim" dir="auto">{plural(k8s.clusters.length, 'cluster')}</span>
       <span class="spacer"></span>
       <div class="seg" role="radiogroup" aria-label="Window">
         {#each WINDOWS as w (w)}
@@ -132,33 +131,52 @@
       <button class="btn small" onclick={() => router.go('kubernetes')}>Open Kubernetes</button>
     </EmptyState>
   {:else}
-    {#if error && !monitored}
+    {#if error}
       <LoadState what="Kubernetes monitor" variant="compact" {error} empty={false} onretry={() => poller?.now()}>
-        <span class="dim">Showing the cluster registry.</span>
+        {#if !monitored}<span class="dim">Showing the cluster registry.</span>{/if}
       </LoadState>
+    {/if}
+    {#if reading && monitored && (zoomed || error || win !== reading.range)}
+      <span class="reading" class:warn={!!error || win !== reading.range}>Showing {reading.range} · Retrieved <RelTime iso={reading.at} /></span>
     {/if}
     <ul class="rows">
       {#each k8s.clusters as c (c.id)}
         {@const r = byId.get(c.id)}
-        {@const h = healthLabel(r?.health ?? 'unknown')}
+        {@const restricted = r?.restricted || r?.status?.restricted}
+        {@const h = healthLabel(restricted ? 'unknown' : r?.health ?? 'unknown')}
         <li>
           <button class="k8s-row" onclick={() => router.go(`kubernetes/${encodeURIComponent(c.id)}`)} title="Open {c.name}">
-            <span class="cdot" style:background={c.color ?? 'var(--text-dim)'}></span>
-            <span class="name ellipsis">{c.name}</span>
-            <EnvBadge env={c.environment} />
-            <span class="health {h.cls}">{h.label}</span>
-            {#if r && r.enabled && r.status}
+            <span class="identity">
+              <span class="cdot" style:background={c.color ?? 'var(--text-dim)'}></span>
+              <span class="name ellipsis">{c.name}</span>
+              <EnvBadge env={c.environment} />
+              <span class="health {h.cls}">{restricted ? 'Restricted' : h.label}</span>
+              {#if !restricted && r?.enabled && r.status && r.drift.length > 0}<span class="m warn" dir="auto" title="Version drift">{r.drift.length} drift</span>{/if}
+            </span>
+            {#if restricted}
+              <span class="diagnosis">Cluster metrics require additional access.</span>
+            {:else if r && r.enabled && r.status}
               <span class="m" title="Pods running / total">
-                <b>{r.pods.running}</b>/{r.pods.total}
-                {#if r.pods.crashloop > 0}<em class="bad">{r.pods.crashloop} crash</em>{/if}
-                {#if r.pods.pending > 0}<em class="warn">{r.pods.pending} pend</em>{/if}
+                {#if zoomed}<span class="field-name">Running pods</span>{/if}
+                <span><b>{r.pods.running}</b>/{r.pods.total}</span>
+                {#if r.pods.crashloop > 0}<em class="bad" dir="auto">{r.pods.crashloop} crash</em>{/if}
+                {#if r.pods.failed > 0}<em class="bad" dir="auto">{r.pods.failed} failed</em>{/if}
+                {#if r.pods.pending > 0}<em class="warn" dir="auto">{r.pods.pending} pending</em>{/if}
               </span>
               <span class="m" title="Memory used vs limits">
+                {#if zoomed}<span class="field-name">Memory</span>{/if}
                 <span class="meter"><i style:width="{Math.min(100, r.mem.pct)}%" class:warn={r.mem.pct >= 80} class:bad={r.mem.pct >= 95}></i></span>
-                {fmtPct(r.mem.pct, 0)} · {formatBytes(r.mem.used)}
+                <bdi dir="ltr">{fmtPct(r.mem.pct, 0)} · {formatBytes(r.mem.used)}</bdi>
               </span>
-              <span class="m" title="Requests / errors">{fmtRate(r.rps)} rps · <span class:bad={r.err_pct >= 5} class:warn={r.err_pct >= 1}>{fmtPct(r.err_pct)} err</span></span>
-              {#if r.drift.length > 0}<span class="m warn" title="Version drift">{r.drift.length} drift</span>{/if}
+              <span class="m" title="Requests per second">{#if zoomed}<span class="field-name">Traffic</span>{/if}<bdi dir="ltr">{fmtRate(r.rps)}</bdi></span>
+              <span class="m" title="Error rate">{#if zoomed}<span class="field-name">Errors</span>{/if}<span dir="ltr" class:bad={r.err_pct >= 5} class:warn={r.err_pct >= 1}>{fmtPct(r.err_pct)}{zoomed ? '' : ' err'}</span></span>
+              {#if zoomed && (r.status.last_ok_at || r.status.last_error || r.status.pods_failed)}
+                <span class="diagnosis">
+                  {#if r.status.last_ok_at}<span>Last sample <RelTime iso={r.status.last_ok_at} /></span>{/if}
+                  {#if r.status.last_error}<span class="warn">Collection failed</span>{/if}
+                  {#if r.status.pods_failed > 0}<span class="warn">Missing metrics for {plural(r.status.pods_failed, 'pod')}</span>{/if}
+                </span>
+              {/if}
             {:else}
               <span class="m dim">{c.capabilities?.server_version ?? c.context_name}</span>
             {/if}
@@ -171,6 +189,7 @@
 
 <style>
   .k8s {
+    container-type: inline-size;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -204,9 +223,9 @@
     padding: 2px 6px;
     cursor: pointer;
   }
-  @media (pointer: coarse) {
+  @media (max-width: 1024px), (pointer: coarse) {
     .bar, .seg { flex-wrap: wrap; }
-    .seg button { min-block-size: 36px; min-inline-size: 36px; }
+    .seg button { flex: 1; min-block-size: 44px; min-inline-size: 44px; }
   }
   .seg button.on {
     background: var(--accent-soft-strong);
@@ -235,6 +254,32 @@
     text-align: start;
     font: inherit;
     font-size: var(--fs-s);
+  }
+  .reading { font-size: var(--fs-xs); color: var(--text-dim); }
+  .identity { display: contents; }
+  .diagnosis {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    grid-column: 1 / -1;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .zoomed .k8s-row {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1.6fr) minmax(0, 1.4fr) repeat(2, minmax(0, 1fr));
+    align-items: start;
+    padding-block: var(--sp-5);
+    border-block-end: 1px solid var(--separator);
+    border-radius: 0;
+  }
+  .zoomed .identity { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .zoomed .name { max-width: 90%; font-size: var(--fs-m); }
+  .zoomed .m { flex-wrap: wrap; font-size: var(--fs-s); overflow-wrap: anywhere; }
+  .field-name { flex-basis: 100%; font-weight: 600; color: var(--text); }
+  @container (max-width: 640px) {
+    .zoomed .k8s-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .zoomed .identity { grid-column: 1 / -1; }
   }
   .k8s-row:hover {
     background: var(--hover);
@@ -271,6 +316,9 @@
   }
   .m {
     display: inline-flex;
+    max-width: 100%;
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
     align-items: center;
     gap: 4px;
     font-size: var(--fs-xs);

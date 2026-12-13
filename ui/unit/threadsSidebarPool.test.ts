@@ -34,3 +34,28 @@ test('isThreadSession: an explicit Agents surface wins over a Threads parent ("O
   assert.deepEqual(pool.filter((x) => helpers.isThreadSession(x, pool)).map((x) => x.id), ['lead', 'deep', 'mid']);
   assert.equal(helpers.delegatedParentId(pool[2]), 'mid');
 });
+
+test('search reuses normalized workspace paths while branch status changes', () => {
+  const folders = Array.from({ length: 100 }, (_, i) => ({
+    id: 'r' + i, path: i === 99 ? '/project/10/worktree/' : '/project/' + i,
+  }));
+  let reads = 0;
+  const observed = folders.map(({ id, path }) => ({ id, get path() { reads++; return path; } }));
+  const lookup = helpers.indexRepoFolders(observed);
+  const sessions = Array.from({ length: 2000 }, (_, i) => ({ cwd: folders[i % 100].path + '/lib' }));
+  const status = Object.fromEntries(folders.map(r => [r.id, { branch: 'branch-' + r.id }]));
+  for (const row of sessions) assert.equal(helpers.sessionBranch(row, lookup, status), helpers.sessionBranch(row, folders, status));
+  const warm = reads;
+  for (const _char of 'background') {
+    for (const row of sessions) helpers.sessionBranch(row, lookup, status);
+  }
+  assert.equal(reads, warm);
+  const nested = { cwd: '/project/10/worktree/lib/' };
+  assert.equal(helpers.sessionBranch(nested, lookup, status), 'branch-r99');
+  status.r99.branch = 'feature/update';
+  assert.equal(helpers.sessionBranch(nested, lookup, status), 'feature/update');
+  assert.equal(helpers.sessionBranch({ cwd: '/project/1000' }, lookup, status), null);
+  assert.equal(helpers.sessionBranch({ ...nested, meta: { git_branch: 'override' } }, lookup, status), 'override');
+  folders[99].path = '/other';
+  assert.equal(helpers.sessionBranch(nested, helpers.indexRepoFolders(folders), status), 'branch-r10');
+});

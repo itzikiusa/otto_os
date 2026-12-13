@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred } from './sourceHarness.ts';
-import { learningRefHref } from '../src/modules/product/learningRefs.ts';
+import { learningRefHref, checkLearningRefs, parseLearningRefs } from '../src/modules/product/learningRefs.ts';
 import { shouldIgnoreVaultShortcut } from '../src/modules/vault/vaultShortcuts.ts';
 
 test('learningRefHref allows only http(s) URLs and blocks javascript:/data: protocols', () => {
@@ -151,4 +151,15 @@ test('MockupViewer renderFor drops stale HTML fetches after switching attachment
   firstFetch.resolve('<h1>Stale A</h1>');
   await p;
   assert.equal(state.htmlContent, null);
+});
+
+test('learning references retain valid rows while editing, and reject bad JSON before saving', () => {
+  const rows = [{ type: 'jira', ref: 'PROJ-1' }, { type: 'url', ref: '' }];
+  const invalid = checkLearningRefs(JSON.stringify(rows));
+  assert.match(invalid.error, /reference 2/);
+  assert.deepEqual(invalid.rows, rows);
+  rows[1].ref = 'https://example.org/design';
+  assert.equal(checkLearningRefs(JSON.stringify(rows)).error, '');
+  assert.match(checkLearningRefs('[').error, /JSON/);
+  assert.deepEqual(parseLearningRefs('[null, 1]'), []);
 });

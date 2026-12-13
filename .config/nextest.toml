@@ -39,6 +39,14 @@ processes = { max-threads = 2 }
 timing = { max-threads = 1 }
 
 [[profile.default.overrides]]
+# This read-after-write test times the insert, daily rollup and read under
+# a 40 ms ceiling. Reserve the whole runner just for this measurement, as
+# for the lag checks below. Keep the ClickHouse startup exclusion as well.
+filter = 'package(otto-usage) & binary(e2e) & test(=a_read_after_a_recorded_event_does_not_wait_out_an_insert_buffer)'
+test-group = 'clickhouse'
+threads-required = 'num-test-threads'
+
+[[profile.default.overrides]]
 # One disjunct per suite (no `(a|b)` regex alternation): the filter guard
 # checks each disjunct for >=1 match, and an alternation would keep matching
 # after one of its suites moved.

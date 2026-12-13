@@ -125,6 +125,7 @@ export interface CouncilSeatReq {
 /** Body of `POST /workspaces/{id}/runtime-sessions/council` (2–10 seats, all or none). */
 export interface CreateCouncilReq {
   prompt: string;
+  usage_surface?: 'ide';
   title?: string;
   /** Every seat's folder; omitted = the workspace root. */
   cwd?: string;
@@ -235,6 +236,7 @@ export interface EmbeddedOrigin {
 
 /** Body of POST /workspaces/{id}/runtime-sessions. */
 export interface CreateRuntimeSessionReq {
+  usage_surface?: 'ide';
   provider: RuntimeProviderOrSlug;
   /** Absolute; defaults to the workspace root. */
   cwd?: string | null;
@@ -336,6 +338,8 @@ export interface RuntimePromptResp {
   sequence: number;
   queued_id?: Id;
   steered?: boolean;
+  /** Follow this user item for a Grok interjection acknowledgement. */
+  pending_steer_id?: Id;
 }
 
 /** Response of POST /runtime-sessions/{id}/interrupt. */

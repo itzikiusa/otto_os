@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { crc32, deflateSync } from 'node:zlib';
 import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
 import type { ProviderTurn, RuntimeEvent, RuntimeReplay, TurnItem } from '../src/lib/api/types';
@@ -162,6 +163,8 @@ function makeRuntimeHarness(extraGlobals: Record<string, unknown> = {}) {
         {
           lastSequence: number;
           turns: ProviderTurn[];
+          output: Record<string, string>;
+          requests: Array<{ id: string }>;
           items: TurnItem[];
           hasOlder: boolean;
           oldestTurnOrdinal: number | null;
@@ -176,6 +179,10 @@ function makeRuntimeHarness(extraGlobals: Record<string, unknown> = {}) {
       loadingOlder: Record<string, boolean>;
       loadingItem: Record<string, boolean>;
       open(id: string): () => void;
+      trimHistoryToLiveTail(id: string, selectedItemId?: string, scope?: string): void;
+      saveScroll(id: string, top: number, atBottom: boolean, scope: string, anchor?: { id: string; attribute: string; rowTop: number }): void;
+      parkedCount: number;
+      views: Map<string, { forceSnapshot: boolean; held: null | { length: number; bytes: number } }>;
       loadOlder(id: string, limitTurns?: number): Promise<boolean>;
       ensureItemDetail(id: string, itemId: string): Promise<TurnItem | null>;
       retry(id: string): void;
@@ -1343,4 +1350,224 @@ test('RuntimeViews: refuses to park a single oversized projection exceeding 24 M
   close();
   assert.equal((h.views as { parkedCount?: number }).parkedCount, 0, 'oversized single projection must not stay parked');
   assert.equal(h.views.projections['s-huge'], undefined, 'oversized projection dropped on close');
+});
+
+function historyPage(from: number, to: number): RuntimeReplay {
+  const ordinals = Array.from({ length: to - from + 1 }, (_, i) => i + from);
+  return {
+    kind: 'snapshot', snapshot_sequence: 60,
+    snapshot: {
+      provider_session: null, provider_thread: null, runtime_requests: [], plans: [], queued_prompts: [],
+      turns: ordinals.map(ordinal => ({
+        ordinal, id: 't-' + ordinal, status: 'completed', origin: 'user',
+        started_at: '2026-11-15T10:00:00Z', completed_at: '2026-11-15T10:00:01Z',
+      })),
+      turn_items: [], has_older: from > 1, older_turns: from - 1, oldest_turn_ordinal: from,
+    },
+  };
+}
+
+test('Jump to latest invalidates an in-flight older page and preserves a contiguous cursor', async () => {
+  const h = makeRuntimeHarness();
+  h.winState.innerWidth = 390;
+  const close = h.views.open('jump');
+  h.gets[0].gate.resolve(historyPage(25, 60));
+  await flush();
+  const outdated = h.views.loadOlder('jump');
+  assert.match(h.gets[1].path, /before_turn_ordinal=25&limit_turns=12/);
+  h.views.trimHistoryToLiveTail('jump');
+  const retry = h.views.loadOlder('jump');
+  h.gets[1].gate.resolve(historyPage(13, 24));
+  assert.equal(await outdated, false);
+  assert.match(h.gets[2].path, /before_turn_ordinal=37&limit_turns=12/);
+  assert.equal(h.views.loadingOlder.jump, true, 'stale completion cannot clear a newer request');
+  h.gets[2].gate.resolve(historyPage(25, 36));
+  assert.equal(await retry, true);
+  for (const before of [25, 13]) {
+    const more = h.views.loadOlder('jump');
+    assert.match(h.gets.at(-1)!.path, new RegExp('before_turn_ordinal=' + before + '&'));
+    h.gets.at(-1)!.gate.resolve(historyPage(before - 12, before - 1));
+    assert.equal(await more, true);
+  }
+  assert.deepEqual(plain(h.views.projections.jump.turns.map(t => t.ordinal)), Array.from({ length: 60 }, (_, i) => i + 1));
+  close();
+});
+
+test('reconnect compacts only consecutive full revisions and preserves ordered output and approvals', async () => {
+  const h = makeRuntimeHarness();
+  const close = h.views.open('live');
+  const base = { session_id: 'live', ts: '2026-11-15T10:00:00Z' };
+  const text = '0123456789'.repeat(10_000);
+  for (let sequence = 1; sequence <= 500; sequence++) {
+    const ev = msgEvent('live', sequence, 'a', text.slice(0, sequence * 200));
+    if (ev.type === 'turn_item.updated' && ev.turn_item.type === 'assistant_message') {
+      ev.turn_item.streaming = true;
+      ev.turn_item.status = 'running';
+      ev.turn_item.ordinal = 1;
+    }
+    h.emitLive(ev);
+  }
+  h.emitLive({ ...base, sequence: 501, type: 'command_output.delta', item_id: 'cmd', chunk: 'A' });
+  h.emitLive({ ...base, sequence: 502, type: 'runtime_request.updated', runtime_request: {
+    id: 'ask', turn_id: 't-1', kind: 'command', status: 'pending', response_capability: { type: 'live' },
+    created_at: base.ts, resolved_at: null,
+  } });
+  h.emitLive({ ...base, sequence: 503, type: 'command_output.delta', item_id: 'cmd', chunk: 'B' });
+  const held = h.views.views.get('live')!.held!;
+  assert.equal(held.length, 4);
+  assert.ok(held.bytes <= 210_000);
+  // The replay can stop inside the coalesced range.
+  h.gets[0].gate.resolve({ kind: 'events', last_sequence: 35, events: [msgEvent('live', 35, 'a', 'old')] });
+  await flush();
+  const projection = h.views.projections.live;
+  assert.equal(projection.lastSequence, 503);
+  assert.equal(projection.output.cmd, 'AB');
+  assert.deepEqual(plain(projection.requests.map(r => r.id)), ['ask']);
+  assert.equal(projection.items.length, 1);
+  assert.equal(projection.items[0].type === 'assistant_message' && projection.items[0].text, text);
+  assert.equal(h.gets.length, 1);
+  close();
+});
+
+test('replay buffer overflow retains only a bounded prefix and catches up from that watermark', async () => {
+  const h = makeRuntimeHarness();
+  const close = h.views.open('slow');
+  h.gets[0].gate.resolve({ kind: 'events', last_sequence: 0, events: [] });
+  await flush();
+  h.views.views.get('slow')!.forceSnapshot = true;
+  h.views.retry('slow');
+  const all = Array.from({ length: 48 }, (_, i) => msgEvent('slow', i + 1, 'a' + i, 'x'.repeat(64 * 1024)));
+  for (const ev of all) h.emitLive(ev);
+  const held = h.views.views.get('slow')!.held!;
+  assert.ok(held.bytes <= 4 * 1024 * 1024 && held.length > 0 && held.length < all.length);
+  h.gets[1].gate.resolve({ kind: 'snapshot', snapshot_sequence: 0, snapshot: {
+    provider_session: null, provider_thread: null, turns: [], turn_items: [], runtime_requests: [], plans: [], queued_prompts: [],
+  } });
+  await flush();
+  const applied = h.views.projections.slow.lastSequence;
+  assert.match(h.gets[2].path, new RegExp('after_sequence=' + applied + '&'));
+  h.gets[2].gate.resolve({ kind: 'events', last_sequence: all.length, events: all.slice(applied) });
+  await flush();
+  assert.equal(h.views.projections.slow.lastSequence, all.length);
+  assert.equal(h.views.projections.slow.items.length, all.length);
+  close();
+});
+
+// A real 1x1 grayscale PNG with a private ancillary chunk up to 1 MiB.
+function imagePayload(fill: number): string {
+  const chunk = (tag: string, data: Buffer) => {
+    const bytes = Buffer.alloc(data.length + 12);
+    bytes.writeUInt32BE(data.length);
+    bytes.write(tag, 4, 'ascii');
+    data.copy(bytes, 8);
+    bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), data.length + 8);
+    return bytes;
+  };
+  const header = Buffer.from('89504e470d0a1a0a', 'hex');
+  const size = chunk('IHDR', Buffer.from('00000001000000010800000000', 'hex'));
+  const image = chunk('IDAT', deflateSync(Buffer.from([0, fill])));
+  const end = chunk('IEND', Buffer.alloc(0));
+  const extra = chunk('otTo', Buffer.alloc(1024 * 1024 - header.length - size.length - image.length - end.length - 12, fill));
+  return Buffer.concat([header, size, extra, image, end]).toString('base64');
+}
+
+test('parked cache counts hydrated inline images and fetches details again after eviction', async () => {
+  const h = makeRuntimeHarness();
+  const events = Array.from({ length: 10 }, (_, i): RuntimeEvent => {
+    const ev = msgEvent('images', i + 1, 'tool-' + i, '');
+    if (ev.type !== 'turn_item.updated') throw new Error('unexpected fixture');
+    return { ...ev, turn_item: { ...ev.turn_item, type: 'dynamic_tool', tool_name: 'read', input: null, detail_omitted: true } };
+  });
+  const open = async () => {
+    const close = h.views.open('images');
+    h.gets.at(-1)!.gate.resolve({ kind: 'events', events, last_sequence: events.length });
+    await flush();
+    return close;
+  };
+  const close = await open();
+  const hydrate = async (ev: RuntimeEvent) => {
+    if (ev.type !== 'turn_item.updated') throw new Error('unexpected fixture');
+    const item = ev.turn_item;
+    const pending = h.views.ensureItemDetail('images', item.id);
+    const images = [1, 2].map(index => ({ mime: 'image/png', data_base64: imagePayload(item.ordinal + index) }));
+    (h.gets.at(-1)!.gate as unknown as { resolve(value: unknown): void }).resolve({ item: { ...item, detail_omitted: false, images } });
+    const hydrated = await pending;
+    assert.ok(hydrated?.type === 'dynamic_tool' && hydrated.images?.length === 2);
+  };
+  for (const ev of events) await hydrate(ev);
+  close();
+  assert.equal(h.views.parkedCount, 0);
+  assert.equal(h.views.projections.images, undefined);
+  const closeAgain = await open();
+  assert.match(h.gets.at(-1)!.path, /after_sequence=0&/);
+  await hydrate(events[0]);
+  assert.equal(h.gets.length, 13);
+  closeAgain();
+});
+
+test('a sequence gap between full revisions still requires replay of the missing event', async () => {
+  const h = makeRuntimeHarness();
+  const close = h.views.open('gap');
+  const revisions = [1, 2, 4, 5].map(seq => {
+    const ev = msgEvent('gap', seq, 'a', 'revision ' + seq);
+    if (ev.type !== 'turn_item.updated' || ev.turn_item.type !== 'assistant_message') throw new Error('unexpected fixture');
+    ev.turn_item.streaming = true;
+    ev.turn_item.ordinal = 1;
+    return ev;
+  });
+  for (const event of revisions) h.emitLive(event);
+  assert.equal(h.views.views.get('gap')!.held!.length, 2);
+  h.gets[0].gate.resolve({ kind: 'events', last_sequence: 0, events: [] });
+  await flush();
+  assert.equal(h.views.projections.gap.lastSequence, 2);
+  assert.match(h.gets[1].path, /after_sequence=2&/);
+  const missing = msgEvent('gap', 3, 'b', 'Catch me');
+  h.gets[1].gate.resolve({ kind: 'events', last_sequence: 5, events: [missing, ...revisions.slice(2)] });
+  await flush();
+  const p = h.views.projections.gap;
+  assert.equal(p.lastSequence, 5);
+  assert.deepEqual(plain(p.items.map(i => i.type === 'assistant_message' && i.text)), ['revision 5', 'Catch me']);
+  close();
+});
+
+test('structured tool inputs and file change pairs contribute to the parked budget', async () => {
+  const h = makeRuntimeHarness();
+  const close = h.views.open('structured');
+  const text = 'x'.repeat(5 * 1024 * 1024);
+  const tool = msgEvent('structured', 1, 'tool', '');
+  const change = msgEvent('structured', 2, 'change', '');
+  if (tool.type !== 'turn_item.updated' || change.type !== 'turn_item.updated') throw new Error('unexpected fixture');
+  tool.turn_item = { ...tool.turn_item, type: 'dynamic_tool', tool_name: 'read', input: { data: [text] } };
+  change.turn_item = { ...change.turn_item, type: 'file_change', file_name: 'large', old_str: text, new_str: text };
+  h.gets[0].gate.resolve({ kind: 'events', last_sequence: 2, events: [tool, change] });
+  await flush();
+  close();
+  assert.equal(h.views.parkedCount, 0);
+  assert.equal(h.views.projections.structured, undefined);
+});
+
+test('jump keeps the other layout’s anchor and releases its older turns once both follow', async () => {
+  const h = makeRuntimeHarness();
+  h.winState.innerWidth = 390;
+  const close = h.views.open('layouts');
+  const page = historyPage(1, 60);
+  if (page.kind !== 'snapshot') throw new Error('unexpected fixture');
+  page.snapshot.turn_items = page.snapshot.turns.map(turn => {
+    const event = msgEvent('layouts', turn.ordinal, 'a' + turn.ordinal, 'Answer ' + turn.ordinal, turn.id);
+    if (event.type !== 'turn_item.updated') throw new Error('unexpected fixture');
+    return event.turn_item;
+  });
+  h.gets[0].gate.resolve(page);
+  await flush();
+  h.views.saveScroll('layouts', 770, false, 'main:reading', { attribute: 'data-rt-msg', id: 'a10', rowTop: -3 });
+  h.views.trimHistoryToLiveTail('layouts', undefined, 'main');
+  const retained = h.views.projections.layouts;
+  assert.equal(retained.oldestTurnOrdinal, 9);
+  assert.ok(retained.items.some(item => item.id === 'a10'));
+  assert.deepEqual(plain(retained.turns.map(t => t.ordinal)), Array.from({ length: 52 }, (_, i) => i + 9));
+  h.views.saveScroll('layouts', 820, true, 'main');
+  h.views.trimHistoryToLiveTail('layouts', undefined, 'main:reading');
+  assert.equal(h.views.projections.layouts.oldestTurnOrdinal, 37);
+  assert.equal(h.views.projections.layouts.turns.length, 24);
+  close();
 });

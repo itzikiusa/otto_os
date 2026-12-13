@@ -3,6 +3,7 @@
 // one (rename/delete/add-widget act on those ids by id alone), a switch drops
 // the old lists, and a superseded load never clears the newer load's spinner.
 import { test } from 'node:test';
+import * as connectionTarget from '../src/lib/database/connectionTarget.ts';
 import * as id from '../src/lib/id.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -50,10 +51,11 @@ function setup() {
       if (path.endsWith('/loadError')) return { loadErrorText };
       if (path.endsWith('/router.svelte')) return { router: { module: 'database' } };
       if (path.endsWith('/clipHistory.svelte')) return { clipHistory: { setGuard() {} } };
-      if (path.endsWith('/connectionList.svelte')) return { connectionList: { onRefreshed: () => () => {}, recordStatus() {}, ensure: async () => {}, rows: [], error: null } };
+      if (path.endsWith('/database/connectionTarget')) return connectionTarget;
+      if (path.endsWith('/connectionList.svelte')) return { connectionList: { captureRevision: () => () => true, onRefreshed: () => () => {}, recordStatus() {}, ensure: async () => {}, rows: [], error: null } };
       if (path.endsWith('/userIdle')) return { idleMs: () => 0 };
       if (path.endsWith('/workbenchOpenState.svelte')) return {
-        workbenchOpenState: { openConnIds: [], selectedConnId: null, sshTabs: [], connStatus: new Map(), sshLiveness: new Map(), dbStoreLoaded: false, hydratedOnly: false },
+        workbenchOpenState: { register() { this.dbStoreLoaded = true; }, openConnIds: [], selectedConnId: null, sshTabs: [], connStatus: new Map(), sshLiveness: new Map(), dbStoreLoaded: false, hydratedOnly: false },
       };
       if (path.endsWith('/sql-util')) return { isDdl: () => false };
       if (path.endsWith('/dbPrefs.svelte')) return {

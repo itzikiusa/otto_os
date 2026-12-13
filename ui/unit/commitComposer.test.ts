@@ -164,3 +164,22 @@ test('Undo restores the submitted text after leaving Changes without replacing a
   await c.undoCommit('r1', 'sha2', message);
   assert.equal(c.readComposer('r1').subject, 'next');
 });
+
+test('branches keep separate staged context, copies and commit ownership across restarts', () => {
+  const ends: ((id: string, committed?: string, branch?: string) => void)[] = [];
+  const local = new Map<string, string>();
+  const c = composer({}, ends, local);
+  const a = { subject: 'common', body: 'same', draftedAt: null };
+  c.activateComposer('r', 'a');
+  c.writeComposer('r', a, ['a.txt']);
+  assert.equal(c.activateComposer('r', 'b').staged[0], 'a.txt');
+  assert.equal(c.readComposer('r').subject, '');
+  c.writeComposer('r', a, ['b.txt']);
+  assert.equal(c.activateComposer('r', 'a').branch, 'b');
+  ends[0]('r', 'common\n\nsame', 'b');
+  const reopened = composer({}, [], local);
+  reopened.activateComposer('r', 'a');
+  assert.equal(reopened.readComposer('r').subject, 'common');
+  reopened.activateComposer('r', 'b');
+  assert.equal(reopened.readComposer('r').subject, '');
+});

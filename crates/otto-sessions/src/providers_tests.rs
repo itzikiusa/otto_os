@@ -18,6 +18,7 @@ fn custom_providers_inherit_their_cli_family() {
     let reg = ProviderRegistry::new(Some(&serde_json::json!({
         "claude-advisor": {"cmd": "claude", "args": ["--settings", "x.json"]},
         "claudework": {"cmd": "claude-work"},
+        "claudeoffice": {"cmd": "/bin/sh"},
         "gemini-pro": {"cmd": "gemini-work"},
         "grok": {"cmd": "grok"},
         "mine": {"cmd": "/opt/bin/aider"},
@@ -29,6 +30,12 @@ fn custom_providers_inherit_their_cli_family() {
     let fams: HashMap<_, _> = reg.model_families().into_iter().collect();
     assert_eq!(fams["claude-advisor"], "claude");
     assert_eq!(fams["claudework"], "claude");
+    assert_eq!(fams["claudeoffice"], "claude");
+    assert_eq!(
+        args_for(&reg, "claudeoffice", false),
+        ["--session-id", "SID"]
+    );
+    assert_eq!(args_for(&reg, "claudeoffice", true), ["--resume", "SID"]);
     assert_eq!(fams["gemini-pro"], "gemini");
     assert_eq!(fams["grok"], "grok");
     assert_eq!(fams["pi-fast"], "pi");
@@ -109,6 +116,26 @@ fn claude_family_custom_provider_gets_default_session_and_resume_flags() {
         args_for(&reg, "claude-custom-resume", true),
         ["--resume", "custom-SID"]
     );
+}
+
+#[test]
+fn grok_and_gemini_aliases_keep_the_assigned_session_id() {
+    let reg = ProviderRegistry::new(Some(&serde_json::json!({
+        "grok-office": {"cmd": "/bin/sh"},
+        "other": {"cmd": "/bin/sh", "model_family": "gemini"},
+        "grok-team": {"cmd": "/bin/sh", "args": ["--session-id={sid}"]},
+        "grok-pinned": {"cmd": "/bin/sh", "args": ["--resume", "fixed"]}
+    })));
+    for slug in ["grok-office", "other"] {
+        assert!(reg.supports_resume(slug));
+        assert!(!reg.captures_session_id(slug));
+        assert_eq!(args_for(&reg, slug, false), ["--session-id", "SID"]);
+        assert_eq!(args_for(&reg, slug, true), ["--resume", "SID"]);
+    }
+    assert_eq!(args_for(&reg, "grok-team", false), ["--session-id=SID"]);
+    assert_eq!(args_for(&reg, "grok-team", true), ["--resume=SID"]);
+    assert_eq!(args_for(&reg, "grok-pinned", false), ["--resume", "fixed"]);
+    assert!(!reg.supports_resume("grok-pinned"));
 }
 
 #[test]
@@ -480,13 +507,14 @@ fn disabled_provider_refuses_new_sessions_but_still_resumes() {
     assert!(reg.build_spec("claude", "SID", "/tmp/cwd", true).is_ok());
 }
 
-/// I-09: family inference never guesses from a bare prefix (`museum-cli` is
-/// not Muse), while the `<family>work` and `<family>-…` spellings still ride
-/// their family; `cli_family` resolves registered slugs through the registry
-/// (an explicit `model_family` wins over the name) and leaves unknown CLIs as
-/// themselves.
+/// Outside Claude's login naming convention, a prefix alone is insufficient
+/// (`museum-cli` is not Muse). Explicit families take precedence.
 #[test]
-fn family_resolution_is_registry_first_and_never_prefix_guessed() {
+fn family_resolution_respects_registry_and_cli_naming_conventions() {
+    assert_eq!(
+        infer_model_family(None, "/opt/bin/claudeoffice", "team").as_deref(),
+        Some("claude")
+    );
     assert_eq!(infer_model_family(None, "", "museum-cli"), None);
     assert_eq!(infer_model_family(None, "", "codexify"), None);
     assert_eq!(

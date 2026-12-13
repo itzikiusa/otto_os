@@ -282,10 +282,10 @@ impl OpencodeState {
                     {
                         continue;
                     }
-                    if let Some(usage) = parse_opencode_tokens(data.get("tokens")) {
-                        actions.push(SidebandAction::Usage(usage));
-                    }
-                    if !is_child_session {
+                    if !is_child_action {
+                        if let Some(usage) = parse_opencode_tokens(data.get("tokens")) {
+                            actions.push(SidebandAction::UsageDelta(usage));
+                        }
                         let reason = data.get("reason").and_then(Value::as_str).unwrap_or("");
                         self.awaiting_step_finish =
                             matches!(reason, "tool-calls" | "function_call");
@@ -436,7 +436,16 @@ fn parse_opencode_tokens(tok: Option<&Value>) -> Option<TurnTokenUsage> {
         .get("cache")
         .and_then(|c| c.get("read"))
         .and_then(Value::as_u64);
-    if input == 0 && output == 0 && reasoning == 0 && cache_read.unwrap_or(0) == 0 {
+    let cache_write = tok
+        .get("cache")
+        .and_then(|c| c.get("write"))
+        .and_then(Value::as_u64);
+    if input == 0
+        && output == 0
+        && reasoning == 0
+        && cache_read.unwrap_or(0) == 0
+        && cache_write.unwrap_or(0) == 0
+    {
         return None;
     }
     Some(TurnTokenUsage {
@@ -444,9 +453,12 @@ fn parse_opencode_tokens(tok: Option<&Value>) -> Option<TurnTokenUsage> {
             tok.get("input").and_then(Value::as_u64),
             tok.get("output").and_then(Value::as_u64),
         ),
-        input_tokens: input.saturating_add(cache_read.unwrap_or(0)),
+        input_tokens: input
+            .saturating_add(cache_read.unwrap_or(0))
+            .saturating_add(cache_write.unwrap_or(0)),
         output_tokens: output,
         cached_input_tokens: cache_read,
+        cache_write_tokens: cache_write,
         reasoning_tokens: tok.get("reasoning").and_then(Value::as_u64),
         cost_usd: None,
     })

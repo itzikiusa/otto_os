@@ -25,24 +25,23 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use otto_core::auth::AuthContext;
-use otto_core::domain::User;
 use otto_core::Error;
 use otto_mcp::auto_approve::{
-    self as aa, default_name, validate_args_match, validate_target, SCOPE_GLOBAL, SCOPE_SESSION,
-    SCOPE_WORKSPACE, TARGET_CATEGORY, TARGET_TOOL,
+    self as aa,
+    requests::{CreateAutoApproveReq, UpdateAutoApproveReq},
+    TARGET_TOOL,
 };
-use otto_state::{
-    AutoApproveRulePatch, McpAutoApproveRepo, McpAutoApproveRule, NewAutoApproveRule,
-};
-use std::collections::BTreeMap;
+use otto_state::{McpAutoApproveRepo, McpAutoApproveRule};
 
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::{CurrentAuthContext, CurrentUser};
 use crate::error::{ApiError, ApiResult};
-use crate::mcp_outward::{mutating_categories, tool_is_dangerous, tool_is_irreversible};
+use crate::mcp_outward::{tool_is_dangerous, tool_is_irreversible};
 use crate::state::ServerCtx;
+
+#[path = "mcp_slack.rs"]
+pub(crate) mod slack;
 
 fn repo(ctx: &ServerCtx) -> McpAutoApproveRepo {
     McpAutoApproveRepo::new(ctx.pool.clone())
@@ -75,9 +74,9 @@ pub(crate) async fn resolve_for_call(
     short: &str,
     call_ws: Option<&str>,
     args: &Value,
-) -> Option<McpAutoApproveRule> {
+) -> (Option<McpAutoApproveRule>, Option<String>) {
     if !tool_is_dangerous(short) {
-        return None;
+        return (None, None);
     }
     let session = auth
         .managed_session_id
@@ -105,122 +104,17 @@ pub(crate) async fn resolve_for_call(
                 tool = short,
                 "auto-approve rules unavailable, staying gated: {e}"
             );
-            return None;
+            return (
+                None,
+                Some("Approval policy unavailable. This call needs review.".into()),
+            );
         }
     };
     let mut call = aa::call_for(short);
     call.workspace_id = ws.as_deref();
     call.session_id = session;
     call.args = Some(args);
-    aa::resolve(&rules, &call).cloned()
-}
-
-/// Make the GLOBAL per-tool rules match `next` (the catalog switch / the
-/// `approval_exempt_tools` compatibility shim), and drop every per-tool rule —
-/// any scope — whose tool is no longer `enabled` (re-enabling starts gated).
-/// Disabled global rules for a listed tool are re-enabled rather than
-/// duplicated. Irreversible tools have been validated by the caller.
-pub(crate) async fn sync_catalog_toggles(
-    ctx: &ServerCtx,
-    user: &User,
-    next: &[String],
-    enabled: &[String],
-) -> otto_core::Result<()> {
-    let r = repo(ctx);
-    let rules = r.list().await?;
-    for rule in &rules {
-        if rule.target_kind != TARGET_TOOL {
-            continue;
-        }
-        let stale = !enabled.contains(&rule.target);
-        let unlisted = aa::is_active_catalog_toggle(rule) && !next.contains(&rule.target);
-        if stale || unlisted {
-            r.delete(&rule.id).await?;
-            audit_change(ctx, user, "delete", rule).await;
-        }
-    }
-    let rules = r.list().await?;
-    for t in next {
-        // A narrowed rule (`args_match`) is not the catalog switch.
-        let existing = rules.iter().find(|x| {
-            x.scope == SCOPE_GLOBAL
-                && x.target_kind == TARGET_TOOL
-                && &x.target == t
-                && x.args_match.is_none()
-        });
-        match existing {
-            Some(x) if x.enabled => {}
-            Some(x) => {
-                let x = r
-                    .update(
-                        &x.id,
-                        &AutoApproveRulePatch {
-                            enabled: Some(true),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                audit_change(ctx, user, "update", &x).await;
-            }
-            None => {
-                let created = r
-                    .create(NewAutoApproveRule {
-                        name: format!("otto.{t}"),
-                        enabled: true,
-                        scope: SCOPE_GLOBAL.into(),
-                        workspace_id: None,
-                        session_id: None,
-                        target_kind: TARGET_TOOL.into(),
-                        target: t.clone(),
-                        allow_irreversible: false,
-                        note: None,
-                        args_match: None,
-                        created_by: user.id.clone(),
-                    })
-                    .await?;
-                audit_change(ctx, user, "create", &created).await;
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn audit_change(ctx: &ServerCtx, user: &User, verb: &str, rule: &McpAutoApproveRule) {
-    ctx.audit(otto_state::NewAuditEntry {
-        user_id: Some(user.id.clone()),
-        action: format!("mcp.auto_approve.{verb}"),
-        target: Some(rule.id.clone()),
-        detail: serde_json::to_value(rule).ok(),
-        ip: None,
-    })
-    .await;
-}
-
-// ===========================================================================
-// HTTP: GET/POST /mcp/auto-approve, PATCH/DELETE /mcp/auto-approve/{id}
-// ===========================================================================
-
-#[derive(Debug, Deserialize)]
-pub struct CreateAutoApproveReq {
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default = "yes")]
-    pub enabled: bool,
-    pub scope: String,
-    #[serde(default)]
-    pub workspace_id: Option<String>,
-    #[serde(default)]
-    pub session_id: Option<String>,
-    pub target_kind: String,
-    pub target: String,
-    #[serde(default)]
-    pub allow_irreversible: bool,
-    #[serde(default)]
-    pub note: Option<String>,
-    /// Narrowing: the rule covers only calls whose resolved arguments carry
-    /// these values (per-tool rules only).
-    #[serde(default)]
-    pub args_match: Option<BTreeMap<String, String>>,
+    aa::resolve_explained(&rules, &call)
 }
 
 /// Whether a rule can reach a production-tagged connection, for the tools
@@ -274,42 +168,6 @@ async fn jenkins_includes_production(ctx: &ServerCtx, rule: &McpAutoApproveRule)
     )
 }
 
-fn yes() -> bool {
-    true
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct UpdateAutoApproveReq {
-    pub name: Option<String>,
-    pub enabled: Option<bool>,
-    pub allow_irreversible: Option<bool>,
-    pub note: Option<String>,
-}
-
-/// A workspace rule must be able to match something: refuse one whose tool
-/// (or every tool of whose category) addresses no single workspace — global
-/// rows, unverifiable targets, the vault library — instead of storing a rule
-/// that silently never applies (or, before S5-306, applied to every vault).
-/// Pure (catalog lookups only) — unit-tested.
-fn workspace_rule_can_apply(kind: &str, target: &str) -> Result<(), Error> {
-    use crate::mcp_outward::workspace_rules_never_apply;
-    let never = match kind {
-        TARGET_TOOL => workspace_rules_never_apply(target),
-        _ => mutating_categories()
-            .iter()
-            .find(|(c, _)| c == target)
-            .is_some_and(|(_, tools)| tools.iter().all(|t| workspace_rules_never_apply(t))),
-    };
-    if never {
-        return Err(Error::Invalid(format!(
-            "'{target}' does not act inside one workspace (a global library, a global row, or \
-             a target Otto cannot place in a workspace) — a workspace rule would never apply; \
-             use a global or session rule"
-        )));
-    }
-    Ok(())
-}
-
 /// Rules can originate in a terminal or a structured thread. Both issue
 /// agent credentials bound to the id shown on the approval card.
 async fn session_labels(ctx: &ServerCtx, sid: &otto_core::Id) -> Result<(String, String), Error> {
@@ -360,22 +218,7 @@ pub async fn list_rules(
     for r in &rules {
         views.push(rule_view(&ctx, r).await);
     }
-    let categories: Vec<Value> =
-        mutating_categories()
-            .into_iter()
-            .map(|(category, tools)| {
-                let tools: Vec<Value> = tools
-                .iter()
-                .map(|t| json!({
-                    "name": format!("otto.{t}"),
-                    "irreversible": tool_is_irreversible(t),
-                    "workspace_eligible": !crate::mcp_outward::workspace_rules_never_apply(t),
-                    "person_only": otto_mcp::outward::call_is_person_only(t, &Value::Null),
-                }))
-                .collect();
-                json!({"category": category, "tools": tools})
-            })
-            .collect();
+    let categories = aa::requests::catalog(crate::mcp_outward::workspace_rules_never_apply);
     Ok(Json(json!({ "rules": views, "categories": categories })))
 }
 
@@ -387,83 +230,17 @@ pub async fn create_rule(
     Json(req): Json<CreateAutoApproveReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     require_human(&auth).map_err(ApiError)?;
-    let (target, allow_irreversible) = validate_target(
-        req.target_kind.as_str(),
-        &req.target,
-        req.allow_irreversible,
-    )
-    .map_err(ApiError)?;
-    let nonempty = |v: &Option<String>| {
-        v.as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    let args_match = validate_args_match(req.target_kind.as_str(), &target, req.args_match.clone())
+    let new = req
+        .validate(&user.id, crate::mcp_outward::workspace_rules_never_apply)
         .map_err(ApiError)?;
-    let workspace_id = nonempty(&req.workspace_id);
-    let session_id = nonempty(&req.session_id);
-    match req.scope.as_str() {
-        SCOPE_GLOBAL => {
-            if workspace_id.is_some() || session_id.is_some() {
-                return Err(ApiError(Error::Invalid(
-                    "a global rule takes neither workspace_id nor session_id".into(),
-                )));
-            }
-        }
-        SCOPE_WORKSPACE => {
-            let Some(ws) = &workspace_id else {
-                return Err(ApiError(Error::Invalid(
-                    "scope 'workspace' needs workspace_id".into(),
-                )));
-            };
-            if session_id.is_some() {
-                return Err(ApiError(Error::Invalid(
-                    "a workspace rule takes no session_id".into(),
-                )));
-            }
-            ctx.workspaces.get(ws).await.map_err(ApiError)?;
-            workspace_rule_can_apply(req.target_kind.as_str(), &target).map_err(ApiError)?;
-        }
-        SCOPE_SESSION => {
-            let Some(sid) = &session_id else {
-                return Err(ApiError(Error::Invalid(
-                    "scope 'session' needs session_id".into(),
-                )));
-            };
-            if workspace_id.is_some() {
-                return Err(ApiError(Error::Invalid(
-                    "a session rule takes no workspace_id".into(),
-                )));
-            }
-            session_labels(&ctx, sid).await.map_err(ApiError)?;
-        }
-        other => {
-            return Err(ApiError(Error::Invalid(format!(
-                "scope must be 'global', 'workspace' or 'session', not '{other}'"
-            ))))
-        }
+    if let Some(id) = &new.workspace_id {
+        ctx.workspaces.get(id).await.map_err(ApiError)?;
     }
-    let name = nonempty(&req.name).unwrap_or_else(|| {
-        default_name(&req.target_kind, &target, &req.scope, args_match.as_ref())
-    });
-    let rule = repo(&ctx)
-        .create(NewAutoApproveRule {
-            name,
-            enabled: req.enabled,
-            scope: req.scope.clone(),
-            workspace_id,
-            session_id,
-            target_kind: req.target_kind.clone(),
-            target,
-            allow_irreversible,
-            note: nonempty(&req.note),
-            args_match,
-            created_by: user.id.clone(),
-        })
-        .await
-        .map_err(ApiError)?;
-    audit_change(&ctx, &user, "create", &rule).await;
+    if let Some(id) = &new.session_id {
+        session_labels(&ctx, id).await.map_err(ApiError)?;
+    }
+    let rule = repo(&ctx).create(new).await.map_err(ApiError)?;
+    ctx.audit(aa::catalog::change(&user, "create", &rule)).await;
     Ok((StatusCode::CREATED, Json(rule_view(&ctx, &rule).await)))
 }
 
@@ -479,35 +256,10 @@ pub async fn update_rule(
 ) -> ApiResult<Json<Value>> {
     require_human(&auth).map_err(ApiError)?;
     let cur = repo(&ctx).get(&id).await.map_err(ApiError)?;
-    let allow_irreversible = match req.allow_irreversible {
-        Some(true) if cur.target_kind == TARGET_CATEGORY => {
-            return Err(ApiError(Error::Invalid(
-                "a category rule never covers irreversible tools".into(),
-            )))
-        }
-        // Meaningless for a reversible tool: keep it off.
-        Some(true) if !tool_is_irreversible(&cur.target) => Some(false),
-        other => other,
-    };
-    if let Some(n) = &req.name {
-        if n.trim().is_empty() {
-            return Err(ApiError(Error::Invalid("name must not be empty".into())));
-        }
-    }
-    let rule = repo(&ctx)
-        .update(
-            &id,
-            &AutoApproveRulePatch {
-                name: req.name.as_deref().map(|n| n.trim().to_string()),
-                enabled: req.enabled,
-                allow_irreversible,
-                note: req.note.clone(),
-            },
-        )
-        .await
-        .map_err(ApiError)?;
+    let patch = req.validate(&cur).map_err(ApiError)?;
+    let rule = repo(&ctx).update(&id, &patch).await.map_err(ApiError)?;
     if rule != cur {
-        audit_change(&ctx, &user, "update", &rule).await;
+        ctx.audit(aa::catalog::change(&user, "update", &rule)).await;
     }
     Ok(Json(rule_view(&ctx, &rule).await))
 }
@@ -522,13 +274,14 @@ pub async fn delete_rule(
     require_human(&auth).map_err(ApiError)?;
     let cur = repo(&ctx).get(&id).await.map_err(ApiError)?;
     repo(&ctx).delete(&id).await.map_err(ApiError)?;
-    audit_change(&ctx, &user, "delete", &cur).await;
+    ctx.audit(aa::catalog::change(&user, "delete", &cur)).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aa::validate_target;
 
     #[test]
     fn create_pr_is_auto_approvable_merge_needs_the_second_toggle() {

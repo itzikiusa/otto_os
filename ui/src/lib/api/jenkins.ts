@@ -41,8 +41,8 @@ export const jenkinsApi = {
   build: (id: string, job: string, number: number) => api.get<JenkinsBuildView>(`${ctl(id)}/build?${q({ job, number })}`),
   log: (id: string, job: string, number: number, start: number, signal?: AbortSignal) =>
     api.get<JenkinsLog>(`${ctl(id)}/log?${q({ job, number, start })}`, signal),
-  stageLog: (id: string, job: string, number: number, node: string) =>
-    api.get<JenkinsStageLog>(`${ctl(id)}/stage-log?${q({ job, number, node })}`),
+  stageLog: (id: string, job: string, number: number, node: string, signal?: AbortSignal) =>
+    api.get<JenkinsStageLog>(`${ctl(id)}/stage-log?${q({ job, number, node })}`, signal),
   /** Handler-relative path of an artefact download (`authedBlobUrl`). */
   artifactPath: (id: string, job: string, number: number, path: string) => `${ctl(id)}/artifact?${q({ job, number, path })}`,
   /** `confirm_name` = the job's full name, after the person confirmed (typed on prod). */

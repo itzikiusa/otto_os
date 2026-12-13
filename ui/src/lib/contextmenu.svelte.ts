@@ -14,6 +14,8 @@
 // or to whatever had focus — when it closes. A menu never outlives its
 // screen: a route change (a deep link, a notification, Back) closes it.
 
+import { dialogFocusReturn } from './dialogFocus';
+
 export interface MenuItem {
   label?: string;       // omit for a separator
   icon?: string;        // Icon name
@@ -87,7 +89,7 @@ class ContextMenuStore {
   seq = $state(0);
 
   /** Where focus goes back to on close (not reactive). */
-  private returnTo: HTMLElement | null = null;
+  private returnTo: (() => void) | null = null;
   /** The last trigger — the fallback anchor for a menu opened by a control
    *  that is itself hidden (a button collapsed into PageHeader's ⋯ menu).
    *  Held WEAKLY: this store is an app-lifetime singleton, and a strong ref
@@ -143,8 +145,8 @@ class ContextMenuStore {
     // WebKit does not focus a clicked button, so prefer the trigger itself.
     const active = document.activeElement;
     const inMenu = active instanceof HTMLElement && !!active.closest('.ctx-menu');
-    this.returnTo =
-      trigger ?? (active instanceof HTMLElement && active !== document.body && !inMenu ? active : this.returnTo);
+    if (trigger && !trigger.closest('.ctx-menu')) this.returnTo = dialogFocusReturn(trigger);
+    else if (!inMenu) this.returnTo = dialogFocusReturn(active instanceof HTMLElement ? active : null);
   }
 
   show(e: MouseEvent | KeyboardEvent, items: MenuItem[], opts?: MenuOptions): void {
@@ -210,7 +212,7 @@ class ContextMenuStore {
     // menu; don't keep them (and that component) alive while closed. The
     // clicked item was already taken by the caller, which runs it after this.
     this.items = [];
-    if (ours && back?.isConnected) back.focus({ preventScroll: true });
+    if (ours) back?.();
   }
 }
 

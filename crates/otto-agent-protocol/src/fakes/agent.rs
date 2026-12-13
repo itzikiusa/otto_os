@@ -355,6 +355,24 @@ fn finish_ask(id: &Value, quoted: bool) {
     }
 }
 
+fn prompt_text(params: &Value) -> String {
+    let text = params["prompt"]
+        .as_array()
+        .and_then(|b| b.iter().find_map(|b| b["text"].as_str()))
+        .unwrap_or_default()
+        .to_string();
+    // Otto's delegation rules ride a thread's first prompt (runtime::delegation).
+    let text = match text.split_once("</otto_instructions>\n\n") {
+        Some((_, t)) => t.to_string(),
+        None => text,
+    };
+    // A subagent's task header (runtime::delegation): act on the task.
+    match text.split_once("]\n\n") {
+        Some((h, t)) if h.starts_with("[Subagent task from thread ") => t.to_string(),
+        _ => text,
+    }
+}
+
 pub fn main() {
     fake_script::log_start();
     let cfg = fake_script::Config::from_env("acp", &["background"]);
@@ -385,6 +403,7 @@ pub fn main() {
         "currentValue":"medium","options":[{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"}]}]);
     let mut model = "none".to_string();
     let mut effort = "none".to_string();
+    let mut reject_next_effort = false;
     let mut system = "none".to_string();
     let system_of = |p: &Value| {
         p.pointer("/_meta/antigravity/systemPrompt/append")
@@ -424,6 +443,12 @@ pub fn main() {
                 let value = params["value"].as_str().unwrap_or_default().to_string();
                 match params["configId"].as_str() {
                     Some("model") => model = value,
+                    Some(key) if key == effort_key && std::mem::take(&mut reject_next_effort) => {
+                        out(
+                            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unsupported effort"}}),
+                        );
+                        continue;
+                    }
                     Some(key) if key == effort_key => effort = value,
                     _ => {}
                 }
@@ -446,21 +471,7 @@ pub fn main() {
             }
             "session/prompt" => {
                 let sid = params["sessionId"].as_str().unwrap_or_default().to_string();
-                let text = params["prompt"]
-                    .as_array()
-                    .and_then(|b| b.iter().find_map(|b| b["text"].as_str()))
-                    .unwrap_or_default()
-                    .to_string();
-                // Otto's delegation rules ride a thread's first prompt (runtime::delegation).
-                let text = match text.split_once("</otto_instructions>\n\n") {
-                    Some((_, t)) => t.to_string(),
-                    None => text,
-                };
-                // A subagent's task header (runtime::delegation): act on the task.
-                let text = match text.split_once("]\n\n") {
-                    Some((h, t)) if h.starts_with("[Subagent task from thread ") => t.to_string(),
-                    _ => text,
-                };
+                let text = prompt_text(&params);
                 turns += 1;
                 if let Some(script) = Turn::start(&text, &cwd, &sid, turns, &cfg) {
                     let mut wire = AcpWire {
@@ -538,7 +549,8 @@ pub fn main() {
                                 "cachedReadTokens":2,"outputTokens":3,"thoughtTokens":1}}),
                         );
                     }
-                    "effort" => {
+                    "effort" | "reject-next-effort" => {
+                        reject_next_effort = text == "reject-next-effort";
                         chunk(&sid, "agent_message_chunk", &format!("effort: {effort}"));
                         done("end_turn");
                     }
@@ -961,8 +973,22 @@ fn handle_hang_prompt(
         );
     }
     let mut steers = 0;
+    let mut held_interjection = None;
     loop {
         let Some(m) = next(lines) else { return false };
+        if method(&m) == "_x.ai/interject" {
+            match m["params"]["text"].as_str() {
+                Some("hold-interjection") => held_interjection = Some(m["id"].clone()),
+                Some("reject-interjection") => {
+                    reply(&m["id"], json!({"status": "rejected"}));
+                    if let Some(first) = held_interjection.take() {
+                        reply(&first, json!({"status": "queued"}));
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         if method(&m) == "session/cancel" && text != "hang-hard" {
             if text == "steer-cancel" && steers != 2 {
                 done("refusal");

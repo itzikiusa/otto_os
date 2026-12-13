@@ -77,6 +77,8 @@ pub(crate) enum SidebandAction {
     },
     Plan(Vec<PlanStep>),
     Usage(TurnTokenUsage),
+    /// A unique message or step, not an already cumulative turn snapshot.
+    UsageDelta(TurnTokenUsage),
     TurnCompleted {
         reason: Option<String>,
     },
@@ -85,6 +87,30 @@ pub(crate) enum SidebandAction {
         parent_tool_id: Option<String>,
         inner: Box<SidebandAction>,
     },
+}
+
+/// Some ACP packets include cache in the reported input. Respect a complete
+/// matching total instead of counting the same cached prompt twice. A total
+/// on its own cannot recover any missing counters.
+pub(crate) fn input_with_cache(
+    input: u64,
+    cache: u64,
+    output: u64,
+    thoughts: u64,
+    total: Option<u64>,
+) -> u64 {
+    if cache <= input
+        && total.is_some_and(|n| {
+            input
+                .checked_add(output)
+                .and_then(|v| v.checked_add(thoughts))
+                == Some(n)
+        })
+    {
+        input
+    } else {
+        input.saturating_add(cache)
+    }
 }
 
 pub(crate) fn wrap_child_action(

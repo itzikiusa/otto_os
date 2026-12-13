@@ -32,7 +32,7 @@
   import { handleSlashMenuKey } from './runtime/runtimeComposer';
   import { modelCommand } from './runtime/modelCommand';
   import RuntimeAccessChip from './runtime/RuntimeAccessChip.svelte';
-  import { threadAccessDefault } from './threadAccessDefault.svelte';
+
   import RuntimeContextChips from './runtime/RuntimeContextChips.svelte';
   import type { PickedAgentMention, PickedFileMention } from './runtime/RuntimeMentionMenu.svelte';
   import { terminalTakesEffort } from '../../lib/providerRegistry';
@@ -58,9 +58,6 @@
     draftKey: string;
     /** A narrow column (an embed): denser, chips shrink to icons. */
     compact?: boolean;
-    /** The Threads stage: the access chip hides for a calm default (a page
-     *  that starts its own kind of agent, e.g. a PR dock, always shows it). */
-    hideCalmAccess?: boolean;
     /** Only agents that run a structured thread and are installed (embeds). */
     runtimeOnly?: boolean;
     /** Ask several agents at once (Threads). */
@@ -81,16 +78,13 @@
     onlaunch: (req: StartLaunch) => Promise<boolean>;
     /** Escape in an empty box; true = the host handled it. */
     onescape?: () => boolean;
+    above?: Snippet<[StartMeta]>;
     below?: Snippet<[StartMeta]>;
     /** Text to open with, replacing the box ("Continue with this answer"); `onprefilled` takes it. */
     prefill?: string | null;
     onprefilled?: () => void;
     /** Notify the host when the prompt text changes (e.g. worktree branch preview). */
     onpromptchange?: (text: string) => void;
-    /** Optional resolved workspace/folder/worktree target badge shown inside the composer. */
-    targetLabel?: string;
-    targetTitle?: string;
-    ontargetclick?: (anchor: HTMLElement) => void;
     /** Flow preset shortcuts: first in the `/` popup (shadowing same-name built-ins), sent as typed. */
     flowSlash?: readonly ComposerSlashCommand[];
     /** A flow preset is picked: send launches it (with any attached images
@@ -98,9 +92,9 @@
     flowActive?: boolean;
   }
   let {
-    cwd, pickerStart = '', draftKey, compact = false, hideCalmAccess = false, runtimeOnly = false, allowCouncil = true, defaultProvider, rememberScope,
-    accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, below, prefill = null, onprefilled, onpromptchange,
-    targetLabel = '', targetTitle = '', ontargetclick, flowSlash = [], flowActive = false,
+    cwd, pickerStart = '', draftKey, compact = false, runtimeOnly = false, allowCouncil = true, defaultProvider, rememberScope,
+    accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, above, below, prefill = null, onprefilled, onpromptchange,
+    flowSlash = [], flowActive = false,
   }: Props = $props();
 
   const ready = (p: string): boolean => providerReadiness(p).available;
@@ -168,7 +162,7 @@
     const meta = auth.meta;
     if (councilOn) return councilAgentLabel(meta);
     const model = selectedModel ? formatModelLabel(provider, selectedModel, meta) : harnessLabel(provider);
-    return takesEffort && selectedEffort ? `${model} · ${formatEffortShort(selectedEffort)}` : model;
+    return takesEffort ? `${model} · ${selectedEffort ? formatEffortShort(selectedEffort) : 'Default effort'}` : model;
   });
 
   $effect(() => {
@@ -448,11 +442,12 @@
   const shownError = $derived(ownError || error);
   // A council's seats are read-only by design, and a terminal agent takes the
   // meta row's mode menu instead.
-  // The same rule as a thread's chip: hidden only for a calm default
-  // (Supervised / Auto-accept edits); Full access always shows, in amber.
-  const accessShown = $derived(!!accessMode && runtime && !councilOn && (!hideCalmAccess || accessMode === 'full-access' || accessMode !== (threadAccessDefault.skipPermissions ? 'full-access' : 'approval-required')));
+  const accessShown = $derived(!!accessMode && runtime && !councilOn && !flowActive);
+  const startMeta = $derived({ modeSupported, accessShown, planSupported, interactionMode,
+    setMode: (m: InteractionMode) => (interactionMode = m), openModeMenu });
 </script>
 
+{@render above?.(startMeta)}
 <div
   class="nt-composer"
   class:compact
@@ -544,15 +539,6 @@
       <Icon name="plus" size={16} />
     </button>
     <StageAttach bind:this={picker} part="picker" {files} />
-    {#if targetLabel}
-      {#if ontargetclick}
-        <button type="button" class="nt-target" aria-haspopup="menu" title={targetTitle || targetLabel} data-testid="start-composer-target" disabled={busy} onclick={(e) => ontargetclick(e.currentTarget)}>
-          <Icon name="folder" size={12} /><span class="ellipsis">{targetLabel}</span>
-        </button>
-      {:else}
-        <span class="nt-target" title={targetTitle || targetLabel} data-testid="start-composer-target"><Icon name="folder" size={12} /><span class="ellipsis">{targetLabel}</span></span>
-      {/if}
-    {/if}
     <span class="nt-spacer"></span>
     {#if allowCouncil && !flowActive}
       <CouncilStagePicker {accountId} part="toggle" {provider} model={selectedModel} effort={selectedEffort} disabled={busy} />
@@ -605,7 +591,7 @@
   </div>
 </div>
 
-{@render below?.({ modeSupported, accessShown, planSupported, interactionMode, setMode: (m) => (interactionMode = m), openModeMenu })}
+{@render below?.(startMeta)}
 
 {#if pickerOpen && agentEl && ModelPicker.component}
   <ModelPicker.component
@@ -691,12 +677,6 @@
     gap: 4px;
   }
   .nt-spacer { flex: 1; }
-  .nt-target {
-    display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; max-inline-size: 240px; block-size: 26px;
-    padding-inline: 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text-dim); font: inherit; font-size: var(--fs-xs);
-  }
-  button.nt-target { cursor: pointer; }
-  button.nt-target:hover:not(:disabled) { background: var(--hover); color: var(--text); border-color: var(--border-strong); }
   .nt-agent {
     display: inline-flex;
     align-items: center;
@@ -785,6 +765,6 @@
       gap: 6px;
     }
     .nt-foot { gap: 6px; }
-    .nt-target, .nt-agent { max-inline-size: 100%; }
+    .nt-agent { max-inline-size: 100%; }
   }
 </style>

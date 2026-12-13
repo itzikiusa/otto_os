@@ -91,6 +91,7 @@ function setupDirectLsp() {
       },
       './cm-ide-drafts.ts': {
         markLiveLspDiagnostics: () => {},
+        clearLiveLspDiagnostics: () => {},
       },
       './cm-ide-lsp-completion.ts': {
         buildLspInitializationOptions: () => ({}),

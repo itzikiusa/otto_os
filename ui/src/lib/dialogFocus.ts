@@ -5,14 +5,16 @@
 // async reads can open a sheet well after the click's initial render flush.
 // On a touch screen the system Back closes it like Escape (backCloses.ts).
 import { backCloses } from './backCloses';
+const controls = 'button, a[href], input, select, textarea, [tabindex]';
+const modal = '[role="dialog"][aria-modal="true"]';
 let activatingControl: HTMLElement | null = null;
 if (typeof document !== 'undefined') {
-  document.addEventListener('pointerdown', () => { activatingControl = null; }, true);
-  document.addEventListener('keydown', () => { activatingControl = null; }, true);
-  document.addEventListener('focusin', () => { activatingControl = null; }, true);
+  for (const type of ['pointerdown', 'keydown', 'focusin']) {
+    document.addEventListener(type, () => { activatingControl = null; }, true);
+  }
   document.addEventListener('click', (event) => {
     const control = event.target instanceof Element
-      ? event.target.closest<HTMLElement>('button, a[href], input, select, textarea, [tabindex]')
+      ? event.target.closest<HTMLElement>(controls)
       : null;
     // Defer visibility/disabled checks to dialogReturnTarget() to avoid forced
     // layout reflow on every click. Keep an earlier trusted trigger if it
@@ -24,7 +26,7 @@ if (typeof document !== 'undefined') {
 }
 
 function isUsableControl(el: HTMLElement): boolean {
-  return el.isConnected && !el.closest('[inert]') && !el.matches(':disabled') && el.getClientRects().length > 0;
+  return el !== document.body && el.isConnected && !el.closest('[inert]') && !el.matches(':disabled') && el.getClientRects().length > 0;
 }
 
 /** Responsive remounts can request autofocus behind an active sheet or
@@ -34,10 +36,11 @@ export function canAutoFocus(target: HTMLElement | null): boolean {
   return !owner || owner.contains(target) || !owner.getClientRects().length;
 }
 
+const edgeButton = '[data-testid="open-side-panel"], [data-testid="statusbar-side-panel"]';
 export function dialogReturnTarget(): HTMLElement | null {
   const candidate = activatingControl;
   activatingControl = null;
-  if (candidate && isUsableControl(candidate)) return candidate;
+  if (candidate && (isUsableControl(candidate) || candidate.matches(edgeButton))) return candidate;
   return document.activeElement instanceof HTMLElement ? document.activeElement : null;
 }
 
@@ -45,43 +48,71 @@ export function dialogReturnTarget(): HTMLElement | null {
  * remove or disable that trigger while a child sheet is open. Both callers
  * already defer and check focus ownership. Deferring again can steal focus
  * from the action's explicit destination, e.g. Insert @file into composer. */
-export function dialogFocusReturn(): () => void {
-  const previous = dialogReturnTarget();
-  const scope = previous?.closest<HTMLElement>('[role="dialog"][aria-modal="true"]');
+export function dialogFocusReturn(previous = dialogReturnTarget()): () => void {
+  const path = () => globalThis.location?.hash.split('?')[0];
+  const origin = path();
+  const scope = previous?.closest<HTMLElement>(modal);
   const navId = previous?.dataset.navId;
+  const replacement = previous?.matches(edgeButton) ? edgeButton :
+    navId && !scope ? `[data-nav-id="${CSS.escape(navId)}"]` : null;
   return () => {
+    // The action can navigate just after closing the menu. Let an editor's
+    // own autofocus win, otherwise offer the destination heading.
+    requestAnimationFrame(() => {
+      if (path() !== origin && (document.activeElement === document.body || document.activeElement === previous)) focusDestination();
+    });
+    if (path() !== origin) return;
     if (previous && isUsableControl(previous)) {
       previous.focus({ preventScroll: true });
       if (document.activeElement === previous) return;
     }
     // Crossing a breakpoint can replace the navigator with a rail and back.
-    if (navId && !scope) {
-      const current = Array.from(document.querySelectorAll<HTMLElement>(`[data-nav-id="${CSS.escape(navId)}"]`)).find(isUsableControl);
+    if (replacement) {
+      const current = Array.from(document.querySelectorAll<HTMLElement>(replacement)).find(isUsableControl);
       if (current) {
         current.focus({ preventScroll: true });
         if (document.activeElement === current) return;
       }
     }
-    const container = scope?.isConnected ? scope : document.querySelector<HTMLElement>('main');
-    const fallback = Array.from(container?.querySelectorAll<HTMLElement>(
-      'a[href], button, input, select, textarea, [tabindex]',
-    ) ?? []).find((el) => el.tabIndex >= 0 && isUsableControl(el));
+    const container = scope?.isConnected ? scope : document.querySelector<HTMLElement>('[data-shell-center], main');
+    const fallback = Array.from(container?.querySelectorAll<HTMLElement>(controls) ?? []).find(tabbable);
     fallback?.focus({ preventScroll: true });
   };
 }
 
+function tabbable(el: HTMLElement): boolean {
+  return el.tabIndex >= 0 && isUsableControl(el);
+}
+
+function focusDestination(): void {
+  const root = document.querySelector<HTMLElement>('[data-shell-center]');
+  if (!root) return;
+  const place = () => {
+    const target = Array.from(root.querySelectorAll<HTMLElement>('h1, [contenteditable="true"], [data-autofocus]')).find(isUsableControl);
+    if (!target) return false;
+    if (!target.hasAttribute('tabindex')) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    return true;
+  };
+  if (place()) return;
+  // A lazily loaded page may still be showing its skeleton.
+  const observer = new MutationObserver(() => {
+    if (document.activeElement !== document.body || place()) observer.disconnect();
+  });
+  observer.observe(root, { subtree: true, childList: true });
+  setTimeout(() => observer.disconnect(), 2000);
+}
+
 export function dialogFocus(node: HTMLElement, onEscape: () => void) {
   const restoreFocus = dialogFocusReturn();
-  const controls = () => Array.from(node.querySelectorAll<HTMLElement>(
-    'a[href], button, input, select, textarea, [tabindex]',
-  )).filter((el) => el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[inert]') && el.getClientRects().length > 0);
+  const itemsInDialog = () => Array.from(node.querySelectorAll<HTMLElement>(controls)).filter(tabbable);
   const topmost = () => {
-    const dialogs = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'))
+    const dialogs = Array.from(document.querySelectorAll<HTMLElement>(modal))
       .filter((el) => el.getClientRects().length > 0);
     return dialogs.at(-1) === node;
   };
   const frame = requestAnimationFrame(() => {
-    if (topmost() && !node.contains(document.activeElement)) controls()[0]?.focus({ preventScroll: true });
+    if (topmost() && !node.contains(document.activeElement)) itemsInDialog()[0]?.focus({ preventScroll: true });
   });
   function onKey(event: KeyboardEvent): void {
     if (event.key !== 'Escape' && event.key !== 'Tab') return;
@@ -91,7 +122,7 @@ export function dialogFocus(node: HTMLElement, onEscape: () => void) {
       event.stopImmediatePropagation();
       onEscape();
     } else if (event.key === 'Tab') {
-      const items = controls();
+      const items = itemsInDialog();
       const index = items.indexOf(document.activeElement as HTMLElement);
       if (!items.length || index < 0 || (event.shiftKey ? index === 0 : index === items.length - 1)) {
         event.preventDefault();

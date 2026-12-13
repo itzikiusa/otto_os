@@ -295,9 +295,9 @@ impl super::UsageTailer {
                 continue;
             }
             self.owner_wait.remove(&path);
-            let (workspace_id, session_id) = match session {
-                Some(s) => (s.workspace_id, s.otto_session_id),
-                None => (crate::EXTERNAL_WORKSPACE.to_string(), owner),
+            let (workspace_id, session_id, provider) = match session {
+                Some(s) => (s.workspace_id, s.otto_session_id, s.provider),
+                None => (crate::EXTERNAL_WORKSPACE.to_string(), owner, "muse".into()),
             };
             loop {
                 let chunk = self
@@ -317,7 +317,7 @@ impl super::UsageTailer {
                         ts: Some(call.timestamp),
                         workspace_id: workspace_id.clone(),
                         session_id: session_id.clone(),
-                        provider: "muse".into(),
+                        provider: provider.clone(),
                         model: call.usage.model,
                         kind: "completion".into(),
                         input_tokens: call.usage.input,
@@ -417,10 +417,13 @@ impl super::UsageTailer {
                                 .as_ref()
                                 .map(|s| s.workspace_id.clone())
                                 .unwrap_or_else(|| crate::EXTERNAL_WORKSPACE.into()),
+                            provider: session
+                                .as_ref()
+                                .map(|s| s.provider.clone())
+                                .unwrap_or_else(|| "grok".into()),
                             session_id: session
                                 .map(|s| s.otto_session_id)
                                 .unwrap_or(row.session_id),
-                            provider: "grok".into(),
                             model: delta.model,
                             kind: "completion".into(),
                             input_tokens: delta.input,
@@ -524,7 +527,10 @@ impl super::UsageTailer {
                         .as_ref()
                         .map(|s| s.otto_session_id.clone())
                         .unwrap_or_else(|| snapshot.conversation.clone()),
-                    provider: "agy".into(),
+                    provider: session
+                        .as_ref()
+                        .map(|s| s.provider.clone())
+                        .unwrap_or_else(|| "agy".into()),
                     model: delta.model,
                     kind: "completion".into(),
                     input_tokens: delta.input,

@@ -275,3 +275,82 @@ async fn acp_stall_watchdog_releases_the_queue_after_cancel() {
     assert!(queue_texts(&host, &id).unwrap().is_empty());
     rt.close(&id).await.unwrap();
 }
+
+#[tokio::test]
+async fn grok_interjections_resolve_their_own_user_items_and_keep_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rt, host, id) = setup(dir.path().to_str().unwrap(), RuntimeProvider::Grok).await;
+    rt.prompt(&id, "hang").await.unwrap();
+    host.wait(|e| matches!(&e.body, RuntimeEventBody::TurnItemUpdated { turn_item }
+        if matches!(&turn_item.kind, TurnItemKind::AssistantMessage { text, .. } if text == "working"))).await;
+    let first = rt
+        .prompt_with(&id, &queued(PromptDelivery::Steer, "hold-interjection"))
+        .await
+        .unwrap();
+    assert!(!first.steered);
+    let first_id = first.pending_steer_id.unwrap();
+    assert!(host
+        .items()
+        .iter()
+        .any(|i| i.id == first_id && i.status == TurnItemStatus::Pending));
+    let mut second = queued(PromptDelivery::Steer, "reject-interjection");
+    second.images.push(otto_core::agent_runtime::PromptImage {
+        mime: "image/png".into(),
+        data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".into(),
+        name: Some("test.png".into()),
+    });
+    let second_id = rt
+        .prompt_with(&id, &second)
+        .await
+        .unwrap()
+        .pending_steer_id
+        .unwrap();
+    host.wait(|e| {
+        matches!(&e.body, RuntimeEventBody::TurnItemUpdated { turn_item }
+        if turn_item.id == first_id && turn_item.status == TurnItemStatus::Completed)
+    })
+    .await;
+    assert!(host.items().iter().any(|i| i.id == second_id && i.status == TurnItemStatus::Failed &&
+        matches!(&i.kind, TurnItemKind::UserMessage { text, attachments } if text == "reject-interjection" && attachments.len() == 1 && attachments[0].name.as_deref() == Some("test.png"))));
+    assert!(!rt.get(&id).await.unwrap().capabilities.steer);
+    rt.interrupt(&id).await.unwrap();
+    host.wait(is_terminal).await;
+    rt.close(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn acp_effort_refusal_preserves_confirmed_session_and_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rt, host, id) = setup(dir.path().to_str().unwrap(), RuntimeProvider::Grok).await;
+    for (n, (text, requested, expected)) in [
+        ("reject-next-effort", "medium", "medium"),
+        ("effort", "high", "medium"),
+        ("effort", "high", "high"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rt.prompt_with(
+            &id,
+            &RuntimePromptReq {
+                effort: Some(requested.into()),
+                ..RuntimePromptReq::of(text)
+            },
+        )
+        .await
+        .unwrap();
+        host.wait_n(is_terminal, n + 1).await;
+        rt.flush_result(&id).await.unwrap();
+        assert_eq!(last_assistant_text(&host), format!("effort: {expected}"));
+        assert_eq!(
+            turns(&host).last().unwrap().effort.as_deref(),
+            Some(expected)
+        );
+        assert_eq!(rt.get(&id).await.unwrap().effort.as_deref(), Some(expected));
+        assert_eq!(
+            rt.repo().get(&id).await.unwrap().session.effort.as_deref(),
+            Some(expected)
+        );
+    }
+    rt.close(&id).await.unwrap();
+}

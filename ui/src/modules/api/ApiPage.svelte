@@ -102,6 +102,7 @@
   });
   // Phone: the list is the page until something is opened (pushed, "‹ Collections").
   // A `#/api/<id>` link opens on the request.
+  let drawerOpen = $state(false);
   let phoneOpen = $state(untrack(() => (router.parts[0] === 'api' && !!router.parts[1]) || view.kind === 'environments'));
   // Beside the list (desktop / tablet) the request IS open: a window narrowed to a
   // phone keeps it on screen, draft and focus included, with "‹ Collections".
@@ -120,6 +121,7 @@
     if (view.kind === 'environments' && environmentEditor && !(await environmentEditor.approveLeave())) return false;
     if (generation !== viewTransition) return false;
     view = next;
+    drawerOpen = false;
     phoneOpen = true;
     return true;
   }
@@ -455,7 +457,7 @@
       { id: 'api.split', title: 'Toggle API horizontal / vertical split', group: 'API', keywords: 'layout side by side stacked split', run: toggleSplitDir },
       { id: 'api.import', title: 'Import into API…', group: 'API', keywords: 'curl postman openapi swagger har', run: () => (importOpen = true) },
       { id: 'api.envs', title: 'Manage API environments', group: 'API', keywords: 'variables base_url staging production secrets', run: () => openEnvironments() },
-      { id: 'api.history', title: 'Show API history', group: 'API', keywords: 'recent sent requests', run: () => { setSide('history'); phoneOpen = false; } },
+      { id: 'api.history', title: 'Show API history', group: 'API', keywords: 'recent sent requests', run: () => { setSide('history'); phoneOpen = false; drawerOpen = true; } },
     ]);
   });
 
@@ -563,7 +565,8 @@
            meanwhile, and an untouched empty API client swaps to onboarding once
            they settle. -->
       <div class="api-page" aria-busy={apiClient.listsPending}>
-        <ListDetail module="api" name={sideLabel} open={phoneOpen} onback={() => (phoneOpen = false)} legacy={{ w: 'otto_api_side_width' }}>
+        <ListDetail module="api" name={sideLabel} open={phoneOpen} bind:drawerOpen
+          drawerBelow={apiClient.loadError || apiClient.collections.length || apiClient.requests.length ? 0 : 840} onback={() => (phoneOpen = false)} legacy={{ w: 'otto_api_side_width' }}>
           {#snippet list()}
             {#if viewport.navDrawer && !phoneOpen}
               <ResumeRequestDraft onresume={switchRequestTab} />

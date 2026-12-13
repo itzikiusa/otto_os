@@ -40,6 +40,7 @@
   import { openGoal } from './goal/goalLauncher.svelte';
   import { createBlankWorkflow, deleteWorkflow, duplicateWorkflow, renameWorkflow } from './list/workflowActions';
   import { EditorLazy, NewWorkflowLazy, OptimizeLazy, RunPageLazy, StartRunLazy, WorkflowListLazy } from './lazyViews';
+  import type { RunQueuePosition, RunStatusFilter } from './runs/inboxFilter';
   import RunsInbox from './runs/RunsInbox.svelte';
   import { stopRun } from './runs/runActions';
   import { clockTime, fromActive, inboxFold, runTitle, type InboxRun } from './runs/runWords';
@@ -63,6 +64,23 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let runsRefreshTick = $state(0);
+  // Filters belong to the Runs tab, even when the workflow list temporarily replaces it.
+  let runsQuery = $state('');
+  let runsStatus = $state<RunStatusFilter>('all');
+  let filtersWorkspace = untrack(() => ws.currentId);
+  $effect.pre(() => {
+    if (filtersWorkspace === ws.currentId) return;
+    filtersWorkspace = ws.currentId;
+    runsQuery = '';
+    runsStatus = 'all';
+  });
+  let returnTo = $state.raw<RunQueuePosition | null>(null);
+  $effect(() => {
+    const id = ws.currentId;
+    const view = route.view;
+    if (id !== returnTo?.workspaceId || (view !== 'runs' && view !== 'run')) returnTo = null;
+    if (id && id !== workflowsUi.runsWorkspace) workflowsUi.setRunsFilter(id, null);
+  });
   let loadSeq = 0;
   let loadAc: AbortController | null = null;
   onDestroy(() => loadAc?.abort());
@@ -154,7 +172,9 @@
 
   /** "Runs of this workflow": the Runs tab, filtered. */
   function runsOf(workflowId: string): void {
-    workflowsUi.runsFilter = workflowId;
+    runsQuery = '';
+    runsStatus = 'all';
+    workflowsUi.setRunsFilter(ws.currentId, workflowId);
     router.go('workflows/runs');
   }
 
@@ -269,8 +289,14 @@
       <!-- Without its workflows the inbox would claim "No workflows yet". -->
       <div class="read-col"><LoadState what="workflows" variant="page" {error} onretry={() => void load()} /></div>
     {:else if tab === 'runs'}
-      <RunsInbox workspaceId={ws.currentId} active={ws.activeWorkflowRuns} workflows={workflows} bind:workflowFilter={workflowsUi.runsFilter} refreshKey={runsRefreshTick}
-        onopen={(wf, run) => router.go(runRoutePath(wf, run))} menu={runMenu} onrun={() => startRun()} onnewworkflow={viewport.navDrawer ? undefined : () => (creating = 'new')} />
+      {#key ws.currentId}
+        <RunsInbox workspaceId={ws.currentId} active={ws.activeWorkflowRuns} workflows={workflows} refreshKey={runsRefreshTick}
+          bind:query={runsQuery} bind:statusFilter={runsStatus}
+          bind:workflowFilter={() => workflowsUi.runsWorkspace === ws.currentId ? workflowsUi.runsFilter : null, v => workflowsUi.setRunsFilter(ws.currentId, v)}
+          restore={returnTo?.workspaceId === ws.currentId ? returnTo : null}
+          onopen={(wf, run, position) => { returnTo = position; router.go(runRoutePath(wf, run)); }}
+          menu={runMenu} onrun={() => startRun()} onnewworkflow={viewport.navDrawer ? undefined : () => (creating = 'new')} />
+      {/key}
       <div class="read-col wf-older"><OlderLoopsLink workspaceId={ws.currentId} /></div>
     {:else}
       <LazyMount lazy={WorkflowListLazy} what="workflows" props={{ workflows, loading, error, onretry: () => void load(), onopen: (wf: Workflow) => router.go(`workflows/${wf.id}`), onrun: (wf: Workflow) => startRun(wf), menu: workflowMenu, onnew: viewport.navDrawer ? undefined : () => (creating = 'new') }} />

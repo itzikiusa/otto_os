@@ -26,8 +26,10 @@
   import PaneDivider from '../PaneDivider.svelte';
   import { ctxMenu, type MenuItem } from '../../contextmenu.svelte';
   import { dialogReturnTarget } from '../../dialogFocus';
+  import { ui } from '../../stores/ui.svelte';
+  import HeaderChrome from './HeaderChrome.svelte';
   import { viewport } from '../../stores/viewport.svelte';
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { detailRoom } from './detailRoom.svelte';
   import { pageNav } from './pageNav.svelte';
   import type { DetailOpen } from './detailOpen.svelte';
@@ -43,6 +45,8 @@
     onclose?: () => void;
     /** Omit when the page already has a persistent toggle above this column. */
     inlineClose?: boolean;
+    /** Yield a conflicting sheet to the shell. Keep the module selection. */
+    shareEdge?: boolean;
     /** ⌥⌘B: open / close from the keyboard. */
     ontoggle?: () => void;
     module: string;
@@ -62,6 +66,7 @@
     /** The ONE header action. */
     action?: Snippet;
     menu?: () => MenuItem[];
+    menuLabel?: string;
     footer?: Snippet;
     testid?: string;
     children: Snippet;
@@ -72,6 +77,7 @@
     title,
     onclose: oncloseProp,
     inlineClose = true,
+    shareEdge = false,
     ontoggle: ontoggleProp,
     module,
     pane = 'detail',
@@ -83,6 +89,7 @@
     views,
     action,
     menu,
+    menuLabel,
     footer,
     testid,
     children,
@@ -113,7 +120,7 @@
     rowW = row.clientWidth;
     return () => ro.disconnect();
   });
-  const open = $derived(openProp && (control?.open ?? true));
+  const requested = $derived(openProp && (control?.open ?? true));
   const room = detailRoom({
     get min() { return range.min; },
     get wanted() { return maximized ? Infinity : width; },
@@ -121,7 +128,7 @@
   });
   $effect.pre(() => {
     const row = anchor?.parentElement;
-    if (open && row) return room.join(row);
+    if (requested && row) return room.join(row);
   });
   const available = $derived(room.available(rowW));
   const fit = $derived(detailFit(available, width, range, minContent, maximized));
@@ -131,6 +138,24 @@
     const s = sheet;
     untrack(() => control?.present(s));
   });
+  // Register the requested pane, even while suspended. Otherwise the size
+  // calculation can alternate between sheet and inline on every resize.
+  let suspended = $state(false);
+  $effect.pre(() => {
+    if (!shareEdge || !requested) { suspended = false; return; }
+    if (ui.rightOpenNow) { suspended = sheet || ui.rightOverlayMode; return; }
+    if (ui.rightOverlayMode) { suspended = false; return; }
+    if (!suspended) return;
+    // The last ResizeObserver measurement still includes the shell. Wait
+    // for its removal before deciding whether to mount a modal sheet.
+    void tick().then(() => {
+      if (!ui.rightOpenNow) {
+        rowW = anchor?.parentElement?.clientWidth ?? rowW;
+        suspended = false;
+      }
+    });
+  });
+  const open = $derived(requested && !suspended && (!shareEdge || !sheet || room.last()));
   const onclose = (): void => (control ? control.set(false) : oncloseProp?.());
   const ontoggle = $derived(ontoggleProp ?? (control ? () => control.toggle() : undefined));
 
@@ -185,8 +210,11 @@
     {#if views}<div class="dp-views">{@render views()}</div>{:else}<h2 class="dp-title">{title}</h2>{/if}
     {@render action?.()}
     {#if menu}
-      <button type="button" class="icon-btn" aria-haspopup="menu" aria-label="{title} actions" title="More" onclick={openMenu}><Icon name="more" size={16} /></button>
+      <button type="button" class={menuLabel ? 'btn small ghost' : 'icon-btn'} aria-haspopup="menu" aria-label="{title} actions" title={menuLabel ?? 'More'} onclick={openMenu}>
+        {#if menuLabel}{menuLabel} <Icon name="chevronDown" size={12} />{:else}<Icon name="more" size={16} />{/if}
+      </button>
     {/if}
+    {#if shareEdge && sheet && open}<HeaderChrome part="panel" />{/if}
     {#if sheet || inlineClose}
       <button type="button" class="icon-btn" onclick={onclose} aria-label="Close {title}" title="Close {title}" aria-keyshortcuts="Escape" data-testid={testid ? `${testid}-close` : undefined}>
         <Icon name="x" size={16} />
@@ -195,28 +223,35 @@
   </div>
 {/snippet}
 
-{#if sheet}
-  <Drawer {open} side="right" label={title} width={viewport.isPhone ? '100vw' : 'min(92vw, 420px)'} bare {onclose}>
-    <div class="detail-pane sheet" data-testid={testid}>
-      {@render head()}
-      <div class="dp-body">{@render children()}</div>
-      {#if footer}<footer class="dp-foot">{@render footer()}</footer>{/if}
-    </div>
-  </Drawer>
-{:else if open}
+{#if open && !sheet}
   <!-- A manual resize starts at the widened edge and exits Widen mode.
        The saved width remains untouched until the user actually resizes. -->
   <PaneDivider
     bind:width={() => maximized ? fit.shown : width, (w) => { maximized = false; width = w; }}
     storageKey={paneKey(module, pane, 'w')} min={range.min} max={fitPaneMax(available, range, minContent)} defaultWidth={range.default} invert label="Resize {title}" />
-  <aside bind:this={column} class="detail-pane" data-preserve-focus style:inline-size="{fit.shown}px" aria-label={title} data-testid={testid}>
+{/if}
+
+{#snippet content()}
+  <aside bind:this={column} class="detail-pane" class:sheet data-preserve-focus hidden={!open}
+    style:inline-size={sheet ? undefined : `${fit.shown}px`} aria-label={title} data-testid={testid}>
     {@render head()}
     <div class="dp-body">{@render children()}</div>
     {#if footer}<footer class="dp-foot">{@render footer()}</footer>{/if}
   </aside>
+{/snippet}
+
+{#if requested && (sheet || shareEdge)}
+  <!-- The same subtree moves between inline, suspended and sheet states.
+       Notes in progress, the selected tab and editor focus survive. -->
+  <Drawer {open} inline={!sheet || !open} side="right" label={title} width={viewport.isPhone ? '100vw' : 'min(92vw, 420px)'} bare {onclose}>
+    {@render content()}
+  </Drawer>
+{:else if open}
+  {@render content()}
 {/if}
 
 <style>
+  .detail-pane[hidden] { display: none; }
   .dp-anchor {
     flex: none;
     inline-size: 0;

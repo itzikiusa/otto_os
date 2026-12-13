@@ -2,6 +2,13 @@
 // (RuntimeFollow.svelte + RuntimeWorkFold.svelte), pure so they are unit-tested
 // (unit/threadsRuntimeFollow.test.ts, unit/runtimeLiveSyncAndScroll.test.ts).
 
+/** Layouts share an initial anchor only. Once both have a position the
+ *  reader can look back into history without displacing the working view. */
+export function layoutPosition<T>(scope: string, read: (key: string) => T | null): T | null {
+  const suffix = ':reading';
+  return read(scope) ?? read(scope.endsWith(suffix) ? scope.slice(0, -suffix.length) : scope + suffix);
+}
+
 /** Messages that arrived after the one the reader last saw at the bottom. A
  *  missing anchor (the reader never saw one) counts nothing. */
 export function unreadSince(ids: readonly string[], lastSeenId: string | null): number {

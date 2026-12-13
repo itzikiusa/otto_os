@@ -18,7 +18,7 @@ import { inLane } from '../../../lib/api/lane';
 import { appLive, onLive } from '../../../lib/live';
 import { loadErrorText } from '../../../lib/loadError';
 import { pollWhileVisible } from '../../../lib/poll';
-import { startMeasurement, type Measurement } from '../../../lib/telemetry';
+import { startMeasurement } from '../../../lib/telemetry';
 import type {
   RuntimeEvent,
   RuntimeReplay,
@@ -30,7 +30,6 @@ import {
   applyOverlayEvents,
   applyReplay,
   emptyProjection,
-  estimateProjectionBytes,
   isCoalesceableStreamEvent,
   isStreamingMessageOverlay,
   mergeHistoryPage,
@@ -38,6 +37,7 @@ import {
   trimProjectionToTail,
   type RuntimeProjection,
 } from './projection';
+import { estimateProjectionBytes, ReplayBuffer, type View } from './runtimeBuffer';
 import { evictSharedAgentTasks } from './agentTasks';
 import { runtimeThreads } from './runtimeThreads.svelte';
 import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
@@ -71,40 +71,6 @@ const STREAM_BATCH_MS = 32;
 const CHASE_BASE_MS = 250;
 const CHASE_MAX_MS = 4_000;
 export const CHASE_MAX_ATTEMPTS = 5;
-
-interface View {
-  refs: number;
-  /** Live events held while a replay is in flight; null when none is. */
-  held: RuntimeEvent[] | null;
-  /** Set when another replay was requested while `held !== null`. */
-  dirty: boolean;
-  /** Highest sequence reported on the session row (`session.last_sequence`). */
-  knownSequence: number;
-  /** Epoch ms of the latest live WS event or idle liveness check. */
-  lastLiveAt: number;
-  /** Epoch ms of the latest actual WS `agent_runtime_event` (`0` before first). */
-  lastWsEventAt: number;
-  /** Epoch ms when live WS events were last folded into `projections[id]`. */
-  lastLiveFlushAt: number;
-  /** Queued streaming deltas coalesced into one ~32ms frame fold. */
-  pendingLive: RuntimeEvent[];
-  liveFlushTimer: ReturnType<typeof setTimeout> | null;
-  /** Consecutive failed replay count for bounded backoff. */
-  failures: number;
-  retryTimer: ReturnType<typeof setTimeout> | null;
-  /** Catch-up fetches in a row that applied nothing new. */
-  chase: number;
-  chaseTimer: ReturnType<typeof setTimeout> | null;
-  /** The next replay asks for a snapshot (`after_sequence=0`). */
-  forceSnapshot: boolean;
-  openSpan: Measurement | null;
-  /** Per-view cancellation scope: aborted when the last consumer releases. */
-  abortCtrl: AbortController;
-  /** Latest buffered in-place streaming overlay event per item id (older full-text
-   *  revisions of the same item are superseded), not yet folded into `p.items`. */
-  overlayEvents: Map<string, RuntimeEvent>;
-  overlaySeq: number;
-}
 
 class ProjectionBox {
   v = $state.raw<RuntimeProjection | undefined>(undefined);
@@ -254,11 +220,26 @@ export class RuntimeViews {
   }
 
   /** Trim loaded older pages when returning to the live tail so long-lived views stay bounded. */
-  trimHistoryToLiveTail(id: string, selectedItemId?: string): void {
+  trimHistoryToLiveTail(id: string, selectedItemId?: string, scope = ''): void {
     const p = this.projections[id];
+    const view = this.views.get(id);
+    if (view?.older) {
+      view.older.abort();
+      view.older = undefined;
+      const { [id]: _old, ...remaining } = this.loadingOlder;
+      this.loadingOlder = remaining;
+    }
+    if (this.olderError[id]) {
+      const { [id]: _oldError, ...remaining } = this.olderError;
+      this.olderError = remaining;
+    }
     const keep = defaultTailTurns() * 2;
     if (!p || p.turns.length <= keep) return;
-    const trimmed = trimProjectionToTail(p, keep, selectedItemId);
+    const anchors = new Set<string>();
+    for (const [key, pane] of this.panes.get(id) ?? []) {
+      if (key !== scope && pane.scroll?.anchor) anchors.add(pane.scroll.anchor.id);
+    }
+    const trimmed = trimProjectionToTail(p, keep, selectedItemId, anchors);
     if (trimmed !== p) this.projections[id] = trimmed;
   }
 
@@ -323,6 +304,7 @@ export class RuntimeViews {
       const v = this.views.get(id);
       if (!v || --v.refs > 0) return;
       this.flushLiveOverlay(id, v);
+      v.older?.abort();
       v.abortCtrl.abort();
       if (v.openSpan) {
         v.openSpan.finish('canceled');
@@ -555,7 +537,11 @@ export class RuntimeViews {
     if (view.liveFlushTimer) { clearTimeout(view.liveFlushTimer); view.liveFlushTimer = null; }
     if (view.pendingLive.length === 0) { this.flushLiveOverlay(id, view); return; }
     const batch = view.pendingLive.splice(0, view.pendingLive.length);
-    if (view.held) { this.flushLiveOverlay(id, view); view.held.push(...batch); return; }
+    if (view.held) {
+      this.flushLiveOverlay(id, view);
+      for (const ev of batch) view.held.push(ev);
+      return;
+    }
     this.applyOverlayOrBatch(id, view, batch);
   }
 
@@ -625,7 +611,7 @@ export class RuntimeViews {
       return;
     }
     this.flushPendingLive(id, view);
-    view.held = [];
+    view.held = new ReplayBuffer();
     view.dirty = false;
     const applied = this.projections[id]?.lastSequence ?? 0;
     const snapshotReload = view.forceSnapshot;
@@ -638,7 +624,7 @@ export class RuntimeViews {
       if (this.views.get(id) !== view) return;
       const prev = this.projections[id];
       const base = applyReplay(prev ?? emptyProjection(), replay);
-      const { projection, gap } = applyEvents(base, view.held);
+      const { projection, gap } = view.held.fold(base);
       view.overlaySeq = projection.lastSequence;
       if (!prev || projection !== prev) this.projections[id] = projection;
       if (view.openSpan) {
@@ -663,8 +649,9 @@ export class RuntimeViews {
         this.unavailable = rest;
       }
       if (snapshotReload) {
-        // The daemon's own snapshot is the truth: stop chasing what it never had.
-        if (view.knownSequence > projection.lastSequence) view.knownSequence = projection.lastSequence;
+        // Drop stale pre-reload hints, but keep the watermark for events
+        // delivered during this snapshot, including a buffer overflow.
+        view.knownSequence = Math.max(projection.lastSequence, view.held.latest);
         view.chase = 0;
       } else if (projection.lastSequence > applied) {
         view.chase = 0; // progress (a replay page): keep going at once
@@ -677,11 +664,11 @@ export class RuntimeViews {
       else if (behind) this.scheduleChase(id, view);
     } catch (e) {
       if (this.views.get(id) !== view || isAborted(e)) return;
-      const held = view.held ?? [];
+      const held = view.held;
       view.held = null;
       view.dirty = false;
-      if (held.length > 0 && this.projections[id]) {
-        const folded = applyEvents(this.projections[id], held);
+      if (held?.length && this.projections[id]) {
+        const folded = held.fold(this.projections[id]);
         if (!folded.gap) this.projections[id] = folded.projection;
       }
       view.failures += 1;
@@ -706,29 +693,36 @@ export class RuntimeViews {
   /** Fetch and prepend the next page of older turns before `oldestTurnOrdinal`. */
   async loadOlder(id: string, limitTurns = defaultTailTurns()): Promise<boolean> {
     const view = this.views.get(id);
-    if (view) this.flushPendingLive(id, view);
+    if (!view) return false;
+    this.flushPendingLive(id, view);
     const cur = this.projections[id];
     if (!cur || !cur.hasOlder || cur.oldestTurnOrdinal == null || this.loadingOlder[id]) return false;
     if (this.olderError[id]) {
       const { [id]: _clr, ...restErr } = this.olderError;
       this.olderError = restErr;
     }
+    // Returning to live may trim the history while this request is in flight.
+    // A page for the old cursor would leave a hole between two ranges.
+    const request = new AbortController();
+    view.older = request;
+    const ownsRequest = () => this.views.get(id) === view && view.older === request;
     this.loadingOlder = { ...this.loadingOlder, [id]: true };
     const path = `/runtime-sessions/${id}/events?before_turn_ordinal=${cur.oldestTurnOrdinal}&limit_turns=${limitTurns}&max_lines=${TAIL_MAX_LINES}&compact=true`;
     try {
-      const replay = await api.get<RuntimeReplay>(path, view?.abortCtrl.signal);
-      if (!this.views.has(id) || replay.kind !== 'snapshot') return false;
+      const replay = await api.get<RuntimeReplay>(path, request.signal);
+      if (!ownsRequest() || replay.kind !== 'snapshot') return false;
       const latest = this.projections[id];
-      if (!latest) return false;
+      if (!latest?.hasOlder || latest.oldestTurnOrdinal !== cur.oldestTurnOrdinal) return false;
       this.projections[id] = mergeHistoryPage(latest, replay.snapshot);
       return true;
     } catch (e) {
-      if (this.views.has(id) && !isAborted(e)) {
+      if (ownsRequest() && !isAborted(e) && this.projections[id]?.oldestTurnOrdinal === cur.oldestTurnOrdinal) {
         this.olderError = { ...this.olderError, [id]: loadErrorText(e) };
       }
       return false;
     } finally {
-      if (this.loadingOlder[id]) {
+      if (ownsRequest()) {
+        view.older = undefined;
         const { [id]: _done, ...rest } = this.loadingOlder;
         this.loadingOlder = rest;
       }
@@ -771,6 +765,7 @@ export class RuntimeViews {
         return null;
       })
       .finally(() => {
+        if (this.inFlightItems.get(key) !== req) return;
         this.inFlightItems.delete(key);
         if (this.loadingItem[key]) {
           const { [key]: _done, ...rest } = this.loadingItem;

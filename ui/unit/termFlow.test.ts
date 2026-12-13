@@ -261,7 +261,7 @@ test('credit: binary snapshots are offered only on request (perf 01 N3: never to
   // The header → payload pairing lives in termProtocol.decodeTermFrame
   // (behaviour: unit/termProtocol.test.ts); its snapshot frame is applied,
   // never credited.
-  assert.match(src, /case 'snapshot':\s*\/\/ Not live output — never credited, never painted as a PTY burst\.\s*onSnapshot\(f\.epoch, f\.bytes\);/);
+  assert.match(src, /case 'snapshot':\s*\/\/ Not live output — never credited, never painted as a PTY burst\.\s*onSnapshot\(f\.epoch, f\.bytes, f\.grid\);/);
 });
 
 test('container resize sends PTY resize only without forcing a 4000-line scrollback reset', () => {

@@ -8,7 +8,7 @@ import {
 } from '../src/modules/threads/runtime/attentionDock.ts';
 import { composerStopKey, ESC_WINDOW_MS, isStopChord } from '../src/modules/threads/runtime/stopKeys.ts';
 import { failureCause, failureView, turnErrorItem } from '../src/modules/threads/runtime/turnFailure.ts';
-import { formatTokens, threadTokenTotal, turnTokens, turnUsageText } from '../src/modules/threads/runtime/turnUsage.ts';
+import { formatTokens, threadTokenTotal, turnTokens, turnUsageBreakdown, turnUsageText } from '../src/modules/threads/runtime/turnUsage.ts';
 import { messageAttribution } from '../src/modules/threads/runtime/timeline.ts';
 import { queuedLabel } from '../src/modules/threads/runtime/queueRows.ts';
 import { followPillText } from '../src/modules/threads/runtime/follow.ts';
@@ -171,6 +171,10 @@ test('a child’s reply woken into its parent reads "Reply from <thread>" (the d
 });
 
 test('token usage reads in words, per turn and per thread', () => {
+  const usage = { input_tokens: 200, output_tokens: 50, cached_input_tokens: 80, cache_write_tokens: 45 };
+  assert.equal(turnTokens(usage), 250, 'cache writes are part of input');
+  assert.deepEqual(turnUsageBreakdown(usage)[2], { label: 'Of which written to cache', value: '45' });
+  assert.equal(turnUsageBreakdown({ ...usage, cache_write_tokens: undefined }).length, 4);
   assert.equal(turnTokens({ input_tokens: 12_000, output_tokens: 400 }), 12_400);
   assert.equal(turnTokens({ input_tokens: 0, output_tokens: 0 }), null);
   assert.equal(turnTokens(undefined), null);

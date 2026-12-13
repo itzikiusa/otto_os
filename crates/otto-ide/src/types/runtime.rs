@@ -520,7 +520,7 @@ pub struct IdeDebugPortQuery {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdeDebugPortResp {
-    /// Something accepts TCP on 127.0.0.1 or [::1] at that port.
+    /// Something accepts TCP on `127.0.0.1` or `[::1]` at that port.
     pub open: bool,
 }
 

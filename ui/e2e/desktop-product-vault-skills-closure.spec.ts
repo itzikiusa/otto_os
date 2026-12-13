@@ -100,6 +100,7 @@ for (const scheme of ['light', 'dark'] as const) {
     // Switch to Discover -> Chat (the merged Chat + Refine tab) and exercise server-backed Stop (exact turn_id, Stopping… state, reload, preserved bubble).
     await page.getByRole('tab', { name: 'Discover', exact: true }).click();
     await page.locator('.sub-tab-strip .st', { hasText: 'Chat' }).click();
+    await page.getByRole('button', { name: /^Phone chat [0-9]/ }).click();
     const composer = page.locator('.refine-chat textarea');
     await expect(composer).toBeVisible();
     await composer.fill('Keep my prompt');
@@ -164,11 +165,11 @@ for (const scheme of ['light', 'dark'] as const) {
     // On phone, switch to Files panel and verify tree row touch target ≥ 36px + New note quick action.
     const filesSwitch = page.getByRole('button', { name: 'Files', exact: true }).first();
     if (await filesSwitch.isVisible()) await filesSwitch.click();
-    const tree = page.locator('.tree');
-    const servicesRow = tree.locator('.row', { hasText: 'services' }).first();
+    const tree = page.getByRole('tree', { name: 'Vault files' });
+    const servicesRow = tree.getByRole('treeitem', { name: /^services\b/ });
     await expect(servicesRow).toBeVisible({ timeout: 15_000 });
     expect((await servicesRow.boundingBox())!.height).toBeGreaterThanOrEqual(36);
-    await expect(page.getByRole('button', { name: 'New note', exact: true }).first()).toBeVisible();
+    await expect(page.getByRole('button', { name: /^New note( \(⌘N\))?$/ }).first()).toBeVisible();
     await expectNoHorizontalOverflow(page);
 
     // Resize to tablet (820×1180) and verify note opens with no horizontal overflow.

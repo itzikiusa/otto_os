@@ -3,11 +3,13 @@
   // two-line row per (provider, model), biggest cost first. Data comes
   // straight from UsageSummary.models / daily_models.
   import CostRow from './CostRow.svelte';
+  import { usageUi } from './usageUiState.svelte';
   import { costRows } from './usageOutlook';
   import { breakdownTitle, shortDay } from './tokenParts';
   import { calendarDayRange } from './calendarDays';
   import { handleBarChartKey } from './chartKeys';
   import { formatCount, formatUsd } from '../../lib/metric-format';
+  import { usageProviderLabel } from './providerCoverage';
   import type { ModelUsage, DailyModelUsage } from '../../lib/api/usage.svelte';
 
   let {
@@ -36,7 +38,8 @@
   }
 
   const shown = $derived(activeProvider === 'all' ? models : models.filter((m) => m.provider === activeProvider));
-  const rows = $derived(costRows(shown, (m) => `${m.provider}\u0000${m.model}`, (m) => m.model));
+  const modelKey = (m: { provider: string; model: string }) => `${m.provider}\u0000${m.model}`;
+  const rows = $derived(costRows(shown, modelKey, (m) => m.model, usageUi.chartMetric));
   // Rows beyond the biggest 50 stay out of the DOM (a provider can record
   // thousands of distinct model names — 15k rows froze the page for 1.7 s);
   // the view's Export still saves every one.
@@ -49,17 +52,20 @@
   // Chart series: the 5 biggest models get their own colour, the rest fold
   // into "Other" (more than 6 categorical colours stop being distinguishable).
   const PALETTE = ['var(--cat-1)', 'var(--cat-2)', 'var(--cat-3)', 'var(--cat-4)', 'var(--cat-5)', 'var(--cat-6)'];
-  const label = (m: { provider: string; model: string }) => `${m.provider} · ${m.model || 'unknown'}`;
+  const label = (m: { provider: string; model: string }) => `${usageProviderLabel(m.provider)} · ${m.model || 'unknown'}`;
+  const cost = $derived(usageUi.chartMetric === 'cost');
+  const value = (m: { cost_usd: number; total_tokens: number }) => cost ? m.cost_usd : m.total_tokens;
+  const formatValue = (n: number) => cost ? formatUsd(n) : n.toLocaleString();
+  const tick = (n: number) => cost ? (n >= 1000 ? '$' + formatCount(n) : formatUsd(n)) : formatCount(n);
   const series = $derived.by(() => {
-    const top = [...shown].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 5).map(label);
-    const out = top.map((name, i) => ({ name, color: PALETTE[i] }));
-    if (shown.length > top.length) out.push({ name: 'Other', color: PALETTE[5] });
+    const out = rows.slice(0, 5).map(({ key, item }, i) => ({ key, name: label(item), color: PALETTE[i] }));
+    if (shown.length > out.length) out.push({ key: 'Other', name: 'Other', color: PALETTE[5] });
     return out;
   });
 
   type Day = { day: string; total: number; cost: number; parts: Map<string, number> };
   const byDay = $derived.by(() => {
-    const names = new Set(series.map((s) => s.name));
+    const keys = new Set(series.map((s) => s.key));
     const map = new Map<string, Day>();
     for (const d of shownDaily) {
       let e = map.get(d.day);
@@ -67,27 +73,28 @@
         e = { day: d.day, total: 0, cost: 0, parts: new Map() };
         map.set(d.day, e);
       }
-      const name = label(d);
-      const key = names.has(name) ? name : 'Other';
-      e.parts.set(key, (e.parts.get(key) ?? 0) + d.total_tokens);
+      const id = modelKey(d);
+      const key = keys.has(id) ? id : 'Other';
+      e.parts.set(key, (e.parts.get(key) ?? 0) + value(d));
       e.total += d.total_tokens;
       e.cost += d.cost_usd;
     }
     const dates = calendarDayRange(days, [...map.keys()]);
     return dates.map((day) => map.get(day) ?? { day, total: 0, cost: 0, parts: new Map() });
   });
-  const maxDay = $derived(Math.max(1, ...byDay.map((d) => d.total)));
+  const amount = (day: Day) => cost ? day.cost : day.total;
+  const maxDay = $derived(Math.max(0, ...byDay.map(amount)));
 
   let chartWidth = $state(500);
-  const W = $derived(Math.max(240, chartWidth || 500));
+  const W = $derived(Math.max(1, chartWidth || 500));
   let selectedDayKey = $state('');
-  const latestOccupiedDay = $derived(byDay.findLast((d) => d.total > 0) ?? byDay.at(-1));
+  const latestOccupiedDay = $derived(byDay.findLast((d) => amount(d) > 0) ?? byDay.at(-1));
   const selectedDay = $derived(byDay.find(d => d.day === selectedDayKey) ?? latestOccupiedDay);
-  const H = 120;
-  const AXIS_L = 52;
+  const H = 152;
+  const AXIS_L = 60;
   const AXIS_B = 22;
   const yTicks = $derived.by(() => {
-    const raw = Math.max(maxDay / 3, 1);
+    const raw = Math.max(maxDay / 3, cost ? 0.01 : 1);
     const mag = Math.pow(10, Math.floor(Math.log10(raw)));
     const nice = Math.ceil(raw / mag) * mag;
     return [0, nice, nice * 2, nice * 3];
@@ -95,7 +102,7 @@
   const yMax = $derived(yTicks[yTicks.length - 1] || 1);
   const plotH = H - AXIS_B;
   function showX(i: number, n: number): boolean {
-    const step = Math.max(1, Math.ceil((52 * n) / Math.max(1, W - AXIS_L)));
+    const step = Math.max(1, Math.ceil((64 * n) / Math.max(1, W - AXIS_L)));
     return i % step === 0;
   }
   const dayKeys = $derived(byDay.map((d) => d.day));
@@ -107,17 +114,17 @@
       return `${shortDay(d.day)} · no usage`;
     }
     const parts = series
-      .map((s) => [s.name, d.parts.get(s.name) ?? 0] as const)
+      .map((s) => [s.name, d.parts.get(s.key) ?? 0] as const)
       .filter(([, v]) => v > 0)
-      .map(([n, v]) => `${n} ${v.toLocaleString()}`);
-    return `${shortDay(d.day)} · ${d.total.toLocaleString()} tokens (≈ ${formatUsd(d.cost)})${parts.length ? `\n${parts.join('\n')}` : ''}`;
+      .map(([n, v]) => `${n} ${formatValue(v)}`);
+    return `${shortDay(d.day)} · ${d.total.toLocaleString()} tokens${usageUi.chartMetric === 'cost' ? ' (≈ ' + formatUsd(d.cost) + ')' : ''}${parts.length ? `\n${parts.join('\n')}` : ''}`;
   }
 
   interface ModelBar {
     d: Day;
     cx: number;
     bw: number;
-    segs: { name: string; color: string; y: number; h: number }[];
+    segs: { key: string; color: string; y: number; h: number }[];
     title: string;
     showX: boolean;
     shortLabel: string;
@@ -127,19 +134,19 @@
     const n = byDay.length;
     if (n === 0) return [];
     const span = W - AXIS_L;
-    const bw = Math.max(2, Math.min(40, (span / n) * 0.7));
+    const bw = Math.min(44, (span / n) * 0.78);
     const out: ModelBar[] = new Array(n);
     for (let i = 0; i < n; i++) {
       const d = byDay[i];
       const cx = AXIS_L + ((i + 0.5) / n) * span;
-      const barH = (d.total / yMax) * plotH;
-      const denom = Math.max(1, d.total);
-      const segs: { name: string; color: string; y: number; h: number }[] = [];
+      const barH = (amount(d) / yMax) * plotH;
+      const denom = amount(d) || 1;
+      const segs: { key: string; color: string; y: number; h: number }[] = [];
       let off = 0;
       for (const s of series) {
-        const h = ((d.parts.get(s.name) ?? 0) / denom) * barH;
+        const h = ((d.parts.get(s.key) ?? 0) / denom) * barH;
         if (h > 0) {
-          segs.push({ name: s.name, color: s.color, y: plotH - barH + off, h });
+          segs.push({ key: s.key, color: s.color, y: plotH - barH + off, h });
           off += h;
         }
       }
@@ -149,7 +156,7 @@
         bw,
         segs,
         title: dayTitle(d),
-        showX: showX(i, n),
+        showX: showX(i, n) && cx <= W - 24,
         shortLabel: shortDay(d.day),
       };
     }
@@ -161,12 +168,23 @@
 <section class="models" aria-label="By model" data-testid="usage-models">
   {#if providers.length > 1}
   <div class="panel-head">
+      {#if providers.length > 4 || providers.some(id => usageProviderLabel(id).length > 16)}
+        <label class="provider-select">Provider
+          <select class="input" aria-label="Model provider" value={activeProvider} onchange={e => setProvider(e.currentTarget.value)}>
+            <option value="all">All providers</option>
+            {#each providers as p (p)}
+              <option value={p}>{usageProviderLabel(p)}</option>
+            {/each}
+          </select>
+        </label>
+      {:else}
         <div class="segmented" role="group" aria-label="Provider">
           <button aria-pressed={activeProvider === 'all'} class:active={activeProvider === 'all'} onclick={() => setProvider('all')}>All</button>
           {#each providers as p (p)}
-            <button aria-pressed={activeProvider === p} class:active={activeProvider === p} onclick={() => setProvider(p)}>{p}</button>
+            <button aria-pressed={activeProvider === p} class:active={activeProvider === p} onclick={() => setProvider(p)}>{usageProviderLabel(p)}</button>
           {/each}
         </div>
+      {/if}
   </div>
   {/if}
 
@@ -175,19 +193,19 @@
   {:else}
     {#if byDay.length > 0}
       <div class="legend">
-        {#each series as s (s.name)}
+        {#each series as s (s.key)}
           <span class="lg"><i style="background: {s.color}"></i>{s.name}</span>
         {/each}
       </div>
       <div class="model-chart" bind:clientWidth={chartWidth}>
-      <svg class="model-svg" viewBox="0 0 {W} {H}" role="group" aria-label="Daily tokens by model over the last {days} days, peak {formatCount(maxDay)} tokens">
+      <svg class="model-svg" direction="ltr" viewBox="0 0 {W} {H}" role="group" aria-label="Daily {cost ? 'estimated cost' : 'tokens'} by model over the last {days} days, peak {tick(maxDay)}{cost ? '' : ' tokens'}">
         {#each yTicks as t (t)}
           {@const y = plotH - (t / yMax) * plotH}
           <line class="grid-line" x1={AXIS_L} y1={y} x2={W} y2={y} />
-          <text class="axis-label" x={AXIS_L - 4} y={y + 4} text-anchor="end">{formatCount(t)}</text>
+          <text class="axis-label" x={AXIS_L - 4} y={y + 4} text-anchor="end">{tick(t)}</text>
         {/each}
         {#each bars as b, i (b.d.day)}
-          {#each b.segs as seg (seg.name)}
+          {#each b.segs as seg (seg.key)}
             <rect
               x={b.cx - b.bw / 2}
               y={seg.y}
@@ -197,7 +215,7 @@
               rx="1"
             />
           {/each}
-          <rect class="bar-hit" data-model-bar={b.d.day} x={b.cx - b.bw / 2} y="0" width={b.bw} height={plotH}
+          <rect class="bar-hit" data-model-bar={b.d.day} x={b.cx - (W - AXIS_L) / bars.length / 2} y="0" width={(W - AXIS_L) / bars.length} height={plotH}
             role="button" tabindex={selectedDay?.day === b.d.day ? 0 : -1}
             aria-label={b.title} aria-pressed={selectedDay?.day === b.d.day}
             onclick={() => (selectedDayKey = b.d.day)} onfocus={() => (selectedDayKey = b.d.day)}
@@ -212,7 +230,7 @@
       </div>
       {#if selectedDay}
         <div class="model-chart-details" data-testid="usage-model-details">
-          <label>Day <select class="input" aria-label="Model tokens day" value={selectedDay.day} onchange={(event) => (selectedDayKey = event.currentTarget.value)}>
+          <label>Day <select class="input" aria-label={cost ? 'Model cost day' : 'Model tokens day'} value={selectedDay.day} onchange={(event) => (selectedDayKey = event.currentTarget.value)}>
             {#each byDay as d (d.day)}<option value={d.day}>{d.day}</option>{/each}
           </select></label>
           <p role="status">{selectedDay.day} · {selectedDayTitle}</p>
@@ -223,11 +241,11 @@
     <div class="rows">
       {#each visibleRows as r (r.key)}
         {@const m = r.item}
-        <CostRow label={m.model || 'unknown'} cost={m.cost_usd} share={r.share} title={breakdownTitle(m)}
-          sub="{m.provider} · {formatCount(m.total_tokens)} tokens · input {formatCount(m.input_tokens)} · output {formatCount(m.output_tokens)} · cache read {formatCount(m.cache_read_tokens)} · cache write {formatCount(m.cache_write_tokens)}" />
+        <CostRow label={m.model || 'unknown'} tokens={m.total_tokens} cost={m.cost_usd} share={r.percent} title={breakdownTitle(m)}
+          sub="{usageProviderLabel(m.provider)} · input {formatCount(m.input_tokens)} · output {formatCount(m.output_tokens)} · cache read {formatCount(m.cache_read_tokens)} · cache write {formatCount(m.cache_write_tokens)}" />
       {/each}
       {#if hidden.length > 0}
-        <p class="dim small" data-testid="usage-models-more">{formatCount(hidden.length)} smaller models ≈ {formatUsd(hiddenCost)} · Export saves every model</p>
+        <p class="dim small" data-testid="usage-models-more">{formatCount(hidden.length)} smaller models{#if usageUi.chartMetric === 'cost'} ≈ {formatUsd(hiddenCost)}{/if} · Export saves every model</p>
       {/if}
     </div>
   {/if}
@@ -237,6 +255,8 @@
   .models {
     min-inline-size: 0;
   }
+  .provider-select { display: flex; align-items: center; gap: var(--sp-3); max-inline-size: 100%; }
+  .provider-select select { min-inline-size: 0; }
   .panel-head {
     display: flex;
     align-items: center;
@@ -248,13 +268,16 @@
   }
   .segmented {
     flex-wrap: wrap;
+    max-inline-size: 100%;
+    block-size: auto;
   }
+  .segmented button { overflow-wrap: anywhere; white-space: normal; min-inline-size: 0; }
   .legend {
     display: flex;
     flex-wrap: wrap;
     gap: 4px 12px;
     margin-bottom: 6px;
-    font-size: var(--fs-xs);
+    font-size: var(--fs-s);
     color: var(--text-dim);
   }
   .lg {
@@ -263,6 +286,7 @@
     gap: 4px;
     min-width: 0;
   }
+  .lg { overflow-wrap: anywhere; }
   .lg i {
     width: 8px;
     height: 8px;
@@ -271,7 +295,7 @@
   }
   .model-svg {
     width: 100%;
-    height: 130px;
+    height: 152px;
     display: block;
     overflow: visible;
     margin-bottom: 10px;
@@ -287,7 +311,7 @@
   }
   .axis-label {
     fill: var(--text-dim);
-    font-size: var(--fs-xs);
+    font-size: var(--fs-s);
     font-variant-numeric: tabular-nums;
   }
   .bar-hit {
@@ -305,7 +329,7 @@
   .model-chart-details select { max-width: 100%; }
   .model-chart-details p { white-space: pre-line; margin-block: 8px 0; line-height: 1.5; }
   @media (pointer: coarse), (max-width: 640px) {
-    .model-chart-details select { min-height: var(--hit-min); }
+    .model-chart-details select, .provider-select select { min-block-size: 44px; }
   }
   .dim {
     color: var(--text-dim);

@@ -49,7 +49,7 @@ test('Daemon page: Machine resources rows, the live status line, and Save', asyn
   await card.getByText('Advanced').click();
   await expect(card.getByLabel('Queue while the load per core is above')).toBeVisible();
   await expect(card.getByLabel('Longest wait for a busy Mac (seconds)')).toBeVisible();
-  await expect(card).toContainText('on 8 cores, a 1-minute load above 12.0');
+  await expect(card).toContainText('On 8 cores, a one-minute load above 12 can delay a new background agent for up to 300 seconds.');
 
   // A value the daemon would quietly replace is refused before Save.
   const save = page.getByRole('button', { name: 'Save', exact: true });

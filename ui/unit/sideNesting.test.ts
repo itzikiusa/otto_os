@@ -35,6 +35,7 @@ const map: Record<string, string> = {
 };
 const viewportUrl = at('viewport.mjs', 'export const viewport = { navDrawer: false };');
 Object.assign(map, {
+  '../../../shell/Drawer.svelte': stub('Drawer.mjs'),
   '../PaneDivider.svelte': stub('PaneDivider.mjs'),
   '../Icon.svelte': stub('Icon.mjs'),
   '../LoadState.svelte': stub('LoadState.mjs'),
@@ -42,6 +43,7 @@ Object.assign(map, {
   '../../dialogFocus': at('focus.mjs', 'export function canAutoFocus() { return true; }'),
   './pageNav.svelte': at('pageNav.mjs', 'export const pageNav = { claim: () => () => {} };'),
   '../../contextmenu.svelte': at('ctx.mjs', 'export const ctxMenu = { showAt() {} };'),
+  '../../pullToRefresh': new URL('../../pullToRefresh.ts', SIDE).href,
   './listNav': at('listNav.mjs', 'export function listNav() {}'),
   './paneKeys': new URL('paneKeys.ts', SIDE).href,
   './context': new URL('context.ts', SIDE).href,

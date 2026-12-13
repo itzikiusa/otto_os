@@ -44,7 +44,10 @@ async function tuiRows(page: Page): Promise<string[]> {
 
 /** The daemon's side of `/ws/term`: every `scrollback` gets the current frame. */
 function mockDaemon(page: Page, binary = true) {
-  const stats = { sockets: 0, snapshots: 0, resizes: [] as { cols: number; rows: number }[] };
+  const stats = {
+    sockets: 0, snapshots: 0, resizes: [] as { cols: number; rows: number }[],
+    input: [] as { user: boolean; text: string; cols?: number }[],
+  };
   let tag = 'F1';
   let live: WebSocketRoute | null = null;
   let hold = false;
@@ -83,6 +86,8 @@ function mockDaemon(page: Page, binary = true) {
             else reply();
           } else if (frame.type === 'resize') {
             stats.resizes.push({ cols: frame.cols, rows: frame.rows });
+          } else if (frame.type === 'input') {
+            stats.input.push({ user: frame.user, text: Buffer.from(frame.data, 'base64').toString(), cols: frame.cols });
           }
         });
       }),
@@ -110,6 +115,20 @@ async function passingSize(page: Page, holdMs: number): Promise<void> {
     layout.style.height = '';
   }, holdMs);
 }
+
+test('a mounted renderer answers mode, color and status queries without keyboard intent', async ({ page }) => {
+  const daemon = mockDaemon(page);
+  await daemon.install();
+  await open(page);
+  daemon.send('\x1b[?2004$p\x1b]4;17;?\x07\x1bP$qm\x1b\\');
+  for (const prefix of ['\x1b[?2004;', '\x1b]4;17;rgb:', '\x1bP1$r']) {
+    await expect.poll(() => daemon.stats.input.find((f) => f.text.startsWith(prefix)))
+      .toMatchObject({ user: false, cols: undefined });
+  }
+  await page.locator('.term-host').click();
+  await page.keyboard.press('ArrowUp');
+  await expect.poll(() => daemon.stats.input.at(-1)).toMatchObject({ user: true, text: '\x1b[A' });
+});
 
 test('a passing pane size never reflows the TUI screen or reaches the PTY', async ({ page }) => {
   const daemon = mockDaemon(page);
@@ -180,8 +199,13 @@ for (const binary of [false, true]) for (const parked of [false, true]) {
     const before = daemon.stats.snapshots;
     daemon.setFrame('F2');
     daemon.holdSnapshots();
-    // A real confirmed height change requests an optional compact.
+    // Confirmed height changes only resize the PTY. A local A → B → A
+    // zoom reflow without a PTY resize is what asks for an optional compact.
+    const resizes = daemon.stats.resizes.length;
     await page.evaluate(() => { document.querySelector<HTMLElement>('.layout')!.style.height = '480px'; });
+    await expect.poll(() => daemon.stats.resizes.length).toBeGreaterThan(resizes);
+    expect(daemon.stats.snapshots).toBe(before);
+    await page.getByRole('button', { name: 'Zoom round trip' }).click();
     await expect.poll(() => daemon.stats.snapshots).toBeGreaterThan(before);
     const box = (await page.locator('.xterm-screen').boundingBox())!;
     await page.mouse.move(box.x + 24, box.y + 30);

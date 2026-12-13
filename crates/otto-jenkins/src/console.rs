@@ -951,6 +951,7 @@ mod tests {
             failed: 1,
             skipped: 0,
             failures: vec![builds::TestCase {
+                enclosing_blocks: Vec::new(),
                 class_name: "app.T".into(),
                 name: "t".into(),
                 status: "FAILED".into(),

@@ -134,12 +134,16 @@ impl SummaryCacheKey {
     }
 }
 
+// Hold an Arc to the rows that produced this summary. The server can classify
+// every scoped session before the top-50 cutoff, even on cache hits.
+type SummarySnapshot = (UsageSummary, Arc<Vec<SessionTotals>>);
+
 struct SummaryCacheEntry {
     key: SummaryCacheKey,
     gen: u64,
     day: (chrono::NaiveDate, chrono::NaiveDate),
     at: std::time::Instant,
-    summary: UsageSummary,
+    summary: SummarySnapshot,
 }
 
 #[derive(Default)]
@@ -153,7 +157,7 @@ impl SummaryCache {
         key: &SummaryCacheKey,
         gen: u64,
         day: (chrono::NaiveDate, chrono::NaiveDate),
-    ) -> Option<UsageSummary> {
+    ) -> Option<SummarySnapshot> {
         let pos = self.entries.iter().position(|e| &e.key == key)?;
         let entry = self.entries.remove(pos);
         if entry.gen == gen && entry.day == day && entry.at.elapsed() < SUMMARY_CACHE_TTL {
@@ -170,7 +174,7 @@ impl SummaryCache {
         key: SummaryCacheKey,
         gen: u64,
         day: (chrono::NaiveDate, chrono::NaiveDate),
-        summary: UsageSummary,
+        summary: SummarySnapshot,
     ) {
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             self.entries.remove(pos);
@@ -489,11 +493,21 @@ pub enum UsageScope<'a> {
 }
 
 impl UsageScope<'_> {
+    fn external_ids(&self) -> Option<&[String]> {
+        match self {
+            Self::Sessions(ids) if ids.len() > 1024 => Some(ids),
+            _ => None,
+        }
+    }
+
     /// SQL fragment narrowing an aggregation to the scope (`AND …` or empty).
     fn filter(&self) -> String {
         match self {
             Self::All => String::new(),
             Self::Sessions([]) => "AND 0".to_string(),
+            Self::Sessions(_) if self.external_ids().is_some() => {
+                "AND session_id IN (SELECT id FROM owned_sessions)".to_string()
+            }
             Self::Sessions(ids) => {
                 let list: Vec<String> = ids.iter().map(|i| format!("'{}'", ch_string(i))).collect();
                 format!("AND session_id IN ({})", list.join(","))
@@ -902,8 +916,41 @@ impl UsageEngine {
         Some(ch)
     }
 
+    /// Dashboard totals must not acknowledge an update after a failed write.
+    /// The background/best-effort readers can still use ch_read.
+    async fn dashboard_read(&self) -> Result<Option<Arc<ClickHouse>>> {
+        let pending = || {
+            otto_core::Error::Upstream("Recent usage is still pending. Retry in a moment.".into())
+        };
+        // Restart temporarily detaches the handle. Treating this as empty
+        // would replace measured history with a list of unmetered sessions.
+        let Some(ch) = self.ch() else {
+            return if self.recording_enabled() {
+                Err(pending())
+            } else {
+                Ok(None)
+            };
+        };
+        self.flush_ingestion().await.map_err(|error| {
+            tracing::warn!(%error, "usage: dashboard journal delivery pending");
+            pending()
+        })?;
+        if self.pending_legacy.load(Ordering::SeqCst) > 0
+            && (!self.flush_sync.flush_and_wait(true, READ_FLUSH_WAIT).await
+                || self.pending_legacy.load(Ordering::SeqCst) > 0)
+        {
+            return Err(pending());
+        }
+        Ok(Some(ch))
+    }
+
     fn config(&self) -> UsageConfig {
         self.config.read().expect("usage config lock").clone()
+    }
+
+    /// Producers that also retain a usage label must honor the same switch.
+    pub fn recording_enabled(&self) -> bool {
+        self.config().enabled
     }
 
     // ── Recording ──────────────────────────────────────────────────────────
@@ -1995,6 +2042,14 @@ impl UsageEngine {
         classify: impl Fn(&SessionTotals) -> String,
     ) -> Result<Vec<FeatureUsage>> {
         let totals = self.session_totals_shared(days, otto_only).await?;
+        Ok(Self::classify_features(&totals, classify))
+    }
+
+    /// Classify exactly the rows from a previously loaded summary.
+    pub fn classify_features(
+        totals: &[SessionTotals],
+        classify: impl Fn(&SessionTotals) -> String,
+    ) -> Vec<FeatureUsage> {
         let mut buckets: std::collections::HashMap<String, FeatureUsage> =
             std::collections::HashMap::new();
         for t in totals.iter() {
@@ -2025,7 +2080,7 @@ impl UsageEngine {
                 .cmp(&a.total_tokens)
                 .then(b.cost_usd.total_cmp(&a.cost_usd))
         });
-        Ok(out)
+        out
     }
 
     // ── Work-graph attribution + forecast (B1) ───────────────────────────────
@@ -2041,6 +2096,17 @@ impl UsageEngine {
         dim: &AttributionDimension,
         days: u32,
     ) -> otto_core::Result<Vec<AttributionRow>> {
+        self.attribution_scoped(dim, days, false).await
+    }
+
+    /// Match an Otto-only summary when attributing work items.
+    pub async fn attribution_scoped(
+        &self,
+        dim: &AttributionDimension,
+        days: u32,
+        otto_only: bool,
+    ) -> otto_core::Result<Vec<AttributionRow>> {
+        let workspace = ws_filter(otto_only);
         let col = dim.column();
         // Guard: the column must be a safe identifier (no injection via the
         // dimension enum — all arms are string literals above).
@@ -2055,7 +2121,7 @@ impl UsageEngine {
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS tokens,
                     uniqExact(session_id) AS sessions
              FROM usage_accounted
-             WHERE event_date >= today() - {since}
+             WHERE event_date >= today() - {since} {workspace}
                AND {col} != ''
              GROUP BY {col}
              ORDER BY cost DESC, tokens DESC"
@@ -2391,14 +2457,26 @@ impl UsageEngine {
     }
 
     /// [`Self::summary`] narrowed to `scope`. A ClickHouse failure is an
-    /// `Err` (the route turns it into an error with Retry) — only a missing
-    /// engine ("not installed") yields the empty summary.
+    /// retryable error. Only explicitly disabled recording yields an empty
+    /// summary when no engine is available.
     pub async fn summary_scoped(
         &self,
         days: u32,
         otto_only: bool,
         scope: UsageScope<'_>,
     ) -> Result<UsageSummary> {
+        self.summary_with_totals(days, otto_only, scope)
+            .await
+            .map(|(summary, _)| summary)
+    }
+
+    /// Return the complete scoped set with the summary for feature attribution.
+    pub async fn summary_with_totals(
+        &self,
+        days: u32,
+        otto_only: bool,
+        scope: UsageScope<'_>,
+    ) -> Result<(UsageSummary, Arc<Vec<SessionTotals>>)> {
         let cache_key = SummaryCacheKey::from_scope(days, otto_only, scope);
         let day = totals_window_day();
         // Fast-path cache check BEFORE `ch_read()`: when no new events are
@@ -2416,13 +2494,16 @@ impl UsageEngine {
             }
         }
 
-        let Some(ch) = self.ch_read().await else {
-            return Ok(UsageSummary {
-                days,
-                by_kind: Vec::new(),
-                scope: scope.label().to_string(),
-                ..Default::default()
-            });
+        let Some(ch) = self.dashboard_read().await? else {
+            return Ok((
+                UsageSummary {
+                    days,
+                    by_kind: Vec::new(),
+                    scope: scope.label().to_string(),
+                    ..Default::default()
+                },
+                Arc::new(Vec::new()),
+            ));
         };
 
         let gen = self.usage_generation();
@@ -2474,13 +2555,14 @@ impl UsageEngine {
             if matches!(scope, UsageScope::All) {
                 tokio::try_join!(self.session_totals_shared_on(&ch, days, otto_only), async {
                     let _g = self.ensure_rollup_fresh(&ch).await?;
-                    ch.query_typed::<DayModelRow>(&q_daily_models).await
+                    ch.query_scoped::<DayModelRow>(&q_daily_models, scope.external_ids())
+                        .await
                 })
             } else {
                 let _g = self.ensure_rollup_fresh(&ch).await?;
                 tokio::try_join!(
-                    ch.query_typed::<SessionTotals>(&q_sessions),
-                    ch.query_typed::<DayModelRow>(&q_daily_models)
+                    ch.query_scoped::<SessionTotals>(&q_sessions, scope.external_ids()),
+                    ch.query_scoped::<DayModelRow>(&q_daily_models, scope.external_ids())
                 )
                 .map(|(sessions, grouped)| (Arc::new(sessions), grouped))
             }
@@ -2517,8 +2599,9 @@ impl UsageEngine {
             daily,
             sessions,
             session_count,
+            unmetered_session_count: 0,
             // Per-feature rollup needs SQLite session metadata to classify, so
-            // the server fills this in (via `feature_usage`) after `summary`.
+            // the server fills this in from the same scoped totals.
             by_kind: Vec::new(),
             models,
             daily_models,
@@ -2527,8 +2610,8 @@ impl UsageEngine {
         self.summary_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .put(cache_key, gen, day, summary.clone());
-        Ok(summary)
+            .put(cache_key, gen, day, (summary.clone(), Arc::clone(&totals)));
+        Ok((summary, totals))
     }
 
     /// The ccusage-style report over the window: daily, monthly, per-model,
@@ -2557,6 +2640,22 @@ impl UsageEngine {
         scope: UsageScope<'_>,
         opts: ReportOptions,
     ) -> Result<UsageReport> {
+        self.report_snapshot(days, otto_only, scope, opts, false, 0)
+            .await
+            .map(|(report, _)| report)
+    }
+
+    /// Fetch all session IDs only for the opt-in activity history. The set of
+    /// measured sessions and the leaderboard must come from the same query.
+    pub async fn report_snapshot(
+        &self,
+        days: u32,
+        otto_only: bool,
+        scope: UsageScope<'_>,
+        opts: ReportOptions,
+        history: bool,
+        offset: u32,
+    ) -> Result<(UsageReport, Vec<SessionTotals>)> {
         let generated_at = chrono::Utc::now().to_rfc3339();
         let mut report = UsageReport {
             days,
@@ -2566,8 +2665,8 @@ impl UsageEngine {
             otto_only,
             ..Default::default()
         };
-        let Some(ch) = self.ch_read().await else {
-            return Ok(report);
+        let Some(ch) = self.dashboard_read().await? else {
+            return Ok((report, vec![]));
         };
         let _rollup_guard = self.ensure_rollup_fresh(&ch).await?;
         let since = since(days);
@@ -2577,6 +2676,12 @@ impl UsageEngine {
             scope.filter()
         );
         let limit = opts.sessions_limit.clamp(1, crate::REPORT_SESSION_LIMIT);
+        let cap = if history {
+            String::new()
+        } else {
+            format!("HAVING total_tokens > 0 OR round(sum(cost_usd), 6) > 0
+                     ORDER BY total_tokens DESC, sum(events) DESC, session_id ASC LIMIT {limit} OFFSET {offset}")
+        };
         let q_sessions = format!(
             "SELECT session_id,
                     any(workspace_id) AS workspace_id,
@@ -2592,15 +2697,18 @@ impl UsageEngine {
                     toString(max(last_ts)) AS last_active
              FROM usage_rollup_daily WHERE {cond}
              GROUP BY session_id
-             ORDER BY total_tokens DESC, sum(events) DESC
-             LIMIT {limit}"
+             {cap}"
         );
         let q_grouped = grouped_sql(&cond);
         let (grouped, sessions) = tokio::try_join!(
-            ch.query_typed::<DayModelRow>(&q_grouped),
-            ch.query_typed::<SessionUsage>(&q_sessions)
+            ch.query_scoped::<DayModelRow>(&q_grouped, scope.external_ids()),
+            ch.query_scoped::<SessionTotals>(&q_sessions, scope.external_ids())
         )?;
-        report.sessions = sessions;
+        report.sessions = session_page(
+            &sessions,
+            limit as usize,
+            if history { offset as usize } else { 0 },
+        );
         report.monthly = monthly_rollup(&grouped);
         let (_, daily, models, daily_models) = summary_rollups(grouped);
         report.daily = daily;
@@ -2619,7 +2727,7 @@ impl UsageEngine {
             });
         }
         report.totals.cost_usd = round6(report.totals.cost_usd);
-        Ok(report)
+        Ok((report, sessions))
     }
 
     /// `POST /usage/ccusage-check`: run ccusage over the last `days` (local
@@ -2811,6 +2919,7 @@ impl UsageEngine {
                 version,
                 data_dir,
                 retention_days: cfg.retention_days,
+                retain_session_titles: cfg.retain_session_titles,
                 metrics_interval_secs: cfg.metrics_interval_secs,
                 usage_rows,
                 metric_rows,
@@ -2828,6 +2937,7 @@ impl UsageEngine {
                 version: None,
                 data_dir,
                 retention_days: cfg.retention_days,
+                retain_session_titles: cfg.retain_session_titles,
                 metrics_interval_secs: cfg.metrics_interval_secs,
                 usage_rows: 0,
                 metric_rows: 0,
@@ -3342,6 +3452,10 @@ fn monthly_rollup(rows: &[DayModelRow]) -> Vec<MonthlyUsage> {
 /// The summary's top-`limit` session rows from the full per-session rollup,
 /// ordered like the old `ORDER BY total_tokens DESC, events DESC LIMIT n`.
 fn top_sessions(totals: &[SessionTotals], limit: usize) -> Vec<SessionUsage> {
+    session_page(totals, limit, 0)
+}
+
+fn session_page(totals: &[SessionTotals], limit: usize, offset: usize) -> Vec<SessionUsage> {
     let mut idx: Vec<&SessionTotals> = totals
         .iter()
         .filter(|t| has_usage(t.total_tokens, t.cost_usd))
@@ -3350,8 +3464,10 @@ fn top_sessions(totals: &[SessionTotals], limit: usize) -> Vec<SessionUsage> {
         b.total_tokens
             .cmp(&a.total_tokens)
             .then(b.events.cmp(&a.events))
+            .then_with(|| a.session_id.cmp(&b.session_id))
     });
     idx.into_iter()
+        .skip(offset)
         .take(limit)
         .map(|t| SessionUsage {
             session_id: t.session_id.clone(),
@@ -3928,9 +4044,32 @@ mod scope_tests {
     }
 
     #[tokio::test]
+    async fn recovering_dashboard_never_reclassifies_measured_sessions_as_unmetered() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = UsageEngine::start(
+            UsageConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        )
+        .await;
+        // Identical to the window between removing a handle and installing the replacement.
+        engine.config.write().unwrap().enabled = true;
+        assert!(matches!(
+            engine.summary(7, true).await,
+            Err(otto_core::Error::Upstream(_))
+        ));
+        assert!(matches!(
+            engine.report(7, true, UsageScope::All).await,
+            Err(otto_core::Error::Upstream(_))
+        ));
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn summary_without_engine_is_empty_not_error() {
-        // No ClickHouse ("not installed") is the one case that may return an
-        // empty summary; a failing ClickHouse propagates (see summary_scoped).
+        // Explicitly disabled recording may return an empty dashboard.
         let dir = tempfile::tempdir().unwrap();
         let cfg = UsageConfig {
             enabled: false,
@@ -4286,6 +4425,63 @@ mod writer_policy_tests {
             rollup_refresh_lock: tokio::sync::RwLock::new(()),
             bg_http: bg_http_client(),
         }
+    }
+
+    #[tokio::test]
+    async fn dashboard_does_not_acknowledge_a_warm_cache_when_delivery_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let ch = Arc::new(ClickHouse::for_tests("http://127.0.0.1:9", true));
+        let engine = test_engine_with_ch(dir.path().to_path_buf(), ch);
+        engine.ingestion_checked.store(true, Ordering::Release);
+        let totals = Arc::new(vec![
+            SessionTotals {
+                total_tokens: 1,
+                ..Default::default()
+            };
+            51
+        ]);
+        engine.summary_cache.lock().unwrap().put(
+            SummaryCacheKey::from_scope(30, true, UsageScope::All),
+            engine.usage_generation(),
+            totals_window_day(),
+            (
+                UsageSummary {
+                    total_tokens: 51,
+                    ..Default::default()
+                },
+                totals,
+            ),
+        );
+        let (summary, rows) = engine
+            .summary_with_totals(30, true, UsageScope::All)
+            .await
+            .unwrap();
+        let features = UsageEngine::classify_features(&rows, |_| "agent".into());
+        assert_eq!(features[0].total_tokens, summary.total_tokens);
+        assert_eq!(features[0].sessions, 51);
+
+        // No writer acknowledges the request. A warm entry cannot mask the timeout.
+        engine.pending_legacy.store(1, Ordering::SeqCst);
+        assert!(engine
+            .summary(30, true)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("pending"));
+        engine.pending_legacy.store(0, Ordering::SeqCst);
+        assert_eq!(engine.summary(30, true).await.unwrap().total_tokens, 51);
+
+        engine
+            .commit_ingestion(serde_json::json!({"offset": 1}), &[UsageEvent::default()])
+            .await
+            .unwrap();
+        assert!(engine
+            .summary(30, true)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("pending"));
+        assert!(engine.has_pending_ingestion());
     }
 
     #[test]

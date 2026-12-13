@@ -8,6 +8,8 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { api, ApiError } from '../../lib/api/client';
+  import { viewport } from '../../lib/stores/viewport.svelte';
+  import { guardUnsaved } from '../../lib/leaveGuard';
   import { auth } from '../../lib/stores/auth.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { threadPrefs, type SubagentOpenIn } from './runtime/threadPrefs.svelte';
@@ -54,6 +56,8 @@
     || String(maxHopsInput ?? '').trim() !== savedMaxHops,
   );
   const capsValid = $derived(!maxLinkedParsed.error && !wfParallelParsed.error && !maxHopsParsed.error);
+
+  $effect(() => guardUnsaved(() => capsDirty && !capsSaving, { what: 'shared Threads limits' }));
 
   async function loadCaps(): Promise<void> {
     capsLoading = true;
@@ -109,14 +113,14 @@
     if (auth.isRoot) void loadCaps();
   });
 
-  const MID: { id: MidTurn; label: string; hint: string }[] = [
-    { id: 'queue', label: 'Queue', hint: 'A message sent while the agent works waits until its turn ends. ⌘↵ steers instead.' },
-    { id: 'steer', label: 'Steer', hint: 'A message sent while the agent works goes into the running turn; the agent reads it at its next step. ⌘↵ queues instead. Agents that can’t take a message mid-turn still queue.' },
+  const MID: { id: MidTurn; label: string }[] = [
+    { id: 'queue', label: 'Queue' },
+    { id: 'steer', label: 'Steer' },
   ];
-  const TOOLS: { id: ToolVisibility; label: string; hint: string }[] = [
-    { id: 'all', label: 'Show all', hint: 'Every command, edit and search the agent ran.' },
-    { id: 'hide-ok', label: 'Hide successful', hint: 'Only failed or gated calls. Replies, questions and approvals always show.' },
-    { id: 'none', label: 'Hide all', hint: 'No tool calls except failures and approvals. Replies and questions always show.' },
+  const TOOLS: { id: ToolVisibility; label: string }[] = [
+    { id: 'all', label: 'Show all' },
+    { id: 'hide-ok', label: 'Hide successful' },
+    { id: 'none', label: 'Hide all' },
   ];
   const SUB: { id: SubagentOpenIn; label: string }[] = [
     { id: 'panel', label: 'Side panel' },
@@ -137,10 +141,10 @@
 <div class="settings-section" data-testid="settings-threads">
   <PageHeader title={sectionLabel('threads')} subtitle="How Threads behaves on this device" />
   <PageBody width="readable">
-    <p class="intro">Saved on this device. The toolbar ⋯ › View in Threads has the same switches.</p>
+    <p class="intro"><strong>This device</strong> · Changes here save immediately.</p>
 
     <div class="section-title" id="th-mid">While the agent works, Enter</div>
-    <div class="segmented" role="radiogroup" aria-labelledby="th-mid">
+    <div class="segmented" role="radiogroup" aria-labelledby="th-mid" aria-describedby="th-mid-help">
       {#each MID as o (o.id)}
         <button
           type="button"
@@ -152,10 +156,13 @@
         >{o.label}</button>
       {/each}
     </div>
-    <p class="hint-line">{MID.find((o) => o.id === threadPrefs.midTurn)?.hint}</p>
+    <p class="hint-line" id="th-mid-help">
+      Queue waits for the turn to finish. Steer sends your message at the next step if supported, otherwise it queues.
+      ⌘↵ uses the other option.
+    </p>
 
     <div class="section-title" id="th-tools">Tool calls</div>
-    <div class="segmented" role="radiogroup" aria-labelledby="th-tools">
+    <div class="segmented" role="radiogroup" aria-labelledby="th-tools" aria-describedby="th-tools-help">
       {#each TOOLS as o (o.id)}
         <button
           type="button"
@@ -167,9 +174,14 @@
         >{o.label}</button>
       {/each}
     </div>
-    <p class="hint-line">{TOOLS.find((o) => o.id === threadPrefs.tools)?.hint}</p>
+    <p class="hint-line" id="th-tools-help">
+      Failures, replies, questions and approvals stay visible even when you hide tool calls.
+    </p>
 
     <div class="section-title" id="th-sub">Open a subagent in</div>
+    {#if viewport.isPhone}
+      <p class="hint-line">Full screen on this phone. Use Back to return to the parent thread.</p>
+    {:else}
     <div class="segmented" role="radiogroup" aria-labelledby="th-sub">
       {#each SUB as o (o.id)}
         <button
@@ -183,6 +195,7 @@
       {/each}
     </div>
     <p class="hint-line">Where a subagent’s thread opens when you pick it from its parent. A phone always opens it full screen.</p>
+    {/if}
 
     <div class="section-title">Layout</div>
     <div class="toggle-block">
@@ -197,17 +210,18 @@
     </div>
 
     {#if auth.isRoot}
-      <div class="section-title">Sub-threads &amp; workflows</div>
-      <p class="hint-line">Daemon-wide limits applied immediately without restarting Otto. Leave blank to use the default.</p>
+      <div class="section-title">Shared limits · Sub-threads &amp; workflows</div>
+      <p class="hint-line">Save to apply limits to everyone on this Otto daemon across all devices. Leave blank to use the default.</p>
       <LoadState
         what="concurrency limits"
         variant="panel"
         rows={2}
         loading={capsLoading}
         error={capsError && !capsDirty ? capsError : null}
-        empty={false}
+        empty={capsLoading || (!!capsError && !capsDirty)}
         onretry={() => void loadCaps()}
       >
+        <p class="hint-line" role="status">{capsDirty ? 'Unsaved shared limits' : capsSaved ? 'Shared limits saved' : 'No pending changes'}</p>
         <form class="caps-form" onsubmit={saveCaps}>
           <div class="cap-field">
             <label for="th-max-linked">Open sub-threads per group</label>
@@ -215,6 +229,7 @@
               id="th-max-linked"
               class="input cap-num"
               type="number"
+              disabled={capsSaving}
               min={CAP_MIN}
               max={CAP_MAX}
               step="1"
@@ -239,6 +254,7 @@
               id="th-wf-parallel"
               class="input cap-num"
               type="number"
+              disabled={capsSaving}
               min={CAP_MIN}
               max={CAP_MAX}
               step="1"
@@ -263,6 +279,7 @@
               id="th-max-hops"
               class="input cap-num"
               type="number"
+              disabled={capsSaving}
               min={HOPS_MIN}
               max={HOPS_MAX}
               step="1"

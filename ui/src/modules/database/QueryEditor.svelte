@@ -28,6 +28,7 @@
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import { captureTarget } from './workbenchTargets';
   import { database, effectiveViewMode, isSavedQueryDirty, viewModeReason, TAB_HISTORY_PREFIX, type QueryTab } from '../../lib/stores/database.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -211,7 +212,7 @@
   let varsBarEl = $state<HTMLElement | null>(null);
   // Run-time prompt for query variables without a value (VarsPrompt): the
   // base statement is kept so the run resumes once the values are filled in.
-  let varsPrompt = $state<{ names: string[]; base: string; connId: string | null; tabUid: string; activeDb: string | null } | null>(null);
+  let varsPrompt = $state<{ names: string[]; base: string; target: ReturnType<typeof captureTarget> } | null>(null);
   // Opening a saved query that references placeholders pre-opens the prompt
   // (`openSavedQuery` lives in the store, so this hooks the tab's savedQueryId).
   let prevSavedId: string | undefined;
@@ -220,7 +221,7 @@
     if (id && id !== prevSavedId) {
       const names = extractVars(tab.statement, splitMode).filter((n) => !tab.vars[n]?.skip);
       const missing = names.filter((n) => !(tab.vars[n]?.value ?? '').trim());
-      if (missing.length > 0) varsPrompt = { names: missing, base: tab.statement, connId: database.selectedConnId, tabUid: tab.uid, activeDb: database.activeDb };
+      if (missing.length > 0) varsPrompt = { names: missing, base: tab.statement, target: captureTarget() };
     }
     prevSavedId = id;
   });
@@ -524,18 +525,15 @@
     const names = extractVars(base, splitMode).filter((n) => !tab.vars[n]?.skip);
     const missing = names.filter((n) => !(tab.vars[n]?.value ?? '').trim());
     if (missing.length > 0) {
-      varsPrompt = { names: missing, base, connId: database.selectedConnId, tabUid: tab.uid, activeDb: database.activeDb };
+      varsPrompt = { names: missing, base, target: captureTarget() };
       return;
     }
     const rendered = Object.fromEntries(names.map((n) => [n, renderVar(tab.vars[n] ?? defaultVarSpec(), splitMode)]));
     const finalSql = names.length > 0 ? substituteVars(base, rendered, splitMode) : base;
-    const target = { connId: database.selectedConnId, tabUid: tab.uid, activeDb: database.activeDb, conn: database.selectedConn ? { ...database.selectedConn } : null };
-    void confirmRun(finalSql, target.conn, target.connId).then((ok) => {
+    const target = captureTarget();
+    void confirmRun(finalSql, target.conn, target.conn?.id, target).then((ok) => {
       if (!ok) return;
-      if (database.selectedConnId !== target.connId || tab.uid !== target.tabUid || database.activeDb !== target.activeDb) {
-        toasts.info('Target changed while confirming', 'Run canceled so it doesn’t execute against a different tab or database.');
-        return;
-      }
+      if (!target.current()) return void target.onChanged();
       runAndTrack(finalSql, true);
     });
   }
@@ -1487,14 +1485,13 @@
     onerror={() => (varsPrompt = null)}
     props={{
       names: varsPrompt.names,
+      destination: varsPrompt.target.label,
+      changed: !varsPrompt.target.current(),
       vars: tab.vars,
       onsubmit: (vals: Record<string, VarSpec>) => {
         const prompt = varsPrompt!;
         varsPrompt = null;
-        if (database.selectedConnId !== prompt.connId || tab.uid !== prompt.tabUid || database.activeDb !== prompt.activeDb) {
-          toasts.info('Target changed', 'Run canceled so it doesn’t execute against a different tab or database.');
-          return;
-        }
+        if (!prompt.target.current()) return void prompt.target.onChanged();
         for (const [n, spec] of Object.entries(vals)) database.setVar(n, spec);
         execBase(prompt.base);
       },

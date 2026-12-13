@@ -76,6 +76,8 @@
   // otto_vault_right_open (default on). Where it would be a sheet over the
   // note (a phone, a narrow window) it opens only when asked, and that choice
   // isn't remembered — a sheet never covers a note by itself.
+  let splitFilesOpen = $state(false);
+  const splitting = $derived(vault.centerMode === 'note' && vault.viewMode === 'split');
   const details = new DetailOpen('otto_vault_right_open');
   const detailsShown = $derived(vault.centerMode === 'note' && !!vault.note && details.open);
   // The pane's two views: the note's details, or "Refine with Otto" (a live
@@ -463,6 +465,8 @@
       module="vault"
       name={modeLabel}
       open={phoneOpen}
+      drawerBelow={splitting ? 1050 : 0}
+      bind:drawerOpen={splitFilesOpen}
       onback={() => (phoneBack = true)}
       empty={vaultEmpty}
       legacy={{ w: 'otto_vault_left_w', hidden: () => { const o = lsGet('otto_vault_left_open'); return o === null ? null : o === '0'; } }}
@@ -470,7 +474,7 @@
     >
       {#snippet list()}
         {#if vault.leftMode === 'files'}
-          <FileTree onNewNote={openNewNote} onpick={() => (phoneBack = false)} {views} primary={listPrimary} />
+          <FileTree onNewNote={openNewNote} onpick={() => { phoneBack = false; splitFilesOpen = false; }} {views} primary={listPrimary} />
         {:else if vault.leftMode === 'search'}
           <LazyMount lazy={SearchPanelLazy} what="search" variant="panel" props={{ views, primary: listPrimary, onpick: () => (phoneBack = false) }} />
         {:else}
@@ -554,6 +558,7 @@
             title={detailView === 'refine' ? 'Refine with Otto' : 'Note details'}
             open={vault.centerMode === 'note' && !!vault.note}
             control={details}
+            minContent={splitting ? 760 : undefined}
             testid="vault-details"
           >
             {#snippet views()}

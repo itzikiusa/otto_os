@@ -323,6 +323,9 @@ impl AgentRuntime {
         if prompt.is_empty() {
             return Err(Error::Invalid("a council needs a prompt".into()));
         }
+        if req.usage_surface.as_deref().is_some_and(|s| s != "ide") {
+            return Err(Error::Invalid("usage_surface must be ide".into()));
+        }
         let n = req.seats.len();
         if !(COUNCIL_MIN_SEATS..=COUNCIL_MAX_SEATS).contains(&n) {
             return Err(Error::Invalid(format!(
@@ -374,6 +377,9 @@ impl AgentRuntime {
             let seat_num = i + 1;
             let title = format!("{base} · {seat_num} · {}", pick.title());
             let mut meta = council_meta(&council, seat_num as u32, CouncilRole::Seat, pick);
+            if let Some(surface) = &req.usage_surface {
+                meta["usage_surface"] = serde_json::json!(surface);
+            }
             // The normal runtime spawn validates the account owner and provider.
             if let Some(id) = &seat.account_id {
                 meta["account_id"] = serde_json::json!(id);
