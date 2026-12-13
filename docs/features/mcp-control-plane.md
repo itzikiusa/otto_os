@@ -338,8 +338,8 @@ A category's ⋯ menu offers **Auto-approve eligible _category_ writes** (a glob
   Agent calls acting as you ask by default. For `as=user` or `as=me`, a separate
   rule can cover one action in one channel for your Slack account and Otto
   workspace. Select **As you**, check the policy and confirm **Allow this channel
-  as you…**. This includes future replies in the channel. Direct messages and
-  `slack_mark_unread` always ask. Existing bot rules never grant personal access.
+  as you…**. This includes future replies in the channel. Direct messages, file uploads
+  (`slack_upload_file`) and `slack_mark_unread` always ask. Existing bot rules never grant personal access.
   To check either sender, open the Slack tool's **Details → Check Slack approval rules**.
   Choose the sender, channel and optional session, then **Check policy**. This can read
   Slack's directory but sends no message and creates no approval or rule.

@@ -214,6 +214,7 @@
     "otto_slack_react",
     "otto_slack_read_messages",
     "otto_slack_search",
+    "otto_slack_upload_file",
     "otto_start_3d_job",
     "otto_start_music",
     "otto_start_pr_review",
@@ -606,6 +607,7 @@
     "otto_slack_react",
     "otto_slack_read_messages",
     "otto_slack_search",
+    "otto_slack_upload_file",
     "otto_start_3d_job",
     "otto_start_music",
     "otto_start_pr_review",
@@ -777,6 +779,7 @@
     "otto_slack_react",
     "otto_slack_read_messages",
     "otto_slack_search",
+    "otto_slack_upload_file",
     "otto_start_3d_job",
     "otto_start_music",
     "otto_start_pr_review",
@@ -3962,7 +3965,7 @@
         },
         "team": {
           "type": "string",
-          "description": "as=user: your Slack team"
+          "description": "Slack team"
         },
         "q": {
           "type": "string"
@@ -3999,7 +4002,7 @@
         },
         "team": {
           "type": "string",
-          "description": "as=user: your Slack team"
+          "description": "Slack team"
         }
       }
     },
@@ -4027,7 +4030,7 @@
         },
         "team": {
           "type": "string",
-          "description": "as=user: your Slack team"
+          "description": "Slack team"
         },
         "thread_ts": {
           "type": "string"
@@ -4061,7 +4064,7 @@
         },
         "team": {
           "type": "string",
-          "description": "as=user: your Slack team"
+          "description": "Slack team"
         },
         "count": {
           "type": "integer"
@@ -4089,7 +4092,7 @@
         },
         "team": {
           "type": "string",
-          "description": "as=user: your Slack team"
+          "description": "Slack team"
         },
         "since": {
           "type": "string"
@@ -4130,7 +4133,38 @@
         },
         "team": {
           "type": "string",
-          "description": "as=user: your Slack team"
+          "description": "Slack team"
+        }
+      }
+    },
+    "otto_slack_upload_file": {
+      "type": "object",
+      "required": [
+        "workspace_id",
+        "channel",
+        "path"
+      ],
+      "properties": {
+        "workspace_id": {
+          "type": "string"
+        },
+        "channel": {
+          "type": "string",
+          "description": "id, #name or @user"
+        },
+        "path": {
+          "type": "string",
+          "description": "Relative or absolute workspace path"
+        },
+        "team": {
+          "type": "string",
+          "description": "Slack team"
+        },
+        "thread_ts": {
+          "type": "string"
+        },
+        "initial_comment": {
+          "type": "string"
         }
       }
     },
@@ -4166,7 +4200,7 @@
         },
         "team": {
           "type": "string",
-          "description": "as=user: your Slack team"
+          "description": "Slack team"
         }
       }
     },
@@ -4193,7 +4227,7 @@
         },
         "team": {
           "type": "string",
-          "description": "as=user: your Slack team"
+          "description": "Slack team"
         }
       }
     },

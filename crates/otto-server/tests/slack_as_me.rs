@@ -182,7 +182,7 @@ async fn boot() -> Daemon {
             "PATCH",
             &d.human.clone(),
             "/mcp/otto-server",
-            Some(json!({"enabled": true, "tools": ["slack_my_workspaces", "slack_post_message"]})),
+            Some(json!({"enabled": true, "tools": ["slack_my_workspaces", "slack_post_message", "slack_upload_file"]})),
         )
         .await;
     assert_eq!(st, 200, "enable tools: {body}");
@@ -415,6 +415,10 @@ async fn a_governed_post_as_the_person_honours_the_agents_team_grant() {
         a
     };
     for team in [Some("Acme"), Some("T1"), None] {
+        let upload =
+            json!({"workspace_id":"ws1", "team":team, "channel":"D00000001", "path":"report.pdf"});
+        let refused = d.invoke(&agent_tok, "slack_upload_file", upload).await;
+        assert_eq!(refused["decision"], "denied", "{refused}");
         let env = d.invoke(&agent_tok, "slack_post_message", post(team)).await;
         assert_eq!(env["decision"], "denied", "{team:?}: {env}");
         assert_eq!(env["executed"], false, "{env}");
@@ -788,4 +792,75 @@ async fn personal_channel_grant_is_exact_and_shared_by_preview_and_execution() {
         d.invoke(&agent, tool, args).await["decision"],
         "pending_approval"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slack_upload_file_approval_is_bound_to_file_content_and_recipient() {
+    let d = boot().await;
+    let agent = d.agent_session(json!({})).await;
+    let folder = d.tmp.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    sqlx::query("UPDATE workspaces SET root_path=? WHERE id='ws1'")
+        .bind(folder.to_str().unwrap())
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let file = folder.join("report.pdf");
+    std::fs::write(&file, b"original payload").unwrap();
+    let tool = "slack_upload_file";
+    let args = json!({"workspace_id":"ws1","channel":"D00000001","path":"report.pdf","team":"T1","initial_comment":"Review"});
+    let (st, _) = d
+        .send(
+            "POST",
+            &agent,
+            "/workspaces/ws1/integrations/slack/files",
+            Some(args.clone()),
+        )
+        .await;
+    assert_eq!(st, 403);
+    let first = d.invoke(&agent, tool, args.clone()).await;
+    assert_eq!(first["decision"], "pending_approval", "{first}");
+    assert_eq!(
+        d.invoke(&agent, tool, args.clone()).await["approval_id"],
+        first["approval_id"]
+    );
+    let (_, cards) = d
+        .send("GET", &d.human, "/mcp/approvals?status=pending", None)
+        .await;
+    let card = &cards[0];
+    assert_eq!(card["risk_label"], "sensitive", "{card}");
+    let detail = card["detail"].as_str().unwrap();
+    for s in ["report.pdf", "16 bytes", "D00000001", "T1", "Review"] {
+        assert!(detail.contains(s), "{detail}");
+    }
+    assert!(!cards.to_string().contains("original payload"));
+    let mut other = args.clone();
+    other["channel"] = json!("D00000002");
+    let changed = d.invoke(&agent, tool, other).await;
+    assert_eq!(changed["decision"], "pending_approval", "{changed}");
+    assert_ne!(changed["approval_id"], first["approval_id"]);
+    let (st, _) = d
+        .send(
+            "POST",
+            &d.human,
+            &format!(
+                "/mcp/approvals/{}/decide",
+                first["approval_id"].as_str().unwrap()
+            ),
+            Some(json!({"approved":true})),
+        )
+        .await;
+    assert_eq!(st, 200);
+    std::fs::write(&file, b"replaced payload").unwrap();
+    let retry = d.invoke(&agent, tool, args.clone()).await;
+    assert_eq!(retry["decision"], "pending_approval", "{retry}");
+    assert_ne!(retry["approval_id"], first["approval_id"]);
+    std::fs::write(folder.join(".env"), "dummy").unwrap();
+    for path in [".env", "../otto.db", "missing.pdf"] {
+        let mut bad = args.clone();
+        bad["path"] = json!(path);
+        let denied = d.invoke(&agent, tool, bad).await;
+        assert_eq!(denied["executed"], false, "{denied}");
+        assert!(denied["approval_id"].is_null(), "{denied}");
+    }
 }

@@ -8,7 +8,7 @@ export function slackBotTool(name: string): boolean {
 
 export function personalSlackTool(name: string): boolean {
   const bare = name.replace(/^otto\./, '');
-  return bare === 'slack_mark_unread' || bare === 'set_personal_agent_slack_as_me';
+  return bare === 'slack_upload_file' || bare === 'slack_mark_unread' || bare === 'set_personal_agent_slack_as_me';
 }
 
 /** A mandatory decision cannot be remembered. Keep the Slack argument check

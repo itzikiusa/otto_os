@@ -2598,6 +2598,23 @@ fn slack_tools_route_to_the_workspace_slack_family() {
         post.body,
         Some(json!({"as": "user", "channel": "C1", "text": "hi"}))
     );
+    let upload = r(
+        "slack_upload_file",
+        json!({"workspace_id":"ws1","channel":"D00000001","path":"a.pdf","team":"T1","sha256":"digest","slack_member_id":"U1","size_bytes":15}),
+    );
+    assert_eq!(upload.method, Method::Post);
+    assert_eq!(
+        upload.path,
+        "/api/v1/workspaces/ws1/integrations/slack/files"
+    );
+    assert_eq!(
+        upload.body,
+        Some(
+            json!({"channel":"D00000001","path":"a.pdf","team":"T1","sha256":"digest","slack_member_id":"U1"})
+        )
+    );
+    assert!(call_is_person_only("slack_upload_file", &json!({})));
+    assert!(!DEFAULT_ENABLED.contains(&"slack_upload_file"));
     let mark = r(
         "slack_mark_unread",
         json!({"workspace_id": "ws1", "channel": "C1", "ts": "1.000002", "unread": true}),
@@ -2626,7 +2643,12 @@ fn slack_tools_route_to_the_workspace_slack_family() {
 
 #[test]
 fn slack_writes_are_gated_and_their_card_says_who_and_what() {
-    for w in ["slack_post_message", "slack_react", "slack_mark_unread"] {
+    for w in [
+        "slack_post_message",
+        "slack_upload_file",
+        "slack_react",
+        "slack_mark_unread",
+    ] {
         assert!(tool_is_mutating(w), "{w}");
         assert!(!IRREVERSIBLE.contains(&w), "{w}");
     }

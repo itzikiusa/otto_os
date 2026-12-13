@@ -627,6 +627,10 @@ impl SlackApi {
         })
     }
 
+    pub(crate) fn upload_adapter(&self) -> crate::slack::SlackAdapter {
+        crate::slack::SlackAdapter::with_base(&self.token, &self.base)
+    }
+
     /// `reactions.add` (`name` without colons).
     pub async fn react(&self, channel: &str, ts: &str, name: &str) -> SlackResult<()> {
         let name = name.trim().trim_matches(':');

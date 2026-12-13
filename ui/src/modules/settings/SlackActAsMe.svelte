@@ -21,6 +21,7 @@
     ['Read conversation history', 'channels:history groups:history im:history mpim:history'],
     ['Find people and conversations', 'channels:read groups:read im:read mpim:read users:read search:read'],
     ['Send messages and reactions', 'chat:write reactions:write'],
+    ['Upload files (optional)', 'files:write'],
     ['Mark unread', 'channels:write groups:write im:write mpim:write'],
   ] as const;
 

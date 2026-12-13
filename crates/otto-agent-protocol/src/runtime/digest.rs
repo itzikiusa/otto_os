@@ -32,6 +32,7 @@ const OUTWARD: &[&str] = &[
     "update_confluence_page",
     "comment_confluence_page",
     "slack_post_message",
+    "slack_upload_file",
     "send_message",
 ];
 const TARGET_KEYS: &[&str] = &["pr_number", "page_id", "issue_key", "url", "path", "id"];
