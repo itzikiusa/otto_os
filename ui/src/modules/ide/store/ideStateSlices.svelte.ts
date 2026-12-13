@@ -686,6 +686,17 @@ export function computeIdeProjectRoots(primaryRoot: string, additionalRoots: rea
   return out.map((r, i) => (labels[i] === r.name ? r : { ...r, name: labels[i] }));
 }
 
+const folderOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+// Keep attachment order for path resolution and the daemon's project_folders.
+export function sortedProjectFolders<T extends IdeProjectRoot>(roots: readonly T[]): T[] {
+  return [...roots].sort((a, b) =>
+    Number(b.isPrimary) - Number(a.isPrimary) ||
+    folderOrder.compare(a.name, b.name) ||
+    folderOrder.compare(a.path, b.path),
+  );
+}
+
 export type IncomingIdeDiagnostic = Omit<IdeDiagnostic, 'path' | 'quick_fixes'> & {
   path?: string;
   quick_fixes?: ReadonlyArray<IdeCodeAction | IdeQuickFix>;

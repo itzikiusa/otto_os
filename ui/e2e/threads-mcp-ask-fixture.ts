@@ -80,3 +80,29 @@ export async function checkPersonalSlackAsk(page: Page): Promise<void> {
   await expect(page).toHaveURL(/#\/threads\/rt_mcp$/);
   await expect(card).toBeVisible();
 }
+
+export async function checkSlackUpload(page: Page, tag: string): Promise<void> {
+  const path = '/Projects/engineering/weekly-results/reports/weekly-review.pdf';
+  await open(page, {
+    ...CARD, tool: 'otto.slack_upload_file', title: 'Upload a file',
+    detail: `Slack file uploads need your approval. Slack workspace Acme (T00000001). Upload '${path}' (16384 bytes) as you to D00000001. Weekly review`,
+    args_redacted_json: JSON.stringify({ workspace_id: CARD.workspace_id, as: 'user', team: 'T00000001', path, size_bytes: 16384, initial_comment: 'Weekly review', slack_member_id: 'U00000001', channel: 'D00000001', sha256: 'a'.repeat(64) }),
+    risk_label: 'sensitive',
+  });
+  const card = page.getByTestId('runtime-approval-dock-mcp:apr_1');
+  await expect(page.getByTestId('runtime-attention')).toContainText('Upload file to Slack?');
+  await expect(card).toContainText('weekly-review.pdf');
+  await expect(card).toContainText('D00000001');
+  await expect(card.locator('.ra-actions button')).toHaveText([/^Allow once/, /^Deny/]);
+  await expectFullyInViewport(page, card, 'Slack file approval');
+  const dir = process.env.OTTO_E2E_SHOTS;
+  if (dir) await page.screenshot({ path: `${dir}/upload-${tag}-light.png`, animations: 'disabled' });
+  await card.getByText('Details', { exact: true }).click();
+  await expect(card).toContainText('a'.repeat(64));
+  await expectFullyInViewport(page, card, 'Slack file approval details');
+  if (dir) {
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await expect(page.locator('html')).toHaveAttribute('data-scheme', 'dark');
+    await page.screenshot({ path: `${dir}/upload-${tag}-dark.png`, animations: 'disabled' });
+  }
+}

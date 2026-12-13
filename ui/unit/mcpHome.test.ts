@@ -117,6 +117,7 @@ test('the catalog distinguishes a workspace rule, a global rule and Slack identi
   assert.equal(toolState(post(global), true), 'Bot auto-approved');
   assert.equal(toolState(post(), false), 'Bot auto-approved');
   assert.equal(toolState({ ...post(global), person_only: true }, false), 'Asks first');
+  assert.equal(toolState(tool('otto.slack_upload_file', 'Channels', true, true, global), false), 'Asks first');
   assert.equal(toolState(tool('otto.slack_mark_unread', 'Channels', true, true, global), false), 'Asks first');
 });
 

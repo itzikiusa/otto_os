@@ -34,6 +34,7 @@ export function askSentence(a: Pick<McpApproval, 'kind' | 'server_id' | 'server_
   if (!a.server_id && a.server_name === 'otto' && a.tool) {
     switch (bare(a.tool)) {
       case 'slack_post_message': return 'Otto needs approval to post to Slack';
+      case 'slack_upload_file': return 'Upload file to Slack?';
       case 'slack_react': return 'Otto needs approval to react in Slack';
       case 'slack_mark_unread': return 'Otto needs approval to mark Slack messages unread';
       case 'create_pr': return 'Otto needs approval to open a pull request';

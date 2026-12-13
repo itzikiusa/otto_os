@@ -84,7 +84,7 @@ pub async fn caller_scope(pool: &DbPool, auth: &AuthContext) -> Result<AsMe> {
 
 /// A governed Slack write AS THE PERSON (the twin of `otto-mcp`'s
 /// `outward::slack_write_as_me`): a post or reaction with `as` user|me, and
-/// every read-cursor move.
+/// every file upload and read-cursor move.
 fn governed_as_me_write(bare: &str, args: &Value) -> bool {
     let as_me = matches!(
         args.get("as").and_then(Value::as_str).map(str::trim),
@@ -92,7 +92,7 @@ fn governed_as_me_write(bare: &str, args: &Value) -> bool {
     );
     match bare {
         "slack_post_message" | "slack_react" => as_me,
-        "slack_mark_unread" => true,
+        "slack_mark_unread" | "slack_upload_file" => true,
         _ => false,
     }
 }

@@ -686,6 +686,7 @@ code: `crates/otto-channels/src/slack_api.rs` + `slack_tools.rs` +
 | `slack_search` | `search.messages` with Slack's syntax (`from:@x in:#c after:2026-11-04`) — as you only | **opt-in** |
 | `slack_my_activity` | your digest since `since` (default 24h): mentions + DM / group-DM traffic — as you only | **opt-in** |
 | `slack_post_message` | post, or reply in a thread (`thread_ts`); returns `ts` + permalink | approval-gated |
+| `slack_upload_file` | upload one workspace file as you to a channel, DM or thread | opt-in, asks each time |
 | `slack_react` | add an emoji reaction | approval-gated |
 | `slack_mark_unread` | as you: leave a message (and later ones) unread | approval-gated |
 
@@ -705,12 +706,29 @@ and retry. Looking up the recipient does not open a DM.
 Check **MCP → Audit** for the rule applied to a call.
 A provider's own tool permission prompt is separate from Otto's approval.
 
+**Send a file as yourself.** Enable **MCP → Channels → slack_upload_file**.
+Your connected Slack user token needs `files:write`. Give the agent the
+workspace file and destination. For an existing DM, use the conversation ID
+beginning with `D`. A request can look like this.
+
+```json
+{"workspace_id":"ws1","channel":"D00000001","path":"reports/review.pdf","initial_comment":"Weekly review"}
+```
+
+Add `team` to pick a Slack workspace or `thread_ts` to reply to a thread.
+Otto accepts relative and absolute paths inside the selected Otto workspace.
+The file must be nonempty and at most 20 MiB. Protected locations, credential
+files and links outside the workspace are blocked. Check the account, destination,
+file and comment before choosing **Allow once**. The approval covers these exact
+bytes. A changed file needs a fresh approval. A successful call returns the
+Slack file ID and conversation ID.
+
 **`as=bot`** (default) uses the workspace's Slack integration bot token
 (`chan-bot-{workspace}-slack`, §3). Bot scopes the tools need beyond the bridge:
 `channels:history`, `groups:history`, `im:history`, `mpim:history` (read),
 `channels:read`, `groups:read`, `im:read`, `users:read` (lists),
 `chat:write`, `reactions:write`, `im:write` (DM by `@handle`). Slack gives bots
-no search, so search / activity / mark are as-you only.
+no search. Search, activity, file uploads and read markers use your personal account.
 
 **`as=user`** — *Act as me in Slack* (Settings → Channels, below the cards).
 Each Otto user pastes their own **User OAuth Token** (`xoxp-…`), once per

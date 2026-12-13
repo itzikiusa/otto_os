@@ -283,7 +283,7 @@
 
     {#if ide.hasTarget && ide.projectRoots.length > 1}
       <div class="ws-sec-label">Folders in current project ({ide.projectRoots.length})</div>
-      {#each ide.projectRoots as root (root.path)}
+      {#each ide.projectFolders as root (root.path)}
         <div class="ws-attached-row">
           <Icon name="folder" size={13} />
           <div class="ws-item-copy">

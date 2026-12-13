@@ -74,7 +74,8 @@ test('the card leads with a plain sentence; the arguments are details (I15)', ()
 });
 
 test('mandatory, human, stale and unknown approvals cannot create rules', () => {
-  const reversible = new Set(['slack_post_message', 'create_pr']);
+  const reversible = new Set(['slack_post_message', 'slack_upload_file', 'create_pr']);
+  assert.equal(canAlways(card('a', { tool: 'otto.slack_upload_file' }), reversible, true), false);
   const post = { tool: 'otto.slack_post_message' };
   for (const extra of [
     { ...post, risk_label: 'sensitive' },

@@ -622,3 +622,133 @@ async fn governed_targets_are_frozen_before_any_outward_action() {
         ["users.list", "conversations.list", "conversations.list"]
     );
 }
+
+#[tokio::test]
+async fn slack_upload_file_rechecks_bytes_then_shares_a_binary_in_a_dm_thread() {
+    use axum::{body::Bytes, http::HeaderMap, routing::post};
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let capture = received.clone();
+    let receiver = axum::Router::new().route(
+        "/upload",
+        post(move |headers: HeaderMap, bytes: Bytes| async move {
+            assert!(!headers.contains_key("authorization"));
+            capture.lock().unwrap().push(bytes.to_vec());
+            "OK"
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/upload", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
+    let (base, calls) = mock::serve(
+        vec![
+            ("auth.test", auth_test("T1", "Acme")),
+            (
+                "files.getUploadURLExternal",
+                json!({"ok":true, "upload_url":url,"file_id":"F1"}),
+            ),
+            (
+                "files.completeUploadExternal",
+                json!({"ok":true,"files":[{"id":"F1"}]}),
+            ),
+        ],
+        "files:write",
+    )
+    .await;
+    let root = std::env::temp_dir().join(format!("upload-test-{}", otto_core::new_id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("chart.png");
+    let bytes = [0, 255, 8, 12];
+    std::fs::write(&path, bytes).unwrap();
+    let pool = otto_state::db::test_pool().await;
+    let u = otto_state::UsersRepo::new(pool.clone())
+        .create("alice", "x", "Alice", false)
+        .await
+        .unwrap();
+    let workspaces = WorkspacesRepo::new(pool.clone());
+    let ws = workspaces
+        .create("test", root.to_str().unwrap(), &u.id)
+        .await
+        .unwrap()
+        .id;
+    let ctx = Arc::new(Ctx {
+        integrations: IntegrationsRepo::new(pool),
+        workspaces,
+        secrets: Arc::new(MemSecrets::default()),
+        roles: Arc::new(AllowAll),
+        base,
+        as_me: AsMe::All,
+    });
+    let key = format!("slack-user-{}", u.id);
+    ctx.secrets.put(&key,&json!([{"team_id":"T1","team":"Acme","user_id":"U1","user":"dana","url":"https://acme.slack.com/","added_at":""}]).to_string()).unwrap();
+    ctx.secrets
+        .put(&format!("{key}-T1"), "xoxp-fixture")
+        .unwrap();
+    let auth = AuthContext::automation(&u, "test");
+    let args = json!({"workspace_id":ws, "team":"T1", "channel":"D00000001","path":"chart.png","thread_ts":"1730800000.000200","initial_comment":"Here is the chart"});
+    let bound = super::bind_write(ctx.as_ref(), &auth, "slack_upload_file", &args, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        bound.arguments["sha256"],
+        otto_core::text::bytes_sha256(&bytes)
+    );
+    let app = crate::http::router(ctx)
+        .layer(axum::Extension(auth))
+        .layer(axum::Extension(AuthUser(u)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/workspaces/{ws}/integrations/slack/files",
+        listener.local_addr().unwrap()
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    std::fs::write(&path, [1, 2, 3, 4]).unwrap();
+    let (st, v) = send(
+        reqwest::Method::POST,
+        endpoint.clone(),
+        Some(bound.arguments.clone()),
+    )
+    .await;
+    assert_eq!(st, 409, "{v}");
+    assert!(mock::methods(&calls).is_empty());
+    std::fs::write(&path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        let renamed = root.join("another-name.png");
+        std::fs::rename(&path, &renamed).unwrap();
+        std::os::unix::fs::symlink(&renamed, &path).unwrap();
+        let (st, v) = send(
+            reqwest::Method::POST,
+            endpoint.clone(),
+            Some(bound.arguments.clone()),
+        )
+        .await;
+        assert_eq!(st, 409, "{v}");
+        assert!(mock::methods(&calls).is_empty());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&renamed, &path).unwrap();
+    }
+    let (st, v) = send(reqwest::Method::POST, endpoint, Some(bound.arguments)).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["file_id"], "F1");
+    assert_eq!(v["channel"], "D00000001");
+    assert_eq!(v["team_id"], "T1");
+    assert_eq!(*received.lock().unwrap(), vec![bytes.to_vec()]);
+    assert_eq!(
+        mock::methods(&calls),
+        [
+            "auth.test",
+            "files.getUploadURLExternal",
+            "files.completeUploadExternal"
+        ]
+    );
+    assert!(calls.lock().unwrap().iter().all(|c| c.2 == "xoxp-fixture"));
+    let get = mock::params(&calls, "files.getUploadURLExternal");
+    assert_eq!(get["filename"], "chart.png");
+    assert_eq!(get["length"], "4");
+    let done = mock::params(&calls, "files.completeUploadExternal");
+    assert_eq!(done["channel_id"], "D00000001");
+    assert_eq!(done["initial_comment"], "Here is the chart");
+    assert_eq!(done["thread_ts"], "1730800000.000200");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}

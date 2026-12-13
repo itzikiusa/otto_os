@@ -204,6 +204,28 @@ export interface SlackPostRequest extends SlackWriteTarget {
   thread_ts?: string;
 }
 
+// Personal account only. MCP binds the sender and content before approval.
+export interface SlackUploadRequest {
+  channel: string;
+  path: string;
+  team?: string;
+  thread_ts?: string;
+  initial_comment?: string;
+  slack_member_id?: string;
+  sha256?: string;
+}
+
+export interface SlackUploaded {
+  as: 'user';
+  team_id: string;
+  team: string;
+  user_id: string;
+  channel: string;
+  file_id: string;
+  filename: string;
+  size_bytes: number;
+}
+
 export interface SlackReactionRequest extends SlackWriteTarget {
   ts: string;
   name: string;

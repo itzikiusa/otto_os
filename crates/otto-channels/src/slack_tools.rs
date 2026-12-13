@@ -7,14 +7,14 @@
 //! token for the chosen Slack `team`, see [`crate::slack_user_tokens`]).
 //! As-user calls also pass the host's [`AsMe`] gate: a person (or a session
 //! they run directly) may use every team they connected; a personal agent
-//! only the teams its owner allowed. Search, the activity digest and the
-//! read cursor exist only as-user (Slack gives bots none of them).
+//! only the teams its owner allowed. Search, activity, file uploads and
+//! read markers use the personal account.
 //!
 //! **Settings routes** — `/integrations/slack/me[/{team_id}[/test]]` — the
 //! caller's own connected teams: list, add (paste a token), replace, test,
 //! remove. A token is never returned.
 //!
-//! Outward-facing writes (post, react, mark) are reached by agents only
+//! Outward-facing writes (post, upload, react, mark) are reached by agents only
 //! through approval-gated tools; the routes themselves are tagged Outward, and
 //! refuse an agent credential's own as-me write outright (the tool's approved
 //! call replays as the person).
@@ -38,9 +38,13 @@ use crate::http::ChannelsCtx;
 use crate::slack_api::{self, HistoryReq, Hit, SlackApi};
 use crate::slack_user_tokens::{self as store, AsMe, SlackMe, SlackMeView};
 
+#[path = "slack_upload.rs"]
+mod upload;
+
 /// The write routes the Slack tools reach (the route-class `Outward` tag).
 pub const OUTWARD_ROUTES: &[&str] = &[
     "/workspaces/{id}/integrations/slack/messages",
+    "/workspaces/{id}/integrations/slack/files",
     "/workspaces/{id}/integrations/slack/reactions",
     "/workspaces/{id}/integrations/slack/mark",
 ];
@@ -108,6 +112,10 @@ pub(crate) fn routes(r: Router<Arc<dyn ChannelsCtx>>) -> Router<Arc<dyn Channels
             "/workspaces/{id}/integrations/slack/messages",
             get(read_messages).post(post_message),
         )
+        .route(
+            "/workspaces/{id}/integrations/slack/files",
+            post(upload::send),
+        )
         .route("/workspaces/{id}/integrations/slack/users", get(find_users))
         .route("/workspaces/{id}/integrations/slack/search", get(search))
         .route(
@@ -142,7 +150,7 @@ fn as_user(v: Option<&str>) -> Result<bool, Error> {
 fn refuse_agent_as_me_write(auth: &AuthContext, as_user: bool, tool: &str) -> Result<(), Error> {
     if as_user && !crate::slack_as_me::is_human(auth) {
         return Err(Error::Forbidden(format!(
-            "acting as you in Slack (post, react, mark read) needs a person — an agent's own \
+            "acting as you in Slack (post, upload, react, mark read) needs a person — an agent's own \
              token cannot; use otto.{tool}, which asks for approval"
         )));
     }
@@ -216,7 +224,8 @@ pub async fn bind_write(
             return Err(Error::Invalid(format!("`{key}` must be a string")));
         }
     }
-    let personal = tool == "slack_mark_unread" || as_user(args["as"].as_str())?;
+    let personal =
+        matches!(tool, "slack_mark_unread" | "slack_upload_file") || as_user(args["as"].as_str())?;
     let channel = args["channel"].as_str().unwrap_or("").trim();
     if channel.is_empty() {
         return Err(Error::Invalid("Choose a Slack destination.".into()));
@@ -302,6 +311,9 @@ pub async fn bind_write(
             ));
         }
         (Target::Name(_), Some(_)) => {}
+    }
+    if tool == "slack_upload_file" {
+        upload::bind(s, &ws, &mut bound.arguments).await?;
     }
     Ok(bound)
 }

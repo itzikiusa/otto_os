@@ -22,7 +22,7 @@ import {
   performAgentEdit, performCloseTab, performOpenFile, performSaveFile, saveWorkspaceOpenTabs, type IdeOpenFileOpts,
 } from './store/ideBufferPerf';
 import {
-  computeIdeProjectRoots, fetchIdeWorkspaceTree, loadIdeWorkspaceTree, persistIdeTreeExpansion, relistIdeTreeDir, toggledExpansion, withoutAutoExpandingNewRoots, IdeCollabState, IdeDebugState, IdeTargetEnvState,
+  computeIdeProjectRoots, sortedProjectFolders, fetchIdeWorkspaceTree, loadIdeWorkspaceTree, persistIdeTreeExpansion, relistIdeTreeDir, toggledExpansion, withoutAutoExpandingNewRoots, IdeCollabState, IdeDebugState, IdeTargetEnvState,
   normalizePathDiagnostics, onIdeTargetReset, performCloseTabBatch, performCloseTabsToRight, resetTargetLifecycleState, syncAdditionalRootsFromEnvState,
   type IdeDebugLaunchMemo, type IdeRunLaunchMemo, type IncomingIdeDiagnostic,
 } from './store/ideStateSlices.svelte';
@@ -196,6 +196,7 @@ class IdeStore {
     this.activeProjectId ? (this.namedProjects.find((p) => p.id === this.activeProjectId) ?? null) : null,
   );
   readonly projectRoots = $derived.by((): IdeProjectRoot[] => computeIdeProjectRoots(this.target.root, this.additionalRoots));
+  readonly projectFolders = $derived(sortedProjectFolders(this.projectRoots));
   readonly activeTab = $derived(this.tabs.find((t) => t.path === this._activePath) ?? null);
   readonly splitTab = $derived(this.splitPath ? (this.tabs.find((t) => t.path === this.splitPath) ?? null) : null);
   readonly focusedPath = $derived(this.focusedPane === 'split' && this.splitPath ? this.splitPath : this._activePath);
@@ -380,7 +381,6 @@ class IdeStore {
 
   get bottomTab(): IdeBottomTab { return this.activeBottomTab; }
   set bottomTab(tab: IdeBottomTab) { this.openBottomTab(tab); }
-  get projectFolders(): IdeProjectRoot[] { return this.projectRoots; }
   get workspaceRoot(): string { return this.target.root; }
   refreshTree(dirPath?: string): Promise<void> { return this.loadTree(dirPath); }
   openSettings(section?: string): void { if (section) this.settingsSection = section; this.settingsOpen = true; }

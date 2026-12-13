@@ -75,6 +75,8 @@ test('late Slack writes cannot replace the current workspace or a failed read', 
   await dialog.getByRole('button', { name: 'Copy mark unread scopes' }).press('Enter');
   await expect.poll(() => copied).toEqual(['channels:write groups:write im:write mpim:write']);
   await page.setViewportSize({ width: 320, height: 568 });
+  await dialog.getByText('Upload files (optional)', { exact: true }).click();
+  await expect(dialog.getByText('files:write', { exact: true })).toBeVisible();
   await dialog.getByText('Send messages and reactions', { exact: true }).click();
   const scopeButton = dialog.getByRole('button', { name: 'Copy send messages and reactions scopes' });
   await scopeButton.scrollIntoViewIfNeeded();

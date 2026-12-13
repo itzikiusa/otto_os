@@ -346,7 +346,7 @@
   // `ide.expandedDirs` (or matched by an active filter) open their children.
   const visibleNodes = $derived.by((): FlatTreeNode[] =>
     buildVisibleTreeNodes({
-      projectRoots: ide.projectRoots,
+      projectRoots: ide.projectFolders,
       treeRootEntries: ide.treeRootEntries,
       childrenByDir: ide.childrenByDir,
       expandedDirs: ide.expandedDirs,

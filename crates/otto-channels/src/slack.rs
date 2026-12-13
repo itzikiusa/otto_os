@@ -525,9 +525,8 @@ impl SlackAdapter {
         }
     }
 
-    /// An adapter against a local Web API fixture.
-    #[cfg(test)]
-    fn with_base(bot_token: &str, base: &str) -> Self {
+    /// Use the same token and API root as the authenticated Slack API client.
+    pub(crate) fn with_base(bot_token: &str, base: &str) -> Self {
         Self {
             api_base: base.into(),
             ..Self::new(bot_token)
@@ -660,12 +659,9 @@ impl Adapter for SlackAdapter {
         filename: &str,
         content: &[u8],
     ) -> anyhow::Result<()> {
-        let (upload_url, file_id) = self
-            .get_upload_url_external(filename, content.len())
-            .await?;
-        self.put_bytes_to_upload_url(&upload_url, content).await?;
-        self.complete_upload_external(&file_id, filename, chat, thread, None)
+        self.upload_external(chat, thread, filename, content, None)
             .await
+            .map(|_| ())
     }
 
     /// [`Adapter::upload`] with the caption as the file's `initial_comment`.
@@ -677,13 +673,10 @@ impl Adapter for SlackAdapter {
         content: &[u8],
         caption: &str,
     ) -> anyhow::Result<()> {
-        let (upload_url, file_id) = self
-            .get_upload_url_external(filename, content.len())
-            .await?;
-        self.put_bytes_to_upload_url(&upload_url, content).await?;
         let caption = crate::gfm::to_slack_mrkdwn(caption);
-        self.complete_upload_external(&file_id, filename, chat, thread, Some(&caption))
+        self.upload_external(chat, thread, filename, content, Some(&caption))
             .await
+            .map(|_| ())
     }
 }
 
@@ -701,6 +694,24 @@ impl SlackAdapter {
             .await?;
         api_json(resp, "chat.update").await?;
         Ok(())
+    }
+
+    /// Shared by the mirror and governed uploads. Only report success after Slack shares the file.
+    pub(crate) async fn upload_external(
+        &self,
+        chat: &str,
+        thread: Option<&str>,
+        filename: &str,
+        content: &[u8],
+        comment: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let (url, id) = self
+            .get_upload_url_external(filename, content.len())
+            .await?;
+        self.put_bytes_to_upload_url(&url, content).await?;
+        self.complete_upload_external(&id, filename, chat, thread, comment)
+            .await?;
+        Ok(id)
     }
 
     /// Step 1 of the external-upload flow: `files.getUploadURLExternal`.

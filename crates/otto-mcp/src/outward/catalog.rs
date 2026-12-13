@@ -258,6 +258,7 @@ pub const DANGEROUS: &[&str] = &[
     // Slack writes: a post / reaction other people see (as the bot or AS
     // THE PERSON), and the person's own read cursor in Slack.
     "slack_post_message",
+    "slack_upload_file",
     "slack_react",
     "slack_mark_unread",
     "broadcast_message",
@@ -464,7 +465,7 @@ pub fn call_is_person_only(bare: &str, args: &Value) -> bool {
 }
 
 /// A governed Slack write that acts AS THE PERSON: a post or a reaction with
-/// `as` = `user` | `me`, and every read-cursor move (it is always theirs).
+/// `as` = `user` | `me`, every file upload and every read-cursor move.
 /// Posting as the bot is not.
 pub fn slack_write_as_me(bare: &str, args: &Value) -> bool {
     let as_me = matches!(
@@ -473,7 +474,7 @@ pub fn slack_write_as_me(bare: &str, args: &Value) -> bool {
     );
     match bare {
         "slack_post_message" | "slack_react" => as_me,
-        "slack_mark_unread" => true,
+        "slack_mark_unread" | "slack_upload_file" => true,
         _ => false,
     }
 }
@@ -578,6 +579,8 @@ pub fn person_only_reason(bare: &str) -> &'static str {
         "deciding an improvement edit is a person's decision — approve to apply it as yourself"
     } else if bare == "set_personal_agent_slack_as_me" {
         "lending your Slack identity to an agent is your decision — approve to apply it as yourself"
+    } else if bare == "slack_upload_file" {
+        "Slack file uploads need your approval"
     } else if bare == "slack_mark_unread" {
         "agents always need your approval to mark messages read or unread as you in Slack"
     } else if bare.starts_with("slack_") {
@@ -1624,45 +1627,50 @@ fn splice_before<const N: usize>(specs: &mut Vec<Value>, name: &str, slice: [Val
 /// The Slack slice of [`otto_tool_specs`]: as the workspace bot (`as=bot`,
 /// default) or as the calling person (`as=user`, their own token for one of
 /// their connected Slack `team`s — a personal agent only where its owner
-/// allowed it). Search / activity / mark are as-the-person only.
-fn slack_tool_specs() -> [Value; 9] {
+/// allowed it). Search, activity, uploads and read markers use the personal account.
+fn slack_tool_specs() -> [Value; 10] {
     let ws = json!({"type":"string"});
     // Kept SHORT: these repeat in every Slack schema of tools/list.
     let who = json!({"type":"string","enum":["bot","user"],"description":"user = as you"});
-    let team = json!({"type":"string","description":"as=user: your Slack team"});
+    let team = json!({"type":"string","description":"Slack team"});
     let ch = json!({"type":"string","description":"id, #name or @user"});
     [
         json!({"name":"otto.slack_my_workspaces","mutating":false,"category":"Channels",
-            "description":"The Slack workspaces (teams) you can act in as yourself, your `default_team` here (used when as=user omits `team`), and whether this Otto workspace has a Slack bot. Read-only.",
+            "description":"Your Slack teams, default_team for personal calls, and workspace bot availability.",
             "inputSchema":{"type":"object","required":["workspace_id"],"properties":{"workspace_id":ws}}}),
         json!({"name":"otto.slack_list_conversations","mutating":false,"category":"Channels",
-            "description":"List Slack channels, DMs (kind im, named by person) and group DMs. as=user lists yours. `q` filters by name. Read-only.",
+            "description":"List channels and DMs (im, mpim). Use as=user for yours and q for name.",
             "inputSchema":{"type":"object","required":["workspace_id"],"properties":{"workspace_id":ws,"as":who,"team":team,
                 "q":{"type":"string"},"types":{"type":"string","description":"e.g. im,mpim"},"limit":{"type":"integer"}}}}),
         json!({"name":"otto.slack_find_user","mutating":false,"category":"Channels",
-            "description":"Find Slack members (incl. bots) by name, @handle or id. Read-only.",
+            "description":"Find Slack people or bots by name, @handle or ID.",
             "inputSchema":{"type":"object","required":["workspace_id","q"],"properties":{"workspace_id":ws,"q":{"type":"string"},"as":who,"team":team}}}),
         json!({"name":"otto.slack_read_messages","mutating":false,"category":"Channels",
-            "description":"Read a Slack channel/DM history, or one thread (`thread_ts`), oldest→newest. oldest/latest: ts, 2h/1d, RFC 3339 or date. Pass `next_cursor` back as `cursor` for older. Read-only.",
+            "description":"Read Slack history or a thread (thread_ts), oldest first. Times accept ts, 2h, 1d, RFC3339 or date. Page with next_cursor.",
             "inputSchema":{"type":"object","required":["workspace_id","channel"],"properties":{"workspace_id":ws,"channel":ch,"as":who,"team":team,
                 "thread_ts":{"type":"string"},"oldest":{"type":"string"},"latest":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}}}}),
         json!({"name":"otto.slack_search","mutating":false,"category":"Channels",
-            "description":"Search Slack messages as you (Slack search syntax: from:@x in:#c after:YYYY-MM-DD). Read-only.",
+            "description":"Search as you with Slack syntax (from:@x in:#c after:YYYY-MM-DD).",
             "inputSchema":{"type":"object","required":["workspace_id","query"],"properties":{"workspace_id":ws,"query":{"type":"string"},"team":team,
                 "count":{"type":"integer"},"page":{"type":"integer"},"sort":{"type":"string","enum":["timestamp","score"]}}}}),
         json!({"name":"otto.slack_my_activity","mutating":false,"category":"Channels",
-            "description":"Your Slack digest since `since` (default 24h): messages mentioning you + your DM/group-DM traffic (from_me marks yours). Read-only.",
+            "description":"Your Slack mentions and DMs since the chosen time (default 24h ago). from_me marks yours.",
             "inputSchema":{"type":"object","required":["workspace_id"],"properties":{"workspace_id":ws,"team":team,"since":{"type":"string"},"limit":{"type":"integer"}}}}),
         json!({"name":"otto.slack_post_message","mutating":true,"category":"Channels",
-            "description":"Post a Slack message (`thread_ts` = reply in thread) as the bot or as=user as you. Returns ts + permalink. DANGEROUS: outward — approval-gated.",
+            "description":"Post or reply (thread_ts) as bot or user. Returns ts and permalink. Approval-gated.",
             "inputSchema":{"type":"object","required":["workspace_id","channel","text"],"properties":{"workspace_id":ws,"channel":ch,"text":{"type":"string"},
                 "thread_ts":{"type":"string"},"as":who,"team":team}}}),
+        json!({"name":"otto.slack_upload_file","mutating":true,"category":"Channels",
+            "description":"Upload a workspace file (≤20 MiB) as you to a channel, DM or thread. Needs files:write and approval.",
+            "inputSchema":{"type":"object","required":["workspace_id","channel","path"],"properties":{"workspace_id":ws,"channel":ch,
+                "path":{"type":"string","description":"Relative or absolute workspace path"},
+                "team":team,"thread_ts":{"type":"string"},"initial_comment":{"type":"string"}}}}),
         json!({"name":"otto.slack_react","mutating":true,"category":"Channels",
-            "description":"Add an emoji reaction (`name`, e.g. eyes) to a Slack message. DANGEROUS: approval-gated.",
+            "description":"React by emoji name (e.g. eyes). Approval-gated.",
             "inputSchema":{"type":"object","required":["workspace_id","channel","ts","name"],"properties":{"workspace_id":ws,"channel":ch,"ts":{"type":"string"},
                 "name":{"type":"string"},"as":who,"team":team}}}),
         json!({"name":"otto.slack_mark_unread","mutating":true,"category":"Channels",
-            "description":"As you: mark a Slack message (and later ones) unread — your read cursor goes just before `ts`; unread=false marks read up to it. Approval-gated.",
+            "description":"As you, mark unread from ts or read through ts (unread=false). Approval-gated.",
             "inputSchema":{"type":"object","required":["workspace_id","channel","ts"],"properties":{"workspace_id":ws,"channel":ch,"ts":{"type":"string"},
                 "unread":{"type":"boolean"},"team":team}}}),
     ]
@@ -1688,6 +1696,19 @@ fn slack_detail(short: &str, args: &Value) -> Option<String> {
                 t => format!(" (thread {t})"),
             };
             format!("Post to Slack {who} in '{}'{thread}: {text}", s("channel"))
+        }
+        "slack_upload_file" => {
+            let thread = match s("thread_ts") {
+                "" => String::new(),
+                t => format!(" (thread {t})"),
+            };
+            format!(
+                "Upload '{}' ({} bytes) as you to {}{thread}. {}",
+                s("path"),
+                args["size_bytes"],
+                s("channel"),
+                s("initial_comment")
+            )
         }
         "slack_react" => format!(
             "React :{}: {who} to Slack message {} in '{}'",

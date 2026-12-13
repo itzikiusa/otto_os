@@ -47,7 +47,7 @@
   const repoSuites = $derived.by(() => {
     const roots =
       ide.projectRoots.length > 0
-        ? ide.projectRoots
+        ? ide.projectFolders
         : ide.target.root
           ? [{ path: ide.target.root, name: ideBasename(ide.target.root), is_primary: true }]
           : [];

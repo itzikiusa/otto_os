@@ -92,6 +92,7 @@ pub fn call_timeout(tool: &str, args: &Value) -> Duration {
         "thread_read" => 35,
         // Several searches (activity) / a member walk + history or search.
         "slack_my_activity" => 60,
+        "slack_upload_file" => 180,
         "slack_read_messages" | "slack_search" | "slack_list_conversations" => 45,
         // Merge PUT (+ GitLab rebase PUT) around a ≤ 60 s provider poll.
         "merge_pr" => 90,
@@ -737,6 +738,22 @@ fn slack_route(tool: &str, args: &Value) -> Option<Result<SelfCall, Error>> {
                         "text",
                         "thread_ts",
                         "slack_member_id",
+                    ]),
+                )
+            }
+            "upload_file" => {
+                arg_str(args, "channel")?;
+                arg_str(args, "path")?;
+                SelfCall::post(
+                    format!("{base}/files"),
+                    body(&[
+                        "team",
+                        "channel",
+                        "path",
+                        "thread_ts",
+                        "initial_comment",
+                        "slack_member_id",
+                        "sha256",
                     ]),
                 )
             }

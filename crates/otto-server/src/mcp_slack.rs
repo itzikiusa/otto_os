@@ -44,7 +44,7 @@ pub(crate) async fn bind_call(
 ) -> Result<Option<BoundWrite>, Error> {
     if !matches!(
         tool,
-        "slack_post_message" | "slack_react" | "slack_mark_unread"
+        "slack_post_message" | "slack_react" | "slack_mark_unread" | "slack_upload_file"
     ) {
         return Ok(None);
     }
@@ -73,6 +73,7 @@ async fn bind(
         aa::SLACK_BOT_CHANNEL
     };
     let resolve_channel = preview
+        || tool == "slack_upload_file"
         || (tool != "slack_mark_unread"
             && repo(ctx).cached_list().await.is_ok_and(|rules| {
                 rules.iter().any(|r| {

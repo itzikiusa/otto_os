@@ -22,6 +22,7 @@ pub fn label_for(tool: &str) -> Option<(&'static str, &'static str)> {
         "comment_issue" => ("Jira comment", "posted"),
         "create_confluence_page" | "update_confluence_page" => ("Confluence page", "saved"),
         "comment_confluence_page" => ("Confluence comment", "posted"),
+        "slack_upload_file" => ("Slack file", "uploaded"),
         "slack_post_message" | "send_message" => ("Slack message", "sent"),
         _ => return None,
     })

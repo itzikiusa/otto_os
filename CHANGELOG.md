@@ -5,6 +5,12 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.21
+
+- **Find repositories faster in the IDE.** The primary project stays first. Attached folders sort by name in Files, the workspace picker, project settings, Run and Git. Numbers sort naturally, so `repo2` comes before `repo10`. Saved project paths and attachment order stay intact.
+- **Share a file in Slack from an agent.** Enable `slack_upload_file` under **MCP → Channels** and connect a personal Slack token with `files:write`. An agent can request a file upload to a channel, DM or thread, with an optional comment. Choose a file inside the workspace up to 20 MiB.
+- **Review each upload before it leaves Otto.** Check the file, Slack account and destination, then choose **Allow once**. Changing the file or recipient requires fresh approval. Rules for text messages do not authorize uploads.
+
 ### What's new in 0.7.20
 
 - **Start workflows from Slack user-token posts.** Otto can recognize an explicitly allowed member even when Slack adds bot metadata to the message. Update the receiving Otto instance and give its Slack bot `users:read` so it can verify the sender.
