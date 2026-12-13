@@ -7,6 +7,7 @@
 import { tick, untrack } from 'svelte';
 import type { CommitInfo } from '../../../lib/api/types';
 import { listRange, type ListRange } from '../../../lib/listWindow.svelte';
+import { gitDensity } from '../gitDensity.svelte';
 import { viewport } from '../../../lib/stores/viewport.svelte';
 import { LANE_W, MAX_GUTTER_W, layoutLanes, type LaneMemo, type LaneRow } from '../graph-lanes';
 
@@ -45,15 +46,14 @@ export function createGraphViewport(h: GraphViewportHost) {
   // FIXED pitch, which is what makes the arithmetic (and the jump-to-ref
   // scroll target) exact. The pitch is applied INLINE on every row (and the SVG
   // gutter is drawn at the same height), so there is one source of truth:
-  //  - desktop 32px: two text lines (subject + sha/author/date) need ~29px; the
-  //    old 28px pitch jammed them together.
-  //  - phone / tablet 46px touch rows: these used to be CSS-only while the
-  //    windowing math and the gutter stayed at 28 — lanes broke into dashes
-  //    between rows and the spacers / jump-to-ref target drifted by 18px per row.
-  // Wrapping subjects in narrow panels still needs a single pitch for all
-  // rows, lane paths, keyboard jumps and the virtual spacers.
+  // Compact rows retain two lines in narrow panes. Wide graphs put the
+  // subject and metadata on one line. Touch keeps a finger-sized target.
   let tight = $state(false);
-  const rowH = $derived(tight ? (viewport.isDesktop ? 56 : 64) : viewport.isDesktop ? 32 : 46);
+  let wide = $state(false);
+  const singleLine = $derived(gitDensity.compact && viewport.isDesktop && wide);
+  const rowH = $derived(!viewport.isDesktop ? (tight ? 64 : 46)
+    : tight ? (gitDensity.compact ? 48 : 56)
+    : singleLine ? 28 : 32);
   let viewTop = $state(0);
   let viewH = $state(0);
 
@@ -61,17 +61,31 @@ export function createGraphViewport(h: GraphViewportHost) {
   function sync(): void {
     const el = panelEl;
     if (!el) return;
-    if (el.clientWidth > 0 && tight !== (el.clientWidth <= 480)) {
-      const index = el.scrollTop / rowH;
-      tight = !tight;
-      // Preserve the first visible commit if a pane resize changes density.
-      if (index > 0) requestAnimationFrame(() => {
-        if (el === panelEl) el.scrollTop = index * rowH;
-      });
+    if (el.clientWidth > 0) {
+      tight = el.clientWidth <= 480;
+      wide = el.clientWidth >= 720;
     }
     viewTop = el.scrollTop;
     viewH = el.clientHeight;
   }
+
+  // Measure before the DOM switches pitch and apply the anchor after its
+  // spacers update. This covers both pane resizes and the user's toggle.
+  let previous: { panel: HTMLElement | null; height: number } | undefined;
+  $effect.pre(() => {
+    const panel = panelEl;
+    const height = rowH;
+    const old = previous;
+    previous = { panel, height };
+    if (!panel || panel !== old?.panel || height === old.height || !panel.scrollTop) return;
+    const index = panel.scrollTop / old.height;
+    void tick().then(() => {
+      if (panel === panelEl && height === rowH) {
+        panel.scrollTop = index * height;
+        viewTop = panel.scrollTop;
+      }
+    });
+  });
 
   let scrollRestored = false;
   // Keep `viewH` correct across panel resizes (detail pane opening, window
@@ -272,6 +286,7 @@ export function createGraphViewport(h: GraphViewportHost) {
     get topSpacerEl() { return topSpacerEl; },
     set topSpacerEl(v: HTMLDivElement | null) { topSpacerEl = v; },
     get tight() { return tight; },
+    get singleLine() { return singleLine; },
     get rowH() { return rowH; },
     get laneRows() { return laneRows; },
     rowIndex: (sha: string | null) => sha ? (rowIndexBySha.get(sha) ?? -1) : -1,

@@ -29,9 +29,11 @@ function viewport(n: number) {
     svelte,
     '../../../lib/listWindow.svelte': listWindow,
     '../graph-lanes': lanes,
+    '../gitDensity.svelte': { gitDensity: { compact: true } },
     // Desktop rows (32 px); a phone's are 46.
     '../../../lib/stores/viewport.svelte': { viewport: { isDesktop: true } },
   }, {
+    $effect: Object.assign(() => {}, { pre: () => {} }),
     window: {},
     requestAnimationFrame: (fn: () => void) => { frames.push(fn); return frames.length; },
     cancelAnimationFrame() {},

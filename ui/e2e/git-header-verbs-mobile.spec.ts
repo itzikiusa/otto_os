@@ -1,8 +1,8 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
-import { EXPECT, VERBS, seedVerbRepos, type VerbState } from './git-header-verbs-fixture';
+import { EXPECT, seedVerbRepos, type VerbState } from './git-header-verbs-fixture';
 import { expectFingerSized, expectNoHorizontalOverflow } from './helpers';
 
-// Phone: the five everyday verbs are a second row of finger-sized buttons
+// Phone: the four everyday verbs are a second row of finger-sized buttons
 // under the header (icon + short label, counts shown) on History — also
 // through the legacy Changes link; the view switch stays where it is.
 
@@ -39,6 +39,11 @@ for (const s of ['synced', 'dirty', 'ahead', 'behind'] as VerbState[]) {
         const box = await b.boundingBox();
         expect(box!.x + box!.width, `${v} inside the screen`).toBeLessThanOrEqual(page.viewportSize()!.width + 1);
       }
+      const row = page.getByTestId('git-verbs-row');
+      const icons = await row.locator('.verb-icon').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().top));
+      expect(icons.length).toBeGreaterThanOrEqual(DEFAULT_VERBS.length);
+      expect(Math.max(...icons) - Math.min(...icons)).toBeLessThanOrEqual(1);
+      expect(await row.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
       // The view switch stays above the row.
       await expect(page.locator('.rv-tabs')).toBeVisible();
       await expectNoHorizontalOverflow(page);
@@ -50,6 +55,8 @@ for (const s of ['synced', 'dirty', 'ahead', 'behind'] as VerbState[]) {
         await page.emulateMedia({ colorScheme: 'light' });
       }
     }
+    // The legacy Changes link opens a sheet over History.
+    await page.getByRole('button', { name: 'Close Changes', exact: true }).tap();
     // Not on Pull requests (no git verbs belong there).
     await page.locator('.rv-tabs').getByRole('tab', { name: /^Pull requests/ }).click();
     await expect(page.getByTestId('git-verbs-row')).toHaveCount(0);

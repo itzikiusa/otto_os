@@ -79,6 +79,8 @@
     /** Rows the "⋯" menu always carries (after any collapsed actions), so a
      *  page's own overflow menu shares the one ⋯ instead of a second one. */
     more?: () => MenuItem[];
+    /** Document navigation above the toolbar, separate from views of the active document. */
+    navigation?: Snippet;
     /** Segmented control / tab row. */
     tabs?: Snippet;
     tabsPlacement?: 'inline' | 'start' | 'below';
@@ -99,6 +101,7 @@
     titleContent,
     actions,
     more,
+    navigation,
     tabs,
     tabsPlacement = 'inline',
     tabsMin = 0.5,
@@ -476,6 +479,9 @@
   use:windowDrag
   data-testid="page-header"
 >
+  {#if navigation && !listPage}
+    <div class="ph-navigation section-divider">{@render navigation()}</div>
+  {/if}
   <div class="ph-row section-divider">
     {#if (leading && !listPage) || phoneRow || showPane || back}
       <div class="ph-leading">
@@ -561,7 +567,15 @@
     padding-inline: 16px 12px;
     min-width: 0;
   }
-  .tauri-pad .ph-row {
+  .ph-navigation {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    padding: 4px 12px;
+    min-block-size: var(--chrome-row-h);
+  }
+  .tauri-pad .ph-navigation,
+  .tauri-pad .ph-row:first-child {
     padding-inline-start: 84px;
   }
   .ph-leading {

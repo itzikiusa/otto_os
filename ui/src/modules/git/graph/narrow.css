@@ -30,3 +30,14 @@
   > .ld-content, > [role="separator"] { display: none; }
   .detail-pane { flex: 1; }
 }
+
+.graphview .graph-panel.single-line {
+  .graph-row:not(.wip-row) .commit-info {
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+  }
+  .ci-top { flex: 1; min-width: 0; }
+  .ci-meta { max-width: 42%; }
+  .ci-date { flex: none; }
+}

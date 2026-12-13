@@ -1,4 +1,5 @@
 // Pure PR-list grouping & candidate filtering helpers for FocusView.svelte.
+import { plural } from '../../lib/plural.ts';
 import type { PrSummary, Repo } from '../../lib/api/types';
 
 export interface FocusPrRow {
@@ -44,3 +45,12 @@ export function savePrs(candidates: Repo[], rows: FocusPrRow[], errors: number, 
 }
 /** A PR was opened or merged: the next Focus visit reads again. */
 export const invalidateFocusPrs = (): void => void (prCache.at = 0);
+
+// A failed lookup cannot establish that a linked repository has no open PRs.
+export function emptyPrList(linked: number, errors: number, mine: boolean): string {
+  if (!linked) return 'No repository is linked to a git account — add one in Settings → Git Accounts.';
+  if (errors >= linked) return `Couldn’t list pull requests for ${plural(linked, 'linked repository', 'linked repositories')}.`;
+  const checked = plural(linked - errors, 'linked repository', 'linked repositories');
+  const missing = errors ? ` Couldn’t check ${plural(errors, 'other repository', 'other repositories')}.` : '';
+  return `No open pull requests${mine ? ' opened by you' : ''} across ${checked}.${missing}`;
+}

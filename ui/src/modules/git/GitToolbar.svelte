@@ -28,6 +28,7 @@
   import { refNameProblem } from '../../lib/gitRefName';
   import { gitRepoCommands } from './gitCommands';
   import { claimVerb, gitBusy } from '../../lib/stores/gitBusy.svelte';
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { keyContext } from '../../lib/keys';
   // Code-split: loaded on the first open, not with the toolbar.
   const StashBrowser = lazyComponent(() => import('./StashBrowser.svelte'));
@@ -62,8 +63,10 @@
   const localBusy = $derived(!!held.local);
   const running = (v: string): boolean => held.remote === v || held.local === v;
   const header = $derived(variant === 'header');
+  const splitActions = $derived(header && (!compact || viewport.isDesktop));
   const menuOnly = $derived(variant === 'menu');
-  const showVerb = (action: string): boolean => !header || pinnedActions.includes(action);
+  const showVerb = (action: string): boolean => variant === 'sync' ||
+    (pinnedActions.includes(action) && (header || ['fetch', 'pull', 'push', 'stash', 'pop'].includes(action)));
 
   // Nothing to push: the branch tracks an upstream and has no local commits on
   // top of it. (No upstream → the button is Publish, always available.)
@@ -213,19 +216,19 @@
   }
   // The caret marks the repo's default mode: read it with the repo.
   $effect(() => {
-    if (header || menuOnly) void loadPullMode(repoId);
+    if (variant !== 'sync') void loadPullMode(repoId);
   });
 
   // ⌘K: the open repo's verbs (gitCommands.ts); Git's chords run them too.
   $effect(() => {
-    if (!header && !menuOnly) return;
+    if (variant === 'sync') return;
     const s = {
       branch: status.branch, upstream: status.upstream, clean, noStash: nothingToPop,
       fetchWhy: noRemote ? NO_REMOTE : undefined, pullWhy: syncWhy, pushWhy: syncWhy ?? (nothingToPush ? pushTitle : undefined),
     };
     return registry.register('git-repo', gitRepoCommands(s, {
       fetch: doFetch, pull: () => doPull(), push: doPush, newBranch: () => doCreateBranch(),
-      switchBranch: () => chooseBranchMenu(document.querySelector<HTMLElement>('[data-testid="git-state"]'), true),
+      switchBranch: () => chooseBranchMenu(document.querySelector<HTMLElement>('.git-header .switch-branch:not([data-ph-hidden]), .git-header .ph-more'), true),
       stash: () => stashOp('save'), stashNamed: stashWithMessage, pop: () => stashOp('pop'), browseStashes,
       commit: () => git.requestWip(repoId), search: () => keyContext.pageFind?.(),
     }));
@@ -254,6 +257,8 @@
       ...(locals.length > 0 ? [{ separator: true }] : []),
       ...locals.map((b) => ({
         label: b.name,
+        checked: b.name === status.branch,
+        disabled: b.name === status.branch,
         icon: 'branch' as const,
         action: () => {
           const done = claimVerb(repoId, 'branch');
@@ -357,7 +362,7 @@
       ...(inMenu('pull') ? [
         { label: 'Pull', icon: 'arrowDown', disabled: remoteBusy || localBusy || !!syncWhy, title: syncWhy, action: () => void doPull() },
       ] : []),
-      ...(compact || inMenu('pull') ? [
+      ...(!splitActions || inMenu('pull') ? [
         { label: 'Pull options', icon: 'chevronDown', disabled: remoteBusy || localBusy || !!syncWhy, title: syncWhy, children: pullModeItems() },
       ] : []),
       ...(push && inMenu('push') ? [
@@ -369,16 +374,17 @@
       ...(inMenu('pop') ? [
         { label: 'Pop', icon: 'archive', disabled: localBusy || nothingToPop, action: () => void stashOp('pop') },
       ] : []),
-      ...(compact || inMenu('pop') ? [
+      ...(!splitActions || inMenu('pop') ? [
         { label: stashCount ? `Browse stashes (${stashCount})…` : 'Browse stashes…', icon: 'eye', disabled: nothingToPop, action: browseStashes },
       ] : []),
     ];
-    if (!clean && oncompose) verbs.unshift({ label: 'Open changes', icon: 'commit', action: oncompose });
+    if (inMenu('changes') && !clean && oncompose) verbs.unshift({ label: 'Open changes', icon: 'commit', action: oncompose });
     const stashNamed: MenuItem = { label: 'Stash with message…', icon: 'stash', disabled: localBusy || clean, title: clean ? 'Nothing to stash — the working tree is clean' : 'Name the stash; choose whether untracked files go with it', action: () => void stashWithMessage() };
     return [
       ...verbs,
       ...(verbs.length ? [{ separator: true }] : []),
-      { label: 'New branch…', icon: 'plus', title: `Create a new branch from ${status.branch} and switch to it`, action: () => void doCreateBranch() },
+      ...(inMenu('switch') && !detached ? [{ label: 'Switch branch…', icon: 'branch' as const, disabled: localBusy, action: () => void chooseBranchMenu(document.querySelector<HTMLElement>('.git-header .ph-more'), true) }] : []),
+      ...(inMenu('branch') ? [{ label: 'New branch…', icon: 'plus' as const, disabled: localBusy, action: () => void doCreateBranch() }] : []),
       ...(variant === 'sync' ? [] : [stashNamed]),
       { separator: true },
       {
@@ -400,18 +406,37 @@
 
 {#snippet label(text: string, count?: string | number | null)}
   {#if compact}<span class="sr-only">{text}{count ? ` ${count}` : ''}</span>
+  {:else if header || variant === 'row'}<span class="verb-caption">{text}{#if count}<span class="num">{count}</span>{/if}</span>
   {:else}{text}{#if count}<Badge><span class="num">{count}</span></Badge>{/if}{/if}
 {/snippet}
-{#snippet glyph(v: string, icon: 'fetch' | 'arrowDown' | 'arrowUp' | 'stash' | 'archive')}
-  {#if running(v)}<span class="spinner" style="--spinner-size: 12px" aria-hidden="true"></span>{:else}<Icon name={icon} size={variant === 'row' ? 16 : 12} />{/if}
+{#snippet glyph(v: string, icon: 'refresh' | 'gitPull' | 'gitPush' | 'gitStash' | 'gitPop' | 'branch' | 'commit')}
+  <span class="verb-icon">{#if running(v)}<span class="spinner" style="--spinner-size: 12px" aria-hidden="true"></span>{:else}<Icon name={icon} size={variant === 'sync' ? 14 : 16} />{/if}</span>
 {/snippet}
 
 {#snippet verbs()}
+  <!-- Auto-fetch lives in ⋯; paused is a lasting choice, so it says so here. -->
+  {#if variant !== 'sync' && !git.autoFetchEnabled}
+    {@const iconOnly = compact || variant === 'row'}
+    <button
+      type="button"
+      class="{iconOnly ? 'icon-btn' : 'btn small ghost'} git-autofetch-paused"
+      data-keep={iconOnly ? '' : undefined}
+      data-icon="fetch"
+      data-label="Resume auto-fetch"
+      data-testid="git-autofetch-paused"
+      aria-label="Auto-fetch paused. Resume auto-fetch"
+      title="Auto-fetch is paused — a repo is still fetched once when you open it. Click to resume."
+      onclick={() => git.setAutoFetch(true)}
+    >
+      {#if iconOnly}<Icon name="pause" size={16} />{/if}
+      <span class:sr-only={iconOnly}>Auto-fetch paused</span>
+    </button>
+  {/if}
   {#if variant !== 'sync' && showVerb('fetch')}
     <button
       data-verb="fetch"
       class="{compact ? 'icon-btn' : 'btn small ghost'} tbtn"
-      data-keep={header && !compact ? '' : undefined}
+      data-overflow="3"
       data-icon="fetch"
       data-label="Fetch"
       aria-label={compact ? 'Fetch' : undefined}
@@ -419,22 +444,22 @@
       onclick={doFetch}
       class:auth-refused={git.fetchAuthRefused[repoId]}
       title={noRemote ? NO_REMOTE : git.fetchAuthRefused[repoId] ? 'Auto-fetch paused: the remote refused the sign-in — Fetch to try again' : 'Fetch from remote'}
-    >{@render glyph('fetch', 'fetch')}{@render label(running('fetch') ? 'Fetching…' : 'Fetch')}</button>
+    >{@render glyph('fetch', 'refresh')}{@render label(running('fetch') ? 'Fetching…' : 'Fetch')}</button>
   {/if}
 
   {#if showVerb('pull')}
   <!-- Pull: the repo's configured mode; the caret picks another one once. -->
-  <span class="split" data-overflow="2" data-keep={header && !compact ? '' : undefined}>
+  <span class="split" data-overflow="2" data-keep={splitActions ? '' : undefined}>
     <button
       data-verb="pull"
       class="{compact ? 'icon-btn' : 'btn small ghost'} tbtn"
-      data-icon="arrowDown"
+      data-icon="gitPull"
       aria-label={compact ? 'Pull' : undefined}
       disabled={remoteBusy || localBusy || !!syncWhy}
       onclick={() => void doPull()}
       title={syncWhy ?? (status.behind > 0 ? `Pull ${plural(status.behind, 'commit')} from ${status.upstream}` : 'Pull from upstream using the repo’s configured mode')}
-    >{@render glyph('pull', 'arrowDown')}{@render label(running('pull') ? 'Pulling…' : 'Pull', status.behind > 0 ? `↓${status.behind}` : null)}</button>
-    {#if header && !compact}
+    >{@render glyph('pull', 'gitPull')}{@render label(running('pull') ? 'Pulling…' : 'Pull', status.behind > 0 ? `↓${status.behind}` : null)}</button>
+    {#if splitActions}
       <button
         class="btn small ghost tbtn caret"
         disabled={remoteBusy || localBusy || !!syncWhy}
@@ -453,8 +478,8 @@
     class="{compact ? 'icon-btn' : 'btn small'} tbtn"
     class:ghost={!compact && !pushPrimary}
     class:primary={!compact && pushPrimary}
-    data-keep={header && !compact ? '' : undefined}
-    data-icon="arrowUp"
+    data-keep={splitActions ? '' : undefined}
+    data-icon="gitPush"
     data-overflow="2"
     aria-label={compact ? (status.upstream ? 'Push' : 'Publish') : undefined}
     disabled={remoteBusy || nothingToPush || !!syncWhy}
@@ -462,41 +487,49 @@
     onpointerenter={peekOutlook}
     onfocus={peekOutlook}
     title={outlookTitle(pushTitle, outlook?.key === outlookKey && !syncWhy ? outlook.o : null)}
-  >{@render glyph('push', 'arrowUp')}{@render label(running('push') ? (status.upstream ? 'Pushing…' : 'Publishing…') : status.upstream ? 'Push' : 'Publish', status.ahead > 0 && status.upstream ? `↑${status.ahead}` : null)}</button>
+  >{@render glyph('push', 'gitPush')}{@render label(running('push') ? (status.upstream ? 'Pushing…' : 'Publishing…') : status.upstream ? 'Push' : 'Publish', status.ahead > 0 && status.upstream ? `↑${status.ahead}` : null)}</button>
   {/if}
 
   {#if held.remote}
     <button type="button" class="btn small ghost tbtn" data-testid="git-cancel-network" onclick={cancelNetwork} title="Stop the running {held.remote}">Cancel</button>
   {/if}
 
+  {#if header && showVerb('branch')}
+    <button type="button" class="{compact ? 'icon-btn' : 'btn small ghost'} tbtn"
+      data-verb="branch" data-label="New branch…" data-icon="branch" data-overflow="2"
+      aria-label="New branch" title="Create a branch from {status.branch} and switch to it"
+      disabled={localBusy} onclick={() => void doCreateBranch()}
+    >{@render glyph('branch', 'branch')}{@render label('Branch')}</button>
+  {/if}
+
   {#if variant !== 'sync' && showVerb('stash')}
     <button
       data-verb="stash"
       class="{compact ? 'icon-btn' : 'btn small ghost'} tbtn"
-      data-keep={header && !compact ? '' : undefined}
-      data-icon="stash"
+      data-keep={splitActions ? '' : undefined}
+      data-icon="gitStash"
       data-label="Stash"
       aria-label={compact ? 'Stash' : undefined}
       disabled={localBusy || clean}
       onclick={() => void stashOp('save')}
       title={clean ? 'Nothing to stash — the working tree is clean' : 'Stash working changes (including untracked files)'}
-    >{@render glyph('stash', 'stash')}{@render label(running('stash') ? 'Stashing…' : 'Stash')}</button>
+    >{@render glyph('stash', 'gitStash')}{@render label(running('stash') ? 'Stashing…' : 'Stash')}</button>
   {/if}
 
   {#if variant !== 'sync' && showVerb('pop')}
     <!-- Pop: the newest stash; the caret lists every stash (pop / apply / drop). -->
-    <span class="split" data-keep={header && !compact ? '' : undefined}>
+    <span class="split" data-keep={splitActions ? '' : undefined}>
       <button
         data-verb="pop"
-        data-icon="archive"
+        data-icon="gitPop"
         data-label="Pop"
         class="{compact ? 'icon-btn' : 'btn small ghost'} tbtn"
         aria-label={compact ? 'Pop' : undefined}
         disabled={localBusy || nothingToPop}
         onclick={() => void stashOp('pop')}
         title={nothingToPop ? 'There are no stashes' : 'Apply the newest stash and drop it'}
-      >{@render glyph('pop', 'archive')}{@render label(running('pop') ? 'Popping…' : 'Pop', stashCount && stashCount > 1 ? stashCount : null)}</button>
-      {#if header && !compact}
+      >{@render glyph('pop', 'gitPop')}{@render label(running('pop') ? 'Popping…' : 'Pop', stashCount && stashCount > 1 ? stashCount : null)}</button>
+      {#if splitActions}
         <button
           class="btn small ghost tbtn caret"
           disabled={localBusy || nothingToPop}
@@ -504,11 +537,17 @@
           onclick={stashMenu}
           title={nothingToPop ? 'There are no stashes' : 'Pop, apply or drop a stash'}
           aria-label="Stashes"
-          data-icon="stash"
+          data-icon="gitStash"
           data-label="Stashes"
         ><Icon name="chevronDown" size={12} /></button>
       {/if}
     </span>
+  {/if}
+  {#if header && oncompose && showVerb('changes')}
+    <button type="button" class="{compact ? 'icon-btn' : 'btn small ghost'} tbtn"
+      data-verb="changes" data-label="Open changes" data-icon="commit" data-overflow="2"
+      aria-label="Open changes" title="Open working changes ({status.changes.length})" onclick={oncompose}
+    >{@render glyph('changes', 'commit')}{@render label('Changes', status.changes.length)}</button>
   {/if}
 {/snippet}
 
@@ -530,12 +569,18 @@
   />
 {/if}
 
-  {#if header}
-  <!-- The repo's state in words (its tab names the repo and branch), then the
-       verbs; the rare ones are in the header's ⋯ (menuItems). -->
-  <span class="git-state" class:sr-only={compact} title="{status.branch}{status.upstream ? ` · tracks ${status.upstream}` : ''}" data-testid="git-state">
-    <span class="git-state-words">{words}</span>
-  </span>
+{#if variant !== 'sync'}
+  <span class="sr-only" data-testid="git-state">{words}</span>
+{/if}
+{#if header}
+  {#if !detached && showVerb('switch')}
+    <button type="button" class="btn small ghost tbtn switch-branch" data-verb="switch" data-overflow="1"
+      data-icon="branch" data-label="Switch branch…" disabled={localBusy} aria-haspopup="menu"
+      aria-label="Switch branch, current branch {status.branch}"
+      title="{status.branch}{status.upstream ? ' → ' + status.upstream : ''}{words ? ' · ' + words : ''}"
+      onclick={(e) => void chooseBranchMenu(e.currentTarget.offsetWidth ? e.currentTarget : document.querySelector<HTMLElement>('.git-header .ph-more'), true)}
+    ><Icon name="branch" size={16} /><span dir="ltr">{status.branch}</span><Icon name="chevronDown" size={12} /></button>
+  {/if}
   <!-- Inline sync recovery hints beside disabled Pull/Push (keeps both buttons visible). -->
   {#if detached}
     <button
@@ -560,23 +605,6 @@
       title="No remote configured — add a remote to enable Fetch, Pull and Push"
     >No remote · Manage remotes…</button>
   {/if}
-  <!-- Auto-fetch lives in ⋯; paused is a lasting choice, so it says so here. -->
-  {#if !git.autoFetchEnabled}
-    <button
-      type="button"
-      class="{compact ? 'icon-btn' : 'btn small ghost'} git-autofetch-paused"
-      data-keep={compact ? '' : undefined}
-      data-icon="fetch"
-      data-label="Resume auto-fetch"
-      data-testid="git-autofetch-paused"
-      aria-label="Auto-fetch paused. Resume auto-fetch"
-      title="Auto-fetch is paused — a repo is still fetched once when you open it. Click to resume."
-      onclick={() => git.setAutoFetch(true)}
-    >
-      {#if compact}<Icon name="pause" size={16} />{/if}
-      <span class:sr-only={compact}>Auto-fetch paused</span>
-    </button>
-  {/if}
   {@render verbs()}
 {:else if !menuOnly}
   <div class="verbs" class:phone-row={variant === 'row'} class:sync={variant === 'sync'} role="group" aria-label="Git" data-testid={variant === 'row' ? 'git-verbs-row' : 'git-verbs-sync'}>
@@ -585,23 +613,44 @@
 {/if}
 
 <style>
-  /* Header: "↑2 not pushed · ↓1 to pull". */
-  .git-state {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 6px;
-    min-width: 0;
-    max-inline-size: 20ch;
-    flex: 0 1 auto;
-    overflow: hidden;
-    white-space: nowrap;
-    font-size: var(--fs-m);
-    color: var(--text-dim);
-  }
-  .git-state-words {
+  .switch-branch span {
     overflow: hidden;
     text-overflow: ellipsis;
-    font-variant-numeric: tabular-nums;
+    max-inline-size: clamp(9ch, 10vw, 22ch);
+    color: var(--text);
+  }
+  .switch-branch :global(svg:first-child) { color: var(--accent-text); }
+  .verb-icon { display: inline-grid; place-items: center; flex: none; }
+  :global(.git-header .ph-actions) .tbtn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    block-size: 30px;
+    min-block-size: 30px;
+    padding: 0 6px;
+    line-height: 1;
+    flex: none;
+  }
+  :global(.git-header .ph-actions) .verb-icon { inline-size: 16px; block-size: 16px; }
+  :global(.git-header .ph-actions) .tbtn:global(.btn)[data-verb]:not(.switch-branch) {
+    flex-direction: column-reverse;
+    block-size: 38px;
+    min-inline-size: 46px;
+    gap: 2px;
+  }
+  :global(.git-header .ph-actions) .tbtn:global(.btn):not(.primary):not(.auth-refused) { color: var(--text); }
+  .verb-caption {
+    display: flex;
+    gap: 4px;
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    line-height: 14px;
+  }
+  .verb-caption .num { font-weight: 600; font-variant-numeric: tabular-nums; }
+  :global(.git-header .ph-actions) .split .caret { block-size: 38px; }
+  @media (pointer: coarse) {
+    :global(.git-header .ph-actions) .tbtn { min-inline-size: 44px; min-block-size: 44px; }
   }
   .git-autofetch-paused,
   .git-sync-hint {
@@ -632,6 +681,7 @@
     border-start-end-radius: 0;
     border-end-end-radius: 0;
   }
+  :global(.git-header .ph-actions) .split .tbtn.caret,
   .split .tbtn.caret {
     padding: 0 4px;
     border-start-start-radius: 0;
@@ -646,22 +696,25 @@
      short label, each an equal share of the width. */
   .verbs.phone-row {
     flex-shrink: 0;
-    gap: 6px;
-    padding-block: 4px 6px;
+    gap: 4px;
+    overflow-x: auto;
+    padding-block: 2px 4px;
     padding-inline: 10px;
     border-block-end: 1px solid var(--separator);
   }
+  .verbs.phone-row:empty { display: none; }
   .verbs.phone-row > .split {
     flex: 1 1 0;
-    min-width: 0;
+    min-inline-size: min-content;
   }
+  .verbs.phone-row .verb-caption { font-size: var(--fs-s); }
   .verbs.phone-row .tbtn {
     position: relative;
     flex: 1 1 0;
-    min-width: 44px;
-    min-height: 44px;
+    min-inline-size: max-content;
+    min-block-size: 44px;
     height: auto;
-    padding: 2px 4px;
+    padding: 2px 8px;
     flex-direction: column;
     gap: 2px;
     font-size: var(--fs-s);

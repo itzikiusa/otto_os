@@ -16,6 +16,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { toasts } from '../../lib/toast.svelte';
+  import { gitDensity } from './gitDensity.svelte';
   import { remoteHost } from './gitUiHelpers';
   import { recentOverview } from '../../lib/api/gitOverview';
   import { prefetchFirstPage } from './graph/graphData.svelte';
@@ -227,6 +228,8 @@
    *  page header they ride PageHeader's single ⋯ (`more`). */
   export function moreMenuItems(): MenuItem[] {
     return [
+      { label: 'Compact view', checked: gitDensity.compact, action: gitDensity.toggle },
+      { separator: true },
       { label: 'Remotes…', icon: 'globe', action: () => (remotesOpen = true) },
       { label: 'Recovery tools…', icon: 'undo', action: () => gitBridge.openRecovery(repo.id) },
       { separator: true },
@@ -255,7 +258,7 @@
 
 </script>
 
-<div class="repoview">
+<div class="repoview" class:dense={gitDensity.compact}>
   <!-- In-progress merge banner (shown when not already in the resolver). -->
   {#if merging && !resolving}
     <Notice
@@ -373,6 +376,15 @@
 
 <style>
 
+  @media (min-width: 1025px) and (pointer: fine) {
+    .repoview.dense {
+      --git-file-height: 25px;
+      --git-ref-height: 26px;
+    }
+    .repoview.dense :global(.refs-panel .side-row-main),
+    .repoview.dense :global(.cf-row) { min-block-size: var(--git-ref-height); }
+    .repoview.dense :global(.refs-panel .side-row:has(> .ref-row)) { border-block-end: 0; }
+  }
   .repoview {
     display: flex;
     flex-direction: column;

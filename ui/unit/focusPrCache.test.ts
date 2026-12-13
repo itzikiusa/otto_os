@@ -3,7 +3,7 @@
 // drops it (R1-030).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { freshPrs, invalidateFocusPrs, savePrs } from '../src/modules/git/focusPrHelpers.ts';
+import { emptyPrList, freshPrs, invalidateFocusPrs, savePrs } from '../src/modules/git/focusPrHelpers.ts';
 import type { Repo } from '../src/lib/api/types';
 
 const repo = (id: string, acc: string | null): Repo => ({ id, git_account_id: acc, provider: 'github' }) as unknown as Repo;
@@ -27,4 +27,11 @@ test('opening or merging a PR drops the kept read', () => {
   savePrs(a, [], 0, new Set());
   invalidateFocusPrs();
   assert.equal(freshPrs(a), null);
+});
+
+test('empty Focus counts only successfully queried repositories', () => {
+  assert.match(emptyPrList(0, 0, false), /No repository is linked/);
+  assert.equal(emptyPrList(2, 2, false), 'Couldn’t list pull requests for 2 linked repositories.');
+  assert.equal(emptyPrList(3, 1, true), 'No open pull requests opened by you across 2 linked repositories. Couldn’t check 1 other repository.');
+  assert.equal(emptyPrList(1, 0, false), 'No open pull requests across 1 linked repository.');
 });

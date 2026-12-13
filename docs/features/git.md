@@ -38,13 +38,20 @@ it shows a landing page — a repo list plus the **Add Repository** flow. Open
 repos and the active tab **persist across app restarts** (stored in the UI's git
 store via `localStorage`).
 
+On desktop, the top row holds the repository tabs and Focus. The toolbar
+underneath belongs to the active repository. Use the branch name to switch
+branches or **Branch** to create one. **Customize view** lets you choose
+which commands appear here. As the panel narrows, additional commands move
+to **More actions**. Turn off **More actions → Compact view** for roomier
+branches, history, changes and file rows. This choice is saved on the device.
+
 Each repo tab has three views: **History** (the commit graph — always where a
 repo opens), **Pull requests** and **Review**. There is no separate Changes
 view: the working tree is History's **WIP** row. A repo with uncommitted
 changes opens on History with the WIP row selected in the Changes pane. Phones
 open Changes in a sheet. On a narrow desktop or tablet, select WIP to open the
 sheet. A clean repo opens on its checked-out commit or the phone's commit list.
-**More actions → Open changes**, a `#/git/<repo>/changes` link or an agent's
+**Changes** (or **More actions → Open changes**), a `#/git/<repo>/changes` link or an agent's
 "show the working tree" request opens the same working tree. A conflicted merge
 surfaces a temporary **Resolve conflicts** view.
 

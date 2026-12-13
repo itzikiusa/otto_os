@@ -282,11 +282,24 @@ test('R1-031: dropping the last stash in the browser disables the header Pop', a
 test('R1-067: a forge rate limit says so, not "unreachable"; R1-030: Focus names the linked repos', async ({ page }) => {
   const a = await seedCardRepo('r1-ratelimit');
   await stubForge(page);
-  await page.route(/\/api\/v1\/repos\/[^/]+\/prs\?/, (r) => r.fulfill({ status: 502, json: { code: 'upstream', message: 'github rate limited — retry in 90s' } }));
+  // Focus only contacts repositories explicitly linked to an account.
+  await page.route('**/api/v1/git/repos', async route => {
+    const response = await route.fetch();
+    const repos = (await response.json()) as Array<{ id: string }>;
+    await route.fulfill({ json: repos.map(repo => repo.id === a.id ? { ...repo, git_account_id: 'acc1', provider: 'github' } : repo) });
+  });
+  let limited = true;
+  await page.route(/\/api\/v1\/repos\/[^/]+\/prs\?/, (r) => limited
+    ? r.fulfill({ status: 502, json: { code: 'upstream', message: 'github rate limited — retry in 90s' } })
+    : r.fallback());
   await openPage(page, 'git/' + a.id + '/prs');
   await expect(page.getByText(/rate-limited this request/)).toBeVisible({ timeout: 20_000 });
   await expect(page.getByText(/unreachable/i)).toHaveCount(0);
   await go(page, '#/git/focus');
+  await expect(page.getByText(/Couldn’t list pull requests for 1 linked repository/)).toBeVisible();
+  await expect(page.getByText(/No open pull requests across/)).toHaveCount(0);
+  limited = false;
+  await page.getByRole('button', {name: 'Refresh pull requests'}).click();
   await expect(page.getByText(/No open pull requests across \d+ linked repositor/)).toBeVisible({ timeout: 20_000 });
 });
 
@@ -307,7 +320,7 @@ test('UX-G1: open repo tabs shrink instead of sitting cut at the header edge; th
   await expect(page.locator('.git-header .git-tablist .git-tab.active')).toContainText('customer-onboarding-portal-dirty');
   const cut = await page.evaluate(() => {
     const list = document.querySelector('.git-tablist')!.getBoundingClientRect();
-    const outer = document.querySelector('.git-header .ph-tabs-inline')!.getBoundingClientRect();
+    const outer = document.querySelector('.git-header .ph-navigation')!.getBoundingClientRect();
     return Array.from(document.querySelectorAll('.git-tablist .git-tab:not(.off)')).flatMap((t) => {
       const r = t.getBoundingClientRect();
       const lo = Math.max(list.left, outer.left), hi = Math.min(list.right, outer.right);
