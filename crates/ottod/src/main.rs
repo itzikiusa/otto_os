@@ -14,6 +14,7 @@ mod context_sweep;
 mod housekeeping;
 mod mcp_server;
 mod mcp_tools;
+mod network_tls;
 mod profile_lock;
 #[cfg(feature = "embed-ui")]
 mod ui_assets;
@@ -824,7 +825,7 @@ async fn serve_network_listener(
         .and_then(serde_json::Value::as_u64)
         .and_then(|p| u16::try_from(p).ok())
         .unwrap_or(default_port);
-    let tls = match load_or_make_tls_config(data_dir).await {
+    let tls = match network_tls::load_or_make_tls_config(data_dir).await {
         Ok(tls) => tls,
         Err(e) => {
             tracing::error!("network listener TLS setup failed: {e}");
@@ -848,7 +849,7 @@ async fn serve_network_listener(
             return Ok(None);
         }
     };
-    let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls)
+    let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls.config)
         .acceptor(axum_server::accept::NoDelayAcceptor::new());
     let server = match axum_server::from_tcp(listener).map(|s| s.acceptor(acceptor)) {
         Ok(server) => server,
@@ -858,6 +859,7 @@ async fn serve_network_listener(
         }
     };
     tracing::info!("network listener on https://0.0.0.0:{port} (TLS)");
+    otto_server::transport::set_network_identity(tls.fingerprint, tls.addresses);
     otto_server::transport::set_network_listener_port(Some(port));
     otto_netguard::register_daemon_port(port);
     let router = router.clone();
@@ -1414,120 +1416,6 @@ fn probe_cmd(cmd: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Build the rustls config for the 0.0.0.0 network listener from a PEM cert+key
-/// under `<data_dir>/tls`. On first use (no cert present) a self-signed cert is
-/// generated, persisted, and its SHA-256 fingerprint logged so operators can pin
-/// it. Errors (bad/unreadable PEM, generation failure) abort the network
-/// listener rather than silently falling back to plain HTTP.
-async fn load_or_make_tls_config(
-    data_dir: &std::path::Path,
-) -> Result<axum_server::tls_rustls::RustlsConfig, String> {
-    use axum_server::tls_rustls::RustlsConfig;
-
-    // Both `ring` and `aws-lc-rs` are linked into rustls in this tree, so the
-    // process-default crypto provider is ambiguous. Install `ring` explicitly
-    // (idempotent: a no-op if a provider is already installed) before building
-    // any TLS config, otherwise rustls panics at first use.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let tls_dir = data_dir.join("tls");
-    let cert_path = tls_dir.join("cert.pem");
-    let key_path = tls_dir.join("key.pem");
-
-    if !cert_path.exists() || !key_path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&tls_dir)
-                .map_err(|e| format!("create {}: {e}", tls_dir.display()))?;
-            std::fs::set_permissions(&tls_dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("chmod {}: {e}", tls_dir.display()))?;
-        }
-        #[cfg(not(unix))]
-        std::fs::create_dir_all(&tls_dir)
-            .map_err(|e| format!("create {}: {e}", tls_dir.display()))?;
-        // Self-signed cert valid for loopback + LAN hostnames. The listener is
-        // reachable by IP on the LAN, so include both names and the loopback IP.
-        let sans = vec![
-            "localhost".to_string(),
-            "otto.local".to_string(),
-            "127.0.0.1".to_string(),
-        ];
-        let cert = rcgen::generate_simple_self_signed(sans)
-            .map_err(|e| format!("generate self-signed cert: {e}"))?;
-        let cert_pem = cert.cert.pem();
-        let key_pem = cert.signing_key.serialize_pem();
-        std::fs::write(&cert_path, &cert_pem)
-            .map_err(|e| format!("write {}: {e}", cert_path.display()))?;
-        // Create key.pem directly with mode 0600 (no 0644 TOCTOU window).
-        write_private_key_0600(&key_path, key_pem.as_bytes())?;
-        tracing::info!(
-            "network TLS: generated self-signed cert at {} (fingerprint {})",
-            cert_path.display(),
-            cert_fingerprint(cert.cert.der())
-        );
-    } else if let Ok(der) = std::fs::read(&cert_path) {
-        // Log the fingerprint of the existing cert too, so it's discoverable.
-        if let Some(fp) = pem_cert_fingerprint(&der) {
-            tracing::info!("network TLS: using cert at {} ({fp})", cert_path.display());
-        }
-    }
-
-    RustlsConfig::from_pem_file(&cert_path, &key_path)
-        .await
-        .map_err(|e| format!("load TLS cert/key: {e}"))
-}
-
-/// Write a TLS private key directly with mode `0600` (no default-umask
-/// creation window) and propagate permission errors instead of ignoring them.
-fn write_private_key_0600(key_path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(key_path)
-        .map_err(|e| format!("open {}: {e}", key_path.display()))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("write {}: {e}", key_path.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("sync {}: {e}", key_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod {}: {e}", key_path.display()))?;
-    }
-    Ok(())
-}
-
-/// SHA-256 fingerprint of a DER cert, formatted as colon-separated hex.
-fn cert_fingerprint(der: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(der);
-    digest
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<Vec<_>>()
-        .join(":")
-}
-
-/// Fingerprint the first certificate in a PEM file's bytes, if parseable.
-fn pem_cert_fingerprint(pem_bytes: &[u8]) -> Option<String> {
-    let mut reader = std::io::BufReader::new(pem_bytes);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
-        .filter_map(|c| c.ok())
-        .collect();
-    certs.first().map(|c| cert_fingerprint(c.as_ref()))
-}
-
 /// The shutdown fan-out: `Some(instant the signal arrived)` once stopping.
 type ShutdownRx = watch::Receiver<Option<std::time::Instant>>;
 
@@ -1693,7 +1581,7 @@ mod shutdown_budget_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let key_path = dir.join("key.pem");
-        write_private_key_0600(&key_path, b"PRIVATE-KEY-TEST").unwrap();
+        network_tls::write_new_file_0600(&key_path, b"PRIVATE-KEY-TEST").unwrap();
         assert_eq!(std::fs::read(&key_path).unwrap(), b"PRIVATE-KEY-TEST");
         let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

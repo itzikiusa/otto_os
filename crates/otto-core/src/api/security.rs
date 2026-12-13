@@ -349,6 +349,11 @@ pub struct SecurityPostureResp {
     pub network_listener: bool,
     /// The actual bound network port (None = no network listener).
     pub network_listener_port: Option<u16>,
+    /// SHA-256 fingerprint of the active TLS leaf and LAN pairing addresses.
+    #[serde(default)]
+    pub network_certificate_sha256: Option<String>,
+    #[serde(default)]
+    pub network_origins: Vec<String>,
     /// True when no network listener is bound (daemon is loopback-only).
     pub loopback_only: bool,
     /// Saved configuration differs from the running listener; restart to apply.

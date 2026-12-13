@@ -313,6 +313,8 @@ export interface SecurityPostureCheck {
 export interface SecurityPostureResp {
   network_listener: boolean;
   network_listener_port: number | null;
+  network_certificate_sha256?: string | null;
+  network_origins?: string[];
   loopback_only: boolean;
   network_listener_restart_required: boolean;
   active_api_tokens: number;

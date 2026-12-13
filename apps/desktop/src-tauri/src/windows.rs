@@ -164,6 +164,7 @@ pub fn is_app_window(label: &str) -> bool {
     !label.starts_with("otto-browser-")
         && !label.starts_with("otto-pane-")
         && !label.starts_with("room-")
+        && !label.starts_with("remote-otto-")
         && !label.starts_with("host-room-")
         && !is_aux(label)
 }
@@ -520,6 +521,7 @@ mod tests {
         assert!(keeps_app_alive("main"));
         assert!(keeps_app_alive("host-room-1"));
         assert!(!is_app_window("host-room-1"));
+        assert!(!is_app_window("remote-otto-1"));
         assert!(!is_registry_window("host-room-1"));
         for label in ["room-1", "otto-bar", "otto-tray", "otto-pane-main"] {
             assert!(!keeps_app_alive(label));

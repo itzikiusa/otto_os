@@ -52,6 +52,26 @@ pub fn network_listener_port() -> Option<u16> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Identities are registered only after a successful TLS bind. A changed PEM
+/// on disk does not describe the certificate currently served.
+static NETWORK_IDENTITY: OnceLock<(String, Vec<std::net::Ipv4Addr>)> = OnceLock::new();
+
+pub fn set_network_identity(fingerprint: String, addresses: Vec<std::net::Ipv4Addr>) {
+    let _ = NETWORK_IDENTITY.set((fingerprint, addresses));
+}
+
+pub(crate) fn network_identity(port: Option<u16>) -> (Option<String>, Vec<String>) {
+    let (Some(port), Some((pin, ips))) = (port, NETWORK_IDENTITY.get()) else {
+        return (None, Vec::new());
+    };
+    (
+        Some(pin.clone()),
+        ips.iter()
+            .map(|ip| format!("https://{ip}:{port}"))
+            .collect(),
+    )
+}
+
 static BOOT_ID: LazyLock<String> = LazyLock::new(otto_core::new_id);
 
 /// This daemon process's boot id (stable for its lifetime).
