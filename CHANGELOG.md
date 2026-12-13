@@ -5,6 +5,12 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.23
+
+- **See why a security finding needs attention.** In IDE → Security, expand a finding to see its original severity, supporting evidence and fixes by location. Follow reported call paths across mapped project folders. A complete Go symbol scan can lower priority by one level. Missing evidence leaves priority unchanged.
+- **Pair another Mac with Otto.** Compare the certificate fingerprint once to trust that computer. Otto includes private LAN IPv4 addresses in its generated certificate at startup. If the certificate changes, verify it again.
+- **Use remote Otto tools from Claude Code or Codex.** Open **Remote computers → MCP setup** to connect a workspace or copy a standalone configuration. The bridge verifies the remote certificate before sending a dedicated token. The remote Mac still controls tool access and approvals.
+
 ### What's new in 0.7.22
 
 - **Open database tabs immediately.** Select Rows opens the editor and runs a plain `SELECT *` without waiting for table metadata. Clicking a table again reuses its preview. Add your own `ORDER BY` when you need a specific order across pages.
