@@ -316,9 +316,11 @@ test('desktop pairing requires a verified certificate before saving and refuses 
 test('host pairing copies the active identity while a different port is pending', async ({ page }, info) => {
   const origin = 'https://192.168.20.12:7701';
   const fingerprint = '0123456789abcdef'.repeat(4);
+  const second = 'https://10.22.0.5:7701';
+  let pem: string | undefined = '-----BEGIN CERTIFICATE-----\n' + 'A'.repeat(64) + '\n-----END CERTIFICATE-----\n';
   await page.route('**/api/v1/security-posture', route => route.fulfill({ json: {
     network_listener: true, network_listener_port: 7701, network_certificate_sha256: fingerprint,
-    network_origins: [origin], loopback_only: false, network_listener_restart_required: true, active_api_tokens: 0,
+    network_origins: [origin, second], network_certificate_pem: pem, loopback_only: false, network_listener_restart_required: true, active_api_tokens: 0,
   } }));
   await page.route('**/api/v1/settings', route => route.fulfill({ json: { network_listener: { enabled: true, port: 8800 } } }));
   await page.addInitScript(() => {
@@ -334,11 +336,42 @@ test('host pairing copies the active identity while a different port is pending'
   await expect(page.locator('html')).toHaveAttribute('data-copied', origin);
   await copyPin.click();
   await expect(page.locator('html')).toHaveAttribute('data-copied', fingerprint);
-  for (const width of [1360, 768, 390]) {
+  const cert = page.getByRole('button', { name: 'Copy certificate' });
+  await cert.click();
+  await expect(page.locator('html')).toHaveAttribute('data-copied', pem);
+  await page.getByText('Use Claude Code directly on the LAN').click();
+  await expect(page.getByText('~/otto-lan.pem', { exact: true })).toBeVisible();
+  const config = page.getByRole('button', { name: 'Copy MCP configuration' });
+  for (const address of [origin, second]) {
+    if (address === second) await page.getByLabel('Address developers can reach').selectOption(second);
+    await config.click();
+    const copied = JSON.parse((await page.locator('html').getAttribute('data-copied'))!);
+    expect(copied.mcpServers['otto-remote']).toEqual({
+      type: 'http', url: address + '/api/v1/mcp/http', headers: { Authorization: 'Bearer ${OTTO_REMOTE_TOKEN}' },
+    });
+  }
+  const launch = page.getByRole('button', { name: 'Copy zsh command' });
+  await launch.click();
+  await expect(page.locator('html')).toHaveAttribute('data-copied', /NODE_EXTRA_CA_CERTS="\$HOME\/otto-lan.pem" claude/);
+  await page.getByText('View public certificate').click();
+  for (const width of [1360, 768, 390, 320]) {
     await page.setViewportSize({ width, height: 860 });
+    for (const action of [cert, config, launch]) {
+      await action.scrollIntoViewIfNeeded();
+      await expectFullyInViewport(page, action, 'Copy host setup');
+    }
     await copyPin.scrollIntoViewIfNeeded();
     await expectFullyInViewport(page, copyPin, 'Copy host identity');
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-    if (width === 390) await page.screenshot({ path: info.outputPath('host-phone.png'), animations: 'disabled' });
+    if (width === 390 || width === 1360) {
+      await page.emulateMedia({ colorScheme: width === 390 ? 'dark' : 'light' });
+      await page.screenshot({ path: info.outputPath('host-' + width + '.png'), animations: 'disabled' });
+    }
   }
+  // An older daemon has a pin but no PEM. Never leave a stale export.
+  pem = undefined;
+  await page.reload();
+  await expect(copyPin).toBeVisible();
+  await expect(cert).toHaveCount(0);
+  await expect(config).toHaveCount(0);
 });

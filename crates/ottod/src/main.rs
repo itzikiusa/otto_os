@@ -859,7 +859,7 @@ async fn serve_network_listener(
         }
     };
     tracing::info!("network listener on https://0.0.0.0:{port} (TLS)");
-    otto_server::transport::set_network_identity(tls.fingerprint, tls.addresses);
+    otto_server::transport::set_network_identity(tls.identity);
     otto_server::transport::set_network_listener_port(Some(port));
     otto_netguard::register_daemon_port(port);
     let router = router.clone();

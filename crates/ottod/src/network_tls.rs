@@ -15,8 +15,7 @@ use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
 pub(crate) struct NetworkTls {
     pub config: RustlsConfig,
-    pub fingerprint: String,
-    pub addresses: Vec<Ipv4Addr>,
+    pub identity: otto_server::transport::NetworkIdentity,
 }
 
 /// Read only active LAN addresses eligible for the daemon's IPv4 listener.
@@ -256,19 +255,15 @@ async fn configure(
         .map_err(|e| e.to_string())?;
     let parsed = ParsedCertificate::try_from(&leaf).map_err(|e| e.to_string())?;
     addresses.retain(|ip| verify_server_name(&parsed, &ServerName::from(*ip)).is_ok());
-    let fingerprint: String = Sha256::digest(&leaf)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let identity = otto_server::transport::NetworkIdentity::from_leaf(&leaf, addresses);
     let config = RustlsConfig::from_pem(cert, key)
         .await
         .map_err(|e| format!("load TLS cert/key: {e}"))?;
-    tracing::info!("network TLS: SHA-256 certificate fingerprint {fingerprint}");
-    Ok(NetworkTls {
-        config,
-        fingerprint,
-        addresses,
-    })
+    tracing::info!(
+        "network TLS: SHA-256 certificate fingerprint {}",
+        identity.fingerprint
+    );
+    Ok(NetworkTls { config, identity })
 }
 
 #[cfg(test)]
@@ -465,20 +460,31 @@ mod tests {
     #[tokio::test]
     async fn advertises_actual_leaf_fingerprint_and_only_matching_addresses() {
         let custom = rcgen::generate_simple_self_signed(vec![WIFI.to_string()]).unwrap();
+        let extra = rcgen::generate_simple_self_signed(vec!["other.local".into()]).unwrap();
         let tls = configure(
-            custom.cert.pem().into_bytes(),
+            format!("{}{}", custom.cert.pem(), extra.cert.pem()).into_bytes(),
             custom.signing_key.serialize_pem().into_bytes(),
             vec![WIRED, WIFI],
         )
         .await
         .unwrap();
-        assert_eq!(tls.addresses, vec![WIFI]);
-        assert_eq!(tls.fingerprint.len(), 64);
+        assert_eq!(tls.identity.addresses, vec![WIFI]);
+        assert_eq!(tls.identity.fingerprint.len(), 64);
         let expected: String = Sha256::digest(custom.cert.der())
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        assert_eq!(tls.fingerprint, expected);
+        assert_eq!(tls.identity.fingerprint, expected);
+        let pem = tls.identity.certificate_pem;
+        let (item, trailing) = rustls_pemfile::read_one_from_slice(pem.as_bytes())
+            .unwrap()
+            .unwrap();
+        let rustls_pemfile::Item::X509Certificate(exported) = item else {
+            panic!("expected a single public certificate");
+        };
+        assert_eq!(&exported, custom.cert.der());
+        assert!(trailing.trim_ascii().is_empty());
+        assert!(!pem.contains("PRIVATE KEY"));
         assert!(configure(Vec::new(), Vec::new(), vec![WIFI]).await.is_err());
     }
 }
