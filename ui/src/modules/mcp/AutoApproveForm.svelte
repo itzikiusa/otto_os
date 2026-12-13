@@ -65,7 +65,7 @@
   /** Narrowing for a per-tool rule: `controller_id=…, job=…`. */
   let onlyWhen = $state('');
   const argsMatch = $derived(kind === 'tool' ? parseRuleFilter(onlyWhen) : undefined);
-  const personalSlack = $derived(kind === 'tool' && slackBotTool(tool) && ['user', 'me'].includes(argsMatch?.as ?? ''));
+  const personalSlack = $derived(kind === 'tool' && slackBotTool(tool) && (!!argsMatch?.slack_member_id || ['user', 'me'].includes(argsMatch?.as?.trim() ?? '')));
   let saving = $state(false);
 
   const allTools = $derived(
@@ -252,7 +252,7 @@
           {@const msg = 'Enter each argument once as name=value, separated by commas.'}
           <span class="hint warn-text" use:announceShown={msg}>{msg}</span>
         {:else if personalSlack}
-          {@const msg = 'Agents always need approval to act as you in Slack.'}
+          {@const msg = 'For personal Slack actions, open the tool’s details and check its Slack approval rules.'}
           <span class="hint warn-text" use:announceShown={msg}>{msg}</span>
         {:else}
           <span class="hint">The call must match every name=value pair. Separate pairs with commas.</span>
@@ -260,7 +260,7 @@
       </label>
     {/if}
     {#if (kind === 'category' && category === 'Channels') || (kind === 'tool' && slackBotTool(tool))}
-      <p class="hint">Slack rules cover bot posts and reactions. Agents always ask before acting as you.
+      <p class="hint">This form covers bot posts and reactions. To allow a personal channel, check the Slack tool’s approval rules.
         An omitted sender differs from as=bot. The channel names daily and #daily are distinct in an exact filter.
         To cover both spellings, check the tool’s Slack approval rules and choose its resolved channel.</p>
     {/if}

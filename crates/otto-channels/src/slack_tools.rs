@@ -201,7 +201,7 @@ pub async fn bind_write(
     auth: &AuthContext,
     tool: &str,
     args: &Value,
-    resolve_bot_channel: bool,
+    resolve_channel: bool,
 ) -> Result<SlackWrite, Error> {
     use slack_api::Target;
     let ws = args["workspace_id"]
@@ -228,7 +228,7 @@ pub async fn bind_write(
         bot_channel_id: None,
     };
     let need_name = matches!(target, Target::Handle(_))
-        || (resolve_bot_channel && matches!(target, Target::Name(_)));
+        || (resolve_channel && matches!(target, Target::Name(_)));
     let api = if personal || need_name {
         let (api, me) = identity(
             s,
@@ -241,6 +241,9 @@ pub async fn bind_write(
         .await?;
         if let Some(me) = me {
             bound.arguments["team"] = json!(me.team_id);
+            if tool != "slack_mark_unread" {
+                bound.arguments["slack_member_id"] = json!(me.user_id);
+            }
             bound.display = format!("Slack workspace {} ({}). ", me.team, me.team_id);
         }
         Some(api)
@@ -270,9 +273,9 @@ pub async fn bind_write(
                 .push_str(&format!("Direct message to Slack member {id}. "));
             bound.arguments["channel"] = json!(id);
         }
-        (Target::Name(_), Some(api)) if resolve_bot_channel && !personal => {
+        (Target::Name(_), Some(api)) if resolve_channel => {
             let id = api
-                .resolve_channel(false, channel)
+                .resolve_channel(personal, channel)
                 .await
                 .map_err(slack_api::SlackError::into_otto)?;
             if !matches!(slack_api::classify_target(&id), Target::Conversation(_)) {
@@ -280,17 +283,25 @@ pub async fn bind_write(
                     "Slack returned an invalid channel ID.".into(),
                 ));
             }
-            bound.display = format!("Slack channel {channel} ({id}). ");
+            bound
+                .display
+                .push_str(&format!("Slack channel {channel} ({id}). "));
             bound.arguments["channel"] = json!(id);
-            bound.bot_channel_id = Some(id);
+            bound.bot_channel_id = (!personal).then_some(id);
         }
-        (Target::Conversation(id), _) if !personal => bound.bot_channel_id = Some(id.into()),
-        (Target::Name(_) | Target::Handle(_), None) if need_name => {
+        (Target::Conversation(id), _) => {
+            // The executor trims IDs. Bind the same ID for personal rules,
+            // while ordinary bot argument filters retain the caller spelling.
+            bound.arguments["channel"] = json!(id);
+            bound.bot_channel_id = (!personal).then(|| id.to_string());
+        }
+        (Target::Name(_), None) if !need_name => {}
+        (Target::Name(_) | Target::Handle(_), None) => {
             return Err(Error::Invalid(
                 "Could not verify this Slack destination.".into(),
             ));
         }
-        _ => {}
+        (Target::Name(_), Some(_)) => {}
     }
     Ok(bound)
 }
@@ -789,8 +800,33 @@ fn build_digest(
     (keep(mentions), keep(direct))
 }
 
+// Recheck the credential we will actually use. Replacing a user token
+// for the same team must never transfer an approval to another member.
+async fn check_sender(
+    api: &SlackApi,
+    me: Option<&SlackMe>,
+    expected: Option<&str>,
+) -> Result<(), Error> {
+    if let Some(id) = expected {
+        let actual = api
+            .auth_test()
+            .await
+            .map_err(slack_api::SlackError::into_otto)?;
+        if actual.bot_id.is_some()
+            || actual.user_id != id
+            || !me.is_some_and(|m| m.user_id == id && m.team_id == actual.team_id)
+        {
+            return Err(Error::Forbidden(
+                "Slack account changed. Check the connected account and retry.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct PostReq {
+    pub slack_member_id: Option<String>,
     #[serde(rename = "as", default)]
     pub as_: Option<String>,
     #[serde(default)]
@@ -830,6 +866,7 @@ async fn post_message(
     let as_user = as_user(req.as_.as_deref())?;
     refuse_agent_as_me_write(&auth, as_user, "slack_post_message")?;
     let (api, me) = identity(&s, &ws_id, &user, &auth, as_user, req.team.as_deref()).await?;
+    check_sender(&api, me.as_ref(), req.slack_member_id.as_deref()).await?;
     let channel = api.resolve_channel(as_user, &req.channel).await?;
     let posted = api.post_message(&channel, &req.text, thread).await?;
     Ok(Json(with_actor(to_value(&posted), &me)))
@@ -837,6 +874,7 @@ async fn post_message(
 
 #[derive(Deserialize)]
 pub struct ReactReq {
+    pub slack_member_id: Option<String>,
     #[serde(rename = "as", default)]
     pub as_: Option<String>,
     #[serde(default)]
@@ -866,6 +904,7 @@ async fn react(
     let as_user = as_user(req.as_.as_deref())?;
     refuse_agent_as_me_write(&auth, as_user, "slack_react")?;
     let (api, me) = identity(&s, &ws_id, &user, &auth, as_user, req.team.as_deref()).await?;
+    check_sender(&api, me.as_ref(), req.slack_member_id.as_deref()).await?;
     let channel = api.resolve_channel(as_user, &req.channel).await?;
     api.react(&channel, &req.ts, &req.name).await?;
     Ok(Json(with_actor(

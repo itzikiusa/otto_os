@@ -70,7 +70,7 @@
         title: 'Let this agent act as you in Slack?',
         danger: true,
         where: names.join(', '),
-        what: 'Read your Slack channels and DMs, search messages, mark messages unread, and draft posts as you (every post still asks you first).',
+        what: 'Read your Slack channels and DMs, search messages, mark messages unread, and post as you. Personal channel rules in MCP can allow posts without asking.',
         who: 'Actions appear under your own Slack identity in the workspace(s) above.',
       });
       if (!ok || id !== agentId) return;
@@ -94,7 +94,7 @@
   <h2 id="{uid}-h">Can act as me in Slack</h2>
   <p class="hint">
     Lets this agent use your Slack identity in the workspaces you tick: read your channels and DMs, search, mark messages
-    unread, and post as you — every post still asks you first. Off by default.
+    unread, and post as you. Posts ask unless you allow that account and channel in MCP. Off by default.
   </p>
   <LoadState what="the Slack permission" {loading} error={loadError} variant="compact" rows={1} onretry={() => void load()}>
     {#if grant && !grant.is_owner}

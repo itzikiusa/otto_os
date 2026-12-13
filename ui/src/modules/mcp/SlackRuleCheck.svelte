@@ -17,7 +17,13 @@
   const source = untrack(() => approval);
   const original: Record<string, unknown> = untrack(() => {
     if (!source) return {};
-    try { return JSON.parse(source.args_redacted_json) as Record<string, unknown>; }
+    try {
+      const args = JSON.parse(source.args_redacted_json) as Record<string, unknown>;
+      // A stored decision carries the resolved identity. The daemon must
+      // establish it again using the signed-in person's credentials.
+      delete args.slack_member_id;
+      return args;
+    }
     catch { return {}; }
   });
   const workspace = $derived(source?.workspace_id || ws.currentId || '');
@@ -79,23 +85,27 @@
       if (ticket === generation) busy = false;
     }
   }
-  async function save(id: string) {
-    if (busy || !workspace || answer?.decision !== 'ask' || answer.bot_channel_id !== id) return;
+  async function save() {
+    const personal = answer?.decision === 'mandatory' && answer.personal_target;
+    const id = personal ? personal.channel : answer?.decision === 'ask' && answer.bot_channel_id;
+    if (busy || !workspace || !id) return;
     const ticket = generation;
-    const name = `Slack bot ${reaction ? 'reactions' : 'posts'} · ${channel.trim()} (${id})`;
+    const action = reaction ? 'reactions' : 'posts and replies';
+    const name = `Slack ${action} · ${personal ? personal.slack_member_id : 'bot'} · ${channel.trim()} (${id})`;
     const target = workspace;
+    const senderLabel = personal ? `you (${personal.slack_member_id} in ${personal.team})` : 'the workspace bot';
     const confirmed = await confirmer.ask(
-      `Allow all eligible bot ${reaction ? 'reactions' : 'posts'} to ${channel.trim()} (${id}) in ${label} from any session without asking? This applies to every message and reply in that channel. Personal actions still ask. This saves a rule only.`,
-      { title: 'Auto-approve this bot channel?', confirmLabel: 'Create rule', danger: true },
+      `Allow any eligible session in ${label} to send all future ${action} as ${senderLabel} in ${channel.trim()} (${id}) without asking? Everyone in the channel can see them. This saves a rule only. Pending requests still need a decision.`,
+      { title: personal ? 'Allow this channel as you?' : 'Auto-approve this bot channel?', confirmLabel: 'Create rule', danger: true },
     );
     if (!confirmed || ticket !== generation) return;
     busy = true;
     try {
       await mcpCpExtraApi.createAutoApprove({
         scope: 'workspace', workspace_id: target, target_kind: 'tool', target: tool, name,
-        args_match: { slack_bot_channel_id: id },
+        args_match: personal || { slack_bot_channel_id: id },
       });
-      toasts.success('Bot rule saved', name);
+      toasts.success('Slack rule saved', name);
       if (ticket === generation) {
         answer = null;
         await onsaved?.();
@@ -151,8 +161,9 @@
         <strong>{titles[answer.decision]}</strong>
         <p>{answer.reason}</p>
         {#if answer.decision === 'ask' && answer.bot_channel_id}
-          {@const id = answer.bot_channel_id}
-          <button type="button" class="btn small" disabled={busy} onclick={() => void save(id)}>Allow this bot channel…</button>
+          <button type="button" class="btn small" disabled={busy} onclick={() => void save()}>Allow this bot channel…</button>
+        {:else if answer.decision === 'mandatory' && answer.personal_target}
+          <button type="button" class="btn small" disabled={busy} onclick={() => void save()}>Allow this channel as you…</button>
         {/if}
       {/if}
     </div>

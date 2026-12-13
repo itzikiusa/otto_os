@@ -112,7 +112,7 @@
       <p class="hint">
         Your own Slack user token (<span class="mono">xoxp-…</span>), one per Slack workspace — just for you, never shared with
         other Otto users. Agents can then read your channels and DMs, search, and post or mark messages unread
-        <strong>as you</strong>. Otto asks before each agent post as you. A bot can use a matching auto-approval rule. Your provider may also request permission.
+        <strong>as you</strong>. Otto asks before posting as you unless you allow that account and channel in MCP. Bot rules are separate. Your provider may also request permission.
       </p>
     </div>
     <button class="btn small primary" onclick={() => openSheet('')} data-testid="slack-as-me-add">

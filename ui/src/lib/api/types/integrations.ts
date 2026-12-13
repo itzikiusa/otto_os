@@ -190,6 +190,25 @@ export interface SlackConv {
   kind: 'channel' | 'private' | 'im' | 'mpim';
 }
 
+/** Optional sender assertion on Slack posts and reactions. The daemon
+ * checks it against the actual token. MCP clients cannot supply it. */
+export interface SlackWriteTarget {
+  as?: 'bot' | 'user' | 'me';
+  team?: string;
+  slack_member_id?: string;
+  channel: string;
+}
+
+export interface SlackPostRequest extends SlackWriteTarget {
+  text: string;
+  thread_ts?: string;
+}
+
+export interface SlackReactionRequest extends SlackWriteTarget {
+  ts: string;
+  name: string;
+}
+
 /** `POST /workspaces/{id}/integrations/slack/messages` answer. */
 export interface SlackPosted {
   channel: string;

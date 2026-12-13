@@ -112,8 +112,8 @@ test('the catalog distinguishes a workspace rule, a global rule and Slack identi
   assert.equal(toolState(tool('otto.git_push', 'Git', true, true, scoped), true), 'Scoped rules');
   assert.equal(toolState(tool('otto.git_push', 'Git', true, true, global), true), 'Runs without asking');
   assert.equal(toolState(post(), true), 'Asks first');
-  assert.equal(toolState(post(scoped), true), 'Scoped bot rules');
-  assert.equal(toolState(post({ auto_approved_by: [{ scope: 'global', narrowed: true }] }), true), 'Scoped bot rules');
+  assert.equal(toolState(post(scoped), true), 'Scoped Slack rules');
+  assert.equal(toolState(post({ auto_approved_by: [{ scope: 'global', narrowed: true }] }), true), 'Scoped Slack rules');
   assert.equal(toolState(post(global), true), 'Bot auto-approved');
   assert.equal(toolState(post(), false), 'Bot auto-approved');
   assert.equal(toolState({ ...post(global), person_only: true }, false), 'Asks first');

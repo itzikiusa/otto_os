@@ -389,6 +389,10 @@ In Otto: **Settings → Slack, Telegram & webhooks → Slack → Edit**:
   (several at once is fine). **Choose channel…** (with `channels:read`) fills the
   default channel the same way. Names are cached for 5 minutes; **Refresh names**
   reloads them.
+  To start workflows from posts made through a Slack user token, list the
+  sender's member ID explicitly and grant the receiving bot `users:read`.
+  Slack may mark these posts with a bot ID. Otto verifies the member with
+  Slack before forwarding a fresh post. Bot accounts and edits cannot start runs.
 - **Preferred CLI / Agent reply / Reply instructions** as desired (§5).
 - Tick **Enabled** → **Save**.
 
@@ -689,14 +693,16 @@ code: `crates/otto-channels/src/slack_api.rs` + `slack_tools.rs` +
 you enable them in the **MCP Control Plane** (Channels group).
 Enabling a tool lets an agent request a call. Bot posts and reactions ask
 by default. An auto-approve rule can cover bot calls in one thread, one
-workspace or everywhere. **Acting as you always requires your approval**
-for each agent post or reaction (`as=user` or `as=me`) and for each
-`slack_mark_unread`. The card identifies the account and destination.
+workspace or everywhere. Acting as you asks by default. To allow future
+posts or reactions in one channel, open the Slack tool in MCP, choose
+**Check Slack approval rules → As you**, enter the channel, then choose
+**Check policy → Allow this channel as you…**. Confirm the account and
+channel. Each action needs its own rule. DMs and `slack_mark_unread` always ask. The card identifies the account and destination.
 Otto resolves the Slack team ID before asking. Changing the default cannot
 move that approval to another team. If an `@handle` matches several members
 or the directory is incomplete, choose a member ID with `slack_find_user`
 and retry. Looking up the recipient does not open a DM.
-Check **MCP → Audit** for the rule applied to a bot call.
+Check **MCP → Audit** for the rule applied to a call.
 A provider's own tool permission prompt is separate from Otto's approval.
 
 **`as=bot`** (default) uses the workspace's Slack integration bot token

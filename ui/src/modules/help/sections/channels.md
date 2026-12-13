@@ -141,12 +141,14 @@ for the global ones.
 - **The bot must be in the channel.** Slack only delivers messages from
   channels the bot is a member of. For Telegram groups, turn privacy mode off
   and re-add the bot.
-- **Messages from bots are ignored on Slack.** Any message carrying a bot id —
-  Otto's own feed edits included — is skipped to prevent loops, so posts by
-  other Slack bots do not reach an agent. Join/leave notices are ignored too.
-- **Allowed users** is a comma-separated allowlist of channel user ids; other
-  senders are dropped silently. Blank allows everyone in the chat. Actions that
-  start workflows run as the daemon's owner.
+- **Slack user tokens.** Slack can attach a bot ID to a message posted
+  as a person. For these messages, add the member ID to **Allowed users**
+  and give the receiving bot `users:read`. Otto verifies the author before
+  forwarding the message. Bot replies and edits cannot start workflows.
+- **Allowed users** lists channel member IDs. A blank list blocks Slack
+  and Telegram senders unless you explicitly open access to everyone.
+  Opening access alone never admits a message carrying bot metadata.
+  Workflows run as the daemon's owner.
 - **Webhook**: slash commands are not treated as quick commands. The endpoint is
   reachable wherever the daemon listens — loopback (`127.0.0.1`) by default.
   Callback URLs pass Otto's outbound guard, so loopback, private and cloud

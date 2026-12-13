@@ -181,7 +181,9 @@
             <span class="chips">
               <span class="target mono"><Badge label={target} title={target} /></span>
               <Badge label={scope} title={scope} />
-              {#if slackBotTool(rule.target)}<Badge label="Bot only" title="Agents acting as you still need your approval" />{/if}
+              {#if rule.args_match?.slack_member_id}
+                <Badge label="Personal account" title="Only for this Slack member, team and channel" />
+              {:else if slackBotTool(rule.target)}<Badge label="Bot only" title="This rule covers the workspace bot" />{/if}
               {#if rule.allow_irreversible}<Badge tone="bad" label="Irreversible allowed" />{/if}
               {#if rule.irreversible && !rule.allow_irreversible}<Badge label="Inactive — irreversible not confirmed" />{/if}
               {#if rule.args_match && Object.keys(rule.args_match).length}

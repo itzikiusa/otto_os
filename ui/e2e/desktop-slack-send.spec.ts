@@ -44,7 +44,7 @@ test('PR ⋯ → Tell the author on Slack: prefilled, pick a person, Send posts 
   await expect(page.locator('.toast').filter({ hasText: 'Sent to Maya Levi' })).toBeVisible();
   const log = (await sent(page)) as { team: string; channel: string; text: string }[];
   expect(log).toHaveLength(1);
-  expect(log[0]).toMatchObject({ team: 'T1', channel: 'U2' });
+  expect(log[0]).toMatchObject({ team: 'T1', slack_member_id: 'U1', channel: 'U2' });
   expect(log[0].text).toContain('finished reviewing #51');
 });
 

@@ -1237,10 +1237,11 @@ nothing (an explicit one is still logged at warn).
 in line; `GET /workspaces/{wid}/workflow-runs/queue` returns it, and the chat
 acknowledgement above says how many runs are ahead.
 
-**Loop guard.** Slack drops any event carrying a `bot_id` (including the nested
-`message` of a `message_changed` edit) before it reaches the bridge; Telegram's
-`getUpdates` long-poll structurally never returns the bot's own sends — so
-neither adapter needs bot-detection logic to avoid the bot triggering itself.
+**Loop guard.** Otto ignores messages from Slack bots. Slack may also
+include a `bot_id` on a user-token post. Otto accepts a fresh post when
+the member ID is explicitly allowed and the receiving bot can verify the
+human author through `users.info` (requires `users:read`). Edits cannot
+start new runs. Telegram's `getUpdates` excludes the bot's own sends.
 The channel-binding path (only, since it has no keyword to require) adds a
 **second, defensive** guard on top: it never treats a message starting with the
 bot's own ack prefixes (`"🚀 Started workflow"`, `"⏳ Queued workflow"`; the

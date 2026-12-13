@@ -616,6 +616,7 @@ export interface McpSlackPreview {
   reason: string;
   rule_id?: Id;
   bot_channel_id?: string | null;
+  personal_target?: { team: string; channel: string; slack_member_id: string } | null;
 }
 
 /** `POST /mcp/auto-approve`. */

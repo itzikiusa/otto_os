@@ -1,7 +1,6 @@
 import type { McpApproval } from './api/types.ts';
 
-/** These tools support a Slack bot and a personal identity. Only the bot's
- *  calls can use an auto-approve rule from an agent session. */
+/** Dual-identity tools. General approval rules cover only the bot. */
 export function slackBotTool(name: string): boolean {
   const bare = name.replace(/^otto\./, '');
   return bare === 'slack_post_message' || bare === 'slack_react';

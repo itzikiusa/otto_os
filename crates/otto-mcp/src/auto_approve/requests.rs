@@ -110,13 +110,12 @@ impl CreateAutoApproveReq {
                 .map(str::to_string)
         };
         let args_match = validate_args_match(self.target_kind.as_str(), &target, self.args_match)?;
-        if args_match
-            .as_ref()
-            .is_some_and(|m| m.contains_key(SLACK_BOT_CHANNEL))
-            && self.scope != SCOPE_WORKSPACE
+        if args_match.as_ref().is_some_and(|m| {
+            m.contains_key(SLACK_BOT_CHANNEL) || m.contains_key(super::SLACK_MEMBER)
+        }) && self.scope != SCOPE_WORKSPACE
         {
             return Err(Error::Invalid(
-                "A resolved Slack bot channel requires a workspace rule.".into(),
+                "A resolved Slack channel requires a workspace rule.".into(),
             ));
         }
         let workspace_id = nonempty(&self.workspace_id);

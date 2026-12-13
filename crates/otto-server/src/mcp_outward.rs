@@ -343,18 +343,7 @@ pub(crate) async fn governed_invoke(
     // Same for a typed confirm, an outward routine / task, … (`governed_call_is_person_only`).
     let person_only_by_agent = !crate::ui_bridge::is_human(auth)
         && governed_call_is_person_only(ctx, &short, arguments).await;
-    let forced_approval = match &agent_gate {
-        crate::personal_agent_policy::AgentGate::ForceApproval { reason, risk } => {
-            Some((reason.clone(), *risk))
-        }
-        _ if person_only_by_agent => Some((
-            otto_mcp::outward::person_only_reason(&short).to_string(),
-            // A rule cannot cover a personal action. Report the same
-            // mandatory gate as other sensitive actions to every client.
-            "sensitive",
-        )),
-        _ => None,
-    };
+    let forced_approval = forced_approval_for(&agent_gate, person_only_by_agent, &short);
 
     // Git tools take a FRIENDLY repo reference (name / path / remote, or none
     // → the calling session's repo), resolved across every workspace the
@@ -437,6 +426,15 @@ pub(crate) async fn governed_invoke(
         Err(e) => return Ok(unresolved_audit(ctx, &mut audit, &e).await),
     };
     let arguments = slack.as_ref().map_or(arguments, |s| &s.write.arguments);
+    let (identity_gate, personal_rule) = identity_gate(
+        ctx,
+        auth,
+        &short,
+        arguments,
+        person_only_by_agent,
+        &agent_gate,
+    )
+    .await;
     let args_hash = canonical_hash(arguments);
     // The DECISION workspace (auto-approve scope, approval card, audit) is
     // established server-side, never taken from a caller's say-so: by here a
@@ -485,7 +483,7 @@ pub(crate) async fn governed_invoke(
         wait_seconds,
         dangerous,
         token_write_grant,
-        auto_rule: None,
+        auto_rule: personal_rule,
     };
     let (audit_id, decision) =
         match governance::run(governance::OTTO_TOOLS, &mut stages, dry_run).await? {
@@ -568,7 +566,7 @@ pub(crate) async fn governed_invoke(
         &short,
         arguments,
         decision,
-        person_only_by_agent,
+        identity_gate,
         session_ws.as_deref(),
     )
     .await;
@@ -608,6 +606,53 @@ pub(crate) async fn governed_invoke(
     }
 }
 
+fn forced_approval_for(
+    agent_gate: &crate::personal_agent_policy::AgentGate,
+    person_only_by_agent: bool,
+    short: &str,
+) -> Option<(String, &'static str)> {
+    match agent_gate {
+        crate::personal_agent_policy::AgentGate::ForceApproval { reason, risk } => {
+            Some((reason.clone(), *risk))
+        }
+        _ if person_only_by_agent => Some((
+            otto_mcp::outward::person_only_reason(short).to_string(),
+            // Keep the sensitive gate even when ordinary approvals are off.
+            // A personal Slack grant is checked after binding the recipient.
+            "sensitive",
+        )),
+        _ => None,
+    }
+}
+
+#[derive(PartialEq)]
+enum IdentityGate {
+    None,
+    Approval,
+    SlackGrant,
+}
+
+/// A person's explicit grant for their own Slack account and channel
+/// can satisfy only the identity gate, never a personal-agent policy.
+async fn identity_gate(
+    ctx: &ServerCtx,
+    auth: &AuthContext,
+    tool: &str,
+    args: &Value,
+    person_only: bool,
+    policy: &crate::personal_agent_policy::AgentGate,
+) -> (IdentityGate, Option<otto_state::McpAutoApproveRule>) {
+    if !person_only {
+        return (IdentityGate::None, None);
+    }
+    if matches!(policy, crate::personal_agent_policy::AgentGate::Pass) {
+        if let Some(rule) = slack::personal_rule(ctx, auth, tool, args).await {
+            return (IdentityGate::SlackGrant, Some(rule));
+        }
+    }
+    (IdentityGate::Approval, None)
+}
+
 /// Run a call the governance stages let through: a cross-workspace list tool
 /// reads the `agent_refs` directory; any other tool is the self-call, as
 /// the caller or — when a person (or their auto-approve rule) decided THIS
@@ -618,7 +663,7 @@ async fn execute_decided(
     short: &str,
     arguments: &Value,
     decision: governance::Decision,
-    person_only_by_agent: bool,
+    identity_gate: IdentityGate,
     session_ws: Option<&str>,
 ) -> otto_core::Result<Value> {
     if let Some(kind) = directory_kind(short) {
@@ -639,11 +684,14 @@ async fn execute_decided(
             decision,
             governance::Decision::Approved | governance::Decision::AutoApproved
         );
-    let as_ = if as_person && !person_only_by_agent {
+    let as_ = if as_person && identity_gate == IdentityGate::None {
         SelfCallAs::Caller(None)
-    } else if !person_only_by_agent {
+    } else if identity_gate == IdentityGate::None {
         SelfCallAs::Caller(self_call_binding(auth))
-    } else if decision == governance::Decision::Approved {
+    } else if decision == governance::Decision::Approved
+        || (identity_gate == IdentityGate::SlackGrant
+            && decision == governance::Decision::AutoApproved)
+    {
         // The person who approved THIS call (single-use card, bound to
         // the args hash and the requesting session) decided it.
         SelfCallAs::Caller(None)
@@ -714,13 +762,14 @@ impl governance::Stages for OttoStages<'_> {
         // The gate applies (before any opt-out rule) to a DANGEROUS tool
         // without a trusted token grant, under the global
         // `mcp_require_approval_dangerous`. A forced approval (sensitive
-        // action / agent rule) is never covered by an auto-approve rule.
+        // action / agent rule) never consults ordinary rules. Only a bound
+        // personal Slack grant can already be present at this stage.
         let gate_applies = approval_gated(self.dangerous, false, self.token_write_grant)
             && require_approval_dangerous(self.ctx).await
             && self.forced_approval.is_none();
         governance::ApprovalGate {
             needed: gate_applies || self.forced_approval.is_some(),
-            auto_approvable: gate_applies,
+            auto_approvable: gate_applies || self.auto_rule.is_some(),
         }
     }
 
@@ -731,14 +780,17 @@ impl governance::Stages for OttoStages<'_> {
     /// the second toggle. A lookup failure resolves to None ⇒ the call stays
     /// gated (fail closed).
     async fn auto_approve(&mut self) -> bool {
-        (self.auto_rule, self.approval_explanation) = crate::mcp_auto_approve::resolve_for_call(
-            self.ctx,
-            self.auth,
-            self.short,
-            self.ws,
-            self.slack.map_or(self.arguments, |s| &s.policy),
-        )
-        .await;
+        if self.forced_approval.is_none() {
+            (self.auto_rule, self.approval_explanation) =
+                crate::mcp_auto_approve::resolve_for_call(
+                    self.ctx,
+                    self.auth,
+                    self.short,
+                    self.ws,
+                    self.slack.map_or(self.arguments, |s| &s.policy),
+                )
+                .await;
+        }
         if let Some(rule) = &self.auto_rule {
             // Recorded on every terminal row below (dry-run and execution alike).
             self.audit.decision_reason = Some(otto_mcp::auto_approve::audit_reason(rule));

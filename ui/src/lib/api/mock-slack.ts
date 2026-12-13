@@ -61,7 +61,7 @@ export const slackMockRoutes: MockRoute[] = [
     handle: (_m, b) => {
       if (b?.as !== 'user' || !b?.channel || !b?.text) return { status: 400, json: { code: 'invalid', message: 'channel and text are required' } };
       const team = live(b.team) ?? 'T1';
-      sentLog().push({ team, channel: b.channel, text: b.text });
+      sentLog().push({ team, slack_member_id: b.slack_member_id, channel: b.channel, text: b.text });
       return { json: { channel: b.channel, ts: '1730800000.000200', permalink: 'https://acme.slack.com/archives/C1/p1730800000000200', as: 'user', team_id: team } };
     },
   },

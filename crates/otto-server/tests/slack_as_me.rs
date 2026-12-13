@@ -702,3 +702,90 @@ async fn slack_preview_uses_the_rule_gate_without_writing_approvals_or_messages(
         .await;
     assert_eq!(other, json!([]));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn personal_channel_grant_is_exact_and_shared_by_preview_and_execution() {
+    let d = boot().await;
+    let agent = d.agent_session(json!({})).await;
+    let path = "/mcp/auto-approve";
+    let tool = "slack_post_message";
+    let args = json!({"workspace_id":"ws1","team":"Acme","channel":"C00000001","as":"user","text":"example","thread_ts":"invalid"});
+    let preview = |args: &Value| {
+        d.send(
+            "POST",
+            &d.human,
+            "/mcp/auto-approve/slack-preview",
+            Some(json!({"tool":tool,"arguments":args})),
+        )
+    };
+    // Reproduce a global Slack toggle and an enabled Channels category.
+    // Neither is a grant to act under the connected user identity.
+    for (kind, target) in [("tool", tool), ("category", "Channels")] {
+        let (status, saved) = d
+            .send(
+                "POST",
+                &d.human,
+                path,
+                Some(json!({"target_kind":kind,"target":target,"scope":"global"})),
+            )
+            .await;
+        assert_eq!(status, 201, "{saved}");
+    }
+    let (_, before) = preview(&args).await;
+    assert_eq!(before["decision"], "mandatory", "{before}");
+    let filter = json!({"team":"T1","slack_member_id":"U1","channel":"C00000001"});
+    assert_eq!(before["personal_target"], filter);
+    let rule = json!({"target_kind":"tool","target":tool,"scope":"workspace","workspace_id":"ws1","args_match":filter});
+    assert_eq!(
+        d.send("POST", &agent, path, Some(rule.clone())).await.0,
+        403
+    );
+    let mut wrong = rule.clone();
+    wrong["args_match"]["slack_member_id"] = json!("U7");
+    assert_eq!(d.send("POST", &d.human, path, Some(wrong)).await.0, 403);
+    let (status, saved) = d.send("POST", &d.human, path, Some(rule)).await;
+    assert_eq!(status, 201, "{saved}");
+    for (key, value) in [
+        ("as", "me"),
+        ("as", "user"),
+        ("channel", " C00000001 "),
+        ("channel", "C00000002"),
+        ("team", "T2"),
+        ("channel", "D00000001"),
+    ] {
+        let mut input = args.clone();
+        input[key] = json!(value);
+        let (_, simulated) = preview(&input).await;
+        let env = d.invoke(&agent, tool, input).await;
+        if key == "as" || value.trim() == "C00000001" {
+            assert_eq!(simulated["rule_id"], saved["id"], "{simulated}");
+            assert_eq!(env["auto_approved_by"]["id"], saved["id"], "{env}");
+            // Stop before transport in the real self-call.
+            assert!(
+                env["content"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("thread_ts"),
+                "{env}"
+            );
+        } else {
+            assert_eq!(simulated["decision"], "mandatory", "{simulated}");
+            assert_eq!(env["decision"], "pending_approval", "{env}");
+        }
+    }
+    let mut forged = args.clone();
+    forged["slack_member_id"] = json!("U1");
+    assert_eq!(preview(&forged).await.0, 400);
+    assert!(d.invoke(&agent, tool, forged).await["auto_approved_by"].is_null());
+    let url = format!("{path}/{}", saved["id"].as_str().unwrap());
+    assert_eq!(
+        d.send("PATCH", &d.human, &url, Some(json!({"enabled":false})))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        d.invoke(&agent, tool, args).await["decision"],
+        "pending_approval"
+    );
+}

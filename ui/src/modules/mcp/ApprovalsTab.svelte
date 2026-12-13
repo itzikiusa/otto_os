@@ -477,7 +477,9 @@
               <pre class="args">{prettyArgs(a.args_redacted_json)}</pre>
             {/if}
           {/if}
-          {#if a.tool && a.workspace_id && slackBotTool(a.tool) && canAlwaysAllow(a) && auth.can('mcp', 'admin')}
+          {#if a.tool && a.workspace_id && slackBotTool(a.tool) && auth.can('mcp', 'admin') &&
+            (canAlwaysAllow(a) || (a.status === 'pending' && a.kind === 'tool_call' && a.server_name === 'otto' &&
+              !a.server_id && a.risk_label === 'sensitive' && a.requested_by === auth.me?.id))}
             <SlackRuleCheck tool={a.tool} approval={a} />
           {/if}
 

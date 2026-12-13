@@ -2488,10 +2488,10 @@ ts, `30m` / `6h` / `2d` / `1w`, RFC 3339 or `YYYY-MM-DD`. Tokens are never retur
 | GET /workspaces/{id}/integrations/slack/conversations?as=&team=&types=&q=&limit= | ws viewer | — | `{conversations: [{id, name, kind: channel\|private\|im\|mpim, user?, is_member?, topic?, num_members?}], truncated}` — bot: `conversations.list`; you: `users.conversations` (your channels, DMs named by person, group DMs). MCP: `otto.slack_list_conversations` |
 | GET /workspaces/{id}/integrations/slack/users?as=&team=&q= | ws viewer | — | `{users: [{id, name, handle, is_bot}]}` (≤ 50 matches of the cached member list). MCP: `otto.slack_find_user` |
 | GET /workspaces/{id}/integrations/slack/messages?channel=&as=&team=&thread_ts=&oldest=&latest=&limit=&cursor= | ws viewer | — | `{channel, thread_ts?, messages: [{ts, time, thread_ts?, user?, user_name?, text, subtype?, reply_count?, reactions?, files?}], next_cursor?, has_more}` oldest → newest; text decoded, mentions named, ≤ 4,000 chars each; `limit` ≤ 200 (default 50). MCP: `otto.slack_read_messages` |
-| POST /workspaces/{id}/integrations/slack/messages | ws editor (Outward) | `{as?, team?, channel, text, thread_ts?}` (`text` ≤ 40,000 chars) | `{channel, ts, thread_ts?, permalink?}` — `chat.postMessage`; `thread_ts` replies in a thread. MCP: `otto.slack_post_message` (approval-gated). `403` for `as` user/me from an agent's own credential (an agent session's token or MCP credential): the governed tool asks the person, checks the agent's own team grant first, and replays the approved call as the person |
+| POST /workspaces/{id}/integrations/slack/messages | ws editor (Outward) | `{as?, team?, channel, text, thread_ts?, slack_member_id?}` (`text` ≤ 40,000 chars) | `{channel, ts, thread_ts?, permalink?}` — `chat.postMessage`; `thread_ts` replies in a thread. MCP: `otto.slack_post_message` (approval-gated). `403` for `as` user/me from an agent's own credential (an agent session's token or MCP credential): the governed tool asks the person, checks the agent's own team grant first, and replays the approved call as the person |
 | GET /workspaces/{id}/integrations/slack/search?query=&team=&count=&page=&sort= | ws viewer | — | as you only: `{query, total, page, pages, matches: [{channel_id, channel_name, kind, ts, time, user?, user_name?, text, permalink?}]}` (`search.messages`, `sort` timestamp\|score, `count` ≤ 100). MCP: `otto.slack_search` |
 | GET /workspaces/{id}/integrations/slack/activity?team=&since=&limit= | ws viewer | — | as you only: `{since, since_time, mentions: Hit[], direct: Hit[], complete, note}` — messages mentioning you + your DM / group-DM traffic since `since` (default `24h`), newest first, `from_me` on your own; search-backed. MCP: `otto.slack_my_activity` |
-| POST /workspaces/{id}/integrations/slack/reactions | ws editor (Outward) | `{as?, team?, channel, ts, name}` | `{ok, channel, ts}` (`reactions.add`). MCP: `otto.slack_react` (approval-gated). `403` for `as` user/me from an agent's own credential (use the tool) |
+| POST /workspaces/{id}/integrations/slack/reactions | ws editor (Outward) | `{as?, team?, channel, ts, name, slack_member_id?}` | `{ok, channel, ts}` (`reactions.add`). MCP: `otto.slack_react` (approval-gated). `403` for `as` user/me from an agent's own credential (use the tool) |
 | POST /workspaces/{id}/integrations/slack/mark | ws editor (Outward) | `{team?, channel, ts, unread?}` | as you only: `{ok, channel, ts, cursor, unread}` — `conversations.mark` with the read cursor 1 µs before `ts` (`unread`, default) or at `ts` (`unread: false`). MCP: `otto.slack_mark_unread` (approval-gated). `403` from an agent's own credential (use the tool) |
 
 PUT with `enabled: true` returns **409 `conflict`** (Problem message names the other
@@ -4499,8 +4499,11 @@ workspace A's channel can never start workspace B's workflow. Net effect: only t
 *listing* is global — every path (1–3) can start only workflows of the receiving workspace, and
 the run reports through that same workspace's integration.
 
-Loop guard: Slack drops any event carrying a `bot_id` (including the nested `message` of a
-`message_changed` edit) before it reaches the bridge; Telegram's `getUpdates` long-poll
+Slack drops bot events, including nested edits. A fresh user-token post may also carry
+`bot_id`. It reaches the bridge only when the event's member ID is explicitly listed in
+`allowed_users` and `users.info` confirms the same active human member. The receiving
+bot needs `users:read`. A blank list with `open_to_all` cannot admit these posts.
+Telegram's `getUpdates` long-poll
 structurally never returns the bot's own outbound sends. The chat-binding path (only) adds a
 second, defensive guard: it never treats a message starting with the bot's own ack prefix
 (`"🚀 Started workflow"` / `"⏳ Queued workflow"`) as a binding trigger.
@@ -5188,19 +5191,28 @@ maps allows recovery from a missing or corrupt saved blob.
 | CP48 | POST /api/v1/mcp/profiles/{id}/default | mcp:admin + human credential | — | McpProfile — now the ONE default (`404` unknown id) |
 | CP40 | GET /api/v1/mcp/auto-approve | mcp:view | — | `{rules: McpAutoApproveRule[], categories: [{category, tools: [{name, irreversible, workspace_eligible, person_only}]}]}`. A tool with `workspace_eligible: false` cannot use workspace rules. As in CP24, `person_only: true` means every agent call requires a person's approval. A particular call can also require approval based on arguments or agent policy. |
 | CP41 | POST /api/v1/mcp/auto-approve | mcp:admin + human credential | `{scope, workspace_id?, session_id?, target_kind, target, allow_irreversible?, name?, enabled?, note?, args_match?}` | `201` McpAutoApproveRule (`400` invalid, `404` unknown workspace/session, `409` duplicate). Without `name`: `otto.<tool> — everywhere` / `this workspace` / `one session`; a rule narrowed by `args_match` never says "everywhere": `otto.<tool> — only when job = team/app and …` (with the scope first when it is a workspace or session), and the audit row's `decision_reason` names the same narrowing |
-| CP41a | POST /api/v1/mcp/auto-approve/slack-preview | mcp:admin + human credential + workspace editor | `{tool, arguments:{workspace_id,channel,as?,team?,…}, session_id?}` for `otto.slack_post_message` or `otto.slack_react` | `{decision, reason, rule_id?, bot_channel_id?}`. Agent-policy simulation returns `mandatory`, `denied`, `matched`, `allowed`, `ask` or `unavailable`. May look up a channel or member, never opens a DM, invokes a tool, logs a call or writes a rule or approval. |
+| CP41a | POST /api/v1/mcp/auto-approve/slack-preview | mcp:admin + human credential + workspace editor | `{tool, arguments:{workspace_id,channel,as?,team?,…}, session_id?}` for `otto.slack_post_message` or `otto.slack_react` | `{decision, reason, rule_id?, bot_channel_id?, personal_target?:{team,channel,slack_member_id}}`. Agent-policy simulation returns `mandatory`, `denied`, `matched`, `allowed`, `ask` or `unavailable`. May look up a channel or member, never opens a DM, invokes a tool, logs a call or writes a rule or approval. |
 | CP42 | PATCH /api/v1/mcp/auto-approve/{id} | mcp:admin + human credential | `{name?, enabled?, allow_irreversible?, note?}` | McpAutoApproveRule |
 | CP43 | DELETE /api/v1/mcp/auto-approve/{id} | mcp:admin + human credential | — | `204` (`404` unknown id) |
 
-Governed personal Slack writes bind the resolved team ID before approval. A handle must identify exactly one active member across a complete directory. A collision requires an explicit member ID. Approval and execution use the same member ID without opening a DM during resolution. A new workspace-only Slack post or reaction rule can constrain `args_match.slack_bot_channel_id` to a resolved C or G conversation ID. Only Otto supplies that match field. Existing `as` and `channel` filters still require exact spelling. Acting as a person requires fresh consent for agent calls.
+Governed personal Slack writes bind the resolved team ID before approval. A handle must identify exactly one active member across a complete directory. A collision requires an explicit member ID. Approval and execution use the same member ID without opening a DM during resolution. A new workspace-only Slack post or reaction rule can constrain `args_match.slack_bot_channel_id` to a resolved C or G conversation ID. Only Otto supplies that match field. Existing `as` and `channel` filters still require exact spelling. Agent actions as a person require fresh consent by default.
+
+A personal post or reaction preview may return a `personal_target`. A human MCP admin
+can pass that object as CP41 `args_match` for the same tool in one Otto workspace.
+It must contain exactly the connected Slack team ID, the author's member ID and a
+`C…` channel ID. Only the creator's calls qualify. Agent policies, team grants,
+read-only restrictions and audit still apply. DMs and read cursor changes always ask.
+The daemon derives `slack_member_id` for governed posts and reactions, rejects a
+caller-supplied value, includes it in the approval hash and forwards it to the
+messages or reactions route as an optional identity assertion. That route checks the
+actual token's team and member via `auth.test` before sending. A mismatch returns 403.
 
 **Auto-approve narrowing (`args_match`, migration 0268).** A per-tool rule may
 carry `args_match: { [argument]: string }`: it then covers only a call whose
 RESOLVED arguments (friendly references already turned into ids) carry each of
 those values, compared as strings — e.g. `otto.argocd_action` with
 `{ "connection_id": "<id>", "app": "shop", "action": "refresh" }`. Keys must be
-properties of the tool's input schema (or the derived Slack bot channel
-field above) and values non-empty (400 otherwise);
+properties of the tool's input schema (or the derived Slack fields above) and values non-empty (400 otherwise);
 a category rule takes none (400). Set on create only (`POST`; delete and re-create to change it).
 Narrowed rules never count as the catalog's per-tool Auto-approve switch. The
 uniqueness of a rule includes `args_match`, so several narrowed rules can
