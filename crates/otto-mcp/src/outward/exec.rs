@@ -730,7 +730,14 @@ fn slack_route(tool: &str, args: &Value) -> Option<Result<SelfCall, Error>> {
                 arg_str(args, "text")?;
                 SelfCall::post(
                     format!("{base}/messages"),
-                    body(&["as", "team", "channel", "text", "thread_ts"]),
+                    body(&[
+                        "as",
+                        "team",
+                        "channel",
+                        "text",
+                        "thread_ts",
+                        "slack_member_id",
+                    ]),
                 )
             }
             "react" => {
@@ -739,7 +746,7 @@ fn slack_route(tool: &str, args: &Value) -> Option<Result<SelfCall, Error>> {
                 }
                 SelfCall::post(
                     format!("{base}/reactions"),
-                    body(&["as", "team", "channel", "ts", "name"]),
+                    body(&["as", "team", "channel", "ts", "name", "slack_member_id"]),
                 )
             }
             "mark_unread" => {

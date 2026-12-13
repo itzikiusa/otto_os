@@ -37,6 +37,7 @@ pub const TARGET_CATEGORY: &str = "category";
 
 /// A server-derived field only. Existing filters on "as" and "channel"
 /// still compare the original argument spelling exactly.
+pub const SLACK_MEMBER: &str = "slack_member_id";
 pub const SLACK_BOT_CHANNEL: &str = "slack_bot_channel_id";
 
 pub fn valid_bot_channel_id(id: &str) -> bool {
@@ -379,6 +380,21 @@ pub fn validate_args_match(
         .find(|s| s["name"] == format!("otto.{target}"))
         .and_then(|s| s.pointer("/inputSchema/properties"))
         .and_then(Value::as_object);
+    if want.contains_key(SLACK_MEMBER) {
+        if !matches!(target, "slack_post_message" | "slack_react")
+            || want.len() != 3
+            || !want.get("team").is_some_and(|s| s.starts_with('T'))
+            || !want
+                .get("channel")
+                .is_some_and(|s| s.starts_with('C') && valid_bot_channel_id(s))
+            || !want[SLACK_MEMBER].starts_with(['U', 'W'])
+        {
+            return Err(Error::Invalid(
+                "Personal Slack rules require a team ID, member ID and channel ID.".into(),
+            ));
+        }
+        return Ok(Some(want));
+    }
     for (k, v) in &want {
         if k == SLACK_BOT_CHANNEL
             && matches!(target, "slack_post_message" | "slack_react")

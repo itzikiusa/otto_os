@@ -335,8 +335,12 @@ A category's ⋯ menu offers **Auto-approve eligible _category_ writes** (a glob
 - With `mcp_require_approval_dangerous` off, ordinary writes run without a prompt
   (audited `allowed`). Sensitive actions and explicit agent rules can still require approval.
 - **Slack identity matters.** Agent posts and reactions as the bot can match a rule.
-  Agent calls acting as you (`as=user`, `as=me` or `slack_mark_unread`) always ask.
-  If a bot call still asks, open the Slack tool's **Details → Check Slack approval rules**.
+  Agent calls acting as you ask by default. For `as=user` or `as=me`, a separate
+  rule can cover one action in one channel for your Slack account and Otto
+  workspace. Select **As you**, check the policy and confirm **Allow this channel
+  as you…**. This includes future replies in the channel. Direct messages and
+  `slack_mark_unread` always ask. Existing bot rules never grant personal access.
+  To check either sender, open the Slack tool's **Details → Check Slack approval rules**.
   Choose the sender, channel and optional session, then **Check policy**. This can read
   Slack's directory but sends no message and creates no approval or rule.
   Exact rules distinguish an omitted sender from `as=bot`, and `daily` from `#daily`.

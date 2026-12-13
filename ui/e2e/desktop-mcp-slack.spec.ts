@@ -12,6 +12,7 @@ const now = new Date().toISOString();
 async function fixture(page: Page) {
   const { ctx, base } = await apiCtx();
   const workspace = await seedWorkspace(ctx, base, 'Studio');
+  const me = await (await ctx.get(`${base}/api/v1/auth/me`)).json();
   await ctx.dispose();
   const approval: McpApproval = {
     id: 'personal',
@@ -22,7 +23,7 @@ async function fixture(page: Page) {
     tool,
     title: 'Post a Slack message',
     status: 'pending',
-    requested_by: 'fixture',
+    requested_by: me.user.id,
     requested_by_kind: 'mcp_server',
     risk_label: 'sensitive',
     created_at: now,
@@ -36,6 +37,7 @@ async function fixture(page: Page) {
       workspace_id: workspace,
       as: 'user',
       team: 'T00000001',
+      slack_member_id: 'U00000001',
       channel: '#daily',
       thread_ts: '1.23',
       text,
@@ -95,10 +97,12 @@ async function fixture(page: Page) {
   });
   await page.route('**/api/v1/mcp/auto-approve/slack-preview', (route) => {
     const { arguments: a } = route.request().postDataJSON();
+    expect(a).not.toHaveProperty('slack_member_id');
     return route.fulfill({
       json:
         a.as === 'user'
-          ? { decision: 'mandatory', reason: 'Acting as you always asks.' }
+          ? { decision: 'mandatory', reason: 'Your account needs a channel rule.',
+              personal_target: { team: 'T00000001', slack_member_id: 'U00000001', channel: 'C00000001' } }
           : {
               decision: 'ask',
               reason: 'No bot rule matched. The sender was omitted.',
@@ -288,7 +292,13 @@ test('Slack preview creates nothing before explicit confirmation and never appro
   await dialog.getByLabel('Sender', { exact: true }).selectOption('user');
   await expect(dialog.getByText('Allow this bot channel…')).toHaveCount(0);
   await dialog.getByRole('button', { name: 'Check policy' }).click();
-  await expect(dialog).toContainText('Acting as you always asks');
+  await expect(dialog).toContainText('Your account needs a channel rule');
+  await dialog.getByText('Allow this channel as you…').click();
+  const personal = page.getByRole('dialog', { name: 'Allow this channel as you?' });
+  await expect(personal).toContainText('U00000001 in T00000001');
+  await expect(personal).toContainText('C00000001');
+  await personal.getByRole('button', { name: 'Cancel' }).click();
+  expect(posts).toEqual([]);
   await dialog.getByLabel('Sender', { exact: true }).selectOption('');
   await dialog.getByRole('button', { name: 'Check policy' }).click();
   await dialog.getByText('Allow this bot channel…').click();
@@ -303,6 +313,15 @@ test('Slack preview creates nothing before explicit confirmation and never appro
     workspace_id: workspace,
     target: tool,
     args_match: { slack_bot_channel_id: 'C00000001' },
+  });
+  await dialog.getByLabel('Sender', { exact: true }).selectOption('user');
+  await dialog.getByRole('button', { name: 'Check policy' }).click();
+  await dialog.getByText('Allow this channel as you…').click();
+  await personal.getByRole('button', { name: 'Create rule' }).click();
+  await expect.poll(() => posts.length).toBe(2);
+  expect(posts[1]).toMatchObject({
+    scope: 'workspace', workspace_id: workspace, target: tool,
+    args_match: { team: 'T00000001', slack_member_id: 'U00000001', channel: 'C00000001' },
   });
   expect(writes).toEqual([]);
 });
@@ -322,5 +341,13 @@ test('Approval review shows full personal thread reply and keeps technical data 
   await card.getByText('Redacted arguments').click();
   await expect(card.locator('pre')).toContainText('thread_ts');
   await expect(page.getByTestId('mcp-approve-always')).toHaveCount(0);
+  await page.getByText('Check Slack approval rules').click();
+  await page.getByRole('button', { name: 'Check policy' }).click();
+  await page.getByRole('button', { name: 'Allow this channel as you…' }).click();
+  const confirm = page.getByRole('dialog', { name: 'Allow this channel as you?' });
+  await expect(confirm).toContainText('U00000001 in T00000001');
+  await expectFullyInViewport(page, confirm, 'Personal confirmation');
+  await page.screenshot({ path: info.outputPath('personal-confirm.png'), animations: 'disabled' });
+  await confirm.getByRole('button', { name: 'Cancel' }).click();
   expect(writes).toEqual([]);
 });

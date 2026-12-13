@@ -5,7 +5,7 @@
   // the footer states where the message goes and that it posts as you, and
   // Send is the confirmation. Nothing is sent before Send.
   import { api } from '../../api/client';
-  import type { SlackConv, SlackDirUser, SlackMeTeam, SlackPosted, SlackTeamsResp } from '../../api/types';
+  import type { SlackConv, SlackDirUser, SlackMeTeam, SlackPosted, SlackPostRequest, SlackTeamsResp } from '../../api/types';
   import { slackSend } from '../../slackSend.svelte';
   import { ws } from '../../stores/workspace.svelte';
   import { router } from '../../router.svelte';
@@ -112,7 +112,10 @@
     sending = true;
     sendError = '';
     try {
-      const posted = await api.post<SlackPosted>(`${base(id)}/messages`, { as: 'user', team: team.team_id, channel: r.id, text: text.trim() });
+      const request: SlackPostRequest = {
+        as: 'user', team: team.team_id, slack_member_id: team.user_id, channel: r.id, text: text.trim(),
+      };
+      const posted = await api.post<SlackPosted>(`${base(id)}/messages`, request);
       const link = posted.permalink;
       toasts.push('success', `Sent to ${r.label}`, `As ${team.user} in ${team.team}`, 8000,
         link ? { action: { label: 'Open in Slack', run: () => openExternal(link) } } : {});

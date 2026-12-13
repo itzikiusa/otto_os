@@ -238,8 +238,10 @@
       <p class="t-full">{#each descParts(detail.description) as part, i (i)}{#if part.code}<code>{part.text}</code>{:else}{part.text}{/if}{/each}</p>
     {/if}
     <p class="dim small">{toolState(detail, approvalsOn)}{detail.mutating ? ' · can change things' : ' · read-only'}{detail.irreversible ? ' · irreversible' : ''}</p>
-    {#if bot || personal}
-      <p class="small">Agents must ask each time they act as you in Slack.{bot ? ' Auto-approval covers the workspace bot only.' : ''}</p>
+    {#if bot}
+      <p class="small">To allow actions as you, check the Slack approval rules below. Choose “As you” and a channel. Direct messages always ask.</p>
+    {:else if personal}
+      <p class="small">Agents need your approval every time they use this tool.</p>
     {:else if detail.person_only}
       <p class="small">Agents need your approval every time they use this tool.</p>
     {/if}
@@ -256,7 +258,7 @@
         {@const full = rules.find((r) => r.id === rule.id)}
         <div class="rule-info small">
           <button class="link" disabled={!full} onclick={() => void showRule(rule.id)}>{rule.name} <Icon name="chevronRight" size={12} /></button>
-          <span>{ruleScope(rule, full)}{bot ? ' · Bot only' : ''}</span>
+          <span>{ruleScope(rule, full)}{full?.args_match?.slack_member_id ? ' · Personal account' : bot && full ? ' · Bot only' : ''}</span>
           {#if full?.args_match}
             {#each Object.entries(full.args_match) as [key, value]}
               <span>{key === 'slack_bot_channel_id' ? 'Resolved channel' : key} = <bdi>{value}</bdi></span>

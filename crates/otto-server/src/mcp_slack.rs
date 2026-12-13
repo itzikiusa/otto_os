@@ -18,9 +18,9 @@ pub(crate) struct BoundWrite {
 }
 
 fn validate(args: &Value) -> Result<(), Error> {
-    if args.get(aa::SLACK_BOT_CHANNEL).is_some() {
+    if args.get(aa::SLACK_BOT_CHANNEL).is_some() || args.get(aa::SLACK_MEMBER).is_some() {
         return Err(Error::Invalid(
-            "The resolved channel is supplied by Otto.".into(),
+            "Otto supplies the resolved Slack channel and member.".into(),
         ));
     }
     Ok(())
@@ -66,24 +66,71 @@ async fn bind(
     validate(args)?;
     // Do not add a conversations.list request for every bot post. Resolve
     // names only for a channel-bound rule or an explicit policy preview.
+    let personal = matches!(args["as"].as_str().map(str::trim), Some("user" | "me"));
+    let key = if personal {
+        aa::SLACK_MEMBER
+    } else {
+        aa::SLACK_BOT_CHANNEL
+    };
     let resolve_channel = preview
         || (tool != "slack_mark_unread"
-            && args["as"]
-                .as_str()
-                .is_none_or(|a| matches!(a.trim(), "" | "bot"))
             && repo(ctx).cached_list().await.is_ok_and(|rules| {
                 rules.iter().any(|r| {
                     r.enabled
                         && r.target == tool
+                        && (!personal || r.created_by == auth.effective_user.id)
                         && r.workspace_id.as_deref() == args["workspace_id"].as_str()
-                        && r.args_match
-                            .as_ref()
-                            .is_some_and(|m| m.contains_key(aa::SLACK_BOT_CHANNEL))
+                        && r.args_match.as_ref().is_some_and(|m| m.contains_key(key))
                 })
             }));
     let write = bind_write(ctx, auth, tool, args, resolve_channel).await?;
     let policy = rule_args(args, write.bot_channel_id.as_deref());
     Ok(BoundWrite { write, policy })
+}
+
+/// Personal grants are separate from all bot, category, and token grants.
+/// Compare the server-bound identity and recipient, never caller spellings.
+fn personal_target(args: &Value) -> Option<Value> {
+    let member = args[aa::SLACK_MEMBER].as_str()?;
+    let team = args["team"].as_str()?;
+    let channel = args["channel"].as_str()?;
+    (channel.starts_with('C') && aa::valid_bot_channel_id(channel))
+        .then(|| json!({"team":team, "channel":channel, "slack_member_id":member}))
+}
+
+pub(crate) async fn personal_rule(
+    ctx: &ServerCtx,
+    auth: &AuthContext,
+    tool: &str,
+    args: &Value,
+) -> Option<otto_state::McpAutoApproveRule> {
+    if !matches!(tool, "slack_post_message" | "slack_react")
+        || auth.real_user.id != auth.effective_user.id
+    {
+        return None;
+    }
+    let target = personal_target(args)?;
+    let mut call = aa::call_for(tool);
+    call.workspace_id = args["workspace_id"].as_str();
+    call.args = Some(&target);
+    repo(ctx)
+        .cached_list()
+        .await
+        .ok()?
+        .iter()
+        .find(|r| {
+            r.scope == aa::SCOPE_WORKSPACE
+                && r.target_kind == aa::TARGET_TOOL
+                && r.created_by == auth.effective_user.id
+                && r.args_match.as_ref().is_some_and(|f| {
+                    f.len() == 3
+                        && f.contains_key(aa::SLACK_MEMBER)
+                        && f.contains_key("channel")
+                        && f.contains_key("team")
+                })
+                && aa::covers(r, &call)
+        })
+        .cloned()
 }
 
 #[derive(Deserialize)]
@@ -157,7 +204,21 @@ pub async fn preview(
         AgentGate::Pass => {}
     }
     if otto_mcp::outward::call_is_person_only(tool, args) {
-        return outcome("mandatory", otto_mcp::outward::person_only_reason(tool));
+        let reason = otto_mcp::outward::person_only_reason(tool);
+        let bound = match bind(&ctx, &auth, tool, args, true).await {
+            Ok(v) => v,
+            Err(Error::Invalid(e)) if args["team"].is_null() => return outcome("mandatory", &e),
+            Err(e) => return outcome("unavailable", &e.to_string()),
+        };
+        let resolved = &bound.write.arguments;
+        if let Some(rule) = personal_rule(&ctx, &auth, tool, resolved).await {
+            return Ok(Json(
+                json!({"decision":"matched","reason":aa::audit_reason(&rule),"rule_id":rule.id}),
+            ));
+        }
+        return Ok(Json(
+            json!({"decision":"mandatory","reason":reason,"personal_target":personal_target(resolved)}),
+        ));
     }
     if !mcp_outward::require_approval_dangerous(&ctx).await {
         return outcome(

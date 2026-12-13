@@ -382,6 +382,10 @@ fn the_digest_keeps_only_recent_hits_and_flags_my_own() {
 async fn as_me_without_a_team_uses_the_workspace_then_global_default() {
     let (slack, calls) = mock::serve(
         vec![
+            (
+                "auth.test",
+                json!({"ok":true,"user_id":"U1","team_id":"T1"}),
+            ),
             ("users.list", json!({"ok": true, "members": []})),
             (
                 "chat.postMessage",
@@ -474,6 +478,24 @@ async fn as_me_without_a_team_uses_the_workspace_then_global_default() {
     )
     .await;
     assert_eq!(body["team_id"], "T1");
+
+    // A governed send pins the actual token's member and team. A token
+    // replacement between approval and execution must stop before posting.
+    for (team, member, expected) in [("T1", "U1", 200), ("T1", "U5", 403), ("T2", "U5", 403)] {
+        calls.lock().unwrap().clear();
+        let (st, body) = send(
+            reqwest::Method::POST,
+            format!("{api}/workspaces/ws1/integrations/slack/messages"),
+            Some(json!({"as":"user","team":team,"slack_member_id":member,
+                "channel":"C0123ABCD","text":"hello"})),
+        )
+        .await;
+        assert_eq!(st, expected, "{body}");
+        assert_eq!(
+            mock::methods(&calls).contains(&"chat.postMessage".to_string()),
+            expected == 200
+        );
+    }
 
     // Disconnecting T2 drops the ws1 override: ws1 falls back to global.
     let (st, _) = send(

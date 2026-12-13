@@ -239,6 +239,24 @@ pub async fn create_rule(
     if let Some(id) = &new.session_id {
         session_labels(&ctx, id).await.map_err(ApiError)?;
     }
+    if let Some(filter) = new
+        .args_match
+        .as_ref()
+        .filter(|f| f.contains_key(aa::SLACK_MEMBER))
+    {
+        otto_channels::slack_user_tokens::refuse_impersonation(&auth).map_err(ApiError)?;
+        let teams = otto_channels::slack_user_tokens::list(&ctx.secrets, &user.id)
+            .await
+            .map_err(ApiError)?;
+        if !teams
+            .iter()
+            .any(|t| t.team_id == filter["team"] && t.user_id == filter[aa::SLACK_MEMBER])
+        {
+            return Err(ApiError(Error::Forbidden(
+                "Choose your own connected Slack account.".into(),
+            )));
+        }
+    }
     let rule = repo(&ctx).create(new).await.map_err(ApiError)?;
     ctx.audit(aa::catalog::change(&user, "create", &rule)).await;
     Ok((StatusCode::CREATED, Json(rule_view(&ctx, &rule).await)))
@@ -256,6 +274,17 @@ pub async fn update_rule(
 ) -> ApiResult<Json<Value>> {
     require_human(&auth).map_err(ApiError)?;
     let cur = repo(&ctx).get(&id).await.map_err(ApiError)?;
+    if req.enabled == Some(true)
+        && cur
+            .args_match
+            .as_ref()
+            .is_some_and(|f| f.contains_key(aa::SLACK_MEMBER))
+        && (cur.created_by != user.id || auth.real_user.id != user.id)
+    {
+        return Err(ApiError(Error::Forbidden(
+            "Only the Slack account owner can enable this rule.".into(),
+        )));
+    }
     let patch = req.validate(&cur).map_err(ApiError)?;
     let rule = repo(&ctx).update(&id, &patch).await.map_err(ApiError)?;
     if rule != cur {

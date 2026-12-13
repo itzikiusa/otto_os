@@ -18,6 +18,7 @@ use tracing::{debug, error, info, warn};
 use crate::adapter::{Adapter, Inbound, InboundAttachment};
 use crate::bridge::Bridge;
 use crate::health::Health;
+use crate::slack_api::{SlackApi, SLACK_API};
 
 /// Strip a secret-bearing URL out of an error/log string. Slack's external-upload
 /// URL and the Socket Mode WSS URL carry single-use tickets in their query
@@ -1114,7 +1115,11 @@ pub async fn run(
                     // Nothing to forward (bot feed edits, deletions, joins,
                     // unfurls): ACK and remember it, with no admission permit
                     // or ingress ticket (backend-correctness-5-04).
-                    let skipped = if duplicate { None } else { drop_reason(event) };
+                    let skipped = if duplicate {
+                        None
+                    } else {
+                        drop_reason(event, &integ.allowed_users)
+                    };
                     if let Some(why) = skipped {
                         debug!("slack: {why}; acknowledged without admission");
                         seen.lock().await.insert(dedup_key.clone(), DEDUP_CAP);
@@ -1153,6 +1158,7 @@ pub async fn run(
                             let event = event.clone();
                             let integ = integ.clone();
                             let bridge = Arc::clone(&bridge);
+                            let bot_token = bot_token.clone();
                             let adapter = SlackAdapter::new(bot_token.clone());
                             let acks = notice_acks.clone();
                             let seen = seen.clone();
@@ -1160,7 +1166,13 @@ pub async fn run(
                             pending.lock().await.insert(dedup_key.clone());
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                let notice = settle_busy(&event, &integ, &bridge, &adapter);
+                                let notice = async {
+                                    if verified_sender(&event, &bot_token, SLACK_API).await {
+                                        settle_busy(&event, &integ, &bridge, &adapter).await
+                                    } else {
+                                        Ok(())
+                                    }
+                                };
                                 if acknowledge_rejection(notice, &acks, envelope_id).await {
                                     seen.lock().await.insert(dedup_key.clone(), DEDUP_CAP);
                                 }
@@ -1198,8 +1210,10 @@ pub async fn run(
                                 let adapter = Arc::new(
                                     SlackAdapter::new(bot_token.clone()).for_message(ts.as_deref()),
                                 ) as Arc<dyn Adapter>;
-                                handle_event(&event, &integ, &bot_token, adapter, bridge, permit)
-                                    .await;
+                                handle_event(
+                                    &event, &integ, &bot_token, SLACK_API, adapter, bridge, permit,
+                                )
+                                .await;
                             });
                         }
                         None => {} // already admitted/delivered: ACK the retry
@@ -1339,17 +1353,25 @@ async fn open_socket_mode_connection(
 /// first, so the mirror's own feed edits each took a conversation permit and
 /// an ingress ticket, queued behind a running turn, and after a handful the
 /// person's next message was refused as "busy".
-fn drop_reason(event: &serde_json::Value) -> Option<&'static str> {
+fn drop_reason(event: &serde_json::Value, allowed_users: &str) -> Option<&'static str> {
     // Only message + app_mention events.
     if !matches!(event["type"].as_str(), Some("message" | "app_mention")) {
         return Some("non-message event");
     }
-    // Loop prevention. Never forward the bot's own messages, including the
-    // nested message of an edit (`message_changed`): the mirror edits its
-    // "working…" feed every couple of seconds, and each edit emits a
-    // message_changed event authored by the bot. Without this the relay would
-    // feed its own output back to the agent in a tight loop.
-    if event["bot_id"].is_string() || event["message"]["bot_id"].is_string() {
+    // A user-token post can carry BOTH the human member id and the
+    // posting app's bot_id. Only consider fresh posts by explicitly listed
+    // members. Neither open_to_all nor a nested edit qualifies. The worker
+    // verifies the member with Slack before any reply or attachment I/O.
+    if event["subtype"] == "bot_message"
+        || event["message"]["bot_id"].is_string()
+        || (event["bot_id"].is_string()
+            && (!event["subtype"].is_null()
+                || !crate::bridge::user_allowed(
+                    allowed_users,
+                    false,
+                    event["user"].as_str().unwrap_or(""),
+                )))
+    {
         return Some("bot message (loop prevention)");
     }
     // Policy: accept ALL user messages. We never drop a message for having an
@@ -1406,6 +1428,33 @@ pub(crate) fn slack_inbound(event: &serde_json::Value, integ: &Integration) -> I
     }
 }
 
+/// A bot account can also have a U… member id. Verify the actual author
+/// off the Socket Mode reader, including before sending a busy notice.
+async fn verified_sender(event: &serde_json::Value, bot_token: &str, api_base: &str) -> bool {
+    if !event["bot_id"].is_string() {
+        return true;
+    }
+    let Some(user) = event["user"].as_str() else {
+        return false;
+    };
+    match SlackApi::with_base(bot_token, api_base)
+        .call("users.info", &[("user", user.to_owned())])
+        .await
+    {
+        Ok(v) => {
+            let member = &v["user"];
+            member["id"] == user
+                && member["is_bot"] == false
+                && member["is_app_user"] != true
+                && member["deleted"] != true
+        }
+        Err(e) => {
+            warn!(%user, "slack: cannot verify app-posted message author (users:read required): {e}");
+            false
+        }
+    }
+}
+
 /// A message the inbound queue refused as busy: an admitted sender is told
 /// to send it again ([`BUSY_REPLY`](crate::admission::BUSY_REPLY)); a sender
 /// the allow-list turns away gets no reply but is recorded as turned away,
@@ -1441,6 +1490,7 @@ async fn handle_event(
     event: &serde_json::Value,
     integ: &Integration,
     bot_token: &str,
+    api_base: &str,
     adapter: Arc<dyn Adapter>,
     bridge: Arc<Bridge>,
     permit: crate::admission::WorkPermit,
@@ -1448,7 +1498,7 @@ async fn handle_event(
     let event_type = event["type"].as_str().unwrap_or("");
     // The listener already skipped these before admission; kept here so a
     // direct caller can never forward one.
-    if let Some(why) = drop_reason(event) {
+    if let Some(why) = drop_reason(event, &integ.allowed_users) {
         debug!(event_type, "slack: skipped: {why}");
         return;
     }
@@ -1475,6 +1525,9 @@ async fn handle_event(
         return;
     }
 
+    if !verified_sender(event, bot_token, api_base).await {
+        return;
+    }
     let Some(inbound) = with_attachments(event, inbound, bot_token).await else {
         info!(event_type, "slack: no text or attachments, skipping");
         return;
@@ -1969,7 +2022,7 @@ mod tests {
                    "message": {"user": "U1", "text": "see https://x"}}),
         ];
         for e in &dropped {
-            assert!(drop_reason(e).is_some(), "{e} must be dropped");
+            assert!(drop_reason(e, "U1").is_some(), "{e} must be dropped");
         }
         let kept = [
             json!({"type": "message", "user": "U1", "text": "hi"}),
@@ -1979,7 +2032,7 @@ mod tests {
                    "message": {"user": "U1", "text": "fixed", "edited": {"ts": "2", "user": "U1"}}}),
         ];
         for e in &kept {
-            assert_eq!(drop_reason(e), None, "{e} must be forwarded");
+            assert_eq!(drop_reason(e, "U1"), None, "{e} must be forwarded");
         }
     }
 
@@ -2160,6 +2213,7 @@ mod tests {
             &stranger,
             &integ,
             "xoxb-test",
+            SLACK_API,
             adapter(),
             bridge.clone(),
             permit("1.1"),
@@ -2210,6 +2264,7 @@ mod tests {
             &owner_msg,
             &integ,
             "xoxb-test",
+            SLACK_API,
             adapter(),
             bridge.clone(),
             permit("1.4"),
@@ -2218,6 +2273,44 @@ mod tests {
         assert_eq!(*seen.started.lock().unwrap(), ["run PR Reviewer: go"]);
         assert_eq!(seen.noted.lock().unwrap().len(), 2, "no note for the owner");
         assert!(listed("U1").is_none());
+
+        // Slack attaches app + bot metadata even when a user token posts
+        // the exact same command under the same member id as a manual post.
+        let mut posted = message("U1", "1.5", "<@UBOT>\nAction: Workflow\nName: PR Reviewer");
+        posted["bot_id"] = serde_json::json!("BAPP");
+        posted["app_id"] = serde_json::json!("AAPP");
+        posted["bot_profile"] = serde_json::json!({"id":"BAPP","app_id":"AAPP"});
+        use crate::slack_api::tests::mock;
+        use serde_json::json;
+        assert!(drop_reason(&posted, "").is_some());
+        assert!(drop_reason(&posted, "U2").is_some());
+        assert!(drop_reason(&posted, "u1").is_none());
+        let mut subtype = posted.clone();
+        subtype["subtype"] = json!("bot_message");
+        assert!(drop_reason(&subtype, "U1").is_some());
+        for reply in [
+            json!({"ok":true,"user":{"id":"U1","is_bot":true}}),
+            json!({"ok":true,"user":{"id":"U2","is_bot":false}}),
+            json!({"ok":false,"error":"missing_scope"}),
+            json!({"ok":true,"user":{"id":"U1","is_bot":false}}),
+        ] {
+            let (base, calls) = mock::serve(vec![("users.info", reply)], "").await;
+            handle_event(
+                &posted,
+                &integ,
+                "xoxb-test",
+                &base,
+                adapter(),
+                bridge.clone(),
+                permit("1.5"),
+            )
+            .await;
+            assert_eq!(mock::params(&calls, "users.info")["user"], "U1");
+        }
+        assert_eq!(
+            *seen.started.lock().unwrap(),
+            ["run PR Reviewer: go", "Action: Workflow\nName: PR Reviewer"]
+        );
 
         crate::health::remove(&ws.id, Channel::Slack);
         drop((bridge, manager, pool));

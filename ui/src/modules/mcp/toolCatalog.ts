@@ -60,7 +60,7 @@ export function toolState(t: CatalogTool, approvalsOn: boolean): string {
   if (!approvalsOn || t.approval_exempt || rules.some((r) => r.scope === 'global' && !r.narrowed)) {
     return bot ? 'Bot auto-approved' : 'Runs without asking';
   }
-  if (rules.length) return bot ? 'Scoped bot rules' : 'Scoped rules';
+  if (rules.length) return bot ? 'Scoped Slack rules' : 'Scoped rules';
   return 'Asks first';
 }
 
