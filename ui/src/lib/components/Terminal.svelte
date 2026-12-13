@@ -252,6 +252,7 @@
   import { canAutoFocus } from '../dialogFocus';
   import { viewport } from '../stores/viewport.svelte';
   import { ws } from '../stores/workspace.svelte';
+  import { claimUrlPress } from './terminalLinkMouse';
   import { openExternal } from '../external';
   import { terminalLinksForRow, terminalLinkAt, oscTerminalLink, type TerminalLink } from './terminalLinks';
   import { activatePathLink, getCachedPathLink, hoverPathLink, showPathLinkMenu, type PathLinkTarget } from '../pathLinks/open';
@@ -2121,8 +2122,6 @@
   function bindTerm(): void {
     const t = term;
     if (!t) return;
-    // Clickable links — works identically with WebGL on or off (the link layer
-    // is a DOM overlay above the renderer).
     const linkProvider = t.registerLinkProvider(makeLinkProvider());
     t.attachCustomKeyEventHandler(termKeyHandler);
     commands = claimOnAttach ? commandMarks(t, (value) => { hasMarks = value; }) : undefined;
@@ -2133,6 +2132,7 @@
       t.onScroll(updateScrollState),
       t.onBell(triggerBellPulse),
       { dispose: guardSelection(t) },
+      { dispose: claimUrlPress(t, () => hoveredLink?.kind === 'url') },
     ];
     updateScrollState();
     if (keyLat) subs.push(t.onRender(() => keyLat?.rendered(performance.now())));
@@ -2158,7 +2158,7 @@
     }
     termBindings = () => {
       commands?.dispose(); commands = undefined;
-      cancelHoverProbe(); linkProvider.dispose(); t.attachCustomKeyEventHandler(() => true);
+      hoveredLink = null; cancelHoverProbe(); linkProvider.dispose(); t.attachCustomKeyEventHandler(() => true);
       for (const sub of subs) sub.dispose();
       textarea?.removeEventListener('compositionstart', onCompStart); textarea?.removeEventListener('compositionend', onCompEnd);
       textarea?.removeEventListener('focus', onTermFocus); textarea?.removeEventListener('blur', onTermBlur);

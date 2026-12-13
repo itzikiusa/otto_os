@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-async function fixture(page: Page, text: string | ((cols: number) => string) = 'Read ui/src/App.svelte:2:3\r\n', query = '', anyRenderer = false) {
+async function fixture(page: Page, text: string | ((cols: number) => string) = 'Read ui/src/App.svelte:2:3\r\n', query = '', anyRenderer = false, onInput?: (text: string) => void) {
   await page.addInitScript(() => { localStorage.setItem('otto_base', location.origin); localStorage.setItem('otto_token', 'fixture'); });
   await page.route('**/api/v1/**', async route => {
     const url = new URL(route.request().url()), path = url.searchParams.get('path') ?? '';
@@ -18,6 +18,7 @@ async function fixture(page: Page, text: string | ((cols: number) => string) = '
     let cols = 80;
     socket.onMessage(message => {
       const frame = JSON.parse(String(message));
+      if (frame.type === 'input') onInput?.(Buffer.from(frame.data, 'base64').toString());
       if (frame.type === 'resize') cols = frame.cols;
       if (frame.type === 'scrollback') socket.send(JSON.stringify({ type: 'scrollback', data: Buffer.from(typeof text === 'string' ? text : text(cols)).toString('base64') }));
     });
@@ -210,3 +211,25 @@ for (const renderer of ['dom', 'webgl'] as const) for (const mode of [0, 1000, 1
     }
   });
 }
+
+test('a link click belongs to Otto once, while ordinary clicks still reach a mouse-aware CLI', async ({ page }) => {
+  const input: string[] = [];
+  await page.addInitScript(() => {
+    const w = window as unknown as ProbeWindow;
+    w.__opened = [];
+    window.open = url => { w.__opened.push(String(url)); return null; };
+  });
+  await fixture(page, '\x1b[?1000h\x1b[?1006h' + URL_TEXT, '', false, bytes => input.push(bytes));
+  await expect(page.locator('.xterm')).toHaveClass(/enable-mouse-events/);
+  await clickText(page, 'example.invalid/plain');
+  await clickText(page, 'label');
+  await clickText(page, 'Read');
+  // The non-link click is also a barrier for the two preceding input frames.
+  await expect.poll(() => input.join('')).toMatch(/;1m/);
+  expect(await page.evaluate(() => (window as unknown as ProbeWindow).__opened)).toEqual([
+    'https://example.invalid/plain?q=1', 'https://example.invalid/osc8',
+  ]);
+  expect(input.join('').match(/\x1b\[<0;\d+;\d+[Mm]/g)).toEqual([
+    expect.stringMatching(/;1M$/), expect.stringMatching(/;1m$/),
+  ]);
+});
