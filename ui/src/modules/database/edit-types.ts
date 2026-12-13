@@ -94,8 +94,8 @@ export interface EditAdapter {
     ctx: EditCtx,
   ): { title: string; sql: string; diff: DiffLine[]; stmtRows: number[]; undoSql?: string } | null;
   buildDelete(idxs: number[], ctx: EditCtx): { title: string; sql: string } | null;
-  /** "Copy as INSERT": insert statements for the given rows, every column. */
-  buildInsert(idxs: number[], ctx: EditCtx): string | null;
+  /** "Copy as INSERT": insert statements for the given rows. SQL can omit NULLs per row. */
+  buildInsert(idxs: number[], ctx: EditCtx, options?: { omitNulls?: boolean }): string | null;
   /** "Duplicate row": an INSERT / insertOne cloning one row, identity omitted so
    *  it regenerates (single PK / `_id`). Differs from `buildInsert` on purpose. */
   buildDuplicate(rowIdx: number, ctx: EditCtx): { title: string; sql: string } | null;

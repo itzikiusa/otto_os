@@ -332,8 +332,11 @@ tree shape is per engine:
 
 **Interactions.** Clicking a **database/keyspace** sets it as the *active
 database* (rendered bold) so subsequent queries are scoped to it without a
-`db.`/`USE` prefix. Clicking a **table/view/collection/key** opens the
-**Structure** view. Right-click offers (varies by node kind):
+`db.`/`USE` prefix. Clicking a SQL **table or view** shows rows and reuses an
+existing preview. Right-click and choose **Select Rows** to open a fresh tab.
+Otto runs a plain `SELECT *` without waiting for table metadata. Add an
+`ORDER BY` on a unique key if you need predictable ordering across pages.
+Choose **Open structure** to inspect the schema. Right-click offers (varies by node kind):
 
 - **Set / Clear active database** (database & Redis keyspace nodes).
 - **Select Rows (Limit N)** / **Find Rows (Limit N)** / **Get value (VERB)** — run
@@ -1263,6 +1266,13 @@ already fetched for edit-ability (no extra round-trip); a `NULL` foreign-key val
 has no navigable target.
 
 ### Generate SQL from selected rows
+
+**Copy as INSERT** keeps every column by default. Choose **INSERT without NULLs**
+from the row menu, the arrow beside **Copy as INSERT**, or the export menu to
+omit SQL NULLs independently for each row. On phones use **Actions** after
+selecting rows. Zero, false, empty strings and the text `NULL` stay in the draft.
+Omitted columns use database defaults, including when every value is NULL.
+Review the generated statements in the new tab before running them.
 
 With one or more rows selected in an editable single-table result, the selection
 bar offers **Copy as INSERT** (opens `INSERT INTO <table> (cols) VALUES (…)` for

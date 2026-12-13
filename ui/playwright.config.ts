@@ -97,7 +97,7 @@ export default defineConfig({
     // (long tasks, CDP heap) skip themselves here; see e2e/perf.ts.
     {
       name: 'desktop-webkit',
-      testMatch: /desktop-(?:.*perf.*|terminal-park-redraw)\.spec\.ts/,
+      testMatch: /desktop-(?:.*perf.*|db-query-open|terminal-park-redraw)\.spec\.ts/,
       // No service worker: once sw.js claims the page, WebKit's fetches go
       // through it and `page.route` mocks (most perf fixtures) never fire.
       use: {

@@ -961,12 +961,13 @@ export class EditFlow {
   }
 
   /** Open the given rows as insert statements in a new tab — NOT run. */
-  copyRowsAsInsert(idxs: number[]): void {
+  copyRowsAsInsert(idxs: number[], options?: { omitNulls?: boolean }): void {
     const target = this.copyTarget;
     if (!target || !this.result || idxs.length === 0) return;
     const text = adapterFor(this.engine).buildInsert(
       idxs,
       this.ctx({ db: target.db, table: target.table, pkCols: this.editPkCols }),
+      options,
     );
     if (!text) return;
     void database.openInNewTab(text, {

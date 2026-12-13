@@ -270,18 +270,30 @@ export const sqlAdapter: EditAdapter = {
     };
   },
 
-  /** `INSERT INTO … VALUES` per row, all result columns (ClickHouse included —
-   *  it accepts the same backtick quoting). */
-  buildInsert(idxs, ctx) {
-    if (idxs.length === 0) return null;
+  /** Each row can have a different set of NULLs. Keep the source index for
+   *  type hints (binary, wide integers) and only quote identifiers once. */
+  buildInsert(idxs, ctx, options) {
+    if (!idxs.length || !ctx.columns.length) return null;
     const ref = tableRef(ctx);
-    const cols = ctx.columns.map((c) => ctx.qid(c.name)).join(', ');
-    return idxs
-      .map((i) => {
-        const vals = ctx.columns.map((c, ci) => valueLiteral(ctx.engine, ctx.liveRows[i][ci], c.type_hint)).join(', ');
-        return `INSERT INTO ${ref} (${cols}) VALUES (${vals});`;
-      })
-      .join('\n');
+    const names = ctx.columns.map((c) => ctx.qid(c.name));
+    const all = names.join(', ');
+    return idxs.map((i) => {
+      const row = ctx.liveRows[i];
+      const cols = options?.omitNulls ? [] as string[] : null;
+      const vals: string[] = [];
+      ctx.columns.forEach((c, ci) => {
+        if (cols && row[ci] === null) return;
+        cols?.push(names[ci]);
+        vals.push(valueLiteral(ctx.engine, row[ci], c.type_hint));
+      });
+      if (!vals.length) {
+        if (ctx.engine === 'postgres') return `INSERT INTO ${ref} DEFAULT VALUES;`;
+        // ClickHouse needs at least one column in VALUES.
+        if (ctx.engine === 'clickhouse') return `INSERT INTO ${ref} (${names[0]}) VALUES (DEFAULT);`;
+        return `INSERT INTO ${ref} () VALUES ();`;
+      }
+      return `INSERT INTO ${ref} (${cols?.join(', ') ?? all}) VALUES (${vals.join(', ')});`;
+    }).join('\n');
   },
 
   /** Build an INSERT cloning a row. The engine-filled columns (`ctx.owned`:

@@ -180,3 +180,24 @@ test('quoted identifiers hold any character', () => {
   const ctx={engine:'mysql',target:{...odd,pkCols:['id']},columns:[{name:'id'},{name:'n'}],liveRows:[[1,'x']],qid:(s:string)=>qid('mysql',s)};
   assert.equal(sqlAdapter.buildUpdate([{rowIdx:0,patch:{cells:new Map([[1,'y']])}}],ctx).sql, "UPDATE `a``b` SET `n` = 'y' WHERE `id` = 1 AND `n` = 'x';");
 });
+
+test('Copy as INSERT can omit SQL NULL per row without shifting types or losing falsy data', () => {
+  const { sqlAdapter } = sqlModule();
+  const ctx = {
+    engine: 'postgres', target: { db: 'app', table: 'events', pkCols: [] },
+    columns: [{ name: 'a' }, { name: 'b' }, { name: 'c', type_hint: 'BIGINT' }, { name: 'd' }],
+    liveRows: [[1, null, '9007199254740993', 3], [null, '', 0, false], ['NULL', 'text', null, null], [null, null, null, null]],
+    qid: (name: string) => `"${name}"`,
+  };
+  const ref = 'INSERT INTO "app"."events"';
+  assert.equal(sqlAdapter.buildInsert([0], ctx), `${ref} ("a", "b", "c", "d") VALUES (1, NULL, 9007199254740993, 3);`);
+  const omit = { omitNulls: true };
+  assert.equal(sqlAdapter.buildInsert([2, 0, 1, 3], ctx, omit), [
+    `${ref} ("a", "b") VALUES ('NULL', 'text');`,
+    `${ref} ("a", "c", "d") VALUES (1, 9007199254740993, 3);`,
+    `${ref} ("b", "c", "d") VALUES ('', 0, FALSE);`,
+    `${ref} DEFAULT VALUES;`,
+  ].join('\n'));
+  assert.equal(sqlAdapter.buildInsert([3], { ...ctx, engine: 'mysql' }, omit), `${ref} () VALUES ();`);
+  assert.equal(sqlAdapter.buildInsert([3], { ...ctx, engine: 'clickhouse' }, omit), `${ref} ("a") VALUES (DEFAULT);`);
+});
