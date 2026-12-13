@@ -57,6 +57,7 @@
   // Alt views, CellViewer, MongoFilterBar and modal-only children load on first
   // use through the module-level `lazyComponent`s above, so the default grid
   // (and Home's DB widget) stays lean.
+  import InsertActions, { insertItems } from './InsertActions.svelte';
   import { EditFlow, SET_EMPTY, SET_NULL, type RowPatch } from './EditFlow.svelte';
   import { qid, valueLiteral } from './edit-sql';
   import { ALT_BATCH, altBatchSize, cellStr, copyWithToast, isComplex } from './results-format';
@@ -1014,7 +1015,7 @@
     // otherwise on just this row (so a single row needs no checkbox first).
     if (flow.copyTarget) {
       const rows = flow.selected.has(rowIdx) ? flow.selectedIndices() : [rowIdx];
-      items.push(...insertItems(rows, rows.length > 1 ? `Copy ${rows.length} rows as INSERT` : 'Copy row as INSERT'));
+      items.push(...insertItems(flow, filterStale, rows, rows.length > 1 ? `Copy ${rows.length} rows as INSERT` : 'Copy row as INSERT'));
     }
     // Delete actions — only for editable results (single table/collection with a
     // resolved key). Builds a statement and opens the review modal; never runs
@@ -1321,20 +1322,6 @@
   // One row, fixed height: the rarely-used verbs live in two menus (Export:
   // copy + download + export + import; ⋯) instead of a wrapping strip of
   // buttons that re-flowed when the editability probe added items. 
-  const sqlInsert = $derived(engine === 'mysql' || engine === 'postgres' || engine === 'clickhouse');
-  function insertItems(rows: number[], label: string): MenuItem[] {
-    const items: MenuItem[] = [
-      { label, icon: 'file', disabled: filterStale, action: () => flow.copyRowsAsInsert(rows) },
-    ];
-    if (sqlInsert) items.push({
-      label: 'INSERT without NULLs',
-      title: 'Omit NULL columns in each row so database defaults can apply. Opens a new tab.',
-      icon: 'file', disabled: filterStale,
-      action: () => flow.copyRowsAsInsert(rows, { omitNulls: true }),
-    });
-    return items;
-  }
-
   function copyItems(): MenuItem[] {
     const items: MenuItem[] = [
       { label: `Copy ${copyScopeLabel} as TSV`, icon: 'copy', disabled: filterStale, action: () => void copyTsv() },
@@ -1349,7 +1336,7 @@
     if (flow.copyTarget) {
       const rows = flow.selected.size > 0 ? flow.selectedIndices() : viewRows.map((r) => r.idx);
       const scope = flow.selected.size > 0 ? 'selected' : 'all';
-      items.push({ separator: true }, ...insertItems(rows, engine === 'mongodb'
+      items.push({ separator: true }, ...insertItems(flow, filterStale, rows, engine === 'mongodb'
         ? `Open ${scope} as insertMany(…)` : `Open ${scope} as INSERT statements`));
     }
     return items;
@@ -1404,7 +1391,7 @@
   }
   function selectionMenu(e: MouseEvent): void {
     const items: MenuItem[] = [];
-    if (flow.copyTarget) items.push(...insertItems(flow.selectedIndices(), 'Copy as INSERT'));
+    if (flow.copyTarget) items.push(...insertItems(flow, filterStale, flow.selectedIndices(), 'Copy as INSERT'));
     if (flow.editable && engine !== 'redis') items.push({ label: 'Copy WHERE pk IN (…)', icon: 'copy', action: () => flow.copySelectedWhere() });
     if (flow.selected.size === 2) items.push({ label: 'Compare', icon: 'split', action: () => (compare = [...flow.selected] as [number, number]) });
     if (flow.editable) items.push({
@@ -1719,25 +1706,7 @@
           {/if}
         {:else}
         {#if flow.copyTarget}
-          <span class="insert-actions">
-            <button
-              class="sel-gen"
-              disabled={filterStale}
-              onclick={() => flow.copySelectedAsInsert()}
-              title={engine === 'mongodb'
-                ? 'Open the selected rows as an insertMany(…) in a new tab (not run)'
-                : 'Open the selected rows as INSERT statements in a new tab (not run)'}
-            >
-              <Icon name="file" size={12} />Copy as INSERT
-            </button>
-            {#if sqlInsert}
-              <button class="sel-gen insert-options" aria-label="INSERT options" title="INSERT options"
-                aria-haspopup="menu" disabled={filterStale}
-                onclick={(e) => ctxMenu.show(e, insertItems(flow.selectedIndices(), 'Copy as INSERT'))}>
-                <Icon name="chevronDown" size={12} />
-              </button>
-            {/if}
-          </span>
+          <InsertActions {flow} disabled={filterStale} />
         {/if}
         {#if flow.editable && engine !== 'redis'}
           <button
@@ -2650,7 +2619,7 @@
     background: color-mix(in srgb, var(--danger) 24%, transparent);
   }
   /* Generate-SQL-from-selection actions (0003b) — neutral chips next to Delete. */
-  .sel-gen {
+  .sel-bar :global(.sel-gen) {
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -2661,14 +2630,7 @@
     color: var(--text-dim);
     cursor: pointer;
   }
-  .insert-actions {
-    display: inline-flex;
-    gap: 1px;
-  }
-  .insert-options {
-    padding-inline: 5px;
-  }
-  .sel-gen:hover {
+  .sel-bar :global(.sel-gen:hover) {
     color: var(--text);
     border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
   }

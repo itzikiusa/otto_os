@@ -983,10 +983,6 @@ export class EditFlow {
     );
   }
 
-  copySelectedAsInsert(): void {
-    this.copyRowsAsInsert(this.selectedIndices());
-  }
-
   /** Build a `pk IN (…)` (single-PK) or OR-of-ANDs (composite) predicate for the
    *  selected rows and copy it to the clipboard. */
   copySelectedWhere(): void {
