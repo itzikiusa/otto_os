@@ -30,6 +30,8 @@ export interface IdeFsEntry {
 }
 
 export interface IdeFsTreeResp {
+  entries_truncated?: boolean;
+  truncated?: boolean;
   root: string;
   path: string;
   parent?: string | null;

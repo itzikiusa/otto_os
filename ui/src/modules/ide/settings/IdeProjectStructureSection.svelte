@@ -10,6 +10,7 @@
   import { plural } from '../../../lib/plural';
   import { toasts } from '../../../lib/toast.svelte';
   import { ide, type IdeDetectedSdk, type IdeInstalledSdk, type IdeToolchainEcosystem } from '../ideStore.svelte';
+  import { loadAttachedRootEntries } from '../shell/ideProjectHelpers';
   import { ideSettings } from './ideSettingsStore.svelte';
 
   const FolderPickerLazy = lazyComponent(() => import('../../../lib/components/FolderPicker.svelte'));
@@ -149,10 +150,25 @@
     } finally { busyInstall = null; }
   }
 
-  function inferModuleTech(modPath: string, modName: string): string {
+  // Large projects keep attached roots collapsed. Read visible modules on demand
+  // so their language doesn't depend on picker badges or opening the folder first.
+  function inspectModule(node: HTMLElement, path: string) {
+    if (ide.target.kind !== 'local' || path === ide.target.root || ide.childrenByDir[path]) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      observer.disconnect();
+      if (!ide.childrenByDir[path] && ide.additionalRoots.includes(path)) {
+        void loadAttachedRootEntries(ide, path);
+      }
+    });
+    observer.observe(node);
+    return { destroy: () => observer.disconnect() };
+  }
+
+  function inferModuleTech(modPath: string): string {
     const entries = ide.childrenByDir[modPath] ?? (modPath === ide.target.root ? ide.treeRootEntries : []);
     const names = new Set(entries.map((e) => e.name));
-    if (names.has('go.mod') || modName.startsWith('go_')) return 'Go';
+    if (names.has('go.mod') || names.has('go.work')) return 'Go';
     if (names.has('pom.xml') || names.has('build.gradle') || names.has('build.gradle.kts')) return 'Java';
     if (names.has('Cargo.toml')) return 'Rust';
     if (names.has('build.zig') || names.has('build.zig.zon')) return 'Zig';
@@ -212,13 +228,13 @@
     <div class="mod-list" data-testid="ide-settings-modules-list">
       {#each ide.projectFolders as mod (mod.path)}
         {@const curModSdk = ideSettings.draft.moduleSdkMap[mod.path] ?? ''}
-        <div class="mod-row">
+        <div class="mod-row" use:inspectModule={mod.path}>
           <Icon name="folder" size={14} />
           <div class="mod-copy">
             <div class="mod-title">
               <span class="mod-name" dir="ltr">{mod.name}</span>
               {#if mod.isPrimary}<Badge tone="accent" variant="outline" label="Primary" />{/if}
-              <Badge tone="neutral" variant="outline" label={inferModuleTech(mod.path, mod.name)} />
+              <Badge tone="neutral" variant="outline" label={inferModuleTech(mod.path)} />
             </div>
             <span class="mod-path" dir="ltr">{mod.path}</span>
           </div>

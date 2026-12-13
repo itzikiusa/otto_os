@@ -8018,7 +8018,7 @@ Full multi-language IDE over Local (`kind: "local"`) and Remote SSH (`kind: "ssh
 | GET /ide/projects | Agents: Edit | — | `IdeProjectsResp` (`projects`: named multi-repo IDE projects, pinned first, then in the order they were added; re-saving a project never moves it) |
 | POST /ide/projects | Agents: Edit | `IdeUpsertProjectReq` (`id?`, `name`, `primary_root`, `folders?`) | `IdeUpsertProjectResp` (`project`) |
 | DELETE /ide/projects/{id} | Agents: Edit | — | `IdeOkResp` |
-| POST /ide/projects/scan-repos | Agents: Edit | `IdeScanReposReq` (`parent_path`) | `IdeScanReposResp` (`repos` child git/manifest directories for bulk import) |
+| POST /ide/projects/scan-repos | Agents: Edit | `IdeScanReposReq` (`parent_path`, optional `offset` default 0) | `IdeScanReposResp` (`parent_path` canonical directory, `repos` immediate visible folders including plain directories, up to 200 folders or 1,024 raw entries per page. Follow optional `next_offset` until absent, even on an empty page. Merge by canonical path across pages and prefer the real name over symlink aliases. Rescan if the directory changes during paging.) |
 | POST /ide/projects/folders | Agents: Edit | `IdeProjectFolderReq` (`target`, `folder_path`) | `IdeEnvironmentResp` (attaches `folder_path` to `env.additional_roots`) |
 | DELETE /ide/projects/folders?kind=&root=&workspace_id=&connection_id=&folder_path= | Agents: Edit | query `IdeDeleteProjectFolderQuery` | `IdeEnvironmentResp` (detaches `folder_path` from `env.additional_roots`) |
 | POST /ide/projects/folders/bulk | Agents: Edit | `IdeBulkFoldersReq` (`target`, `folder_paths`) | `IdeBulkFoldersResp` (`additional_roots`) |
