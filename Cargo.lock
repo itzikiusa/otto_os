@@ -5394,11 +5394,12 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.7.22"
+version = "0.7.23"
 dependencies = [
  "axum",
  "axum-server",
  "dirs",
+ "libc",
  "otto-agent-protocol",
  "otto-core",
  "otto-jenkins",
@@ -5425,6 +5426,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "x509-parser",
 ]
 
 [[package]]

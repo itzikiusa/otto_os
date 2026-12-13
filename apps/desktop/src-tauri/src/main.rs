@@ -21,6 +21,7 @@ mod panes_policy;
 mod panic_guard;
 mod popout;
 mod quit;
+mod remote_otto;
 mod room_trust;
 mod rooms;
 mod shortcuts;
@@ -252,6 +253,7 @@ fn main() {
             popout::open_popout,
             popout::open_in_otto,
             rooms::open_room_window,
+            remote_otto::open_remote_otto,
             host_rooms::open_host_room_window,
             host_rooms::get_host_room_context,
             updater::update_state,

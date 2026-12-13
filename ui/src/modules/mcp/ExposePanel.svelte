@@ -142,6 +142,13 @@
 </script>
 
 <div class="expose" data-testid="mcp-expose-panel">
+  <h4 class="sec">Connect from another Mac</h4>
+  <p class="muted small">
+    Copy the active HTTPS address and fingerprint from <a href="#/settings/daemon">Daemon settings</a>.
+    On the agent Mac, pair this host in <a href="#/settings/remote-computers">Remote computers</a>
+    and choose <strong>MCP setup</strong> for Claude Code, Codex or an Otto workspace.
+    Create a scoped token below.
+  </p>
   <h4 class="sec">Install snippet</h4>
   <p class="muted small">
     Add this to the external agent’s <code>.mcp.json</code> and replace the token placeholder.

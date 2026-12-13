@@ -1,5 +1,7 @@
 # Remote / mobile access — Cloudflare tunnel, PWA, scoped share links & email-OTP
 
+For direct access from Claude Code or Codex sessions, see [Remote Otto MCP](./remote-mcp.md).
+
 > **Summary.** Otto is a macOS desktop app whose daemon (`ottod`) binds
 > **`127.0.0.1` only** by default — nothing is reachable off the machine until
 > *you* opt in. Two opt-ins exist. **(1) Owner remote control:** expose the
@@ -26,36 +28,48 @@ You can also choose **Connect to another Otto…** from the machine gauge,
 sign-in screen or connection error screen. The last two entry points work
 without a local account session and never show saved addresses.
 
-1. On the destination Mac, copy the HTTPS address under **Settings → Phone
-   access → Serving**. See [Phone access](./phone-access.md) for Tailscale
-   setup. You can also use an existing HTTPS tunnel or trusted LAN endpoint
-   serving the full Otto app.
-2. Enter the address, for example `https://studio.example.com:7701`. Use
-   just the address and optional port. Open guest links and pairing codes
-   through their original flows.
-3. Alternatively, **Find a Mac on Tailscale** lists online Macs with names
-   in the current Otto host’s MagicDNS domain. Selecting a Mac fills the
-   address. Otto reads the host’s device list on request and does not probe
-   peers. Check that the selected Mac actually serves Otto over HTTPS.
-4. Review the destination and choose **Open in browser**. Verify the
-   address and certificate before entering credentials. The destination
-   handles sign-in, including any existing session for its browser origin.
-   The original Otto window keeps its session, workspace and drafts. Return
-   by switching back to that window.
+### Pair a Mac on your LAN
 
-**Save this address on this device** is optional. The saved list contains
-only addresses, scoped to the current Otto server and signed-in user in this
-app or browser. Choose **Forget** to remove one. To end a remote session,
-sign out in its browser tab. Closing a tab or forgetting the address leaves
-the remote sign-in intact.
+1. On the destination Mac, open **Settings → Daemon**. If needed, enable
+   the network listener on a trusted network and restart the daemon. Copy
+   the HTTPS address, for example `https://192.168.60.96:7701`, and the
+   certificate fingerprint directly from this screen.
+2. On the other Mac, sign in to Otto desktop. Under **Settings → Remote
+   computers**, enter the address and choose **Pair and open…**. Paste the
+   SHA-256 fingerprint from the destination Mac and choose **Pair and open**.
+3. Otto verifies the certificate on the connection and opens a private
+   window. Sign in to the destination there. The original Otto keeps its
+   session, workspace and drafts. Closing the private window discards its
+   browser data. Pairing leaves macOS certificate trust unchanged.
+4. Next time, click the saved computer to reconnect. Choose **MCP setup**
+   beside it for [Claude Code or Codex configuration](./remote-mcp.md).
 
-The desktop app opens the system browser. The browser version opens a new
-tab with no opener or referrer. Neither forwards a local token, grants native
-desktop access to the remote page, changes the local API base or enables a
-listener. If a new tab fails to appear, check browser pop-up settings. If
-the host is unreachable, check its serving address, HTTPS configuration and
-network connectivity. An HTTP-only Tailscale fallback still works with the
-existing phone pairing flow.
+Otto saves the address and fingerprint together on this device for the
+signed-in account. A certificate mismatch blocks the connection. Check
+the address and fingerprint on the destination Mac before proceeding.
+If you confirm an intentional change, choose **Forget** and pair again.
+Forgetting removes the saved entry. It leaves existing windows, remote
+sessions and separately configured MCP clients active.
+
+### Open in a browser
+
+For a browser-trusted address, such as an HTTPS tunnel or the address in
+**Settings → Phone access → Serving**, use **Browser…** in Otto desktop
+or **Review address…** in the web UI. Confirm **Open in browser** and sign
+in there. **Save this address on this device** creates a bookmark scoped
+to this account. Choose **Pair…** beside a desktop bookmark to verify it
+against a certificate fingerprint later.
+
+**Find a Mac on Tailscale** lists online Macs in the host’s MagicDNS
+domain on request. Selecting a Mac fills the address without probing it.
+Check that the selected Mac actually serves Otto over HTTPS. See
+[Phone access](./phone-access.md) for setup and HTTP-only fallback.
+
+Use just the HTTPS address and optional port. Open guest links and phone
+pairing codes through their original flows. Browser tabs have no opener
+or referrer. Neither connection method sends a local login token, grants
+native desktop access to the remote page, changes the local API base or
+enables a listener. To end a browser session, sign out in its tab.
 
 ## 1. Overview
 
@@ -89,7 +103,7 @@ root.
 
 | Concern | Location |
 |---|---|
-| Loopback + optional `0.0.0.0` TLS listener | `crates/ottod/src/main.rs` (loopback bind at the top of `run`; `serve_network_listener`; `load_or_make_tls_config`) |
+| Loopback + optional `0.0.0.0` TLS listener | `crates/ottod/src/main.rs` (`run`, `serve_network_listener`) and `crates/ottod/src/network_tls.rs` (certificate generation and loading) |
 | SPA served same-origin (rust-embed) | `crates/ottod/src/ui_assets.rs` embeds `ui/dist` with the daemon's `embed-ui` feature; `crates/otto-server/src/spa.rs` serves the injected assets |
 | CORS allowlist (loopback / same-host LAN / `*.ts.net`) | `crates/otto-server/src/lib.rs::is_allowed_origin_for` |
 | `Host` allowlist (DNS-rebinding guard) | `crates/otto-server/src/host_guard.rs` |
@@ -196,14 +210,25 @@ The daemon can also expose a second listener directly, controlled by the
 from the settings table:
 
 ```json
-{ "enabled": true, "port": 7700 }
+{ "enabled": true, "port": 7701 }
 ```
 
-When `enabled` is true the daemon binds `0.0.0.0:<port>` (default: the loopback
-port) and serves it over **TLS (rustls)** — **never plain HTTP**, because a LAN
-listener is reachable by other devices. The cert + key are auto-generated
-(self-signed) under `<data_dir>/tls` on first use. The loopback listener on
-`127.0.0.1:7700` always remains; the network listener is *additional*.
+Choose a free port such as `7701` so the additional listener can run alongside
+`127.0.0.1:7700`. When enabled, the daemon serves **HTTPS only** on
+`0.0.0.0:<port>`. The network listener is off by default.
+
+On first use Otto creates a self-signed certificate and private key in
+`<data_dir>/tls`. The certificate covers `localhost`, `otto.local`, `127.0.0.1`
+and the Mac's active private LAN IPv4 addresses at startup. Otto skips common
+VPN and virtual interfaces. If your LAN address changes, restart the daemon
+while connected. Otto refreshes its own certificate, including older certificates
+that lacked LAN addresses, and keeps the private key. Verify the new fingerprint
+before trusting the updated certificate. A restart with the same addresses or
+with no LAN leaves the certificate unchanged.
+
+Otto leaves custom certificates and keys in place. If either `cert.pem` or
+`key.pem` is missing from an existing pair, restore it and restart the daemon.
+Only the network listener is disabled by a TLS setup error.
 
 This is the right choice for trusted-LAN or self-hosted reach (e.g. behind your
 own reverse proxy). Because the cert is self-signed, mobile browsers will warn on

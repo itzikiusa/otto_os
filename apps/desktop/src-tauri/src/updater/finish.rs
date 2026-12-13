@@ -767,8 +767,10 @@ mod tests {
     #[test]
     fn an_app_that_will_not_quit_leaves_everything_as_it_was() {
         let run = Run::new("stuck", "1.0.1", true);
+        // Keep the TERM disposition but replace the shell. A sleep child
+        // would outlive its killed parent and hold nextest's pipes open.
         let mut stuck = Command::new("/bin/sh")
-            .args(["-c", "trap '' TERM; while :; do sleep 0.2; done"])
+            .args(["-c", "trap '' TERM; exec /bin/sleep 60"])
             .spawn()
             .unwrap();
         assert_eq!(run.finish(stuck.id(), 4), 1);

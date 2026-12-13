@@ -139,7 +139,19 @@ fn plan(cached: Option<Cache>, files: Option<Snapshot>, key: &str, kind: EngineK
                 .files
                 .iter()
                 .any(|(path, hash)| scope_input(path, hash) && !current.contains_key(path));
-            if !removed_scope_input
+            // A cached path through another file can change even when the
+            // reported location is unchanged. Rebuild the root in that case.
+            let cross_file_change = cache.findings.iter().any(|finding| {
+                finding.reachability.as_ref().is_some_and(|r| {
+                    r.truncated
+                        || r.steps.iter().filter_map(|s| s.path.as_ref()).any(|path| {
+                            current.get(path) != cache.files.get(path)
+                                || !current.contains_key(path)
+                        })
+                })
+            });
+            if !cross_file_change
+                && !removed_scope_input
                 && changed.len() <= 64
                 && changed.iter().all(|path| {
                     include_safe(path)
@@ -670,9 +682,34 @@ mod tests {
                     original_severity: None,
                     relevance: None,
                     mitigation_reason: None,
+                    reachability: None,
                 })
                 .collect(),
         };
+        for helper in ["edit.go", "old.go"] {
+            let mut traced = create();
+            traced
+                .findings
+                .iter_mut()
+                .find(|f| f.path == "same.go")
+                .unwrap()
+                .reachability = Some(crate::Reachability {
+                state: crate::ReachState::FlowReported,
+                truncated: false,
+                steps: [helper, "same.go"]
+                    .map(|p| crate::ReachStep {
+                        root_index: None,
+                        path: Some(p.into()),
+                        line: Some(1),
+                        symbol: None,
+                    })
+                    .to_vec(),
+            });
+            assert_eq!(
+                plan(Some(traced), Some(after.clone()), "k", EngineKind::Opengrep).mode,
+                ScanMode::Full
+            );
+        }
         let selected = plan(
             Some(create()),
             Some(after.clone()),

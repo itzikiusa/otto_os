@@ -11,6 +11,7 @@ mod governor;
 mod incremental;
 pub mod passive;
 pub mod preferences;
+mod reachability;
 pub mod relevance;
 mod report;
 pub mod report_export;

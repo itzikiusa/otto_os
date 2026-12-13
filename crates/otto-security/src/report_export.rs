@@ -188,9 +188,9 @@ pub fn render_markdown(
         md.push_str("_No actionable findings recorded in this scan._\n\n");
     } else {
         md.push_str(
-            "| Severity | Category | Scanner | Location | Rule / IDs | Title | Remediation |\n",
+            "| Priority | Original severity | Reachability | Category | Scanner | Location | Rule / IDs | Title | Remediation |\n",
         );
-        md.push_str("|---|---|---|---|---|---|---|\n");
+        md.push_str("|---|---|---|---|---|---|---|---|---|\n");
         for finding in actionable.iter().take(500) {
             let loc = match finding.line {
                 Some(line) => format!("{}/{}:{}", repo_basename(&finding.root), finding.path, line),
@@ -214,8 +214,16 @@ pub fn render_markdown(
                     finding.fix.clone()
                 };
             md.push_str(&format!(
-                "| {} | {} | `{}` | `{}` | `{}` | {} | {} |\n",
+                "| {} | {} | {} | {} | `{}` | `{}` | `{}` | {} | {} |\n",
                 severity_label(finding.severity),
+                severity_label(finding.original_severity.unwrap_or(finding.severity)),
+                match finding.reachability.as_ref().map(|r| r.state) {
+                    Some(crate::ReachState::Called) => "Symbol called",
+                    Some(crate::ReachState::NoCallFound) => "No call in build",
+                    Some(crate::ReachState::FlowReported) => "Flow reported",
+                    Some(crate::ReachState::DependencyOnly) => "Dependency only",
+                    None => "Not assessed",
+                },
                 check_label(finding.check),
                 finding.engine,
                 escape_md_cell(&loc),
@@ -336,6 +344,58 @@ mod tests {
     use super::*;
     use crate::{FindingAnnotations, ScanStatus, ScanSummary, ScanTrigger};
 
+    #[test]
+    fn exports_complete_paths_and_priority_without_claiming_clipped_flows() {
+        let mut scan = sample_detail();
+        let roots = [std::path::PathBuf::from("/ws/gateway")];
+        scan.findings[0].original_severity = Some(Severity::Critical);
+        scan.findings[0].reachability = Some(crate::Reachability {
+            state: crate::ReachState::FlowReported,
+            truncated: false,
+            steps: ["my entry.go", "internal/dao/query.go"]
+                .into_iter()
+                .map(|p| crate::ReachStep {
+                    root_index: None,
+                    path: Some(p.into()),
+                    line: Some(42),
+                    symbol: None,
+                })
+                .collect(),
+        });
+        assert!(
+            render_markdown("Sample", &scan, None).contains("| High | Critical | Flow reported |")
+        );
+        let export = crate::sarif::export(&scan, &roots);
+        let result = &export["runs"][0]["results"][0];
+        assert_eq!(result["properties"]["original_severity"], "critical");
+        assert_eq!(
+            crate::reachability::sarif(result, &roots, 0),
+            scan.findings[0].reachability
+        );
+        scan.scan.scanned_roots.push("/ws/library".into());
+        scan.findings[0].reachability.as_mut().unwrap().steps[0].root_index = Some(1);
+        let reordered = [std::path::PathBuf::from("/ws/library"), roots[0].clone()];
+        let multi = crate::sarif::export(&scan, &reordered);
+        let item = &multi["runs"][0]["results"][0];
+        assert_eq!(
+            item["properties"]["reachability"]["steps"][0]["root_index"],
+            0
+        );
+        let trace = crate::reachability::sarif(item, &reordered, 1).unwrap();
+        assert_eq!(trace.steps[0].root_index, Some(0));
+        assert_eq!(trace.steps[1].root_index, None);
+        assert!(!multi.to_string().contains("/ws/"));
+        let removed = crate::sarif::export(&scan, &roots);
+        let item = &removed["runs"][0]["results"][0];
+        assert!(item.get("codeFlows").is_none());
+        assert!(item["properties"].get("reachability").is_none());
+        scan.findings[0].reachability.as_mut().unwrap().steps[0].root_index = None;
+        scan.findings[0].reachability.as_mut().unwrap().truncated = true;
+        assert!(crate::sarif::export(&scan, &roots)["runs"][0]["results"][0]
+            .get("codeFlows")
+            .is_none());
+    }
+
     fn sample_detail() -> ScanDetail {
         let finding = Finding {
             fingerprint: "fp-1".into(),
@@ -359,6 +419,7 @@ mod tests {
             original_severity: None,
             relevance: Some(FindingRelevance::Applicable),
             mitigation_reason: None,
+            reachability: None,
         };
         ScanDetail {
             scan: ScanSummary {

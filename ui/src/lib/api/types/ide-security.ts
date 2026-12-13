@@ -48,7 +48,16 @@ export interface ScanSettings {
   root_excludes?: Record<string, string[]>;
 }
 
+export type SecurityReachState = 'called' | 'no_call_found' | 'flow_reported' | 'dependency_only';
+export interface SecurityReachability {
+  state: SecurityReachState;
+  /** root_index selects a different repository in scan.scanned_roots. */
+  steps: Array<{ root_index?: number; symbol?: string; path?: string; line?: number }>;
+  truncated: boolean;
+}
+
 export interface SecurityFinding {
+  reachability?: SecurityReachability | null;
   fingerprint: string;
   engine: string;
   check: SecurityCheck;

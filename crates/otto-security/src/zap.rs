@@ -961,6 +961,7 @@ pub(crate) fn parse_zap_report(
                     original_severity: None,
                     relevance: None,
                     mitigation_reason: None,
+                    reachability: None,
                 });
             }
         }

@@ -242,6 +242,11 @@ fn normalize(root: &Path, path: &str, check: Check, issue: Issue) -> Finding {
         original_severity: None,
         relevance: None,
         mitigation_reason: None,
+        reachability: (check == Check::Vulnerability).then_some(crate::Reachability {
+            state: crate::ReachState::DependencyOnly,
+            steps: Vec::new(),
+            truncated: false,
+        }),
     }
 }
 
@@ -489,6 +494,7 @@ mod tests {
             original_severity: None,
             relevance,
             mitigation_reason: None,
+            reachability: None,
         };
         let mut findings = vec![
             make(

@@ -167,6 +167,7 @@ fn make_finding(
         original_severity: None,
         relevance: Some(FindingRelevance::Applicable),
         mitigation_reason: None,
+        reachability: None,
     }
 }
 

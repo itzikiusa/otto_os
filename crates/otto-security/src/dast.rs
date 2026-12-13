@@ -997,6 +997,7 @@ pub(crate) fn parse_jsonl_line(
         original_severity: None,
         relevance: None,
         mitigation_reason: None,
+        reachability: None,
     });
     Ok(())
 }

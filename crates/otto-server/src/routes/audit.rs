@@ -138,7 +138,11 @@ pub async fn posture(
     };
     let (overall, checks) = evaluate_security_posture(&facts);
 
+    let (network_certificate_sha256, network_origins) =
+        crate::transport::network_identity(network_listener_port);
     Ok(Json(SecurityPostureResp {
+        network_certificate_sha256,
+        network_origins,
         network_listener,
         network_listener_port,
         loopback_only: !network_listener,

@@ -200,3 +200,145 @@ test('desktop recovery keeps Retry available and reports failed supervisor actio
   await expect(page.getByRole('button', { name: 'Retry now' })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'Connect to another Otto…' })).toBeVisible();
 });
+
+test('desktop pairing requires a verified certificate before saving and refuses changed identities', async ({ page }, info) => {
+  test.setTimeout(90_000);
+  const origin = 'https://studio.example.invalid:7701';
+  const fingerprint = 'ab'.repeat(32);
+  const commands: unknown[] = [];
+  let reject = true;
+  await page.exposeFunction('fixtureOpen', (command: string, args: unknown) => {
+    commands.push({ command, args });
+    return !reject;
+  });
+  await page.addInitScript(() => {
+    let id = 0;
+    Object.assign(window, {
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+      __TAURI_INTERNALS__: {
+        metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+        transformCallback() { return ++id; },
+        unregisterCallback() {},
+        convertFileSrc: (p: string) => p,
+        async invoke(command: string, args: unknown) {
+          if (command === 'keep_awake_state') return { active: false, until_ms: null };
+          if (command === 'windows_registry') return ['main'];
+          if (command === 'open_remote_otto' || command === 'plugin:opener|open_url') {
+            const fixture = window as Window & { fixtureOpen?: (cmd: string, args: unknown) => Promise<boolean> };
+            if (!await fixture.fixtureOpen!(command, args)) throw new Error('Certificate mismatch.');
+          }
+          return null;
+        },
+      },
+    });
+  });
+  const workspace = { id: 'pair-spec', name: 'Example workspace', my_role: 'admin', root_path: '/fixture', settings: {} };
+  await page.route('**/api/v1/workspaces', route => route.fulfill({ json: [workspace] }));
+  const added: unknown[] = [];
+  await page.route('**/api/v1/workspaces/pair-spec/mcp-servers', route => {
+    if (route.request().method() !== 'POST') return route.fulfill({ json: [] });
+    added.push(route.request().postDataJSON());
+    return route.fulfill({ json: { id: 'fixture-server' } });
+  });
+  await page.goto('/#/settings/remote-computers');
+  const address = page.getByLabel('Otto address', { exact: true });
+  const list = page.getByRole('list', { name: 'Saved computers' });
+  const dialog = page.getByRole('dialog', { name: 'Verify this computer' });
+  const pair = dialog.getByRole('button', { name: 'Pair and open' });
+  await address.fill(origin + '/');
+  await address.press('Enter');
+  await expect(dialog).toContainText(origin);
+  await dialog.getByRole('textbox').fill('1234');
+  await pair.click();
+  await expect(dialog).toContainText('Paste all 64');
+  expect(commands).toHaveLength(0);
+  await dialog.getByRole('textbox').fill(fingerprint);
+  await pair.click();
+  await expect(page.locator('#remote-error')).toContainText('Certificate mismatch');
+  await expect(list).toBeHidden();
+
+  reject = false;
+  await address.press('Enter');
+  await dialog.getByRole('textbox').fill(Array(32).fill('AB').join(':'));
+  await pair.click();
+  await expect(list).toContainText('Paired');
+  await expect(page.getByRole('button', {name: 'Browser…'})).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath('paired-remote-light.png'), animations: 'disabled' });
+  await page.evaluate(() => localStorage.setItem('otto_scheme', 'dark'));
+  await page.reload();
+  await expect(list).toContainText('Paired');
+  expect(commands).toHaveLength(2);
+  await list.getByRole('button', { name: /MCP setup for/ }).click();
+  const setup = page.getByRole('dialog', { name: 'Remote MCP setup' });
+  await expect(setup.locator('pre')).toContainText(origin);
+  await setup.getByRole('combobox').selectOption('codex');
+  await expect(setup.locator('pre')).toContainText(fingerprint.toUpperCase());
+  await expectFullyInViewport(page, setup);
+  await page.screenshot({ path: info.outputPath('mcp-setup.png') });
+  await setup.getByRole('combobox').selectOption('workspace');
+  await setup.getByLabel('Workspace', { exact: true }).selectOption(workspace.id);
+  const tokenBox = setup.getByLabel('Remote MCP token', { exact: true });
+  await expectFullyInViewport(page, setup);
+  await page.screenshot({ path: info.outputPath('workspace-mcp.png'), animations: 'disabled' });
+  await tokenBox.fill(fingerprint);
+  await setup.getByRole('button', { name: 'Enable for workspace' }).click();
+  await expect(setup.getByRole('alert')).toContainText('fingerprint');
+  expect(added).toHaveLength(0);
+  const dummy = 'cd'.repeat(32);
+  await tokenBox.fill(dummy);
+  await setup.getByRole('button', { name: 'Enable for workspace' }).click();
+  await expect.poll(() => added.length).toBe(1);
+  expect(added).toEqual([{
+    name: 'otto_remote_abababababababab', command: '/Applications/Otto.app/Contents/MacOS/ottod',
+    args: ['mcp-server', '--remote', origin, '--fingerprint', fingerprint.toUpperCase()],
+    env: {}, secret_env: { OTTO_REMOTE_MCP_TOKEN_ABABABABABABABAB: dummy }, enabled: true,
+  }]);
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain(dummy);
+  await expect(setup).toBeHidden();
+  await page.screenshot({ path: info.outputPath('paired-remote-dark.png'), animations: 'disabled' });
+  await list.getByRole('button', { name: /Paired/ }).click();
+  await expect.poll(() => commands.length).toBe(3);
+  reject = true;
+  await list.getByRole('button', { name: /Paired/ }).click();
+  await expect(page.locator('#remote-error')).toContainText('Certificate mismatch');
+  await expect(list).toContainText('Paired');
+  expect(commands).toEqual(Array(4).fill({ command: 'open_remote_otto', args: { origin, fingerprint } }));
+  await list.getByRole('button', { name: 'Forget ' + origin }).click();
+  await page.getByRole('button', { name: 'Forget', exact: true }).click();
+  await expect(list).toBeHidden();
+  await page.reload();
+  await address.fill(origin);
+  await address.press('Enter');
+  await expect(dialog).toBeVisible();
+  expect(commands).toHaveLength(4);
+});
+
+test('host pairing copies the active identity while a different port is pending', async ({ page }, info) => {
+  const origin = 'https://192.168.20.12:7701';
+  const fingerprint = '0123456789abcdef'.repeat(4);
+  await page.route('**/api/v1/security-posture', route => route.fulfill({ json: {
+    network_listener: true, network_listener_port: 7701, network_certificate_sha256: fingerprint,
+    network_origins: [origin], loopback_only: false, network_listener_restart_required: true, active_api_tokens: 0,
+  } }));
+  await page.route('**/api/v1/settings', route => route.fulfill({ json: { network_listener: { enabled: true, port: 8800 } } }));
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: {
+      writeText: async (value: string) => { document.documentElement.dataset.copied = value; },
+    } });
+  });
+  await page.goto('/#/settings/daemon');
+  await expect(page.getByLabel('Port', { exact: true })).toHaveValue('8800');
+  const copyPin = page.getByRole('button', { name: 'Copy fingerprint' });
+  await expect(page.getByText(fingerprint, { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: origin }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-copied', origin);
+  await copyPin.click();
+  await expect(page.locator('html')).toHaveAttribute('data-copied', fingerprint);
+  for (const width of [1360, 768, 390]) {
+    await page.setViewportSize({ width, height: 860 });
+    await copyPin.scrollIntoViewIfNeeded();
+    await expectFullyInViewport(page, copyPin, 'Copy host identity');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    if (width === 390) await page.screenshot({ path: info.outputPath('host-phone.png'), animations: 'disabled' });
+  }
+});

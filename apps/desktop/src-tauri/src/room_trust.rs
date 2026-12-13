@@ -1,4 +1,4 @@
-//! Certificate pinning for room invitations from an Otto on this network.
+//! Certificate pinning for room invitations and paired remote Otto windows.
 //!
 //! An Otto's network listener serves HTTPS with a SELF-SIGNED certificate.
 //! WKWebView refuses it without a prompt (a blank room window), and wry
@@ -17,12 +17,113 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::{Mutex, OnceLock};
 
+use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
-use objc2::{msg_send, sel};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 
 /// `host:port` → pinned leaf-certificate SHA-256.
 static PINS: OnceLock<Mutex<HashMap<String, [u8; 32]>>> = OnceLock::new();
 static INSTALLED: OnceLock<()> = OnceLock::new();
+
+/// A paired computer has its own nonpersistent WebKit data store and a
+/// single pin scoped to that exact webview. Never add these to room PINS.
+struct ViewPin {
+    host: String,
+    port: u16,
+    fingerprint: [u8; 32],
+    verified: std::cell::Cell<Option<tokio::sync::oneshot::Sender<bool>>>,
+}
+
+// Attach the pin to the actual WebKit object. An address reused after its
+// deallocation cannot inherit trust, even if a Destroyed event is lost.
+define_class!(
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ViewPin]
+    struct OttoRemoteCertificatePin;
+);
+
+static VIEW_PIN_KEY: u8 = 0;
+
+/// SAFETY: WebKit calls this delegate on the main thread with a live view.
+/// Only isolate_and_pin writes under this unique key, once per private view.
+unsafe fn view_pin(view: &AnyObject) -> Option<&ViewPin> {
+    objc2::ffi::objc_getAssociatedObject(view, std::ptr::addr_of!(VIEW_PIN_KEY).cast())
+        .cast::<OttoRemoteCertificatePin>()
+        .as_ref()
+        .map(DefinedClass::ivars)
+}
+
+/// Strip Tauri's bootstrap and IPC handlers before loading any network content.
+/// Our macOS minimum is 12.
+///
+/// # Safety
+/// Only call from with_webview on the main thread, on a fresh private view.
+pub unsafe fn isolate_and_pin(
+    webview: *mut c_void,
+    host: String,
+    port: u16,
+    fingerprint: [u8; 32],
+    verified: tokio::sync::oneshot::Sender<bool>,
+) -> Option<()> {
+    if webview.is_null() || INSTALLED.get().is_none() {
+        return None;
+    }
+    let view = webview.cast::<AnyObject>();
+    let config: *mut AnyObject = msg_send![view, configuration];
+    let controller: *mut AnyObject = msg_send![config, userContentController];
+    if controller.is_null() {
+        return None;
+    }
+    let _: () = msg_send![controller, removeAllUserScripts];
+    let _: () = msg_send![controller, removeAllScriptMessageHandlers];
+    let pin = MainThreadMarker::new()?
+        .alloc::<OttoRemoteCertificatePin>()
+        .set_ivars(ViewPin {
+            host,
+            port,
+            fingerprint,
+            verified: std::cell::Cell::new(Some(verified)),
+        });
+    let pin: Retained<OttoRemoteCertificatePin> = msg_send![super(pin), init];
+    objc2::ffi::objc_setAssociatedObject(
+        view,
+        std::ptr::addr_of!(VIEW_PIN_KEY).cast(),
+        Retained::as_ptr(&pin).cast_mut().cast(),
+        objc2::ffi::OBJC_ASSOCIATION_RETAIN_NONATOMIC,
+    );
+    view_pin(&*view).map(|_| ())
+}
+
+/// None = WebKit's ordinary validation. A paired window must never inherit a
+/// room exception, including on a different origin (e.g. an external image).
+fn verify_pin(
+    view: Option<&ViewPin>,
+    host: &str,
+    port: isize,
+    leaf: impl FnOnce() -> Option<[u8; 32]>,
+) -> Option<bool> {
+    let Some(pin) = view else {
+        let room = pins()
+            .get(&format!("{}:{port}", host.to_ascii_lowercase()))
+            .copied()?;
+        return Some(leaf() == Some(room));
+    };
+    if !host
+        .trim_matches(['[', ']'])
+        .eq_ignore_ascii_case(&pin.host)
+        || u16::try_from(port) != Ok(pin.port)
+    {
+        return None;
+    }
+    let expected = pin.fingerprint;
+    let verified = pin.verified.take();
+    let matched = leaf() == Some(expected);
+    if let Some(verified) = verified {
+        let _ = verified.send(matched);
+    }
+    Some(matched)
+}
 
 fn pins() -> std::sync::MutexGuard<'static, HashMap<String, [u8; 32]>> {
     PINS.get_or_init(Mutex::default)
@@ -142,7 +243,7 @@ unsafe fn leaf_sha256(trust: *mut c_void) -> Option<[u8; 32]> {
 unsafe extern "C-unwind" fn did_receive_challenge(
     _this: *mut AnyObject,
     _cmd: Sel,
-    _webview: *mut AnyObject,
+    webview: *mut AnyObject,
     challenge: *mut AnyObject,
     handler: *mut Block,
 ) {
@@ -158,14 +259,17 @@ unsafe extern "C-unwind" fn did_receive_challenge(
     }
     let host = ns_string(msg_send![space, host]).unwrap_or_default();
     let port: isize = msg_send![space, port];
-    let Some(pinned) = pins()
-        .get(&format!("{}:{port}", host.to_ascii_lowercase()))
-        .copied()
-    else {
+    let trust: *mut c_void = msg_send![space, serverTrust];
+    let matched = verify_pin(
+        webview.as_ref().and_then(|view| view_pin(view)),
+        &host,
+        port,
+        || leaf_sha256(trust),
+    );
+    let Some(matched) = matched else {
         return reply(DEFAULT_HANDLING, std::ptr::null_mut());
     };
-    let trust: *mut c_void = msg_send![space, serverTrust];
-    if leaf_sha256(trust) != Some(pinned) {
+    if !matched {
         // A pinned host presenting any other certificate is refused outright.
         return reply(CANCEL, std::ptr::null_mut());
     }
@@ -179,6 +283,32 @@ unsafe extern "C-unwind" fn did_receive_challenge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_window_never_grants_trust_to_other_views_or_inherits_room_exceptions() {
+        pin("room.invalid", 7701, [1; 32]);
+        let (tx, mut verified) = tokio::sync::oneshot::channel();
+        let pin = ViewPin {
+            host: "mac.invalid".into(),
+            port: 7701,
+            fingerprint: [2; 32],
+            verified: std::cell::Cell::new(Some(tx)),
+        };
+        let check = |view, host, port, digest| verify_pin(view, host, port, || Some([digest; 32]));
+        assert_eq!(check(Some(&pin), "room.invalid", 7701, 1), None);
+        assert_eq!(check(Some(&pin), "mac.invalid", 443, 2), None);
+        assert_eq!(check(None, "mac.invalid", 7701, 2), None);
+        assert_eq!(check(None, "room.invalid", 7701, 1), Some(true));
+        assert!(verified.try_recv().is_err());
+        assert_eq!(check(Some(&pin), "MAC.INVALID", 7701, 2), Some(true));
+        assert!(verified.try_recv().unwrap());
+        // Further handshakes remain pinned after the first success.
+        assert_eq!(check(Some(&pin), "mac.invalid", 7701, 1), Some(false));
+        assert_eq!(
+            verify_pin(Some(&pin), "mac.invalid", 7701, || None),
+            Some(false)
+        );
+    }
 
     #[test]
     fn fingerprints_parse_only_as_64_hex() {

@@ -133,14 +133,18 @@ test('discard one hunk restores only that hunk and keeps a backup in Recovery', 
   await panel.locator('.hunk-header').first().getByRole('button', { name: 'Discard hunk' }).click();
   const sheet = page.locator('.sheet');
   await expect(sheet).toContainText('backup is kept in Recovery');
+  // WIP is already visible before the command. Wait for this repository's
+  // discard to finish before reading a file that git apply is replacing.
+  const discarded = page.waitForResponse(r => r.url().endsWith(`/repos/${repoId}/stage-hunk`)
+    && r.request().method() === 'POST' && r.request().postDataJSON()?.op === 'discard');
   await sheet.getByRole('button', { name: 'Discard' }).click();
+  expect((await discarded).ok()).toBe(true);
 
   // Only hunk 1 is reverted; hunk 2's change is untouched.
   await expect(page.locator('.wip-row')).toBeVisible({ timeout: 15_000 });
-  await expect
-    .poll(() => readFileSync(join(dir, 'two.txt'), 'utf8'), { timeout: 10_000 })
-    .toContain('line 2\n');
+  await expect(panel.locator('.hunk-header')).toHaveCount(1);
   const after = readFileSync(join(dir, 'two.txt'), 'utf8');
+  expect(after).toBe(lines(false).replace('line 15\n', 'LINE FIFTEEN\n'));
   expect(after).toContain('LINE FIFTEEN\n');
   expect(after).not.toContain('LINE TWO\n');
 

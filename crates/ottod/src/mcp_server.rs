@@ -1,6 +1,6 @@
 //! `ottod mcp-server` — the OUTWARD "Otto as an MCP server".
 //!
-//! An external agent launches this over stdio with an `OTTO_API_TOKEN` that is a
+//! By default an external agent launches this over stdio with an `OTTO_API_TOKEN` that is a
 //! restricted `kind='mcp'` token (minted in the MCP Control Plane UI). It speaks
 //! newline-delimited JSON-RPC 2.0 and exposes the `otto.*` tools. Every
 //! `tools/call` is forwarded to `POST /api/v1/mcp/otto-tools/invoke`, which is the
@@ -8,11 +8,16 @@
 //! allowlisted? dangerous→approval?), audits, and executes each call. `tools/list`
 //! reflects the currently-enabled tool set from `GET /api/v1/mcp/otto-server`.
 //!
+//! With `--remote <origin> --fingerprint <sha256>` the bridge uses the paired
+//! computer’s dedicated credential and only its governed MCP HTTP endpoint.
+//!
 //! **MCP profiles.** `--profile <id>[,<id>]` (or `OTTO_MCP_PROFILE`) attaches
 //! this connection as one profile ("Otto · Database"): `tools/list` shows only
 //! that profile's tools and a call outside it is refused naming the profile,
 //! before it reaches the daemon (`otto_mcp::profiles`). Without it, every
 //! enabled tool — the connection exactly as before.
+
+mod remote;
 
 use std::time::Duration;
 
@@ -259,7 +264,7 @@ async fn handle(ctx: &Ctx, msg: Value) -> Option<Value> {
     }
 }
 
-pub async fn run() -> Result<(), String> {
+fn local_client(profiles: Option<String>) -> Result<Ctx, String> {
     let token = std::env::var("OTTO_API_TOKEN").unwrap_or_default();
     if token.is_empty() {
         return Err("OTTO_API_TOKEN not set (mint a restricted MCP token in the MCP Control Plane → Otto Server tab)".into());
@@ -275,15 +280,29 @@ pub async fn run() -> Result<(), String> {
         .timeout(CALL_TIMEOUT)
         .build()
         .map_err(|e| format!("build http client: {e}"))?;
-    let profiles = connection_profiles(
-        profile_arg(&std::env::args().collect::<Vec<_>>())
-            .or_else(|| std::env::var("OTTO_MCP_PROFILE").ok()),
-    )?;
-    let ctx = Ctx {
+    Ok(Ctx {
         http,
         base,
         token,
         profiles,
+    })
+}
+
+enum Bridge {
+    Local(Ctx),
+    Remote(remote::Client),
+}
+
+pub async fn run() -> Result<(), String> {
+    let options = Options::parse(std::env::args().skip(2))?;
+    let profiles = connection_profiles(
+        options
+            .profile
+            .or_else(|| std::env::var("OTTO_MCP_PROFILE").ok()),
+    )?;
+    let bridge = match options.remote {
+        Some(target) => Bridge::Remote(target.connect(profiles.as_deref())?),
+        None => Bridge::Local(local_client(profiles)?),
     };
 
     let stdin = tokio::io::stdin();
@@ -343,7 +362,11 @@ pub async fn run() -> Result<(), String> {
                 continue;
             }
         };
-        if let Some(resp) = handle(&ctx, msg).await {
+        let response = match &bridge {
+            Bridge::Local(ctx) => handle(ctx, msg).await,
+            Bridge::Remote(client) => client.handle(msg).await,
+        };
+        if let Some(resp) = response {
             write_line(&mut stdout, &resp).await?;
         }
     }
@@ -372,18 +395,45 @@ fn connection_profiles(raw: Option<String>) -> Result<Option<String>, String> {
     Ok((!ids.is_empty()).then(|| ids.join(",")))
 }
 
-/// `--profile <ids>` / `--profile=<ids>` in `args`.
-fn profile_arg(args: &[String]) -> Option<String> {
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--profile" {
-            return it.next().cloned();
+struct Options {
+    profile: Option<String>,
+    remote: Option<remote::Target>,
+}
+
+impl Options {
+    // A typo, partial pairing or ambiguous duplicate must never silently connect
+    // to the local daemon with the local token.
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut profile = None;
+        let mut origin = None;
+        let mut fingerprint = None;
+        while let Some(arg) = args.next() {
+            let (name, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v.to_owned())));
+            let slot = match name {
+                "--profile" => &mut profile,
+                "--remote" => &mut origin,
+                "--fingerprint" => &mut fingerprint,
+                _ => return Err("expected --profile, --remote or --fingerprint".into()),
+            };
+            if slot.is_some() {
+                return Err(format!("duplicate {name}"));
+            }
+            *slot = Some(
+                inline
+                    .or_else(|| args.next())
+                    .filter(|v| !v.starts_with("--") && !v.trim().is_empty())
+                    .ok_or_else(|| format!("missing {name} value"))?,
+            );
         }
-        if let Some(p) = a.strip_prefix("--profile=") {
-            return Some(p.to_string());
-        }
+        let remote = match (origin, fingerprint) {
+            (Some(origin), Some(pin)) => Some(remote::Target::new(&origin, &pin)?),
+            (None, None) => None,
+            _ => return Err("remote MCP requires both --remote and --fingerprint".into()),
+        };
+        Ok(Self { profile, remote })
     }
-    None
 }
 
 async fn write_line(stdout: &mut tokio::io::Stdout, value: &Value) -> Result<(), String> {
@@ -424,16 +474,20 @@ mod tests {
 
     #[test]
     fn a_connection_profile_is_named_by_flag_and_resolved_by_the_daemon() {
-        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let profile = |v: &[&str]| {
+            Options::parse(v.iter().map(|s| s.to_string()))
+                .unwrap()
+                .profile
+        };
         assert_eq!(
-            profile_arg(&a(&["ottod", "mcp-server", "--profile", "database"])).as_deref(),
+            profile(&["--profile", "database"]).as_deref(),
             Some("database")
         );
         assert_eq!(
-            profile_arg(&a(&["ottod", "mcp-server", "--profile=git,cloud"])).as_deref(),
+            profile(&["--profile=git,cloud"]).as_deref(),
             Some("git,cloud")
         );
-        assert_eq!(profile_arg(&a(&["ottod", "mcp-server"])), None);
+        assert_eq!(profile(&[]), None);
         let mut c = ctx();
         assert_eq!(c.enabled_path(), "/mcp/otto-server/enabled");
         let answer = json!({"profile": {"ids": ["database"], "label": "Database",

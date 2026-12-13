@@ -1,3 +1,4 @@
+import type { ReachFilter } from './securityViewModel';
 import type { RouteDiscoveryReport, SecurityFinding } from '../../../lib/api/types';
 import type { IdeDiagnostic } from '../store/ideTypes';
 
@@ -13,6 +14,7 @@ export interface SecurityUiState {
   engineFilter: string;
   repoFilter: string;
   relevanceFilter: SecurityRelevanceFilter;
+  reachFilter: ReachFilter;
   groupBy: SecurityGroupBy;
   search: string;
   showSuppressed: boolean;
@@ -29,6 +31,7 @@ export function defaultSecurityUiState(): SecurityUiState {
     engineFilter: 'all',
     repoFilter: 'all',
     relevanceFilter: 'actionable',
+    reachFilter: 'all',
     groupBy: 'issue',
     search: '',
     showSuppressed: false,

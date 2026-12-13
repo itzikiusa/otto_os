@@ -2,7 +2,7 @@
 name = "ottod"
 # Release version of the shipping daemon binary (verified by packaging/release-manifest.py).
 # Decoupled from [workspace.package].version so RC bumps don't recompile all 45 library crates.
-version = "0.7.22"
+version = "0.7.23"
 edition.workspace = true
 license.workspace = true
 
@@ -59,4 +59,6 @@ axum-server = { version = "0.8.0", default-features = false, features = ["tls-ru
 rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
 rustls-pemfile = "2.2.0"
 rcgen = "0.14.10"
+libc = "0.2"
+x509-parser = { version = "0.18.1", features = ["verify"] }
 sha2 = "0.11.1"

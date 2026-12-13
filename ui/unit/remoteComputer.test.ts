@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRemote, remoteSuggestion, remoteLabels, savedRemotes, tailnetMacs } from '../src/modules/settings/remoteComputer.ts';
+import { parseRemote, remoteSuggestion, remoteLabels, savedComputers, remoteFingerprint, serializeComputers, tailnetMacs } from '../src/modules/settings/remoteComputer.ts';
 import { availableSections, filterSections } from '../src/modules/settings/sections.ts';
 
 const here = 'https://desk.example';
@@ -34,11 +34,11 @@ test('a login target cannot be a credential, pairing code, guest URL, alternate 
 });
 
 test('saved addresses are validated again, deduplicated, and never include the current computer', () => {
-  assert.deepEqual(savedRemotes('{', here), []);
-  assert.deepEqual(savedRemotes('{"key":"bad"}', here), []);
-  assert.deepEqual(savedRemotes(null, here), []);
+  assert.deepEqual(savedComputers('{', here), []);
+  assert.deepEqual(savedComputers('{"key":"bad"}', here), []);
+  assert.deepEqual(savedComputers(null, here), []);
   const saved = JSON.stringify([null, 1, here, 'https://lab.example:443', 'https://lab.example', 'file:///bad', 'https://second.example']);
-  assert.deepEqual(savedRemotes(saved, here), ['https://lab.example', 'https://second.example']);
+  assert.deepEqual(savedComputers(saved, here).map(item => item.origin), ['https://lab.example', 'https://second.example']);
 });
 
 test('remote computers are discoverable without access to network administration', () => {
@@ -68,4 +68,28 @@ test('only plain HTTPS paths offer a correction and labels stay scoped to saved 
   const saved = ['https://work.example'];
   assert.deepEqual(remoteLabels('{"https://work.example":" Studio ","https://gone.example":"Gone"}', saved), { [saved[0]]: 'Studio' });
   assert.deepEqual(remoteLabels('{', saved), {});
+});
+
+test('only a complete SHA-256 fingerprint can be saved', () => {
+  const hex = 'aB'.repeat(32);
+  assert.equal(remoteFingerprint(' ' + hex + '\n'), hex.toLowerCase());
+  assert.equal(remoteFingerprint(Array(32).fill('AB').join(':')), hex.toLowerCase());
+  for (const invalid of [null, {}, 1, '', hex.slice(1), ':' + hex, hex + ':', hex + 'ab', hex.replace('aB', 'ZZ'), hex + '\n' + hex]) {
+    assert.equal(remoteFingerprint(invalid), null);
+  }
+});
+
+test('pinned addresses keep their identity across legacy bookmarks, duplicates and malformed storage', () => {
+  const fingerprint = '01'.repeat(32);
+  const origin = 'https://lab.example:7701';
+  const second = 'https://lab.example:7702';
+  const saved = savedComputers(JSON.stringify([
+    origin, { origin, fingerprint }, { origin, fingerprint: 'ab'.repeat(32) }, origin,
+    second, { origin: 'https://other.example', fingerprint: 'bad' },
+    { origin: 'https://other.example:443', fingerprint }, { origin: here, fingerprint },
+  ]), here);
+  assert.deepEqual(saved, [{ origin, fingerprint }, { origin: second, fingerprint: null }]);
+  assert.deepEqual(JSON.parse(serializeComputers(saved)), [{ origin, fingerprint }, second]);
+  assert.deepEqual(savedComputers(serializeComputers(saved), here), saved);
+  assert.equal(serializeComputers(saved.slice(1)).includes(fingerprint), false);
 });

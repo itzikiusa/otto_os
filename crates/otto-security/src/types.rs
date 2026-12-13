@@ -219,6 +219,38 @@ pub struct Finding {
     pub relevance: Option<FindingRelevance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mitigation_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachability: Option<Reachability>,
+}
+
+/// Evidence associated with one scanner result, never source text or runtime inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reachability {
+    pub state: ReachState,
+    pub steps: Vec<ReachStep>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReachState {
+    Called,
+    NoCallFound,
+    FlowReported,
+    DependencyOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReachStep {
+    /// Index into this scan's immutable scanned_roots for a different repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

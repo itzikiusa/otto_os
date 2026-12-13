@@ -360,6 +360,8 @@ pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Find
             };
             let line = item["start"]["line"].as_u64().filter(|line| *line > 0);
             let end_line = item["end"]["line"].as_u64().filter(|line| *line > 0);
+            let reachability =
+                crate::reachability::opengrep(&item["extra"]["dataflow_trace"], root);
             let root = root.to_string_lossy().into_owned();
             let identity = format!(
                 "opengrep\\0{root}\\0{path}\\0{rule}\\0{line:?}\\0{}",
@@ -390,6 +392,7 @@ pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Find
                     .low_confidence
                     .then_some(FindingRelevance::LowConfidence),
                 mitigation_reason: None,
+                reachability,
             })
         })
         .collect())

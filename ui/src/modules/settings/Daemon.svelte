@@ -47,14 +47,14 @@
   let loadError = $state('');
   let saving = $state(false);
   let enabled = $state(false);
-  let port = $state(7700);
+  let port = $state(7701);
   let sandboxEnabled = $state(false);
   let sandboxNetwork = $state<'full' | 'loopback' | 'none'>('full');
   // Providers that run unconfined while the sandbox is on (`exempt_providers`).
   let sandboxExempt = $state<string[]>([]);
   // Last-saved values: the ONE Save (in the header) sends only the groups
   // that differ from these, and is disabled while nothing does.
-  let savedListener = $state<NetworkListener>({ enabled: false, port: 7700 });
+  let savedListener = $state<NetworkListener>({ enabled: false, port: 7701 });
   // The stored value: keys this form doesn't edit (the legacy `providers`
   // list) survive a save.
   let sandboxStored: Partial<ProcessSandbox> = {};
@@ -335,6 +335,22 @@
           <p class="warn-note"><Icon name="warning" size={12} /> <span>Anyone on your network can reach the login page. Only enable on trusted networks.</span></p>
         {/if}
       </div>
+      {#if daemonStatus.posture?.network_listener && daemonStatus.posture.network_certificate_sha256}
+        {@const fingerprint = daemonStatus.posture.network_certificate_sha256}
+        <div class="field pairing">
+          <strong>Pair another Mac or MCP client</strong>
+          <span class="hint">On the other Mac, open Settings → Remote computers. Verify this SHA-256 fingerprint before trusting the connection.</span>
+          {#each daemonStatus.posture.network_origins ?? [] as origin}
+            <button class="btn small" onclick={() => void copyWithToast(origin, 'the remote address')}>
+              <Icon name="copy" size={12} /> {origin}
+            </button>
+          {/each}
+          <code dir="ltr">{fingerprint}</code>
+          <button class="btn small" onclick={() => void copyWithToast(fingerprint, 'the certificate fingerprint')}>
+            <Icon name="copy" size={12} /> Copy fingerprint
+          </button>
+        </div>
+      {/if}
       <div class="field port">
         <label for="dm-port">Port</label>
         <input
@@ -483,6 +499,8 @@
 </div>
 
 <style>
+  .pairing { align-items: flex-start; min-width: 0; }
+  .pairing code { overflow-wrap: anywhere; max-width: 100%; user-select: all; }
   /* Section chrome: shared PageHeader bar + scrolling PageBody. */
   .settings-section {
     display: flex;

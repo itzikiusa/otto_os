@@ -7,7 +7,9 @@ folders. They share one settings record, one scan history and one queue entry.
 
 Select a named local project in the IDE and open **Security** from the toolbar.
 Select **Scan now**, or open **Settings** to choose checks, excludes and resource
-limits. The IDE project switcher controls which folders the scan includes.
+limits. Use **Scan options** to choose repositories for the next scan and
+inspect installed scanners. The repository list inside the report shows the
+folders included in that saved scan.
 
 Enter a five-field cron and an IANA timezone to schedule scans. Select
 **Preview next runs** to see the next five occurrences. Clear the cron field
@@ -17,7 +19,13 @@ For legacy projects without an owner, scheduled scans run as the person who
 saved the schedule. Re-save any older schedule on an ownerless project to
 activate it under your account.
 
-Choose a completed scan to review findings by severity and location. Open
+Choose a saved scan in **Report**. The list puts higher priorities first.
+Select a priority or category to narrow the list. **Filters** includes grouping
+on phones and options for fixes, repositories, relevance and evidence.
+Expand a row to inspect locations, code and suggested fixes. When a group
+has different fixes, Otto lists them next to the relevant locations.
+
+Open
 a finding's file, suppress it with a reason, or restore it from **Show
 suppressed**. Select **Set baseline** to keep a completed scan as a reference.
 Each finding shows whether it existed in the preceding scan and whether it
@@ -28,6 +36,45 @@ review in the IDE agent composer.
 Use **Import SARIF** and **Export SARIF** to exchange SARIF 2.1.0 results.
 Imports use project-relative file locations. The [IDE security API](../contracts/api.md#ide-project-security-scans)
 describes the settings and scan routes.
+
+## Review reachability
+
+Choose **Review gaps** on a completed scan to see dependency and source findings
+with missing, dependency-only or partial evidence. The count covers individual
+occurrences across all relevance levels and respects **Show suppressed**.
+This clears other filters. It does not start another scan or change priority.
+Open **Filters → Reachability** to narrow results. A group marked **Mixed evidence**
+has different results across locations. Expand the group and check each occurrence.
+
+- **Dependency only** means the scanner identified a dependency. Check the deployed version,
+  runtime provider and wrappers. An import alone cannot settle which implementation runs.
+- **Symbol called** shows the path from the caller to the affected Go symbol.
+- **No call in build** keeps the issue in the actionable list and lowers its
+  priority by one level, for example Critical to High. This requires a successful
+  Go symbol scan matching the advisory, module and version in this root.
+  Different build tags, dynamic dispatch and other deployments can change the
+  result. Review the upgrade even when no call was found.
+- **Flow reported** lets you open each reported source location in the IDE.
+  This can include intermediate helpers in an HTTP, query or logging path.
+  Otto shows the steps supplied by Opengrep or a SARIF thread. It cannot fill
+  in missing wrappers or infer runtime execution. A partial trace is labelled.
+- **Not assessed** means no usable evidence was available. Check for skipped
+  scanners and rerun older scans to obtain current evidence.
+
+### Following a trace into another repository
+
+Native source scans process each repository separately. A sibling checkout
+or a matching dependency name alone provides no evidence of a call.
+For an imported SARIF flow, the report must identify the primary location and
+each step using the same project folder order as the IDE (`ROOT_0` for the
+first folder, `ROOT_1` for the second, and so on). Check the order before
+importing. Choose **Filters → Reachability → Cross-repository trace** to
+isolate these results. Otto shows the repository name on links to other folders. After
+import, reordering folders preserves the link and removing a referenced
+folder makes its link unavailable. No repository is fetched.
+
+Search by symbol or file name. JSON keeps the evidence. SARIF includes complete
+location paths and Markdown compares the original severity with the priority.
 
 ## Audit a running HTTP service (passive and opt-in active DAST)
 

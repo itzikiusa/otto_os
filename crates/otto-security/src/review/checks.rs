@@ -286,6 +286,7 @@ impl Job<'_> {
                 original_severity: None,
                 relevance: None,
                 mitigation_reason: None,
+                reachability: None,
             },
         });
     }

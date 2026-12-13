@@ -103,6 +103,7 @@
     justify-content: space-between;
   }
   .sec-inline-select {
+    min-inline-size: 0; max-inline-size: 100%;
     display: inline-flex;
     align-items: center;
     gap: var(--sp-3);
@@ -111,7 +112,8 @@
   }
   .sec-inline-select select {
     inline-size: auto;
-    max-inline-size: 100%;
+    flex: 1;
+    max-inline-size: min(100%, 260px);
     min-inline-size: 0;
     color: var(--text);
     background: var(--surface-2);
