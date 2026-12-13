@@ -217,13 +217,19 @@ pub fn send_cmd_v() {
 
 #[cfg(test)]
 mod tests {
-    //! Against a PRIVATE pasteboard (`pasteboardWithUniqueName`): macOS only
+    //! Against a PRIVATE pasteboard per test process and invocation. macOS only
     //! gates the general one, so these never trigger a paste alert or touch
     //! what the person running them has copied.
     use super::*;
 
     fn private() -> Retained<NSPasteboard> {
-        NSPasteboard::pasteboardWithUniqueName()
+        // nextest runs each test in a separate process. The in-process
+        // AppKit mutex cannot isolate concurrent pasteboard writes there.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("otto.test.clipboard.{}.{id}", std::process::id());
+        NSPasteboard::pasteboardWithName(&ns(&name))
     }
 
     /// Drop the test pasteboard from the pasteboard server (`oneway`, so
