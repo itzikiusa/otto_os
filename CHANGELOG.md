@@ -5,6 +5,13 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.24
+
+- **Give Git repositories their own row.** Desktop tabs sit above the active repository’s views and actions. Switch branches, fetch, pull, push, create a branch, stash, pop or open changes from the toolbar. Customize which actions stay visible.
+- **Preview a connection before opening it.** On desktop, click once to see details and double-click to connect. You can also use Open or press Enter. Pin frequently used connections to keep them at the top.
+- **Fit more into Git and Connections.** Compact view is on by default. Turn it off in each page’s More actions menu for roomier rows. Otto remembers your choice on this device.
+- **Open terminal URLs once.** When Otto handles a link, mouse-aware command-line apps no longer receive the same click and open a second browser tab.
+
 ### What's new in 0.7.23
 
 - **See why a security finding needs attention.** In IDE → Security, expand a finding to see its original severity, supporting evidence and fixes by location. Follow reported call paths across mapped project folders. A complete Go symbol scan can lower priority by one level. Missing evidence leaves priority unchanged.
