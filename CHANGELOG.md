@@ -5,6 +5,12 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.20
+
+- **Start workflows from Slack user-token posts.** Otto can recognize an explicitly allowed member even when Slack adds bot metadata to the message. Update the receiving Otto instance and give its Slack bot `users:read` so it can verify the sender.
+- **Allow personal Slack posts in a channel.** In MCP, open the Slack tool and select **Check Slack approval rules → As you**. Check the channel, then choose **Allow this channel as you**. The rule covers future posts and replies from eligible sessions in that Otto workspace. Reactions need their own rule. Direct messages and read status changes still ask.
+- **Keep approvals tied to the right account.** Otto verifies the Slack team and member again before sending. Replacing a token cannot transfer an approval to another account. Existing bot rules stay separate.
+
 ### What's new in 0.7.19
 
 - **Move between phone and desktop.** The device typing in an Agents terminal controls its grid. The other device follows without resizing it. Pull down to refresh the Agents list, Threads inbox, Connections and Git changes.
