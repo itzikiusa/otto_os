@@ -49,7 +49,7 @@ async function openConn(page: Page, name: string, engine: 'MySQL' | 'Redis'): Pr
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
   const c = page.locator('.conn-list .tr-title', { hasText: name });
   await expect(c.first()).toBeVisible({ timeout: 30_000 });
-  await c.first().click();
+  await c.first().dblclick();
   await expect(page.getByTestId('db-conn-state')).toBeVisible({ timeout: 20_000 });
   // The query plan's menu entry keys off capabilities.explain, so wait for
   // the capabilities before asserting it.

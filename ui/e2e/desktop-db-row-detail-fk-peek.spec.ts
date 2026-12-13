@@ -21,7 +21,7 @@ test('Row detail peeks the customer an order references', async ({ page }, info)
     localStorage.setItem('otto_rail_expanded', '0');
   }, workspaceId);
   await page.goto('/#/database');
-  await page.locator('.conn-list .tr-title', { hasText: name }).click();
+  await page.locator('.conn-list .tr-title', { hasText: name }).dblclick();
   const editor = page.locator('.qe-edit .cm-content');
   await editor.click();
   await page.keyboard.press('ControlOrMeta+A');

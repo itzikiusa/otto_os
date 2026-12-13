@@ -7,8 +7,10 @@
   import { badgeTone } from '../../lib/status';
   import { KIND_LABEL, type ListItem, type RowWord } from './connectionRows';
 
-  let { item, status, environment, onopen, check, ontest }: {
+  let { item, status, environment, onopen, check, ontest, pin, pinned }: {
     item: ListItem;
+    pinned: boolean;
+    pin: { title: string; label: string; action(): void; disabled: boolean };
     status: RowWord | null;
     environment: string;
     onopen: () => void;
@@ -25,6 +27,10 @@
       <h2 dir="auto">{item.name}</h2>
       {#if status?.word || !status}<Badge {tone} dot label={status?.word ?? 'Testing…'} title={status?.tip} />{/if}
     </div>
+    <button type="button" class="btn small ghost" class:pinned aria-label="{pinned ? 'Unpin' : 'Pin'} {item.name}"
+      title="{pin.label} · {pin.title}" disabled={pin.disabled} onclick={pin.action}>
+      <Icon name="pin" size={14} />{pinned ? 'Unpin' : 'Pin'}
+    </button>
     {#if ontest}
       <button class="btn small ghost" onclick={ontest} disabled={!status} aria-label="Test {item.name}">
         {!status ? 'Testing…' : check && !check.ok ? 'Test again' : 'Test'}
@@ -82,6 +88,8 @@
     font-size: var(--fs-s);
   }
   header :global(.btn) { flex: none; }
+  .pinned { color: var(--accent-text); }
+  @media (pointer: coarse) { header :global(.btn) { min-block-size: 44px; } }
   code {
     font-family: var(--font-mono);
     overflow-wrap: anywhere;

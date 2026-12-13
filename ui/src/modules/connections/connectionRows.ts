@@ -381,6 +381,8 @@ export interface ListGroup {
   items: ListItem[];
   /** The section behind a group (its ⋯ menu), null for Ungrouped. */
   section: ConnectionSection | null;
+  /** Keep a section with only pins manageable without calling it empty. */
+  allPinned?: boolean;
 }
 
 const byName = (a: ListItem, b: ListItem): number => a.name.localeCompare(b.name);
@@ -416,20 +418,27 @@ export function groupItems(
   sections: readonly ConnectionSection[],
   narrowed: boolean,
   isConnected?: (item: ListItem) => boolean,
+  isPinned: (item: ListItem) => boolean = (item) => !!item.conn?.pinned,
 ): ListGroup[] {
   const sortItems = (list: ListItem[]): ListItem[] => {
     if (!isConnected) return list.sort(byName);
     return list.sort((a, b) => (isConnected(a) ? 0 : 1) - (isConnected(b) ? 0 : 1) || byName(a, b));
   };
+  const pins = items.filter(isPinned);
+  const regular = pins.length ? items.filter(item => !isPinned(item)) : items;
+  const first: ListGroup[] = pins.length
+    ? [{ key: 'pinned', label: 'Pinned', items: pins.sort(byName), section: null }]
+    : [];
   const groups: ListGroup[] = [];
   if (sections.length === 0) {
-    groups.push({ key: 'all', label: null, items: sortItems([...items]), section: null });
-    return groups;
+    if (regular.length) groups.push({ key: 'all', label: pins.length ? 'Other connections' : null, items: sortItems([...regular]), section: null });
+    return [...first, ...groups];
   }
   const idx = buildSectionIndex(sections);
   const bySection = new Map<Id, ListItem[]>();
   const looseList: ListItem[] = [];
-  for (const item of items) {
+  const pinnedSections = new Set(pins.map(item => item.sectionId));
+  for (const item of regular) {
     if (!item.sectionId || !idx.known.has(item.sectionId)) {
       looseList.push(item);
     } else {
@@ -444,14 +453,14 @@ export function groupItems(
   for (const s of orderedSections(sections)) {
     const inIt = sortItems(bySection.get(s.id) ?? []);
     if (inIt.length === 0 && narrowed) continue;
-    groups.push({ key: s.id, label: idx.paths.get(s.id) ?? s.name, items: inIt, section: s });
+    groups.push({ key: s.id, label: idx.paths.get(s.id) ?? s.name, items: inIt, section: s, allPinned: !inIt.length && pinnedSections.has(s.id) });
   }
   if (looseList.length > 0) groups.push({ key: 'ungrouped', label: 'Ungrouped', items: sortItems(looseList), section: null });
-  if (!isConnected) return groups;
+  if (!isConnected) return [...first, ...groups];
   const active: ListGroup[] = [];
   const rest: ListGroup[] = [];
   for (const g of groups) (g.items.some(isConnected) ? active : rest).push(g);
-  return [...active, ...rest];
+  return [...first, ...active, ...rest];
 }
 
 /** Resolve the active search match by connection ID so reordering never silently shifts selection. */

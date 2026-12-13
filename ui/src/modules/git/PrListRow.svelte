@@ -70,8 +70,14 @@
 <style>
   .pr-row {
     min-width: 0;
-    content-visibility: auto;
-    contain-intrinsic-size: auto 56px;
+  }
+  /* On short touch screens, WebKit can skip a row’s children when
+     scrolling to the review status inside a collapsed placeholder. */
+  @media (pointer: fine) {
+    .pr-row {
+      content-visibility: auto;
+      contain-intrinsic-size: auto 56px;
+    }
   }
   .pr-row.picked :global(.tr-row) { --tr-tint: var(--accent-soft); }
   .pr-num { flex: none; font-variant-numeric: tabular-nums; }

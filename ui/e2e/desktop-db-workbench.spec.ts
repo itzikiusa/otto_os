@@ -49,7 +49,7 @@ async function openConnFromList(page: Page, name: string): Promise<void> {
   const id = name === 'e2e-mysql' ? conn.mysql : conn.redis;
   const c = page.locator(`.conn-row[data-connection-id="${id}"] .tr-title`, { hasText: name });
   await expect(c.first()).toBeVisible({ timeout: 30_000 });
-  await c.first().click();
+  await c.first().dblclick();
   await expect(page.getByTestId('db-conn-state')).toBeVisible({ timeout: 20_000 });
   await expect(page.getByTestId('page-header').getByRole('heading', { name, exact: true })).toBeVisible({ timeout: 20_000 });
 }

@@ -98,7 +98,7 @@ test('+ stays fully visible when many repo tabs are open', async ({ page }) => {
   expect(overflows).toBe(true);
   // …yet + sits wholly inside the header's inline-tabs slot.
   const within = await page.locator('.git-tab-new').evaluate((btn) => {
-    const slot = btn.closest('.ph-tabs-inline') ?? btn.parentElement!;
+    const slot = btn.closest('.ph-navigation') ?? btn.parentElement!;
     const b = btn.getBoundingClientRect();
     const s = slot.getBoundingClientRect();
     return b.left >= s.left - 0.5 && b.right <= s.right + 0.5 && b.width >= 20;
@@ -111,7 +111,7 @@ test('+ stays fully visible when many repo tabs are open', async ({ page }) => {
   // header now carries branch / Pull / Publish), or the row's end without any.
   // (polled: the strip settles a frame after the last tab's branch loads)
   await expect.poll(() => page.locator('.git-tab-new').evaluate((btn) => {
-    const row = btn.closest('.ph-row') as HTMLElement;
+    const row = btn.closest('.ph-navigation') as HTMLElement;
     const actions = Array.from(row.querySelectorAll<HTMLElement>('.ph-actions > *, .ph-more'))
       .map((el) => el.getBoundingClientRect())
       .filter((r) => r.width > 0 && r.height > 0);
@@ -128,7 +128,7 @@ test('+ stays fully visible when many repo tabs are open', async ({ page }) => {
     for (const width of [1025, 1100, 1280, 1440]) {
       await page.setViewportSize({ width, height: 800 });
       await expect.poll(() => page.locator('.git-tabs').evaluate((strip) => {
-        const slot = strip.closest('.ph-tabs-inline')!.getBoundingClientRect();
+        const slot = strip.closest('.ph-navigation')!.getBoundingClientRect();
         const list = strip.querySelector('.git-tablist')!.getBoundingClientRect();
         const active = strip.querySelector('.git-tab.active')!.getBoundingClientRect();
         const add = strip.querySelector('.git-tab-new')!.getBoundingClientRect();

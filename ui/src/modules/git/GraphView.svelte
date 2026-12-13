@@ -307,7 +307,7 @@
 
   <div class="graphview" class:touch={!viewport.isDesktop}>
   <GraphSearchBar {repoId} scope={data.scope} onscope={(s) => void data.setScope(s)} />
-  <div class="graph-panel" class:tight={vp.tight} bind:this={vp.panelEl} onscroll={vp.onScroll}>
+  <div class="graph-panel" class:tight={vp.tight} class:single-line={vp.singleLine} bind:this={vp.panelEl} onscroll={vp.onScroll}>
     {#if data.commitsError && data.commits.length === 0}
       <LoadState what="commits" error={data.commitsError} empty loading={data.commitsLoading} onretry={() => data.retryCommits()} />
     {:else if data.commitsLoading}

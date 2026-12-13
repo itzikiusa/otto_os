@@ -13,11 +13,12 @@
   import { connectionView, filterLabel } from './connectionView';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
-  import InboxRow from '../../lib/components/InboxRow.svelte';
+  import ConnectionRow from './ConnectionRow.svelte';
+  import { createListDensity } from '../../lib/stores/listDensity.svelte';
+  import { createConnectionPins } from './connectionPins.svelte';
   import ConnectionOverview from './ConnectionOverview.svelte';
   import InboxFold from '../../lib/components/InboxFold.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import Modal from '../../lib/components/Modal.svelte';
@@ -61,6 +62,8 @@
 
   const ALL_KINDS: ConnectionKind[] = ['ssh', ...DB_KINDS, 'custom'];
 
+  const density = createListDensity('connections');
+  const pins = createConnectionPins();
   const pinned = $derived(pagePrefs.pinnedActions(connectionView.pageId, connectionView.defaultActions));
   const tools = $derived([
     { id: 'import', label: 'Import connections…', icon: 'download', disabled: !auth.isRoot || !ws.currentId, action: () => (importOpen = true) },
@@ -70,7 +73,12 @@
   async function refreshConnections(): Promise<void> {
     await Promise.all([connectionList.refresh(), ws.currentId && brokers.load(ws.currentId, { withSections: false })]);
   }
-  function moreItems(): MenuItem[] { return tools.filter(({ id }) => !pinned.includes(id)); }
+  function moreItems(): MenuItem[] {
+    return [
+      { label: 'Compact view', checked: density.compact, action: density.toggle },
+      ...tools.filter(({ id }) => !pinned.includes(id)),
+    ];
+  }
 
   $effect(() => {
     const wid = ws.currentId;
@@ -147,7 +155,7 @@
   const groups = $derived(
     hasQuery
       ? [{ key: 'search', label: null, items: shown, section: null }]
-      : groupItems(shown, connectionList.sections, narrowed, isConnectedItem),
+      : groupItems(shown, connectionList.sections, narrowed, isConnectedItem, pins.isPinned),
   );
   let listEl = $state<HTMLDivElement | null>(null);
   const prior = untrack(() => libraryPosition?.workspace === ws.currentId ? libraryPosition : null);
@@ -155,7 +163,7 @@
   let detailsId = $state<string | null>(null);
   const details = $derived(allItems.find(item => item.id === detailsId));
   const activeSearchItem = $derived(hasQuery ? resolveActiveSearchItem(shown, activeSearchId) : null);
-  const preview = $derived(viewport.isDesktop ? activeSearchItem ?? shown.find((item) => item.id === activeSearchId) ?? shown[0] : undefined);
+  const preview = $derived(viewport.isDesktop ? activeSearchItem ?? shown.find((item) => item.id === activeSearchId) ?? groups.find(g => g.items.length)?.items[0] : undefined);
   function selectRow(id: string): void {
     activeSearchId = id;
     if (libraryPosition) libraryPosition.id = id;
@@ -404,6 +412,7 @@
     ctxMenu.show(e, [
       { label: isDb(c) ? 'Open' : 'Open terminal', icon: isDb(c) ? 'db' : 'terminal', action: () => open(fromConnection(c)) },
       ...previewAction(c.id),
+      pins.action(fromConnection(c)),
       ...(isDb(c) ? [{ label: 'Open beside agents (split)', icon: 'split', action: () => void openBesideAgents(c) }] : []),
       ...(c.kind === 'ssh' && can(c, 'sftp_read', 'view') ? [{ label: 'Browse files (SFTP)', icon: 'folder', action: () => (sftpFor = c) }] : []),
       ...(cli && cliName ? [{ label: `Copy as ${cliName}`, icon: 'copy', action: () => void copyWithToast(cli, `${cliName} command`) }] : []),
@@ -423,6 +432,7 @@
     ctxMenu.show(e, [
       { label: 'Open', icon: 'split', action: () => open(fromCluster(cl)) },
       ...previewAction(cl.id),
+      pins.action(fromCluster(cl)),
       { label: 'Open in Message Brokers page', icon: 'split', action: () => { brokers.select(cl.id); router.go('brokers'); } },
       { separator: true },
       { label: 'Edit…', icon: 'edit', action: () => (clusterForm = { cluster: cl }) },
@@ -509,7 +519,7 @@
   const subtitle = $derived(connectionList.loaded && allItems.length > 0 ? `${allItems.length} saved` : undefined);
 </script>
 <div class="conn-root">
-<PageHeader title="Connections" {subtitle} more={tools.some(({ id }) => !pinned.includes(id)) ? moreItems : undefined}>
+<PageHeader title="Connections" {subtitle} more={moreItems}>
   {#snippet actions()}
     {#each tools.filter(({ id }) => pinned.includes(id)) as tool (tool.id)}
       <button class="icon-btn" data-icon={tool.icon} disabled={tool.disabled} onclick={tool.action} aria-label={tool.label} title={tool.label}><Icon name={tool.icon} size={14} /></button>
@@ -627,7 +637,7 @@
                 {#snippet actions()}
                   <button class="icon-btn" aria-label="Section actions for {sec.name}" title="Section actions" onclick={(e) => sectionMenu(e, sec)}><Icon name="more" size={14} /></button>
                 {/snippet}
-                {#if g.items.length === 0 && !connectionList.sections.some((s) => s.parent_id === sec.id)}<p class="conn-empty-sec">No connections in this section.</p>{/if}
+                {#if g.items.length === 0 && !connectionList.sections.some((s) => s.parent_id === sec.id)}<p class="conn-empty-sec">{g.allPinned ? 'All connections pinned above.' : 'No connections in this section.'}</p>{/if}
                 {@render rows(g.items)}
               </InboxFold>
             {:else}
@@ -647,7 +657,7 @@
 </div>
 
 {#snippet overview(item: ListItem)}
-  <ConnectionOverview {item} status={rowStatus(item)} environment={envWord(item)} onopen={() => open(item)}
+  <ConnectionOverview {item} pin={pins.action(item)} pinned={pins.isPinned(item)} status={rowStatus(item)} environment={envWord(item)} onopen={() => open(item)}
     check={connectionList.checks[item.id]} ontest={item.conn ? () => item.conn && void test(item.conn) : undefined} />
 {/snippet}
 
@@ -659,67 +669,11 @@
 
 {#snippet rows(items: ListItem[])}
   {#each items as item (item.id)}
-    {@const check = connectionList.checks[item.id]}
-    {@const w = rowStatus(item)}
-    {@const env = envWord(item)}
-    {@const secLabel = hasQuery ? pathOfSection(item.sectionId) : ''}
-    <div
-      class="conn-row"
-      data-connection-id={item.id}
-      id={hasQuery ? searchOptionId(item.id) : undefined}
-      role={hasQuery ? 'option' : undefined}
-      aria-selected={hasQuery ? activeSearchItem?.id === item.id : undefined}
-    >
-      <InboxRow
-        twoLine
-        onPage
-        strong
-        selected={(preview ?? activeSearchItem)?.id === item.id}
-        title={item.name}
-        word={viewport.isMobile ? undefined : testing[item.id] ? 'Testing…' : w?.word}
-        tone={viewport.isMobile ? '' : w?.tone ?? ''}
-        tip={w?.tip}
-        state={w?.word}
-        onclick={() => open(item)}
-        oncontextmenu={(e) => itemMenu(e, item)}
-      >
-        {#snippet titleEnd()}
-          {#if env && !viewport.isMobile}
-            <EnvBadge env={item.environment} readOnly={item.readOnly} label={env} />
-          {/if}
-        {/snippet}
-        {#snippet line3()}
-          {#if viewport.isMobile}
-            <span class="conn-compact-info">
-              <span>{KIND_LABEL[item.kind]}</span>
-              {#if env}<EnvBadge env={item.environment} readOnly={item.readOnly} label={env} />{/if}
-              <span>{testing[item.id] ? 'Testing…' : w?.word}{w?.latency ? ` · ${w.latency}` : ''}</span>
-            </span>
-          {:else}
-          <Icon name={engineGlyph(item.kind)} size={12} />
-          <span class="conn-meta ellipsis" dir="auto">
-            {KIND_LABEL[item.kind]}{item.host ? ` · ${item.host}` : ''}{secLabel ? ` · ${secLabel}` : ''} · {w?.reason ?? (item.lastOpened ? `opened ${rel(item.lastOpened)}` : 'never opened')}
-          </span>
-          {#if w?.latency}<span class="conn-latency">{w.latency}</span>{/if}
-          {/if}
-        {/snippet}
-        {#snippet actions()}
-          {#if viewport.isMobile && item.conn && !check && !liveStateOf(item).live}
-            {@const target = item.conn}
-            <button class="btn ghost small row-test" disabled={!!testing[item.id]} aria-label="Test {item.name}" onclick={() => void test(target)}>Test</button>
-          {/if}
-          <button class="icon-btn" aria-label="Actions for {item.name}"  title="Actions" onpointerenter={() => warmRowAccess(item.conn)} onfocus={() => warmRowAccess(item.conn)} onclick={(e) => itemMenu(e, item)}><Icon name="more" size={14} /></button>
-        {/snippet}
-      </InboxRow>
-      {#if !testing[item.id] && check && !check.ok && item.conn}
-        {@const failedConn = item.conn}
-        <div class="conn-check-err">
-          <span class="conn-check-msg" title={check.message}>{check.message || 'Test couldn’t complete'}</span>
-          <span class="conn-check-at">{rel(check.at)}</span>
-          <button type="button" class="btn small ghost" onclick={() => void test(failedConn)}>Test again</button>
-        </div>
-      {/if}
-    </div>
+    <ConnectionRow {item} status={rowStatus(item)} env={envWord(item)} compact={density.compact}
+      pinned={pins.isPinned(item)} section={hasQuery || pins.isPinned(item) ? pathOfSection(item.sectionId) : ''}
+      selected={(preview ?? activeSearchItem)?.id === item.id} optionId={hasQuery ? searchOptionId(item.id) : undefined}
+      live={!!liveStateOf(item).live} onselect={() => selectRow(item.id)} onopen={() => open(item)}
+      onwarm={() => warmRowAccess(item.conn)} onmenu={(e) => itemMenu(e, item)} ontest={test} />
   {/each}
 {/snippet}
 
@@ -759,12 +713,6 @@
   .conn-filter-chip { min-inline-size: 0; }
   .conn-filter-chip :global(svg) { flex: none; }
   .conn-list { display: flex; flex-direction: column; min-inline-size: 0; max-inline-size: 100%; }
-  .conn-row { border-block-end: 1px solid var(--separator); min-inline-size: 0; max-inline-size: 100%; }
-  .conn-row :global(.tr-row) { border-radius: 0; --tr-pad-block: var(--sp-2); }
-  .split .conn-row :global(.tr-row.two-line .tr-main) { min-block-size: 48px; }
-  .conn-row :global(.tr-row.selected) { --tr-tint: var(--accent-soft); box-shadow: none; }
-  .conn-row :global(.tr-row.selected .tr-title) { color: var(--accent-text); }
-  .conn-meta { min-width: 0; font-variant-numeric: tabular-nums; }
   .conn-search-hint {
     display: flex;
     align-items: center;
@@ -776,25 +724,7 @@
   }
   .conn-search-hint .prod { color: var(--danger); font-weight: 600; }
   .kbd-hint { flex-shrink: 0; padding: 0 var(--sp-1); border: 1px solid var(--border); border-radius: var(--radius-s); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
-  .conn-check-err { display: flex; align-items: center; gap: var(--sp-2); min-inline-size: 0; max-inline-size: 100%; padding: var(--sp-1) var(--sp-4) var(--sp-2); font-size: var(--fs-xs); color: var(--danger); }
-  .conn-check-msg { min-width: 0; flex: 1; overflow-wrap: anywhere; }
-  .conn-compact-info { display: flex; flex-wrap: wrap; gap: 2px 6px; align-items: center; white-space: normal; }
-  .row-test { min-inline-size: 44px; min-block-size: 44px; padding-inline: 4px; }
-  @media (max-width: 1024px) {
-    .conn-page { padding: 0; }
-    .conn-row :global(.tr-row.two-line .tr-line) { height: auto; overflow: visible; }
-    .conn-row :global(.tr-title) { display: block; white-space: normal; text-wrap: balance; overflow-wrap: anywhere; }
-    .conn-row :global(.tr-status) { display: none; }
-    .conn-row :global(.tr-main) { padding-inline: var(--sp-2); }
-    .conn-check-err { display: grid; grid-template-columns: 1fr auto; }
-    .conn-check-msg { grid-column: 1 / -1; }
-    .conn-check-err button { min-block-size: 44px; }
-  }
-  .conn-check-at { flex-shrink: 0; color: var(--text-dim); font-variant-numeric: tabular-nums; }
-  .conn-latency { flex-shrink: 0; margin-inline-start: auto; padding-inline: 6px; border-radius: 999px; background: var(--surface-2); font-variant-numeric: tabular-nums; }
-  @media (hover: hover) {
-    .conn-row:is(:hover, :focus-within) :global(.tr-l3) { padding-inline-end: var(--hit-min); }
-  }
+  @media (max-width: 1024px) { .conn-page { padding: 0; } }
   .conn-empty-sec { margin: 0; padding: var(--sp-2) var(--sp-5); font-size: var(--fs-s); color: var(--text-dim); }
   .empty-alt { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--sp-2); margin-block-start: var(--sp-3); }
   .empty-note { margin: var(--sp-3) 0 0; color: var(--text-dim); font-size: var(--fs-s); }
@@ -802,8 +732,7 @@
     .conn-search-field { min-block-size: 46px; }
     .conn-filter,
     .conn-filter-chip,
-    .conn-list :global(.if-head .icon-btn),
-    .conn-list :global(.tr-actions .icon-btn) {
+    .conn-list :global(.if-head .icon-btn) {
       min-block-size: 44px;
       min-inline-size: 44px;
     }

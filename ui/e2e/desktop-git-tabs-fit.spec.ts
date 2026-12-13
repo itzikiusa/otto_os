@@ -117,38 +117,38 @@ test('ten repositories on a 2000 px window are ten tabs: close, +, switch, reloa
 
 test('a narrow header shows the tabs that fit and "+N" with the rest; the active repo is always a tab', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 800 });
-  await openTabs(page, 8);
+  await openTabs(page, 10);
   await expect(page.getByTestId('git-repo-switch')).toHaveCount(0);
   await expect(more(page)).toBeVisible();
   const n = await shownTabs(page).count();
   expect(n).toBeGreaterThanOrEqual(1);
-  expect(n).toBeLessThan(8);
-  await expect(more(page)).toHaveText(`+${8 - n}`);
+  expect(n).toBeLessThan(10);
+  await expect(more(page)).toHaveText(`+${10 - n}`);
   await expect(page.locator('.git-tab.active')).toBeVisible();
   await expect(page.locator('.git-tab.active .git-tab-name')).toHaveText(repos[0].name);
   await page.screenshot({ path: test.info().outputPath('git-tabs-overflow.png') });
   // The menu lists exactly the hidden repos; picking the last makes it the active, visible tab.
   await more(page).click();
   const items = page.locator('.ctx-menu').getByRole('menuitem');
-  await expect(items).toHaveCount(8 - n);
-  await expect(items.last()).toContainText(repos[7].name);
+  await expect(items).toHaveCount(10 - n);
+  await expect(items.last()).toContainText(repos[9].name);
   await items.last().click();
-  await expect(page.locator('.git-tab.active .git-tab-name')).toHaveText(repos[7].name);
+  await expect(page.locator('.git-tab.active .git-tab-name')).toHaveText(repos[9].name);
   await expect(page.locator('.git-tab.active')).toBeVisible();
   for (const t of [page.locator('.git-tab.active'), more(page), page.locator('.git-tab-new')]) await expectFullyInViewport(page, t, 'repo strip');
   // A wider window brings every tab back; close tabs until the branches fit too.
   await page.setViewportSize({ width: 2200, height: 800 });
-  await expect(shownTabs(page)).toHaveCount(8);
+  await expect(shownTabs(page)).toHaveCount(10);
   await expect(more(page)).toBeHidden();
   const list = page.locator('.git-tablist');
-  for (let i = 6; i >= 2; i--) await list.getByRole('button', { name: `Close ${repos[i].name}`, exact: true }).click();
+  for (let i = 8; i >= 2; i--) await list.getByRole('button', { name: `Close ${repos[i].name}`, exact: true }).click();
   await expect(list).toHaveAttribute('data-branches', 'all');
   await expect(tab(page, 1).locator('.git-tab-branch')).toBeVisible();
 });
 
 test('"+N" keeps keyboard focus across fit passes (R3-004)', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 800 });
-  await openTabs(page, 8);
+  await openTabs(page, 10);
   await expect(more(page)).toBeVisible();
   await more(page).focus();
   await page.setViewportSize({ width: 1080, height: 800 }); // a resize re-runs the fit, still overflowing

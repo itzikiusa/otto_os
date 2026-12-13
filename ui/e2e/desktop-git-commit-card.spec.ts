@@ -143,8 +143,12 @@ test('narrow pane: the diff toolbar fits in the Detail sheet and the branches st
   await expect(sheet).toHaveCount(0);
   await expect(page.locator('.refs-panel')).toBeVisible();
   await expect(page.locator('.refs-panel')).toContainText(r.branch.split('/').pop()!);
-  await page.locator('.git-header .ph-more').click();
-  await page.getByRole('menuitem', { name: 'Open changes', exact: true }).click();
+  const changes = page.locator('.git-header [data-verb="changes"]');
+  if (await changes.isVisible()) await changes.click();
+  else {
+    await page.locator('.git-header .ph-more').click();
+    await page.getByRole('menuitem', { name: 'Open changes', exact: true }).click();
+  }
   await expect(sheet).toBeVisible();
 });
 

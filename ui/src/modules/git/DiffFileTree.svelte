@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { densityRows } from './gitDensity.svelte';
   // The changed-files tree of a PR — one component, two hosts: the PR
   // workspace's Files panel under the PR list (PrFilesPanel) and the phone's
   // Files picker (DiffFileStepper). Directories are collapsible (single-child chains
@@ -279,7 +280,7 @@
   </button>
 {/snippet}
 
-<div class="nav-rows" bind:this={rowsHost} role="group" aria-label="Changed files" tabindex="-1" {@attach keys} {@attach win.attach} {@attach trackHover}>
+<div class="nav-rows" bind:this={rowsHost} role="group" aria-label="Changed files" tabindex="-1" {@attach keys} {@attach densityRows(win)} {@attach trackHover}>
   {#if range.top > 0}<div style="height:{range.top}px" aria-hidden="true"></div>{/if}
   {#each rows.slice(range.start, range.end) as r (r.key)}
     {#if r.kind === 'dir'}
@@ -296,7 +297,7 @@
      measures it from a rendered row), so every row must be the same height. */
   .nav-dir-row,
   .nav-file {
-    height: 26px;
+    height: var(--git-file-height, 26px);
     box-sizing: border-box;
     overflow: hidden;
   }

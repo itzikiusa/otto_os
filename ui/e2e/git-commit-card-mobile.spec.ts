@@ -71,7 +71,7 @@ test('phone: WIP first → one tap commits and pushes', async ({ page }, info) =
   const close = page.getByRole('button', { name: 'Close Commit detail', exact: true });
   await expect(close).toHaveCount(1);
   await close.tap();
-  // Fetch now lives in More actions on both desktop and mobile.
+  // Fetch remains in More actions on phones.
   await page.locator('.gitpage').getByRole('button', { name: 'More actions', exact: true }).tap();
   const fetch = page.getByRole('menuitem', { name: 'Fetch', exact: true });
   await expect(fetch).toBeEnabled();
@@ -93,9 +93,12 @@ test('short phone viewport keeps Changes actions and a long history search reach
   await page.getByRole('textbox', { name: 'Commit summary' }).fill('תיקון בדיקת שינויים');
   await expectNoHorizontalOverflow(page);
   await page.setViewportSize({ width: 375, height: 370 });
+  await page.locator('.wc-resume').tap();
+  await expect(page.getByRole('textbox', { name: 'Commit summary' })).toHaveValue('תיקון בדיקת שינויים');
   const primary = page.getByTestId('commit-card').locator('.wc-commit');
   await primary.scrollIntoViewIfNeeded();
   await expectFullyInViewport(page, primary, 'commit button');
+  await page.getByRole('button', { name: 'Back to files', exact: true }).tap();
   await page.getByRole('button', { name: 'Close Changes', exact: true }).tap();
   const search = page.locator('.gsb-input');
   await search.fill('needle');

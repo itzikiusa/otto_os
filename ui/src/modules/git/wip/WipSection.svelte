@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { densityRows } from '../gitDensity.svelte';
   // One section of the WIP panel (Unstaged / Untracked / Staged; split out of
   // WipPanel.svelte): a sticky source-list header with the count and the
   // section's bulk actions, then its rows WINDOWED against the panel's shared
@@ -255,7 +256,7 @@
     {#if rows.length === 0}
       <div class="wp-empty">{empty}</div>
     {/if}
-    <div class="wp-rows" data-section={section} {@attach lw.attach}>
+    <div class="wp-rows" data-section={section} {@attach densityRows(lw)}>
       {#if win.top > 0}<div style="height:{win.top}px" aria-hidden="true"></div>{/if}
       {#each rows.slice(win.start, win.end) as r (r.key)}
         {#if r.node.type === 'folder'}
@@ -272,7 +273,7 @@
 
 <style>
   .wp-section {
-    --wp-row-h: 28px;
+    --wp-row-h: var(--git-file-height, 28px);
     padding-block-end: 4px;
   }
   /* Source-list header: sticks to the top of the shared scroller while its

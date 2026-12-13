@@ -73,6 +73,9 @@ test.beforeAll(async () => {
   await ctx.dispose();
 });
 
+// Exercise Git without a service worker claiming the test page mid-gesture.
+test.use({ serviceWorkers: 'block' });
+
 test.beforeEach(async ({ page }) => {
   // Git's mobile/tablet layout (list push, Detail sheet + wrapping diff) applies at
   // ≤1024px. ipad-landscape (1194px) is the unchanged DESKTOP 3-pane layout,
@@ -235,10 +238,14 @@ test('graph: phone opens directly on the commit graph, Branches opens on demand,
     await expect(page.getByTestId('git-detail')).toHaveCount(0);
     await page.getByRole('button', { name: 'Back to Branches' }).tap();
     await expect(current).toBeVisible({ timeout: 15_000 });
-    await expect(current).toHaveAttribute('aria-selected', 'true');
+    // Checkout and list selection are independent until the first tap.
+    await expect(current).toHaveAttribute('aria-current', 'true');
     await current.tap();
     await expect(graph).toBeVisible({ timeout: 15_000 });
     await expect(current).toBeHidden();
+    await page.getByRole('button', { name: 'Back to Branches' }).tap();
+    await expect(current).toHaveAttribute('aria-selected', 'true');
+    await current.tap();
   }
   await expect(graph).toBeVisible();
   // A commit's detail is a sheet over the graph; its Close returns to it.
@@ -285,9 +292,6 @@ test('pull requests: a repo with no remote says so and offers the fix', async ({
 });
 
 test.describe('pull requests: review state', () => {
-  // The PWA's service worker would answer the API before page.route sees it.
-  test.use({ serviceWorkers: 'block' });
-
   test('pull requests: each open row says where its review stands, and fits', async ({ page }) => {
     // A Bitbucket remote from the start (the forge is read when the repo is added).
     const dir = tempDir('otto-e2e-bb-');
@@ -417,10 +421,11 @@ async function expectElemFits(page: Page, selector: string): Promise<void> {
 test('shell: repo tab strip + new-tab + sub-route nav + toolbar fit', async ({ page }) => {
   await page.goto(`/#/git/${repoId}/graph`);
   await expect(page.locator('.gitpage')).toBeVisible({ timeout: 30_000 });
-  if (page.viewportSize()!.width <= 640) {
-    // A phone keeps one header row: the repo is the title, a switcher.
-    await expect(page.getByTestId('git-phone-repo')).toBeVisible({ timeout: 15_000 });
-    await expectElemFits(page, '[data-testid="git-phone-repo"]');
+  if (pushes(page)) {
+    // The pushed graph shows a back button and moves the switcher under More.
+    await expect(page.locator('.graph-row').first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole('button', { name: 'Back to Branches' })).toBeInViewport();
+    await expectElemFits(page, '.git-header .ph-more');
     await expect(page.locator('.git-tabs')).toHaveCount(0);
   } else {
     // Repo tab strip renders; the "+" (open repo) button stays reachable on-screen.
@@ -435,13 +440,22 @@ test('shell: repo tab strip + new-tab + sub-route nav + toolbar fit', async ({ p
   await expect(page.locator('.rv-tabs [role="tab"]')).toHaveText(['History', 'Pull requests', 'Review']);
   // The git verbs (Fetch/Pull/Push/Stash/Pop): a row of their own on a phone,
   // the page header's actions on a tablet.
-  await expect(page.getByTestId('git-verbs-row').or(page.locator('.git-header .ph-actions .tbtn')).first()).toBeVisible();
+  if (page.viewportSize()!.height <= 500) {
+    await expect(page.getByTestId('git-state')).toBeAttached();
+    await page.locator('.git-header .ph-more').click();
+    const fetch = page.getByRole('menuitem', { name: /^Fetch Add a remote first/ });
+    await expect(fetch).toBeDisabled();
+    await expect(fetch).toBeInViewport();
+    await page.keyboard.press('Escape');
+  } else {
+    await expect(page.getByTestId('git-verbs-row').or(page.locator('.git-header .ph-actions .tbtn')).first()).toBeVisible();
+  }
   await expectFitsWidth(page);
 });
 
 test('shell: tapping a sub-route tab navigates without overflow', async ({ page }) => {
   await page.goto(`/#/git/${repoId}/graph`);
-  await expect(page.locator('.rv-tabs')).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator('.graph-row').first()).toBeVisible({ timeout: 30_000 });
   // Tap the Review view tab → the local-review panel mounts. The switcher may
   // scroll within its own strip, so scroll the tab into view before tapping.
   const tab = page.locator('.rv-tabs [role="tab"]', { hasText: 'Review' });
@@ -459,7 +473,7 @@ test('shell: many open repo tabs scroll instead of overflowing the page', async 
   // fast second hash hop raced the tab registration (S12-304, git-mobile:331).
   // The clean repo last: a dirty one opens its WIP sheet over the header on a phone.
   const ids = [dirtyRepoId, conflictRepoId, repoId];
-  const phone = page.viewportSize()!.width <= 640;
+  const phone = pushes(page);
   const openCount = (): Promise<number> =>
     page.evaluate(() => (JSON.parse(localStorage.getItem('otto_git_open_tabs') ?? '{}').openRepoIds ?? []).length);
   for (const [i, id] of ids.entries()) {
@@ -551,15 +565,13 @@ async function expectConflictCodeReachable(page: Page): Promise<void> {
 async function openResolver(page: Page): Promise<void> {
   await page.goto(`/#/git/${conflictRepoId}/changes`);
   await expect(page.locator('.gitpage')).toBeVisible({ timeout: 30_000 });
-  // The in-progress merge is detected asynchronously → the merge banner
-  // appears. Tap its "Resolve conflicts" to open the resolver.
-  const open = page.locator('.merge-banner .btn', { hasText: 'Resolve conflicts' });
-  await expect(open).toBeVisible({ timeout: 20_000 });
-  await page.waitForLoadState('networkidle').catch(() => {});
-  // A tablet may open History on the WIP changes as a sheet over the banner:
-  // its Conflicts section has the same way in.
-  const fromSheet = page.getByRole('button', { name: 'Open resolver' });
-  await ((await fromSheet.isVisible()) ? fromSheet : open).click();
+  // Changes opens over the merge banner on a narrow screen. Use its
+  // own resolver button so the test never clicks through the sheet.
+  const banner = page.getByRole('button', { name: 'Resolve conflicts', exact: true });
+  const changes = page.getByRole('button', { name: 'Open resolver', exact: true });
+  await expect(banner).toBeVisible({ timeout: 20_000 });
+  await expect(changes).toBeVisible({ timeout: 20_000 });
+  await changes.tap();
   await expect(page.locator('.resolver')).toBeVisible({ timeout: 15_000 });
 }
 

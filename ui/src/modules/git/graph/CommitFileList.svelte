@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { densityRows } from '../gitDensity.svelte';
   // The commit-detail pane's file navigator (GitKraken-style): "N files
   // +A −D", a Path / Tree switch (Tree by default, remembered per viewer),
   // Expand all / Collapse all, and the changed files as a folder tree with
@@ -117,7 +118,7 @@
       {/if}
     </div>
     <div class="cf-list" {@attach rowNav}>
-      <div {@attach lw.attach}>
+      <div {@attach densityRows(lw)}>
         {#if win.top > 0}<div style="height:{win.top}px" aria-hidden="true"></div>{/if}
         {#each rows.slice(win.start, win.end) as r (r.key)}
           {#if r.node.type === 'folder'}

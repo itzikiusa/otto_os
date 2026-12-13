@@ -45,7 +45,7 @@ test('the Add widget sheet saves on the connection picked in it', async ({ page 
   test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
   const { connId, otherId, name, posted } = await setup(page);
   await page.goto('/#/database');
-  await page.locator('.conn-list .tr-title', { hasText: name }).first().click();
+  await page.locator('.conn-list .tr-title', { hasText: name }).first().dblclick();
   await setDbView(page, 'Dashboards');
   await page.getByRole('button', { name: /Add widget/ }).first().click();
   const sheet = page.getByRole('dialog', { name: 'Add widget' });
@@ -62,7 +62,7 @@ test('a widget card opens its statement in a query tab on its connection', async
   test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
   const { name } = await setup(page);
   await page.goto('/#/database');
-  await page.locator('.conn-list .tr-title', { hasText: name }).first().click();
+  await page.locator('.conn-list .tr-title', { hasText: name }).first().dblclick();
   await setDbView(page, 'Dashboards');
   const card = page.getByRole('group', { name: 'Orders by status' });
   await expect(card).toBeVisible();

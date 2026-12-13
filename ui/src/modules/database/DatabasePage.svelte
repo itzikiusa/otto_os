@@ -394,7 +394,7 @@
     untrack(() => { syncedId = id; router.replace(`database/${id}`); });
   });
   async function openDeep(id: string, latest: () => boolean): Promise<void> {
-    if (database.activePane?.kind === 'ssh' && database.activePane.id === id && database.sshTabs.some((t) => t.connId === id)) return;
+    if (database.activePane?.kind === 'ssh' && database.activePane.id === id && sshTabs.action(id) === 'focus') return;
     if (database.activePane?.kind === 'kafka' && database.activePane.id === id && brokers.openClusters.some((c) => c.id === id)) return;
     if (database.connections.some((c) => c.id === id)) {
       connectionList.stampOpened(id);
@@ -806,9 +806,9 @@
   .db-word.danger {
     color: var(--danger);
   }
-  .db-sub {
-    min-width: 0;
-  }
+  /* A long error yields to the title and tabs, keeping Retry and Details clickable. */
+  .db-root :global(.ph-badge) { min-inline-size: 0; flex-shrink: 1; }
+  .db-sub.ellipsis { min-inline-size: 0; }
   .db-prod {
     color: var(--danger);
     font-weight: 600;

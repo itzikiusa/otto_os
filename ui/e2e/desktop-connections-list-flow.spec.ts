@@ -42,6 +42,9 @@ test('list → open → run → rows', async ({ page }) => {
   const row = page.locator('.conn-row', { hasText: name });
   await expect(row).toContainText('Not checked');
   await row.click();
+  await expect(page).toHaveURL(/#\/connections$/);
+  await expect(page.getByRole('region', { name: 'Connection details' }).getByRole('heading', { name })).toBeVisible();
+  await row.dblclick();
   await expect(page).toHaveURL(new RegExp(`#/database/${connId}$`));
   await expect(page.getByTestId('page-header')).toContainText(name);
   const editor = page.locator('.qe-edit .cm-content');
@@ -55,7 +58,7 @@ test('list → open → run → rows', async ({ page }) => {
   await expect(page.locator('.conn-row', { hasText: name })).toContainText(/Connected|Can’t connect|Not checked/);
 });
 
-test('opening the list reads the rows\' access rights in one request, never one per row', async ({ page }) => {
+test('opening the list as root makes no capability requests, even on hover', async ({ page }) => {
   const { ctx, base } = await apiCtx();
   const tag = `rights-${Date.now()}`;
   const ids: string[] = [];
@@ -65,11 +68,13 @@ test('opening the list reads the rows\' access rights in one request, never one 
   page.on('request', (r) => seen.push(new URL(r.url()).pathname));
   await page.goto('/#/connections');
   await expect(page.locator('.conn-row', { hasText: `${tag}-3` })).toBeVisible();
+  // The isolated daemon signs in as root. Since 0.7.5 only non-root users
+  // need a resource decision and their checks are lazy on interaction.
+  await page.locator('.conn-row', { hasText: tag + '-3' }).hover();
+  await page.getByRole('button', { name: 'Actions for ' + tag + '-3' }).focus();
   await page.waitForTimeout(1500); // ui-guards: allow — proves no late per-row request arrives
-  // (A connection another spec adds while the list is open arrives by event
-  // and is read on its own; the rows there at open are read together.)
   expect(seen.filter((p) => ids.some((id) => p.includes(`/access/connection/${id}/`))), 'no per-row access read').toEqual([]);
-  expect(seen.filter((p) => p === '/api/v1/access/connection/capabilities/batch'), 'one batched access read').toHaveLength(1);
+  expect(seen.filter((p) => p === '/api/v1/access/connection/capabilities/batch'), 'no unnecessary batch read').toHaveLength(0);
 });
 
 test('New connection: pick a kind, then only its fields; the rest folds under More options', async ({ page }) => {

@@ -21,7 +21,7 @@
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
-  import { freshPrs, groupPrRowsByForge, minePrRows, prCandidateRepos, savePrs, type FocusPrRow as PrRow } from './focusPrHelpers';
+  import { emptyPrList, freshPrs, groupPrRowsByForge, minePrRows, prCandidateRepos, savePrs, type FocusPrRow as PrRow } from './focusPrHelpers';
 
   let prRows = $state<PrRow[]>([]);
   let prsLoading = $state(true);
@@ -317,8 +317,7 @@
       {:else if prGroups.length === 0}
         {@const linked = prCandidateRepos(git.allRepos).length}
         <div class="fx-empty dim">
-          {#if linked === 0}No repository is linked to a git account — add one in Settings → Git Accounts.{:else}No open pull requests{prFilter === 'mine' ? ' opened by you' : ''} across {plural(linked, 'linked repository', 'linked repositories')}.{/if}
-          {#if prErrors > 0}(couldn’t list {plural(prErrors, 'repo')}){/if}
+          {emptyPrList(linked, prErrors, prFilter === 'mine')}
         </div>
       {:else}
         {#if prErrors > 0}

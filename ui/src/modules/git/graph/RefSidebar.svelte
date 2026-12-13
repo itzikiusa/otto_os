@@ -249,6 +249,7 @@
     role="treeitem"
     aria-selected={picked === key}
     aria-level={nested ? 2 : 1}
+    aria-current={b.is_current ? 'true' : undefined}
     class:current={b.is_current}
     class:is-worktree={!!wtElsewhere}
     class:drag-target={drag.overTarget === b.name}

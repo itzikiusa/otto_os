@@ -21,7 +21,7 @@ async function open(page: Page) {
     localStorage.setItem('otto_rail_expanded', '0');
   }, workspace);
   await page.goto('/#/database');
-  await page.locator('.conn-list .tr-title', { hasText: name }).click();
+  await page.locator('.conn-list .tr-title', { hasText: name }).dblclick();
   const tree = page.getByRole('tree', { name: 'Schema' });
   await tree.getByRole('button', { name: 'Expand shop' }).click();
   await tree.getByRole('button', { name: 'Expand Tables' }).first().click();

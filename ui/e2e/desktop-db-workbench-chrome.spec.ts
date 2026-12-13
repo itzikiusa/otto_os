@@ -87,7 +87,7 @@ test('opening from the list adds only what the workbench needs: no second cluste
   await expect(page.locator(`.conn-row[data-connection-id="${connId}"]`)).toBeVisible();
   await expect.poll(() => count('/brokers/clusters')).toBe(1);
   seen.length = 0;
-  await page.locator(`.conn-row[data-connection-id="${connId}"]`).click();
+  await page.locator(`.conn-row[data-connection-id="${connId}"]`).dblclick();
   await expect(page.getByTestId('db-conn-state')).toContainText('Connected');
   await page.waitForTimeout(1500); // ui-guards: allow — proves no late request arrives
   expect(count('/brokers/clusters')).toBe(0);

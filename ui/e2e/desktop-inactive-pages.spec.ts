@@ -93,7 +93,7 @@ test('inactive pages stay bounded through ten file, stream and database round tr
     await expect(page.locator('.term-host .xterm-screen')).toBeVisible();
     await expect.poll(() => streams).toBe(1);
     await navigate(page, 'database');
-    if (first) await page.locator('.conn-list .tr-title', { hasText: name }).first().click();
+    if (first) await page.locator('.conn-list .tr-title', { hasText: name }).first().dblclick();
     await expect(query).toBeVisible();
     await page.evaluate(() => window.observeReviewEditors());
     await navigate(page, thread);

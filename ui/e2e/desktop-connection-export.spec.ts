@@ -61,7 +61,7 @@ test('connection export covers all workspaces and includes passwords only by opt
     // Phone: the Navigator is an off-canvas drawer with its own state, closed by
     // default (never the desktop sidebar's expanded preference) — so the page is
     // not covered and nothing needs dismissing. Assert that rather than assume it.
-    await expect(page.getByRole('button', { name: 'Open navigator', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Menu', exact: true })).toBeVisible();
     await expect(page.getByRole('dialog', { name: 'Navigator', exact: true })).toHaveCount(0);
     await card.scrollIntoViewIfNeeded();
     await expect(card).toBeVisible();

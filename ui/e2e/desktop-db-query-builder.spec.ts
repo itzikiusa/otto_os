@@ -48,7 +48,7 @@ async function openBuilder(page: Page): Promise<void> {
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
   const c = page.locator('.conn-list .tr-title', { hasText: CONN });
   await expect(c.first()).toBeVisible({ timeout: 30_000 });
-  await c.first().click();
+  await c.first().dblclick();
   await visual(page).click();
   await expect(page.locator('.builder')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTitle('Add orders to the canvas', { exact: true })).toBeVisible({ timeout: 15_000 });
@@ -153,7 +153,7 @@ test('a loose column under GROUP BY is flagged, with a one-click fix', async ({ 
 test('round trip: Open in Builder parses a query tab; unsupported SQL is refused inline', async ({ page }) => {
   await page.goto('/#/database');
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
-  await page.locator('.conn-list .tr-title', { hasText: CONN }).first().click();
+  await page.locator('.conn-list .tr-title', { hasText: CONN }).first().dblclick();
   await expect(page.locator('.query-editor')).toBeVisible({ timeout: 20_000 });
   const content = page.locator('.qe-edit .cm-content');
   await content.click();
@@ -199,7 +199,7 @@ test('round trip: Open in Builder parses a query tab; unsupported SQL is refused
 async function openInBuilder(page: Page, sql: string): Promise<void> {
   await page.goto('/#/database');
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
-  await page.locator('.conn-list .tr-title', { hasText: CONN }).first().click();
+  await page.locator('.conn-list .tr-title', { hasText: CONN }).first().dblclick();
   await expect(page.locator('.query-editor')).toBeVisible({ timeout: 20_000 });
   const content = page.locator('.qe-edit .cm-content');
   await content.click();
@@ -366,7 +366,7 @@ async function addWide(page: Page, i: number): Promise<void> {
 test('calm screen: one toolbar row, five clause tabs, column pickers build no options (screenshots)', async ({ page }) => {
   await mockDbRoutes(page, connId, { seen, tables: WIDE });
   await page.goto('/#/database');
-  await page.locator('.conn-list .tr-title', { hasText: CONN }).first().click();
+  await page.locator('.conn-list .tr-title', { hasText: CONN }).first().dblclick();
   await visual(page).click();
   await expect(page.locator('.builder')).toBeVisible({ timeout: 15_000 });
   for (const i of [10, 11, 12]) await addWide(page, i);
@@ -409,7 +409,7 @@ test('large schema: 30 cards × 150 columns pan within the frame budget; a card 
   test.setTimeout(180_000);
   await mockDbRoutes(page, connId, { seen, tables: WIDE });
   await page.goto('/#/database');
-  await page.locator('.conn-list .tr-title', { hasText: CONN }).first().click();
+  await page.locator('.conn-list .tr-title', { hasText: CONN }).first().dblclick();
   await visual(page).click();
   await expect(page.locator('.builder')).toBeVisible({ timeout: 15_000 });
   // Add-card time, in the page: click → the new card's rows drawn (includes the mocked fetch).
