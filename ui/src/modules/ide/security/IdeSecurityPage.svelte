@@ -72,6 +72,7 @@
   let engineFilter = $state(initialUi.engineFilter);
   let repoFilter = $state(initialUi.repoFilter);
   let relevanceFilter = $state<SecurityRelevanceFilter>(initialUi.relevanceFilter);
+  let reachFilter = $state(initialUi.reachFilter);
   let groupBy = $state<SecurityGroupBy>(initialUi.groupBy);
   let search = $state(initialUi.search);
   let debouncedSearch = $state(initialUi.search);
@@ -126,7 +127,7 @@
   const suppressions = $derived(detail?.annotations.suppressions ?? {});
   const existing = $derived(new Set(detail?.annotations.existing));
   const baseline = $derived(new Set(detail?.annotations.baseline));
-  const filterState = $derived({ severity, checkFilter, engineFilter, repoFilter, relevanceFilter, search: debouncedSearch, showSuppressed, fixAvailableOnly, hasCveOnly, comparisonFilter });
+  const filterState = $derived({ severity, checkFilter, engineFilter, repoFilter, relevanceFilter, reachFilter, search: debouncedSearch, showSuppressed, fixAvailableOnly, hasCveOnly, comparisonFilter });
   const summary = $derived(summarizeFindings(detail, showSuppressed, relevanceFilter));
   const scannedScope = $derived(buildScannedScopeSummary(detail, projectRoots));
   const filteredFindings = $derived(filterFindings(detail?.findings ?? [], suppressions, filterState, existing));
@@ -159,12 +160,12 @@
   $effect(() => {
     setSecurityUiState(projectId, {
       selected, showSettings, showFilters, severity, checkFilter, engineFilter,
-      repoFilter, relevanceFilter, groupBy, search, showSuppressed, selectedScanRoots,
+      repoFilter, relevanceFilter, reachFilter, groupBy, search, showSuppressed, selectedScanRoots,
     });
   });
 
   $effect(() => {
-    void [selected, severity, checkFilter, engineFilter, repoFilter, relevanceFilter, groupBy, debouncedSearch, showSuppressed, fixAvailableOnly, hasCveOnly, comparisonFilter];
+    void [selected, severity, checkFilter, engineFilter, repoFilter, relevanceFilter, reachFilter, groupBy, debouncedSearch, showSuppressed, fixAvailableOnly, hasCveOnly, comparisonFilter];
     limit = 100;
   });
 
@@ -558,7 +559,7 @@
   function toggleEngineChip(engine: string) { engineFilter = engineFilter === engine ? 'all' : engine; }
   function resetAllFilters() {
     severity = 'all'; checkFilter = 'all'; engineFilter = 'all'; repoFilter = 'all';
-    relevanceFilter = 'actionable'; search = ''; debouncedSearch = '';
+    reachFilter = 'all'; relevanceFilter = 'actionable'; search = ''; debouncedSearch = '';
     showSuppressed = false; fixAvailableOnly = false; hasCveOnly = false; comparisonFilter = 'all';
   }
   function toggleExpandAllGroups() { forceExpanded = !forceExpanded; forceExpandedSeq += 1; }
@@ -587,7 +588,7 @@
 {#snippet findingsSection()}
   <SecurityFindingsToolbar
     bind:search bind:groupBy bind:showFilters bind:severity bind:checkFilter bind:engineFilter
-    bind:repoFilter bind:relevanceFilter bind:showSuppressed bind:fixAvailableOnly bind:hasCveOnly bind:comparisonFilter
+    bind:repoFilter bind:reachFilter bind:relevanceFilter bind:showSuppressed bind:fixAvailableOnly bind:hasCveOnly bind:comparisonFilter
     hasExistingHistory={existing.size > 0} {hasMultiGroups} allExpanded={Boolean(forceExpanded)}
     selectedCount={selectedFingerprints.size} {acting} {activeSecondaryFilters} {summary}
     groupCount={groups.length} findingCount={filteredFindings.length}

@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use crate::reachability::go::{apply_govulncheck_reachability, parse_govulncheck_stream};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -449,176 +450,6 @@ fn repo_label(root: &Path) -> String {
 // 1. govulncheck (Go call-graph reachability enrichment)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct GovulncheckReport {
-    /// Uppercased IDs (`GO-*`, `CVE-*`, `GHSA-*`) with a symbol-level (`function`) trace.
-    pub(crate) called_ids: HashSet<String>,
-    /// Uppercased IDs present in `osv` or module/package-only traces without any symbol call.
-    pub(crate) unreachable_ids: HashSet<String>,
-    /// Whether `govulncheck` emitted at least one valid JSON stream object.
-    pub(crate) parsed_any: bool,
-}
-
-/// Parse the concatenated JSON object stream emitted by `govulncheck -json ./...`.
-pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
-    let mut report = GovulncheckReport::default();
-    let mut aliases_by_osv: HashMap<String, Vec<String>> = HashMap::new();
-    let mut called_osvs: HashSet<String> = HashSet::new();
-    let mut module_osvs: HashSet<String> = HashSet::new();
-
-    let stream = serde_json::Deserializer::from_slice(bytes).into_iter::<Value>();
-    for item in stream {
-        let Ok(value) = item else {
-            break;
-        };
-        report.parsed_any = true;
-
-        if let Some(osv) = value.get("osv").and_then(Value::as_object) {
-            if let Some(id) = osv.get("id").and_then(Value::as_str) {
-                let norm_id = id.trim().to_ascii_uppercase();
-                if !norm_id.is_empty() {
-                    let entry = aliases_by_osv.entry(norm_id.clone()).or_default();
-                    if !entry.contains(&norm_id) {
-                        entry.push(norm_id.clone());
-                    }
-                    if let Some(aliases) = osv.get("aliases").and_then(Value::as_array) {
-                        for alias in aliases.iter().filter_map(Value::as_str) {
-                            let norm_alias = alias.trim().to_ascii_uppercase();
-                            if !norm_alias.is_empty() && !entry.contains(&norm_alias) {
-                                entry.push(norm_alias);
-                            }
-                        }
-                    }
-                    module_osvs.insert(norm_id);
-                }
-            }
-        }
-
-        if let Some(finding) = value.get("finding").and_then(Value::as_object) {
-            if let Some(osv_id) = finding.get("osv").and_then(Value::as_str) {
-                let norm_osv = osv_id.trim().to_ascii_uppercase();
-                if !norm_osv.is_empty() {
-                    let symbol_called =
-                        finding
-                            .get("trace")
-                            .and_then(Value::as_array)
-                            .is_some_and(|frames| {
-                                frames.iter().any(|frame| {
-                                    frame
-                                        .get("function")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|func| !func.trim().is_empty())
-                                })
-                            });
-                    if symbol_called {
-                        called_osvs.insert(norm_osv);
-                    } else {
-                        module_osvs.insert(norm_osv);
-                    }
-                }
-            }
-        }
-    }
-
-    for osv_id in &called_osvs {
-        report.called_ids.insert(osv_id.clone());
-        if let Some(aliases) = aliases_by_osv.get(osv_id) {
-            for alias in aliases {
-                report.called_ids.insert(alias.clone());
-            }
-        }
-    }
-
-    for osv_id in &module_osvs {
-        if called_osvs.contains(osv_id) {
-            continue;
-        }
-        if !report.called_ids.contains(osv_id) {
-            report.unreachable_ids.insert(osv_id.clone());
-        }
-        if let Some(aliases) = aliases_by_osv.get(osv_id) {
-            for alias in aliases {
-                if !report.called_ids.contains(alias) {
-                    report.unreachable_ids.insert(alias.clone());
-                }
-            }
-        }
-    }
-
-    report
-}
-
-fn is_go_vulnerability_finding(finding: &Finding) -> bool {
-    if finding.check != Check::Vulnerability {
-        return false;
-    }
-    let file_name = Path::new(&finding.path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    matches!(file_name, "go.mod" | "go.sum")
-        || finding
-            .package_name
-            .as_deref()
-            .is_some_and(|pkg| pkg == "stdlib" || pkg == "toolchain")
-}
-
-/// Apply `govulncheck` reachability verdicts to Trivy Go vulnerability findings
-/// belonging to `root`. Returns the count of findings downgraded to `Unreachable`.
-pub(crate) fn apply_govulncheck_reachability(
-    findings: &mut [Finding],
-    root: &Path,
-    report: &GovulncheckReport,
-) -> usize {
-    if !report.parsed_any || report.unreachable_ids.is_empty() {
-        return 0;
-    }
-    let root_str = root.to_string_lossy();
-    let mut downgraded = 0usize;
-
-    for finding in findings.iter_mut() {
-        if finding.root != root_str.as_ref() || !is_go_vulnerability_finding(finding) {
-            continue;
-        }
-        if finding.relevance == Some(FindingRelevance::RuntimeMitigated) {
-            continue;
-        }
-
-        let rule_upper = finding.rule.trim().to_ascii_uppercase();
-        let is_called = report.called_ids.contains(&rule_upper)
-            || finding
-                .cve_ids
-                .iter()
-                .any(|id| report.called_ids.contains(&id.to_ascii_uppercase()));
-        if is_called {
-            continue;
-        }
-
-        let confirmed_unreachable = report.unreachable_ids.contains(&rule_upper)
-            || finding
-                .cve_ids
-                .iter()
-                .any(|id| report.unreachable_ids.contains(&id.to_ascii_uppercase()));
-        if confirmed_unreachable {
-            if finding.original_severity.is_none() {
-                finding.original_severity = Some(finding.severity);
-            }
-            if finding.severity < Severity::Low {
-                finding.severity = Severity::Low;
-            }
-            finding.relevance = Some(FindingRelevance::Unreachable);
-            finding.mitigation_reason = Some(
-                "Unreachable: govulncheck confirmed your code does not call the vulnerable symbol"
-                    .into(),
-            );
-            downgraded += 1;
-        }
-    }
-
-    downgraded
-}
-
-// ---------------------------------------------------------------------------
 // 2. gosec (Go AST security linter)
 // ---------------------------------------------------------------------------
 
@@ -752,6 +583,7 @@ pub(crate) fn parse_gosec_report(
             original_severity: None,
             relevance,
             mitigation_reason: None,
+            reachability: None,
         });
     }
 
@@ -886,6 +718,7 @@ pub(crate) fn parse_gitleaks_report(
             original_severity: None,
             relevance: None,
             mitigation_reason: None,
+            reachability: None,
         });
     }
 
@@ -1005,7 +838,11 @@ pub(crate) async fn run_extra_scanners(
         let version = tool.version;
         let mut total_wall_ms = 0u64;
         let mut any_ok = false;
-        let args = vec!["-json".to_owned(), "./...".to_owned()];
+        let mut args = vec!["-json".to_owned()];
+        if settings.include_tests {
+            args.push("-test".to_owned());
+        }
+        args.push("./...".to_owned());
 
         for root in &go_roots {
             if cancel.is_cancelled() {
@@ -1028,7 +865,7 @@ pub(crate) async fn run_extra_scanners(
                 Ok(out) => {
                     total_wall_ms += out.wall_ms;
                     let report = parse_govulncheck_stream(&out.stdout);
-                    if report.parsed_any {
+                    if out.status_code == Some(0) && report.complete {
                         any_ok = true;
                         let downgraded = apply_govulncheck_reachability(findings, root, &report);
                         tracing::debug!(
@@ -1036,7 +873,7 @@ pub(crate) async fn run_extra_scanners(
                             downgraded,
                             "govulncheck reachability enrichment finished"
                         );
-                    } else if out.status_code != Some(0) {
+                    } else {
                         let stderr_msg = text(String::from_utf8_lossy(&out.stderr).trim(), 200);
                         skipped.push(EngineNote {
                             engine: "govulncheck".into(),
@@ -1296,14 +1133,15 @@ mod tests {
             original_severity: None,
             relevance,
             mitigation_reason: None,
+            reachability: None,
         }
     }
 
     #[test]
-    fn govulncheck_downgrades_unreachable_go_cves_and_preserves_called_and_mitigated() {
+    fn govulncheck_lowers_uncalled_one_level_and_preserves_called_and_mitigated() {
         let stream = br#"
 {
-  "config": { "protocol_version": "v1.0.0", "scanner_name": "govulncheck" }
+  "config": { "protocol_version": "v1.0.0", "scan_level":"symbol", "scan_mode":"source" }
 }
 {
   "osv": {
@@ -1357,10 +1195,7 @@ mod tests {
 }
 "#;
         let report = parse_govulncheck_stream(stream);
-        assert!(report.parsed_any);
-        assert!(report.unreachable_ids.contains("CVE-2023-45288"));
-        assert!(report.called_ids.contains("CVE-2024-9999"));
-        assert!(!report.unreachable_ids.contains("CVE-2024-9999"));
+        assert!(report.complete);
 
         let root = Path::new("/ws/api");
         let mut findings = vec![
@@ -1387,10 +1222,18 @@ mod tests {
         let downgraded = apply_govulncheck_reachability(&mut findings, root, &report);
         assert_eq!(downgraded, 1);
 
-        // Unreachable CVE downgraded from Critical -> Low with original_severity preserved.
-        assert_eq!(findings[0].severity, Severity::Low);
+        // Still actionable: absence in one build is not proof of unreachability.
+        assert_eq!(findings[0].severity, Severity::High);
         assert_eq!(findings[0].original_severity, Some(Severity::Critical));
-        assert_eq!(findings[0].relevance, Some(FindingRelevance::Unreachable));
+        assert_eq!(findings[0].relevance, Some(FindingRelevance::Applicable));
+        assert_eq!(
+            findings[0].reachability.as_ref().unwrap().state,
+            crate::ReachState::NoCallFound
+        );
+        assert_eq!(
+            findings[1].reachability.as_ref().unwrap().state,
+            crate::ReachState::Called
+        );
         assert!(findings[0]
             .mitigation_reason
             .as_deref()

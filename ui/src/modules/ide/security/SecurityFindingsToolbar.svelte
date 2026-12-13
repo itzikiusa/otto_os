@@ -9,6 +9,7 @@
     repoDisplayName,
     SEVERITY_ORDER,
     severityLabel,
+    reachLabels, type ReachFilter,
     type FindingsSummary,
     type SecurityComparisonFilter,
   } from './securityViewModel';
@@ -22,6 +23,7 @@
     engineFilter: string;
     repoFilter: string;
     relevanceFilter: SecurityRelevanceFilter;
+    reachFilter: ReachFilter;
     showSuppressed: boolean;
     fixAvailableOnly?: boolean;
     hasCveOnly?: boolean;
@@ -52,6 +54,7 @@
     engineFilter = $bindable(),
     repoFilter = $bindable(),
     relevanceFilter = $bindable(),
+    reachFilter = $bindable(),
     showSuppressed = $bindable(),
     fixAvailableOnly = $bindable(false),
     hasCveOnly = $bindable(false),
@@ -101,6 +104,9 @@
     }
     if (repoFilter !== 'all') {
       chips.push({ id: 'repo', label: `Repo: ${repoDisplayName(repoFilter)}`, clear: () => { repoFilter = 'all'; } });
+    }
+    if (reachFilter !== 'all') {
+      chips.push({ id: 'reach', label: reachLabels[reachFilter], clear: () => { reachFilter = 'all'; } });
     }
     if (relevanceFilter !== 'actionable') {
       const relLabel = relevanceFilter === 'all'
@@ -334,6 +340,14 @@
         </select>
       </label>
     {/if}
+    <label class="sec-field">
+      <span>Reachability</span>
+      <select aria-label="Reachability" bind:value={reachFilter}>
+        {#each Object.entries(reachLabels) as [state, title] (state)}
+          <option value={state}>{title}</option>
+        {/each}
+      </select>
+    </label>
     <label class="sec-field">
       <span>Relevance</span>
       <select bind:value={relevanceFilter}>

@@ -232,7 +232,7 @@ impl Engine {
             mode: crate::ScanMode::Cached,
         };
         let key = crate::store::encode(&(
-            "3",
+            "4",
             &version.version,
             &cache,
             rules.as_ref().map(|rules| &rules.digest),

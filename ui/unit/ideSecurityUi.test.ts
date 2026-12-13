@@ -713,3 +713,20 @@ test('engineLabel formats gosec/gitleaks/govulncheck/cloudflare and Edge posture
   assert.match(ideAgent.composerText, /\/work\/go_wallet/);
   assert.match(ideAgent.composerText, /\/work\/go_deposit/);
 });
+
+test('reachability filters individual occurrences and keeps lower-priority findings actionable', () => {
+  const legacy = makeFinding();
+  const called = makeFinding({ reachability: { state: 'called', steps: [{ symbol: 'example.Palette' }], truncated: false } });
+  const lower = makeFinding({ original_severity: 'critical', reachability: { state: 'no_call_found', steps: [], truncated: false } });
+  const flow = makeFinding({ reachability: { state: 'flow_reported', steps: [{ path: 'helpers/paint.go', line: 10 }], truncated: true } });
+  const rows = [legacy, called, lower, flow];
+  assert.deepEqual(filterFindings(rows, {}, defaultFilters()), rows);
+  assert.equal(groupFindings(rows, 'issue').length, 1);
+  for (const row of rows) {
+    const reachFilter = row.reachability?.state ?? 'unknown';
+    assert.deepEqual(filterFindings(rows, {}, defaultFilters({ reachFilter })), [row]);
+  }
+  assert.deepEqual(filterFindings(rows, {}, defaultFilters({ search: 'palette' })), [called]);
+  assert.deepEqual(filterFindings(rows, {}, defaultFilters({ search: 'paint.go' })), [flow]);
+  assert.deepEqual(filterFindings(rows, {}, defaultFilters({ search: 'palette', reachFilter: 'unknown' })), []);
+});

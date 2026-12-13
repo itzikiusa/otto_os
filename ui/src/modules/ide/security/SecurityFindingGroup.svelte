@@ -1,5 +1,6 @@
 <script lang="ts">
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+  import Reachability from './Reachability.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
@@ -9,7 +10,7 @@
   import {
     checkLabel,
     engineLabel,
-    findingRelevance,
+    findingRelevance, reachLabels, reachState,
     formatPackageLabel,
     repoDisplayName,
     severityLabel,
@@ -84,6 +85,7 @@
   const someSelected = $derived(
     Boolean(selectedSet) && !allSelected && groupFingerprints.some((fp) => selectedSet!.has(fp)),
   );
+  const states = $derived(new Set(group.findings.map(reachState)));
   const scannerSummary = $derived([
     group.engines.map(engineLabel).join(', '),
     group.checks.map(checkLabel).join(', '),
@@ -98,6 +100,12 @@
       `Location: ${loc}`,
       `Scanner: ${engineLabel(finding.engine)} (${checkLabel(finding.check)})`,
     ];
+    if (finding.reachability) {
+      lines.push(`Reachability: ${reachLabels[reachState(finding)]}`);
+      if (finding.original_severity) lines.push(`Original severity: ${severityLabel(finding.original_severity)}`);
+      for (const step of finding.reachability.steps) lines.push(step.symbol ?? `${step.path}:${step.line}`);
+      if (finding.reachability.truncated) lines.push('Partial trace');
+    }
     if (finding.package_name) {
       lines.push(`Package: ${formatPackageLabel(finding.package_name, finding.installed_version, finding.fixed_version)}`);
     }
@@ -260,6 +268,9 @@
         </span>
       </div>
     </div>
+    {#if finding.check === 'vulnerability' || finding.check === 'sast'}
+      <Reachability {finding} {onOpen} />
+    {/if}
     {#if compact && finding.mitigation_reason && finding.mitigation_reason !== group.mitigationReason}
       <p class="sec-mitigation-note">{finding.mitigation_reason}</p>
     {/if}
@@ -327,6 +338,9 @@
         <Badge tone="neutral" label="Low confidence" />
       {:else if group.relevance === 'unreachable'}
         <Badge tone="neutral" label="Unreachable" />
+      {/if}
+      {#if !single && (group.checks.includes('vulnerability') || group.checks.includes('sast'))}
+        <Badge tone="neutral" variant="outline" label={states.size > 1 ? 'Mixed evidence' : reachLabels[reachState(group.findings[0])]} />
       {/if}
       <span class="sec-group-title" dir="ltr">{group.title}</span>
       {#each extraCves.slice(0, 3) as cve (cve)}

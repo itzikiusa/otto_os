@@ -365,6 +365,7 @@ pub async fn run_with_routes(
                 original_severity: None,
                 relevance: None,
                 mitigation_reason: None,
+                reachability: None,
             });
         }
     }
@@ -568,6 +569,7 @@ pub(crate) fn inspect_headers(root: &Path, url: &Url, headers: &HeaderMap) -> Ve
                 original_severity: None,
                 relevance: None,
                 mitigation_reason: None,
+                reachability: None,
             }
         })
         .collect()

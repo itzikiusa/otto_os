@@ -15,6 +15,15 @@ use crate::report::{
 use crate::store::{db_error, encode, now};
 use crate::{Check, Finding, ScanDetail, Severity};
 
+fn artifact_location(path: &str, base: &str) -> Value {
+    let uri = path
+        .split('/')
+        .map(|part| utf8_percent_encode(part, NON_ALPHANUMERIC).to_string())
+        .collect::<Vec<_>>()
+        .join("/");
+    json!({"uri": uri, "uriBaseId": base})
+}
+
 pub fn export(scan: &ScanDetail, roots: &[PathBuf]) -> Value {
     let root_index: HashMap<&Path, usize> = roots
         .iter()
@@ -30,16 +39,7 @@ pub fn export(scan: &ScanDetail, roots: &[PathBuf]) -> Value {
         let artifact = if matches!(finding.check, Check::Dast | Check::Edge) {
             json!({"uri": finding.path})
         } else {
-            let mut uri = String::with_capacity(finding.path.len() + 16);
-            for (i, part) in finding.path.split('/').enumerate() {
-                if i > 0 {
-                    uri.push('/');
-                }
-                for chunk in utf8_percent_encode(part, NON_ALPHANUMERIC) {
-                    uri.push_str(chunk);
-                }
-            }
-            json!({"uri": uri, "uriBaseId": uri_base_ids[root]})
+            artifact_location(&finding.path, &uri_base_ids[root])
         };
         let mut physical = json!({"artifactLocation": artifact});
         if let Some(line) = finding.line {
@@ -56,6 +56,12 @@ pub fn export(scan: &ScanDetail, roots: &[PathBuf]) -> Value {
         };
         let mut props =
             json!({"check": finding.check, "engine": finding.engine, "fix": finding.fix});
+        if let Some(original) = finding.original_severity {
+            props["original_severity"] = json!(original);
+        }
+        if let Some(reach) = &finding.reachability {
+            props["reachability"] = json!(reach);
+        }
         if !finding.cve_ids.is_empty() {
             props["cve_ids"] = json!(finding.cve_ids);
         }
@@ -69,6 +75,21 @@ pub fn export(scan: &ScanDetail, roots: &[PathBuf]) -> Value {
             "partialFingerprints": {"otto/v1": finding.fingerprint},
             "properties": props,
         });
+        // Never present a clipped trace as a complete SARIF path.
+        if let Some(reach) = finding
+            .reachability
+            .as_ref()
+            .filter(|r| r.state == crate::ReachState::FlowReported && !r.truncated)
+        {
+            let locations = reach.steps.iter().map(|step| {
+                let artifact = artifact_location(step.path.as_deref()?, &uri_base_ids[root]);
+                let line = step.line?;
+                Some(json!({"location":{"physicalLocation":{"artifactLocation":artifact,"region":{"startLine":line}}}}))
+            }).collect::<Option<Vec<_>>>();
+            if let Some(sites) = locations.filter(|v| v.len() >= 2) {
+                item["codeFlows"] = json!([{"threadFlows":[{"locations":sites}]}]);
+            }
+        }
         if let Some(reason) = scan.annotations.suppressions.get(&finding.fingerprint) {
             item["suppressions"] = json!([{"kind": "external", "justification": reason}]);
         }
@@ -267,6 +288,11 @@ fn import_finding(item: &Value, roots: &[PathBuf]) -> Option<Finding> {
         }
         sanitize_references(raw_refs, MAX_REFERENCES)
     };
+    let reachability = if matches!(check, Check::Sast | Check::Vulnerability) {
+        crate::reachability::sarif(item, Path::new(&root), base)
+    } else {
+        None
+    };
     Some(Finding {
         fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
         engine: "sarif".into(),
@@ -289,6 +315,7 @@ fn import_finding(item: &Value, roots: &[PathBuf]) -> Option<Finding> {
         original_severity: None,
         relevance: None,
         mitigation_reason: None,
+        reachability,
     })
 }
 

@@ -29,6 +29,30 @@ Use **Import SARIF** and **Export SARIF** to exchange SARIF 2.1.0 results.
 Imports use project-relative file locations. The [IDE security API](../contracts/api.md#ide-project-security-scans)
 describes the settings and scan routes.
 
+## Review reachability
+
+Open **Filters → Reachability** to narrow results. A group marked **Mixed evidence**
+has different results across locations. Expand the group and check each occurrence.
+
+- **Dependency only** means the scanner identified a dependency. Check which
+  implementation is actually loaded. For example, a Java application using SLF4J
+  can still load a Log4j provider or bridge. An import alone cannot settle this.
+- **Symbol called** shows the path from the caller to the affected Go symbol.
+- **No call in build** keeps the issue in the actionable list and lowers its
+  priority by one level, for example Critical to High. This requires a successful
+  Go symbol scan matching the advisory, module and version in this root.
+  Different build tags, dynamic dispatch and other deployments can change the
+  result. Review the upgrade even when no call was found.
+- **Flow reported** lets you open each reported source location in the IDE.
+  This can include intermediate helpers in an HTTP, query or logging path.
+  Otto shows the steps supplied by Opengrep or a SARIF thread. It cannot fill
+  in missing wrappers or infer runtime execution. A partial trace is labelled.
+- **Not assessed** means no usable evidence was available. Check for skipped
+  scanners and rerun older scans to obtain current evidence.
+
+Search by symbol or file name. JSON keeps the evidence. SARIF includes complete
+location paths and Markdown compares the original severity with the priority.
+
 ## Audit a running HTTP service (passive and opt-in active DAST)
 
 This checks a running app's security headers and cookies with one request.

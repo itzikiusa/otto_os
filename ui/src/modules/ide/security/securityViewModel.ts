@@ -2,6 +2,7 @@ import type {
   SecurityCheck,
   SecurityFinding,
   SecurityFindingRelevance,
+  SecurityReachState,
   SecurityScanDetail,
   SecurityScanStage,
   SecuritySeverity,
@@ -60,7 +61,23 @@ const STAGE_LABELS: Record<SecurityScanStage, string> = {
 
 export type SecurityComparisonFilter = 'all' | 'new' | 'persisted';
 
+export type ReachFilter = 'all' | 'unknown' | SecurityReachState;
+
+export const reachLabels: Record<ReachFilter, string> = {
+  all: 'All evidence',
+  called: 'Symbol called',
+  flow_reported: 'Flow reported',
+  no_call_found: 'No call in build',
+  dependency_only: 'Dependency only',
+  unknown: 'Not assessed',
+};
+
+export function reachState(f: SecurityFinding): Exclude<ReachFilter, 'all'> {
+  return f.reachability?.state ?? 'unknown';
+}
+
 export interface SecurityFilterState {
+  reachFilter?: ReachFilter;
   severity: string;
   checkFilter: string;
   engineFilter: string;
@@ -259,6 +276,8 @@ function findingHaystack(finding: SecurityFinding): string {
     finding.installed_version ?? '',
     finding.fixed_version ?? '',
     finding.mitigation_reason ?? '',
+    reachLabels[reachState(finding)],
+    ...(finding.reachability?.steps.map((step) => step.symbol ?? step.path ?? '') ?? []),
     ...(finding.cve_ids ?? []),
     ...(finding.cwe_ids ?? []),
   ].join(' ').toLowerCase();
@@ -308,6 +327,7 @@ export function filterFindings(
     const finding = findings[i];
     if (!filters.showSuppressed && suppressions[finding.fingerprint]) continue;
     if (!matchesRelevance(finding, filters.relevanceFilter)) continue;
+    if (filters.reachFilter && filters.reachFilter !== 'all' && reachState(finding) !== filters.reachFilter) continue;
     if (filters.severity !== 'all' && finding.severity !== filters.severity) continue;
     if (filters.checkFilter !== 'all' && finding.check !== filters.checkFilter) continue;
     if (filters.engineFilter !== 'all' && finding.engine !== filters.engineFilter) continue;
@@ -332,6 +352,7 @@ export function countActiveSecondaryFilters(filters: SecurityFilterState): numbe
   if (filters.engineFilter !== 'all') count += 1;
   if (filters.repoFilter !== 'all') count += 1;
   if (filters.relevanceFilter !== 'actionable') count += 1;
+  if (filters.reachFilter && filters.reachFilter !== 'all') count += 1;
   if (filters.showSuppressed) count += 1;
   if (filters.fixAvailableOnly) count += 1;
   if (filters.hasCveOnly) count += 1;

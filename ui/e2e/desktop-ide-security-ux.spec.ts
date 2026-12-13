@@ -136,6 +136,7 @@ function buildMultiRepoFindings(roots: readonly string[]): SecurityFinding[] {
       check: 'vulnerability',
       severity: 'critical',
       relevance: 'applicable',
+      reachability: { state: i === 0 ? 'called' : 'dependency_only', steps: [], truncated: false },
       root: spec.root,
       path: spec.path,
       line: null,
@@ -155,6 +156,11 @@ function buildMultiRepoFindings(roots: readonly string[]): SecurityFinding[] {
   // 4) 1 critical SAST finding in go_utilities with explicit line 14 for snippet inspection.
   findings.push({
     fingerprint: 'fp-active-sast-sqli-query-go',
+    reachability: { state: 'flow_reported', truncated: false, steps: [
+      { path: 'internal/auth/token.go', line: 3 },
+      { path: 'internal/sql/query.go', line: 7 },
+      { path: 'internal/sql/query.go', line: 14 },
+    ] },
     engine: 'opengrep',
     check: 'sast',
     severity: 'critical',
@@ -415,6 +421,42 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     }, PROJECT_ID);
   });
 
+  test('reachability separates mixed evidence and opens a trace step in the project', async ({ page }, info) => {
+    await installSecurityMocks(page, PROJECT_ID, repoRoots);
+    await openNamedProjectInIde(page);
+    await page.getByRole('button', { name: 'Security', exact: true }).click();
+    const panel = page.getByTestId('ide-security-page');
+    await expect(panel.getByText('Mixed evidence', { exact: true })).toBeVisible();
+    const filter = panel.getByLabel('Reachability', { exact: true });
+    if (!await filter.isVisible()) await panel.getByRole('button', { name: /^Filters/ }).click();
+    await filter.selectOption('called');
+    await expect(panel.getByTestId('security-finding-group')).toHaveCount(1);
+    await expect(panel).toContainText('Symbol called');
+    await filter.selectOption('flow_reported');
+    await panel.getByRole('button', { name: /^Filters/ }).click();
+    const card = panel.getByTestId('security-finding-group');
+    await expect(card).toHaveCount(1);
+    const details = card.locator('summary').filter({ hasText: 'Flow reported' });
+    await details.press('Enter');
+    const first = card.getByRole('button', { name: 'internal/auth/token.go:3', exact: true });
+    await expect(first).toBeVisible();
+    await first.evaluate(el => el.scrollIntoView({ block: 'center' }));
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme });
+      await expect(page.locator('html')).toHaveAttribute('data-scheme', colorScheme);
+      await page.screenshot({ path: info.outputPath(colorScheme + '.png'), animations: 'disabled' });
+    }
+    for (const width of [768, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      await first.scrollIntoViewIfNeeded();
+      await expectFullyInViewport(page, first, 'Trace location');
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    }
+    await first.click();
+    await expect(page.getByTestId('ide-security-page')).toBeHidden();
+    await expect(page.locator('.cm-content').filter({ hasText: 'VerifyToken' }).first()).toBeVisible();
+  });
+
   test('security page handles 170+ multi-repo findings with scope, relevance filtering, grouping, code snippets, and vertical scrolling', async ({
     page,
   }) => {
@@ -612,6 +654,9 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     await expect(alwaysSelectItem).toHaveCount(0);
 
     // 3. Open two files in separate nested directories, then collapse both directories.
+    const primaryRoot = page.getByRole('treeitem').filter({ hasText: 'go_utilities' }).first();
+    await expect(primaryRoot).toBeVisible();
+    if (await primaryRoot.getAttribute('aria-expanded') !== 'true') await primaryRoot.click();
     await ensureDirExpanded(page, internalDir, true);
     await ensureDirExpanded(page, authDir, true);
     await treeRow(page, tokenFile).click();
