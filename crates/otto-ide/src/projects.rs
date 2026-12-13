@@ -4,6 +4,7 @@
 mod scanner;
 
 pub use self::scanner::scan_parent_repos;
+pub(crate) use self::scanner::scan_parent_repos_page;
 use self::scanner::{
     build_stored_project, legacy_project_authorized, load_projects_from_db,
     migrate_legacy_projects_atomic, normalize_lookup_fast, normalize_upsert_req,

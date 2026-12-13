@@ -120,7 +120,7 @@ pub(super) async fn scan_repos(
             .await?;
     }
     let resp = tokio::task::spawn_blocking(move || {
-        crate::projects::scan_parent_repos(&req.parent_path, has_root_auth)
+        crate::projects::scan_parent_repos_page(&req.parent_path, has_root_auth, req.offset)
     })
     .await
     .map_err(|e| Error::Internal(format!("scan repos worker failed: {e}")))??;

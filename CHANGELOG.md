@@ -5,6 +5,12 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.25
+
+- **Create an IDE project from any local project folder.** Choose **Use this folder** even for an empty directory. Scanning a parent now continues past the first 200 folders.
+- **Copy the active LAN certificate.** In Settings → Daemon, choose Copy certificate to share the public certificate your Mac is serving. The private key stays on the host.
+- **Connect Claude Code directly to Otto.** Expand Use Claude Code directly on the LAN to choose an address, copy the project configuration and see where to save the certificate. The launch command prompts for your personal MCP token and keeps it out of the project file.
+
 ### What's new in 0.7.24
 
 - **Give Git repositories their own row.** Desktop tabs sit above the active repository’s views and actions. Switch branches, fetch, pull, push, create a branch, stash, pop or open changes from the toolbar. Customize which actions stay visible.

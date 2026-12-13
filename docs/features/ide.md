@@ -161,6 +161,13 @@ Every IDE subsystem operates over a unified `IdeTargetSpec`:
   20 entries, ids and paths only — an SSH target is reopened through its saved
   connection, never a stored secret). ⌘K also has one **IDE: Open project <name>**
   row per project you can reopen (named, folder, recent, SSH).
+- **New project…** Browse to a local folder or enter its path and click **Scan**.
+  Check **Use this folder** to select it directly, even if it is empty or has no
+  Git or language files. To group several folders, select subfolders from the
+  list. Filtering includes all pages. If scanning fails, check **All folders**
+  to list directories directly, including hidden ones. This skips detection
+  in the picker only. **Create project** opens the named project, where the IDE
+  reads the project files to identify its language and enables **Security**.
 - **Project tabs.** IDE Settings › Appearance › **Show projects as tabs** (off by
   default; on for anyone who had the old Project | Scratches tabs) puts one tab
   per project in the header row: **Scratches** first (no delete or rename), then

@@ -58,11 +58,11 @@ export function buildDedupedBulkRepos(repos: readonly IdeScannedRepo[]): {
   return { entries, techByPath };
 }
 
-export function dedupeFsDirEntries(entries: readonly IdeFsEntry[]): IdeFsEntry[] {
+export function dedupeFsDirEntries(entries: readonly IdeFsEntry[], includeHidden = false): IdeFsEntry[] {
   const byPath = new Map<string, IdeFsEntry>();
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
-    if (e.kind !== 'dir' || e.name.startsWith('.')) continue;
+    if (e.kind !== 'dir' || (!includeHidden && e.name.startsWith('.'))) continue;
     const cleanPath = (e.path || '').trim().replace(/\/+$/, '');
     if (!cleanPath) continue;
     const prev = byPath.get(cleanPath);

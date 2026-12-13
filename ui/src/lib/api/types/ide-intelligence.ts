@@ -285,11 +285,13 @@ export interface IdeScannedRepo {
 
 export interface IdeScanReposReq {
   parent_path: string;
+  offset?: number;
 }
 
 export interface IdeScanReposResp {
   parent_path: string;
   repos: IdeScannedRepo[];
+  next_offset?: number;
 }
 
 export interface IdeBulkFoldersReq {

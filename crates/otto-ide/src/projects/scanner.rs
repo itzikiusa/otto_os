@@ -406,6 +406,15 @@ fn detect_web_framework_kind(dir: &Path) -> Option<&'static str> {
 /// so users can bulk-select multi-repo workspaces into one Named IDE Project.
 #[allow(clippy::disallowed_methods)] // runs inside spawn_blocking
 pub fn scan_parent_repos(parent_path: &str, is_root_user: bool) -> Result<IdeScanReposResp> {
+    scan_parent_repos_page(parent_path, is_root_user, 0)
+}
+
+#[allow(clippy::disallowed_methods)] // runs inside spawn_blocking
+pub(crate) fn scan_parent_repos_page(
+    parent_path: &str,
+    is_root_user: bool,
+    offset: usize,
+) -> Result<IdeScanReposResp> {
     let parent = canonicalize_local_root_dir(parent_path, is_root_user)?;
     if is_broad_system_scan_root(&parent, is_root_user) {
         return Err(Error::Invalid(format!(
@@ -420,10 +429,14 @@ pub fn scan_parent_repos(parent_path: &str, is_root_user: bool) -> Result<IdeSca
     let mut repos: Vec<IdeScannedRepo> = Vec::new();
     let mut seen_by_path: std::collections::HashMap<String, (usize, bool)> =
         std::collections::HashMap::new();
-    for entry in rd.flatten().take(MAX_SCAN_RAW_DIR_ENTRIES) {
-        if repos.len() >= MAX_SCAN_REPOS_ENTRIES {
-            break;
-        }
+    // Count raw entries (including skipped names) so even an empty page advances.
+    // The picker merges canonical paths across pages, preferring real folders.
+    let mut rd = rd.skip(offset).peekable();
+    let mut consumed = 0;
+    while consumed < MAX_SCAN_RAW_DIR_ENTRIES && repos.len() < MAX_SCAN_REPOS_ENTRIES {
+        let Some(entry) = rd.next() else { break };
+        consumed += 1;
+        let Ok(entry) = entry else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "Library") {
             continue;
@@ -546,6 +559,7 @@ pub fn scan_parent_repos(parent_path: &str, is_root_user: bool) -> Result<IdeSca
     Ok(IdeScanReposResp {
         parent_path: parent.to_string_lossy().into_owned(),
         repos,
+        next_offset: rd.peek().is_some().then_some(offset + consumed),
     })
 }
 
@@ -638,6 +652,37 @@ mod tests {
         }
         let scanned = scan_parent_repos(&tmp.path().to_string_lossy(), true).expect("scan capped");
         assert_eq!(scanned.repos.len(), MAX_SCAN_REPOS_ENTRIES);
+        assert_eq!(scanned.next_offset, Some(200));
+        let page = scan_parent_repos_page(
+            &tmp.path().to_string_lossy(),
+            true,
+            scanned.next_offset.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page.repos.len(), 35);
+        assert_eq!(page.next_offset, None);
+        assert!(page
+            .repos
+            .iter()
+            .all(|r| !scanned.repos.iter().any(|prev| prev.path == r.path)));
+    }
+
+    #[test]
+    fn scan_parent_repos_continues_past_an_empty_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..=MAX_SCAN_RAW_DIR_ENTRIES {
+            fs::write(tmp.path().join(format!(".hidden{i}")), "").unwrap();
+        }
+        let scanned = scan_parent_repos(&tmp.path().to_string_lossy(), true).unwrap();
+        assert!(scanned.repos.is_empty());
+        assert_eq!(scanned.next_offset, Some(MAX_SCAN_RAW_DIR_ENTRIES));
+        let last = scan_parent_repos_page(
+            &tmp.path().to_string_lossy(),
+            true,
+            scanned.next_offset.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(last.next_offset, None);
     }
 
     #[test]

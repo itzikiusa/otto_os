@@ -293,12 +293,16 @@ pub struct IdeScannedRepo {
 pub struct IdeScanReposReq {
     #[serde(alias = "parent_dir", alias = "path")]
     pub parent_path: String,
+    #[serde(default)]
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdeScanReposResp {
     pub parent_path: String,
     pub repos: Vec<IdeScannedRepo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
