@@ -352,6 +352,9 @@ pub struct SecurityPostureResp {
     /// SHA-256 fingerprint of the active TLS leaf and LAN pairing addresses.
     #[serde(default)]
     pub network_certificate_sha256: Option<String>,
+    /// Public leaf from the active listener, without intermediates or keys.
+    #[serde(default)]
+    pub network_certificate_pem: Option<String>,
     #[serde(default)]
     pub network_origins: Vec<String>,
     /// True when no network listener is bound (daemon is loopback-only).

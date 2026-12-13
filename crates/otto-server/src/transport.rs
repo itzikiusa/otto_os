@@ -54,19 +54,53 @@ pub fn network_listener_port() -> Option<u16> {
 
 /// Identities are registered only after a successful TLS bind. A changed PEM
 /// on disk does not describe the certificate currently served.
-static NETWORK_IDENTITY: OnceLock<(String, Vec<std::net::Ipv4Addr>)> = OnceLock::new();
+static NETWORK_IDENTITY: OnceLock<NetworkIdentity> = OnceLock::new();
 
-pub fn set_network_identity(fingerprint: String, addresses: Vec<std::net::Ipv4Addr>) {
-    let _ = NETWORK_IDENTITY.set((fingerprint, addresses));
+pub struct NetworkIdentity {
+    pub fingerprint: String,
+    pub certificate_pem: String,
+    pub addresses: Vec<std::net::Ipv4Addr>,
 }
 
-pub(crate) fn network_identity(port: Option<u16>) -> (Option<String>, Vec<String>) {
-    let (Some(port), Some((pin, ips))) = (port, NETWORK_IDENTITY.get()) else {
-        return (None, Vec::new());
+impl NetworkIdentity {
+    /// Re-encode only the parsed public leaf. Never copy a PEM file verbatim:
+    /// a custom file can also contain a chain or a private key.
+    pub fn from_leaf(der: &[u8], addresses: Vec<std::net::Ipv4Addr>) -> Self {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use sha2::{Digest, Sha256};
+        let fingerprint = Sha256::digest(der)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let encoded = STANDARD.encode(der);
+        let mut certificate_pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        for line in encoded.as_bytes().chunks(64) {
+            certificate_pem.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+            certificate_pem.push('\n');
+        }
+        certificate_pem.push_str("-----END CERTIFICATE-----\n");
+        Self {
+            fingerprint,
+            certificate_pem,
+            addresses,
+        }
+    }
+}
+
+pub fn set_network_identity(identity: NetworkIdentity) {
+    let _ = NETWORK_IDENTITY.set(identity);
+}
+
+pub(crate) fn network_identity(port: Option<u16>) -> (Option<String>, Option<String>, Vec<String>) {
+    let (Some(port), Some(identity)) = (port, NETWORK_IDENTITY.get()) else {
+        return (None, None, Vec::new());
     };
     (
-        Some(pin.clone()),
-        ips.iter()
+        Some(identity.fingerprint.clone()),
+        Some(identity.certificate_pem.clone()),
+        identity
+            .addresses
+            .iter()
             .map(|ip| format!("https://{ip}:{port}"))
             .collect(),
     )
