@@ -23,13 +23,6 @@ export function renameTableSql(engine: EngineLike, ref: string, schema: string |
   return `RENAME TABLE ${ref} TO ${qualifiedName(engine, schema, name)};`;
 }
 
-/** The tree's table browse: `SELECT * FROM <ref>`, ordered by the primary key
- *  on MySQL / PostgreSQL so offset pages never repeat or skip rows (C-192). */
-export function browseSql(engine: EngineLike, ref: string, pk: readonly string[] = []): string {
-  const order = (engine === 'mysql' || engine === 'postgres') && pk.length ? ` ORDER BY ${pk.map((c) => quoteIdent(engine, c)).join(', ')}` : '';
-  return `SELECT * FROM ${ref}${order}`;
-}
-
 /** Copy a table's structure (indexes, defaults, constraints where the engine
  *  copies them), with the row copy as a commented line to opt into. */
 export function duplicateTableSql(engine: EngineLike, ref: string, schema: string | null, name: string): string {
@@ -158,7 +151,9 @@ export class DbObjectOpsStore {
     const promise = api
       .post<ObjectDetail>(`${this.db.connBase(id)}/object`, { path })
       .then((detail) => {
-        if (this.db.epochs.live(id, epoch)) {
+        // Refresh, DDL or a forced reload can supersede this request without
+        // closing the connection. Do not repopulate the cache with stale keys.
+        if (this.objectDetailInFlight.get(flightKey) === promise && this.db.epochs.live(id, epoch)) {
           this.db.conn?.touchActivity?.(id);
           let map = this.objectDetailCache.get(id);
           if (!map) {
@@ -346,35 +341,22 @@ export class DbObjectOpsStore {
     await this.openInNewTab(cmd, { run: opts?.run ?? true, name: r.key, node: r.keyspace });
   }
 
-  /** New tab: `SELECT * FROM <table>` and run it (server applies the row cap). */
+  /** Select Rows always opens a fresh tab. Start the query synchronously:
+   * the grid can resolve edit keys after rows arrive, and ordering is opt-in. */
   async selectRows(node: SchemaNode): Promise<void> {
     const r = this.tableRefFromNode(node);
-    if (!r) return;
-    await this.openInNewTab(await this.browse(node, r.ref), { run: true, name: r.table });
+    if (r) await this.openInNewTab(`SELECT * FROM ${r.ref}`, { run: true, name: r.table });
   }
 
-  /** `browseSql` with the table's key (cached detail, else one silent fetch). */
-  private async browse(node: SchemaNode, ref: string): Promise<string> {
-    const engine = this.db.selectedConn?.kind, id = this.db.selectedConnId;
-    const keyed = node.kind === 'table' && id && (engine === 'mysql' || engine === 'postgres');
-    const pk = keyed ? (await this.loadObjectDetail(id, node.id).catch(() => null))?.primary_key : [];
-    return browseSql(engine, ref, pk ?? []);
-  }
-
-  /** One click on a table in the tree: its rows — in the tab that already
-   *  shows them, else a new tab that runs `SELECT * FROM <table>`. */
+  /** A tree click reuses an exact preview, never a custom sort or filter. */
   async previewRows(node: SchemaNode): Promise<void> {
     const r = this.tableRefFromNode(node);
     if (!r) return;
-    const sql = await this.browse(node, r.ref);
-    const i = this.db.tabs.findIndex((t) => t.statement === sql || t.statement === `SELECT * FROM ${r.ref}`);
-    if (i >= 0) {
-      this.db.setMainTab('query');
-      this.db.switchTab(i);
-      return;
-    }
+    const sql = `SELECT * FROM ${r.ref}`;
+    const i = this.db.tabs.findIndex((t) => t.statement === sql);
     this.db.setMainTab('query');
-    await this.openInNewTab(sql, { run: true, name: r.table });
+    if (i >= 0) this.db.switchTab(i);
+    else await this.openInNewTab(sql, { run: true, name: r.table });
   }
 
   /** New tab: `SELECT * FROM <table>` without running (Send to SQL Editor). */

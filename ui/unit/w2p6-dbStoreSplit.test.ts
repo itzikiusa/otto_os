@@ -168,19 +168,65 @@ test('tree Rename / Duplicate / database DDL per engine, prepared but never run 
   assert.equal(h.posts.length + h.gets.length, 0, 'nothing reached the server');
 });
 
-// C-192: the tree's table browse is ordered by the key where the engine pages by offset over it.
-test('browseSql orders by the primary key on MySQL and PostgreSQL only', () => {
-  const { browseSql } = setup().objectOps;
-  assert.equal(browseSql('mysql', '`shop`.`o`', ['id', 'line']), 'SELECT * FROM `shop`.`o` ORDER BY `id`, `line`');
-  assert.equal(browseSql('postgres', '"public"."o"', ['Id']), 'SELECT * FROM "public"."o" ORDER BY "Id"');
-  assert.equal(browseSql('clickhouse', '`o`', ['id']), 'SELECT * FROM `o`');
-  assert.equal(browseSql('mysql', '`o`', []), 'SELECT * FROM `o`');
-});
-
 // C-261: the tree's read command quotes a key the daemon would split differently.
 test('redisReadCommand quotes keys holding a single quote', () => {
   const { host } = setup();
   assert.equal(host.objects.redisReadCommand('hash', "user:o'brien"), 'HGETALL "user:o\'brien"');
   assert.equal(host.objects.redisReadCommand('string', "'tmp'"), 'GET "\'tmp\'"');
   assert.equal(host.objects.redisReadCommand('string', 'plain:key'), 'GET plain:key');
+});
+
+const ordersNode: Node = { id: 'db:shop/table:orders', label: 'orders', kind: 'table' };
+function browseHost() {
+  const h = setup();
+  const ran: string[] = [];
+  const { host, tabs } = h;
+  host.tabs = tabs;
+  host.runs = { runQuery: () => ran.push(host.tab.statement) };
+  host.setMainTab = () => {};
+  host.switchTab = (i: number) => { host.activeTab = i; };
+  return { ...h, ran };
+}
+
+test('Select Rows and preview start immediately without metadata or an implicit sort', async () => {
+  for (const engine of ['mysql', 'postgres', 'clickhouse']) {
+    const { host, posts, ran, tabs } = browseHost();
+    host.selectedConn.kind = engine;
+    const sql = engine === 'postgres' ? 'SELECT * FROM "shop"."orders"' : 'SELECT * FROM `shop`.`orders`';
+    const first = host.objects.previewRows(ordersNode);
+    assert.deepEqual(ran, [sql], engine);
+    await first;
+    await host.objects.previewRows(ordersNode);
+    assert.equal(host.activeTab, 0);
+    assert.equal(tabs.length, 1);
+    await host.objects.selectRows(ordersNode);
+    assert.equal(tabs.length, 2);
+    assert.deepEqual(ran, [sql, sql]);
+    assert.equal(posts.length, 0);
+  }
+});
+
+test('cached keys do not add a sort and custom ORDER BY tabs stay untouched', async () => {
+  const { host, posts, ran, tabs } = browseHost();
+  const warm = host.objects.fetchObject(ordersNode.id);
+  posts[0].d.resolve({ primary_key: ['id', 'line'] });
+  await warm;
+  const sql = 'SELECT * FROM `shop`.`orders`';
+  host.newTab(sql + ' ORDER BY `id`');
+  await host.objects.previewRows(ordersNode);
+  assert.deepEqual(ran, [sql]);
+  assert.equal(tabs[0].statement, sql + ' ORDER BY `id`');
+  assert.equal(posts.length, 1);
+});
+
+test('a pre-refresh lookup cannot replace a newer primary key in the cache', async () => {
+  const { host, posts } = browseHost();
+  const old = host.objects.fetchObject(ordersNode.id);
+  host.objects.invalidateCache('c1');
+  const fresh = host.objects.fetchObject(ordersNode.id);
+  posts[1].d.resolve({ primary_key: ['new_id'] });
+  await fresh;
+  posts[0].d.resolve({ primary_key: ['old_id'] });
+  await old;
+  assert.deepEqual(host.objects.peekObject(ordersNode.id).primary_key, ['new_id']);
 });

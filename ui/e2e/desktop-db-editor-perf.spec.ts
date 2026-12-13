@@ -175,12 +175,11 @@ test('200 pasted INSERTs: wrapped, responsive, completion scoped to the statemen
   expect(pasteMs, `paste → first frame ${pasteMs.toFixed(0)} ms`).toBeLessThan(400);
 
   // "Run all" appears once the (idle-debounced) analysis settles.
-  await expect.poll(async () => {
-    await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
-    const n = await page.getByRole('menuitem', { name: /^Run all/ }).count();
-    await page.keyboard.press('Escape');
-    return n;
-  }, { timeout: 5_000 }).toBe(1);
+  const header = page.getByTestId('page-header');
+  await expect(header.getByRole('button', { name: /^Run statement/ })).toBeVisible();
+  await header.getByRole('button', { name: 'More actions' }).click();
+  await expect(page.getByRole('menuitem', { name: /^Run all 200 statements/ })).toBeVisible();
+  await page.keyboard.press('Escape');
 
   // Type inside a VALUES string literal near the top: pure data entry — no
   // completion request may fire (it used to on every word and after every `, `).

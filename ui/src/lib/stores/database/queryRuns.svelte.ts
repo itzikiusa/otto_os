@@ -109,12 +109,16 @@ export class DbQueryRunsStore {
         if (t.running || t.pending || parkedEditCount(t.uid) > 0) pinned.add(t.uid);
         // Refresh byte estimate to include any derived grid-view-cache built since install.
         if (t.result && !isReleased(t.result) && resultBudget.has(t.uid)) {
-          resultBudget.note(t.uid, estimateResultBytes(t.result));
+          resultBudget.resize(t.uid, estimateResultBytes(t.result));
         }
       }
     };
     consider(this.db.tabs);
-    for (const snap of this.db.conn.snapshots.values()) consider(snap.tabs);
+    // The active connection also has a snapshot from when it was opened.
+    // Its tab list can be stale and overlap the live list.
+    for (const [id, snap] of this.db.conn.snapshots) {
+      if (id !== this.db.selectedConnId) consider(snap.tabs);
+    }
     if (shown) resultBudget.touch(shown.uid);
     for (const uid of resultBudget.pick(pinned)) {
       resultBudget.forget(uid);
