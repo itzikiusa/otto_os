@@ -31,6 +31,7 @@
   import MachineResources from './MachineResources.svelte';
   import { machineStatus } from './machineStatus.svelte';
   import { machineBody, machineFormErrors, machineFormFrom, sameMachineForm } from './machineSettings';
+  import ListenerIdentity from './ListenerIdentity.svelte';
   import { daemonStatus } from './daemonStatus.svelte';
   import { canRestartDaemon, restartDaemonNow } from './daemonRestart';
   import { copyWithToast } from '../../lib/clipboard';
@@ -336,20 +337,11 @@
         {/if}
       </div>
       {#if daemonStatus.posture?.network_listener && daemonStatus.posture.network_certificate_sha256}
-        {@const fingerprint = daemonStatus.posture.network_certificate_sha256}
-        <div class="field pairing">
-          <strong>Pair another Mac or MCP client</strong>
-          <span class="hint">On the other Mac, open Settings → Remote computers. Verify this SHA-256 fingerprint before trusting the connection.</span>
-          {#each daemonStatus.posture.network_origins ?? [] as origin}
-            <button class="btn small" onclick={() => void copyWithToast(origin, 'the remote address')}>
-              <Icon name="copy" size={12} /> {origin}
-            </button>
-          {/each}
-          <code dir="ltr">{fingerprint}</code>
-          <button class="btn small" onclick={() => void copyWithToast(fingerprint, 'the certificate fingerprint')}>
-            <Icon name="copy" size={12} /> Copy fingerprint
-          </button>
-        </div>
+        <ListenerIdentity
+          fingerprint={daemonStatus.posture.network_certificate_sha256}
+          certificate={daemonStatus.posture.network_certificate_pem}
+          origins={daemonStatus.posture.network_origins ?? []}
+        />
       {/if}
       <div class="field port">
         <label for="dm-port">Port</label>
@@ -499,8 +491,6 @@
 </div>
 
 <style>
-  .pairing { align-items: flex-start; min-width: 0; }
-  .pairing code { overflow-wrap: anywhere; max-width: 100%; user-select: all; }
   /* Section chrome: shared PageHeader bar + scrolling PageBody. */
   .settings-section {
     display: flex;

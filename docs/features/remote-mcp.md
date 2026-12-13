@@ -1,6 +1,16 @@
 # Use another Mac’s Otto from Claude Code or Codex
 
-Keep the agent on this Mac and give it access to selected tools on a second Mac. Use the paired computer’s **MCP setup** button for a ready-to-copy configuration. Both Macs need a version of Otto that supports pairing. This guide covers Otto’s built-in HTTPS listener and its self-signed certificate.
+Claude Code can connect directly over HTTPS on your LAN. For the paired stdio bridge used by Otto workspaces, Claude Code or Codex, see [Pair and authorize](#pair-and-authorize). These steps cover Otto’s built-in self-signed listener.
+
+## Claude Code on a developer Mac without Otto
+
+1. On the host, open **Settings → Daemon**. Enable the network listener on a trusted LAN and restart if prompted. Under **MCP → Tools**, enable external clients and issue each developer a scoped token. Send tokens through a secure channel.
+2. Under **Settings → Daemon**, choose **Copy certificate**. Expand **Use Claude Code directly on the LAN**. Select the reachable address if several appear, then choose **Copy MCP configuration**. The current daemon supplies the public certificate and active port, even when saved settings are pending restart.
+3. On the developer Mac, save the public certificate as plain text in `~/otto-lan.pem`, including the BEGIN and END lines. Compare the SHA-256 fingerprint with the host owner before using it. Run `openssl x509 -in ~/otto-lan.pem -noout -fingerprint -sha256` and ignore differences in case and colon separators.
+4. In the trusted project root, paste the configuration into `.mcp.json`. If it exists, merge the new entry under `mcpServers`. Keep the literal `${OTTO_REMOTE_TOKEN}` reference. Never put a token in project files.
+5. Choose **Copy zsh command** and run it from the project directory. Paste the token at the hidden prompt, approve the project server in Claude Code, then check `/mcp`. This sets `NODE_EXTRA_CA_CERTS` for the launched process. If you already use a company CA bundle, use a separate combined PEM file containing both certificates instead of replacing the company bundle.
+
+An ordinary app update preserves the certificate. If the LAN addresses change, the daemon may reissue it on restart. Verify the new fingerprint, replace `~/otto-lan.pem`, update the URL if needed and restart Claude Code. Copying from Otto does not automatically change files on other computers.
 
 ## Pair and authorize
 
