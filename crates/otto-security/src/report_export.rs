@@ -355,6 +355,7 @@ mod tests {
             steps: ["my entry.go", "internal/dao/query.go"]
                 .into_iter()
                 .map(|p| crate::ReachStep {
+                    root_index: None,
                     path: Some(p.into()),
                     line: Some(42),
                     symbol: None,
@@ -368,9 +369,27 @@ mod tests {
         let result = &export["runs"][0]["results"][0];
         assert_eq!(result["properties"]["original_severity"], "critical");
         assert_eq!(
-            crate::reachability::sarif(result, &roots[0], 0),
+            crate::reachability::sarif(result, &roots, 0),
             scan.findings[0].reachability
         );
+        scan.scan.scanned_roots.push("/ws/library".into());
+        scan.findings[0].reachability.as_mut().unwrap().steps[0].root_index = Some(1);
+        let reordered = [std::path::PathBuf::from("/ws/library"), roots[0].clone()];
+        let multi = crate::sarif::export(&scan, &reordered);
+        let item = &multi["runs"][0]["results"][0];
+        assert_eq!(
+            item["properties"]["reachability"]["steps"][0]["root_index"],
+            0
+        );
+        let trace = crate::reachability::sarif(item, &reordered, 1).unwrap();
+        assert_eq!(trace.steps[0].root_index, Some(0));
+        assert_eq!(trace.steps[1].root_index, None);
+        assert!(!multi.to_string().contains("/ws/"));
+        let removed = crate::sarif::export(&scan, &roots);
+        let item = &removed["runs"][0]["results"][0];
+        assert!(item.get("codeFlows").is_none());
+        assert!(item["properties"].get("reachability").is_none());
+        scan.findings[0].reachability.as_mut().unwrap().steps[0].root_index = None;
         scan.findings[0].reachability.as_mut().unwrap().truncated = true;
         assert!(crate::sarif::export(&scan, &roots)["runs"][0]["results"][0]
             .get("codeFlows")

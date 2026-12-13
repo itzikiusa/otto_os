@@ -51,7 +51,8 @@ export interface ScanSettings {
 export type SecurityReachState = 'called' | 'no_call_found' | 'flow_reported' | 'dependency_only';
 export interface SecurityReachability {
   state: SecurityReachState;
-  steps: Array<{ symbol?: string; path?: string; line?: number }>;
+  /** root_index selects a different repository in scan.scanned_roots. */
+  steps: Array<{ root_index?: number; symbol?: string; path?: string; line?: number }>;
   truncated: boolean;
 }
 

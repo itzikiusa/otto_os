@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from '../../../lib/components/Icon.svelte';
-  import type { SecurityCheck, SecuritySeverity } from '../../../lib/api/types';
+  import type { SecurityCheck } from '../../../lib/api/types';
   import type { SecurityGroupBy, SecurityRelevanceFilter } from './projectSecurity.svelte';
   import {
     CHECK_LABELS,
@@ -39,7 +39,6 @@
     findingCount: number;
     onReset: () => void;
     onToggleExpandAll?: () => void;
-    onToggleSeverity?: (level: SecuritySeverity) => void;
     onSelectAllVisible?: () => void;
     onClearSelection?: () => void;
     onBulkSuppress?: () => void;
@@ -70,20 +69,10 @@
     findingCount,
     onReset,
     onToggleExpandAll,
-    onToggleSeverity,
     onSelectAllVisible,
     onClearSelection,
     onBulkSuppress,
   }: Props = $props();
-
-  const severitySegments = $derived.by(() => {
-    const total = summary.total;
-    if (total <= 0) return [] as Array<{ level: SecuritySeverity; count: number; pct: number }>;
-    return SEVERITY_ORDER
-      .map((level) => ({ level, count: summary.bySeverity[level] ?? 0 }))
-      .filter((item) => item.count > 0)
-      .map((item) => ({ ...item, pct: (item.count / total) * 100 }));
-  });
 
   interface ActiveChip {
     id: string;
@@ -157,28 +146,11 @@
   ];
 </script>
 
-{#if severitySegments.length > 0 && onToggleSeverity}
-  <div class="sec-sev-dist" aria-label="Severity distribution">
-    {#each severitySegments as seg (seg.level)}
-      <button
-        type="button"
-        class="sec-sev-seg sec-sev-{seg.level}"
-        class:is-active={severity === seg.level}
-        style:flex-grow={seg.count}
-        aria-pressed={severity === seg.level}
-        aria-label={`Filter by ${severityLabel(seg.level)}: ${seg.count} (${Math.round(seg.pct)}%)`}
-        title={`${severityLabel(seg.level)}: ${seg.count} (${Math.round(seg.pct)}%)`}
-        onclick={() => onToggleSeverity(seg.level)}
-      ></button>
-    {/each}
-  </div>
-{/if}
-
 {#if summary.byCheck.length > 0}
   <div class="sec-category-pills" role="group" aria-label="Filter by check category" data-testid="security-category-pills">
     <button
       type="button"
-      class="chip"
+      class="category-tab"
       aria-pressed={checkFilter === 'all'}
       onclick={() => { checkFilter = 'all'; }}
     >
@@ -187,17 +159,17 @@
     {#each summary.byCheck as item (item.check)}
       <button
         type="button"
-        class="chip"
+        class="category-tab"
         aria-pressed={checkFilter === item.check}
         onclick={() => { checkFilter = checkFilter === item.check ? 'all' : item.check; }}
       >
-        {item.label} ({item.count})
+        {#if item.check === 'sast'}Source<span class="full-label">{' analysis'}</span>{:else}{item.label}{/if} ({item.count})
       </button>
     {/each}
   </div>
 {/if}
 
-<div class="sec-toolbar" data-testid="security-filter-bar">
+<div class="sec-toolbar" class:open={showFilters} data-testid="security-filter-bar">
   <div class="sec-search-wrap">
     <Icon name="search" size={13} />
     <input
@@ -205,7 +177,7 @@
       dir="auto"
       class="sec-search-input"
       aria-label="Search findings"
-      placeholder="Search CVE, CWE, package, repo, file…"
+      placeholder="Search findings" title="Search CVE, CWE, package, repository, file or symbol"
       bind:value={search}
     />
     {#if search}
@@ -236,53 +208,6 @@
   {/if}
 </div>
 
-<div class="sec-quick-pills" role="group" aria-label="Quick filters">
-  <button
-    type="button"
-    class="chip"
-    aria-pressed={fixAvailableOnly}
-    onclick={() => { fixAvailableOnly = !fixAvailableOnly; }}
-  >
-    Fix available
-  </button>
-  <button
-    type="button"
-    class="chip"
-    aria-pressed={hasCveOnly}
-    onclick={() => { hasCveOnly = !hasCveOnly; }}
-  >
-    Has CVE
-  </button>
-  {#if hasExistingHistory}
-    <button
-      type="button"
-      class="chip"
-      aria-pressed={comparisonFilter === 'new'}
-      onclick={() => { comparisonFilter = comparisonFilter === 'new' ? 'all' : 'new'; }}
-    >
-      New
-    </button>
-    <button
-      type="button"
-      class="chip"
-      aria-pressed={comparisonFilter === 'persisted'}
-      onclick={() => { comparisonFilter = comparisonFilter === 'persisted' ? 'all' : 'persisted'; }}
-    >
-      Persisted
-    </button>
-  {/if}
-  {#if hasMultiGroups && onToggleExpandAll}
-    <button
-      type="button"
-      class="btn small ghost sec-expand-all"
-      onclick={onToggleExpandAll}
-    >
-      <Icon name={allExpanded ? 'chevronUp' : 'chevronDown'} size={12} />
-      {allExpanded ? 'Collapse all' : 'Expand all'}
-    </button>
-  {/if}
-</div>
-
 {#if !showFilters && activeFilterChips.length > 0}
   <div class="sec-active-chips" role="list" aria-label="Active filters">
     {#each activeFilterChips as chip (chip.id)}
@@ -301,6 +226,53 @@
 {/if}
 
 {#if showFilters}
+  <div class="sec-quick-pills" role="group" aria-label="Quick filters">
+    <button
+      type="button"
+      class="chip"
+      aria-pressed={fixAvailableOnly}
+      onclick={() => { fixAvailableOnly = !fixAvailableOnly; }}
+    >
+      Fix available
+    </button>
+    <button
+      type="button"
+      class="chip"
+      aria-pressed={hasCveOnly}
+      onclick={() => { hasCveOnly = !hasCveOnly; }}
+    >
+      Has CVE
+    </button>
+    {#if hasExistingHistory}
+      <button
+        type="button"
+        class="chip"
+        aria-pressed={comparisonFilter === 'new'}
+        onclick={() => { comparisonFilter = comparisonFilter === 'new' ? 'all' : 'new'; }}
+      >
+        New
+      </button>
+      <button
+        type="button"
+        class="chip"
+        aria-pressed={comparisonFilter === 'persisted'}
+        onclick={() => { comparisonFilter = comparisonFilter === 'persisted' ? 'all' : 'persisted'; }}
+      >
+        Persisted
+      </button>
+    {/if}
+    {#if hasMultiGroups && onToggleExpandAll}
+      <button
+        type="button"
+        class="btn small ghost sec-expand-all"
+        onclick={onToggleExpandAll}
+      >
+        <Icon name={allExpanded ? 'chevronUp' : 'chevronDown'} size={12} />
+        {allExpanded ? 'Collapse all' : 'Expand all'}
+      </button>
+    {/if}
+  </div>
+
   <div class="sec-filter-drawer" data-testid="security-filter-drawer">
     <label class="sec-field">
       <span>Severity</span>
@@ -374,7 +346,7 @@
   {#if summary.hiddenByRelevanceCount > 0}
     <span class="sec-relevance-hint">
       <span class="sec-muted">
-        Showing {summary.actionableCount} actionable ({summary.hiddenByRelevanceCount} mitigated / low-confidence hidden)
+        {summary.actionableCount} actionable · {summary.hiddenByRelevanceCount} hidden
       </span>
       <button type="button" class="chip info" onclick={() => { relevanceFilter = 'all'; }}>
         Show all
@@ -382,7 +354,7 @@
     </span>
   {:else if relevanceFilter !== 'actionable' && (summary.mitigatedCount + summary.lowConfidenceCount + summary.unreachableCount) > 0}
     <button type="button" class="chip" onclick={() => { relevanceFilter = 'actionable'; }}>
-      Hide {summary.mitigatedCount + summary.lowConfidenceCount + summary.unreachableCount} mitigated / low-confidence
+      Hide {summary.mitigatedCount + summary.lowConfidenceCount + summary.unreachableCount} non-actionable
     </button>
   {/if}
 </div>
@@ -399,7 +371,7 @@
       {#if onClearSelection}
         <button type="button" class="btn small ghost" onclick={onClearSelection} disabled={acting}>Clear selection</button>
       {/if}
-      <button type="button" class="btn small primary" onclick={onBulkSuppress} disabled={acting}>
+      <button type="button" class="btn small" onclick={onBulkSuppress} disabled={acting}>
         Suppress selected ({selectedCount})
       </button>
     </div>
@@ -447,6 +419,7 @@
   .sec-search-wrap:focus-within {
     border-color: var(--accent-line-strong);
   }
+  .sec-search-input::placeholder { color: var(--text-dim); opacity: 1; }
   .sec-search-input {
     flex: 1;
     min-inline-size: 0;
@@ -507,31 +480,33 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
-  .sec-sev-dist {
-    display: flex;
-    gap: 2px;
-    block-size: 8px;
-    border-radius: 999px;
-    overflow: hidden;
-    background: var(--surface-2);
-  }
-  .sec-sev-seg {
+  .sec-category-pills { gap: var(--sp-5); border-block-end: 1px solid var(--border); }
+  .sec-category-pills button {
+    padding: var(--sp-4) var(--sp-2);
+    background: transparent;
     border: 0;
-    padding: 0;
-    min-inline-size: 6px;
+    border-block-end: 2px solid transparent;
+    font: inherit;
+    font-size: var(--fs-m);
     cursor: pointer;
-    opacity: 0.85;
-    transition: opacity var(--dur-fast) ease-out;
+    color: var(--text-dim);
   }
-  .sec-sev-seg:hover,
-  .sec-sev-seg.is-active {
-    opacity: 1;
+  .sec-category-pills button:hover { color: var(--text); }
+  .sec-category-pills button[aria-pressed=true] { color: var(--accent-text); border-color: var(--accent-solid); font-weight: 600; }
+  .sec-inline-select { max-inline-size: 100%; min-inline-size: 0; }
+  .sec-relevance-hint { min-inline-size: 0; }
+  @container security (max-width: 560px) {
+    .sec-search-wrap { flex-basis: 150px; }
+    .sec-search-input { font-size: max(1rem, var(--fs-m)); min-block-size: 38px; }
+    .sec-toolbar .sec-inline-select { order: 2; }
+    .sec-toolbar:not(.open) .sec-inline-select { display: none; }
+    .full-label { display: none; }
+    .sec-category-pills { gap: var(--sp-1) var(--sp-3); }
+    .sec-category-pills button { font-size: var(--fs-s); min-block-size: 40px; }
+    .sec-count-row { gap: var(--sp-2); }
+    .sec-relevance-hint { justify-content: space-between; flex: auto; }
+    .sec-toolbar button, .sec-filter-drawer select { min-block-size: 38px; }
   }
-  .sec-sev-critical { background: var(--danger); }
-  .sec-sev-high { background: var(--warning); }
-  .sec-sev-medium { background: var(--info); }
-  .sec-sev-low { background: var(--accent-solid); }
-  .sec-sev-unknown { background: var(--text-dim); }
   .sec-bulk-bar {
     display: flex;
     flex-wrap: wrap;

@@ -59,7 +59,19 @@ pub fn export(scan: &ScanDetail, roots: &[PathBuf]) -> Value {
         if let Some(original) = finding.original_severity {
             props["original_severity"] = json!(original);
         }
-        if let Some(reach) = &finding.reachability {
+        // The project may have reordered or removed a root since import.
+        // Never silently reassign a step to a different directory.
+        let exported = finding.reachability.as_ref().and_then(|reach| {
+            let mut mapped = reach.clone();
+            for step in &mut mapped.steps {
+                if let Some(index) = step.root_index {
+                    let path = scan.scan.scanned_roots.get(index)?;
+                    step.root_index = Some(*root_index.get(Path::new(path))?);
+                }
+            }
+            Some(mapped)
+        });
+        if let Some(reach) = &exported {
             props["reachability"] = json!(reach);
         }
         if !finding.cve_ids.is_empty() {
@@ -76,13 +88,13 @@ pub fn export(scan: &ScanDetail, roots: &[PathBuf]) -> Value {
             "properties": props,
         });
         // Never present a clipped trace as a complete SARIF path.
-        if let Some(reach) = finding
-            .reachability
+        if let Some(reach) = exported
             .as_ref()
             .filter(|r| r.state == crate::ReachState::FlowReported && !r.truncated)
         {
             let locations = reach.steps.iter().map(|step| {
-                let artifact = artifact_location(step.path.as_deref()?, &uri_base_ids[root]);
+                let target = step.root_index.unwrap_or(root);
+                let artifact = artifact_location(step.path.as_deref()?, &uri_base_ids[target]);
                 let line = step.line?;
                 Some(json!({"location":{"physicalLocation":{"artifactLocation":artifact,"region":{"startLine":line}}}}))
             }).collect::<Option<Vec<_>>>();
@@ -289,7 +301,10 @@ fn import_finding(item: &Value, roots: &[PathBuf]) -> Option<Finding> {
         sanitize_references(raw_refs, MAX_REFERENCES)
     };
     let reachability = if matches!(check, Check::Sast | Check::Vulnerability) {
-        crate::reachability::sarif(item, Path::new(&root), base)
+        crate::reachability::sarif(item, roots, base).filter(|trace| {
+            !trace.steps.iter().any(|step| step.root_index.is_some())
+                || artifact["uriBaseId"] == format!("ROOT_{base}")
+        })
     } else {
         None
     };
@@ -322,6 +337,81 @@ fn import_finding(item: &Value, roots: &[PathBuf]) -> Option<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_resolves_explicit_project_roots_without_guesses_or_priority_changes() {
+        let roots = [PathBuf::from("/app"), PathBuf::from("/shared")];
+        let site = |base: &str| json!({"physicalLocation":{"artifactLocation":{"uri":"src/paint.rs","uriBaseId":base},"region":{"startLine":4}}});
+        let result = |base: &str| {
+            json!({
+                "ruleId":"palette", "level":"error","locations":[site("ROOT_0")],
+                "properties":{"reachability":{"state":"no_call_found"}},
+                "codeFlows":[{"threadFlows":[{"locations":[{"location":site("ROOT_0")},{"location":site(base)}]}]}]
+            })
+        };
+        let f = import_finding(&result("ROOT_1"), &roots).unwrap();
+        assert_eq!(f.severity, Severity::High);
+        assert_eq!(f.root, "/app");
+        let r = f.reachability.unwrap();
+        assert_eq!(r.state, crate::ReachState::FlowReported);
+        assert_eq!(r.steps[0].root_index, None);
+        assert_eq!(r.steps[1].root_index, Some(1));
+        for invalid in ["ROOT_2", "ROOT_x", "../shared", ""] {
+            assert!(import_finding(&result(invalid), &roots)
+                .unwrap()
+                .reachability
+                .is_none());
+        }
+        let mut missing_base = result("ROOT_1");
+        missing_base["locations"][0]["physicalLocation"]["artifactLocation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("uriBaseId");
+        assert!(import_finding(&missing_base, &roots)
+            .unwrap()
+            .reachability
+            .is_none());
+        let mut ambiguous = result("ROOT_1");
+        ambiguous["codeFlows"][0]["threadFlows"][0]["locations"][0]["location"]["physicalLocation"]
+            ["artifactLocation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("uriBaseId");
+        assert!(import_finding(&ambiguous, &roots)
+            .unwrap()
+            .reachability
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn stored_trace_survives_reordering_and_reimport_with_identical_paths() {
+        let pool = otto_state::db::test_pool().await;
+        sqlx::query("INSERT INTO ide_named_projects (id) VALUES ('project')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut roots = [PathBuf::from("/app"), PathBuf::from("/shared")];
+        let site = |base: &str| json!({"physicalLocation":{"artifactLocation":{"uri":"paint.rs","uriBaseId":base},"region":{"startLine":4}}});
+        let payload = json!({"version":"2.1.0","runs":[{"results":[{
+            "ruleId":"palette", "locations":[site("ROOT_1")],
+            "codeFlows":[{"threadFlows":[{"locations":[{"location":site("ROOT_0")},{"location":site("ROOT_1")}]}]}]
+        }]}]});
+        let id = import(&pool, "project", &roots, payload).await.unwrap();
+        roots.swap(0, 1);
+        let saved = crate::store::detail(&pool, "project", &id).await.unwrap();
+        assert_eq!(saved.scan.scanned_roots, ["/app", "/shared"]);
+        let trace = saved.findings[0].reachability.as_ref().unwrap();
+        assert_eq!(trace.steps[0].root_index, Some(0));
+        let id = import(&pool, "project", &roots, export(&saved, &roots))
+            .await
+            .unwrap();
+        let restored = crate::store::detail(&pool, "project", &id).await.unwrap();
+        assert_eq!(restored.scan.scanned_roots, ["/shared", "/app"]);
+        assert_eq!(restored.findings[0].root, "/shared");
+        let trace = restored.findings[0].reachability.as_ref().unwrap();
+        assert_eq!(trace.steps[0].root_index, Some(1));
+        assert_eq!(trace.steps[1].root_index, None);
+    }
 
     #[test]
     fn import_filters_outside_locations_and_discards_secret_text() {

@@ -44,6 +44,7 @@ fn frame(frame: &Value) -> Option<ReachStep> {
     // Go positions can be absolute, cache-relative, or relative to a different
     // module. Don't turn them into unsafe or misleading workspace links.
     Some(ReachStep {
+        root_index: None,
         symbol: Some(symbol),
         path: None,
         line: None,
@@ -60,6 +61,11 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
         let Ok(v) = item else {
             return GovulncheckReport::default();
         };
+        // Each JSON object is one event. A second field could hide an error
+        // or a call and invalidate negative evidence for the entire build.
+        if !v.as_object().is_some_and(|object| object.len() == 1) {
+            return GovulncheckReport::default();
+        }
         if let Some(config) = v.get("config") {
             valid &=
                 !configured && config["scan_level"] == "symbol" && config["scan_mode"] == "source";
@@ -72,6 +78,14 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
                 valid = false;
                 continue;
             };
+            if osv.get("aliases").is_some_and(|a| {
+                !a.as_array().is_some_and(|ids| {
+                    ids.iter()
+                        .all(|id| id.as_str().is_some_and(|id| !id.trim().is_empty()))
+                })
+            }) {
+                return GovulncheckReport::default();
+            }
             let ids: Vec<_> = osv["aliases"]
                 .as_array()
                 .into_iter()
@@ -89,6 +103,11 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
                 valid = false;
                 continue;
             };
+            if trace.iter().any(|frame| {
+                !frame.is_object() || frame.get("version").is_some_and(|v| !v.is_string())
+            }) {
+                return GovulncheckReport::default();
+            }
             let Some(first) = trace.first() else {
                 valid = false;
                 continue;
@@ -176,6 +195,9 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
     report
 }
 
+const NO_CALL_REASON: &str =
+    "govulncheck found no call in this build. Other build tags or dynamic dispatch may differ.";
+
 pub(crate) fn apply_govulncheck_reachability(
     findings: &mut [Finding],
     root: &Path,
@@ -220,6 +242,17 @@ pub(crate) fn apply_govulncheck_reachability(
             }
         }
         if let Some(reach) = called {
+            // Reprocessing a saved row must undo only our own prior reduction.
+            if f.reachability
+                .as_ref()
+                .is_some_and(|r| r.state == ReachState::NoCallFound)
+                && f.mitigation_reason.as_deref() == Some(NO_CALL_REASON)
+            {
+                if let Some(original) = f.original_severity.take() {
+                    f.severity = original;
+                    f.mitigation_reason = None;
+                }
+            }
             f.reachability = Some(reach.clone());
         } else if let Some(reach) = no_call {
             f.reachability = Some(reach.clone());
@@ -234,9 +267,7 @@ pub(crate) fn apply_govulncheck_reachability(
             };
             f.original_severity = Some(f.severity);
             f.severity = priority;
-            f.mitigation_reason = Some(
-                "govulncheck found no call in this build. Other build tags or dynamic dispatch may differ.".into(),
-            );
+            f.mitigation_reason = Some(NO_CALL_REASON.into());
             lowered += 1;
         }
     }

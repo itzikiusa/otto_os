@@ -114,7 +114,8 @@ fn wrapper_steps_stay_ordered_and_do_not_store_content() {
 fn bounded_paths_and_separate_sarif_threads() {
     let loc = |uri: &str| json!({"location":{"physicalLocation":{"artifactLocation":{"uri":uri,"uriBaseId":"ROOT_1"},"region":{"startLine":7}}}});
     let flow = |locations: Vec<Value>| json!({"codeFlows":[{"threadFlows":[{"locations":[loc("other")]},{"locations":locations}]}]});
-    let read = |v: &Value| sarif(v, Path::new(ROOT), 1);
+    let roots = [PathBuf::from("/other"), PathBuf::from(ROOT)];
+    let read = |v: &Value| sarif(v, &roots, 1);
     assert!(read(&flow(vec![loc("one")])).is_none());
     for path in [
         "../file",
@@ -135,7 +136,7 @@ fn bounded_paths_and_separate_sarif_threads() {
     assert!(r.truncated);
     assert_eq!(r.steps.len(), MAX_STEPS);
     assert_eq!(r.steps[0].path.as_deref(), Some("a b"));
-    assert!(sarif(&long, Path::new(ROOT), 0).is_none());
+    assert!(sarif(&long, &roots[..1], 0).is_none());
 }
 
 #[test]
@@ -146,4 +147,76 @@ fn repeated_advisory_at_report_limit() {
     let report = parse(stream.as_bytes());
     assert_eq!(apply(&mut rows, Path::new(ROOT), &report), rows.len());
     eprintln!("10k diagnostics + 10k dependencies: {:?}", start.elapsed());
+}
+
+#[test]
+fn ambiguous_messages_never_lower_priority() {
+    for invalid in [
+        // A message can contain only one event. In particular, a progress
+        // field cannot hide a second event or an error.
+        r#"{"progress":{},"error":"incomplete"}"#,
+        r#"{"progress":{},"finding":{}}"#,
+        r#"{"osv":{"id":"GO-2","aliases":[3]}}"#,
+        r#"{"osv":{"id":"GO-2","aliases":"invalid"}}"#,
+        r#"{"finding":{"osv":"GO-2","trace":[{"module":"demo","version":4}]}}"#,
+        r#"{"finding":{"osv":"GO-2","trace":[{"module":"demo","function":"Paint"},null]}}"#,
+    ] {
+        let mut rows = [dependency()];
+        let report = parse(format!("{CFG}{OSV}{MODULE}{invalid}").as_bytes());
+        assert_eq!(apply(&mut rows, Path::new(ROOT), &report), 0, "{invalid}");
+        assert_eq!(rows[0].severity, Severity::Critical);
+    }
+}
+
+#[test]
+fn a_later_call_replaces_the_build_specific_reduction() {
+    let mut rows = [dependency()];
+    let first = parse(format!("{CFG}{OSV}{MODULE}").as_bytes());
+    let second = parse(format!("{CFG}{OSV}{CALLED}").as_bytes());
+    assert_eq!(apply(&mut rows, Path::new(ROOT), &first), 1);
+    assert_eq!(apply(&mut rows, Path::new(ROOT), &second), 0);
+    assert_eq!(rows[0].severity, Severity::Critical);
+    assert!(rows[0].original_severity.is_none());
+    assert!(rows[0].mitigation_reason.is_none());
+    assert_eq!(
+        rows[0].reachability.as_ref().unwrap().state,
+        ReachState::Called
+    );
+}
+
+#[test]
+fn every_truncated_record_and_every_wrong_version_preserves_severity() {
+    let input = format!("{CFG}{OSV}{MODULE}");
+    for len in 0..input.len() {
+        let mut rows = [dependency()];
+        assert_eq!(
+            apply(&mut rows, Path::new(ROOT), &parse(&input.as_bytes()[..len])),
+            0
+        );
+        assert_eq!(rows[0].severity, Severity::Critical);
+    }
+    let report = parse(input.as_bytes());
+    let mut rows = vec![dependency(); 100];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.installed_version = Some(format!("1.0.{}", i + 1));
+    }
+    assert_eq!(apply(&mut rows, Path::new(ROOT), &report), 0);
+    assert!(rows.iter().all(|f| f.severity == Severity::Critical));
+}
+
+#[test]
+fn no_cross_root_trace_with_invented_root_ids_or_invalid_lines() {
+    let roots = [PathBuf::from("/left"), PathBuf::from("/right")];
+    let site = |root: &str, line: Value| json!({"location":{"physicalLocation":{"artifactLocation":{"uri":"paint.rs","uriBaseId":root},"region":{"startLine":line}}}});
+    for invalid in [
+        site("ROOT_+1", json!(1)),
+        site("ROOT_01", json!(1)),
+        site("ROOT_1", json!(0)),
+        site("ROOT_1", json!(-1)),
+        site("ROOT_1", json!(4294967296_u64)),
+        site("ROOT_1", json!("3")),
+    ] {
+        let item = json!({"codeFlows":[{"threadFlows":[{"locations":[site("ROOT_0",json!(1)),invalid,site("ROOT_0",json!(2))]}]}]});
+        assert!(sarif(&item, &roots, 0).is_none());
+    }
 }

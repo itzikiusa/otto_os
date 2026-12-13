@@ -698,6 +698,7 @@ mod tests {
                 truncated: false,
                 steps: [helper, "same.go"]
                     .map(|p| crate::ReachStep {
+                        root_index: None,
                         path: Some(p.into()),
                         line: Some(1),
                         symbol: None,

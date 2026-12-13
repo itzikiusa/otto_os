@@ -10,7 +10,7 @@
   import {
     checkLabel,
     engineLabel,
-    findingRelevance, reachLabels, reachState,
+    findingHasFix, findingRelevance, reachLabels, reachState, traceLocation,
     formatPackageLabel,
     repoDisplayName,
     severityLabel,
@@ -21,6 +21,8 @@
 
   interface Props {
     group: SecurityFindingGroupModel;
+    onlyGroup: boolean;
+    traceRoots: readonly (string | null)[];
     suppressions: Record<string, string>;
     existing: ReadonlySet<string>;
     baseline: ReadonlySet<string>;
@@ -36,6 +38,8 @@
 
   let {
     group,
+    onlyGroup,
+    traceRoots,
     suppressions,
     existing,
     baseline,
@@ -49,8 +53,19 @@
     onSuppress,
   }: Props = $props();
 
+  const rowId = $props.id();
   const OCC_PAGE_SIZE = 50;
-  let expanded = $state(false);
+  let opened = $state<boolean | null>(null);
+  const expanded = $derived(opened ?? (onlyGroup && group.findings.length === 1));
+  const labelled = $derived(['issue', 'cve', 'flat'].includes(group.groupBy) && group.subtitle);
+  const headline = $derived(labelled || group.title);
+  const states = $derived(new Set(group.findings.map(reachState)));
+  const evidence = $derived(states.size > 1 ? 'Mixed evidence' : reachLabels[reachState(group.findings[0])]);
+  const fixCount = $derived(group.findings.filter(findingHasFix).length);
+  const commonFix = $derived(group.findings.every(f => f.fix === group.fix) ? group.fix : '');
+  const commonDescription = $derived(group.findings.every(f => f.description === group.description) ? group.description : '');
+  const samePackage = $derived(group.findings.every(f => f.package_name === group.packageName
+    && (f.installed_version ?? null) === group.installedVersion && (f.fixed_version ?? null) === group.fixedVersion));
   let occLimit = $state(OCC_PAGE_SIZE);
   let showAllRefs = $state(false);
   let snippetOpen = new SvelteSet<string>();
@@ -61,8 +76,8 @@
 
   $effect(() => {
     void forceExpandedSeq;
-    if (forceExpanded !== null) {
-      expanded = forceExpanded;
+    if (forceExpanded != null) {
+      opened = forceExpanded;
       if (!forceExpanded) occLimit = OCC_PAGE_SIZE;
     }
   });
@@ -85,7 +100,6 @@
   const someSelected = $derived(
     Boolean(selectedSet) && !allSelected && groupFingerprints.some((fp) => selectedSet!.has(fp)),
   );
-  const states = $derived(new Set(group.findings.map(reachState)));
   const scannerSummary = $derived([
     group.engines.map(engineLabel).join(', '),
     group.checks.map(checkLabel).join(', '),
@@ -103,7 +117,7 @@
     if (finding.reachability) {
       lines.push(`Reachability: ${reachLabels[reachState(finding)]}`);
       if (finding.original_severity) lines.push(`Original severity: ${severityLabel(finding.original_severity)}`);
-      for (const step of finding.reachability.steps) lines.push(step.symbol ?? `${step.path}:${step.line}`);
+      for (const step of finding.reachability.steps) lines.push(traceLocation(finding, step, traceRoots).label);
       if (finding.reachability.truncated) lines.push('Partial trace');
     }
     if (finding.package_name) {
@@ -220,7 +234,7 @@
   {@const reason = suppressions[finding.fingerprint]}
   {@const rel = findingRelevance(finding)}
   {@const fp = finding.fingerprint}
-  {@const pkgDiff = finding.package_name && finding.package_name !== group.packageName
+  {@const pkgDiff = finding.package_name && !samePackage
     ? formatPackageLabel(finding.package_name, finding.installed_version, finding.fixed_version)
     : ''}
   {@const curlTarget = dastCurlUrl(finding)}
@@ -268,8 +282,10 @@
         </span>
       </div>
     </div>
+    {#if compact && !commonDescription && finding.description}<p class="sec-desc">{finding.description}</p>{/if}
+    {#if compact && !commonFix && finding.fix}<p class="sec-fix"><strong>Fix</strong> {finding.fix}</p>{/if}
     {#if finding.check === 'vulnerability' || finding.check === 'sast'}
-      <Reachability {finding} {onOpen} />
+      <Reachability {finding} {onOpen} {traceRoots} />
     {/if}
     {#if compact && finding.mitigation_reason && finding.mitigation_reason !== group.mitigationReason}
       <p class="sec-mitigation-note">{finding.mitigation_reason}</p>
@@ -313,167 +329,158 @@
   </div>
 {/snippet}
 
-<li class="sec-group" class:sec-group-mitigated={group.relevance === 'runtime_mitigated'} data-testid="security-finding-group">
-  <div class="sec-group-head">
-    <div class="sec-group-badges">
-      {#if onToggleSelect && selectedSet}
-        <input
-          type="checkbox"
-          class="sec-select-box"
-          aria-label={`Select ${group.title}`}
-          checked={allSelected}
-          indeterminate={someSelected}
-          onchange={(e) => onToggleSelect(groupFingerprints, e.currentTarget.checked)}
-        />
-      {/if}
-      <Badge tone={severityTone(group.severity)} label={severityLabel(group.severity)} />
-      {#if group.relevance === 'runtime_mitigated'}
-        <Badge tone="info" label="Mitigated" />
-        {#if group.originalSeverity && group.originalSeverity !== group.severity}
-          <span class="sec-sev-shift" title="Downgraded from {severityLabel(group.originalSeverity)} to {severityLabel(group.severity)}">
-            <s>{severityLabel(group.originalSeverity)}</s> → {severityLabel(group.severity)}
-          </span>
-        {/if}
-      {:else if group.relevance === 'low_confidence'}
-        <Badge tone="neutral" label="Low confidence" />
-      {:else if group.relevance === 'unreachable'}
-        <Badge tone="neutral" label="Unreachable" />
-      {/if}
-      {#if !single && (group.checks.includes('vulnerability') || group.checks.includes('sast'))}
-        <Badge tone="neutral" variant="outline" label={states.size > 1 ? 'Mixed evidence' : reachLabels[reachState(group.findings[0])]} />
-      {/if}
-      <span class="sec-group-title" dir="ltr">{group.title}</span>
-      {#each extraCves.slice(0, 3) as cve (cve)}
-        <Badge tone="neutral" variant="outline" label={cve} />
-      {/each}
-      {#each group.cweIds.slice(0, 3) as cwe (cwe)}
-        <Badge tone="neutral" variant="outline" label={cwe} />
-      {/each}
-      {#if pkgLabel}
-        <Badge tone="accent" variant="outline" label={pkgLabel} title={pkgLabel} />
-      {/if}
-    </div>
-    <span class="sec-muted sec-scanner-meta">{scannerSummary}</span>
-  </div>
-
-  {#if group.subtitle}
-    <p class="sec-subtitle">{group.subtitle}</p>
-  {/if}
-
-  {#if group.relevance === 'runtime_mitigated' && group.mitigationReason}
-    <p class="sec-mitigation-note">
-      <Icon name="info" size={12} />
-      <span>{group.mitigationReason}</span>
-    </p>
-  {/if}
-
-  {#if group.description}
-    <p class="sec-desc">{group.description}</p>
-  {/if}
-
-  {#if group.fix}
-    <p class="sec-fix"><strong>Fix:</strong> {group.fix}</p>
-  {/if}
-
-  {#if visibleRefs.length}
-    <div class="sec-refs">
-      {#each visibleRefs as href (href)}
-        <a class="sec-ref-link" {href} target="_blank" rel="noopener noreferrer" dir="ltr">
-          <Icon name="external" size={12} />
-          <span>{shortUrlLabel(href)}</span>
-        </a>
-      {/each}
-      {#if group.references.length > 3}
-        <button type="button" class="btn small ghost" onclick={() => { showAllRefs = !showAllRefs; }}>
-          {showAllRefs ? 'Fewer links' : `+${group.references.length - 3} more`}
-        </button>
-      {/if}
-    </div>
-  {/if}
-
-  {#if single}
-    {@render occurrenceRow(single, false)}
-  {:else}
-    <div class="sec-multi-bar">
-      <span class="sec-multi-summary">{group.repoSummary}</span>
-      <button
-        type="button"
-        class="btn small ghost"
-        aria-expanded={expanded}
-        onclick={() => {
-          expanded = !expanded;
-          if (!expanded) occLimit = OCC_PAGE_SIZE;
-        }}
-      >
-        <Icon name={expanded ? 'chevronUp' : 'chevronDown'} size={12} />
-        {expanded ? 'Hide locations' : 'Expand locations'}
-      </button>
-    </div>
-    {#if expanded}
-      <div class="sec-occ-list">
-        {#each visibleOccurrences as finding (finding.fingerprint)}
-          {@render occurrenceRow(finding, true)}
-        {/each}
-        {#if remainingOccurrences > 0}
-          <div class="sec-occ-more">
-            <button
-              type="button"
-              class="btn small ghost"
-              onclick={() => { occLimit += OCC_PAGE_SIZE; }}
-            >
-              Show {Math.min(OCC_PAGE_SIZE, remainingOccurrences)} more ({remainingOccurrences} remaining)
-            </button>
-          </div>
-        {/if}
-      </div>
+<li class="sec-group" class:expanded data-testid="security-finding-group">
+  <div class="sec-row">
+    {#if onToggleSelect && selectedSet}
+      <input type="checkbox" class="sec-select-box" aria-label={`Select ${group.title}`}
+        checked={allSelected} indeterminate={someSelected}
+        onchange={(e) => onToggleSelect(groupFingerprints, e.currentTarget.checked)} />
     {/if}
+    <button type="button" class="sec-row-toggle" aria-expanded={expanded} aria-describedby={rowId}
+      aria-label={single ? `${expanded ? 'Hide' : 'Show'} details for ${headline}` : expanded ? 'Hide locations' : 'Expand locations'}
+      onclick={() => { opened = !expanded; if (!opened) occLimit = OCC_PAGE_SIZE; }}>
+      <span class="priority {group.severity}">
+        {severityLabel(group.severity)}
+        {#if single?.original_severity && single.original_severity !== single.severity}
+          <small>from {severityLabel(single.original_severity)}</small>
+        {/if}
+      </span>
+      <span class="subject" id={rowId}>
+        <strong dir="auto">{headline}</strong>
+        <span class="byline" dir="auto">
+          {#if labelled}<bdi>{group.title}</bdi>{' · '}{/if}{group.repoSummary}
+        </span>
+      </span>
+      <span class="assessment">
+        {#if group.relevance === 'runtime_mitigated'}Mitigated
+        {:else if group.relevance === 'low_confidence'}Low confidence
+        {:else if group.relevance === 'unreachable'}Unreachable
+        {:else if group.checks.includes('vulnerability') || group.checks.includes('sast')}<span>{evidence}</span>
+        {:else}{group.checks.map(checkLabel).join(', ')}{/if}
+        {#if group.findings.some(f => f.reachability?.truncated)}<small>Partial trace</small>{/if}
+      </span>
+      <span class="resolution">
+        {#if samePackage && group.fixedVersion && group.fixedVersion !== group.installedVersion}Upgrade to {group.fixedVersion}
+        {:else if fixCount === group.findings.length}Fix available
+        {:else if fixCount}Fix for {fixCount} of {group.findings.length}
+        {:else}No fix listed{/if}
+      </span>
+      <span class="disclosure"><Icon name={expanded ? 'chevronUp' : 'chevronDown'} size={14} /></span>
+    </button>
+  </div>
+  {#if expanded}
+    <div class="sec-detail">
+      <div class="sec-attribution">
+        <span>{scannerSummary}</span>
+        {#if samePackage && pkgLabel}<bdi>{pkgLabel}</bdi>{/if}
+        {#each [...extraCves, ...group.cweIds].slice(0, 6) as id, i (i)}<bdi>{id}</bdi>{/each}
+      </div>
+      {#if group.relevance === 'runtime_mitigated' && group.mitigationReason}
+        <p class="sec-mitigation-note">
+          <Icon name="info" size={12} />
+          <span>{group.mitigationReason}</span>
+        </p>
+      {/if}
+
+      {#if commonDescription && commonDescription !== headline}
+        <p class="sec-desc">{commonDescription}</p>
+      {/if}
+
+      {#if commonFix}
+        <p class="sec-fix"><strong>Fix</strong> {commonFix}</p>
+      {/if}
+
+      {#if visibleRefs.length}
+        <div class="sec-refs">
+          {#each visibleRefs as href (href)}
+            <a class="sec-ref-link" {href} target="_blank" rel="noopener noreferrer" dir="ltr">
+              <Icon name="external" size={12} />
+              <span>{shortUrlLabel(href)}</span>
+            </a>
+          {/each}
+          {#if group.references.length > 3}
+            <button type="button" class="btn small ghost" onclick={() => { showAllRefs = !showAllRefs; }}>
+              {showAllRefs ? 'Fewer links' : `+${group.references.length - 3} more`}
+            </button>
+          {/if}
+        </div>
+      {/if}
+
+      {#if single}
+        {@render occurrenceRow(single, false)}
+      {:else}
+        <div class="sec-occ-list">
+          {#each visibleOccurrences as finding (finding.fingerprint)}
+            {@render occurrenceRow(finding, true)}
+          {/each}
+          {#if remainingOccurrences > 0}
+            <div class="sec-occ-more">
+              <button
+                type="button"
+                class="btn small ghost"
+                onclick={() => { occLimit += OCC_PAGE_SIZE; }}
+              >
+                Show {Math.min(OCC_PAGE_SIZE, remainingOccurrences)} more ({remainingOccurrences} remaining)
+              </button>
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </div>
   {/if}
 </li>
 
 <style>
-  .sec-group {
+  .sec-group { min-inline-size: 0; overflow-wrap: anywhere; border-block-end: 1px solid var(--border); }
+  .sec-row { display: flex; align-items: center; gap: var(--sp-6); padding-inline: var(--sp-4); }
+  .sec-row:hover { background: var(--surface-2); }
+  .expanded > .sec-row { background: var(--accent-soft); }
+  .sec-row-toggle {
     display: grid;
-    gap: var(--sp-4);
-    padding: var(--sp-5);
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
+    grid-template-columns: 90px minmax(0, 1fr) minmax(120px, 15%) minmax(112px, 14%) 18px;
+    gap: var(--sp-5);
+    align-items: center;
+    min-inline-size: 0;
+    flex: 1;
+    background: transparent;
+    color: var(--text);
+    border: 0;
+    padding: var(--sp-5) 0;
+    font: inherit;
+    font-size: var(--fs-s);
+    text-align: start;
+    cursor: pointer;
     overflow-wrap: anywhere;
   }
-  .sec-group-mitigated {
-    background: var(--surface-2);
+  .sec-row-toggle > * { min-inline-size: 0; }
+  .priority { font-weight: 600; }
+  .priority.critical { color: var(--danger); }
+  .priority.high { color: var(--warning); }
+  .subject { display: grid; gap: var(--sp-2); }
+  .subject strong { font-size: var(--fs-m); font-weight: 600; line-height: 1.4; }
+  .byline, .sec-attribution, .resolution, small, .disclosure { color: var(--text-dim); font-size: var(--fs-s); }
+  .byline { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+  .expanded .byline { white-space: normal; }
+  small { display: block; font-weight: 400; }
+  .sec-detail { display: grid; gap: var(--sp-4); padding: var(--sp-6); padding-inline-start: 40px; }
+  .sec-attribution { display: flex; flex-wrap: wrap; gap: var(--sp-3) var(--sp-6); }
+  .sec-attribution bdi { font-family: var(--font-mono); }
+  .sec-detail > p { max-inline-size: 80ch; }
+  @container findings (max-width: 800px) {
+    .sec-row { align-items: start; gap: var(--sp-4); }
+    .sec-row .sec-select-box { margin-block-start: var(--sp-5); }
+    .sec-row-toggle { grid-template-columns: auto minmax(0, 1fr) auto 16px; gap: var(--sp-3) var(--sp-4); }
+    .subject { grid-row: 2; grid-column: 1 / -1; }
+    .disclosure { grid-column: 4; }
+    .sec-detail { padding: var(--sp-5); }
   }
-  .sec-group-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-4);
-  }
-  .sec-group-badges {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--sp-3);
-    min-inline-size: 0;
-  }
-  .sec-group-title {
-    font-size: var(--fs-m);
-    font-weight: 600;
-    color: var(--text);
-  }
-  .sec-sev-shift {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .sec-scanner-meta {
-    flex-shrink: 0;
-  }
-  .sec-subtitle {
-    margin: 0;
-    font-size: var(--fs-s);
-    font-weight: 500;
-    color: var(--text);
+  @container findings (max-width: 460px) {
+    .sec-row-toggle { grid-template-columns: auto minmax(0, 1fr) 16px; }
+    .disclosure { grid-column: 3; }
+    .resolution { grid-row: 3; grid-column: 1 / -1; }
+    .byline { white-space: normal; }
+    .sec-actions :global(button) { min-block-size: 40px; }
+    .sec-row .sec-select-box { inline-size: 20px; block-size: 20px; }
   }
   .sec-desc {
     margin: 0;
@@ -518,19 +525,6 @@
   .sec-ref-link:hover {
     text-decoration: underline;
   }
-  .sec-multi-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-4);
-    padding-block-start: var(--sp-3);
-    border-block-start: 1px solid var(--border);
-  }
-  .sec-multi-summary {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
   .sec-occ-list {
     display: grid;
     gap: var(--sp-4);
@@ -543,8 +537,9 @@
     padding-block-start: var(--sp-2);
   }
   .sec-select-box {
-    inline-size: 14px;
-    block-size: 14px;
+    margin: 0;
+    inline-size: 16px;
+    block-size: 16px;
     accent-color: var(--accent-solid);
     cursor: pointer;
     flex-shrink: 0;
@@ -556,10 +551,7 @@
     border-block-start: 1px solid var(--border);
   }
   .sec-occ-compact {
-    padding: var(--sp-4);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
+    padding-block: var(--sp-4);
   }
   .sec-occ-head {
     display: flex;

@@ -10,6 +10,7 @@ import {
   filterFindings,
   groupFindings,
   summarizeFindings,
+  traceLocation,
   type SecurityFilterState,
 } from '../src/modules/ide/security/securityViewModel.ts';
 
@@ -729,4 +730,37 @@ test('reachability filters individual occurrences and keeps lower-priority findi
   assert.deepEqual(filterFindings(rows, {}, defaultFilters({ search: 'palette' })), [called]);
   assert.deepEqual(filterFindings(rows, {}, defaultFilters({ search: 'paint.go' })), [flow]);
   assert.deepEqual(filterFindings(rows, {}, defaultFilters({ search: 'palette', reachFilter: 'unknown' })), []);
+});
+
+test('review gaps includes missing, dependency-only and partial evidence at every relevance level', () => {
+  const legacy = makeFinding({ relevance: 'low_confidence', check: 'sast' });
+  const dependency = makeFinding({ reachability: { state: 'dependency_only', steps: [], truncated: false } });
+  const partial = makeFinding({ reachability: { state: 'flow_reported', steps: [{ root_index: 0, path: 'a.go', line: 3 }], truncated: true } });
+  const hidden = makeFinding({ fingerprint: 'suppressed' });
+  const findings = [legacy, dependency, partial, hidden, makeFinding({ check: 'secret' }),
+    makeFinding({ reachability: { state: 'no_call_found', steps: [], truncated: false } })];
+  const suppressions = { suppressed: 'reason' };
+  const detail = { findings, annotations: { suppressions }, scan: { engines: [] } } as unknown as SecurityScanDetail;
+  const filters = defaultFilters({ reachFilter: 'needs_review', relevanceFilter: 'all' });
+  assert.deepEqual(filterFindings(findings, suppressions, filters), [legacy, dependency, partial]);
+  const summary = summarizeFindings(detail, false, 'actionable');
+  assert.equal(summary.reachTotal, 4);
+  assert.equal(summary.reachReviewCount, 3);
+  assert.equal(summary.crossRootCount, 1);
+  assert.deepEqual(filterFindings(findings, suppressions, { ...filters, reachFilter: 'cross_repo' }), [partial]);
+  assert.equal(summarizeFindings(detail, true, 'all').reachReviewCount, 4);
+});
+
+test('trace links and copied labels respect the saved root order and never fall back after removal', () => {
+  const finding = makeFinding();
+  const step = { root_index: 0, path: 'same.go', line: 3 };
+  assert.deepEqual(traceLocation(finding, step, ['/work/shared', finding.root]), {
+    root: '/work/shared', label: 'shared/same.go:3',
+  });
+  for (const roots of [[], [null, finding.root]]) {
+    assert.deepEqual(traceLocation(finding, step, roots), {
+      root: null, label: 'Repository unavailable · same.go:3',
+    });
+  }
+  assert.equal(traceLocation(finding, { path: 'same.go', line: 3 }, []).root, finding.root);
 });

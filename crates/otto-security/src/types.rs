@@ -242,6 +242,9 @@ pub enum ReachState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReachStep {
+    /// Index into this scan's immutable scanned_roots for a different repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

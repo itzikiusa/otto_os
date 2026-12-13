@@ -61,10 +61,12 @@ const STAGE_LABELS: Record<SecurityScanStage, string> = {
 
 export type SecurityComparisonFilter = 'all' | 'new' | 'persisted';
 
-export type ReachFilter = 'all' | 'unknown' | SecurityReachState;
+export type ReachFilter = 'all' | 'needs_review' | 'cross_repo' | 'unknown' | SecurityReachState;
 
 export const reachLabels: Record<ReachFilter, string> = {
   all: 'All evidence',
+  needs_review: 'Needs review',
+  cross_repo: 'Cross-repository trace',
   called: 'Symbol called',
   flow_reported: 'Flow reported',
   no_call_found: 'No call in build',
@@ -72,8 +74,33 @@ export const reachLabels: Record<ReachFilter, string> = {
   unknown: 'Not assessed',
 };
 
-export function reachState(f: SecurityFinding): Exclude<ReachFilter, 'all'> {
+export function reachState(f: SecurityFinding): 'unknown' | SecurityReachState {
   return f.reachability?.state ?? 'unknown';
+}
+
+function supportsReachability(f: SecurityFinding): boolean {
+  return f.check === 'sast' || f.check === 'vulnerability';
+}
+
+function hasCrossRepoTrace(f: SecurityFinding): boolean {
+  return f.reachability?.steps.some(step => step.root_index != null) ?? false;
+}
+
+function needsReachReview(f: SecurityFinding): boolean {
+  const evidence = f.reachability;
+  return supportsReachability(f) && (!evidence || evidence.state === 'dependency_only' || evidence.truncated);
+}
+
+// Resolve against the scan's original order. A removed repository must never
+// redirect a click to the same relative path in another checkout.
+export function traceLocation(
+  finding: SecurityFinding,
+  step: NonNullable<SecurityFinding['reachability']>['steps'][number],
+  traceRoots: readonly (string | null)[],
+) {
+  const root = step.root_index == null ? finding.root : traceRoots[step.root_index] ?? null;
+  const prefix = !root ? 'Repository unavailable · ' : hasCrossRepoTrace(finding) || step.root_index != null ? repoDisplayName(root) + '/' : '';
+  return { root, label: step.symbol ?? `${prefix}${step.path}:${step.line}` };
 }
 
 export interface SecurityFilterState {
@@ -123,6 +150,9 @@ export interface FindingsSummary {
   mitigatedCount: number;
   lowConfidenceCount: number;
   unreachableCount: number;
+  reachTotal: number;
+  reachReviewCount: number;
+  crossRootCount: number;
   hiddenByRelevanceCount: number;
   bySeverity: SecuritySeverityCounts;
   byCheck: CheckCount[];
@@ -327,7 +357,11 @@ export function filterFindings(
     const finding = findings[i];
     if (!filters.showSuppressed && suppressions[finding.fingerprint]) continue;
     if (!matchesRelevance(finding, filters.relevanceFilter)) continue;
-    if (filters.reachFilter && filters.reachFilter !== 'all' && reachState(finding) !== filters.reachFilter) continue;
+    if (filters.reachFilter === 'needs_review') {
+      if (!needsReachReview(finding)) continue;
+    } else if (filters.reachFilter === 'cross_repo') {
+      if (!hasCrossRepoTrace(finding)) continue;
+    } else if (filters.reachFilter && filters.reachFilter !== 'all' && reachState(finding) !== filters.reachFilter) continue;
     if (filters.severity !== 'all' && finding.severity !== filters.severity) continue;
     if (filters.checkFilter !== 'all' && finding.check !== filters.checkFilter) continue;
     if (filters.engineFilter !== 'all' && finding.engine !== filters.engineFilter) continue;
@@ -437,6 +471,9 @@ export function summarizeFindings(
   let mitigatedCount = 0;
   let lowConfidenceCount = 0;
   let unreachableCount = 0;
+  let reachTotal = 0;
+  let reachReviewCount = 0;
+  let crossRootCount = 0;
   let total = 0;
 
   if (detail) {
@@ -448,6 +485,11 @@ export function summarizeFindings(
     for (let i = 0; i < detail.findings.length; i += 1) {
       const finding = detail.findings[i];
       if (!showSuppressed && suppressions[finding.fingerprint]) continue;
+      if (supportsReachability(finding)) {
+        reachTotal += 1;
+        if (needsReachReview(finding)) reachReviewCount += 1;
+        if (hasCrossRepoTrace(finding)) crossRootCount += 1;
+      }
       const rel = findingRelevance(finding);
       if (rel === 'runtime_mitigated') mitigatedCount += 1;
       else if (rel === 'low_confidence') lowConfidenceCount += 1;
@@ -495,6 +537,9 @@ export function summarizeFindings(
     mitigatedCount,
     lowConfidenceCount,
     unreachableCount,
+    reachTotal,
+    reachReviewCount,
+    crossRootCount,
     hiddenByRelevanceCount: relevanceFilter === 'actionable' ? mitigatedCount + lowConfidenceCount + unreachableCount : 0,
     bySeverity,
     byCheck,

@@ -157,7 +157,7 @@ function buildMultiRepoFindings(roots: readonly string[]): SecurityFinding[] {
   findings.push({
     fingerprint: 'fp-active-sast-sqli-query-go',
     reachability: { state: 'flow_reported', truncated: false, steps: [
-      { path: 'internal/auth/token.go', line: 3 },
+      { root_index: 1, path: 'internal/auth/token.go', line: 3 },
       { path: 'internal/sql/query.go', line: 7 },
       { path: 'internal/sql/query.go', line: 14 },
     ] },
@@ -235,7 +235,10 @@ function buildMultiRepoFindings(roots: readonly string[]): SecurityFinding[] {
   return findings;
 }
 
-async function installSecurityMocks(page: Page, projectId: string, roots: readonly string[]): Promise<void> {
+async function installSecurityMocks(
+  page: Page, projectId: string, roots: readonly string[],
+  customize?: (overview: ProjectScans, detail: SecurityScanDetail) => void,
+): Promise<void> {
   const findings = buildMultiRepoFindings(roots);
   const now = '2026-12-01T10:00:00Z';
   const trivyVersion = { version: '0.60.0', updated_at: now, checked_at: now };
@@ -296,6 +299,8 @@ async function installSecurityMocks(page: Page, projectId: string, roots: readon
     annotations: { existing: [], baseline: [], suppressions: {} },
     finding_count: findings.length,
   };
+
+  customize?.(overview, scanDetail);
 
   const passive: ProjectPassiveAudit = {
     confirmed: null,
@@ -380,6 +385,9 @@ test.describe('Desktop IDE Security & UX persistence', () => {
       );
     }
 
+    // Deliberately reuse the exact relative path in two different repositories.
+    mkdirSync(join(repoRoots[1], 'internal', 'auth'), { recursive: true });
+    writeFileSync(join(repoRoots[1], 'internal', 'auth', 'token.go'), 'package auth\n\nfunc VerifyTokenInKit() {}\n');
     const utilRoot = repoRoots[0];
     mkdirSync(join(utilRoot, 'internal', 'auth'), { recursive: true });
     mkdirSync(join(utilRoot, 'internal', 'sql'), { recursive: true });
@@ -413,12 +421,119 @@ test.describe('Desktop IDE Security & UX persistence', () => {
   });
 
   test.beforeEach(async ({ page }, info) => {
-    test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+    test.skip(!['desktop-browser', 'desktop-webkit'].includes(info.project.name), 'desktop only');
     await page.addInitScript((pid) => {
       localStorage.setItem('otto_rail_expanded', '0');
       localStorage.setItem('otto.ide.agentOpen', '0');
       localStorage.setItem('otto.ide.activeProjectId.v1', pid as string);
     }, PROJECT_ID);
+  });
+
+  test('a failed switch never pairs an older report with findings from the current scan', async ({ page }) => {
+    await installSecurityMocks(page, PROJECT_ID, repoRoots, overview => {
+      overview.scans.push({ ...overview.scans[0], id: 'missing-report', created_at: '2026-11-01T10:00:00Z', count: 1 });
+    });
+    await page.route('**/security/scans/missing-report', route => route.fulfill({
+      status: 404, json: { message: 'Missing report' },
+    }));
+    await openNamedProjectInIde(page);
+    await page.getByRole('button', { name: 'Security', exact: true }).click();
+    const panel = page.getByTestId('ide-security-page');
+    await expect(panel.getByTestId('security-scan-summary')).toBeVisible();
+    const picker = panel.getByRole('combobox', { name: 'Report', exact: true });
+    await picker.selectOption('missing-report');
+    await expect(panel.getByText('Couldn’t load report')).toBeVisible();
+    await expect(panel.getByTestId('security-finding-group')).toHaveCount(0);
+    await expect(panel.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
+    await picker.selectOption(SCAN_ID);
+    await expect(panel.getByTestId('security-finding-group').first()).toBeVisible();
+  });
+
+  test('different package fixes stay with their own locations and partial coverage stays visible', async ({ page }) => {
+    await installSecurityMocks(page, PROJECT_ID, repoRoots, (_, detail) => {
+      const items = detail.findings.filter(f => f.fingerprint.startsWith('fp-active-multi'));
+      items[0].fixed_version = null;
+      items[0].fix = '';
+      items[0].reachability!.truncated = true;
+      items[1].fixed_version = 'v3.0.0';
+      items[1].fix = 'Use the v3 branch for this service only';
+    });
+    await openNamedProjectInIde(page);
+    await page.getByRole('button', { name: 'Security', exact: true }).click();
+    const panel = page.getByTestId('ide-security-page');
+    const first = panel.getByTestId('security-finding-group').first();
+    await expect(first).toContainText('Fix for 8 of 9');
+    await expect(first).toContainText('Partial trace');
+    await expect(panel.getByRole('button', { name: 'Review gaps (169)' })).toBeVisible();
+    await first.getByRole('button', { name: 'Expand locations' }).press('Enter');
+    await expect(first.locator('.sec-occ-list .sec-occ').filter({ hasText: 'Use the v3 branch' })).toHaveCount(1);
+    await expect(first.locator('.sec-occ-list .sec-occ').filter({ hasText: 'Use the v3 branch' })).toContainText('v3.0.0');
+    await first.getByRole('button', { name: 'Hide locations' }).press('Space');
+    await expect(first.locator('.sec-occ-list')).toHaveCount(0);
+  });
+
+  test('long findings, RTL, custom scope and filters fit narrow screens', async ({ page }) => {
+    await installSecurityMocks(page, PROJECT_ID, repoRoots, (_, detail) => {
+      const item = detail.findings.find(f => f.check === 'sast')!;
+      item.title = 'Long case ' + 'x'.repeat(240);
+      item.path = 'dir/' + 'p'.repeat(220) + '.go';
+      item.reachability!.steps[0].path = item.path;
+    });
+    await openNamedProjectInIde(page);
+    await page.getByRole('button', { name: 'Security', exact: true }).click();
+    const panel = page.getByTestId('ide-security-page');
+    await panel.getByLabel('Search findings').fill('Long case');
+    await expect(panel.getByTestId('security-finding-group')).toHaveCount(1);
+    await panel.locator('summary').filter({ hasText: 'Flow reported' }).press('Enter');
+    await panel.locator('summary').filter({ hasText: 'Scan options' }).click();
+    await panel.getByLabel('Scan scope').selectOption('__custom__');
+    await panel.getByRole('button', { name: /^Filters/ }).click();
+    for (const width of [768, 390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      for (const dir of ['ltr', 'rtl']) {
+        await panel.evaluate((el, direction) => el.setAttribute('dir', direction), dir);
+        await expectNoHorizontalOverflow(page);
+        const overflow = await panel.locator('.sec-row, .sec-detail, .sec-filter-drawer, .sec-custom-scope, .sec-occ, .sec-toolbar, .coverage').evaluateAll(
+          elements => elements.filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className),
+        );
+        expect(overflow, `${width} ${dir}`).toEqual([]);
+      }
+    }
+  });
+
+  test('two failures from the same scanner leave the historical report readable', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await installSecurityMocks(page, PROJECT_ID, repoRoots, (_, detail) => {
+      detail.scan.skipped = ['app', 'shared'].map(name => ({
+        engine: 'govulncheck', reason: `Incomplete analysis for ${name}`, failed: true,
+      }));
+      for (const finding of detail.findings) delete finding.reachability;
+    });
+    await openNamedProjectInIde(page);
+    await page.getByRole('button', { name: 'Security', exact: true }).click();
+    const panel = page.getByTestId('ide-security-page');
+    await expect(panel).toContainText('Incomplete analysis for app');
+    await expect(panel).toContainText('Incomplete analysis for shared');
+    await expect(panel).toContainText('Reachability assessed for 0 of 170');
+    await panel.getByRole('button', { name: 'Review gaps (170)' }).click();
+    await expect(panel.getByTestId('security-finding-group').first()).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+
+  test('a removed root leaves a readable, non-clickable step without a fallback', async ({ page }) => {
+    await installSecurityMocks(page, PROJECT_ID, repoRoots, overview => {
+      overview.roots = repoRoots.filter((_, i) => i !== 1);
+    });
+    await openNamedProjectInIde(page);
+    await page.getByRole('button', { name: 'Security', exact: true }).click();
+    const panel = page.getByTestId('ide-security-page');
+    await panel.getByRole('button', { name: /Show details for SQL injection/ }).click();
+    const details = panel.locator('summary').filter({ hasText: 'Flow reported' });
+    await details.press('Enter');
+    await expect(panel.getByText('Repository unavailable · internal/auth/token.go:3')).toBeVisible();
+    await expect(panel.getByRole('button', { name: /token\.go:3/ })).toHaveCount(0);
+    await expect(panel.getByRole('button', { name: 'go_utilities/internal/sql/query.go:7', exact: true })).toBeVisible();
   });
 
   test('reachability separates mixed evidence and opens a trace step in the project', async ({ page }, info) => {
@@ -427,20 +542,42 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     await page.getByRole('button', { name: 'Security', exact: true }).click();
     const panel = page.getByTestId('ide-security-page');
     await expect(panel.getByText('Mixed evidence', { exact: true })).toBeVisible();
+    const summary = panel.getByTestId('security-scan-summary');
+    for (const width of [1280, 768, 390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      await expectNoHorizontalOverflow(page);
+      const title = page.locator('.ph-title-text').filter({ hasText: 'Security' }).first();
+      await expect(title).toBeVisible();
+      expect(await title.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      await expectFullyInViewport(page, summary.getByRole('button', { name: 'Review gaps (168)' }), 'Review gaps');
+      await page.screenshot({ path: info.outputPath('list-' + width + '.png'), animations: 'disabled' });
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await expect(page.locator('html')).toHaveAttribute('data-scheme', 'dark');
+    await page.screenshot({ path: info.outputPath('list-dark.png'), animations: 'disabled' });
+    await expect(summary).toContainText('Reachability assessed for 2 of 170');
+    await expect(summary).toContainText('1 cross-repository trace.');
+    await summary.getByRole('button', { name: 'Review gaps (168)' }).click();
+    await expect(panel.getByText('Mixed evidence', { exact: true })).toHaveCount(0);
     const filter = panel.getByLabel('Reachability', { exact: true });
     if (!await filter.isVisible()) await panel.getByRole('button', { name: /^Filters/ }).click();
+    await expect(filter).toHaveValue('needs_review');
     await filter.selectOption('called');
     await expect(panel.getByTestId('security-finding-group')).toHaveCount(1);
     await expect(panel).toContainText('Symbol called');
     await filter.selectOption('flow_reported');
+    await expect(panel.getByTestId('security-finding-group')).toHaveCount(1);
+    await filter.selectOption('cross_repo');
     await panel.getByRole('button', { name: /^Filters/ }).click();
     const card = panel.getByTestId('security-finding-group');
     await expect(card).toHaveCount(1);
     const details = card.locator('summary').filter({ hasText: 'Flow reported' });
     await details.press('Enter');
-    const first = card.getByRole('button', { name: 'internal/auth/token.go:3', exact: true });
+    const first = card.getByRole('button', { name: 'go_casino_kit/internal/auth/token.go:3', exact: true });
     await expect(first).toBeVisible();
     await first.evaluate(el => el.scrollIntoView({ block: 'center' }));
+    await expect(card.getByRole('button', { name: 'go_utilities/internal/sql/query.go:14', exact: true })).toBeVisible();
     for (const colorScheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme });
       await expect(page.locator('html')).toHaveAttribute('data-scheme', colorScheme);
@@ -454,7 +591,7 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     }
     await first.click();
     await expect(page.getByTestId('ide-security-page')).toBeHidden();
-    await expect(page.locator('.cm-content').filter({ hasText: 'VerifyToken' }).first()).toBeVisible();
+    await expect(page.locator('.cm-content').filter({ hasText: 'VerifyTokenInKit' }).first()).toBeVisible();
   });
 
   test('security page handles 170+ multi-repo findings with scope, relevance filtering, grouping, code snippets, and vertical scrolling', async ({
@@ -478,7 +615,7 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     }
 
     // 2. Default actionable filtering hides mitigated + unreachable findings with hidden counter.
-    await expect(secPage).toContainText('Showing 160 actionable (10 mitigated / low-confidence hidden)');
+    await expect(secPage).toContainText('160 actionable · 10 hidden');
     await expect(secPage.getByTestId('security-finding-group').filter({ hasText: 'CVE-2025-66630' })).toHaveCount(0);
     await expect(secPage.getByTestId('security-finding-group').filter({ hasText: 'GO-2026-5932' })).toHaveCount(0);
 
@@ -486,11 +623,12 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     await summaryCard.getByRole('button', { name: /6 mitigated by runtime/ }).click();
     const mitigatedCard = secPage.getByTestId('security-finding-group').filter({ hasText: 'CVE-2025-66630' });
     await expect(mitigatedCard).toHaveCount(1);
+    await mitigatedCard.getByRole('button', { name: 'Expand locations' }).click();
     await expect(mitigatedCard).toContainText('Mitigated by Go 1.27 (advisory affects Go < 1.24)');
 
     // Return to default actionable, then click "Show all" to reveal unreachable GO-2026-5932 too.
     await summaryCard.getByRole('button', { name: /6 mitigated by runtime/ }).click();
-    await expect(secPage).toContainText('Showing 160 actionable (10 mitigated / low-confidence hidden)');
+    await expect(secPage).toContainText('160 actionable · 10 hidden');
     await secPage.getByRole('button', { name: 'Show all', exact: true }).click();
     await expect(secPage).toContainText('(170 findings)');
 
@@ -502,7 +640,7 @@ test.describe('Desktop IDE Security & UX persistence', () => {
 
     // Clear search and hide mitigated/unreachable again.
     await secPage.getByRole('button', { name: 'Clear search', exact: true }).click();
-    await secPage.getByRole('button', { name: /Hide 10 mitigated/ }).click();
+    await secPage.getByRole('button', { name: /Hide 10 non-actionable/ }).click();
     await expect(secPage).toContainText('Showing 152 groups (160 findings)');
 
     // 3. Multi-repo grouping + expanding occurrences.
@@ -521,6 +659,7 @@ test.describe('Desktop IDE Security & UX persistence', () => {
       .getByTestId('security-finding-group')
       .filter({ hasText: 'go.lang.security.audit.sqli.query-concat' });
     await expect(sqliGroup).toHaveCount(1);
+    await sqliGroup.getByRole('button', { name: /Show details for SQL injection/ }).click();
     await sqliGroup.getByRole('button', { name: 'View code', exact: true }).click();
     const snippet = sqliGroup.getByTestId('security-code-snippet');
     await expect(snippet).toBeVisible();

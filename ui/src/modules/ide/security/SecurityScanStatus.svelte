@@ -12,7 +12,7 @@
     formatElapsedMs,
     repoDisplayName,
     severityLabel,
-    severityTone,
+    SEVERITY_ORDER,
     stageLabel,
     type FindingsSummary,
     type ScannedScopeSummary,
@@ -28,6 +28,7 @@
     engineFilter: string;
     repoFilter: string;
     relevanceFilter: SecurityRelevanceFilter;
+    onReviewGaps: () => void;
     onToggleSeverity: (level: SecuritySeverity) => void;
     onToggleEngine: (engine: string) => void;
     onToggleRepo: (repoPath: string) => void;
@@ -44,6 +45,7 @@
     engineFilter,
     repoFilter,
     relevanceFilter,
+    onReviewGaps,
     onToggleSeverity,
     onToggleEngine,
     onToggleRepo,
@@ -61,11 +63,45 @@
 {#if scannedScope}
   <div class="sec-summary-card" data-testid="security-scan-summary">
     <div class="sec-summary-top">
+      <div class="priorities" role="group" aria-label="Filter by severity">
+        {#each SEVERITY_ORDER as level (level)}
+          {#if level !== 'unknown' || summary.bySeverity.unknown > 0}
+            <button type="button" class="priority {level}" aria-pressed={severity === level}
+              onclick={() => onToggleSeverity(level)}>
+              <span>{severityLabel(level)}</span>
+              <strong>{summary.bySeverity[level]}</strong>
+            </button>
+          {/if}
+        {/each}
+      </div>
+      {#if detail.scan.status === 'completed' && summary.reachTotal > 0}
+        <div class="coverage">
+          <div>
+            <strong>Reachability assessed for {summary.reachTotal - summary.reachReviewCount} of {summary.reachTotal}</strong>
+            <span class="sec-muted">
+              Dependency and source findings
+              {#if summary.crossRootCount}
+                · {summary.crossRootCount} cross-repository {summary.crossRootCount === 1 ? 'trace' : 'traces'}.
+              {:else if scannedScope.scannedCount > 1}
+                · No cross-repository traces reported.
+              {/if}
+            </span>
+          </div>
+          {#if summary.reachReviewCount}
+            <button type="button" class="btn small" onclick={onReviewGaps}
+              title="Show missing, dependency-only and partial evidence across all relevance levels">
+              Review gaps ({summary.reachReviewCount})
+            </button>
+          {/if}
+        </div>
+      {/if}
+    </div>
+    <div class="sec-summary-top">
       <details class="sec-scope-details">
         <summary class="sec-scope-summary">
           <strong>{scannedScope.headline}</strong>
           {#if scannedScope.inlinePreview}
-            <span class="sec-muted"> · {scannedScope.inlinePreview}</span>
+            <span class="sec-muted preview"> · {scannedScope.inlinePreview}</span>
           {/if}
         </summary>
         {#if scannedScope.repos.length > 0}
@@ -83,60 +119,31 @@
             {/each}
           </div>
         {/if}
+        {#if summary.byEngine.length > 0}
+          <div class="sec-pill-group" role="group" aria-label="Filter by scanner">
+            {#each summary.byEngine as item (item.engine)}
+              <button
+                type="button"
+                class="chip"
+                aria-pressed={engineFilter === item.engine}
+                onclick={() => onToggleEngine(item.engine)}
+              >
+                {item.label} · {item.count}
+                {#each detail.scan.engines.filter(run => run.name === item.engine) as run, i (i)}
+                  · {run.mode} · {formatElapsedMs(run.metrics.wall_ms)}
+                {/each}
+              </button>
+            {/each}
+          </div>
+        {/if}
       </details>
-
       {#if isTruncated}
         <Badge tone="warn" label="Truncated" title="The scan reached its maximum findings cap." />
       {/if}
-    </div>
-
-    <div class="sec-summary-pills">
-      <div class="sec-pill-group" role="group" aria-label="Filter by severity">
-        {#each (['critical', 'high', 'medium', 'low'] as const) as level (level)}
-          <button
-            type="button"
-            class="chip {severityTone(level)}"
-            aria-pressed={severity === level}
-            onclick={() => onToggleSeverity(level)}
-          >
-            {severityLabel(level)} {summary.bySeverity[level]}
-          </button>
-        {/each}
-        {#if summary.bySeverity.unknown > 0}
-          <button
-            type="button"
-            class="chip"
-            aria-pressed={severity === 'unknown'}
-            onclick={() => onToggleSeverity('unknown')}
-          >
-            Unknown {summary.bySeverity.unknown}
-          </button>
-        {/if}
-        {#if summary.mitigatedCount > 0}
-          <button
-            type="button"
-            class="chip info"
-            aria-pressed={relevanceFilter === 'runtime_mitigated'}
-            onclick={onToggleMitigated}
-          >
-            {summary.mitigatedCount} mitigated by runtime
-          </button>
-        {/if}
-      </div>
-
-      {#if summary.byEngine.length > 0}
-        <div class="sec-pill-group" role="group" aria-label="Filter by scanner">
-          {#each summary.byEngine as item (item.engine)}
-            <button
-              type="button"
-              class="chip"
-              aria-pressed={engineFilter === item.engine}
-              onclick={() => onToggleEngine(item.engine)}
-            >
-              {item.label}: {item.count}
-            </button>
-          {/each}
-        </div>
+      {#if summary.mitigatedCount > 0}
+        <button type="button" class="btn ghost small" aria-label={`${summary.mitigatedCount} mitigated by runtime`} aria-pressed={relevanceFilter === 'runtime_mitigated'} onclick={onToggleMitigated}>
+          {summary.mitigatedCount} mitigated<span class="preview">{' by runtime'}</span>
+        </button>
       {/if}
     </div>
   </div>
@@ -198,7 +205,42 @@
 {/if}
 
 <style>
-  .sec-summary-card,
+  .sec-summary-card { display: grid; gap: var(--sp-4); padding-block-start: var(--sp-5); border-block-start: 1px solid var(--border); }
+  .priorities, .coverage { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-4); }
+  .priorities { flex: 1 1 360px; }
+  .coverage { justify-content: space-between; flex: 1 1 380px; font-size: var(--fs-m); }
+  .coverage > div { display: grid; gap: var(--sp-2); flex: 1 1 220px; }
+  .priority {
+    display: grid;
+    text-align: start;
+    background: transparent;
+    color: var(--text-dim);
+    border: 0;
+    border-radius: var(--radius-s);
+    gap: var(--sp-2);
+    font: inherit;
+    font-size: var(--fs-s);
+    padding: var(--sp-3) var(--sp-4);
+    cursor: pointer;
+    min-inline-size: min(18%, 92px);
+  }
+  .priority:hover { background: var(--surface-2); }
+  .priority[aria-pressed=true] { background: var(--accent-soft); color: var(--accent-text); }
+  strong { font-weight: 600; }
+  .priority strong { color: var(--text); font-size: var(--fs-2xl); font-variant-numeric: tabular-nums; }
+  .critical strong { color: var(--danger); }
+  .high strong { color: var(--warning); }
+  @container security (max-width: 560px) {
+    .coverage { gap: var(--sp-3); }
+    .coverage > div { flex-basis: 140px; font-size: var(--fs-s); }
+    .coverage button, .sec-scope-summary, .sec-summary-top > button { min-block-size: 36px; }
+    .sec-scope-summary { padding-block: var(--sp-4); }
+    .sec-summary-top .sec-scope-details { flex-basis: auto; }
+    .preview { display: none; }
+    .priority { min-inline-size: 0; padding-inline: var(--sp-2); }
+    .priorities { justify-content: space-between; }
+  }
+  .sec-pill-group { margin-block-start: var(--sp-4); }
   .sec-progress-card {
     display: grid;
     gap: var(--sp-4);
@@ -208,7 +250,6 @@
     padding: var(--sp-5);
   }
   .sec-summary-top,
-  .sec-summary-pills,
   .sec-pill-group,
   .sec-progress-head,
   .sec-progress-title,

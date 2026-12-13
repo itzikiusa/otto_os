@@ -6,6 +6,7 @@
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
   import { announceShown } from '../../../lib/announce.svelte';
   import { toasts } from '../../../lib/toast.svelte';
+  import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import type {
     ConfirmPassiveAudit, DiscoveredEndpoint, PassiveAuditTarget, ProjectPassiveAudit, ProjectScans, RunDastRequest,
@@ -31,6 +32,7 @@
   import SecurityFindingGroup from './SecurityFindingGroup.svelte';
   import SecurityFindingsToolbar from './SecurityFindingsToolbar.svelte';
   import SecurityRoutesPanel from './SecurityRoutesPanel.svelte';
+  import SecurityReportBar from './SecurityReportBar.svelte';
   import SecurityScanScopePicker from './SecurityScanScopePicker.svelte';
   import SecurityScanStatus from './SecurityScanStatus.svelte';
   import SecuritySettingsPanel from './SecuritySettingsPanel.svelte';
@@ -107,6 +109,10 @@
   const base = $derived(projectSecurityPath(projectId));
   const projectRoots = $derived(overview?.roots?.length ? overview.roots : roots);
   const excludedRootSet = $derived(new Set(overview?.settings.excluded_roots ?? []));
+  const traceRoots = $derived.by(() => {
+    const allowed = new Set(projectRoots);
+    return (detail?.scan.scanned_roots ?? []).map(root => allowed.has(root) ? root : null);
+  });
   const activeProjectRoots = $derived(projectRoots.filter((r) => !excludedRootSet.has(r)));
   const validSelectedRoots = $derived(
     selectedScanRoots ? selectedScanRoots.filter((r) => projectRoots.includes(r)) : null,
@@ -135,11 +141,6 @@
   const visibleGroups = $derived(groups.slice(0, limit));
   const hasMultiGroups = $derived(groups.some((g) => g.findings.length > 1));
   const activeSecondaryFilters = $derived(countActiveSecondaryFilters(filterState));
-  const installedEngines = $derived.by(() => {
-    if (!overview) return [] as Array<{ name: string; version: string; updated_at: string }>;
-    const raw: Array<[string, ProjectScans['engine'] | undefined]> = [['Trivy', overview.engine], ['Opengrep', overview.opengrep], ['gosec', overview.gosec], ['Gitleaks', overview.gitleaks], ['govulncheck', overview.govulncheck], ['Nuclei', overview.nuclei], ['OWASP ZAP', overview.zap]];
-    return raw.filter((e): e is [string, NonNullable<ProjectScans['engine']>] => typeof e[1] === 'object' && e[1] !== null).map(([name, meta]) => ({ name, version: meta.version, updated_at: meta.updated_at }));
-  });
   const isTruncated = $derived(Boolean(detail?.truncated || detail?.scan.truncated));
   const liveProgress = $derived(
     detail?.scan.status === 'queued' || detail?.scan.status === 'running'
@@ -205,6 +206,11 @@
 
   async function refresh(preferred?: string, signal?: AbortSignal): Promise<void> {
     const current = ++request;
+    if (preferred && preferred !== selected) {
+      selected = preferred;
+      detail = null;
+    }
+    if (!detail) error = '';
     try {
       const isActivePoll = Boolean(signal && active && overview);
       const query = isActivePoll ? '?include_engines=false&include_dast=false' : !overview ? '?include_latest_detail=true' : '';
@@ -220,6 +226,7 @@
       if (wasActive !== !!active || hadProgress !== !!active?.progress) poller?.reschedule?.();
       if (!settings) resetSettings(overview);
       selected = choice?.id ?? '';
+      if (detail && detail.scan.id !== selected) detail = null;
       const readDetail = !signal || scanDetailChanged(detail?.scan, choice);
       const readDiagnostics = !signal || scanDetailChanged(lastDiagnostics, last);
       const emb = next.latest_detail ?? null;
@@ -562,6 +569,13 @@
     reachFilter = 'all'; relevanceFilter = 'actionable'; search = ''; debouncedSearch = '';
     showSuppressed = false; fixAvailableOnly = false; hasCveOnly = false; comparisonFilter = 'all';
   }
+  function reviewGaps() {
+    const includeSuppressed = showSuppressed;
+    resetAllFilters();
+    showSuppressed = includeSuppressed;
+    relevanceFilter = 'all';
+    reachFilter = 'needs_review';
+  }
   function toggleExpandAllGroups() { forceExpanded = !forceExpanded; forceExpandedSeq += 1; }
 
   function securityMore(): MenuItem[] {
@@ -592,7 +606,7 @@
     hasExistingHistory={existing.size > 0} {hasMultiGroups} allExpanded={Boolean(forceExpanded)}
     selectedCount={selectedFingerprints.size} {acting} {activeSecondaryFilters} {summary}
     groupCount={groups.length} findingCount={filteredFindings.length}
-    onReset={resetAllFilters} onToggleExpandAll={toggleExpandAllGroups} onToggleSeverity={toggleSeverityChip}
+    onReset={resetAllFilters} onToggleExpandAll={toggleExpandAllGroups}
     onSelectAllVisible={selectAllVisibleFindings} onClearSelection={() => selectedFingerprints.clear()}
     onBulkSuppress={() => void bulkSuppressSelected()}
   />
@@ -605,15 +619,20 @@
       onaction={detail?.findings.length && (activeSecondaryFilters > 0 || search.trim()) ? resetAllFilters : undefined}
     />
   {:else}
-    <ul class="sec-groups" aria-label="Security findings">
-      {#each visibleGroups as group (group.key)}
-        <SecurityFindingGroup
-          {group} {suppressions} {existing} {baseline} {acting} {forceExpanded} {forceExpandedSeq}
-          selectedSet={selectedFingerprints} onToggleSelect={toggleSelectFingerprints}
-          {onOpen} {onDraft} onSuppress={(finding) => void suppress(finding)}
-        />
-      {/each}
-    </ul>
+    <div class="sec-results">
+      <div class="sec-columns" aria-hidden="true">
+        <span>Priority</span><span>Finding and location</span><span>Evidence</span><span>Resolution</span>
+      </div>
+      <ul class="sec-groups" aria-label="Security findings">
+        {#each visibleGroups as group (group.key)}
+          <SecurityFindingGroup
+            {group} onlyGroup={groups.length === 1} {suppressions} {existing} {baseline} {acting} {forceExpanded} {forceExpandedSeq}
+            selectedSet={selectedFingerprints} onToggleSelect={toggleSelectFingerprints}
+            {onOpen} {onDraft} {traceRoots} onSuppress={(finding) => void suppress(finding)}
+          />
+        {/each}
+      </ul>
+    </div>
     {#if groups.length > limit}
       <div class="sec-more-wrap">
         <button type="button" class="btn small" onclick={() => { limit += 100; }}>
@@ -626,7 +645,9 @@
 
 <PageHeader title="Security" subtitle={projectName} icon="shield" more={securityMore}>
   {#snippet leading()}
-    <button type="button" class="btn small ghost" onclick={onBack}>Back to IDE</button>
+    <button type="button" class="btn small ghost back" onclick={onBack} aria-label="Back to IDE" title="Back to IDE">
+      <Icon name="chevronLeft" size={14} /><span>Back to IDE</span>
+    </button>
   {/snippet}
   {#snippet actions()}
     <button type="button" class="btn small ghost" onclick={() => { showRoutes = !showRoutes; }}
@@ -661,7 +682,7 @@
       <EmptyState variant="page" headingLevel={2} tone="error" title="Couldn’t load security scans"
         body={error} actionLabel="Retry" onaction={() => { loading = true; void refresh(); }} />
     {:else}
-      {#if error}<p class="sec-error" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
+      {#if error && detail}<p class="sec-error" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
 
       {#if showSettings && settings}
         <SecuritySettingsPanel
@@ -689,44 +710,33 @@
       {#if overview?.schedule && !showSettings}
         <p class="sec-muted">Next scan {overview.schedule.next_runs[0] ? when(overview.schedule.next_runs[0], overview.schedule.timezone) : 'unavailable'} · {overview.schedule.timezone}</p>
       {/if}
-      {#if installedEngines.length > 0}
-        <details class="sec-engines-details">
-          <summary>Scanners ({installedEngines.length} ready) · {installedEngines.map((e) => e.name).join(', ')}</summary>
-          <div class="sec-engine-list">{#each installedEngines as eng (eng.name)}<span>{eng.name} {eng.version} · updated {when(eng.updated_at)}</span>{/each}</div>
-        </details>
-      {/if}
-      {#if projectRoots.length > 1 && !active}
-        <SecurityScanScopePicker {projectRoots} {activeProjectRoots} bind:selectedScanRoots bind:customScopeOpen onScopeSelect={handleScopeSelect} onToggleRoot={toggleCustomScanRoot} />
-      {/if}
+      <SecurityReportBar {overview} multiRoot={projectRoots.length > 1} {selected} {when} active={!!active}
+        nextCount={customScopeOpen || validSelectedRoots?.length ? validSelectedRoots?.length ?? 0 : null}
+        onSelect={(id) => { limit = 100; void refresh(id); }}>
+        {#if projectRoots.length > 1 && !active}
+          <SecurityScanScopePicker {projectRoots} {activeProjectRoots} bind:selectedScanRoots bind:customScopeOpen onScopeSelect={handleScopeSelect} onToggleRoot={toggleCustomScanRoot} />
+        {/if}
+      </SecurityReportBar>
 
       {#if !overview?.scans.length}
         <EmptyState variant="page" headingLevel={2} icon="shield" title="No security scans yet"
           body="Run a scan to review findings and build a project history." actionLabel="Scan now" onaction={scanNow} />
       {:else}
-        <div class="sec-scan-header">
-          <label class="sec-field sec-scan-picker">
-            <span>Scan</span>
-            <select value={selected} onchange={(event) => { limit = 100; void refresh(event.currentTarget.value); }}>
-              {#each overview.scans as scan (scan.id)}
-                <option value={scan.id}>
-                  {when(scan.created_at)}{scan.trigger === 'scheduled' ? ' · scheduled' : ''}{scan.engines.some((run) => run.name === 'nuclei') ? ' · active' : ''}{scan.engines.some((run) => run.name === 'owasp-zap') ? ' · OWASP ZAP' : ''} · {scan.status} · {scan.count} findings
-                </option>
-              {/each}
-            </select>
-          </label>
-        </div>
-
         {#if detail}
           <SecurityScanStatus
             {detail} {scannedScope} {summary} {isTruncated} {liveProgress}
             {severity} {engineFilter} {repoFilter} {relevanceFilter}
-            onToggleSeverity={toggleSeverityChip} onToggleEngine={toggleEngineChip}
+            onReviewGaps={reviewGaps} onToggleSeverity={toggleSeverityChip} onToggleEngine={toggleEngineChip}
             onToggleRepo={(path) => { repoFilter = repoFilter === path ? 'all' : path; }}
             onToggleMitigated={() => { relevanceFilter = relevanceFilter === 'runtime_mitigated' ? 'actionable' : 'runtime_mitigated'; }}
           />
         {/if}
 
-        {#if detail?.scan.status === 'failed'}
+        {#if !detail && error}
+          <EmptyState tone="error" title="Couldn’t load report" body={error} actionLabel="Retry" onaction={() => void refresh(selected)} />
+        {:else if !detail}
+          <LoadState what="report" loading empty />
+        {:else if detail.scan.status === 'failed'}
           <EmptyState tone="error" title="Scan failed" body={detail.scan.error ?? 'Start a new scan to retry.'} />
         {:else if detail?.scan.status === 'queued' || detail?.scan.status === 'running'}
           {#if detail.findings.length > 0}
@@ -735,11 +745,7 @@
         {:else if detail?.scan.status === 'cancelled'}
           <p use:announceShown={'Scan canceled'}>Scan canceled</p>
         {:else if detail}
-          {#if detail.scan.engines.length}
-            <p class="sec-muted">{detail.scan.engines.map((run) =>
-              `${engineLabel(run.name)} · ${run.mode} · ${(run.metrics.wall_ms / 1000).toFixed(1)} s`).join(' / ')}</p>
-          {/if}
-          {#each detail.scan.skipped ?? [] as note (note.engine)}
+          {#each detail.scan.skipped ?? [] as note, index (index)}
             <p class={note.failed ? 'sec-error' : 'sec-muted'}>{note.failed ? note.reason : `${engineLabel(note.engine)} skipped: ${note.reason}`}</p>
           {/each}
           {@render findingsSection()}
@@ -762,20 +768,29 @@
 </PageBody>
 
 <style>
-  .security { display: grid; gap: var(--sp-5); min-inline-size: 0; max-inline-size: var(--list-col); margin-inline: auto; padding-block-end: var(--sp-8); }
-  .sec-engine-list, .sec-muted { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
-  .sec-engine-list, .sec-scan-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-4); }
-  .sec-error { margin: 0; font-size: var(--fs-s); color: var(--danger); }
-  .sec-scan-picker { flex: 1 1 280px; }
-  .sec-field { display: grid; gap: var(--sp-2); font-size: var(--fs-xs); color: var(--text-dim); min-inline-size: 0; }
-  .sec-field select { inline-size: 100%; min-inline-size: 0; color: var(--text); background: var(--surface-2); border: 1px solid var(--control-border); border-radius: var(--radius-s); padding: var(--sp-3) var(--sp-4); font-size: var(--fs-s); }
-  .sec-groups { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-4); }
+  .back:dir(rtl) :global(svg) { transform: scaleX(-1); }
+  @media (max-width: 640px) { .back span { display: none; } }
+  .security { container: security / inline-size; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-5); min-inline-size: 0; max-inline-size: var(--list-col); margin-inline: auto; padding-block-end: var(--sp-8); }
+  .sec-muted { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
+  .sec-error { margin: 0; font-size: var(--fs-s); color: var(--danger); overflow-wrap: anywhere; }
+  .sec-results { container: findings / inline-size; min-inline-size: 0; }
+  .sec-groups { list-style: none; margin: 0; padding: 0; }
+  .sec-columns {
+    display: grid;
+    grid-template-columns: 90px minmax(0, 1fr) minmax(120px, 15%) minmax(112px, 14%) 18px;
+    gap: var(--sp-5);
+    background: var(--surface-2);
+    border-block: 1px solid var(--border);
+    padding: var(--sp-4);
+    padding-inline-start: 40px;
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+    font-weight: 500;
+  }
+  @container findings (max-width: 800px) { .sec-columns { display: none; } }
   .sec-more-wrap { display: flex; justify-content: center; }
   .sec-trend { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); padding: var(--sp-5); }
   .sec-trend ul { list-style: none; margin: var(--sp-4) 0 0; padding: 0; }
   .sec-trend li { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-4); padding-block: var(--sp-2); font-size: var(--fs-s); }
   .sec-trend meter { min-inline-size: 50px; flex: 1; }
-  .sec-engines-details { font-size: var(--fs-xs); color: var(--text-dim); }
-  .sec-engines-details summary { cursor: pointer; user-select: none; }
-  .sec-engines-details .sec-engine-list { margin-block-start: var(--sp-3); padding: var(--sp-3) var(--sp-4); border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface); }
 </style>

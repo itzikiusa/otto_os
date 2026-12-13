@@ -1,10 +1,10 @@
 //! Preserve existing analyzer evidence, never matched source, variable values
-//! or messages. Only sanitized locations in the finding's root are navigable.
+//! or messages. Only sanitized locations in the project's selected roots are navigable.
 pub(crate) mod go;
 use crate::{report::relative_path, ReachState, ReachStep, Reachability};
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_STEPS: usize = 24;
 
@@ -17,6 +17,7 @@ fn location(raw: &str, line: u64, root: &Path) -> Option<ReachStep> {
         return None;
     }
     Some(ReachStep {
+        root_index: None,
         symbol: None,
         path: Some(relative_path(raw, root)?),
         line: Some(line),
@@ -61,8 +62,9 @@ pub(crate) fn opengrep(trace: &Value, root: &Path) -> Option<Reachability> {
     flow(steps, truncated)
 }
 
-/// One ordered thread per finding. Never join unrelated flows, roots or threads.
-pub(crate) fn sarif(item: &Value, root: &Path, base: usize) -> Option<Reachability> {
+/// One ordered thread per finding. A cross-repository hop requires a
+/// declared root for every step and a location in the finding’s own root.
+pub(crate) fn sarif(item: &Value, roots: &[PathBuf], base: usize) -> Option<Reachability> {
     for thread in item["codeFlows"]
         .as_array()?
         .iter()
@@ -83,13 +85,18 @@ pub(crate) fn sarif(item: &Value, root: &Path, base: usize) -> Option<Reachabili
             .map(|loc| {
                 let site = &loc["location"]["physicalLocation"];
                 let artifact = &site["artifactLocation"];
-                if let Some(key) = artifact.get("uriBaseId") {
-                    if key.as_str()?.strip_prefix("ROOT_")?.parse::<usize>().ok()? != base {
-                        return None;
+                let target = match artifact.get("uriBaseId") {
+                    Some(key) => {
+                        let n = key.as_str()?.strip_prefix("ROOT_")?.parse::<usize>().ok()?;
+                        if key.as_str()? != format!("ROOT_{n}") {
+                            return None;
+                        }
+                        n
                     }
-                } else if base != 0 {
-                    return None;
-                }
+                    None if base == 0 => 0,
+                    None => return None,
+                };
+                let root = roots.get(target)?;
                 let raw = artifact["uri"].as_str()?;
                 if raw.len() > 1536 {
                     return None;
@@ -98,10 +105,20 @@ pub(crate) fn sarif(item: &Value, root: &Path, base: usize) -> Option<Reachabili
                 if Path::new(path.as_ref()).is_absolute() {
                     return None;
                 }
-                location(&path, site["region"]["startLine"].as_u64()?, root)
+                let mut step = location(&path, site["region"]["startLine"].as_u64()?, root)?;
+                step.root_index = (target != base).then_some(target);
+                Some(step)
             })
             .collect::<Option<Vec<_>>>();
         if let Some(steps) = steps {
+            if steps.iter().any(|s| s.root_index.is_some())
+                && (!steps.iter().any(|s| s.root_index.is_none())
+                    || locations.iter().take(MAX_STEPS).any(|l| {
+                        l["location"]["physicalLocation"]["artifactLocation"]["uriBaseId"].is_null()
+                    }))
+            {
+                continue;
+            }
             return flow(steps, locations.len() > MAX_STEPS);
         }
     }

@@ -1,9 +1,10 @@
 <script lang="ts">
   import type { SecurityFinding } from '../../../lib/api/types';
-  import { reachLabels, reachState, severityLabel } from './securityViewModel';
+  import { reachLabels, reachState, severityLabel, traceLocation } from './securityViewModel';
 
-  let { finding, onOpen }: {
+  let { finding, onOpen, traceRoots }: {
     finding: SecurityFinding;
+    traceRoots: readonly (string | null)[];
     onOpen: (finding: SecurityFinding) => void;
   } = $props();
 
@@ -28,19 +29,20 @@
     {#if evidence?.truncated} · Partial trace{/if}
   </summary>
   <p>{explanation[state]}</p>
-  {#if state === 'dependency_only' && finding.package_name?.toLowerCase().includes('log4j')}
-    <p>Check the runtime logging provider and bridges. SLF4J can forward messages to Log4j.</p>
+  {#if state === 'dependency_only'}
+    <p>Check the deployed version, runtime provider and any wrappers used by the application.</p>
   {/if}
   {#if evidence?.steps.length}
     <ol>
       {#each evidence.steps as step, i (i)}
+        {@const { root, label } = traceLocation(finding, step, traceRoots)}
         <li>
-          {#if step.path && step.line}
+          {#if root && step.path && step.line}
             {@const path = step.path}
             {@const line = step.line}
-            <button type="button" dir="ltr" onclick={() => onOpen({ ...finding, path, line, end_line: line })}>{path}:{line}</button>
+            <button type="button" dir="ltr" onclick={() => onOpen({ ...finding, root, path, line, end_line: line })}>{label}</button>
           {:else}
-            <code dir="ltr">{step.symbol}</code>
+            <code dir="ltr">{label}</code>
           {/if}
         </li>
       {/each}
@@ -51,9 +53,14 @@
 <style>
   .reach { color: var(--text-dim); font-size: var(--fs-s); min-width: 0; overflow-wrap: anywhere; }
   summary { cursor: pointer; color: var(--accent-text); width: fit-content; padding-block: 4px; }
-  p, ol { margin-block: 4px; }
-  ol { padding-inline-start: 24px; }
-  li { padding-block: 2px; }
+  p, ol { margin-block: var(--sp-3); }
+  p { max-inline-size: 75ch; line-height: 1.5; }
+  ol { padding: var(--sp-3) var(--sp-5); padding-inline-start: var(--sp-9); background: var(--surface-2); border-radius: var(--radius-s); }
+  li { padding-block: var(--sp-1); }
+  li::marker { font-variant-numeric: tabular-nums; color: var(--text-dim); }
+  @container findings (max-width: 800px) {
+    li button, .reach summary { min-block-size: 40px; }
+  }
   button { border: 0; background: transparent; padding: 4px 0; font: inherit; font-family: var(--font-mono); color: var(--accent-text); cursor: pointer; text-align: start; overflow-wrap: anywhere; max-width: 100%; }
   button:hover { text-decoration: underline; }
 </style>
