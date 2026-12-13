@@ -57,6 +57,15 @@ function loadTreeStack(storage = memStorage(), apiOverrides: Record<string, unkn
   return { slices, sw, mem, helpers, manager, types, vm, storage };
 }
 
+test('project folders pin the primary and naturally sort disambiguated names without reordering saved roots', () => {
+  const { slices } = loadTreeStack();
+  const extra = ['/work/Repo10', '/b/api', '/work/repo2', '/a/api'];
+  const roots: IdeProjectRoot[] = slices.computeIdeProjectRoots('/work/z-primary', extra);
+  const folders: IdeProjectRoot[] = slices.sortedProjectFolders(roots);
+  assert.deepEqual(Array.from(folders, r => r.name), ['z-primary', 'api — a', 'api — b', 'repo2', 'Repo10']);
+  assert.deepEqual(Array.from(roots, r => r.path), ['/work/z-primary', ...extra]);
+});
+
 function makeHost(root: string, additionalRoots: string[] = [], activeProjectId: string | null = null) {
   const host = {
     target: { kind: 'local' as const, workspace_id: null, root, connection_id: null, connection_name: null },

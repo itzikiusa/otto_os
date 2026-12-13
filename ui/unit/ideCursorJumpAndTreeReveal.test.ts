@@ -329,7 +329,8 @@ describe('Part 1: Cursor jump root-cause fixes', () => {
           performOpenFile: async () => {}, performSaveFile: async () => false, saveWorkspaceOpenTabs: () => {},
         },
         './store/ideStateSlices.svelte': {
-          computeIdeProjectRoots: () => [], fetchIdeWorkspaceTree: async () => {}, loadIdeWorkspaceTree: async () => {},
+          computeIdeProjectRoots: () => [], sortedProjectFolders: slices.sortedProjectFolders,
+          fetchIdeWorkspaceTree: async () => {}, loadIdeWorkspaceTree: async () => {},
           relistIdeTreeDir: async () => {}, toggledExpansion: (e: unknown) => e,
           IdeCollabState: class { canEditCollab = true; },
           IdeDebugState: class { allBreakpoints = []; effectiveBreakpoints = []; canRestart = false; },

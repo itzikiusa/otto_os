@@ -13,6 +13,8 @@
   import { SCRATCH_WORKSPACE_ID, ws } from '../../../lib/stores/workspace.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { ide, ideBasename } from '../ideStore.svelte';
+  import { disambiguateLabels } from '../shell/ideProjectRecents.svelte';
+  import { sortedProjectFolders } from '../store/ideStateSlices.svelte';
   import IdeGitChangesView from './IdeGitChangesView.svelte';
   import { ideGit } from './ideGitController.svelte';
   import IdeGitLogView from './IdeGitLogView.svelte';
@@ -39,6 +41,15 @@
     });
   });
 
+  // Git can discover nested repos independently of the attached folders.
+  const repoOptions = $derived.by(() => {
+    const primary = ideGit.findKnownRepoForPath(ide.target.root);
+    const repos = ideGit.repos;
+    const labels = disambiguateLabels(repos);
+    return sortedProjectFolders(repos.map((repo, i) => ({
+      id: repo.id, name: labels[i], path: repo.path, isPrimary: repo.id === primary?.id,
+    })));
+  });
   const activeRepo = $derived(ideGit.activeRepo);
   const activeStatus = $derived(ideGit.activeStatus);
   const changeCount = $derived(activeStatus?.changes.length ?? 0);
@@ -139,7 +150,7 @@
         onchange={(e) => ideGit.selectRepo((e.currentTarget as HTMLSelectElement).value)}
         data-testid="ide-git-repo-select"
       >
-        {#each ideGit.repos as repoOpt (repoOpt.id)}
+        {#each repoOptions as repoOpt (repoOpt.id)}
           <option value={repoOpt.id}>{repoOpt.name}</option>
         {/each}
       </select>
@@ -152,7 +163,7 @@
         onchange={(e) => ideGit.selectRoot((e.currentTarget as HTMLSelectElement).value)}
         data-testid="ide-git-repo-select"
       >
-        {#each ide.projectRoots as root (root.path)}
+        {#each ide.projectFolders as root (root.path)}
           <option value={root.path}>{root.name}</option>
         {/each}
       </select>
