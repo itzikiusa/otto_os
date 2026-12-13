@@ -12,7 +12,7 @@ test.use({ serviceWorkers: 'block' });
 test('a failed SSH connection opens an embedded, approval-required diagnosis thread after consent', async ({ page }) => {
   const f = await seedDiagnose(page);
   await openPage(page, 'connections');
-  await page.locator('.conn-row', { hasText: f.name }).click();
+  await page.locator('.conn-row', { hasText: f.name }).dblclick();
 
   const panel = page.getByTestId('ssh-exit-panel');
   await expect(panel.getByTestId('ssh-exit-message')).toContainText('Could not resolve', { timeout: 20_000 });

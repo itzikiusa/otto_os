@@ -16,7 +16,7 @@ test('an unreachable database says it once in the header, with Retry and Details
   expect(created.ok()).toBeTruthy();
 
   await openPage(page, 'connections');
-  await page.locator('.conn-row', { hasText: name }).click();
+  await page.locator('.conn-row', { hasText: name }).dblclick();
   const state = page.getByTestId('db-conn-state');
   await expect(state).toContainText('Can’t connect', { timeout: 30_000 });
   await expect(page.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(1);
@@ -26,11 +26,16 @@ test('an unreachable database says it once in the header, with Retry and Details
   const banner = page.getByTestId('db-conn-error-banner');
   await expect(banner).toHaveCount(0);
 
+  // A long resolver error must not push the Details button under the Query tab.
+  const tabs = page.getByRole('tablist', { name: 'Workbench view' });
+  const details = state.getByRole('button', { name: 'Details', exact: true });
+  await expect.poll(async () => (await details.evaluate(el => el.getBoundingClientRect().right)) <=
+    (await tabs.evaluate(el => el.getBoundingClientRect().left))).toBe(true);
   await state.getByRole('button', { name: 'Retry', exact: true }).click();
   // Still unreachable: the header says so again, not a toast.
   await expect(state).toContainText('Can’t connect', { timeout: 30_000 });
 
-  await state.getByRole('button', { name: 'Details', exact: true }).click();
+  await details.click();
   await expect(banner).toBeVisible();
   await banner.getByRole('button', { name: 'Edit connection', exact: true }).click();
   await expect(page.getByRole('dialog').getByLabel('Name', { exact: true })).toHaveValue(name);
@@ -49,10 +54,10 @@ test('a background tab that can\'t connect says so in words', async ({ page }) =
     expect(r.ok()).toBeTruthy();
   }
   await openPage(page, 'connections');
-  await page.locator('.conn-row', { hasText: names[0] }).click();
+  await page.locator('.conn-row', { hasText: names[0] }).dblclick();
   await expect(page.getByTestId('db-conn-state')).toContainText('Can’t connect', { timeout: 30_000 });
   await page.getByRole('button', { name: 'All connections' }).click();
-  await page.locator('.conn-row', { hasText: names[1] }).click();
+  await page.locator('.conn-row', { hasText: names[1] }).dblclick();
   await expect(page.getByTestId('db-conn-state')).toContainText('Can’t connect', { timeout: 30_000 });
   const tabs = page.getByRole('tablist', { name: 'Open connections' });
   await expect(tabs.locator('.conn-tab', { hasText: names[0] })).toContainText('Can’t connect');

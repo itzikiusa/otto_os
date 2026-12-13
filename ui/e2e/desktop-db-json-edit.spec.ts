@@ -49,7 +49,7 @@ async function openConn(page: Page): Promise<void> {
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
   const conn = page.locator(`.conn-row[data-connection-id="${mongoConnId}"] .tr-title`);
   await expect(conn.first()).toBeVisible({ timeout: 30_000 });
-  await conn.first().click();
+  await conn.first().dblclick();
   await expect(page.getByTestId('db-conn-state')).toBeVisible({ timeout: 20_000 });
   // Connected, in words, with the server version: the capabilities are in.
   await expectDbConnected(page, 'MongoDB');

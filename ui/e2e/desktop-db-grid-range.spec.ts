@@ -20,7 +20,7 @@ async function openGrid(page: Page, statement: string, info: { project: { name: 
     localStorage.setItem('otto_rail_expanded', '0');
   }, workspaceId);
   await page.goto('/#/database');
-  await page.locator('.conn-list .tr-title', { hasText: name }).click();
+  await page.locator('.conn-list .tr-title', { hasText: name }).dblclick();
   await run(page, statement);
 }
 

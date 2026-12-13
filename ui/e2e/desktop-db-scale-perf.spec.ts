@@ -110,7 +110,7 @@ async function openConn(page: Page, name = CONN): Promise<void> {
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
   const c = page.locator('.conn-list .tr-title', { hasText: name });
   await expect(c.first()).toBeVisible({ timeout: 30_000 });
-  await c.first().click();
+  await c.first().dblclick();
   await expect(page.locator('.qe-edit .cm-content')).toBeVisible({ timeout: 20_000 });
 }
 

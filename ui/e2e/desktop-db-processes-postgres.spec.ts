@@ -64,7 +64,7 @@ test('PostgreSQL Processes: hidden sessions explained, Cancel and Terminate ask 
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
   const c = page.locator('.conn-list .tr-title', { hasText: CONN });
   await expect(c.first()).toBeVisible({ timeout: 30_000 });
-  await c.first().click();
+  await c.first().dblclick();
   await expect(page.locator('.query-editor')).toBeVisible({ timeout: 20_000 });
   // Connection actions live on the tab even when only this connection is open.
   await page.locator('.conn-tab.active .conn-tab-more').click();

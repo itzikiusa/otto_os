@@ -35,7 +35,7 @@ test('an ended SSH tab says why, is marked, reconnects from the tree and closes 
   });
 
   await openPage(page, 'connections');
-  await page.locator('.conn-row', { hasText: name }).click();
+  await page.locator('.conn-row', { hasText: name }).dblclick();
   await expect.poll(() => opens).toBe(1);
 
   const panel = page.getByTestId('ssh-exit-panel');
@@ -51,7 +51,7 @@ test('an ended SSH tab says why, is marked, reconnects from the tree and closes 
   // of focusing it.
   await page.getByRole('button', { name: 'All connections', exact: true }).click();
   const reopened = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith(`/connections/${id}/open`));
-  await page.locator('.conn-row', { hasText: name }).click();
+  await page.locator('.conn-row', { hasText: name }).dblclick();
   // Until the new session is in, the tab still shows the OLD session's "Ended".
   await (await reopened).finished();
   expect(opens).toBe(2);
@@ -82,7 +82,7 @@ test('Reconnect on a live terminal tab asks before killing what runs (C-547)', a
     if (r.method() === 'DELETE' && r.url().includes('/sessions/')) calls.push('delete');
   });
   await openPage(page, 'connections');
-  await page.locator('.conn-row', { hasText: name }).click();
+  await page.locator('.conn-row', { hasText: name }).dblclick();
   await expect.poll(() => calls).toEqual(['open']);
   await expect(page.getByTestId('ssh-tab')).toHaveCount(1);
   await page.getByRole('button', { name: 'Reconnect', exact: true }).click();

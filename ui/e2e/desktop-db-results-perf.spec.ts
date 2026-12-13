@@ -115,7 +115,7 @@ async function openAndRun(page: Page, statement: string): Promise<void> {
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
   const c = page.locator('.conn-list .tr-title', { hasText: CONN });
   await expect(c.first()).toBeVisible({ timeout: 30_000 });
-  await c.first().click();
+  await c.first().dblclick();
   const content = page.locator('.qe-edit .cm-content');
   await expect(content).toBeVisible({ timeout: 20_000 });
   await content.click();

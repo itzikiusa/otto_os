@@ -91,7 +91,7 @@ async function openMongo(page: Page): Promise<void> {
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
   const conn = page.locator('.conn-list .tr-title', { hasText: 'e2e-mongodb' });
   await expect(conn.first()).toBeVisible({ timeout: 30_000 });
-  await conn.first().click();
+  await conn.first().dblclick();
   // Connected, in words, with the server version: the capabilities are in.
   await expectDbConnected(page, 'MongoDB');
 }

@@ -168,7 +168,7 @@ test('pull refresh reloads connections and schema without changing scope or runn
 
 test('expansion does not select a database, Run and variable prompts name and bind the active target', async ({ page }) => {
   await setup(page, 1400);
-  await row(page, 1).locator('.tr-main').click();
+  await row(page, 1).locator('.tr-main').dblclick();
   const run = page.getByTestId('page-header').locator('.btn.primary');
   const queries: {node: string|null}[] = [];
   page.on('request', r => { if (r.url().endsWith('/db/query')) queries.push(r.postDataJSON()); });

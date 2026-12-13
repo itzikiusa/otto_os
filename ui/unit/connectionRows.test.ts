@@ -188,3 +188,22 @@ test('search selection stays pinned to connection ID when ranked results reorder
   // If selected ID disappears from filtered results, fall back to first match.
   assert.equal(resolveActiveSearchItem([items[0], items[2]], 'c2')?.id, 'c1');
 });
+
+test('pins are unique, precede connected sections, and leave each original folder intact', () => {
+  const sections = [sec('alpha', 'Alpha'), sec('beta', 'Beta')];
+  const items = [
+    fromConnection(conn({ id: 'one', name: 'Warehouse', section_id: 'alpha', pinned: true })),
+    fromConnection(conn({ id: 'two', name: 'Live', section_id: 'beta' })),
+    fromConnection(conn({ id: 'three', name: 'Accounts', pinned: true })),
+  ];
+  const groups = groupItems(items, sections, false, i => i.id === 'two');
+  assert.deepEqual(groups.map(g => g.label), ['Pinned', 'Beta', 'Alpha']);
+  assert.deepEqual(groups.flatMap(g => g.items.map(i => i.id)), ['three', 'one', 'two']);
+  assert.equal(groups[2].allPinned, true);
+  assert.equal(groups[0].items[1].sectionId, 'alpha');
+  const filtered = rankItems(items, { q: '', kind: 'all', section: 'alpha' }, sections);
+  assert.deepEqual(groupItems(filtered, sections, true).map(g => g.label), ['Pinned']);
+  assert.deepEqual(groupItems(items, [], false).map(g => g.label), ['Pinned', 'Other connections']);
+  assert.deepEqual(groupItems(items, [], false, undefined, () => true).map(g => g.label), ['Pinned']);
+  assert.deepEqual(groupItems(items, [], false, undefined, () => false).map(g => g.label), [null]);
+});

@@ -90,7 +90,7 @@ async function openConnection(page: Page, name: string): Promise<void> {
   // The list is its own page: from the workbench, go back to it first.
   await page.locator('.conn-list, .db-root').first().waitFor();
   if (await page.locator('.db-root').isVisible()) await page.getByRole('button', { name: 'All connections', exact: true }).click();
-  await page.locator('.conn-list .tr-title', { hasText: name }).first().click();
+  await page.locator('.conn-list .tr-title', { hasText: name }).first().dblclick();
   await expect(page.getByTestId('page-header').locator('h1')).toHaveText(name);
   await expect(page.locator('.query-editor')).toBeVisible();
 }

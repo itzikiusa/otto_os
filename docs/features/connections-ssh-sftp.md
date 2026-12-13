@@ -2,16 +2,17 @@
 
 A **Connection** is a saved, reusable profile for reaching a remote endpoint —
 an SSH host, a MySQL / PostgreSQL / Redis / MongoDB / ClickHouse server, or any
-custom CLI. **Connections is the single sidebar entry** — `#/connections`
-opens the DB-workbench page whose sidebar tree is the unified hub: every
-connection kind AND Kafka broker clusters in ONE shared section tree
-(migration `0095` merged the broker folders in), per-kind glyphs + a `kind`
-tag on each row, and type-filter chips (All / SSH / MySQL / PostgreSQL /
-Redis / MongoDB / ClickHouse / Kafka / Custom). Opens route by type —
-SSH/custom → terminal session, DB kinds → the workbench (right-click keeps
-"Open terminal client" and SSH rows keep "Browse files (SFTP)"), clusters →
-the Message Brokers view (`#/brokers`, reached from here; it has no sidebar
-entry of its own, and neither does `#/database`, which stays as an alias).
+custom CLI. **Connections** opens the saved library at `#/connections`.
+The list groups profiles and Kafka clusters by section. Use search or **Filter**
+to narrow the list by kind or section. Compact view is the default. Turn off
+**⋯ → Compact view** for more space between rows on this device.
+
+On desktop, click a row to see the target, environment, last check and last
+opening time. Selecting a row does not connect or test it. Double-click, press
+Enter on a row or use **Open** in the details pane to connect. On phones and
+tablets without a details pane, tap to open or use **⋯ → Show details** first.
+A database opens in the workbench. SSH and custom profiles start a terminal,
+and Kafka clusters open the broker view.
 Opening an authorized SSH/custom profile drops you into a **live terminal session**
 sitting side-by-side with your agents (same session machinery), driven by the system client binary
 (`ssh`, `mysql`, `redis-cli`, `mongosh`, `clickhouse-client`, …). The very same
@@ -232,11 +233,16 @@ a stale result.
 
 ### Pinning & recency
 
-`PATCH /connections/{id}/pin` `{pinned: bool}` sets a stored `pinned` flag on
-the connection, and opening a connection stamps `last_opened_at`. Both are kept
-for API clients and a future sidebar group, but the current UI doesn't read
-either: there is no **Pinned** group, and the connections list keeps its own
-section order.
+Use **Pin** in the details pane or **⋯ → Pin to top** on a row. Pinned
+connections appear once at the top of the library. **Unpin** returns a row to
+its original section. Section filters still include pinned profiles. Search
+keeps the best match first.
+
+A saved profile pin is shared with everyone who sees that connection. It uses
+`PATCH /connections/{id}/pin` with `{pinned: bool}` and requires edit access.
+Kafka pins are stored on this device for the current user and workspace.
+Opening a connection records `last_opened_at`. Previewing a target leaves that
+time unchanged.
 
 ---
 

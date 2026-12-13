@@ -50,7 +50,7 @@ test.beforeEach(async ({ page }, testInfo) => {
 async function openConn(page: Page): Promise<void> {
   await page.goto('/#/database');
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
-  await page.locator('.conn-list .tr-title', { hasText: CONN }).first().click();
+  await page.locator('.conn-list .tr-title', { hasText: CONN }).first().dblclick();
   await expect(page.locator('.query-editor')).toBeVisible({ timeout: 20_000 });
 }
 

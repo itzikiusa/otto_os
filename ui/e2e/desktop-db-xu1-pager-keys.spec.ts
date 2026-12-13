@@ -21,7 +21,7 @@ async function open(page: Page, tag: string): Promise<{ queries: { statement: st
     localStorage.setItem('otto_rail_expanded', '0');
   }, workspaceId);
   await page.goto('/#/database');
-  await page.locator('.conn-list .tr-title', { hasText: name }).click();
+  await page.locator('.conn-list .tr-title', { hasText: name }).dblclick();
   return { queries };
 }
 

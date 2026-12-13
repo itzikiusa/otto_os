@@ -50,7 +50,7 @@ test.beforeEach(async ({ page }) => {
 
 async function openWorkbench(page: import('@playwright/test').Page): Promise<void> {
   await openPage(page, 'database');
-  await page.locator(`.conn-row[data-connection-id="${mysqlConn}"] .tr-title`).click();
+  await page.locator(`.conn-row[data-connection-id="${mysqlConn}"] .tr-title`).dblclick();
   await expect(page.locator('.schema-tree')).toBeVisible({ timeout: 30_000 });
 }
 

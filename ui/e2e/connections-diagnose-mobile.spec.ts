@@ -12,7 +12,12 @@ test.use({ serviceWorkers: 'block' });
 test('the diagnosis thread is a full-height sheet on small screens', async ({ page }) => {
   const f = await seedDiagnose(page);
   await openPage(page, 'connections');
-  await page.locator('.conn-row', { hasText: f.name }).first().click();
+  await page.locator('.conn-row', { hasText: f.name }).first().tap();
+  // A landscape tablet with a visible details pane previews on the first tap.
+  if ((page.viewportSize()?.width ?? 0) > 1024) {
+    const preview = page.getByRole('region', { name: 'Connection details' });
+    await preview.getByRole('button', { name: `Open ${f.name} in workbench` }).tap();
+  }
 
   const panel = page.getByTestId('ssh-exit-panel');
   await expect(panel.getByTestId('ssh-exit-message')).toContainText('Could not resolve', { timeout: 20_000 });

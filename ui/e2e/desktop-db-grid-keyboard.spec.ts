@@ -20,7 +20,7 @@ test('Enter commits a cell draft once and Escape cancels a later edit', async ({
     localStorage.setItem('otto_rail_expanded', '0');
   }, workspaceId);
   await page.goto('/#/database');
-  await page.locator('.conn-list .tr-title', { hasText: name }).click();
+  await page.locator('.conn-list .tr-title', { hasText: name }).dblclick();
   const editor = page.locator('.qe-edit .cm-content');
   await expect(editor).toBeVisible();
   await editor.click();
@@ -84,7 +84,7 @@ test('rerunning the same result columns preserves the grid scroll position', asy
     localStorage.setItem('otto_rail_expanded', '0');
   }, workspaceId);
   await page.goto('/#/database');
-  await page.locator(`.conn-row[data-connection-id="${connId}"] .tr-title`).click();
+  await page.locator(`.conn-row[data-connection-id="${connId}"] .tr-title`).dblclick();
   const editor = page.locator('.qe-edit .cm-content');
   await expect(editor).toBeVisible();
   await editor.click();
@@ -132,7 +132,7 @@ async function openRows(page: import('@playwright/test').Page, n: number, statem
   } }));
   await page.addInitScript((id) => { localStorage.setItem('otto_workspace', id); localStorage.setItem('otto_rail_expanded', '0'); }, workspaceId);
   await page.goto('/#/database');
-  await page.locator('.conn-list .tr-title', { hasText: name }).click();
+  await page.locator('.conn-list .tr-title', { hasText: name }).dblclick();
   const editor = page.locator('.qe-edit .cm-content');
   await editor.click();
   await page.keyboard.press('ControlOrMeta+A');
@@ -234,7 +234,7 @@ test('the Mongo filter bar leaves the rest of the editor buffer alone', async ({
   });
   await page.addInitScript((id) => { localStorage.setItem('otto_workspace', id); localStorage.setItem('otto_rail_expanded', '0'); }, workspaceId);
   await page.goto('/#/database');
-  await page.locator('.conn-list .tr-title', { hasText: name }).click();
+  await page.locator('.conn-list .tr-title', { hasText: name }).dblclick();
   const editor = page.locator('.qe-edit .cm-content');
   await editor.click();
   await page.keyboard.press('ControlOrMeta+A');
@@ -279,7 +279,7 @@ test('Messages lists every statement of a batch and opens one', async ({ page },
   } }));
   await page.addInitScript((id) => { localStorage.setItem('otto_workspace', id); localStorage.setItem('otto_rail_expanded', '0'); }, workspaceId);
   await page.goto('/#/database');
-  await page.locator('.conn-list .tr-title', { hasText: name }).click();
+  await page.locator('.conn-list .tr-title', { hasText: name }).dblclick();
   await page.locator('.qe-edit .cm-content').click();
   await page.keyboard.insertText('SELECT 1;\nSELECT 2;\nSELECT 3;\nSELECT 4;\nSELECT 5');
   await page.keyboard.press('ControlOrMeta+Shift+Enter');
