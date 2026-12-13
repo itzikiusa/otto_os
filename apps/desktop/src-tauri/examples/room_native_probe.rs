@@ -1,7 +1,9 @@
 //! Isolated acceptance fixture: production room window and ACL, no Otto startup.
 //! Run through scripts/room-media-probe/native.py, never the installed app.
+// The shared module also exports the paired-computer window API. This
+// standalone example exercises only its room-invitation entry points.
 #[path = "../src/room_trust.rs"]
-mod room_trust;
+pub mod room_trust;
 #[path = "../src/rooms.rs"]
 mod rooms;
 
