@@ -69,3 +69,14 @@ test('a released stub keeps columns, drops rows and is recognised by identity', 
   assert.equal(releasedRows(stub), 3);
   assert.equal(r.rows.length, 3);
 });
+
+test('accounting for cache growth preserves recency and never revives a closed tab', () => {
+  const b = new ResultBudget(10 * MB);
+  b.note('old', 4 * MB);
+  b.note('new', 4 * MB);
+  b.resize('new', 5 * MB);
+  b.resize('old', 6 * MB);
+  b.resize('closed', 4 * MB);
+  assert.equal(b.total, 11 * MB);
+  assert.deepEqual(b.pick(new Set()), ['old']);
+});

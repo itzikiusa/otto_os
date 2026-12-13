@@ -5,6 +5,11 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.7.22
+
+- **Open database tabs immediately.** Select Rows opens the editor and runs a plain `SELECT *` without waiting for table metadata. Clicking a table again reuses its preview. Add your own `ORDER BY` when you need a specific order across pages.
+- **Copy INSERTs without NULLs.** Choose **INSERT without NULLs** in the row menu or beside **Copy as INSERT** to let database defaults apply. Each row keeps its own non-NULL values, including zeros and empty strings. The original action still includes every column. Both open a draft for review.
+
 ### What's new in 0.7.21
 
 - **Find repositories faster in the IDE.** The primary project stays first. Attached folders sort by name in Files, the workspace picker, project settings, Run and Git. Numbers sort naturally, so `repo2` comes before `repo10`. Saved project paths and attachment order stay intact.

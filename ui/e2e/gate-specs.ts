@@ -35,6 +35,7 @@ export const DB_PR_SPECS = [
   'desktop-db-error-panel.spec.ts',
   'desktop-db-grid-keyboard.spec.ts',
   'desktop-db-grid-range.spec.ts',
+  'desktop-db-query-open.spec.ts',
 ] as const;
 
 /** Mobile specs run in `e2e-nightly.yml` (kept empty on PR/main critical CI). */

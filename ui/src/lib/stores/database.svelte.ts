@@ -520,9 +520,8 @@ export class DatabaseStore {
   // ── Tab management ──────────────────────────────────────────────────────
   newTab(statement = ''): void {
     this.tabs = [...this.tabs, blankTab(statement)];
-    this.activeTab = this.tabs.length - 1;
     this.mainTab = 'query';
-    this.persist.persistTabs();
+    this.switchTab(this.tabs.length - 1);
   }
   switchTab(i: number): void {
     if (i >= 0 && i < this.tabs.length) {

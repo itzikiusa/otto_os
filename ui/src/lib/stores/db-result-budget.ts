@@ -121,6 +121,11 @@ export class ResultBudget {
   note(uid: string, bytes: number): void {
     this.entries.set(uid, { bytes, seen: ++this.tick });
   }
+  /** A size refresh is not a visit. Preserve the last actual view order. */
+  resize(uid: string, bytes: number): void {
+    const e = this.entries.get(uid);
+    if (e) e.bytes = bytes;
+  }
   /** Mark a tab as just viewed (tab / connection switch). */
   touch(uid: string): void {
     const e = this.entries.get(uid);
