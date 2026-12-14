@@ -20,6 +20,7 @@
   });
 
   const SystemLoad = lazyComponent(() => import('./SystemLoad.svelte'));
+  const RecentPerformance = lazyComponent(() => import('./RecentPerformance.svelte'));
   const table = $derived(operationTable(t.overview?.operations ?? [], t.operationModule, t.slowOnly ? t.slowThresholdMs : null, t.operationPage));
   const date = (n: number | null | undefined) => (n ? new Date(n * 1000).toLocaleString() : 'Not yet');
   const active = $derived(t.suggestions.filter((s) => !s.dismissed));
@@ -105,6 +106,7 @@
 </script>
 
 <section class="otto-usage" aria-label="Otto application usage">
+  <LazyMount lazy={RecentPerformance} what="recent performance" variant="compact" />
   {#if usage.status?.available}
     <details class="system" bind:open={usageUi.systemOpen}>
       <summary>System and Otto daemon CPU and memory</summary>

@@ -53,8 +53,17 @@ impl AutomationCtx for ServerCtx {
     fn scheduled_tasks(&self) -> &ScheduledTasksRepo {
         &self.scheduled_tasks
     }
+    fn admit_unattended(&self) -> BoxFut<'_, Result<()>> {
+        Box::pin(crate::budget::unattended::admit(self))
+    }
     fn security_scan_tick(&self) -> BoxFut<'_, Result<()>> {
-        Box::pin(async move { otto_ide::http::security::scheduled_tick(self).await })
+        Box::pin(async move {
+            let (scheduled, reminders) = tokio::join!(
+                otto_ide::http::security::scheduled_tick(self),
+                otto_ide::http::review_tasks::remind_due(self)
+            );
+            scheduled.and(reminders)
+        })
     }
     fn resolve_provider<'a>(
         &'a self,

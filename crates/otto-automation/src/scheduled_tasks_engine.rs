@@ -954,6 +954,7 @@ async fn execute_agent(
     cancel: otto_core::cancel_signal::CancelSignal,
 ) -> ExecResult {
     let _permit = acquire_run_permit().await?;
+    ctx.admit_unattended().await?;
     let cwd = resolve_cwd(ctx, task, &_permit).await?;
     let prompt = build_prompt(ctx, task);
     let model = (!task.model.trim().is_empty()).then_some(task.model.as_str());
@@ -1029,12 +1030,14 @@ async fn execute_agent(
     // The recovery loop kills the attempt and records Stopped only when this
     // flag is set. It is the run's own CancelSignal, not a fresh one.
     let recovery_cancel = cancel.share_flag();
+    let denied = Mutex::new(None);
     let outcome = ctx
         .run_with_recovery(
             max_attempts,
             &RETRY_BACKOFF,
             Some(&recovery_cancel),
-            Box::new(|_attempt| {
+            Box::new(|attempt| {
+                let denied = &denied;
                 let captured = captured_sid.clone();
                 let attempts = attempts.clone();
                 let ws = ws.clone();
@@ -1043,6 +1046,18 @@ async fn execute_agent(
                 let augmented = augmented.clone();
                 let out_path = out_path.clone();
                 crate::box_fut(async move {
+                    if attempt > 0 {
+                        if let Err(reason) = ctx.admit_unattended().await {
+                            *denied.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+                            // No session on this attempt. Leave recovery now and
+                            // preserve the actual reason on the scheduled run.
+                            return RunOutcome {
+                                raw: None,
+                                session_id: None,
+                                reason: None,
+                            };
+                        }
+                    }
                     attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     run_one_agent_session(
                         ctx, &ws, &owner, task, run_id, &cwd, &augmented, &out_path, &captured,
@@ -1085,6 +1100,9 @@ async fn execute_agent(
         canceled: false,
         skipped: false,
     };
+    if let Some(reason) = denied.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(fail(reason));
+    }
     if outcome.errored() {
         return Err(fail(Error::Internal(format!(
             "agent run failed after {attempts} attempt(s): {}",
@@ -1214,6 +1232,7 @@ async fn execute_shell(ctx: &dyn AutomationCtx, task: &ScheduledTask) -> ExecRes
         SHELL_TIMEOUT,
         &RETRY_BACKOFF,
         confine.as_ref(),
+        task.keep_background_jobs,
     )
     .await;
     // A spawn error / timeout on the final attempt → no report.
@@ -1221,7 +1240,10 @@ async fn execute_shell(ctx: &dyn AutomationCtx, task: &ScheduledTask) -> ExecRes
         attempts,
         ..ExecFailure::from(error)
     })?;
-    let report = shell_report(&task.name, &cmd, &run);
+    let mut report = shell_report(&task.name, &cmd, &run);
+    if task.keep_background_jobs && run.status.success() {
+        report.push_str("\n\nThis result covers the foreground command. Background jobs may still be running.\n");
+    }
     let summary = extract_summary(&report);
     if !run.status.success() {
         // Non-zero exit is a run error (so error status applies), but the
@@ -1263,13 +1285,14 @@ async fn run_shell_with_retry(
     timeout: Duration,
     backoff: &[Duration],
     confine: Option<&ShellArgv>,
+    keep_background_jobs: bool,
 ) -> (Result<std::process::Output>, i64) {
     let max_attempts = (1 + max_retries).clamp(1, 6);
     let mut attempts = 0i64;
     let mut last: Option<Result<std::process::Output>> = None;
     for i in 0..max_attempts {
         attempts += 1;
-        let res = run_shell_once(cmd, cwd, timeout, confine).await;
+        let res = run_shell_once(cmd, cwd, timeout, confine, keep_background_jobs).await;
         let exited = res.is_ok();
         last = Some(res);
         if exited {
@@ -1341,6 +1364,7 @@ async fn run_shell_once(
     cwd: &str,
     timeout: Duration,
     confine: Option<&ShellArgv>,
+    keep_background_jobs: bool,
 ) -> Result<std::process::Output> {
     let mut spec = match confine {
         Some((program, args)) => {
@@ -1368,7 +1392,7 @@ async fn run_shell_once(
     let pid = child.id();
     // Dropped mid-run (a user's Stop drops the whole execution): kill the
     // group, not just the shell (kill_on_drop) — its children would run on.
-    let group = GroupKill(pid);
+    let mut group = GroupKill(pid);
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let exited = tokio::sync::Notify::new();
@@ -1377,7 +1401,11 @@ async fn run_shell_once(
         let stderr_grace = exited.notified();
         let status = async {
             let status = child.wait().await;
-            drop(group);
+            // Until successful completion, cancellation (including while
+            // draining output) must still terminate the entire group.
+            if !keep_background_jobs || !status.as_ref().is_ok_and(|s| s.success()) {
+                kill_process_group(group.0.take());
+            }
             exited.notify_waiters();
             status
         };
@@ -1397,7 +1425,10 @@ async fn run_shell_once(
         })
     };
     match tokio::time::timeout(timeout, capture).await {
-        Ok(Ok(out)) => Ok(out),
+        Ok(Ok(out)) => {
+            group.0 = None;
+            Ok(out)
+        }
         Ok(Err(e)) => Err(Error::Internal(format!("shell: {e}"))),
         Err(_) => Err(Error::Internal(format!(
             "shell command timed out after {}s (killed)",
@@ -2635,6 +2666,7 @@ mod tests {
             "/tmp",
             Duration::from_secs(10),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -2668,7 +2700,7 @@ mod tests {
         let cwd_s = cwd.to_string_lossy().to_string();
         let cmd = format!("echo in > inside.txt; echo out > '{}'", outside.display());
         let argv = policy.wrap("/bin/sh", &["-c".to_string(), cmd.clone()]);
-        let out = run_shell_once(&cmd, &cwd_s, Duration::from_secs(20), Some(&argv))
+        let out = run_shell_once(&cmd, &cwd_s, Duration::from_secs(20), Some(&argv), false)
             .await
             .unwrap();
         assert!(cwd.join("inside.txt").exists(), "cwd must stay writable");
@@ -2707,7 +2739,7 @@ mod tests {
             vec!["-c".into(), "printf %s \"$OTTO_S304_PROBE\"".into()],
         );
         let cwd_s = cwd.path().to_string_lossy();
-        let out = run_shell_once("", &cwd_s, Duration::from_secs(10), Some(&argv))
+        let out = run_shell_once("", &cwd_s, Duration::from_secs(10), Some(&argv), false)
             .await
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "");
@@ -2716,6 +2748,7 @@ mod tests {
             &cwd_s,
             Duration::from_secs(10),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -2803,25 +2836,90 @@ mod tests {
         let zero = [Duration::ZERO];
         // A process that exited may have already changed state. Keep its
         // failed output, but don't repeat the side effects.
-        let (res, attempts) =
-            run_shell_with_retry("exit 3", &cwd, 2, Duration::from_secs(10), &zero, None).await;
+        let (res, attempts) = run_shell_with_retry(
+            "exit 3",
+            &cwd,
+            2,
+            Duration::from_secs(10),
+            &zero,
+            None,
+            false,
+        )
+        .await;
         assert_eq!(attempts, 1);
         let out = res.expect("output captured even when the command fails");
         assert!(!out.status.success());
         // A succeeding command runs exactly once.
-        let (res, attempts) =
-            run_shell_with_retry("exit 0", &cwd, 2, Duration::from_secs(10), &zero, None).await;
+        let (res, attempts) = run_shell_with_retry(
+            "exit 0",
+            &cwd,
+            2,
+            Duration::from_secs(10),
+            &zero,
+            None,
+            false,
+        )
+        .await;
         assert_eq!(attempts, 1);
         assert!(res.unwrap().status.success());
         // max_retries = 0 ⇒ a single attempt even on failure.
-        let (_res, attempts) =
-            run_shell_with_retry("exit 1", &cwd, 0, Duration::from_secs(10), &zero, None).await;
+        let (_res, attempts) = run_shell_with_retry(
+            "exit 1",
+            &cwd,
+            0,
+            Duration::from_secs(10),
+            &zero,
+            None,
+            false,
+        )
+        .await;
         assert_eq!(attempts, 1);
     }
 
     /// F3: a timed-out command is killed WITH its children — the old timeout
     /// only dropped the future, leaving the shell and everything it started
     /// running (one more orphan per retry).
+    #[tokio::test]
+    async fn shell_background_jobs_require_success_and_explicit_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        for (name, keep, code) in [
+            ("default", false, 0),
+            ("kept", true, 0),
+            ("failed", true, 1),
+        ] {
+            let command =
+                format!("(sleep 1; touch {name}) </dev/null >/dev/null 2>&1 & exit {code}");
+            let output = run_shell_once(&command, cwd, Duration::from_secs(4), None, keep)
+                .await
+                .unwrap();
+            assert_eq!(output.status.code(), Some(code));
+        }
+        let stopped = run_shell_once(
+            "(sleep 1; touch stopped) & sleep 8",
+            cwd,
+            Duration::from_secs(6),
+            None,
+            true,
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(150), stopped)
+            .await
+            .is_err());
+        let timed = run_shell_once(
+            "(sleep 1; touch timed) & sleep 8",
+            cwd,
+            Duration::from_millis(150),
+            None,
+            true,
+        )
+        .await;
+        assert!(timed.is_err());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        for name in ["default", "kept", "failed", "stopped", "timed"] {
+            assert_eq!(dir.path().join(name).exists(), name == "kept", "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn shell_timeout_kills_the_whole_process_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -2832,6 +2930,7 @@ mod tests {
             &cwd,
             Duration::from_millis(300),
             None,
+            false,
         )
         .await;
         assert!(res.is_err(), "timed out");

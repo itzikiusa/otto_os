@@ -12,6 +12,7 @@
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
   import type { MenuItem } from '../../../lib/contextmenu.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
+  import { reportAction } from '../../../lib/receipts/send';
   import { loadErrorText } from '../../../lib/loadError';
   import { recallSelection, rememberSelection } from '../../../lib/lastSelection';
   import { isProdEnv } from '../../../lib/confirmProd';
@@ -41,8 +42,7 @@
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { jenkinsOpen, type JenkinsOpenRequest } from '../../../lib/jenkins/jenkinsOpen.svelte';
   import { getJenkinsViewState, setJenkinsViewState, type JenkinsBuildTab } from './jenkinsViewState';
-
-  // Replay (design §4 layer 3) and Diagnose (layer 4) load as their own chunks.
+  const ReportLink = lazyComponent(() => import('../../../lib/components/ReportBacklink.svelte'));
   const Replay = lazyComponent(() => import('../../../lib/jenkins/ReplayModal.svelte'));
   const Diagnose = lazyComponent(() => import('./JenkinsDiagnoseAside.svelte'));
   const FindBuilds = lazyComponent(() => import('./FindBuilds.svelte'));
@@ -53,12 +53,11 @@
     selected: string;
     onselect: (id: string) => void;
     onmanage: () => void;
-    switcher?: Snippet;
-    connectionNotice?: Snippet;
-    /** Every CI connection to switch to (CiPage): the phone's ⋯ "Connection" submenu. */
-    switchItems?: () => MenuItem[];
+    onedit?: () => void;
+    switcher?: Snippet; connectionNotice?: Snippet;
+    phoneItems?: () => MenuItem[];
   }
-  let { connections: controllers, selected: ctrlId, onselect, onmanage, switcher, switchItems, connectionNotice }: Props = $props();
+  let { connections: controllers, selected: ctrlId, onselect, onmanage, onedit, switcher, phoneItems, connectionNotice }: Props = $props();
 
   const hidden = () => document.visibilityState === 'hidden';
   const ctrl = $derived(controllers.find((c) => c.id === ctrlId) ?? controllers[0]);
@@ -80,8 +79,7 @@
   const inputs = new BuildInputs(() => ({ ctrl, job: selected, view: buildStore.view, waiting: pane.waiting }), () => void statusStore.load(ctrl.id, !!popAnchor, isCtrl(ctrl.id)));
   /** One line above the build: the saved build is gone, the newest is shown. */
   let note = $state('');
-  /** Find builds is open, with this first query. */
-  let findQuery = $state<string | null>(null);
+  let findQuery = $state<string | null>(null); // initial query when Find builds is open
   let selected = $state<string | null>(null);
   let jobView = $state<JenkinsJobViewExt | null>(null);
   let jobError = $state('');
@@ -95,13 +93,14 @@
   let phoneOpen = $state(false);
   let paramsOpen = $state(false);
   let paramsBusy = $state(false);
-  let paramsError = $state('');
+  let paramsError = $state.raw<unknown>('');
   let popAnchor = $state<HTMLElement | null>(null);
   let replayOpen = $state(false);
   let linkOpen = $state(false);
   let diagnoseFor = $state<{ job: string; number: number } | null>(null);
   let handedOff = false;
 
+  $effect(() => jenkinsOpen.registerBuild(() => ({ ctrl, job: selected, number: jobView && buildStore.view?.detail.number })));
   const job = $derived(selected ? findJob(treeStore.tree, selected) : null);
   const mayBuild = $derived(canEdit && !!jobView?.can_build);
   const visibleQueued = $derived(
@@ -391,7 +390,7 @@
     paramsBusy = true;
     paramsError = '';
     try {
-      const r = await runStartBuild(targetCtrl, full, jobView.parameters, values, () => mounted && ctrl.id === targetCtrl.id);
+      const r = await runStartBuild(targetCtrl, full, jobView.parameters, values, () => mounted && ctrl.id === targetCtrl.id && selected === full);
       if (!r || !mounted) return;
       if (ctrl.id === targetCtrl.id) paramsOpen = false;
       toasts.success('Build queued', `${full} on ${targetCtrl.name}`);
@@ -399,8 +398,8 @@
       void statusStore.load(targetCtrl.id, !!popAnchor, isCtrl(targetCtrl.id));
       if (r.queue_id !== undefined) follow(full, r.queue_id, targetCtrl.id);
     } catch (e) {
-      if (mounted && ctrl.id === targetCtrl.id && paramsOpen) paramsError = loadErrorText(e);
-      else toastError(`Couldn’t start ${full}`, e);
+      if (mounted && ctrl.id === targetCtrl.id && paramsOpen) paramsError = e;
+      else reportAction(e, `Couldn’t start ${full}`);
     } finally {
       paramsBusy = false;
     }
@@ -535,7 +534,7 @@
     handedOff = true;
     phoneOpen = true;
     await selectJob(req.job, req.number);
-    if (mounted && ctrl.id === req.controller && req.number === undefined) followNew(req.job, ctrl, req);
+    if (mounted && ctrl.id === req.controller && !req.inspectOnly && req.number === undefined) followNew(req.job, ctrl, req);
   }
 
   /** A build started elsewhere (Replay) without its number yet: follow its
@@ -596,9 +595,7 @@
       items.push({ label: 'Copy link', icon: 'link', action: () => void copyWithToast(url, 'Link') });
     }
     if (items.length) items.push({ separator: true });
-    // The phone has no header switcher: every CI connection (Argo CD too) is here.
-    const conns = switchItems?.() ?? [];
-    if (viewport.navDrawer && conns.length > 1) items.push({ label: 'Connection', icon: 'pipeline', hint: ctrl.name, children: conns });
+    if (viewport.navDrawer && phoneItems) items.push(...phoneItems());
     items.push({ label: 'Connections…', icon: 'pipeline', action: onmanage });
     return items;
   }
@@ -606,7 +603,7 @@
 </script>
 
 {#snippet primaryAction()}
-  {#if inputs.pending.length && canEdit}<button type="button" class="btn primary" onclick={() => inputs.review()} data-testid="jk-review-input">Review approval…</button>
+  {#if inputs.pending.length && canEdit}<button type="button" class="btn" class:primary={!viewport.isPhone} onclick={() => inputs.review()} data-testid="jk-review-input">Review approval…</button>
   {:else if mayBuild && job && !isContainer(job)}<button type="button" class="btn primary" onclick={startBuild} data-testid="jk-build-btn">{jobView?.parameters.length ? 'Build…' : 'Build'}</button>{/if}
 {/snippet}
 
@@ -618,10 +615,13 @@
     {/snippet}
     {#snippet actions()}{#if !viewport.isPhone}{@render primaryAction()}{/if}{/snippet}
   </PageHeader>
+  {#if jobView && buildStore.view && ReportLink.component}<ReportLink.component />{/if}
   {@render connectionNotice?.()}
   <PageBody fill padded={false}>
     {#if treeStore.loading || (treeStore.error && treeStore.tree.length === 0)}
-      <LoadState variant="page" empty what="the jobs on {ctrl.name}" loading={treeStore.loading} error={treeStore.error} onretry={() => void loadTree(true)} />
+      <LoadState variant="page" empty what="the jobs on {ctrl.name}" loading={treeStore.loading} error={treeStore.error} onretry={() => void loadTree(true)}>
+        {#snippet errorActions()}{#if onedit}<button type="button" class="btn ci-edit" onclick={onedit}>Edit connection…</button>{/if}{/snippet}
+      </LoadState>
     {:else}
       <ListDetail module="ci" legacy={{ w: 'otto.pane.jenkins.list.w' }} name="Jobs" open={phoneOpen} onback={() => (phoneOpen = false)} empty={treeStore.tree.length === 0} title={selected ? jobLabel(selected).split('/').pop() : undefined}>
         {#snippet list()}
@@ -708,7 +708,7 @@
           {:else if !buildStore.view}
             <LoadState variant="page" empty what="build #{buildStore.number}" loading />
           {:else}
-            <BuildPage {inputs} phoneAction={primaryAction}
+            <BuildPage {inputs} phoneAction={primaryAction} controllerName={ctrl.name} controllerWorkspace={ctrl.workspace_id} oninspect={() => (phoneOpen = true)}
               controller={ctrl.id}
               job={selected}
               builds={jobView?.builds ?? []}

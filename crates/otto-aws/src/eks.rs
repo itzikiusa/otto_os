@@ -503,6 +503,141 @@ fn check_generated_kubeconfig(path: &std::path::Path, alias: &str) -> Result<()>
     otto_core::kubeconfig_policy::check_kubeconfig(&cfg, Some(alias)).map_err(Error::Invalid)
 }
 
+async fn generate_config(
+    svc: &AwsService,
+    a: &AwsAccountRow,
+    name: &str,
+    region_str: &str,
+    alias: &str,
+    id: &Id,
+) -> Result<std::path::PathBuf> {
+    // Otto-owned location: <data_dir>/kube/<fresh ULID>.yaml — no request
+    // field is a path component (see crate::paths).
+    let kube_dir = crate::paths::owned_dir(&svc.data_dir, "kube")?;
+    let path = crate::paths::owned_file(&kube_dir, id, "yaml")?;
+    let path_s = path.to_string_lossy().into_owned();
+
+    let result = async {
+        svc.run(
+            a,
+            Some(region_str),
+            &[
+                "eks",
+                "update-kubeconfig",
+                "--name",
+                name,
+                "--kubeconfig",
+                &path_s,
+                "--alias",
+                alias,
+                "--region",
+                region_str,
+            ],
+        )
+        .await?;
+        let is_file = tokio::fs::metadata(&path)
+            .await
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if !is_file {
+            return Err(Error::Upstream(
+                "aws eks update-kubeconfig produced no kubeconfig file".into(),
+            ));
+        }
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|e| Error::Internal(format!("chmod kubeconfig: {e}")))?;
+        // S11-303: what `aws eks update-kubeconfig` wrote must name an
+        // allow-listed credential plugin (normally `aws eks get-token`) before the
+        // cluster is registered — the token cache re-checks it on every use.
+        let check_path = path.clone();
+        let check_alias = alias.to_owned();
+        tokio::task::spawn_blocking(move || check_generated_kubeconfig(&check_path, &check_alias))
+            .await
+            .map_err(|e| Error::Internal(format!("verify generated kubeconfig: {e}")))?
+    }
+    .await;
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(e);
+    }
+
+    Ok(path)
+}
+
+/// Regenerate from the stored EKS identity. Do not merge into the old
+/// file or use the mutable display name as the EKS cluster name.
+pub async fn refresh_kubeconfig(
+    ctx: &dyn crate::AwsCtx,
+    user: &otto_core::domain::User,
+    cluster: &otto_state::K8sCluster,
+) -> Result<otto_state::K8sCluster> {
+    crate::access::require_setup_authority(user)?;
+    if cluster.source != otto_state::K8sClusterSource::Eks {
+        return Err(Error::Invalid("Expected an EKS cluster".into()));
+    }
+    let account = cluster
+        .aws_account_id
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("The linked AWS account is missing".into()))?;
+    let pool = ctx.pool();
+    crate::access::check(&pool, user, account, "eks_import", None).await?;
+    let svc = AwsService::from_ctx(ctx);
+    let a = svc.get_row(account).await?;
+    let (name, region, alias) = refresh_target(&cluster.params, &cluster.context_name)?;
+    let region = crate::accounts::resolve_region(&a, Some(region))?;
+    let path = generate_config(&svc, &a, name, region, alias, &new_id()).await?;
+    let repo = otto_state::K8sClustersRepo::new(pool);
+    match repo
+        .replace_eks_config(cluster, &path.to_string_lossy())
+        .await
+    {
+        Ok(updated) => {
+            // Only retire a previous Otto-generated file. User files and
+            // unrelated extensions in the kube directory are never removed.
+            if let Some(old) = cluster.kubeconfig_path.as_deref().map(std::path::Path::new) {
+                let dir = svc.data_dir.join("kube");
+                if old != path
+                    && old
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(|stem| crate::paths::owned_file(&dir, stem, "yaml").ok())
+                        .as_deref()
+                        == Some(old)
+                    && repo.list().await.is_ok_and(|rows| {
+                        rows.iter().all(|row| {
+                            row.kubeconfig_path.as_deref().map(std::path::Path::new) != Some(old)
+                        })
+                    })
+                {
+                    let _ = tokio::fs::remove_file(old).await;
+                }
+            }
+            Ok(updated)
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&path).await;
+            Err(e)
+        }
+    }
+}
+
+fn refresh_target<'a>(params: &'a Value, context: &'a str) -> Result<(&'a str, &'a str, &'a str)> {
+    let name = params["eks_cluster"].as_str().unwrap_or_default();
+    validate_cluster_name(name)?;
+    let region = params["eks_region"].as_str().unwrap_or_default();
+    if region.trim().is_empty()
+        || context.is_empty()
+        || context.len() > 200
+        || context.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(Error::Invalid(
+            "Check the saved EKS region and context".into(),
+        ));
+    }
+    Ok((name, region, context))
+}
+
 /// `aws eks update-kubeconfig` into an Otto-owned file + a `k8s_clusters`
 /// row (via [`otto_state::K8sClustersRepo::create`]). `pool` is the daemon DB.
 /// The file is removed again when any step before the row insert fails.
@@ -541,60 +676,8 @@ pub async fn import_kubeconfig(
         .map(str::to_string);
 
     let id = new_id();
-    // Otto-owned location: <data_dir>/kube/<fresh ULID>.yaml — no request
-    // field is a path component (see crate::paths).
-    let kube_dir = crate::paths::owned_dir(&svc.data_dir, "kube")?;
-    let path = crate::paths::owned_file(&kube_dir, &id, "yaml")?;
+    let path = generate_config(svc, a, name, &region_str, &alias, &id).await?;
     let path_s = path.to_string_lossy().into_owned();
-
-    let res = svc
-        .run(
-            a,
-            Some(&region_str),
-            &[
-                "eks",
-                "update-kubeconfig",
-                "--name",
-                name,
-                "--kubeconfig",
-                &path_s,
-                "--alias",
-                &alias,
-                "--region",
-                &region_str,
-            ],
-        )
-        .await;
-    if let Err(e) = res {
-        let _ = tokio::fs::remove_file(&path).await;
-        return Err(e);
-    }
-    let is_file = tokio::fs::metadata(&path)
-        .await
-        .map(|m| m.is_file())
-        .unwrap_or(false);
-    if !is_file {
-        return Err(Error::Upstream(
-            "aws eks update-kubeconfig produced no kubeconfig file".into(),
-        ));
-    }
-    tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-        .await
-        .map_err(|e| Error::Internal(format!("chmod kubeconfig: {e}")))?;
-    // S11-303: what `aws eks update-kubeconfig` wrote must name an
-    // allow-listed credential plugin (normally `aws eks get-token`) before the
-    // cluster is registered — the token cache re-checks it on every use.
-    let check_path = path.clone();
-    let check_alias = alias.clone();
-    let check_res =
-        tokio::task::spawn_blocking(move || check_generated_kubeconfig(&check_path, &check_alias))
-            .await
-            .map_err(|e| Error::Internal(format!("verify generated kubeconfig: {e}")))?;
-    if let Err(e) = check_res {
-        let _ = tokio::fs::remove_file(&path).await;
-        return Err(e);
-    }
-
     let params = serde_json::json!({ "eks_region": region_str, "eks_cluster": name });
     let row = otto_state::K8sClustersRepo::new(pool.clone())
         .create(otto_state::NewK8sCluster {
@@ -664,6 +747,23 @@ impl From<otto_state::K8sCluster> for K8sCluster {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_preserves_saved_identity_and_rejects_incomplete_targets() {
+        let params = serde_json::json!({"eks_cluster":"orders","eks_region":"eu-west-1"});
+        assert_eq!(
+            refresh_target(&params, "otto-orders").unwrap(),
+            ("orders", "eu-west-1", "otto-orders")
+        );
+        for key in ["eks_cluster", "eks_region"] {
+            let mut missing = params.clone();
+            missing[key] = Value::Null;
+            assert!(refresh_target(&missing, "otto-orders").is_err());
+        }
+        for context in ["", "wrong\ncontext", " "] {
+            assert!(refresh_target(&params, context).is_err());
+        }
+    }
 
     /// S11-303: the EKS import registers only a kubeconfig whose context
     /// authenticates with an allow-listed plugin (`aws eks get-token`).

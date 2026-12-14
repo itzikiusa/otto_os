@@ -32,6 +32,7 @@ mod pricing;
 mod schema;
 pub mod tailer;
 mod types;
+pub mod unattended;
 
 /// `workspace_id` assigned to usage recorded from transcripts that don't map to
 /// any Otto session (the user's own Claude/codex runs). Recorded for a complete

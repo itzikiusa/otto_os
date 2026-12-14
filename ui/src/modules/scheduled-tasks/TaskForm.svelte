@@ -4,6 +4,7 @@
   import PathField from '../../lib/components/PathField.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import BackgroundJobs from './BackgroundJobs.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { confirmOutward, destWho } from '../../lib/confirmOutward';
@@ -116,6 +117,7 @@
   let fSandbox = $state<'none' | 'worktree'>('none');
   let fMaxRetries = $state(0);
   let fNotifyOnChange = $state(false);
+  let fKeepJobs = $state(false);
   let fDestType = $state<'none' | 'slack' | 'telegram' | 'email' | 'webhook'>('none');
   let fChatId = $state('');
   let fEmailTo = $state('');
@@ -186,6 +188,7 @@
     fSandbox = 'none';
     fMaxRetries = 0;
     fNotifyOnChange = false;
+    fKeepJobs = false;
     fDestType = 'none';
     fChatId = '';
     fEmailTo = '';
@@ -203,7 +206,7 @@
 
   function formState(): string {
     return JSON.stringify([fName, fPrompt, fSkill, fKind, fProvider, fModel, fWorkflowId, fCadence, fEveryMin, fAt, fWeekday,
-      fCronExpr, fRunAt, fTimezone, fSandbox, fMaxRetries, fNotifyOnChange, fDestType, fChatId, fEmailTo, fUrl, fEnabled, fCwd]);
+      fCronExpr, fRunAt, fTimezone, fSandbox, fMaxRetries, fNotifyOnChange, fKeepJobs, fDestType, fChatId, fEmailTo, fUrl, fEnabled, fCwd]);
   }
 
   export function startCreate(): void {
@@ -318,6 +321,7 @@
     fSandbox = t.sandbox === 'worktree' ? 'worktree' : 'none';
     fMaxRetries = t.max_retries ?? 0;
     fNotifyOnChange = !!t.notify_on_change;
+    fKeepJobs = !!t.keep_background_jobs;
     const d = t.destination ?? {};
     const dt = (d.type as string) ?? 'none';
     fDestType = ['slack', 'telegram', 'email', 'webhook'].includes(dt) ? (dt as typeof fDestType) : 'none';
@@ -515,6 +519,7 @@
       sandbox: fSandbox,
       max_retries: fMaxRetries,
       notify_on_change: fNotifyOnChange,
+      keep_background_jobs: fKind === 'agent_prompt' && fProvider === 'shell' && fKeepJobs,
       ...(fKind === 'workflow' ? { workflow_id: fWorkflowId.trim() || null } : {}),
     };
     const wsId = ws.currentId;
@@ -705,6 +710,7 @@
         <span>Working dir (optional)</span>
         <PathField bind:value={fCwd}><input dir="ltr" class="input" bind:value={fCwd} placeholder="dir to run the command in" /></PathField>
       </label>
+      <BackgroundJobs bind:checked={fKeepJobs} />
     {/if}
 
     <div class="task-switch">

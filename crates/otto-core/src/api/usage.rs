@@ -8,6 +8,47 @@ use super::*;
 // Usage budgets (spend caps, opt-in enforcement)
 // ---------------------------------------------------------------------------
 
+/// The selected subscription window is the reference for the whole daemon.
+/// Times are local YYYY-MM-DDTHH:MM values in the IANA zone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnattendedBudget {
+    pub login: String,
+    pub window: String,
+    pub reserve_percent: u8,
+    pub interval_minutes: u16,
+    pub timezone: String,
+    pub stop_at: String,
+    pub renew_until: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UnattendedUpdate {
+    Enable { config: UnattendedBudget },
+    Disable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnattendedWindow {
+    pub login: String,
+    pub window: String,
+    pub label: String,
+    pub left_percent: Option<f64>,
+    pub observed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnattendedStatus {
+    pub config: Option<UnattendedBudget>,
+    pub windows: Vec<UnattendedWindow>,
+    pub checked_at: chrono::DateTime<chrono::Utc>,
+    pub paused_reason: Option<String>,
+    pub valid_until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// Per-workspace spend cap (USD over the budget window).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkspaceBudget {

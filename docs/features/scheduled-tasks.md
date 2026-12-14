@@ -588,3 +588,15 @@ tool itself must also be enabled in the Otto Server tab.
   `crates/otto-mcp/src/outward/`,
   `crates/otto-state/migrations/0084_scheduled_tasks.sql` (+ `0086_scheduled_tasks_v2.sql`),
   `ui/src/modules/scheduled-tasks/`.
+
+## Let a shell dispatch a background job
+
+Choose the Shell provider and enable **Keep background jobs running after success**
+when the command deliberately starts a separate job. Existing tasks leave this
+setting off. A nonzero exit, timeout or Stop during execution still ends the
+process group. Switching providers clears the setting when saved.
+
+A successful run means the launcher finished. Its background work can still
+be running when the next schedule starts. Give the job its own log and prevent
+overlap if it cannot run twice. Otto cannot stop the job after releasing it.
+The task’s existing sandbox and environment policy still apply.

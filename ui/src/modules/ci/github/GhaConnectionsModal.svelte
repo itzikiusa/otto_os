@@ -23,15 +23,16 @@
   interface Props {
     connections: GhaConnection[];
     startAdding?: boolean;
+    editId?: string;
     onchange: () => void;
     onclose: () => void;
   }
-  let { connections, startAdding = false, onchange, onclose }: Props = $props();
+  let { connections, startAdding = false, editId, onchange, onclose }: Props = $props();
 
   const canEdit = $derived(auth.can('ci', 'edit'));
   const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
-  let editing = $state<GhaConnection | 'new' | null>(untrack(() => (startAdding ? 'new' : null)));
+  let editing = $state<GhaConnection | 'new' | null>(null);
   let accountId = $state('');
   let name = $state('');
   let repos = $state<string[]>([]);
@@ -45,7 +46,8 @@
     accountsError = '';
     try {
       accounts = await ghaApi.accounts();
-      if (!accountId && accounts.length) accountId = accounts[0].id;
+      if (editing === 'new' && !accountId && accounts.length) accountId = accounts[0].id;
+      if (accountId && !accounts.some(a => a.id === accountId)) accountId = '';
     } catch (e) {
       accountsError = loadErrorText(e);
     }
@@ -85,17 +87,22 @@
     name = c === 'new' ? '' : c.name;
     repos = c === 'new' ? [] : [...c.repos];
     prodPattern = c === 'new' ? 'prod' : c.prod_pattern;
-    accountId = c === 'new' ? (accounts?.[0]?.id ?? '') : c.account_id;
+    accountId = c === 'new' ? (accounts?.[0]?.id ?? '') : c.account_missing ? '' : c.account_id;
     query = '';
     found = [];
     void loadAccounts().then(find);
   }
-  if (untrack(() => startAdding)) openForm('new');
+  untrack(() => {
+    if (!canEdit) return;
+    const target = connections.find(c => c.id === editId);
+    if (target) openForm(target);
+    else if (startAdding) openForm('new');
+  });
 
   const typed = $derived(query.trim());
   const canType = $derived(REPO_RE.test(typed) && !repos.includes(typed));
   const toggleRepo = (r: string) => (repos = repos.includes(r) ? repos.filter((x) => x !== r) : [...repos, r]);
-  const canSave = $derived(!busy && !!accountId && repos.length > 0 && repos.length <= 50);
+  const canSave = $derived(!busy && !accountsError && !!accounts?.some(a => a.id === accountId) && repos.length > 0 && repos.length <= 50);
 
   async function save(): Promise<void> {
     busy = true;
@@ -164,6 +171,7 @@
       <div class="field">
         <label for="gc-account">GitHub account</label>
         <select id="gc-account" class="input" bind:value={accountId} onchange={find}>
+          {#if !accountId}<option value="" disabled>Choose a GitHub account</option>{/if}
           {#each accounts as a (a.id)}<option value={a.id}>{a.label} · {a.username}</option>{/each}
         </select>
       </div>
@@ -180,7 +188,7 @@
             {/each}
           </ul>
         {/if}
-        <input id="gc-find" class="input mono" dir="ltr" type="search" bind:value={query} oninput={find} placeholder="Search your repositories, or type owner/name" autocapitalize="off" spellcheck={false} data-testid="gha-repo-find" />
+        <input id="gc-find" class="input mono" dir="ltr" type="search" bind:value={query} oninput={find} placeholder="Search or type owner/name" autocapitalize="off" spellcheck={false} data-testid="gha-repo-find" />
         {#if canType}<button type="button" class="btn small add" onclick={() => { repos = [...repos, typed]; query = ''; find(); }}>Add {typed}</button>{/if}
         {#if noNamespace}
           <p class="hint">Type each repository as owner/name. To pick from this account’s repositories, set its namespace in Settings ▸ Git accounts.</p>

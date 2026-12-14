@@ -605,18 +605,12 @@ async fn import_writes_a_private_kubeconfig_and_validates_it() {
             0o700
         );
     }
-    // kubectl was pointed at the new file, never at ~/.kube/config.
-    let last = argv_log()
-        .into_iter()
-        .rev()
-        .find(|l| l.contains("config view"))
-        .unwrap();
+    // Parallel tests share the fake's log. Match this import by its unique
+    // path, even if another test has already run its own config view.
+    let expected = format!("--kubeconfig {} config view -o json", path.display());
     assert!(
-        last.starts_with(&format!(
-            "--kubeconfig {} config view -o json",
-            path.display()
-        )),
-        "{last}"
+        argv_log().iter().any(|line| line.starts_with(&expected)),
+        "missing import command: {expected}"
     );
 
     // Explicit context + its namespace from the file.
@@ -803,13 +797,17 @@ async fn resources_pods_are_normalised_and_merged_with_metrics() {
     let crash = items.iter().find(|r| r["name"] == "worker-crash").unwrap();
     assert_eq!(crash["status"], "CrashLoopBackOff");
     assert_eq!(crash["health"], "bad");
-    // Tests share one argv log (PATH is process-global), so match the exact
-    // line for THIS cluster's kubeconfig instead of "the last get pods".
-    let want = format!("--kubeconfig {} --context kind-kind --request-timeout 20s get pods -o json -n shop -l app=web", c["kubeconfig_path"].as_str().unwrap());
-    assert!(argv_log().iter().any(|l| l == &want), "missing {want}");
-    assert!(argv_log()
-        .iter()
-        .any(|l| l.ends_with("get --raw /apis/metrics.k8s.io/v1beta1/namespaces/shop/pods")));
+    // The cache test also reads shop's pod metrics. Match this cluster's
+    // complete command each time, including after the second request.
+    let assert_ran = |command: &str| {
+        let expected = format!(
+            "--kubeconfig {} --context kind-kind --request-timeout 20s {command}",
+            c["kubeconfig_path"].as_str().unwrap()
+        );
+        assert!(argv_log().contains(&expected), "missing {expected}");
+    };
+    assert_ran("get pods -o json -n shop -l app=web");
+    assert_ran("get --raw /apis/metrics.k8s.io/v1beta1/namespaces/shop/pods");
 
     // Free-text filter + all namespaces.
     let (_, body, _) = call(
@@ -821,9 +819,7 @@ async fn resources_pods_are_normalised_and_merged_with_metrics() {
     )
     .await;
     assert_eq!(body["items"].as_array().unwrap().len(), 1);
-    assert!(argv_log()
-        .iter()
-        .any(|l| l.ends_with("get pods -o json -A")));
+    assert_ran("get pods -o json -A");
 
     // Unknown kind ⇒ 400.
     let (st, _, _) = call(

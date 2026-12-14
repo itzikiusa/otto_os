@@ -48,12 +48,13 @@
     selected: string;
     onselect: (id: string) => void;
     onmanage: () => void;
+    onedit?: () => void;
     switcher?: Snippet;
     connectionNotice?: Snippet;
     /** Every CI connection to switch to (CiPage): the phone's ⋯ "Connection" submenu. */
-    switchItems?: () => MenuItem[];
+    phoneItems?: () => MenuItem[];
   }
-  let { connections, selected, onselect, onmanage, switcher, switchItems, connectionNotice }: Props = $props();
+  let { connections, selected, onselect, onmanage, onedit, switcher, phoneItems, connectionNotice }: Props = $props();
 
   const conn = $derived(connections.find((c) => c.id === selected) ?? connections[0]);
   const connId = $derived(conn.id);
@@ -282,8 +283,7 @@
     out.push({ label: 'Copy link', icon: 'link', action: () => void copyWithToast(argoUrl, 'Link') });
     out.push({ separator: true });
     // The phone has no header switcher: every CI connection (Jenkins too) is here.
-    const conns = switchItems?.() ?? [];
-    if (viewport.navDrawer && conns.length > 1) out.push({ label: 'Connection', icon: 'helm', hint: conn.name, children: conns });
+    if (viewport.navDrawer && phoneItems) out.push(...phoneItems());
     out.push({ label: 'Connections…', icon: 'helm', action: onmanage });
     return out;
   }
@@ -306,7 +306,9 @@
   {@render connectionNotice?.()}
   <PageBody fill padded={false}>
     {#if apps.length === 0 && (appsLoading || appsError)}
-      <LoadState variant="page" empty what="the applications on {conn.name}" loading={appsLoading} error={appsError} onretry={() => listPoller?.now()} />
+      <LoadState variant="page" empty what="the applications on {conn.name}" loading={appsLoading} error={appsError} onretry={() => listPoller?.now()}>
+        {#snippet errorActions()}{#if onedit}<button type="button" class="btn ci-edit" onclick={onedit}>Edit connection…</button>{/if}{/snippet}
+      </LoadState>
     {:else}
       <ListDetail module="ci" pane="argocd" name="Apps" open={phoneApp} onback={() => setPhone(false)} empty={apps.length === 0} title={selApp?.name}>
         {#snippet list()}

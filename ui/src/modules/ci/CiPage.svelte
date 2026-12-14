@@ -1,7 +1,6 @@
 <script lang="ts">
   // CI page shell (docs/features/ci.md). Providers share one connection
   // switcher. Each console and dialog loads as a separate chunk.
-  import type { MenuItem } from '../../lib/contextmenu.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -11,27 +10,28 @@
   import { recallSelection, rememberSelection } from '../../lib/lastSelection';
   import { winKey } from '../../lib/win';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { chooseProvider, ciProviders, listConnections, pickEntry, type CiEntry, type CiProvider } from './providers';
+  import { chooseProvider, ciProviders, listConnections, pickEntry, type CiDialog, type CiProvider } from './providers';
 
   const consoles = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.console)]));
-  const dialogs = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.dialog)]));
+  const Dialog = lazyComponent(() => import('./CiConnections.svelte'));
   // Empty state and transient fallback badge stay off the initial `page:ci` bundle (A05).
-  const EmptyState = lazyComponent(() => import('../../lib/components/EmptyState.svelte'));
+  const EmptyState = lazyComponent(() => import('./CiEmpty.svelte'));
   const EnvBadge = lazyComponent(() => import('../../lib/components/EnvBadge.svelte'));
 
   // Raw: replaced whole on every load, and a proxy would break the provider identity.
-  let entries = $state.raw<CiEntry[]>([]);
+  let data = $state.raw<Awaited<ReturnType<typeof listConnections>>>();
+  const entries = $derived(data?.entries ?? []);
   let loading = $state(true);
   let error = $state('');
   // 0.7.1-rc.1 remembered the Jenkins page's controller under its own key.
   // Per window (the main window keeps the 0.7 key).
   const initialSelectedId = recallSelection(winKey('ci.connection')) ?? recallSelection('ci.connection') ?? recallSelection('jenkins.controller');
   let selectedId = $state(initialSelectedId);
-  let dialog = $state<{ provider: CiProvider; adding: boolean } | null>(null);
+  let dialog = $state.raw<CiDialog | null>(null);
   const canAdmin = $derived(auth.can('ci', 'admin'));
   const sel = $derived(pickEntry(entries, selectedId));
   const Console = $derived(sel ? consoles.get(sel.provider.id) : undefined);
-  const Dialog = $derived(dialog ? dialogs.get(dialog.provider.id) : undefined);
+  const menu = $derived(data?.menu(entries, sel, select, request => (dialog = request), add));
   const mine = (p: CiProvider) => entries.filter((e) => e.provider.id === p.id).map((e) => e.connection);
 
   // Prefetch the remembered provider console chunk in parallel with controller
@@ -51,7 +51,7 @@
       const next = await listConnections();
       if (mine !== request) return;
       selectedId = sel?.connection.id ?? selectedId;
-      entries = next.entries;
+      data = next;
       error = next.error;
       if (sel) rememberSelection('ci.provider', sel.provider.id);
     } catch (e) {
@@ -83,47 +83,36 @@
     window.addEventListener('otto:ci-select', on);
     return () => window.removeEventListener('otto:ci-select', on);
   });
-  const manage = () => (dialog = { provider: sel?.provider ?? ciProviders[0], adding: false });
-
-  // Every connection of every provider (+ Add connection… for an admin): the
-  // header's switcher, and on a phone each console's ⋯ "Connection" submenu.
-  function switchItems(): MenuItem[] {
-    const items: MenuItem[] = entries.map(({ provider, connection: c }) => ({
-      label: c.environment === 'prod' ? `${c.name} · prod` : c.name,
-      checked: c.id === sel?.connection.id,
-      hint: provider.label,
-      action: () => select(c.id),
-    }));
-    if (canAdmin) items.push({ separator: true }, { label: 'Add connection…', icon: 'plus', action: () => void add() });
-    return items;
-  }
-  const pick = (e: MouseEvent): void => ctxMenu.show(e, switchItems());
-
-  const more = () => [{ label: 'Connections…', icon: 'pipeline' as const, action: manage }];
+  const manage = () => (dialog = { provider: sel?.provider ?? ciProviders[0] });
+  const pick = (e: MouseEvent): void => ctxMenu.show(e, menu?.items() ?? []);
+  const more = () => [
+    ...(menu?.editable.length ? [menu.edit] : []),
+    { label: 'Connections…', icon: 'pipeline' as const, action: manage },
+  ];
 </script>
 
 <div class="ci-page" data-testid="jenkins-page">
   {#if sel && Console?.component}
-    <Console.component connections={mine(sel.provider)} selected={sel.connection.id} onselect={select} onmanage={manage} {switchItems}>
+    <Console.component connections={mine(sel.provider)} selected={sel.connection.id} onselect={select} onmanage={manage} onedit={menu?.editCurrent} phoneItems={menu?.phoneItems}>
       {#snippet connectionNotice()}
         {#if error}<LoadState variant="compact" what="some CI connections" {loading} {error} empty onretry={load} />{/if}
       {/snippet}
       {#snippet switcher()}
         <!-- An admin always gets the menu: its "Add connection…" is the one way to add the other provider's kind. -->
-        {#if entries.length > 1 || canAdmin}
+        {#if entries.length > 1 || canAdmin || menu?.editable.length}
           <button
             type="button"
             class="btn small ghost ci-pick"
             aria-haspopup="menu"
-            aria-label="Connection: {sel.connection.name} ({sel.provider.label})"
+            aria-label="Connection: {sel.label} ({sel.provider.label})"
             title="Switch connection"
             onclick={pick}
             data-testid="jk-controller"
           >
-            <span class="ci-name" dir="auto">{sel.connection.name}</span><Icon name="chevronDown" size={12} />
+            <span class="ci-name" dir="auto">{sel.label}</span><Icon name="chevronDown" size={12} />
           </button>
         {:else}
-          <span class="ci-name dim" dir="auto" title={sel.provider.label} data-testid="jk-controller-name">{sel.connection.name}</span>
+          <span class="ci-name dim" dir="auto" title={sel.provider.label} data-testid="jk-controller-name">{sel.label}</span>
         {/if}
       {/snippet}
     </Console.component>
@@ -133,18 +122,11 @@
         {#if sel && EnvBadge.component}<EnvBadge.component env={sel.connection.environment} />{/if}
       {/snippet}
     </PageHeader>
-    {#if !sel && (loading || error)}
+    {#if !sel && (loading || (error && !entries.length))}
       <LoadState variant="page" what="CI connections" {loading} {error} empty onretry={load} />
     {:else if !sel}
       {#if EmptyState.component}
-        <EmptyState.component
-          variant="page"
-          icon="pipeline"
-          title="No CI connection yet"
-          body={canAdmin ? 'Connect a CI server to see its jobs, builds and logs here. Otto supports Jenkins, Argo CD and GitHub Actions.' : 'Ask an admin to connect a CI server.'}
-          actionLabel={canAdmin ? 'Add connection' : undefined}
-          onaction={canAdmin ? () => void add() : undefined}
-        />
+        <EmptyState.component available={entries.length} {canAdmin} {add} {pick} {error} retry={load} />
       {:else}
         <LoadState variant="page" what="CI/CD" empty loading={!EmptyState.error} error={EmptyState.error ?? ''} onretry={EmptyState.retry} />
       {/if}
@@ -154,8 +136,8 @@
   {/if}
 </div>
 
-{#if dialog && Dialog?.component}
-  <Dialog.component connections={mine(dialog.provider)} startAdding={dialog.adding} onchange={() => void load()} onclose={() => (dialog = null)} />
+{#if dialog && Dialog.component}
+  <Dialog.component request={dialog} {entries} editable={menu?.editable ?? []} onchange={() => void load()} onclose={() => (dialog = null)} />
 {/if}
 
 <style>
@@ -176,5 +158,8 @@
   }
   .ci-name.dim {
     color: var(--text-dim);
+  }
+  @media (max-width: 640px), (pointer: coarse) {
+    .ci-page :global(.ci-edit) { min-block-size: 44px; }
   }
 </style>

@@ -47,8 +47,9 @@ A scheduled task is a recurring job: "every hour, review the tickets updated in 
 - **Weekly security scan**, **Weekly code-quality review**, **Weekly dependency / PR scan** — each fills in a worktree sandbox; the security and dependency presets turn on "only notify on change".
 
 **Managing tasks**
-- Per task: **Run now**, **Runs**, **Pause** / **Enable**, **Edit**, **To workflow**, and delete.
-- **To workflow** turns a task into a multi-step workflow with a matching schedule trigger.
+- Choose **Runs** for history or **Run now** to start an enabled task. A paused task offers **Run once** and **Resume**.
+- Open **⋯** for **Edit…**, **Pause** (when enabled), **Convert to workflow** or **Delete…**.
+- **Convert to workflow** creates a workflow with the same schedule. For an active task, choose **Convert and pause the task** to avoid running and delivering twice.
 - Run rows show status, start time, summary, attempts, delivered / delivery failed / no change, and links to **View report**, **Open session** and the workflow run.
 - The last 100 runs of each task are kept.
 

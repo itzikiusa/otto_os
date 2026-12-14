@@ -203,3 +203,68 @@ async fn lint_flags_breaking_changes_and_passes_additive_ones() {
     assert!(v.iter().any(|v| v.contains("t.owner")), "{v:?}");
     assert!(v.iter().any(|v| v.contains("t.note")), "{v:?}");
 }
+
+/// A schema diff alone cannot catch a pooled connection keeping column metadata
+/// from before ALTER TABLE. Exercise both writers before any unrelated SQL can
+/// bring their schema caches up to date.
+#[tokio::test]
+async fn first_scheduled_edit_after_upgrade_sees_new_columns_on_every_writer() {
+    use otto_state::{ScheduledTaskPatch, ScheduledTasksRepo};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("upgrade.db");
+    let mut old = SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    let migrations = otto_state::migrator()
+        .iter()
+        .filter(|m| m.version <= 288)
+        .cloned()
+        .collect();
+    sqlx::migrate::Migrator::with_migrations(migrations)
+        .run(&mut old)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO workspaces(id,name,root_path,created_at) VALUES ('w','Sample','/sample','2026-01-01T00:00:00Z')")
+        .execute(&mut old).await.unwrap();
+    sqlx::query(
+        "INSERT INTO scheduled_tasks(id,workspace_id,name,provider,enabled,created_at,updated_at)
+        VALUES ('t','w','Before','shell',0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+    )
+    .execute(&mut old)
+    .await
+    .unwrap();
+    old.close().await.unwrap();
+
+    let pool = otto_state::open(&path).await.unwrap();
+    let tasks = ScheduledTasksRepo::new(pool.clone());
+    let before = tasks.get("t").await.unwrap();
+    assert!(!before.keep_background_jobs);
+    // Force an edit through the second writer, then use the one held back.
+    let mut first = pool.writer().acquire().await.unwrap();
+    let edited = tasks
+        .update(
+            "t",
+            ScheduledTaskPatch {
+                keep_background_jobs: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(edited.keep_background_jobs);
+    let row = sqlx::query("SELECT * FROM scheduled_tasks WHERE id='t'")
+        .fetch_one(&mut *first)
+        .await
+        .unwrap();
+    assert!(sqlx::Row::get::<bool, _>(&row, "keep_background_jobs"));
+    drop(first);
+    let after = tasks.get("t").await.unwrap();
+    assert!(after.keep_background_jobs);
+    assert!(!after.enabled);
+    assert_eq!(after.name, before.name);
+    pool.close().await;
+}

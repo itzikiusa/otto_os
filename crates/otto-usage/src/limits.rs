@@ -746,12 +746,42 @@ pub async fn remaining_limits_filtered(
     data_dir: &Path,
     active: Option<&ActiveLimitProviders>,
 ) -> otto_core::Result<LimitsResp> {
+    collect_limits(pool, user_id, is_root, data_dir, active, true).await
+}
+
+/// Admission must never launch a CLI, enable a check, or promote a historical
+/// reading to live status. Use the same normalisation as the Usage page.
+pub async fn local_limits(
+    pool: &DbPool,
+    root: &Id,
+    data_dir: &Path,
+    active: &ActiveLimitProviders,
+) -> otto_core::Result<Vec<AccountLimits>> {
+    Ok(
+        collect_limits(pool, root, true, data_dir, Some(active), false)
+            .await?
+            .accounts,
+    )
+}
+
+async fn collect_limits(
+    pool: &DbPool,
+    user_id: &Id,
+    is_root: bool,
+    data_dir: &Path,
+    active: Option<&ActiveLimitProviders>,
+    refresh: bool,
+) -> otto_core::Result<LimitsResp> {
     let accounts = ProviderAccountsRepo::new(pool.clone())
         .list(user_id)
         .await?;
     let checks = logins::load_checks(pool).await;
     let env = RootsEnv::from_process();
-    if !env.isolated && env.explicit.is_none() && active.is_none_or(|a| a.is_enabled("codex")) {
+    if refresh
+        && !env.isolated
+        && env.explicit.is_none()
+        && active.is_none_or(|a| a.is_enabled("codex"))
+    {
         let homes_base = data_dir.join("provider-accounts");
         let profile_homes: Vec<PathBuf> = accounts
             .iter()
@@ -773,7 +803,7 @@ pub async fn remaining_limits_filtered(
     let codex_readings = codex::readings();
     let now = Utc::now();
     // Isolated and custom transcript fixtures must never see default-home data.
-    let homes = (!env.is_overridden(Some(&data_dir))).then(|| {
+    let homes = (refresh && !env.is_overridden(Some(&data_dir))).then(|| {
         let home = home_dir();
         (env.default_codex_root(&home), home)
     });

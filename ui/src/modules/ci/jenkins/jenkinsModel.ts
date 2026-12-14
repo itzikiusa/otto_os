@@ -257,7 +257,7 @@ export function stageAccessibleLabel(
   statusLabel: string,
   duration: string,
 ): string {
-  return `${stageAccessiblePath(ancestors, name)}: ${statusLabel}, ${duration}`;
+  return `${stageAccessiblePath(ancestors, name)} ${duration} · ${statusLabel}`;
 }
 
 /** Tooltip text for a stage graph control including its branch ancestry. */

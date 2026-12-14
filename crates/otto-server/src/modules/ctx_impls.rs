@@ -481,6 +481,13 @@ impl otto_agent_protocol::RuntimeCtx for ServerCtx {
 }
 
 impl otto_k8s::K8sCtx for ServerCtx {
+    fn refresh_eks<'a>(
+        &'a self,
+        user: &'a otto_core::domain::User,
+        cluster: &'a otto_state::K8sCluster,
+    ) -> otto_k8s::BoxFut<'a, otto_core::Result<otto_state::K8sCluster>> {
+        Box::pin(otto_aws::eks::refresh_kubeconfig(self, user, cluster))
+    }
     fn pool(&self) -> otto_state::DbPool {
         self.pool.clone()
     }

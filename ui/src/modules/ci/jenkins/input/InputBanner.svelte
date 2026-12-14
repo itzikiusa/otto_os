@@ -10,9 +10,11 @@
     /** The waiting steps (GitHub Actions: the environments waiting for a review). */
     inputs: Pick<JenkinsInputStep, 'id' | 'message' | 'stage' | 'production'>[];
     title?: string;
+    /** Retain the inline action when the same review is primary in the toolbar. */
+    primary?: boolean;
     onreview: (inputId: string) => void;
   }
-  let { inputs, title = 'Waiting for input', onreview }: Props = $props();
+  let { inputs, title = 'Waiting for input', primary = true, onreview }: Props = $props();
   const first = $derived(inputs[0]);
 </script>
 
@@ -23,7 +25,7 @@
       <strong>{title}</strong>
       <span class="msg">{first.message || first.id}{first.stage ? ` · ${first.stage}` : ''}{inputs.length > 1 ? ` · +${inputs.length - 1} more` : ''}</span>
     </span>
-    <button type="button" class="btn primary" onclick={() => onreview(first.id)}>{first.production ? 'Review approval…' : 'Answer…'}</button>
+    <button type="button" class="btn" class:primary onclick={() => onreview(first.id)}>{first.production ? 'Review approval…' : 'Answer…'}</button>
   </div>
 {/if}
 

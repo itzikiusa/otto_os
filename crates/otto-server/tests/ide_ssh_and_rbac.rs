@@ -20,6 +20,9 @@ use otto_state::{
 use serde_json::{json, Value};
 use sqlx::Row;
 
+#[path = "ide_ssh_and_rbac/review_policy.rs"]
+mod review_policy;
+
 async fn seed_user(pool: &DbPool, id: &str, is_root: bool) -> User {
     sqlx::query(
         "INSERT INTO users (id, username, password_hash, display_name, is_root, created_at)

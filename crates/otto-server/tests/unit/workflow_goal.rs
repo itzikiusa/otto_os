@@ -7,6 +7,12 @@ use super::*;
 use crate::routes::browser::tests::{mem_pool, seed_workspace, test_ctx};
 use otto_core::workflows::WorkflowEdge;
 
+// These scenarios deliberately take every permit of the daemon-wide run
+// gate. Two concurrent fixtures can each hold part of the gate forever,
+// or one can take the exact permit the other just released to test parking.
+// Serialize the fixtures that spawn into this gate, never their worker tasks.
+static RUN_GATE_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn node(id: &str, kind: &str, params: Value) -> WorkflowNode {
     WorkflowNode {
         id: id.into(),
@@ -1361,6 +1367,7 @@ async fn a_pause_racing_the_end_still_holds() {
 /// beside the cancel watch, so a Cancel still stops the run at once.
 #[tokio::test]
 async fn a_cancel_stops_a_step_waiting_to_retake_its_slot() {
+    let _fixture = RUN_GATE_FIXTURE.lock().await;
     let (f, _fake) = fake();
     f.ask.store(true, std::sync::atomic::Ordering::SeqCst);
     let graph = WorkflowGraph {
@@ -1545,6 +1552,7 @@ fn approval_agent_step_goal_and_resume_fit_the_default_worker_stack() {
 }
 
 async fn approval_agent_step_goal_and_resume() {
+    let _fixture = RUN_GATE_FIXTURE.lock().await;
     use otto_agent_protocol::{scripted, AgentRuntime, RuntimeConfig, SessionManagerHost};
     use std::sync::Arc;
     let steps = json!([check(
@@ -1878,6 +1886,7 @@ async fn an_approval_gate_is_known_before_the_row_says_waiting() {
 /// publish would otherwise show the run as waiting for approval again.
 #[tokio::test]
 async fn a_decided_gate_is_gone_while_its_step_retakes_its_slot() {
+    let _fixture = RUN_GATE_FIXTURE.lock().await;
     use super::super::super::nodes::human_approval::waiting_gate;
     let fx = setup("approval-retake", gate_graph(None)).await;
     spawn_run(
@@ -2038,6 +2047,7 @@ async fn asked_with_the_run_gate_full(
 /// a run that waits on a person (it held it, and burnt its time budget).
 #[tokio::test]
 async fn a_step_asking_again_before_it_retook_its_slot_stays_parked() {
+    let _fixture = RUN_GATE_FIXTURE.lock().await;
     let (f, _fake) = fake();
     f.ask_again.store(true, std::sync::atomic::Ordering::SeqCst);
     let (fx, mut held) = asked_with_the_run_gate_full("retake-again", &f).await;
@@ -2058,6 +2068,7 @@ async fn a_step_asking_again_before_it_retook_its_slot_stays_parked() {
 /// watch, so a Cancel still stops the run at once.
 #[tokio::test]
 async fn a_cancel_stops_a_retry_waiting_to_retake_its_slot() {
+    let _fixture = RUN_GATE_FIXTURE.lock().await;
     let (f, _fake) = fake();
     f.fail_asked
         .store(true, std::sync::atomic::Ordering::SeqCst);

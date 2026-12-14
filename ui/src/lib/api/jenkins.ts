@@ -7,6 +7,7 @@ import { getKept } from './keptRead';
 import type {
   CreateJenkinsControllerReq,
   JenkinsBuildView,
+  JenkinsBuildViewExt,
   JenkinsController,
   JenkinsJob,
   JenkinsJobView,
@@ -38,6 +39,8 @@ export const jenkinsApi = {
   status: (id: string) => api.bg.get<JenkinsStatus>(`${ctl(id)}/status`),
   queueItem: (id: string, item: number) => api.bg.get<JenkinsQueueState>(`${ctl(id)}/queue/${item}`),
   job: (id: string, job: string) => api.get<JenkinsJobView>(`${ctl(id)}/job?${q({ job })}`),
+  verifyBuild: (id: string, job: string, number: number, signal: AbortSignal) =>
+    api.get<JenkinsBuildViewExt>(`${ctl(id)}/build?${q({ job, number, mode: 'header', fresh: 1, tests: 'none' })}`, signal, { noDedupe: true }),
   build: (id: string, job: string, number: number) => api.get<JenkinsBuildView>(`${ctl(id)}/build?${q({ job, number })}`),
   log: (id: string, job: string, number: number, start: number, signal?: AbortSignal) =>
     api.get<JenkinsLog>(`${ctl(id)}/log?${q({ job, number, start })}`, signal),

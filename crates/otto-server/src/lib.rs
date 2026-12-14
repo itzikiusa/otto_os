@@ -214,23 +214,26 @@ pub fn build_router_with_assets(
             telemetry_ctx,
             telemetry::middleware,
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http());
+    // Before routing (a `Router::layer` runs after it): the app-wide API client
+    // answers under the Scratch path as the caller's API home.
+    Router::new()
+        .fallback_service(tower::Layer::layer(
+            &axum::middleware::from_fn_with_state(
+                ctx_for_scratch_api,
+                routes::api_client::scratch_api_home,
+            ),
+            app,
+        ))
+        // Apply the same origin policy to early Scratch errors. Otherwise a
+        // webview reports a transport failure when setup needs a workspace.
         // DNS-rebinding guard: refuse a `Host` we don't serve (host_guard.rs).
         // Inside CORS so a refused request still gets no CORS grant.
         .layer(axum::middleware::from_fn_with_state(
             host_guard_state,
             host_guard::host_guard_with_settings,
         ))
-        .layer(cors_layer());
-    // Before routing (a `Router::layer` runs after it): the app-wide API client
-    // answers under the Scratch path as the caller's API home.
-    Router::new().fallback_service(tower::Layer::layer(
-        &axum::middleware::from_fn_with_state(
-            ctx_for_scratch_api,
-            routes::api_client::scratch_api_home,
-        ),
-        app,
-    ))
+        .layer(cors_layer())
 }
 
 /// CORS policy for the daemon.

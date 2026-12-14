@@ -292,6 +292,9 @@ async fn timed(url: &str) -> (u128, Value, bool) {
 /// read; rows read under another Jenkins user are never served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 async fn history_opens_at_once_and_reads_only_what_is_new() {
+    if !crate::cache_reset_child("facts::history_opens_at_once_and_reads_only_what_is_new") {
+        return;
+    }
     let jobs = jobs_with(&[("api", 60, &[])]);
     let meter = Arc::new(Meter {
         delay: Duration::from_millis(100),
@@ -412,6 +415,9 @@ async fn history_opens_at_once_and_reads_only_what_is_new() {
 /// upstream requests answered by then / in all once the work behind settled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 async fn history_route_map() {
+    if !crate::cache_reset_child("facts::history_route_map") {
+        return;
+    }
     let jobs = jobs_with(&[("api", 60, &[])]);
     let meter = Arc::new(Meter {
         delay: Duration::from_millis(100),

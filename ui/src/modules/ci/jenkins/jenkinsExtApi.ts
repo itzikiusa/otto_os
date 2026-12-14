@@ -1,6 +1,7 @@
 // Extended Jenkins console API wrappers using additive query parameters on
 // existing `/jenkins/controllers/{id}/*` routes so both the daemon and mocked
 // E2E stand-ins answer without 404s.
+import { jenkinsApi } from '../../../lib/api/jenkins';
 import { api } from '../../../lib/api/client';
 import { getKept } from '../../../lib/api/keptRead';
 import type {
@@ -100,6 +101,9 @@ export const jenkinsExtApi = {
     const path = `${ctl(id)}/build?${q({ job, number, mode: 'header', tests: 'counts' })}`;
     return onFresh ? getKept<JenkinsBuildViewExt>(path, onFresh, signal) : api.get<JenkinsBuildViewExt>(path, signal);
   },
+
+  /** Verify a selected revision against this build before opening Git. */
+  verifyBuild: jenkinsApi.verifyBuild,
 
   /** The live poll: always Jenkins' answer (`fresh`), never a saved copy. */
   buildLive: (id: string, job: string, number: number, signal?: AbortSignal) =>

@@ -18,7 +18,7 @@ Each action is a plain `kubectl` call under your kubeconfig's identity. Otto nev
 3. Choose **Add cluster** and pick a source:
    - **From kubeconfig** — pick one or more contexts found in `~/.kube/config` and `$KUBECONFIG`. Otto reads the file in place.
    - **Paste kubeconfig** — Otto saves the YAML under its own data folder (mode 0600). The context defaults to the file's current-context.
-   - **From EKS** — opens [AWS](#/walkthroughs/aws). Pick an account, go to EKS and choose **Open in Kubernetes…**.
+   - **From EKS** — opens [AWS](#/walkthroughs/aws). Pick an account and go to EKS. For an EKS cluster already in Otto, the button reads **Open in Kubernetes**. Otherwise, when available, **Import into Kubernetes** opens a dialog with an **Import** button.
 4. Name the cluster. Optionally set a default namespace and a comma-separated list of known namespaces, which helps when you can't list namespaces. Then pick an environment (`dev`, `staging` or `prod`).
 5. Open the cluster card. Pick a resource kind in the left rail, then select a row to open its details drawer.
 
@@ -26,7 +26,7 @@ Each action is a plain `kubectl` call under your kubeconfig's identity. Otto nev
 
 **Clusters overview**
 - Cluster cards show the environment, the context and default namespace, the server version, and capability chips: **metrics** (metrics-server), **rollouts** (Argo Rollouts CRD) and **argocd** (Argo CD Application CRD).
-- Card menu: **Open**, **Test connection**, **Refresh capabilities**, **Manage access…**, **Edit…** and **Delete**. Deleting a pasted or EKS cluster also removes Otto's copy of its kubeconfig. Your own kubeconfig files are never touched.
+- The card menu includes **Open**, **Test connection** and **Refresh capabilities**. Depending on your permissions, it also shows **Manage access…**, **Edit…** and **Remove cluster…**. Admins can see **Update kubeconfig…** for file-based and EKS clusters. Deleting a pasted or EKS cluster also removes Otto's copy of its kubeconfig. Your own kubeconfig files are never touched.
 - **Install k9s** in the header when k9s is missing (admins only).
 - **Monitor** opens the monitoring dashboards.
 
@@ -54,6 +54,7 @@ Each action is a plain `kubectl` call under your kubeconfig's identity. Otto nev
 
 **Shells and k9s**
 - **Shell (exec)** and the k9s button open real Otto terminal sessions: they appear in your session list, can be shared, and are audited.
+- On a `prod` cluster, the **k9s** menu lists **Open k9s (read-only)** and **Open k9s with write access…**.
 - k9s opens inside the workspace. Choose **Close k9s** to return to the table.
 
 **Actions** (row right-click menu or the drawer toolbar)
@@ -126,6 +127,7 @@ App-wide shortcuts are listed in [Keyboard shortcuts](#/walkthroughs/keyboard-sh
 
 ## Related
 
+- [Containers](#/walkthroughs/containers)
 - [AWS](#/walkthroughs/aws)
 - [Personal Agents](#/walkthroughs/personal-agents)
 - [Usage](#/walkthroughs/usage)

@@ -97,6 +97,7 @@ pub(in crate::workflow_engine) async fn execute(
     let (reply, sid, reused) = if let Some(reply) = cached {
         (reply, None, true)
     } else {
+        crate::budget::unattended::admit(ctx).await?;
         let steering = env
             .files
             .dir_str()

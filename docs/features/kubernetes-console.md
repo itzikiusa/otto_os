@@ -125,6 +125,33 @@ server version. `PATCH` / `DELETE` are Admin; deleting an `imported`/`eks`
 cluster also removes its Otto-owned kubeconfig file (a user's own file is never
 touched, and the Otto-managed path cannot be re-pointed via `PATCH`).
 
+### Update an existing kubeconfig
+
+In **Kubernetes**, open the cluster card’s **⋯ → Update kubeconfig…**. This
+action needs root authority and permission to configure the cluster. Existing
+access grants stay with the saved cluster, so check who has access before
+pointing it at another target.
+
+- **File on the Otto host.** Enter the file path and context, or use **Find
+  contexts** to choose a context and its file together. **Rescan** checks the
+  host’s configured search locations again. You can type a path outside those
+  locations. **Use default kubeconfig** explicitly clears the saved file path.
+  Select **Review changes…**, check the target, then **Save changes**. Otto
+  updates only the saved path and context. It leaves the source file alone.
+- **EKS.** Check the saved cluster name, AWS account link and region, then
+  choose **Refresh from EKS**. Otto contacts AWS and replaces the managed
+  kubeconfig for this cluster. This also requires access to the linked AWS
+  account and permission to refresh EKS. If the link is incomplete, check the
+  original cluster in AWS. Otto cannot choose another account for you.
+
+Both actions keep the same cluster ID, display name and namespace settings.
+If the saved cluster changed while the dialog was open, Otto stops the
+update. **Load latest settings** replaces your draft with the saved values
+for review. It never retries the update automatically.
+Pasted kubeconfigs are managed separately and do not offer this action.
+**Test connection** checks reachability. **Refresh capabilities** checks the
+server version and installed add-ons. Neither changes the kubeconfig.
+
 ### Capabilities
 
 `GET /k8s/clusters/{id}/capabilities` probes, concurrently:

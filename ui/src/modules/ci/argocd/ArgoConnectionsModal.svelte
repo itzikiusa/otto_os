@@ -26,16 +26,17 @@
     connections: ArgoCdConnection[];
     /** Open straight on the Add form. */
     startAdding?: boolean;
+    editId?: string;
     onchange: () => void;
     onclose: () => void;
   }
-  let { connections, startAdding = false, onchange, onclose }: Props = $props();
+  let { connections, startAdding = false, editId, onchange, onclose }: Props = $props();
 
   const ENVS: Environment[] = ['dev', 'staging', 'prod'];
   const canAdmin = $derived(auth.can('ci', 'admin'));
 
   // null = the list; 'new' = add form; a connection = edit form.
-  let editing = $state<ArgoCdConnection | 'new' | null>(untrack(() => (startAdding ? 'new' : null)));
+  let editing = $state<ArgoCdConnection | 'new' | null>(null);
   let name = $state('');
   let url = $state('');
   let token = $state('');
@@ -55,7 +56,12 @@
     env = c === 'new' ? 'dev' : c.environment;
     allowPrivate = c === 'new' ? false : c.allow_private;
   }
-  if (untrack(() => startAdding)) openForm('new');
+  untrack(() => {
+    if (!canAdmin) return;
+    const target = connections.find(c => c.id === editId);
+    if (target) openForm(target);
+    else if (startAdding) openForm('new');
+  });
 
   /** A loopback / LAN host needs the private-address opt-in: suggest it. */
   const looksPrivate = $derived(

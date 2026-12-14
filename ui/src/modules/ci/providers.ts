@@ -29,7 +29,7 @@ export interface CiProvider {
   icon: IconName;
   /** Each provider owns its connection list and can fail independently. */
   list: () => Promise<CiConnection[]>;
-  /** The connections dialog: props { connections, startAdding, onchange, onclose }. */
+  /** The connections dialog: props { connections, startAdding, editId, onchange, onclose }. */
   dialog: Lazy;
   /** The console: props { connections, selected, onselect, onmanage } and the
    *  `switcher` snippet it renders in its header. */
@@ -54,13 +54,17 @@ export const listConnections = () => load().then((m) => m.listConnections(ciProv
 /** Add connection asks which provider first (Jenkins, Argo CD or GitHub Actions). */
 export const chooseProvider = (): Promise<CiProvider | undefined> => load().then((m) => m.chooseKind(ciProviders));
 
+/** Without a provider, choose among editable saved connections first. */
+export type CiDialog = { provider?: CiProvider; editId?: string; adding?: boolean };
+
 /** One connection of one provider, as the shell lists it. */
 export interface CiEntry {
   provider: CiProvider;
   connection: CiConnection;
+  label?: string;
 }
 
-/** The selected entry: the remembered id when it still exists, else the first. */
+/** First visit opens the default. A missing remembered ID requires a new choice. */
 export function pickEntry(entries: readonly CiEntry[], remembered: string | null): CiEntry | null {
-  return entries.find((e) => e.connection.id === remembered) ?? entries[0] ?? null;
+  return (remembered ? entries.find((e) => e.connection.id === remembered) : entries[0]) ?? null;
 }

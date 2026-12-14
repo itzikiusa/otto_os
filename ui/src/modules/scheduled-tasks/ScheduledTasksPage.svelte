@@ -38,7 +38,9 @@
   import FiresNextRadar from './FiresNextRadar.svelte';
   import Notice from '../../lib/components/Notice.svelte';
   import TaskForm from './TaskForm.svelte';
-  import TaskReportModal from './TaskReportModal.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const TaskReportModal = lazyComponent(() => import('./TaskReportModal.svelte'));
   import ScheduledTasksHeader from './ScheduledTasksHeader.svelte';
 
   const automateView = {
@@ -426,6 +428,7 @@
           {#each list as t (t.id)}
             {@const live = taskRunLive(t)}
             {@const newest = newestLoadedRun(t)}
+            {@const keepJobs = t.kind === 'agent_prompt' && t.provider === 'shell' && t.keep_background_jobs}
             <li class="task" class:expanded={expandedId === t.id} data-task-id={t.id}>
               <div class="task-main">
                 <div class="task-info">
@@ -443,6 +446,7 @@
                     <span title={(t.schedule?.cadence as string) === 'cron' ? `cron ${t.schedule?.expr as string}` : undefined}>{cadenceLabel(t.schedule, t.timezone, { cronWords: true })}</span>
                     <span aria-hidden="true">·</span>
                     <span class="dest" title={destTitle(t)}>{destLabel(t)}</span>
+                    {#if keepJobs}<span aria-hidden="true">·</span><span>Background jobs may continue after success</span>{/if}
                     {#if t.enabled && t.next_run_at}<span aria-hidden="true">·</span><span>Next <RelTime iso={t.next_run_at} /></span>{/if}
                   </div>
                 </div>
@@ -460,6 +464,9 @@
               {#if live && events.state !== 'connected'}<p class="reconnect">Reconnecting — this run’s status may be stale.</p>{/if}
               {#if expandedId === t.id}
                 <div class="runs" id="runs-{t.id}">
+                  {#if keepJobs}
+                    <p class="run-policy">Status covers the foreground command only. Check each background job’s own logs for its result.</p>
+                  {/if}
                   <LoadState what="runs" variant="compact" loading={!scheduledTasks.runsByTask[t.id] && !scheduledTasks.runsError[t.id]} error={scheduledTasks.runsError[t.id]} empty={(scheduledTasks.runsByTask[t.id] ?? []).length === 0} onretry={() => void scheduledTasks.loadRuns(t.id)}>
                     {#snippet emptyView()}
                       <EmptyState variant="panel" icon="clock" title="No runs yet" body={canEdit ? 'Use the task’s run button to start one.' : undefined} />
@@ -491,7 +498,8 @@
 
   {#if report}
     {#key report.runId}
-      <TaskReportModal runId={report.runId} taskName={report.taskName} onclose={() => (report = null)} />
+      <LazyMount lazy={TaskReportModal} what="the task report" variant="compact"
+        props={{ runId: report.runId, taskName: report.taskName, onclose: () => (report = null) }} />
     {/key}
   {/if}
 </div>
@@ -524,6 +532,7 @@
   .dest { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 36ch; }
   .task-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .runs { margin-block-start: 10px; border: 1px solid var(--separator); background: var(--surface); padding-inline: var(--sp-4); }
+  .run-policy { margin: 0; padding-block: var(--sp-2); font-size: var(--fs-s); color: var(--text-dim); }
   .run { display: flex; align-items: center; gap: 8px; font-size: var(--fs-s); flex-wrap: wrap; color: var(--text); min-height: 30px; padding-block: var(--sp-2); }
   .run + .run { border-block-start: 1px solid var(--separator); }
   .run-when { color: var(--text-dim); font-variant-numeric: tabular-nums; }

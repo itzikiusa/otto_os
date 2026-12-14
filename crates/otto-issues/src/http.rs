@@ -1,6 +1,8 @@
 //! Axum router for issue-tracking endpoints.
 //! All paths are relative to the `/api/v1` mount point.
 
+mod follow_up;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -137,7 +139,12 @@ pub fn router(ctx: Arc<dyn IssuesCtx>) -> Router {
         )
         .route("/issue/{account_id}/{key}", get(get_issue))
         // Static `issues` outranks `{key}` (no tracker key is a bare word).
-        .route("/issue/{account_id}/issues", post(create_issue))
+        .route(
+            "/issue/{account_id}/issues",
+            get(follow_up::read)
+                .post(create_issue)
+                .put(follow_up::recover),
+        )
         .route("/issue/{account_id}/issues/{key}", patch(update_issue))
         // Extended issue view + write operations
         .route("/issue/{account_id}/{key}/full", get(get_issue_full))
@@ -1023,19 +1030,26 @@ async fn get_attachment(
 
 /// `GET /issue/{account_id}/{project_key}/issue-types`
 ///
-/// Returns the non-subtask issue types for a Jira project (e.g. "Story", "Task", "Bug").
+/// List issue types, or preview the Jira create screen for `requirements_for`.
 async fn list_issue_types_handler(
     State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path((account_id, project_key)): Path<(Id, String)>,
-) -> ApiResult<Json<Vec<String>>> {
+    Query(params): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
     let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
     let client = Tracker::for_account(&account, &token);
+    if let Some(issue_type) = params.get("requirements_for") {
+        let jira = client.as_jira().ok_or_else(|| {
+            Error::Invalid("Issue type requirements are not available for Linear accounts".into())
+        })?;
+        return Ok(Json(jira.create_requirements(&project_key, issue_type).await?).into_response());
+    }
     let types = client.list_issue_types(&project_key).await?;
-    Ok(Json(types))
+    Ok(Json(types).into_response())
 }
 
 /// `POST /issue/{account_id}/issues`
@@ -1048,6 +1062,7 @@ async fn create_issue(
     State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
     Path(account_id): Path<Id>,
+    Query(options): Query<follow_up::Options>,
     Json(req): Json<CreateIssueReq>,
 ) -> ApiResult<Json<CreateIssueResp>> {
     let problems = local_problems(&req);
@@ -1061,7 +1076,24 @@ async fn create_issue(
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
     let client = Tracker::for_account(&account, &token);
-    Ok(Json(client.create_issue_checked(&req).await?))
+    let create = client.create_issue_checked(&req);
+    let Some(id) = options.follow_up_id.as_deref() else {
+        if options.retry_attempt_id.is_some() {
+            return Err(Error::Invalid("Retry requires a follow-up ID.".into()).into());
+        }
+        return Ok(Json(create.await?));
+    };
+    let scope = follow_up::scope(&account, &user, id)?;
+    Ok(Json(
+        follow_up::submit(
+            s.issues(),
+            &scope,
+            req.project_key.trim(),
+            options.retry_attempt_id.as_deref(),
+            create,
+        )
+        .await?,
+    ))
 }
 
 /// `PATCH /issue/{account_id}/issues/{key}`
