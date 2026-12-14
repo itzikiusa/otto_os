@@ -1,3 +1,4 @@
+import * as blobText from '../src/lib/database/blob-text.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -13,7 +14,7 @@ import { imageMime } from '../src/modules/database/grid-format.ts';
 // BYTES — quoted, the base64 text was stored instead (Duplicate row, Copy as
 // INSERT) and a BINARY(16) key matched nothing (`WHERE id = '<base64>'`).
 function sqlModule(): Record<string, any> {
-  const ctx = { exports: {} as Record<string, any>, require: () => ({ isComplex: () => false, cellStr: String, compactJson: JSON.stringify, plural, ...dialect }) };
+  const ctx = { exports: {} as Record<string, any>, require: () => ({ isComplex: () => false, cellStr: String, compactJson: JSON.stringify, plural, ...dialect, ...blobText }) };
   runInNewContext(ts.transpileModule(readFileSync(new URL('../src/modules/database/edit-sql.ts', import.meta.url), 'utf8'),
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
   return ctx.exports;
@@ -59,6 +60,21 @@ for (const c of CASES) {
     const { sqlAdapter } = sqlModule();
     const { sql } = sqlAdapter.buildUpdate([{ rowIdx: 0, patch: { cells: new Map([[2, 'c.bin']]) } }], ctxFor(c.engine, c.key, c.blob));
     assert.equal(sql, `UPDATE ${c.ref} SET ${c.q('name')} = 'c.bin' WHERE ${c.q('id')} = ${c.dec(KEY)} AND ${c.q('name')} = 'a.bin';`);
+  });
+
+  test(`${c.engine}: UTF-8 edits guard the loaded BLOB bytes and restore them on undo`, () => {
+    const { sqlAdapter } = sqlModule();
+    const ctx = ctxFor(c.engine, c.key, c.blob);
+    const before = blobText.blobBase64('{"text":"東京","big":18446744073709551615}');
+    const after = 'Hello 🪐';
+    const edits = [{ rowIdx: 0, patch: { cells: new Map([[1, after]]) } }];
+    assert.equal(sqlAdapter.buildUpdate(edits, ctx), null, 'opaque binary');
+    ctx.liveRows[0][1] = before;
+    const { sql, undoSql } = sqlAdapter.buildUpdate(edits, ctx);
+    const start = `UPDATE ${c.ref} SET ${c.q('body')} = `;
+    const pk = `WHERE ${c.q('id')} = ${c.dec(KEY)}`;
+    assert.equal(sql, `${start}${c.dec(blobText.blobBase64(after))} ${pk} AND ${c.q('body')} = ${c.dec(before)};`);
+    assert.equal(undoSql, `${start}${c.dec(before)} ${pk};`);
   });
 
   test(`${c.engine}: DELETE targets binary primary keys by their bytes`, () => {

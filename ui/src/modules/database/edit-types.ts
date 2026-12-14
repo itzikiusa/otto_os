@@ -66,7 +66,7 @@ export interface EditTarget {
 }
 export interface EditCtx {
   engine: DbEngine | null;
-  columns: { name: string; type_hint?: string | null }[];
+  columns: { name: string; type_hint?: string | null; binary?: boolean }[];
   liveRows: unknown[][];
   target: EditTarget;
   /** Identifier quoter for the active engine (double quotes on Postgres). */
@@ -115,4 +115,21 @@ export function adapterFor(engine: DbEngine | null): EditAdapter {
   if (engine === 'mongodb') return mongoAdapter;
   if (engine === 'redis') return redisAdapter;
   return sqlAdapter;
+}
+
+/** Viewer source stays in its original wire form, including binary base64.
+ * Only verified UTF-8 BLOBs get a separate editable text representation. */
+export interface CellView {
+  raw: string;
+  sql: boolean;
+  formatted: boolean;
+  edit: { rowIdx: number; colIdx: number } | null;
+  binary?: boolean;
+  blob?: import('../../lib/database/blob-text').BlobText | null;
+  rowIdx?: number;
+  colIdx?: number;
+  colName?: string;
+  typeHint?: string | null;
+  isNull?: boolean;
+  originalValue?: unknown;
 }

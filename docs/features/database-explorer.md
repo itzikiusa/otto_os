@@ -330,15 +330,19 @@ tree shape is per engine:
   `:` → keys. Large keyspaces are sampled (a `SCAN`-based sample, capped) and
   flagged with a "type a prefix to filter" hint.
 
-**Interactions.** Clicking a **database/keyspace** sets it as the *active
-database* (rendered bold) so subsequent queries are scoped to it without a
-`db.`/`USE` prefix. Clicking a SQL **table or view** shows rows and reuses an
+**Query scope.** Click a database or PostgreSQL schema name once to expand or
+collapse it. Double-click the name or choose **Use for queries** to select it
+for subsequent queries on this connection. The chevron only expands or collapses.
+The editor keeps its text and waits for **Run**. PostgreSQL changes the search
+path within the connected database. Redis still selects a keyspace on one click.
+
+Clicking a SQL **table or view** shows rows and reuses an
 existing preview. Right-click and choose **Select Rows** to open a fresh tab.
 Otto runs a plain `SELECT *` without waiting for table metadata. Add an
 `ORDER BY` on a unique key if you need predictable ordering across pages.
 Choose **Open structure** to inspect the schema. Right-click offers (varies by node kind):
 
-- **Set / Clear active database** (database & Redis keyspace nodes).
+- **Use for queries** selects a database, schema or Redis keyspace. **Clear active database** or **Clear active schema** restores the default.
 - **Select Rows (Limit N)** / **Find Rows (Limit N)** / **Get value (VERB)** — run
   immediately against the object (SQL / Mongo / Redis respectively).
 - **Send to SQL Editor / Send to Editor** — drop a starter statement
@@ -1296,22 +1300,30 @@ connections refuse every write (§13) on top of these.
   instead; a Read-only one refuses the statement on the server. Turn it off per device in the editor's **Query settings**
   gear → *Confirm destructive statements* (turning it off asks once).
   Classifier: `destructive-sql.ts`; gate: `destructive-gate.ts`.
-- **Binary cells are bytes, not text.** MySQL `BINARY` / `VARBINARY` / `*BLOB`
-  / `GEOMETRY` and Postgres `BYTEA` cells arrive as base64 and the column is
-  marked `binary: true`. They cannot be edited inline, from the cell viewer or
-  with Set NULL / Set empty (a text box over base64 would store the base64
-  text). The cell viewer shows the bytes as hex with their length and offers
-  **Copy as hex** / **Copy as base64**. Statements Otto generates from such a
-  cell write the bytes: MySQL `FROM_BASE64('…')`, Postgres
-  `decode('…', 'base64')` — in Duplicate row, Copy as INSERT and the key
-  predicate of an UPDATE / DELETE, so a `BINARY(16)` primary key matches its
-  row. Filter / Exclude / Query by value on a binary cell are disabled (the
-  database would compare the base64 text). MySQL reports `SHOW` output,
-  `information_schema` and `->>` results as `VARBINARY` with a text
-  collation; those are text, not bytes (only the `binary` collation is).
-  A Redis reply whose bulk string isn't UTF-8 is a binary column too: every
-  bulk in that column is base64 (a list or hash column holding only bulk
-  strings and nils), so its bytes aren't edited as text.
+- **Read and edit text stored as bytes.** MySQL `TINYBLOB` through `LONGBLOB`
+  and PostgreSQL `BYTEA` values containing printable UTF-8 appear as text in
+  the grid. Double-click one to open the viewer. For JSON, switch between
+  **Pretty JSON**, **Source** and **Hex**. Pretty printing preserves numeric
+  spelling, duplicate keys and escapes. Large or deeply nested values may
+  offer only Source and Hex.
+  - **Edit** starts from the exact source. Use **JSON** for syntax checks
+    (including scalars), **Format JSON** to intentionally reformat, or
+    **Text** for plain UTF-8. Empty text stores zero bytes. JSON `null` stores
+    the four letters and remains distinct from SQL `NULL`.
+  - **Stage change** adds the edit to **Review & apply**. Review the decoded
+    before and after values. The SQL compares the original bytes before it
+    writes, so a concurrent change can cause the row to no longer match.
+    Masked or shortened results, generated columns and keys stay read-only.
+- **Other binary cells.** The wire format remains base64 with `binary: true`.
+  Values with binary controls or invalid UTF-8 and MySQL `BINARY`, `VARBINARY`
+  or `GEOMETRY` retain the read-only byte viewer. **Hex** offers **Copy as hex**
+  and **Copy as base64**. Binary cells cannot be edited inline or changed
+  with Set NULL / Set empty. Duplicate row, Copy as INSERT and UPDATE / DELETE
+  key predicates use MySQL `FROM_BASE64('…')` or PostgreSQL `decode('…', 'base64')`.
+  Filter / Exclude / Query by value stay disabled for binary cells.
+  MySQL can report `SHOW`, `information_schema` and `->>` results as
+  `VARBINARY` with a text collation. These remain text. Redis bulk strings
+  in a column containing non-UTF-8 bytes remain base64 and read-only.
 - **Numbers read as the database prints them.** Postgres `NUMERIC` keeps its
   scale (`1.10`, never `1.1000` or `1.0E-7`) and `NaN`; `BIT` / `VARBIT` read
   as `0101…`; a float `NaN` / `Infinity` / `-Infinity` is that text, not NULL

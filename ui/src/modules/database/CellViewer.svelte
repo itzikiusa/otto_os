@@ -11,6 +11,7 @@
   import type { EditFlow } from './EditFlow.svelte';
   import { copyWithToast } from './results-format';
   import { binaryCellBytes, bytesToHex, bytesToHexCompact } from '../../lib/database/binary-cells';
+  import { prettySource, validJson } from '../../lib/database/blob-text';
   import { downloadBlob } from '../../lib/downloadBlob';
   import { imageMime } from './grid-format';
 
@@ -32,13 +33,23 @@
   const VIEW_MAX = 256 * 1024;
   /** The viewer object the user asked to see in full (resets per cell). */
   let expandedFor = $state<object | null>(null);
-  const clipped = $derived(
-    !!flow.viewer && expandedFor !== flow.viewer && flow.viewerText.length > VIEW_MAX,
-  );
-  const shownText = $derived(clipped ? flow.viewerText.slice(0, VIEW_MAX) : flow.viewerText);
-  // A binary column's cell is base64 of raw bytes: show them as hex with the
-  // length (a hex dump of a huge blob is capped like any other long value).
-  const bytes = $derived(flow.viewer?.binary ? binaryCellBytes(flow.viewer.raw) : null);
+  const blob = $derived(flow.viewer?.blob);
+  const pretty = $derived(blob?.json ? prettySource(blob.source) : null);
+  let mode = $state<'pretty' | 'source' | 'hex'>('pretty');
+  const asHex = $derived(!blob || mode === 'hex');
+  const activeText = $derived(blob && !asHex ? (mode === 'pretty' ? pretty ?? blob.source : blob.source) : flow.viewerText);
+  const clipped = $derived(!!flow.viewer && expandedFor !== flow.viewer && activeText.length > VIEW_MAX);
+  const shownText = $derived(clipped ? activeText.slice(0, VIEW_MAX) : activeText);
+  function formatDraft(): void {
+    const formatted = validJson(flow.viewerDraft) && prettySource(flow.viewerDraft);
+    if (!formatted) {
+      flow.viewerErr = 'Check that this is valid JSON and small enough to format.';
+      return;
+    }
+    flow.viewerDraft = (flow.viewerDraft.startsWith('\ufeff') ? '\ufeff' : '') + formatted;
+    flow.viewerErr = null;
+  }
+  const bytes = $derived(flow.viewer?.binary && !flow.result?.masked ? binaryCellBytes(flow.viewer.raw) : null);
   const HEX_MAX_BYTES = 64 * 1024;
   // C-202: an image blob is previewed; any blob can be saved with its original bytes.
   const imgMime = $derived(bytes ? imageMime(bytes) : null);
@@ -84,6 +95,7 @@
   $effect(() => {
     void flow.viewer;
     jsonMinified = false;
+    mode = 'pretty';
   });
   const parsedJson = $derived.by<unknown | undefined>(() => {
     const v = flow.viewer;
@@ -169,9 +181,27 @@
     <div class="cell-viewer">
       <div class="cv-head">
         <span class="cv-sub mono">
-          {#if flow.viewer.typeHint}{flow.viewer.typeHint} · {/if}{flow.viewer.isNull ? 'NULL' : formatBytes(byteLen)}
+          {#if flow.viewer.typeHint}{flow.viewer.typeHint} · {/if}{flow.viewer.isNull ? 'NULL' : flow.viewer.binary && !bytes ? 'Size unavailable' : formatBytes(byteLen)}
         </span>
         <div class="cv-tools">
+          {#if blob && flow.viewerEditing}
+            <div class="segmented" role="group" aria-label="Save as">
+              <button type="button" aria-pressed={flow.viewerJson} class:active={flow.viewerJson} onclick={() => { flow.viewerJson = true; flow.viewerErr = null; }}>JSON</button>
+              <button type="button" aria-pressed={!flow.viewerJson} class:active={!flow.viewerJson} onclick={() => { flow.viewerJson = false; flow.viewerErr = null; }}>Text</button>
+            </div>
+            {#if flow.viewerJson}<button class="btn small" onclick={formatDraft}>Format JSON</button>{/if}
+          {:else if blob}
+            <div class="segmented" role="group" aria-label="View bytes as">
+              {#if pretty !== null}
+                <button type="button" aria-pressed={mode === 'pretty'} class:active={mode === 'pretty'} onclick={() => mode = 'pretty'}>Pretty JSON</button>
+              {/if}
+              <button type="button" aria-pressed={!asHex && (mode === 'source' || pretty === null)} class:active={!asHex && (mode === 'source' || pretty === null)} onclick={() => mode = 'source'}>Source</button>
+              <button type="button" aria-pressed={asHex} class:active={asHex} onclick={() => mode = 'hex'}>Hex</button>
+            </div>
+            {#if !asHex}
+              <button class="btn small" onclick={() => copyWithToast(activeText, ['Copied', 'Full text copied'])}>Copy text</button>
+            {/if}
+          {/if}
           {#if flow.viewer.sql}
             <button
               class="btn small cv-toggle"
@@ -194,19 +224,21 @@
               <Icon name="format" size={12} />{jsonMinified ? 'Minified' : 'Pretty JSON'}
             </button>
           {/if}
-          {#if flow.viewer.edit && !flow.viewerEditing}
+          {#if flow.viewer.edit && !flow.viewerEditing && !(blob && asHex)}
             <button class="btn small" onclick={() => flow.startViewerEdit()} title="Edit this cell value">
               <Icon name="edit" size={12} />Edit
             </button>
           {/if}
-          {#if bytes}
+          {#if bytes && !flow.viewerEditing}
+            {#if asHex}
             <button class="btn small" onclick={() => bytes && copyWithToast(bytesToHexCompact(bytes), ['Copied', 'Bytes copied as hex'])} title="Copy the bytes as hex"><Icon name="file" size={12} />Copy as hex</button>
             <button class="btn small" onclick={() => copyWithToast(flow.viewerText, ['Copied', 'Bytes copied as base64'])} title="Copy the bytes as base64"><Icon name="file" size={12} />Copy as base64</button>
+            {/if}
             <button class="btn small" onclick={saveBytes} title="Save the bytes to a file"><Icon name="download" size={12} />Save as file</button>
           {:else if flow.viewer.isNull}
             <button class="btn small" onclick={() => copyWithToast('NULL', ['Copied', 'SQL NULL copied'])} title="Copy SQL NULL literal"><Icon name="copy" size={12} />Copy SQL NULL</button>
             <button class="btn small" onclick={() => copyWithToast('null', ['Copied', 'JSON null copied'])} title="Copy JSON null literal"><Icon name="copy" size={12} />Copy JSON null</button>
-          {:else}
+          {:else if !bytes && !flow.viewer.binary}
             <button class="btn small" onclick={() => copyWithToast(copyValue, ['Copied', 'Full cell value copied'])} title="Copy full value"><Icon name="file" size={12} />Copy</button>
           {/if}
         </div>
@@ -222,15 +254,25 @@
           {/each}
         </div>
       {/if}
-      {#if bytes}
-        <div class="cv-binary">Binary · {bytes.length.toLocaleString()} {bytes.length === 1 ? 'byte' : 'bytes'} — shown as hex. Read-only here: the grid can’t edit raw bytes as text.</div>
+      {#if blob}
+        <div class="cv-binary">
+          UTF-8{(flow.viewerEditing ? flow.viewerJson : blob.json) ? ' · JSON' : ' · Text'}
+          {#if !flow.viewer.edit} · Read-only
+          {:else if flow.viewerEditing} · Changes are staged for review. Empty text saves zero bytes.
+          {:else if flow.viewer.edit && flow.pendingValue(flow.viewer.edit.rowIdx, flow.viewer.edit.colIdx) !== undefined} · Pending change
+          {/if}
+        </div>
+      {:else if bytes}
+        <div class="cv-binary">Binary · {bytes.length.toLocaleString()} {bytes.length === 1 ? 'byte' : 'bytes'} · Read-only hex</div>
+      {:else if flow.viewer.binary}
+        <div class="cv-binary">Read-only · The full bytes are unavailable. Check whether this result is shortened or masked.</div>
       {/if}
       {#if nestedPending}
         <div class="cv-pending">Nested change pending on this field — saving a whole value here replaces it.</div>
       {/if}
       {#if flow.viewerEditing}
         <textarea dir="ltr" aria-label="Cell value"
-          class="cv-edit mono"
+          class="cv-edit mono" aria-invalid={!!flow.viewerErr} aria-describedby="cv-error"
           bind:value={flow.viewerDraft}
           spellcheck="false"
           use:focusOnMount
@@ -239,18 +281,18 @@
             if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) flow.saveViewerEdit();
           }}
         ></textarea>
+        <div id="cv-error" class="cv-err" role="alert">{flow.viewerErr ?? ''}</div>
         <div class="cv-foot">
-          {#if flow.viewerErr}<span class="cv-err">{flow.viewerErr}</span>{/if}
           <span class="grow"></span>
           <button class="btn small ghost" onclick={() => { flow.viewerEditing = false; flow.viewerErr = null; }}>Cancel</button>
-          <button class="btn small primary" onclick={() => flow.saveViewerEdit()} title="Validate and review the update (⌘⏎)">Save…</button>
+          <button class="btn small primary" onclick={() => flow.saveViewerEdit()} title="Validate and stage the update (⌘⏎)">{blob ? 'Stage change' : 'Save…'}</button>
         </div>
       {:else}
         {#if imgMime}<img class="cv-img" src="data:{imgMime};base64,{flow.viewer.raw}" alt="Image preview of {flow.viewer.colName ?? 'the cell'}" />{/if}
-        <pre class="cv-body mono">{bytes ? hexShown : displayText}</pre>
+        <pre class="cv-body mono" dir="ltr">{bytes && asHex ? hexShown : displayText}</pre>
         {#if clipped}
           <div class="cv-more">
-            <span>Showing the first {formatBytes(VIEW_MAX)} of {formatBytes(flow.viewerText.length)} — Copy copies the full value.</span>
+            <span>Showing the beginning of this value. Copy includes the full value.</span>
             <button class="btn small ghost" onclick={() => (expandedFor = flow.viewer)}>Show all</button>
           </div>
         {/if}
@@ -344,10 +386,9 @@
   .cv-err {
     color: var(--danger);
     font-size: var(--fs-s);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
+  .cv-err:empty { display: none; }
   .cv-more {
     display: flex;
     align-items: center;

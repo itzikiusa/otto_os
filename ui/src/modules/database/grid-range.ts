@@ -119,11 +119,16 @@ export function paintFocus(el: HTMLElement, r: number | null, c: number | undefi
   if (!td) return undefined;
   td.classList.add('kbd-focus');
   if (name === null) return undefined;
+  describeActiveCell(td, c, name, id);
+  return id;
+}
+
+/** Use the same accessible identity on a newly rendered cell and on arrow navigation. */
+export function describeActiveCell(td: HTMLTableCellElement, c: number, name: string, id: string): void {
   const value = (td.textContent ?? '').trim().slice(0, 200);
   td.id = id;
   td.setAttribute('aria-colindex', String(c + 2)); // column 1 is the row number
   td.setAttribute('aria-label', name ? `${name}: ${value || 'empty'}` : value);
-  return id;
 }
 
 /** Footer stats for a selected range (C-210): cell count, then sum / avg /

@@ -7,8 +7,9 @@
   import { badgeTone } from '../../lib/status';
   import { KIND_LABEL, type ListItem, type RowWord } from './connectionRows';
 
-  let { item, status, environment, onopen, check, ontest, pin, pinned }: {
+  let { item, label, status, environment, onopen, check, ontest, pin, pinned }: {
     item: ListItem;
+    label: string;
     pinned: boolean;
     pin: { title: string; label: string; action(): void; disabled: boolean };
     status: RowWord | null;
@@ -24,19 +25,19 @@
 <section class="connection-overview" aria-label="Connection details">
   <header>
     <div class="identity">
-      <h2 dir="auto">{item.name}</h2>
+      <h2 dir="auto">{label}</h2>
       {#if status?.word || !status}<Badge {tone} dot label={status?.word ?? 'Testing…'} title={status?.tip} />{/if}
     </div>
-    <button type="button" class="btn small ghost" class:pinned aria-label="{pinned ? 'Unpin' : 'Pin'} {item.name}"
+    <button type="button" class="btn small ghost" class:pinned aria-label="{pinned ? 'Unpin' : 'Pin'} {label}"
       title="{pin.label} · {pin.title}" disabled={pin.disabled} onclick={pin.action}>
       <Icon name="pin" size={14} />{pinned ? 'Unpin' : 'Pin'}
     </button>
     {#if ontest}
-      <button class="btn small ghost" onclick={ontest} disabled={!status} aria-label="Test {item.name}">
+      <button class="btn small ghost" onclick={ontest} disabled={!status} aria-label="Test {label}">
         {!status ? 'Testing…' : check && !check.ok ? 'Test again' : 'Test'}
       </button>
     {/if}
-    <button class="btn small ghost" onclick={onopen} aria-label="Open {item.name} in workbench"><Icon name="external" size={13} /> Open</button>
+    <button class="btn small" onclick={onopen} aria-label="Open {label} in workbench"><Icon name="external" size={13} /> Open</button>
   </header>
   <div class="context">
     <span>{KIND_LABEL[item.kind]}</span>
@@ -44,6 +45,7 @@
     {#if environment}<EnvBadge env={item.environment} label={environment} readOnly={item.readOnly} />{/if}
   </div>
   <dl>
+    {#if item.database}<div><dt>Database</dt><dd dir="auto">{item.database}</dd></div>{/if}
     {#if status?.latency}<div><dt>Latency</dt><dd><code>{status.latency}</code></dd></div>{/if}
     <div><dt>Last opened</dt><dd>{item.lastOpened ? rel(item.lastOpened) : 'Never'}</dd></div>
     {#if check}

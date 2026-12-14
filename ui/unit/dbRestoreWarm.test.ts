@@ -26,6 +26,7 @@ type Call = { method: string; path: string; lane: 'int' | 'bg' | 'long' };
 function setup(ids: string[], selected: string, opts: { onClick?: boolean } = {}) {
   const calls: Call[] = [];
   const schema = new Map<string, ReturnType<typeof deferred<unknown>>>();
+  const schemaHeaders = new Map<string, (headers: Headers) => void>();
   const tests = new Map<string, ReturnType<typeof deferred<unknown>>>();
   let bgInFlight = 0;
   let bgPeak = 0;
@@ -54,13 +55,18 @@ function setup(ids: string[], selected: string, opts: { onClick?: boolean } = {}
     return Promise.resolve(path.includes('/test') ? { ok: true, message: '' } : []);
   };
   class ApiError extends Error {}
+  const get = (lane: 'int' | 'bg') => (path: string, _signal?: AbortSignal, options?: { onHeaders?: (headers: Headers) => void }) => {
+    const m = /^\/connections\/([^/]+)\/db\/schema$/.exec(path);
+    if (m && options?.onHeaders) schemaHeaders.set(`${lane}:${m[1]}`, options.onHeaders);
+    return route('GET', path, lane);
+  };
   const api = {
-    get: (p: string) => route('GET', p, 'int'),
+    get: get('int'),
     post: (p: string) => route('POST', p, 'int'),
     patch: (p: string) => route('PATCH', p, 'int'),
     del: (p: string) => route('DELETE', p, 'int'),
     bg: {
-      get: (p: string) => route('GET', p, 'bg'),
+      get: get('bg'),
       post: (p: string) => route('POST', p, 'bg'),
     },
     long: {
@@ -142,12 +148,51 @@ function setup(ids: string[], selected: string, opts: { onClick?: boolean } = {}
   if (opts.onClick) db.setWarmRestored('on-click');
   db.connections = ids.map((id) => ({ id, name: id, kind: 'mysql' }));
   localStorage.setItem('otto_db_open', JSON.stringify({ open: ids, selected }));
-  return { db, calls, schema, tests, store, peak: () => bgPeak };
+  return { db, calls, schema, schemaHeaders, tests, store, peak: () => bgPeak };
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 const schemaCalls = (calls: Call[]) =>
   calls.filter((c) => /\/db\/schema$/.test(c.path)).map((c) => `${c.lane}:${c.path.split('/')[2]}`);
+
+test('schema versions follow the active and warming connections without extra probes', async () => {
+  const { db, calls, schema, schemaHeaders } = setup(['a', 'b'], 'a');
+  db.connections[0].kind = 'mongodb';
+  const done = db.restoreWorkbench();
+  await flush();
+  schemaHeaders.get('int:a')!(new Headers({ 'x-otto-server-version': '7.0.15' }));
+  schemaHeaders.get('bg:b')!(new Headers({ 'X-Otto-Server-Version': '8.0.36' }));
+  schema.get('int:a')!.resolve([]);
+  schema.get('bg:b')!.resolve([]);
+  await done;
+  await flush();
+  assert.equal(db.connStatus.get('a').serverVersion, '7.0.15');
+  assert.equal(db.connStatus.get('b').serverVersion, '8.0.36');
+  for (const headers of [new Headers(), new Headers({ 'X-Otto-Server-Version': '  ' })]) {
+    const refresh = db.tree.loadSchemaRoot('a');
+    schemaHeaders.get('int:a')!(headers);
+    schema.get('int:a')!.resolve([]);
+    assert.equal(await refresh, true);
+    assert.equal(db.connStatus.get('a').serverVersion, '7.0.15');
+  }
+  assert.deepEqual(schemaCalls(calls), ['int:a', 'bg:b', 'int:a', 'int:a']);
+  assert.equal(calls.some(c => c.path.endsWith('/db/test')), false);
+});
+
+test('closing during a schema fetch discards the late version and status', async () => {
+  const { db, schema, schemaHeaders } = setup(['a', 'b'], 'a');
+  const done = db.restoreWorkbench();
+  await flush();
+  db.closeConnection('b');
+  db.closeConnection('a');
+  for (const key of ['int:a', 'bg:b']) {
+    schemaHeaders.get(key)!(new Headers({ 'X-Otto-Server-Version': 'stale' }));
+    schema.get(key)!.resolve([]);
+  }
+  await done;
+  await flush();
+  assert.equal(db.connStatus.size, 0);
+});
 
 test('restore: active connection first, the rest warm 3 at a time without stealing focus', async () => {
   const ids = ['a', 'b', 'c', 'd', 'e'];

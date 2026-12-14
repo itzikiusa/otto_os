@@ -13,6 +13,7 @@ function store(ws = { currentId: 'w1' }, saved = new Map<string, string>()) {
   const { connectionList } = loadSource(new URL('../src/lib/stores/connectionList.svelte.ts', import.meta.url), {
     '../api/client': { api: { get } },
     './workspace.svelte': { ws },
+    '../rememberWork': { rememberWork() {} },
     '../live': { appLive: { on() {}, onResync() {} } },
     '../storage': { lsGet: (key: string) => saved.get(key) ?? null, lsSet: (key: string, value: string) => saved.set(key, value) },
   }, {localStorage: { length: 0 }, sessionStorage: { length: 0 }});
@@ -103,6 +104,7 @@ test('only an access change that can touch connections re-reads the list', () =>
   const { changesConnectionList } = loadSource(new URL('../src/lib/stores/connectionList.svelte.ts', import.meta.url), {
     '../api/client': { api: { get() {} } },
     './workspace.svelte': { ws: { currentId: 'w1' } },
+    '../rememberWork': { rememberWork() {} },
     '../live': { appLive: { on() {}, onResync() {} } },
     '../storage': { lsGet: () => null, lsSet() {} },
   });
@@ -134,6 +136,7 @@ test('removing a connection drops every draft key of that connection only', () =
   const { connectionList } = loadSource(new URL('../src/lib/stores/connectionList.svelte.ts', import.meta.url), {
     '../api/client': { api: {} },
     './workspace.svelte': { ws: { currentId: 'w1' } },
+    '../rememberWork': { rememberWork() {} },
     '../live': { appLive: { on() {}, onResync() {} } },
     '../storage': { lsGet: () => null, lsSet() {} },
   }, { localStorage: local, sessionStorage: session });
@@ -207,3 +210,30 @@ for (const action of ['renameEntry', 'deleteEntry']) test(action + ' binds the f
   await actions[action](entry);
   assert.deepEqual(requests, ['/second/export.csv']);
 });
+
+for (const first of ['superseded', 'current']) {
+  test(`a deep-link waiter sees only the accepted library when the ${first} response finishes first`, async () => {
+    const { connectionList, calls } = store();
+    let ready = false;
+    const initial = connectionList.ensure().then(() => { ready = true; });
+    connectionList.invalidate(true);
+    const joined = connectionList.ensure();
+    const deliver = (offset: number, name: string) => {
+      calls[offset].response.resolve([conn(name)]);
+      calls[offset + 1].response.resolve([]);
+    };
+    if (first === 'superseded') {
+      deliver(0, 'stale');
+      await tick();
+      assert.equal(ready, false, 'an obsolete response cannot trigger empty-workbench routing');
+    }
+    deliver(2, 'target');
+    await tick();
+    assert.equal(ready, true, 'the accepted response releases every waiter without waiting for stale requests');
+    await Promise.all([initial, joined]);
+    if (first === 'current') deliver(0, 'stale');
+    await tick();
+    assert.equal(connectionList.rows[0].id, 'target');
+    assert.equal(calls.length, 4, 'two reads of rows and sections');
+  });
+}

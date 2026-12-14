@@ -29,7 +29,7 @@
   import { orderedWorkbenchTabs, workbenchTabCloseMenuItems, type WorkbenchTabRef } from '../../lib/database/workbenchTabs';
   import { router } from '../../lib/router.svelte';
 
-  let { selectRow }: { selectRow: (id: string) => void } = $props();
+  let { labels, selectRow }: { labels: Map<string, string>; selectRow: (id: string) => void } = $props();
   const connById = $derived(new Map(connectionList.rows.map((c) => [c.id, c])));
 
   const sessions = $derived.by((): OpenSessionItem[] => {
@@ -42,7 +42,7 @@
       const st = workbenchOpenState.connStatus.get(id);
       const status = st?.phase === 'ready' ? 'connected' : st?.phase === 'connecting' ? 'connecting' : st?.phase === 'error' ? 'error' : 'idle';
       const statusTitle = st?.phase === 'error' ? (st.error || 'Can’t connect') : st?.phase === 'ready' ? 'Connected' : st?.phase === 'connecting' ? 'Connecting…' : 'Open tab';
-      out.push({ kind: 'db', id: c.id, current: currentId === c.id, draft: drafts.has(c.id), name: c.name, engineKind: c.kind, status, statusTitle, prod: c.environment === 'prod' });
+      out.push({ kind: 'db', id: c.id, current: currentId === c.id, draft: drafts.has(c.id), name: labels.get(c.id) ?? c.name, engineKind: c.kind, status, statusTitle, prod: c.environment === 'prod' });
     }
     for (const cl of brokers.openClusters) {
       const chk = connectionList.checks[cl.id];
@@ -50,12 +50,12 @@
       const statusTitle = chk
         ? (chk.ok ? 'Connected' : (chk.message || 'Can’t connect'))
         : 'Open tab';
-      out.push({ kind: 'kafka', id: cl.id, current: currentId === cl.id, name: cl.name, engineKind: 'kafka', status, statusTitle, prod: cl.environment === 'prod' });
+      out.push({ kind: 'kafka', id: cl.id, current: currentId === cl.id, name: labels.get(cl.id) ?? cl.name, engineKind: 'kafka', status, statusTitle, prod: cl.environment === 'prod' });
     }
     for (const t of workbenchOpenState.sshTabs) {
       const ended = workbenchOpenState.sshLiveness.get(t.sessionId) === 'exited';
       const sc = connById.get(t.connId);
-      out.push({ kind: 'ssh', id: t.connId, current: currentId === t.connId, name: t.name, engineKind: t.kind, status: ended ? 'ended' : 'connected', statusTitle: ended ? 'Session ended' : 'Connected', prod: sc?.environment === 'prod' });
+      out.push({ kind: 'ssh', id: t.connId, current: currentId === t.connId, name: labels.get(t.connId) ?? t.name, engineKind: t.kind, status: ended ? 'ended' : 'connected', statusTitle: ended ? 'Session ended' : 'Connected', prod: sc?.environment === 'prod' });
     }
     return out;
   });
@@ -297,6 +297,9 @@
   }
   @media (max-width: 1024px), (pointer: coarse) {
     .open-tab-main, .open-strip-btn { min-block-size: 44px; min-inline-size: 44px; }
+    /* The buttons already fill their 44px targets. The global touch area
+       extends past the row and adds scrollbars over the session subtitle. */
+    .open-tab .open-strip-btn::after { content: none; }
     .open-tab-main { flex: 1; }
     .open-tab { inline-size: 100%; gap: 0; padding-inline: var(--sp-2) 0; }
     .open-strip { padding: 0 0 var(--sp-3); gap: 0; }

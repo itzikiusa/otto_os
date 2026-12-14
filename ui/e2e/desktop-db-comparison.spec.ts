@@ -162,15 +162,17 @@ test('source closure and permission revocation remove the comparison and any cel
   const comparison = page.getByTestId('connection-comparison');
   await comparison.locator('.grid td[data-c="1"]').first().click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Expand value', exact: true }).click();
-  await expect(page.getByRole('dialog', { name: 'Cell value' })).toBeVisible();
+  const viewer = page.getByRole('dialog').filter({ has: page.locator('.cell-viewer') });
+  await expect(viewer).toHaveAccessibleName('name · Row #1');
+  await expect(viewer).toContainText('East customer one');
   await revoke();
   await expect(comparison).toHaveCount(0);
-  await expect(page.getByRole('dialog', { name: 'Cell value' })).toHaveCount(0);
+  await expect(viewer).toHaveCount(0);
   await expect(page.locator('.query-editor .cm-content')).toHaveText(WEST_DRAFT);
   await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
   await page.getByRole('menuitem', { name: 'Compare results', exact: true }).click();
   await expect(comparison).toContainText('West customer one');
-  await page.locator('.conn-tab').filter({ hasText: WEST }).getByRole('button', { name: 'Close connection tab' }).click();
+  await page.getByRole('button', { name: 'Close connection tab ' + WEST, exact: true }).click();
   await expect(comparison).toHaveCount(0);
   expect(calls).toHaveLength(2);
 });
@@ -183,11 +185,15 @@ test('narrow workbench stacks the live comparison without page overflow or rerun
   await expect(comparison).toBeVisible();
   await expect(comparison).toContainText('East customer one');
   await expect(page.locator('.query-editor .cm-content')).toHaveText(WEST_DRAFT);
-  const editorBox = await page.locator('.query-editor').boundingBox();
-  const comparisonBox = await comparison.boundingBox();
-  expect(comparisonBox!.y).toBeGreaterThanOrEqual(editorBox!.y + editorBox!.height);
-  const resultBox = await page.locator('.query-editor .qe-results').boundingBox();
-  expect(comparisonBox!.y).toBeGreaterThanOrEqual(resultBox!.y + resultBox!.height);
+  // Resize changes the editor height and its scroll position. Measure all
+  // edges in one layout pass after the phone layout takes effect.
+  await expect(page.locator('.query-editor .qe-results')).toBeVisible();
+  await expect.poll(() => comparison.evaluate(el => {
+    const top = el.getBoundingClientRect().top;
+    const editor = document.querySelector('.query-editor')!.getBoundingClientRect();
+    const results = document.querySelector('.query-editor .qe-results')!.getBoundingClientRect();
+    return top - Math.max(editor.bottom, results.bottom);
+  })).toBeGreaterThanOrEqual(0);
   await expectNoHorizontalOverflow(page);
   await comparison.scrollIntoViewIfNeeded();
   await expect(comparison).toBeInViewport();

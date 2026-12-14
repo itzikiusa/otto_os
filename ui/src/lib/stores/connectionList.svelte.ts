@@ -13,9 +13,10 @@
 import { api } from '../api/client';
 import type { Connection, ConnectionSection, Id } from '../api/types';
 import { ws } from './workspace.svelte';
-import { loadErrorText } from '../loadError';
+import type { ReadIssue } from '../readIssue';
 import { appLive, type LiveEvent } from '../live';
 import { lsGet, lsSet } from '../storage';
+import { rememberWork } from '../rememberWork';
 
 /** Drop a deleted connection's saved drafts: every `otto_db_*:…:<id>` key
  *  (tabs and variable values, view, pipeline, pins — any user / workspace
@@ -60,6 +61,14 @@ function settings(c: Connection): string {
   return JSON.stringify([c.kind, c.params, c.secret_ref, c.environment, c.read_only]);
 }
 
+// Share readiness, not the HTTP response. A change can supersede a read
+// while the workbench is waiting to decide whether a deep link exists.
+function pendingLibrary() {
+  let finish!: () => void;
+  const ready = new Promise<void>((resolve) => { finish = resolve; });
+  return { ready, finish };
+}
+
 class ConnectionListStore {
   private revisions = new Map<Id, number>();
 
@@ -90,7 +99,8 @@ class ConnectionListStore {
   /** The first load for the current workspace has finished (ok or failed). */
   loaded = $state(false);
   loading = $state(false);
-  error: string | null = $state(null);
+  loadIssue = $state.raw<ReadIssue | null>(null);
+  get error(): string | null { return this.loadIssue?.detail ?? null; }
   checks: Record<Id, ConnCheck> = $state(readJsonMap<ConnCheck>(CHECKS_KEY));
 
   private openedAt: Record<Id, string> = readJsonMap<string>(OPENED_KEY);
@@ -98,7 +108,7 @@ class ConnectionListStore {
   private wsKey: Id | null = null;
   private listeners = new Set<(rows: Connection[]) => void>();
   private stale = true;
-  private inflight: Promise<void> | null = null;
+  private inflight: ReturnType<typeof pendingLibrary> | null = null;
   /** Bumped per read: only the newest read's answer is applied — an older one
    *  may predate a change, or belong to the previous workspace. */
   private seq = 0;
@@ -107,7 +117,7 @@ class ConnectionListStore {
   ensure(): Promise<void> {
     const wid = ws.currentId;
     if (!wid) return Promise.resolve();
-    if (wid === this.wsKey && this.inflight) return this.inflight;
+    if (wid === this.wsKey && this.inflight) return this.inflight.ready;
     if (wid === this.wsKey && !this.stale && this.loaded) return Promise.resolve();
     return this.refresh();
   }
@@ -118,17 +128,23 @@ class ConnectionListStore {
     if (!wid) return Promise.resolve();
     if (this.wsKey !== wid) {
       // Another workspace: never show the previous one's rows as this one's.
+      this.inflight?.finish();
+      this.inflight = null;
       this.wsKey = wid;
       this.loaded = false;
+      this.loadIssue = null;
       this.rows = [];
       this.sections = [];
     }
     this.stale = false;
-    const p = this.fetch(wid, ++this.seq).finally(() => {
-      if (this.inflight === p) this.inflight = null;
+    const pending = this.inflight ??= pendingLibrary();
+    const seq = ++this.seq;
+    void this.fetch(wid, seq).finally(() => {
+      if (seq !== this.seq) return;
+      this.inflight = null;
+      pending.finish();
     });
-    this.inflight = p;
-    return p;
+    return pending.ready;
   }
 
   private async fetch(wid: Id, seq: number): Promise<void> {
@@ -149,10 +165,15 @@ class ConnectionListStore {
       }).map(c => c.id));
       this.rows = rows.map((c) => this.withLocalOpened(c));
       if (sections) this.sections = sections;
-      this.error = null;
+      this.loadIssue = null;
       this.notify();
     } catch (e) {
-      if (seq === this.seq) this.error = loadErrorText(e);
+      if (seq !== this.seq) return;
+      // A disconnected client may be unable to fetch the explanations too.
+      const help = await import('../readIssue').catch(() => null);
+      if (seq === this.seq) this.loadIssue = help?.readIssue('connections', e) ?? {
+        source: 'connections', status: null, kind: 'unavailable', detail: 'Check the connection and retry.',
+      };
     } finally {
       if (seq === this.seq) {
         this.loading = false;
@@ -225,6 +246,8 @@ class ConnectionListStore {
    *  across refreshes and reloads even when a DB opens via /db/schema rather
    *  than POST /connections/{id}/open). */
   stampOpened(id: Id): void {
+    const row = this.rows.find(r => r.id === id);
+    if (row) rememberWork({ kind: 'connection', id, label: row.name }, row.workspace_id);
     const now = new Date().toISOString();
     this.openedAt = { ...this.openedAt, [id]: now };
     lsSet(OPENED_KEY, JSON.stringify(this.openedAt));

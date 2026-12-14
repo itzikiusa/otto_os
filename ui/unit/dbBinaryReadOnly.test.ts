@@ -1,3 +1,4 @@
+import * as blobText from '../src/lib/database/blob-text.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
@@ -5,11 +6,11 @@ import * as plural from '../src/lib/plural.ts';
 
 // A binary column's cells are base64 TEXT on the wire; a text box over them
 // would write the base64 instead of the bytes. Every way a cell draft gets
-// parked — the inline editor (beginEdit → commitEdit), the cell viewer's Save
-// (commitEdit), the menu's Set NULL / Set empty (parkValue) and Vertical path
-// ops (canEditPath) — must refuse a binary column.
+// parked — the inline editor (beginEdit → commitEdit), the menu's Set NULL / Set empty (parkValue) and Vertical path
+// ops (canEditPath) — must refuse a binary column. Only validated UTF-8 viewer edits may stage bytes.
 function flow() {
   const { EditFlow } = loadSource(new URL('../src/modules/database/EditFlow.svelte.ts', import.meta.url), {
+    '../../lib/database/blob-text': blobText,
     '../../lib/toast.svelte': { toasts: { info() {}, success() {}, error() {} } },
     './review-batch': {},
     './review-reconcile': {},
@@ -77,4 +78,45 @@ test('a generated column is not editable', () => {
   assert.equal(f.isEditableCell(1), false);
   f.editSchema = [{ name: 'name', data_type: 'text', nullable: true, extra: null }];
   assert.equal(f.isEditableCell(1), true);
+});
+
+test('BLOB viewer validates, preserves CRLF and reverts only its parked value', () => {
+  const f = flow();
+  const source = '{\r\n "key": 18446744073709551615\r\n}';
+  const encoded = f.liveRows[0][2] = blobText.blobBase64(source);
+  function open() { f.openCell(encoded, 0, 2); f.startViewerEdit(); }
+  open();
+  assert.equal(f.viewerDraft, source);
+  f.viewerDraft = '{';
+  f.saveViewerEdit();
+  assert.match(f.viewerErr, /Invalid JSON/);
+  assert.equal(f.pending.size, 0);
+  f.viewerDraft = source.replaceAll('\r\n','\n');
+  f.saveViewerEdit();
+  assert.equal(f.pending.size, 0);
+  open();
+  f.viewerDraft = source.replaceAll('\r\n','\n').replace('key','value');
+  f.saveViewerEdit();
+  assert.equal(f.pending.get(0)?.cells.get(2), source.replace('key','value'));
+  open();
+  assert.equal(f.viewerDraft, source.replace('key','value'));
+  f.viewerDraft = source;
+  f.saveViewerEdit();
+  assert.equal(f.pending.size, 0);
+});
+
+test('BLOB drafts stop if the cell changes or becomes read-only before saving', () => {
+  for (const change of ['masked', 'cells_truncated', 'changed', 'editable']) {
+    const f = flow();
+    const encoded = f.liveRows[0][2] = blobText.blobBase64('text');
+    f.openCell(encoded, 0, 2);
+    f.startViewerEdit();
+    f.viewerDraft = 'new';
+    if (change === 'changed') f.liveRows[0][2] = blobText.blobBase64('changed');
+    else if (change === 'editable') f.editable = false;
+    else f.result[change] = true;
+    f.saveViewerEdit();
+    assert.match(f.viewerErr, /read-only/);
+    assert.equal(f.pending.size, 0);
+  }
 });

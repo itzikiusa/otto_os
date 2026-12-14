@@ -176,9 +176,14 @@ test.describe('connections hub', () => {
     await ctx.dispose();
     let release: () => void = () => {};
     const held = new Promise<void>((r) => (release = r));
-    await page.route(/\/workspaces\/[^/]+\/connections$/, async (route) => {
+    await page.route(`**/workspaces/${wsId}/connections`, async (route) => {
+      if (route.request().method() !== 'GET') return route.fallback();
       await held;
-      await route.continue();
+      // The saved count needs at least one item even on an empty shard.
+      await route.fulfill({ json: [{
+        id: 'loading-example', workspace_id: wsId, name: 'Loading example', kind: 'mysql',
+        params: { host: 'loading.invalid' }, environment: 'dev', read_only: true, section_id: null,
+      }] });
     });
     await page.addInitScript((w) => localStorage.setItem('otto_workspace', w as string), wsId);
     await page.goto('/#/connections');
@@ -189,6 +194,10 @@ test.describe('connections hub', () => {
   });
 
   test('an empty library still waiting on Kafka clusters shows loading, not a blank list (R2-017)', async ({ page }) => {
+    const { ctx, base } = await apiCtx();
+    const wsId = await seedWorkspace(ctx, base);
+    await ctx.dispose();
+    await page.addInitScript(w => localStorage.setItem('otto_workspace', w), wsId);
     let release: () => void = () => {};
     const held = new Promise<void>((r) => (release = r));
     await page.route(/\/workspaces\/[^/]+\/(connections|connection-sections)$/, (r) => r.fulfill({ status: 200, contentType: 'application/json', body: '[]' }));

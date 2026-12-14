@@ -1,3 +1,4 @@
+import { readIssue } from '../src/lib/readIssue.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
@@ -16,6 +17,7 @@ const toasts = {
 const common = {
   '../../toast.svelte': { toasts },
   '../../toastError': { toastError: (t: string) => void toastsSeen.push(`error:${t}`) },
+  '../../readIssue': { readIssue },
   '../../loadError': { loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)) },
   '../../confirm.svelte': { confirmer: { ask: async () => true } },
 };

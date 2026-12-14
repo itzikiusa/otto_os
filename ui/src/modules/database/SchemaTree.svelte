@@ -2,10 +2,7 @@
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { announce } from '../../lib/announce.svelte';
   import { rowMenu } from '../../lib/rowMenu';
-  // Lazy recursive schema tree (databases → tables/views → columns; keyspaces →
-  // keys; collections → fields). Mirrors CollectionsTree: chevron expand, indent
-  // by depth, an icon per node kind, dimmed `detail`. Clicking a leaf object
-  // opens its Structure; right-click offers "Explain with agent".
+  // Lazy schema tree. The chevron controls expansion independently of the label.
   import { tick, untrack } from 'svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
@@ -120,14 +117,7 @@
   }
 
   // Node kinds that, when clicked, open the Structure view (vs. just expanding).
-  const OBJECT_KINDS = new Set<DbNodeKind>([
-    'table',
-    'view',
-    'procedure',
-    'function',
-    'collection',
-    'key',
-  ]);
+  const OBJECT_KINDS = new Set<DbNodeKind>(['table', 'view', 'procedure', 'function', 'collection', 'key']);
 
   const KIND_ICON: Partial<Record<DbNodeKind, IconName>> = {
     database: 'db', schema: 'db', table: 'grid', view: 'eye', procedure: 'procedure', function: 'function', column: 'dot',
@@ -137,10 +127,10 @@
 
   // Track failed child-loads inline; clear when switching connections so an
   // error for `public`/`db0` never bleeds onto another connection's schema.
-  let failedNodes = $state<Set<string>>(new Set());
+  let failedNodes = $state<Map<string, string>>(new Map());
   let lazyCounts = $state<Record<string, string>>({});
   let pins = $state<SchemaNode[]>([]);
-  $effect(() => { void database.selectedConnId; failedNodes = new Set(); lazyCounts = {}; pins = database.tree.loadPins(); });
+  $effect(() => { void database.selectedConnId; void database.schemaRoot; first = undefined; failedNodes = new Map(); lazyCounts = {}; pins = database.tree.loadPins(); });
   /** Open the path to the object shown in Structure, then focus its row. */
   async function locate(path: string): Promise<void> {
     if (!(await database.tree.reveal(path))) return;
@@ -150,18 +140,29 @@
   }
   $effect(() => { if (!database.showCounts) lazyCounts = {}; });
   async function expandNode(node: SchemaNode): Promise<void> {
-    const wasOpen = database.isExpanded(node.id);
-    await database.expand(node);
-    if (wasOpen) return; // was a collapse toggle — nothing to verify
-    // On failure the store collapses the node back and caches no children.
-    const failed = !database.isExpanded(node.id) && !database.childrenOf(node.id);
-    const next = new Set(failedNodes);
-    if (failed) next.add(node.id);
-    else next.delete(node.id);
-    failedNodes = next;
+    const root = database.schemaRoot;
+    if (failedNodes.has(node.id)) {
+      const next = new Map(failedNodes);
+      next.delete(node.id);
+      failedNodes = next;
+    }
+    await database.tree.expand(node, reason => {
+      if (root === database.schemaRoot) failedNodes = new Map(failedNodes).set(node.id, reason);
+    });
   }
 
-  function onClick(node: SchemaNode): void {
+  // Native click detail counts the pair without delaying single-click
+  // expansion. Never transfer the second click to a reused connection row.
+  let first: SchemaNode | undefined;
+  function onClick(node: SchemaNode, clicks = 0): void {
+    if (clicks === 2 && (node.kind === 'database' || node.kind === 'schema')) {
+      if (first !== node || !database.schemaRoot.includes(node)) return;
+      database.setActiveDb(node.label);
+      // A fast failure on the first click must wait for explicit Retry.
+      if (node.has_children && !database.isExpanded(node.id) && !failedNodes.has(node.id)) void expandNode(node);
+      return;
+    }
+    first = clicks === 1 ? node : undefined;
     if (OBJECT_KINDS.has(node.kind)) {
       if (database.capabilities?.sql === true && (node.kind === 'table' || node.kind === 'view')) void database.objects.previewRows(node); else if (node.kind === 'collection') void database.findRows(node); else openStructure(node); // one click shows rows; structure: right-click / the header ⋯
     } else if (node.kind === 'keyspace') {
@@ -473,15 +474,11 @@
 
     const items = [];
 
-    // Database node: set/clear the active database (queries scope to it). For
-    // Mongo this is required so `db.<coll>...` resolves to the right database.
-    if (node.kind === 'database') {
-      if (database.activeDb === node.label) {
-        items.push({ label: 'Clear active database', icon: 'db', action: () => database.setActiveDb(null) });
-      } else {
-        items.push({ label: 'Use for queries', icon: 'db', action: () => database.setActiveDb(node.label) });
-      }
-      items.push({ separator: true });
+    if (node.kind === 'database' || node.kind === 'schema') {
+      const owner = database.selectedConnId, active = database.activeDb === node.label;
+      items.push({ label: active ? 'Clear active ' + node.kind : 'Use for queries', icon: 'db', action: () => {
+        if (database.selectedConnId === owner) database.setActiveDb(active ? null : node.label);
+      } }, { separator: true });
     }
 
     // SQL database / schema / Tables folder: start a new table in it.
@@ -796,7 +793,7 @@
         {:else if row.t === 'failed'}
           <div class="node-failed" role="group" aria-label="{row.node.label}: couldn’t load" class:fixed-h={windowed} style="padding-inline-start: {(row.depth + 1) * 13 + 18}px">
             <Icon name="x" size={12} />
-            <span>Couldn’t load</span>
+            <span class="ellipsis" title={failedNodes.get(row.node.id)}>{failedNodes.get(row.node.id)}</span>
             <button class="node-failed-retry" onclick={() => expandNode(row.node)}>retry</button>
           </div>
         {:else if row.t === 'redis'}
@@ -819,13 +816,14 @@
 </div>
 
 {#snippet nodeRow(node: SchemaNode, depth: number, pos: number, size: number)}
+  {@const scope = node.kind === 'database' || node.kind === 'schema'}
   {@const open = database.isExpanded(node.id)}
   {@const selected = database.selectedObjectPath === node.id}
   {@const detail = node.detail ?? lazyCounts[node.id]}
   <div use:rowMenu
     class="node"
     class:selected
-    class:active-db={(node.kind === 'database' && node.label === database.activeDb) ||
+    class:active-db={(scope && node.label === database.activeDb) ||
       (node.kind === 'keyspace' && node.id === database.activeDb)}
     style="padding-inline-start: {depth * 13 + 4}px"
     role="treeitem"
@@ -855,8 +853,8 @@
     <button
       class="node-label"
       tabindex="-1"
-      onclick={() => onClick(node)}
-      title={detail ? `${node.label} — ${detail}` : node.label}
+      onclick={e => onClick(node, e.detail)}
+      title={scope ? node.label + ' — Double-click to use for queries' : detail ? `${node.label} — ${detail}` : node.label}
     >
       <span class="nl-text ellipsis">{node.label}</span>
       {#if detail && node.kind === 'key'}
@@ -865,8 +863,8 @@
         <span class="nl-detail ellipsis">{detail}</span>
       {/if}
     </button>
-    {#if node.kind === 'database'}
-      <button class="scope-btn" tabindex="-1" aria-label="Use {node.label} for queries" aria-pressed={database.activeDb === node.label}
+    {#if scope}
+      <button class="scope-btn" tabindex="-1" aria-label="{database.activeDb === node.label ? 'In use' : 'Use for queries'} — {node.label}" aria-pressed={database.activeDb === node.label}
         onclick={() => database.setActiveDb(node.label)}>{database.activeDb === node.label ? 'In use' : 'Use for queries'}</button>
     {/if}
   </div>
@@ -877,7 +875,7 @@
 {/if}
 
 <style>
-  .scope-btn { flex: none; color: var(--accent-text); font-size: var(--fs-xs); padding-inline: var(--sp-2); block-size: 100%; }
+  .scope-btn { flex: none; border: none; background: transparent; color: var(--accent-text); font-size: var(--fs-xs); padding-inline: var(--sp-2); block-size: 100%; }
   .scope-btn:hover { background: var(--hover); }
   .schema-tree {
     display: flex;

@@ -1142,16 +1142,12 @@
 </script>
 
 <div class="query-editor" bind:this={rootEl}>
-  <div class="qe-tabs scroll-thin" class:single={database.tabs.length === 1} role="tablist" aria-label="Query tabs"><!-- ui-guards: allow — closable/renamable document tabs (inline rename, pin, close per tab): <Tabs> has no per-tab slot -->
+  <div class="qe-tabs scroll-thin" class:single={database.tabs.length === 1} style:--columns={database.tabs.length}>
+    <div class="qe-tablist" role="tablist" aria-label="Query tabs"><!-- ui-guards: allow — closable document tabs with drag and rename -->
     {#each database.tabs as t, i (t.id)}
       {@const pendingEdits = pendingEditsFor(t)}
-      <!-- The tab and its ✕ are SIBLING buttons in a presentational wrapper (as
-           in BrokersPage / TabBar), so the close control isn't nested inside an
-           interactive role=tab. The wrapper keeps the click / right-click /
-           double-click (a click on the tab button bubbles here), the `.qe-tab`
-           class and `data-db-tab-id` the e2e specs select on. -->
       <div use:rowMenu
-        class="qe-tab"
+        class="qe-tab" class:renaming={renaming === i} class:closable={database.tabs.length > 1 && !t.pinned}
         class:active={i === database.activeTab}
         class:agent={!!t.agent}
         class:dirty={isSavedDirty(t) || pendingEdits > 0}
@@ -1168,21 +1164,6 @@
         ondblclick={() => startRename(i, t)}
         oncontextmenu={(e) => tabMenu(e, i, t)}
       >
-        {#if renaming === i}
-          <input dir="ltr" aria-label="Rename query tab"
-            class="qe-tab-rename mono"
-            bind:value={renameText}
-            use:focusOnMount
-            onclick={(e) => e.stopPropagation()}
-            ondblclick={(e) => e.stopPropagation()}
-            onblur={() => commitRename(t)}
-            onkeydown={(e) => {
-              e.stopPropagation();
-              if (e.key === 'Enter') commitRename(t);
-              else if (e.key === 'Escape') renaming = null;
-            }}
-          />
-        {:else}
           <button
             class="qe-tab-main"
             role="tab"
@@ -1234,21 +1215,31 @@
             {:else if t.error}<span class="qe-tab-dot error" title="Error"></span>
             {:else if isSavedDirty(t)}<span class="qe-tab-dot dirty" title="Unsaved changes — ⌘S to update saved query" aria-label="Unsaved changes"></span>{/if}
           </button>
-          {#if database.tabs.length > 1 && !t.pinned}
-            <button
-              class="qe-tab-close"
-              title="Close tab"
-              aria-label="Close {tabLabel(t, i)}"
-              tabindex={i === database.activeTab ? 0 : -1}
-              onclick={(e) => {
-                e.stopPropagation();
-                void closeTabAt(i);
-              }}
-              ondblclick={(e) => e.stopPropagation()}
-            >
-              <Icon name="x" size={12} />
-            </button>
-          {/if}
+      </div>
+    {/each}
+    </div>
+    <!-- Only tabs belong in a tablist. Their controls share the same grid columns. -->
+    {#each database.tabs as t, i (t.id)}
+      <div class="qe-tab-actions" style:grid-column={i+1}>
+        {#if renaming === i}
+          <input dir="ltr" aria-label="Rename query tab"
+            class="qe-tab-rename mono"
+            bind:value={renameText}
+            use:focusOnMount
+            onclick={(e) => e.stopPropagation()}
+            ondblclick={(e) => e.stopPropagation()}
+            onblur={() => commitRename(t)}
+            onkeydown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') commitRename(t);
+              else if (e.key === 'Escape') renaming = null;
+            }}
+          />
+        {:else if database.tabs.length > 1 && !t.pinned}
+          <button class="qe-tab-close" title="Close tab" aria-label="Close {tabLabel(t, i)}"
+            tabindex={i === database.activeTab ? 0 : -1} onclick={() => void closeTabAt(i)}>
+            <Icon name="x" size={12} />
+          </button>
         {/if}
       </div>
     {/each}
@@ -1525,7 +1516,8 @@
     flex-shrink: 1;
   }
   .qe-tabs {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(var(--columns), max-content) max-content;
     align-items: stretch;
     gap: 2px;
     margin-bottom: 8px;
@@ -1533,6 +1525,11 @@
     padding-bottom: 1px;
     border-bottom: 1px solid var(--border);
   }
+  .qe-tablist { display: grid; grid-template-columns: subgrid; grid-column: 1 / -2; grid-row: 1; }
+  .qe-tab-actions { grid-row: 1; justify-self: end; align-self: center; margin-inline-end: 6px; }
+  .qe-tab.closable { padding-inline-end: 24px; }
+  .qe-tab.renaming { min-width: 146px; }
+  .qe-tab.renaming .qe-tab-main { opacity: 0; }
   .qe-tab {
     display: inline-flex;
     align-items: center;
@@ -1575,9 +1572,6 @@
   .qe-tab-close:focus-visible {
     outline: 2px solid var(--accent-text);
     outline-offset: -2px;
-  }
-  .qe-tab:has(.qe-tab-rename) {
-    padding-inline-start: 10px;
   }
   .qe-tab:hover {
     background: var(--hover);
@@ -1680,6 +1674,7 @@
     color: var(--danger);
   }
   .qe-tab-new {
+    grid-column: -2; grid-row: 1;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -1859,6 +1854,8 @@
     gap: 6px;
     padding: 0 0 8px;
   }
+  /* Give the dark editor's red SQL tokens enough contrast. */
+  :global(html[data-scheme='dark']) .qe-edit :global(.cm-editor) { background-color: var(--surface); }
   .qe-edit {
     flex: 0 1 auto;
     min-height: 100px;

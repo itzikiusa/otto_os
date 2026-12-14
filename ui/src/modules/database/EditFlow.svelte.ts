@@ -18,7 +18,7 @@ import {
 import {
   adapterFor,
   type DiffLine,
-  type EditCtx,
+  type EditCtx, type CellView,
   type EditTarget,
   type RowPatch,
   type TypedValue,
@@ -33,6 +33,7 @@ import { toastError } from '../../lib/toastError';
 import { affectedCheck, batchFailure, completedRows, reviewBatchSql, unmatchedReport, type BatchFailure } from './review-batch';
 import { reconcileReviewDrafts, type ReviewTargetInfo } from './review-reconcile';
 import { resolveDeleteTargets } from './delete-guard';
+import { blobBase64, blobDraftError, blobForViewer, restoreBlobDraft, textBlobColumn } from '../../lib/database/blob-text';
 import { plural } from '../../lib/plural';
 
 export type { TypedKind, TypedValue, RowPatch, DiffLine } from './edit-types';
@@ -349,11 +350,13 @@ export class EditFlow {
     });
   }
 
-  isEditableCell(colIdx: number): boolean {
+  isEditableCell(colIdx: number): boolean { return this.canEditColumn(colIdx, false); }
+  private canEditColumn(colIdx: number, blob: boolean): boolean {
     if (!this.editable) return false;
-    const col = this.result?.columns[colIdx]; // PK column(s) — but Mongo's `_id`, a reviewed rename (mongoRenameId) — and base64 bytes (no faithful text box) read-only
+    const col = this.result?.columns[colIdx];
+    if (blob && (!textBlobColumn(col) || this.result?.masked || this.result?.cells_truncated || !['mysql', 'postgres'].includes(this.engine ?? ''))) return false;
     if (col?.name && this.editSchema.some((s) => s.name === col.name && isGenerated(s))) return false; // the engine computes it (C-275)
-    return !!col?.name && !col.binary && (!this.editPkCols.includes(col.name) || (this.engine === 'mongodb' && col.name === '_id'));
+    return !!col?.name && (blob || !col.binary) && (!this.editPkCols.includes(col.name) || (this.engine === 'mongodb' && col.name === '_id'));
   }
 
   beginEdit(rowIdx: number, colIdx: number, seed?: string, bulk: { rowIdx: number; colIdx: number }[] | null = null): void {
@@ -1006,25 +1009,8 @@ export class EditFlow {
   }
 
   // ── Cell viewer ────────────────────────────────────────────────────────────
-  // The expandable cell viewer. `raw` is the unformatted text; `formatted`
-  // holds a prettified copy (SQL or JSON) the user can toggle to.
-  viewer: {
-    raw: string;
-    sql: boolean;
-    formatted: boolean;
-    /** Set when the viewed cell belongs to an editable result column — enables
-     *  the in-viewer editor (the inline one-line input is useless for JSON). */
-    edit: { rowIdx: number; colIdx: number } | null;
-    /** `raw` is a binary column's base64 — CellViewer shows it as hex bytes. */
-    binary?: boolean;
-    /** Column / row context for title, type subtitle and smart value decoders. */
-    rowIdx?: number;
-    colIdx?: number;
-    colName?: string;
-    typeHint?: string | null;
-    isNull?: boolean;
-    originalValue?: unknown;
-  } | null = $state(null);
+  viewer: CellView | null = $state(null);
+  viewerJson = $state(false);
   viewerEditing: boolean = $state(false);
   viewerDraft: string = $state('');
   private viewerSeed = '';
@@ -1034,11 +1020,11 @@ export class EditFlow {
   );
 
   openCell(v: unknown, rowIdx = -1, colIdx = -1): void {
-    const edit =
-      rowIdx >= 0 && colIdx >= 0 && !this.reviewSql && this.isEditableCell(colIdx)
-        ? { rowIdx, colIdx }
-        : null;
     const col = colIdx >= 0 ? this.result?.columns[colIdx] : undefined;
+    const parked = col?.binary ? this.pendingValue(rowIdx, colIdx) : undefined;
+    const raw = parked === undefined ? v : blobBase64(parked === SET_EMPTY ? '' : parked);
+    const blob = col?.binary && !this.result?.masked ? blobForViewer(col, raw) : null;
+    const edit = rowIdx >= 0 && colIdx >= 0 && !this.reviewSql && this.canEditColumn(colIdx, !!blob) ? { rowIdx, colIdx } : null;
     const meta = {
       rowIdx: rowIdx >= 0 ? rowIdx : undefined,
       colIdx: colIdx >= 0 ? colIdx : undefined,
@@ -1049,8 +1035,8 @@ export class EditFlow {
     };
     this.viewerEditing = false;
     this.viewerErr = null;
-    if (typeof v === 'string' && col?.binary) {
-      this.viewer = { raw: v, sql: false, formatted: false, edit: null, binary: true, ...meta };
+    if (typeof raw === 'string' && col?.binary) {
+      this.viewer = { raw, sql: false, formatted: false, edit, binary: true, blob, ...meta };
     } else if (typeof v === 'string') {
       this.viewer = { raw: v, sql: looksLikeSql(v), formatted: looksLikeSql(v), edit, ...meta };
     } else if (v === null || v === undefined) {
@@ -1063,9 +1049,8 @@ export class EditFlow {
   startViewerEdit(draft?: string): void {
     if (!this.viewer?.edit) return;
     const prev = this.liveRows[this.viewer.edit.rowIdx]?.[this.viewer.edit.colIdx];
-    // Seed the draft with what the cell actually holds: pretty JSON for
-    // complex values, the raw string for scalars, empty for NULL.
-    this.viewerDraft = this.viewerSeed =
+    this.viewerJson = !!this.viewer.blob?.json;
+    this.viewerDraft = this.viewerSeed = this.viewer.blob?.source ??
       draft ?? (prev === null || prev === undefined ? '' : isComplex(prev) ? prettyJson(prev) : cellStr(prev));
     this.viewerErr = null;
     this.viewerEditing = true;
@@ -1083,6 +1068,20 @@ export class EditFlow {
     const { rowIdx, colIdx } = this.viewer.edit;
     const prev = this.liveRows[rowIdx]?.[colIdx];
     let value = this.viewerDraft;
+    if (this.viewer.blob) {
+      if (this.reviewSql || !this.canEditColumn(colIdx, true) || prev !== this.viewer.originalValue || typeof prev !== 'string')
+        return void (this.viewerErr = 'This cell changed or is now read-only. Reopen it to continue.');
+      value = restoreBlobDraft(this.viewerSeed, value);
+      this.viewerErr = blobDraftError(value, this.viewerJson, this.viewer.typeHint);
+      if (this.viewerErr) return;
+      if (value !== this.viewerSeed) this.withRow(rowIdx, p => {
+        if (blobBase64(value) === prev) p.cells.delete(colIdx);
+        else p.cells.set(colIdx, value || SET_EMPTY);
+      });
+      this.viewer = null;
+      this.viewerEditing = false;
+      return;
+    }
     if (isComplex(prev) && this.viewerDraft.trim() !== '') {
       try {
         // Canonicalize to compact JSON so the no-change check and the

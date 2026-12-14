@@ -77,8 +77,21 @@ test('opening the list as root makes no capability requests, even on hover', asy
   expect(seen.filter((p) => p === '/api/v1/access/connection/capabilities/batch'), 'no unnecessary batch read').toHaveLength(0);
 });
 
-test('New connection: pick a kind, then only its fields; the rest folds under More options', async ({ page }) => {
+// The empty library opens a form directly. Give these menu tests one saved
+// item without adding a global profile to the daemon shared with other tests.
+async function openPopulatedList(page: Page) {
+  const row = {
+    id: 'menu-example', workspace_id: workspaceId, name: 'Menu example', kind: 'mysql',
+    params: { host: 'menu.invalid' }, environment: 'dev', read_only: true, section_id: null,
+  };
+  await page.route(`**/workspaces/${workspaceId}/connections`, route =>
+    route.request().method() === 'GET' ? route.fulfill({ json: [row] }) : route.fallback());
   await page.goto('/#/connections');
+  await expect(page.locator('.conn-row', { hasText: row.name })).toBeVisible();
+}
+
+test('New connection: pick a kind, then only its fields; the rest folds under More options', async ({ page }) => {
+  await openPopulatedList(page);
   await page.getByRole('button', { name: /New connection/ }).first().click();
   await page.getByRole('menuitem', { name: /^Database…/ }).click();
   const dialog = page.getByRole('dialog');
@@ -104,7 +117,7 @@ test('New connection: pick a kind, then only its fields; the rest folds under Mo
 });
 
 test('New connection: Esc closes an untouched form, asks before discarding a typed one (C-552)', async ({ page }) => {
-  await page.goto('/#/connections');
+  await openPopulatedList(page);
   const open = async () => {
     await page.getByRole('button', { name: /New connection/ }).first().click();
     await page.getByRole('menuitem', { name: /^Database…/ }).click();
@@ -123,7 +136,7 @@ test('New connection: Esc closes an untouched form, asks before discarding a typ
 });
 
 test('New connection: a pasted URI fills the fields and names the profile', async ({ page }) => {
-  await page.goto('/#/connections');
+  await openPopulatedList(page);
   await page.getByRole('button', { name: /New connection/ }).first().click();
   await page.getByRole('menuitem', { name: /^Database…/ }).click();
   const dialog = page.getByRole('dialog');

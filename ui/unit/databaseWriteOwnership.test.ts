@@ -84,7 +84,7 @@ function setup(options: { holdCancel?: boolean; holdReplacement?: boolean } = {}
       if (path.endsWith('/grid-tab-state')) return { parkedEditCount: () => 0 };
       // Reachable only from flows this file doesn't drive: any use throws.
       return strictRequire(['/api/types', '/components/exporters', '/mongo-format', '/sql-util', '/bson', '/filter-chips', '/sql-dialect', '/error-normalize',
-        '/clipboard', '/poll', '/editor-history', '/loadError', '/toastError'].map((p) => [p, unused(p)] as const))(path);
+        '/clipboard', '/poll', '/editor-history', '/readIssue', '/loadError', '/toastError'].map((p) => [p, unused(p)] as const))(path);
     },
   };
   // The store is a façade over lib/stores/database/* (model, statement,

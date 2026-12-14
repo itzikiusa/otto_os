@@ -1,3 +1,4 @@
+import * as blobText from '../src/lib/database/blob-text.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
@@ -8,6 +9,7 @@ import * as plural from '../src/lib/plural.ts';
 // pending changes were saved. `parkDraft` turns a changed draft into one.
 function flow() {
   const { EditFlow } = loadSource(new URL('../src/modules/database/EditFlow.svelte.ts', import.meta.url), {
+    '../../lib/database/blob-text': blobText,
     '../../lib/toast.svelte': { toasts: { info() {}, success() {}, error() {}, warn() {} } },
     './review-batch': {},
     './review-reconcile': {},

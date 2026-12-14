@@ -1,3 +1,4 @@
+import * as blobText from '../src/lib/database/blob-text.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
@@ -35,6 +36,7 @@ function setup(
     buildInsert: (idxs: number[]) => `INSERT ${idxs.join(',')}`,
   };
   const { EditFlow } = loadSource(new URL('../src/modules/database/EditFlow.svelte.ts', import.meta.url), {
+    '../../lib/database/blob-text': blobText,
     '../../lib/toast.svelte': { toasts: { info: (t: string) => toasts.push(`info:${t}`), success: (t: string) => toasts.push(`success:${t}`), warn: (t: string) => toasts.push(`warn:${t}`), error: (t: string) => toasts.push(`error:${t}`) } },
     './review-batch': reviewBatch,
     './review-reconcile': reviewReconcile,

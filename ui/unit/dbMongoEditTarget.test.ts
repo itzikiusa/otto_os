@@ -1,3 +1,4 @@
+import * as blobText from '../src/lib/database/blob-text.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -64,6 +65,7 @@ test('document edits preserve fields absent from a projected result', () => {
 test('lossy results clear stale edit targets; row pagination and ordinary marker text remain editable', async () => {
   const mongo = adapter();
   const { EditFlow } = loadSource(new URL('../src/modules/database/EditFlow.svelte.ts', import.meta.url), {
+    '../../lib/database/blob-text': blobText,
     '../../lib/toast.svelte': {}, '../../lib/stores/database.svelte': {database:{}},
     './results-format': {}, './edit-types': {adapterFor: () => mongo.mongoAdapter},
     './edit-sql': pureModule('edit-sql'), './edit-mongo': mongo, '../../lib/jsonTree/expansion-plan': {},
