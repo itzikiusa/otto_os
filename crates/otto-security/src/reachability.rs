@@ -8,8 +8,14 @@ use std::path::{Path, PathBuf};
 
 const MAX_STEPS: usize = 24;
 
+// A supplied SARIF thread is a flat list, independent of the traversal
+// bound above. Reserve up to 64 KiB of path text per saved thread even
+// when every location uses the full 512-byte relative path allowance.
+const MAX_PATH_BYTES: usize = 512;
+const MAX_SAVED_LOCATIONS: usize = 64 * 1024 / MAX_PATH_BYTES;
+
 fn location(raw: &str, line: u64, root: &Path) -> Option<ReachStep> {
-    if raw.len() > 512
+    if raw.len() > MAX_PATH_BYTES
         || raw.contains([':', '\\'])
         || raw.chars().any(char::is_control)
         || !(1..=u32::MAX as u64).contains(&line)
@@ -81,7 +87,7 @@ pub(crate) fn sarif(item: &Value, roots: &[PathBuf], base: usize) -> Option<Reac
         }
         let steps = locations
             .iter()
-            .take(MAX_STEPS)
+            .take(MAX_SAVED_LOCATIONS)
             .map(|loc| {
                 let site = &loc["location"]["physicalLocation"];
                 let artifact = &site["artifactLocation"];
@@ -113,13 +119,13 @@ pub(crate) fn sarif(item: &Value, roots: &[PathBuf], base: usize) -> Option<Reac
         if let Some(steps) = steps {
             if steps.iter().any(|s| s.root_index.is_some())
                 && (!steps.iter().any(|s| s.root_index.is_none())
-                    || locations.iter().take(MAX_STEPS).any(|l| {
+                    || locations.iter().take(MAX_SAVED_LOCATIONS).any(|l| {
                         l["location"]["physicalLocation"]["artifactLocation"]["uriBaseId"].is_null()
                     }))
             {
                 continue;
             }
-            return flow(steps, locations.len() > MAX_STEPS);
+            return flow(steps, locations.len() > MAX_SAVED_LOCATIONS);
         }
     }
     None

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 use crate::routes_discovery::RouteDiscoveryReport;
+use crate::triage::ReviewState;
 use crate::{Check, Finding, FindingRelevance, ScanDetail, Severity, SeverityCounts};
 
 fn severity_label(severity: Severity) -> &'static str {
@@ -37,14 +38,26 @@ fn repo_basename(root: &str) -> &str {
         .unwrap_or(root)
 }
 
-fn is_actionable(finding: &Finding, suppressed: bool) -> bool {
-    if suppressed {
-        return false;
+#[derive(Default, serde::Serialize)]
+struct ReviewCounts {
+    open: u32,
+    in_progress: u32,
+    not_relevant: u32,
+    false_positives: u32,
+}
+
+impl ReviewCounts {
+    fn record(&mut self, state: ReviewState) {
+        match state {
+            ReviewState::Open => self.open += 1,
+            ReviewState::InProgress => self.in_progress += 1,
+            ReviewState::NotRelevant => self.not_relevant += 1,
+            ReviewState::FalsePositive => {
+                self.not_relevant += 1;
+                self.false_positives += 1;
+            }
+        }
     }
-    matches!(
-        finding.relevance.unwrap_or(FindingRelevance::Applicable),
-        FindingRelevance::Applicable
-    )
 }
 
 fn escape_md_cell(raw: &str) -> String {
@@ -58,21 +71,20 @@ pub fn render_markdown(
     routes: Option<&RouteDiscoveryReport>,
 ) -> String {
     let mut md = String::with_capacity(8 * 1024);
-    let suppressions = &scan.annotations.suppressions;
+    let mut review = ReviewCounts::default();
 
     let mut actionable_counts = SeverityCounts::default();
     let mut by_check: BTreeMap<&'static str, u32> = BTreeMap::new();
     let mut by_engine: BTreeMap<&str, u32> = BTreeMap::new();
     let mut cwe_counts: BTreeMap<&str, u32> = BTreeMap::new();
-    let mut suppressed_count = 0u32;
     let mut mitigated_count = 0u32;
     let mut unreachable_count = 0u32;
     let mut low_confidence_count = 0u32;
 
     for finding in &scan.findings {
-        let suppressed = suppressions.contains_key(&finding.fingerprint);
-        if suppressed {
-            suppressed_count += 1;
+        let state = scan.annotations.review_state(&finding.fingerprint);
+        review.record(state);
+        if state != ReviewState::Open {
             continue;
         }
         match finding.relevance.unwrap_or(FindingRelevance::Applicable) {
@@ -122,6 +134,9 @@ pub fn render_markdown(
         md.push_str(&format!("- **Scanners run:** {}\n", engines.join(", ")));
     }
     md.push('\n');
+    if let Some(warning) = incomplete_notice(scan) {
+        md.push_str(&format!("> **Incomplete scan.** {warning}\n\n"));
+    }
 
     md.push_str("## Executive Summary\n\n");
     md.push_str("| Metric | Count |\n|---|---:|\n");
@@ -135,7 +150,13 @@ pub fn render_markdown(
         "| Unreachable (govulncheck) | {unreachable_count} |\n"
     ));
     md.push_str(&format!("| Low confidence | {low_confidence_count} |\n"));
-    md.push_str(&format!("| Suppressed | {suppressed_count} |\n\n"));
+    md.push_str(&format!("| Open for review | {} |\n", review.open));
+    md.push_str(&format!("| In progress | {} |\n", review.in_progress));
+    md.push_str(&format!("| Suppressed | {} |\n", review.not_relevant));
+    md.push_str(&format!(
+        "| False positives within suppressed | {} |\n\n",
+        review.false_positives
+    ));
 
     if !by_check.is_empty() {
         md.push_str("### Actionable Findings by Category\n\n");
@@ -182,9 +203,14 @@ pub fn render_markdown(
     let actionable: Vec<&Finding> = scan
         .findings
         .iter()
-        .filter(|f| is_actionable(f, suppressions.contains_key(&f.fingerprint)))
+        .filter(|f| {
+            scan.annotations.review_state(&f.fingerprint) == ReviewState::Open
+                && matches!(f.relevance, None | Some(FindingRelevance::Applicable))
+        })
         .collect();
-    if actionable.is_empty() {
+    if actionable.is_empty() && scan.scan.status != crate::ScanStatus::Completed {
+        md.push_str("_No findings were recorded, but the scan did not finish. This is not a clean result._\n\n");
+    } else if actionable.is_empty() {
         md.push_str("_No actionable findings recorded in this scan._\n\n");
     } else {
         md.push_str(
@@ -279,24 +305,62 @@ pub fn render_markdown(
     md
 }
 
+/// Why a report must not be read as a clean result: the scan did not finish,
+/// or a scanner failed. `None` for a completed scan whose engines all ran.
+fn incomplete_notice(scan: &ScanDetail) -> Option<String> {
+    use crate::ScanStatus;
+    let error = scan
+        .scan
+        .error
+        .as_deref()
+        .unwrap_or("No reason was recorded.");
+    match scan.scan.status {
+        ScanStatus::Failed => Some(format!(
+            "The scan failed: {error} Findings below are not a complete result."
+        )),
+        ScanStatus::Cancelled => Some(
+            "The scan was cancelled before it finished. Findings below are not a complete result."
+                .into(),
+        ),
+        ScanStatus::Queued | ScanStatus::Running => {
+            Some("The scan has not finished. Findings below are not a complete result.".into())
+        }
+        ScanStatus::Completed => {
+            let failed: Vec<&str> = scan
+                .scan
+                .skipped
+                .iter()
+                .filter(|note| note.failed)
+                .map(|note| note.engine.as_str())
+                .collect();
+            (!failed.is_empty()).then(|| {
+                format!(
+                    "These scanners failed and contributed no findings: {}.",
+                    failed.join(", ")
+                )
+            })
+        }
+    }
+}
+
 /// Render a structured JSON report combining scan details, summaries, and optional discovered routes.
 pub fn render_json(
     project_name: &str,
     scan: &ScanDetail,
     routes: Option<&RouteDiscoveryReport>,
 ) -> Value {
-    let suppressions = &scan.annotations.suppressions;
+    let mut review = ReviewCounts::default();
     let mut actionable_by_severity = SeverityCounts::default();
     let mut by_check: BTreeMap<String, u32> = BTreeMap::new();
     let mut by_engine: BTreeMap<String, u32> = BTreeMap::new();
-    let mut suppressed_count = 0u32;
     let mut mitigated_count = 0u32;
     let mut unreachable_count = 0u32;
     let mut low_confidence_count = 0u32;
 
     for finding in &scan.findings {
-        if suppressions.contains_key(&finding.fingerprint) {
-            suppressed_count += 1;
+        let state = scan.annotations.review_state(&finding.fingerprint);
+        review.record(state);
+        if state != ReviewState::Open {
             continue;
         }
         match finding.relevance.unwrap_or(FindingRelevance::Applicable) {
@@ -322,6 +386,8 @@ pub fn render_json(
         "format": "otto-security-report/v1",
         "generated_at": crate::store::now(),
         "project_name": project_name,
+        "complete": incomplete_notice(scan).is_none(),
+        "incomplete_reason": incomplete_notice(scan),
         "scan": scan.scan,
         "summary": {
             "total_findings": scan.findings.len(),
@@ -331,7 +397,8 @@ pub fn render_json(
             "runtime_mitigated": mitigated_count,
             "unreachable": unreachable_count,
             "low_confidence": low_confidence_count,
-            "suppressed": suppressed_count,
+            "suppressed": review.not_relevant,
+            "review": review,
         },
         "findings": scan.findings,
         "annotations": scan.annotations,
@@ -343,6 +410,56 @@ pub fn render_json(
 mod tests {
     use super::*;
     use crate::{FindingAnnotations, ScanStatus, ScanSummary, ScanTrigger};
+
+    #[test]
+    fn exports_match_review_queue_with_repeated_rows_and_overlapping_legacy_decisions() {
+        let mut detail = sample_detail();
+        let roots = [std::path::PathBuf::from("/ws/gateway")];
+        let fp = detail.findings[0].fingerprint.clone();
+        detail.findings.push(detail.findings[0].clone());
+        detail
+            .annotations
+            .suppressions
+            .insert(fp.clone(), "Old reason".into());
+        detail.annotations.false_positives.insert(fp.clone());
+        detail.annotations.in_progress.insert(
+            fp.clone(),
+            crate::LinkedPr {
+                repo_id: "demo".into(),
+                number: 72,
+            },
+        );
+        let pending = render_json("Demo", &detail, None);
+        assert_eq!(
+            pending["summary"]["review"],
+            json!({"open":0, "in_progress":2, "not_relevant":0, "false_positives":0})
+        );
+        assert_eq!(pending["summary"]["actionable_by_severity"]["high"], 0);
+        assert_eq!(pending["summary"]["suppressed"], 0);
+        let md = render_markdown("Demo", &detail, None);
+        assert!(md.contains("| In progress | 2 |"));
+        assert!(md.contains("| Actionable findings | 0 |"));
+        assert!(!md.contains(&detail.findings[0].title));
+        let sarif = crate::sarif::export(&detail, &roots);
+        let row = &sarif["runs"][0]["results"][0];
+        assert_eq!(row["properties"]["ottoReview"], "in_progress");
+        assert!(row.get("suppressions").is_none());
+        detail.annotations.in_progress.clear();
+        let dismissed = render_json("Demo", &detail, None);
+        assert_eq!(
+            dismissed["summary"]["review"],
+            json!({"open":0, "in_progress":0, "not_relevant":2, "false_positives":2})
+        );
+        let sarif = crate::sarif::export(&detail, &roots);
+        let row = &sarif["runs"][0]["results"][0];
+        assert_eq!(row["properties"]["ottoReview"], "false_positive");
+        assert_eq!(row["suppressions"][0]["justification"], "Old reason");
+        detail.annotations.suppressions.clear();
+        let open = render_json("Demo", &detail, None);
+        assert_eq!(open["summary"]["review"]["open"], 2);
+        assert_eq!(open["summary"]["review"]["false_positives"], 0);
+        assert_eq!(open["summary"]["actionable_by_severity"]["high"], 2);
+    }
 
     #[test]
     fn exports_complete_paths_and_priority_without_claiming_clipped_flows() {
@@ -396,6 +513,142 @@ mod tests {
             .is_none());
     }
 
+    /// A timed-out scan must never export as the clean `{"runs":[{"tool":
+    /// {"driver":{"name":"Otto"}},"results":[]}]}` document.
+    #[test]
+    fn failed_scan_exports_as_unsuccessful_with_provenance_and_round_trips_as_partial() {
+        let mut failed = sample_detail();
+        failed.findings.clear();
+        failed.scan.count = 0;
+        failed.scan.status = ScanStatus::Failed;
+        failed.scan.finished_at = Some("2026-12-02T12:03:00Z".into());
+        failed.scan.error = Some(
+            "The scanner reached the scan time limit (180 s per scanner) before it finished."
+                .into(),
+        );
+        failed.scan.engines.push(crate::EngineRun {
+            name: "trivy".into(),
+            version: crate::EngineVersion {
+                version: "0.77.0".into(),
+                updated_at: "2026-12-01T00:00:00Z".into(),
+                checked_at: "2026-12-01T00:00:00Z".into(),
+            },
+            metrics: Default::default(),
+            mode: crate::ScanMode::Full,
+        });
+        let roots = [std::path::PathBuf::from("/ws/gateway")];
+        let sarif = crate::sarif::export(&failed, &roots);
+        let run = &sarif["runs"][0];
+        assert_ne!(
+            sarif,
+            json!({"version":"2.1.0","$schema":"https://json.schemastore.org/sarif-2.1.0.json",
+                "runs":[{"tool":{"driver":{"name":"Otto"}},"results":[]}]})
+        );
+        assert_eq!(run["results"], json!([]));
+        let invocation = &run["invocations"][0];
+        assert_eq!(invocation["executionSuccessful"], false);
+        assert_eq!(invocation["endTimeUtc"], "2026-12-02T12:03:00Z");
+        let note = &invocation["toolExecutionNotifications"][0];
+        assert_eq!(note["level"], "error");
+        assert!(note["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("scan time limit (180 s per scanner)"));
+        assert_eq!(run["properties"]["ottoScanStatus"], "failed");
+        assert_eq!(run["properties"]["ottoIncomplete"], true);
+        assert_eq!(run["tool"]["driver"]["name"], "Otto");
+        assert_eq!(run["tool"]["driver"]["version"], env!("CARGO_PKG_VERSION"));
+        assert!(run["tool"]["driver"]["rules"].is_array());
+        assert_eq!(run["tool"]["extensions"][0]["name"], "trivy");
+        assert_eq!(run["tool"]["extensions"][0]["version"], "0.77.0");
+        let md = render_markdown("Demo", &failed, None);
+        assert!(md.contains("> **Incomplete scan.** The scan failed: The scanner reached"));
+        assert!(md.contains("This is not a clean result."));
+        assert!(!md.contains("_No actionable findings recorded in this scan._"));
+        let js = render_json("Demo", &failed, None);
+        assert_eq!(js["complete"], false);
+        assert!(js["incomplete_reason"]
+            .as_str()
+            .unwrap()
+            .contains("time limit"));
+
+        // Cancelled and unfinished scans are just as incomplete.
+        for status in [
+            ScanStatus::Cancelled,
+            ScanStatus::Running,
+            ScanStatus::Queued,
+        ] {
+            failed.scan.status = status;
+            let doc = crate::sarif::export(&failed, &roots);
+            assert_eq!(
+                doc["runs"][0]["invocations"][0]["executionSuccessful"],
+                false
+            );
+            assert_eq!(render_json("Demo", &failed, None)["complete"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn reimported_failed_export_is_reported_as_partial() {
+        let pool = otto_state::db::test_pool().await;
+        sqlx::query("INSERT INTO ide_named_projects (id) VALUES ('project')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut failed = sample_detail();
+        failed.findings.clear();
+        failed.scan.status = ScanStatus::Failed;
+        failed.scan.error = Some("The scanner reached the scan time limit.".into());
+        let roots = [std::path::PathBuf::from("/ws/gateway")];
+        let doc = crate::sarif::export(&failed, &roots);
+        let (_, counts) = crate::sarif::import_with_counts(&pool, "project", &roots, doc)
+            .await
+            .unwrap();
+        assert_eq!(counts.incomplete_runs, 1);
+        assert_eq!(counts.saved, 0);
+    }
+
+    #[test]
+    fn completed_scan_exports_successful_invocation_rules_and_readable_uris() {
+        let mut done = sample_detail();
+        done.findings[0].path = "internal/dao/my query.go".into();
+        let roots = [std::path::PathBuf::from("/ws/gateway")];
+        let sarif = crate::sarif::export(&done, &roots);
+        let run = &sarif["runs"][0];
+        assert_eq!(run["invocations"][0]["executionSuccessful"], true);
+        assert!(run["invocations"][0]
+            .get("toolExecutionNotifications")
+            .is_none());
+        assert!(run["properties"].get("ottoIncomplete").is_none());
+        let rule = &run["tool"]["driver"]["rules"][0];
+        assert_eq!(rule["id"], "G201");
+        assert_eq!(rule["defaultConfiguration"]["level"], "error");
+        assert_eq!(rule["properties"]["tags"], json!(["CWE-89"]));
+        let result = &run["results"][0];
+        assert_eq!(result["ruleIndex"], 0);
+        assert_eq!(
+            result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "internal/dao/my%20query.go"
+        );
+        assert_eq!(render_json("Demo", &done, None)["complete"], true);
+        assert!(!render_markdown("Demo", &done, None).contains("Incomplete scan"));
+
+        // A scanner that failed inside a completed scan is reported, not hidden.
+        done.scan.skipped.push(crate::EngineNote {
+            engine: "opengrep".into(),
+            reason: "The scanner reached the scan time limit.".into(),
+            failed: true,
+        });
+        let sarif = crate::sarif::export(&done, &roots);
+        let invocation = &sarif["runs"][0]["invocations"][0];
+        assert_eq!(invocation["executionSuccessful"], false);
+        assert_eq!(
+            invocation["toolExecutionNotifications"][0]["properties"]["ottoEngine"],
+            "opengrep"
+        );
+        assert_eq!(render_json("Demo", &done, None)["complete"], false);
+    }
+
     fn sample_detail() -> ScanDetail {
         let finding = Finding {
             fingerprint: "fp-1".into(),
@@ -406,6 +659,7 @@ mod tests {
             path: "internal/dao/query.go".into(),
             line: Some(42),
             end_line: Some(42),
+            sarif_source: None,
             rule: "G201".into(),
             title: "SQL string formatting".into(),
             description: "Possible SQL injection via string formatting.".into(),

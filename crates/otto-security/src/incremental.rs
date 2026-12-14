@@ -669,6 +669,7 @@ mod tests {
                     path: path.clone(),
                     line: Some(1),
                     end_line: None,
+                    sarif_source: None,
                     rule: "rule".into(),
                     title: String::new(),
                     description: String::new(),

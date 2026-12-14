@@ -1,0 +1,169 @@
+{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "typescript-eslint",
+          "version": "8.69.0"
+        }
+      },
+      "results": [
+        {
+          "ruleId": "@typescript-eslint/no-unnecessary-condition",
+          "level": "warning",
+          "message": {
+            "text": "Unnecessary conditional, value is always truthy."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "labels.ts"
+                },
+                "region": {
+                  "startLine": 2,
+                  "startColumn": 29,
+                  "endLine": 2,
+                  "endColumn": 36
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "@typescript-eslint/no-unnecessary-condition",
+          "level": "warning",
+          "message": {
+            "text": "Unnecessary conditional, value is always truthy."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "labels.ts"
+                },
+                "region": {
+                  "startLine": 3,
+                  "startColumn": 30,
+                  "endLine": 3,
+                  "endColumn": 36
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "@typescript-eslint/no-unnecessary-condition",
+          "level": "warning",
+          "message": {
+            "text": "Unnecessary conditional, value is always truthy."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "labels.ts"
+                },
+                "region": {
+                  "startLine": 4,
+                  "startColumn": 19,
+                  "endLine": 4,
+                  "endColumn": 26
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "@typescript-eslint/no-unnecessary-condition",
+          "level": "warning",
+          "message": {
+            "text": "Unnecessary conditional, value is always truthy."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "labels.ts"
+                },
+                "region": {
+                  "startLine": 5,
+                  "startColumn": 7,
+                  "endLine": 5,
+                  "endColumn": 11
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "@typescript-eslint/no-unnecessary-condition",
+          "level": "warning",
+          "message": {
+            "text": "Unnecessary conditional, value is always truthy."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "labels.ts"
+                },
+                "region": {
+                  "startLine": 6,
+                  "startColumn": 16,
+                  "endLine": 6,
+                  "endColumn": 20
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "@typescript-eslint/no-unnecessary-condition",
+          "level": "warning",
+          "message": {
+            "text": "Unnecessary conditional, value is always truthy."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "labels.ts"
+                },
+                "region": {
+                  "startLine": 6,
+                  "startColumn": 47,
+                  "endLine": 6,
+                  "endColumn": 51
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "@typescript-eslint/no-unnecessary-condition",
+          "level": "warning",
+          "message": {
+            "text": "Unnecessary conditional, value is always truthy."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "labels.ts"
+                },
+                "region": {
+                  "startLine": 7,
+                  "startColumn": 10,
+                  "endLine": 7,
+                  "endColumn": 14
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

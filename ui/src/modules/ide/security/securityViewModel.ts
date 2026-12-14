@@ -1,3 +1,4 @@
+import { canonicalRoot, disambiguateRepoNames, uniqueCanonicalRoots } from './scopeReconcile.ts';
 import type {
   SecurityCheck,
   SecurityFinding,
@@ -8,6 +9,9 @@ import type {
   SecuritySeverity,
   SecuritySeverityCounts,
 } from '../../../lib/api/types';
+import { historyCommit, testContext } from './reportLocation.ts';
+import { metadataMatch, type MetadataFilters } from './savedViewFilters.ts';
+import type { ReviewFilter } from './securityReportActions';
 import type { BadgeTone } from '../../../lib/status';
 import type { SecurityGroupBy, SecurityRelevanceFilter } from './projectSecurity.svelte';
 
@@ -61,17 +65,19 @@ const STAGE_LABELS: Record<SecurityScanStage, string> = {
 
 export type SecurityComparisonFilter = 'all' | 'new' | 'persisted';
 
-export type ReachFilter = 'all' | 'needs_review' | 'cross_repo' | 'unknown' | SecurityReachState;
+export type ReachFilter = 'unassessed' | 'partial' | 'all' | 'needs_review' | 'cross_repo' | 'unknown' | SecurityReachState;
 
 export const reachLabels: Record<ReachFilter, string> = {
   all: 'All evidence',
   needs_review: 'Needs review',
+  partial: 'Partial trace',
+  unassessed: 'Missing call or flow evidence',
   cross_repo: 'Cross-repository trace',
   called: 'Symbol called',
   flow_reported: 'Flow reported',
   no_call_found: 'No call in build',
   dependency_only: 'Dependency only',
-  unknown: 'Not assessed',
+  unknown: 'No reachability data',
 };
 
 export function reachState(f: SecurityFinding): 'unknown' | SecurityReachState {
@@ -99,11 +105,19 @@ export function traceLocation(
   traceRoots: readonly (string | null)[],
 ) {
   const root = step.root_index == null ? finding.root : traceRoots[step.root_index] ?? null;
-  const prefix = !root ? 'Repository unavailable · ' : hasCrossRepoTrace(finding) || step.root_index != null ? repoDisplayName(root) + '/' : '';
-  return { root, label: step.symbol ?? `${prefix}${step.path}:${step.line}` };
+  // A repeated symbol alone cannot distinguish occurrences. Keep the supplied
+  // location beside it in both the ordered list and Copy summary.
+  const prefix = root && (step.root_index != null || hasCrossRepoTrace(finding)) ? repoDisplayName(root) + '/' : '';
+  const location = step.path
+    ? prefix + step.path + (step.line ? `:${step.line}` : '')
+    : step.line ? `Line ${step.line}` : '';
+  const label = [step.symbol, !root && 'Repository unavailable', location].filter(Boolean).join(' · ');
+  return { root, label: label || 'Location not supplied' };
 }
 
 export interface SecurityFilterState {
+  metadata?: MetadataFilters;
+  reviewFilter?: ReviewFilter;
   reachFilter?: ReachFilter;
   severity: string;
   checkFilter: string;
@@ -124,6 +138,8 @@ export interface RepoCount {
 }
 
 export interface ScannedScopeSummary {
+  unavailable: ReadonlySet<string>;
+  labels: ReadonlyMap<string, string>;
   explicit: boolean;
   scannedCount: number;
   totalProjectRoots: number;
@@ -151,6 +167,7 @@ export interface FindingsSummary {
   lowConfidenceCount: number;
   unreachableCount: number;
   reachTotal: number;
+  evidenceCounts: Record<SecurityReachState | 'partial' | 'unassessed', number>;
   reachReviewCount: number;
   crossRootCount: number;
   hiddenByRelevanceCount: number;
@@ -200,6 +217,7 @@ export function severityTone(severity: SecuritySeverity): BadgeTone {
 }
 
 export function severityLabel(severity: SecuritySeverity): string {
+  if (severity === 'unknown') return 'Unrated';
   return severity.charAt(0).toUpperCase() + severity.slice(1);
 }
 
@@ -226,7 +244,9 @@ export function formatElapsedMs(ms: number): string {
   return `${mins}m ${rem}s`;
 }
 
-export function repoDisplayName(rootPath: string): string {
+export function repoDisplayName(rootPath: string, labels?: ReadonlyMap<string, string>): string {
+  const scoped = labels?.get(canonicalRoot(rootPath));
+  if (scoped) return scoped;
   const clean = rootPath.replace(/\/+$/, '');
   if (!clean) return 'Project';
   const idx = clean.lastIndexOf('/');
@@ -296,12 +316,18 @@ function findingHaystack(finding: SecurityFinding): string {
     finding.fix,
     finding.engine,
     engineLabel(finding.engine),
+    finding.sarif_source?.name ?? '',
+    finding.sarif_source?.version ?? '',
+    finding.sarif_source?.start_column && finding.line
+      ? `${finding.path}:${finding.line}:${finding.sarif_source.start_column}` : '',
     finding.check,
     checkLabel(finding.check),
     finding.severity,
     finding.root,
     repoDisplayName(finding.root),
     finding.path,
+    finding.check === 'secret' ? testContext(finding.path) ?? '' : '',
+    historyCommit(finding) ?? '',
     finding.package_name ?? '',
     finding.installed_version ?? '',
     finding.fixed_version ?? '',
@@ -334,8 +360,17 @@ export function matchesSearch(finding: SecurityFinding, rawQuery: string): boole
   return matchesSearchTerms(finding, parseSearchTerms(rawQuery));
 }
 
+// Imported reports can retain the original producer name. Recognize the
+// importer's exact fallback regardless of that name and keep specific advice.
+export function isReviewGuidance(finding: SecurityFinding): boolean {
+  const advice = finding.fix?.trim();
+  if (advice === 'Review the rule guidance.') return true;
+  return finding.engine === 'gosec' && finding.check === 'sast' &&
+    advice === 'Review the Go AST security finding and replace the unsafe construct with a hardened alternative.';
+}
+
 export function findingHasFix(finding: SecurityFinding): boolean {
-  return Boolean(finding.fixed_version?.trim() || finding.fix?.trim());
+  return Boolean(finding.fixed_version?.trim() || (finding.fix?.trim() && !isReviewGuidance(finding)));
 }
 
 export function findingHasCve(finding: SecurityFinding): boolean {
@@ -357,7 +392,11 @@ export function filterFindings(
     const finding = findings[i];
     if (!filters.showSuppressed && suppressions[finding.fingerprint]) continue;
     if (!matchesRelevance(finding, filters.relevanceFilter)) continue;
-    if (filters.reachFilter === 'needs_review') {
+    if (filters.reachFilter === 'unassessed') {
+      if (!supportsReachability(finding) || finding.reachability) continue;
+    } else if (filters.reachFilter === 'partial') {
+      if (!supportsReachability(finding) || !finding.reachability?.truncated) continue;
+    } else if (filters.reachFilter === 'needs_review') {
       if (!needsReachReview(finding)) continue;
     } else if (filters.reachFilter === 'cross_repo') {
       if (!hasCrossRepoTrace(finding)) continue;
@@ -366,6 +405,7 @@ export function filterFindings(
     if (filters.checkFilter !== 'all' && finding.check !== filters.checkFilter) continue;
     if (filters.engineFilter !== 'all' && finding.engine !== filters.engineFilter) continue;
     if (filters.repoFilter !== 'all' && finding.root !== filters.repoFilter) continue;
+    if (filters.metadata && metadataMatch(finding, filters.metadata) !== 'match') continue;
     if (fixOnly && !findingHasFix(finding)) continue;
     if (cveOnly && !findingHasCve(finding)) continue;
     if (cmp !== 'all' && existing) {
@@ -381,6 +421,7 @@ export function filterFindings(
 
 export function countActiveSecondaryFilters(filters: SecurityFilterState): number {
   let count = 0;
+  if (filters.metadata) count += Object.keys(filters.metadata).length;
   if (filters.severity !== 'all') count += 1;
   if (filters.checkFilter !== 'all') count += 1;
   if (filters.engineFilter !== 'all') count += 1;
@@ -401,20 +442,26 @@ export function buildScannedScopeSummary(
   if (!detail) return null;
   const counts = new Map<string, number>();
   for (let i = 0; i < detail.findings.length; i += 1) {
-    const root = detail.findings[i].root;
+    const root = canonicalRoot(detail.findings[i].root ?? '');
     if (!root) continue;
     counts.set(root, (counts.get(root) ?? 0) + 1);
   }
 
-  const scannedRoots = detail.scan.scanned_roots?.filter(Boolean) ?? [];
-  const totalProjectRoots = Math.max(projectRoots.length, scannedRoots.length);
+  const canonicalProjectRoots = uniqueCanonicalRoots(projectRoots);
+  const scannedRoots = uniqueCanonicalRoots(detail.scan.scanned_roots ?? []);
+  const totalProjectRoots = Math.max(canonicalProjectRoots.length, scannedRoots.length);
+  const current = new Set(canonicalProjectRoots);
+  const unavailable = new Set(scannedRoots.filter(root => !current.has(root)));
+  const labels = disambiguateRepoNames([...canonicalProjectRoots, ...scannedRoots, ...counts.keys()]);
 
   if (scannedRoots.length > 0) {
     const repos: RepoCount[] = scannedRoots
-      .map((path) => ({ path, name: repoDisplayName(path), count: counts.get(path) ?? 0 }))
+      .map((path) => ({ path, name: labels.get(path) ?? repoDisplayName(path), count: counts.get(path) ?? 0 }))
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
     const names = repos.map((r) => r.name);
-    const headline = scannedRoots.length === 1 && totalProjectRoots <= 1
+    const headline = unavailable.size
+      ? `Report covers ${scannedRoots.length} ${scannedRoots.length === 1 ? 'repo' : 'repos'} · ${unavailable.size} unavailable`
+      : scannedRoots.length === 1 && totalProjectRoots <= 1
       ? `Scanned ${names[0]}`
       : scannedRoots.length === totalProjectRoots && totalProjectRoots > 1
         ? `Scanned all ${scannedRoots.length} repos`
@@ -423,7 +470,7 @@ export function buildScannedScopeSummary(
       ? names.join(', ')
       : `${names.slice(0, 2).join(', ')}, +${names.length - 2} more`;
     return {
-      explicit: true,
+      explicit: true, unavailable, labels,
       scannedCount: scannedRoots.length,
       totalProjectRoots,
       headline,
@@ -433,23 +480,23 @@ export function buildScannedScopeSummary(
   }
 
   const inferred = [...counts.entries()]
-    .map(([path, count]) => ({ path, name: repoDisplayName(path), count }))
+    .map(([path, count]) => ({ path, name: labels.get(path) ?? repoDisplayName(path), count }))
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   if (inferred.length === 0) {
     return {
-      explicit: false,
+      explicit: false, unavailable, labels,
       scannedCount: projectRoots.length,
       totalProjectRoots: projectRoots.length,
       headline: projectRoots.length > 1 ? `Project (${projectRoots.length} repos)` : 'Project scan',
       inlinePreview: projectRoots.length === 1 ? repoDisplayName(projectRoots[0]) : '',
-      repos: projectRoots.map((path) => ({ path, name: repoDisplayName(path), count: 0 })),
+      repos: projectRoots.map((path) => ({ path, name: repoDisplayName(path, labels), count: 0 })),
     };
   }
   const inlinePreview = inferred.length <= 3
     ? inferred.map((r) => `${r.name} (${r.count})`).join(', ')
     : `${inferred.slice(0, 2).map((r) => `${r.name} (${r.count})`).join(', ')}, +${inferred.length - 2} more`;
   return {
-    explicit: false,
+    explicit: false, unavailable, labels,
     scannedCount: inferred.length,
     totalProjectRoots,
     headline: `Findings across ${inferred.length} ${inferred.length === 1 ? 'repo' : 'repos'}`,
@@ -462,6 +509,8 @@ export function summarizeFindings(
   detail: SecurityScanDetail | null,
   showSuppressed: boolean,
   relevanceFilter: SecurityRelevanceFilter,
+  suppressions = detail?.annotations.suppressions ?? {},
+  findings: readonly SecurityFinding[] = detail?.findings ?? [],
 ): FindingsSummary {
   const bySeverity: SecuritySeverityCounts = { critical: 0, high: 0, medium: 0, low: 0, unknown: 0 };
   const checkCounts = new Map<SecurityCheck, number>();
@@ -471,6 +520,7 @@ export function summarizeFindings(
   let mitigatedCount = 0;
   let lowConfidenceCount = 0;
   let unreachableCount = 0;
+  const evidenceCounts = { called: 0, flow_reported: 0, no_call_found: 0, dependency_only: 0, unassessed: 0, partial: 0 };
   let reachTotal = 0;
   let reachReviewCount = 0;
   let crossRootCount = 0;
@@ -481,12 +531,13 @@ export function summarizeFindings(
       const name = detail.scan.engines[i].name;
       if (name && !engineCounts.has(name)) engineCounts.set(name, 0);
     }
-    const suppressions = detail.annotations.suppressions ?? {};
-    for (let i = 0; i < detail.findings.length; i += 1) {
-      const finding = detail.findings[i];
+    for (let i = 0; i < findings.length; i += 1) {
+      const finding = findings[i];
       if (!showSuppressed && suppressions[finding.fingerprint]) continue;
       if (supportsReachability(finding)) {
         reachTotal += 1;
+        evidenceCounts[finding.reachability?.state ?? 'unassessed']++;
+        if (finding.reachability?.truncated) evidenceCounts.partial++;
         if (needsReachReview(finding)) reachReviewCount += 1;
         if (hasCrossRepoTrace(finding)) crossRootCount += 1;
       }
@@ -538,6 +589,7 @@ export function summarizeFindings(
     lowConfidenceCount,
     unreachableCount,
     reachTotal,
+    evidenceCounts,
     reachReviewCount,
     crossRootCount,
     hiddenByRelevanceCount: relevanceFilter === 'actionable' ? mitigatedCount + lowConfidenceCount + unreachableCount : 0,
@@ -603,9 +655,23 @@ function compareFinding(a: SecurityFinding, b: SecurityFinding): number {
   return (a.line ?? 0) - (b.line ?? 0);
 }
 
+// The expanded report counts distinct recorded positions. A missing or repeated
+// position means the row count describes occurrences instead.
+function groupCountLabel(rows: readonly SecurityFinding[]): string {
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!row.path) return `${rows.length} occurrences`;
+    const location = JSON.stringify([row.root, row.path, row.line, row.sarif_source?.start_column]);
+    if (seen.has(location)) return `${rows.length} occurrences`;
+    seen.add(location);
+  }
+  return `${rows.length} locations`;
+}
+
 export function groupFindings(
   findings: readonly SecurityFinding[],
   groupBy: SecurityGroupBy,
+  repoLabels?: ReadonlyMap<string, string>,
 ): SecurityFindingGroupModel[] {
   const buckets = new Map<string, { label: string; items: SecurityFinding[] }>();
   for (let i = 0; i < findings.length; i += 1) {
@@ -618,7 +684,8 @@ export function groupFindings(
 
   const groups: SecurityFindingGroupModel[] = [];
   for (const [key, bucket] of buckets) {
-    const sorted = [...bucket.items].sort(compareFinding);
+    // Buckets own their arrays. Sorting these in place leaves the report untouched.
+    const sorted = bucket.items.length > 1 ? bucket.items.sort(compareFinding) : bucket.items;
     const lead = sorted[0];
 
     let bestSeverity: SecuritySeverity = lead.severity;
@@ -650,7 +717,7 @@ export function groupFindings(
     }
 
     const repos: RepoCount[] = [...repoMap.entries()]
-      .map(([path, count]) => ({ path, name: repoDisplayName(path), count }))
+      .map(([path, count]) => ({ path, name: repoDisplayName(path, repoLabels), count }))
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 
     let repoSummary = '';
@@ -658,13 +725,13 @@ export function groupFindings(
       const loc = lead.check === 'dast'
         ? lead.path
         : `${lead.path}${lead.line ? `:${lead.line}` : ''}`;
-      repoSummary = lead.root ? `${repoDisplayName(lead.root)} · ${loc}` : loc;
+      repoSummary = lead.root ? `${repos[0].name} · ${loc}` : loc;
     } else if (repos.length > 1) {
-      repoSummary = `Found in ${formatRepoListSummary(repos.map((r) => r.name), 2)} (${repos.length} repos, ${sorted.length} locations)`;
+      repoSummary = `Found in ${formatRepoListSummary(repos.map((r) => r.name), 2)} (${repos.length} repos, ${groupCountLabel(sorted)})`;
     } else if (repos.length === 1) {
-      repoSummary = `Found in ${repos[0].name} (${sorted.length} locations)`;
+      repoSummary = `Found in ${repos[0].name} (${groupCountLabel(sorted)})`;
     } else {
-      repoSummary = `${sorted.length} locations`;
+      repoSummary = groupCountLabel(sorted);
     }
 
     const packageName = groupBy === 'package'
@@ -678,7 +745,7 @@ export function groupFindings(
       ? (sorted.find((f) => f.fixed_version)?.fixed_version ?? null)
       : null;
 
-    const title = bucket.label;
+    const title = groupBy === 'repo' ? repos[0]?.name ?? bucket.label : bucket.label;
     const rawSubtitle = groupBy === 'repo'
       ? `${sorted.length} ${sorted.length === 1 ? 'finding' : 'findings'}`
       : groupBy === 'cwe' || groupBy === 'package'

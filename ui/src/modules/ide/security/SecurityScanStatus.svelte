@@ -1,5 +1,6 @@
 <script lang="ts">
   import { announceShown } from '../../../lib/announce.svelte';
+  import SavedCoverage from './SavedCoverage.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import type {
     SecurityScanDetail,
@@ -7,10 +8,12 @@
     SecuritySeverity,
   } from '../../../lib/api/types';
   import type { SecurityRelevanceFilter } from './projectSecurity.svelte';
+  import { goCoverageGap } from './reportEvidence';
+  import { reportedAreas } from './securityReportHistory';
   import {
     engineLabel,
     formatElapsedMs,
-    repoDisplayName,
+    repoDisplayName, reachLabels, type ReachFilter,
     severityLabel,
     SEVERITY_ORDER,
     stageLabel,
@@ -28,11 +31,13 @@
     engineFilter: string;
     repoFilter: string;
     relevanceFilter: SecurityRelevanceFilter;
-    onReviewGaps: () => void;
+    onReviewGaps: (filter?: ReachFilter) => void;
+    reachFilter: ReachFilter;
     onToggleSeverity: (level: SecuritySeverity) => void;
     onToggleEngine: (engine: string) => void;
     onToggleRepo: (repoPath: string) => void;
     onToggleMitigated: () => void;
+    onContinuity?: () => void;
   }
 
   let {
@@ -45,24 +50,92 @@
     engineFilter,
     repoFilter,
     relevanceFilter,
-    onReviewGaps,
+    onReviewGaps, reachFilter,
     onToggleSeverity,
     onToggleEngine,
     onToggleRepo,
     onToggleMitigated,
+    onContinuity,
   }: Props = $props();
 
+  const states = ['called', 'flow_reported', 'no_call_found', 'dependency_only', 'unassessed', 'partial'] as const;
+  const notes = $derived((detail.scan.skipped ?? []).map(note => ({ note, gap: goCoverageGap(note) })));
   const livePercent = $derived(
     liveProgress && liveProgress.total_steps > 0
       ? Math.min(100, Math.max(0, Math.round((liveProgress.completed_steps / liveProgress.total_steps) * 100)))
       : null,
   );
   const isLive = $derived(detail.scan.status === 'queued' || detail.scan.status === 'running');
+  let scopeOpen = $state(false);
+  function recordedTime(label: 'Updated' | 'Checked', value?: string) {
+    const ms = value ? Date.parse(value) : NaN;
+    if (!Number.isFinite(ms) || ms <= 0) return label === 'Updated' ? 'Update time unavailable' : 'Check time unavailable';
+    return label + ' ' + new Date(ms).toLocaleString(undefined, {
+      year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+    });
+  }
+  const areas = $derived(reportedAreas(detail.findings));
+  const importedReport = $derived(
+    detail.scan.status === 'completed'
+      && detail.scan.engines.length === 0
+      && detail.findings.some((f) => Boolean(f.sarif_source) || f.engine === 'sarif'),
+  );
+  // An import records folders without establishing that Otto ran a scan.
+  const scopeLabel = $derived.by(() => {
+    if (!scannedScope?.explicit) return 'Repository scope unrecorded';
+    if (!importedReport || scannedScope.unavailable.size) return scannedScope.headline;
+    const { scannedCount, totalProjectRoots } = scannedScope;
+    return totalProjectRoots === 1
+      ? 'Imported report'
+      : `Imported report · ${scannedCount} of ${totalProjectRoots} repos`;
+  });
+  const nameInHeadline = $derived(scannedScope?.explicit && !importedReport
+    && scannedScope.totalProjectRoots === 1 && !scannedScope.unavailable.size);
+  // A failed or canceled saved report establishes nothing about the repos it
+  // didn't finish: its scope line and severity row must not read like a clean scan.
+  function incompleteScope(
+    status: SecurityScanDetail['scan']['status'],
+    scope: Pick<ScannedScopeSummary, 'explicit' | 'scannedCount' | 'repos'> | null,
+    progress: Pick<SecurityScanProgress, 'roots_completed' | 'roots_total'> | null | undefined,
+    saved: number,
+  ): { headline: string; missing: string; counts: string } | null {
+    if (status !== 'failed' && status !== 'cancelled') return null;
+    const verb = status === 'failed' ? 'Failed scan' : 'Canceled scan';
+    const counts = `Severity counts not established: the scan ${status === 'failed' ? 'failed' : 'was canceled'} before the report was complete.`
+      + (saved ? ` ${saved} ${saved === 1 ? 'finding was' : 'findings were'} saved before it stopped.` : '');
+    if (!scope?.explicit) return { headline: `${verb} · Repository scope unrecorded`, missing: '', counts };
+    const total = scope.scannedCount;
+    const done = progress && progress.roots_total > 0 ? Math.min(total, Math.max(0, progress.roots_completed)) : 0;
+    const names = scope.repos.filter((r) => r.count === 0).map((r) => r.name);
+    const missing = total < 2 || !names.length ? ''
+      : `No saved results: ${names.length <= 3 ? names.join(', ') : `${names.slice(0, 2).join(', ')}, +${names.length - 2} more`}`;
+    const headline = total === 1 && done === 0 && scope.repos[0]
+      ? `${verb} · ${scope.repos[0].name} didn’t finish`
+      : `${verb} · ${done} of ${total} ${total === 1 ? 'repo' : 'repos'} finished`;
+    return { headline, missing, counts };
+  }
+  const incomplete = $derived(incompleteScope(detail.scan.status, scannedScope,
+    detail.scan.progress ?? detail.progress, detail.findings.length));
 </script>
+
+{#snippet goNotes()}
+  {#each notes as { note, gap }, i (i)}
+    {#if gap}
+      <div class="go-note">
+        <strong>{gap.title}</strong>
+        <p>{gap.detail}</p>
+        <details><summary>Show diagnostic</summary><p>{note.reason}</p></details>
+      </div>
+    {/if}
+  {/each}
+{/snippet}
 
 {#if scannedScope}
   <div class="sec-summary-card" data-testid="security-scan-summary">
     <div class="sec-summary-top">
+      {#if incomplete}
+        <p class="priorities sec-muted" data-testid="security-counts-unestablished">{incomplete.counts}</p>
+      {:else}
       <div class="priorities" role="group" aria-label="Filter by severity">
         {#each SEVERITY_ORDER as level (level)}
           {#if level !== 'unknown' || summary.bySeverity.unknown > 0}
@@ -74,12 +147,13 @@
           {/if}
         {/each}
       </div>
+      {/if}
       {#if detail.scan.status === 'completed' && summary.reachTotal > 0}
         <div class="coverage">
           <div>
             <strong>Reachability assessed for {summary.reachTotal - summary.reachReviewCount} of {summary.reachTotal}</strong>
             <span class="sec-muted">
-              Dependency and source findings
+              Dependency and source occurrences across all relevance levels
               {#if summary.crossRootCount}
                 · {summary.crossRootCount} cross-repository {summary.crossRootCount === 1 ? 'trace' : 'traces'}.
               {:else if scannedScope.scannedCount > 1}
@@ -88,7 +162,7 @@
             </span>
           </div>
           {#if summary.reachReviewCount}
-            <button type="button" class="btn small" onclick={onReviewGaps}
+            <button type="button" class="btn small" onclick={() => onReviewGaps()}
               title="Show missing, dependency-only and partial evidence across all relevance levels">
               Review gaps ({summary.reachReviewCount})
             </button>
@@ -96,25 +170,96 @@
         </div>
       {/if}
     </div>
+    {#if detail.scan.status === 'completed' && summary.reachTotal}
+      <details class="evidence">
+        <summary>
+          Reachability evidence
+          {#if summary.evidenceCounts.called} · {summary.evidenceCounts.called} called{/if}
+          {#if summary.evidenceCounts.flow_reported} · {summary.evidenceCounts.flow_reported} {summary.evidenceCounts.flow_reported === 1 ? 'flow' : 'flows'}{/if}
+          {#if summary.evidenceCounts.no_call_found} · {summary.evidenceCounts.no_call_found} with no call in build{/if}
+          {#if summary.evidenceCounts.dependency_only} · {summary.evidenceCounts.dependency_only} dependency only{/if}
+          {#if summary.evidenceCounts.unassessed} · {summary.evidenceCounts.unassessed} without call or flow evidence{/if}
+        </summary>
+        <div class="sec-pill-group" role="group" aria-label="Review reported evidence">
+          {#each states as state (state)}
+            <button class="chip" type="button" disabled={!summary.evidenceCounts[state]} aria-pressed={reachFilter === state}
+              onclick={() => onReviewGaps(state)}>{reachLabels[state]} · {summary.evidenceCounts[state]}</button>
+          {/each}
+          {#if summary.crossRootCount}
+            <button class="chip" type="button" aria-pressed={reachFilter === 'cross_repo'}
+              onclick={() => onReviewGaps('cross_repo')}>Cross-repository trace · {summary.crossRootCount}</button>
+          {/if}
+        </div>
+        <p class="sec-muted">SCA and SAST findings across all relevance levels. Choosing evidence replaces other filters.
+          Partial and cross-repository traces overlap the totals. A missing call applies only to the reported build.</p>
+      </details>
+    {/if}
     <div class="sec-summary-top">
-      <details class="sec-scope-details">
+      <details class="sec-scope-details" bind:open={scopeOpen}>
         <summary class="sec-scope-summary">
-          <strong>{scannedScope.headline}</strong>
-          {#if scannedScope.inlinePreview}
+          <strong>{incomplete?.headline ?? scopeLabel}</strong>
+          {#if detail.scan.skipped?.length} · Partial coverage{/if}
+          {#if incomplete}
+            {#if incomplete.missing}<span class="sec-muted"> · {incomplete.missing}</span>{/if}
+          {:else if scannedScope.inlinePreview && !nameInHeadline}
             <span class="sec-muted preview"> · {scannedScope.inlinePreview}</span>
           {/if}
         </summary>
+        {#if scopeOpen && !isLive}
+          {#if detail.scan.status === 'completed'}{@render goNotes()}{/if}
+          <section class="report-versions" aria-label="Saved versions">
+            <strong>Saved versions · {importedReport ? 'Imported' : detail.scan.trigger === 'scheduled' ? 'Scheduled' : detail.scan.trigger === 'manual' ? 'Manual' : 'Trigger unavailable'}</strong>
+            {#each detail.scan.engines as run, i (i)}
+              <div>
+                <bdi>{engineLabel(run.name)} · {run.version?.version?.trim() || 'Version unavailable'}</bdi>
+                <div class="sec-muted">{recordedTime('Updated', run.version?.updated_at)} · {recordedTime('Checked', run.version?.checked_at)}</div>
+              </div>
+            {:else}
+              {#if detail.scan.engine && !importedReport}
+                {@const legacy = detail.scan.engine}
+                <div>
+                  <bdi>Legacy scanner · {legacy.version?.trim() || 'Version unavailable'}</bdi>
+                  <div class="sec-muted">{recordedTime('Updated', legacy.updated_at)} · {recordedTime('Checked', legacy.checked_at)}</div>
+                </div>
+              {:else}
+                <span class="sec-muted">No scanner version recorded.</span>
+              {/if}
+            {/each}
+            <span class="sec-muted">Rule package and advisory revisions unavailable. The report doesn’t record their source, last refresh or offline status.</span>
+          </section>
+        {/if}
+        {#if scopeOpen && detail.scan.status === 'completed'}
+          <div class="report-areas">
+            <strong>Reported findings · {detail.findings.length} before filters and review decisions</strong>
+            <dl>
+              {#each areas as area (area.label)}
+                <div><dt>{area.label}</dt><dd>{area.count}</dd></div>
+              {/each}
+            </dl>
+            <p class="sec-muted">Zero means no saved rows in that category. These counts can’t confirm which checks ran.
+              {#if isTruncated}This report is truncated. Counts may be incomplete.{/if}
+              {#if !detail.scan.engines.length}Scanner runs weren’t recorded.{/if}
+              {#if !scannedScope.explicit}Repository names come from findings or the current project.{/if}
+            </p>
+          </div>
+        {/if}
+        {#if scopeOpen && detail.scan.status === 'completed'}
+          {#key detail.scan.id}
+            <SavedCoverage report={detail.scan.id} roots={detail.scan.scanned_roots ?? []} />
+          {/key}
+        {/if}
         {#if scannedScope.repos.length > 0}
           <div class="sec-repo-chips">
             {#each scannedScope.repos as repo (repo.path)}
               <button
                 type="button"
-                class="chip"
+                class="chip scope-filter"
+                disabled={scannedScope.unavailable.has(repo.path)}
                 aria-pressed={repoFilter === repo.path}
                 title={repo.path}
                 onclick={() => onToggleRepo(repo.path)}
               >
-                {repo.name} ({repo.count})
+                {repo.name} ({scannedScope.unavailable.has(repo.path) ? 'unavailable' : incomplete && !repo.count ? 'no saved results' : repo.count})
               </button>
             {/each}
           </div>
@@ -124,12 +269,13 @@
             {#each summary.byEngine as item (item.engine)}
               <button
                 type="button"
-                class="chip"
+                class="chip scope-filter"
                 aria-pressed={engineFilter === item.engine}
                 onclick={() => onToggleEngine(item.engine)}
               >
                 {item.label} · {item.count}
                 {#each detail.scan.engines.filter(run => run.name === item.engine) as run, i (i)}
+                  {#if run.version?.version?.trim()} · {run.version.version.trim()}{/if}
                   · {run.mode} · {formatElapsedMs(run.metrics.wall_ms)}
                 {/each}
               </button>
@@ -138,7 +284,7 @@
         {/if}
       </details>
       {#if isTruncated}
-        <Badge tone="warn" label="Truncated" title="The scan reached its maximum findings cap." />
+        <Badge tone="warn" label="Truncated" title="Only part of the report is available. Counts may be incomplete." />
       {/if}
       {#if summary.mitigatedCount > 0}
         <button type="button" class="btn ghost small" aria-label={`${summary.mitigatedCount} mitigated by runtime`} aria-pressed={relevanceFilter === 'runtime_mitigated'} onclick={onToggleMitigated}>
@@ -147,6 +293,33 @@
       {/if}
     </div>
   </div>
+{/if}
+
+{#if detail.scan.status === 'completed'}
+  {#if importedReport}
+    <div class="coverage-gap" data-testid="imported-report-identity-note">
+      <strong>Imported report · No stable occurrence keys</strong>
+      <p>Reimported SARIF results stay open until reviewed so unmatched imports never silently hide findings.</p>
+      {#if onContinuity}
+        <button type="button" class="btn small ghost" onclick={onContinuity}>Review continuity…</button>
+      {/if}
+    </div>
+  {/if}
+  {#if scannedScope?.unavailable.size}
+    <div class="coverage-gap">
+      <strong>Repository scope changed</strong>
+      <p>Some repositories from this report are unavailable in the current project. Counts cover only the remaining repositories.
+        See the repository list above for details.</p>
+    </div>
+  {/if}
+  {#if !scannedScope && notes.some(({ gap }) => gap)}
+    <details class="evidence"><summary>Partial coverage</summary>{@render goNotes()}</details>
+  {/if}
+  {#each notes as { note, gap }, i (i)}
+    {#if !gap}
+      <p class={note.failed ? 'sec-error' : 'sec-muted'}>{note.failed ? note.reason : `${engineLabel(note.engine)} skipped: ${note.reason}`}</p>
+    {/if}
+  {/each}
 {/if}
 
 {#if isLive}
@@ -205,6 +378,21 @@
 {/if}
 
 <style>
+  .coverage-gap {
+    padding: var(--sp-4);
+    background: var(--warning-soft);
+    border-inline-start: 2px solid var(--warning);
+    font-size: var(--fs-s);
+    overflow-wrap: anywhere;
+  }
+  .coverage-gap p { margin-block: var(--sp-2); }
+  .go-note { font-size: var(--fs-s); margin-block: var(--sp-3); overflow-wrap: anywhere; }
+  .go-note p { margin-block: var(--sp-2); color: var(--text-dim); }
+  .go-note summary { cursor: pointer; }
+  .sec-error { color: var(--danger); overflow-wrap: anywhere; }
+  .evidence { font-size: var(--fs-s); min-inline-size: 0; }
+  .evidence summary { cursor: pointer; color: var(--text); overflow-wrap: anywhere; }
+  .evidence p { margin-block-start: var(--sp-3); }
   .sec-summary-card { display: grid; gap: var(--sp-4); padding-block-start: var(--sp-5); border-block-start: 1px solid var(--border); }
   .priorities, .coverage { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-4); }
   .priorities { flex: 1 1 360px; }
@@ -271,12 +459,19 @@
   }
   .sec-scope-summary {
     cursor: pointer;
+    overflow-wrap: anywhere;
     font-size: var(--fs-s);
     color: var(--text);
   }
   .sec-scope-summary strong {
     font-weight: 600;
   }
+  .report-versions { display: grid; gap: var(--sp-2); margin-block-start: var(--sp-4); font-size: var(--fs-s); overflow-wrap: anywhere; }
+  .report-areas { margin-block-start: var(--sp-4); font-size: var(--fs-s); }
+  .report-areas dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: var(--sp-2) var(--sp-6); margin-block: var(--sp-3); }
+  .report-areas dl div { display: flex; justify-content: space-between; gap: var(--sp-2); }
+  .report-areas dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .scope-filter { max-inline-size: 100%; white-space: normal; overflow-wrap: anywhere; }
   .sec-repo-chips {
     display: flex;
     flex-wrap: wrap;

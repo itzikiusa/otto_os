@@ -944,6 +944,7 @@ pub(crate) fn parse_zap_report(
                     path: display_uri,
                     line: None,
                     end_line: None,
+                    sarif_source: None,
                     rule: rule.clone(),
                     title: if title.is_empty() {
                         rule.clone()

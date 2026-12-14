@@ -22,6 +22,7 @@ mod sast;
 pub mod schedule;
 mod service;
 mod store;
+pub mod triage;
 mod types;
 pub mod zap;
 

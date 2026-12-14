@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ReportControlsGuide from './ReportControlsGuide.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import type {
@@ -18,10 +19,14 @@
     name: string;
   }
 
+  const checkLabels: [SecurityCheck, string][] = [
+    ['vulnerability', 'Dependencies'], ['secret', 'Secrets'], ['misconfiguration', 'Misconfiguration'],
+    ['license', 'Licenses'], ['sast', 'Source analysis'],
+  ];
+
   interface Props {
     base: string;
     settings: ScanSettings;
-    checkLabels: [SecurityCheck, string][];
     roots: string[];
     excludes: string;
     cron: string;
@@ -65,7 +70,6 @@
   let {
     base,
     settings = $bindable(),
-    checkLabels,
     roots,
     excludes = $bindable(),
     cron = $bindable(),
@@ -162,6 +166,7 @@
       <div class="sec-settings-body">
         <fieldset class="sec-fieldset">
           <legend>Checks</legend>
+          <ReportControlsGuide />
           <div class="sec-checks">
             {#each checkLabels as [check, label] (check)}
               <label class="sec-check-item">

@@ -1,3 +1,10 @@
+/** Optional runs[0].properties.ottoReportedSource on saved SARIF exports.
+ * Values are file-reported SHA-256 digests, never a checkout attestation. */
+export interface SarifReportedSource {
+  repositorySha256?: string;
+  revisionSha256?: string;
+}
+
 export type SecurityCheck =
   | 'vulnerability'
   | 'secret'
@@ -52,11 +59,35 @@ export type SecurityReachState = 'called' | 'no_call_found' | 'flow_reported' | 
 export interface SecurityReachability {
   state: SecurityReachState;
   /** root_index selects a different repository in scan.scanned_roots. */
+  /** Imported SARIF keeps up to 128 ordered locations. A truncated prefix is incomplete, including legacy imports. */
   steps: Array<{ root_index?: number; symbol?: string; path?: string; line?: number }>;
   truncated: boolean;
 }
 
+export interface SarifImportResult {
+  scan_id: string;
+  /** Older daemons return only the saved report id. */
+  counts?: {
+    received: number;
+    saved: number;
+    duplicates: number;
+    non_findings: number;
+    unsupported_locations: number;
+    incomplete_runs: number;
+  };
+}
+
 export interface SecurityFinding {
+  /** Reported by the importer, independent of the "sarif" engine filter. */
+  sarif_source?: {
+    /** Original run ordinal and column unit, independent of review identity. */
+    run_index?: number;
+    column_kind?: 'utf16CodeUnits' | 'unicodeCodePoints' | 'unknown';
+    name?: string;
+    version?: string;
+    start_column?: number;
+    end_column?: number;
+  } | null;
   reachability?: SecurityReachability | null;
   fingerprint: string;
   engine: string;
@@ -113,13 +144,35 @@ export interface SecurityScanSummary {
   progress?: SecurityScanProgress | null;
 }
 
+/** summary.review in an Otto v1 JSON export. Counts rows, including repeats. */
+export interface SecurityReviewCounts {
+  open: number;
+  in_progress: number;
+  not_relevant: number;
+  false_positives: number;
+}
+
+export type ExportedReviewState = 'open' | 'in_progress' | 'not_relevant' | 'false_positive';
+
+export interface SecurityReviewStatus extends Omit<SecurityReviewCounts, 'false_positives'> {
+  total: number;
+  /** Older responses omit this subset. Missing does not mean zero. */
+  false_positives?: number;
+  truncated: boolean;
+  skipped_engines: number;
+  scope_changed?: boolean;
+}
+
 export interface SecurityScanDetail {
   scan: SecurityScanSummary;
   findings: SecurityFinding[];
   annotations: {
+    outcomes?: Record<string, ReviewOutcome>;
     existing: string[];
     baseline: string[];
     suppressions: Record<string, string>;
+    false_positives?: string[];
+    in_progress?: Record<string, { repo_id: string; number: number }>;
   };
   progress?: SecurityScanProgress | null;
   truncated?: boolean;
@@ -188,7 +241,64 @@ export interface SecuritySchedule extends SecurityScheduleInput {
   next_runs: string[];
 }
 
+export type FindingDecision =
+  | { state: 'not_relevant'; reason: string; false_positive?: boolean }
+  | { state: 'in_progress'; repo_id: string; number: number }
+  | { state: 'reopen' };
+
+export interface ReviewTask {
+  id: string;
+  assignee: string;
+  due_at: string | null;
+  snoozed_until: string | null;
+  reason: string;
+}
+export interface ReviewTaskView {
+  task: ReviewTask | null;
+  can_edit: boolean;
+}
+export interface ReviewTaskUpdate {
+  expected_id: string | null;
+  /** Exact username of an active Otto user with Agents Edit who can already open this saved report. Null clears the assignment. */
+  assignee: string | null;
+  due_at?: string | null;
+  snoozed_until?: string | null;
+  reason?: string;
+}
+export interface ReviewTaskTarget {
+  project_id: string;
+  scan_id: string;
+  fingerprint: string;
+  title: string;
+}
+
+export type ReviewOutcome = 'confirmed' | 'deferred' | 'accepted_risk' | 'duplicate' | 'open';
+
+export interface ReviewTransition {
+  outcome: ReviewOutcome | null;
+  previous_outcome: ReviewOutcome | null;
+  id: number;
+  created_at: string;
+  actor_id: string | null;
+  scan_id: string | null;
+  scope: 'project' | 'report' | 'occurrence';
+  previous: FindingDecision | null;
+  decision: FindingDecision;
+  expires_at: string | null;
+  expired: boolean;
+}
+
+export interface ReviewHistory {
+  outcome: ReviewOutcome | null;
+  latest_event: number;
+  current: Exclude<FindingDecision, { state: 'reopen' }> | null;
+  events: ReviewTransition[];
+  next_before: number | null;
+}
+
 export type SecurityManageAction =
+  | { action: 'dismiss_findings'; scan_id: string; fingerprints: string[]; reason: string; false_positive?: boolean }
+  | { action: 'review_finding'; scan_id: string; fingerprint: string; decision: FindingDecision; outcome?: ReviewOutcome; expected_event?: number; expires_at?: string; previous?: Exclude<FindingDecision, { state: 'reopen' }> }
   | { action: 'preview_schedule'; schedule: SecurityScheduleInput }
   | { action: 'set_schedule'; schedule: SecurityScheduleInput | null }
   | { action: 'set_suppression'; fingerprint: string; reason: string | null }

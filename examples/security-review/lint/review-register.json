@@ -1,0 +1,134 @@
+{
+  "version": 1,
+  "category": "lint",
+  "sampling": "sample",
+  "samplingNote": "Seven unique positions in the union of the saved lint reports. The README is one review source.",
+  "left": {
+    "report": "lint-8.69.0.sarif",
+    "producer": "typescript-eslint",
+    "version": "8.69.0",
+    "configuration": "no-unnecessary-condition",
+    "repository": "lint-fixture",
+    "revision": "bda24bc7d0c753be9f7bc9af4032a5d70a44bac9d8f2d9a338591cb9480a0294",
+    "scope": "labels.ts",
+    "policy": "all-diagnostics",
+    "complete": true
+  },
+  "right": {
+    "report": "lint-8.75.0.sarif",
+    "producer": "typescript-eslint",
+    "version": "8.75.0",
+    "configuration": "no-unnecessary-condition",
+    "repository": "lint-fixture",
+    "revision": "bda24bc7d0c753be9f7bc9af4032a5d70a44bac9d8f2d9a338591cb9480a0294",
+    "scope": "labels.ts",
+    "policy": "all-diagnostics",
+    "complete": true
+  },
+  "cases": [
+    {
+      "id": "2:29",
+      "language": "TypeScript",
+      "family": "lint",
+      "left": true,
+      "right": false,
+      "reviews": [
+        {
+          "reviewer": "fixture-notes",
+          "verdict": "incorrect",
+          "evidence": "README.md#2:29"
+        }
+      ],
+      "reason": "version",
+      "explanation": "False positive. The selected string is the value returned to the caller.",
+      "causeEvidence": "typescript-eslint#12728"
+    },
+    {
+      "id": "3:30",
+      "language": "TypeScript",
+      "family": "lint",
+      "left": true,
+      "right": false,
+      "reviews": [
+        {
+          "reviewer": "fixture-notes",
+          "verdict": "incorrect",
+          "evidence": "README.md#3:30"
+        }
+      ],
+      "reason": "version",
+      "explanation": "False positive. Replacing the string with a boolean changes the result.",
+      "causeEvidence": "typescript-eslint#12728"
+    },
+    {
+      "id": "4:19",
+      "language": "TypeScript",
+      "family": "lint",
+      "left": true,
+      "right": true,
+      "reviews": [
+        {
+          "reviewer": "fixture-notes",
+          "verdict": "confirmed",
+          "evidence": "README.md#4:19"
+        }
+      ]
+    },
+    {
+      "id": "5:7",
+      "language": "TypeScript",
+      "family": "lint",
+      "left": true,
+      "right": true,
+      "reviews": [
+        {
+          "reviewer": "fixture-notes",
+          "verdict": "confirmed",
+          "evidence": "README.md#5:7"
+        }
+      ]
+    },
+    {
+      "id": "6:16",
+      "language": "TypeScript",
+      "family": "lint",
+      "left": true,
+      "right": true,
+      "reviews": [
+        {
+          "reviewer": "fixture-notes",
+          "verdict": "confirmed",
+          "evidence": "README.md#6:16"
+        }
+      ]
+    },
+    {
+      "id": "6:47",
+      "language": "TypeScript",
+      "family": "lint",
+      "left": true,
+      "right": true,
+      "reviews": [
+        {
+          "reviewer": "fixture-notes",
+          "verdict": "confirmed",
+          "evidence": "README.md#6:47"
+        }
+      ]
+    },
+    {
+      "id": "7:10",
+      "language": "TypeScript",
+      "family": "lint",
+      "left": true,
+      "right": true,
+      "reviews": [
+        {
+          "reviewer": "fixture-notes",
+          "verdict": "confirmed",
+          "evidence": "README.md#7:10"
+        }
+      ]
+    }
+  ]
+}

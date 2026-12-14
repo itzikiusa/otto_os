@@ -87,7 +87,7 @@ pub(crate) async fn refresh_rules(
     if current.as_ref().is_some_and(|rules| {
         rules.schema_version >= RULES_SCHEMA_VERSION && fresh(&rules.checked_at, 24)
     }) {
-        return Ok(current.expect("cached rules"));
+        return with_scan_policy(current.expect("cached rules"));
     }
     let fetch = async {
         // Fetch primary + all secondary rule packs concurrently while preserving pack order.
@@ -128,9 +128,78 @@ pub(crate) async fn refresh_rules(
     match result {
         Ok(rules) => {
             write_json(&path, &rules).await?;
-            Ok(rules)
+            with_scan_policy(rules)
         }
-        Err(error) => current.ok_or(error),
+        Err(error) => with_scan_policy(current.ok_or(error)?),
+    }
+}
+
+/// Bumped whenever [`with_scan_policy`] changes what a scan runs or reports, so cached
+/// per-file results keyed on the rules digest are not reused across policies.
+const SCAN_POLICY: &str = "otto-sast-policy-1";
+
+/// Otto's own, version-pinned analysis options for every taint-mode rule. The remote
+/// pack's `options` are stripped at compile time; these are the only ones re-added:
+/// - `taint_intrafile`: follow taint through calls to functions defined in the same
+///   file (intra-file, inter-procedural). A helper that returns a constant or a
+///   sanitised value no longer counts as a pass-through, and one that forwards the
+///   input still does. Still per-file: cross-file (`interfile`) analysis stays off.
+/// - `taint_assume_safe_numbers` / `taint_assume_safe_booleans`: a value of numeric or
+///   boolean type cannot carry an injection payload, so it stops the taint.
+fn taint_policy_options() -> Value {
+    json!({
+        "taint_intrafile": true,
+        "taint_assume_safe_numbers": true,
+        "taint_assume_safe_booleans": true,
+    })
+}
+
+/// Applies Otto's scan policy to compiled (or cached) rules: the taint options above and
+/// CWE normalisation of the static descriptions. Idempotent. The digest is recomputed
+/// from the effective config + policy version so the result cache follows the policy.
+fn with_scan_policy(mut rules: Rules) -> Result<Rules> {
+    if let Some(list) = rules.config["rules"].as_array_mut() {
+        for rule in list.iter_mut() {
+            if rule["mode"].as_str() == Some("taint") {
+                if let Some(obj) = rule.as_object_mut() {
+                    obj.insert("options".into(), taint_policy_options());
+                }
+            }
+        }
+    }
+    for (id, description) in rules.descriptions.iter_mut() {
+        normalize_cwes(id, &mut description.cwe);
+    }
+    let encoded = crate::store::encode(&rules.config)?;
+    rules.digest = hex::encode(Sha256::digest(
+        format!("{SCAN_POLICY}\0{encoded}").as_bytes(),
+    ));
+    Ok(rules)
+}
+
+/// Algorithm names (as rule-id tokens) of ciphers MITRE lists as broken or risky
+/// (CWE-327): single DES, Triple DES / DESede, RC2 and RC4.
+const BROKEN_CIPHER_TOKENS: &[&str] = &["des", "desede", "3des", "tripledes", "rc2", "rc4", "arc4"];
+
+/// Community rules tag "DES/3DES is deprecated" as CWE-326 (Inadequate Encryption
+/// Strength) only. CWE-326 is about key length; using a broken or risky algorithm is
+/// CWE-327, which MITRE's own entry names DES as an example of. Keep 326 and add 327 for
+/// rules whose id names such a cipher, so the finding is reachable under either CWE.
+/// Key-size rules (RSA, Blowfish key size, EC curves) stay CWE-326 only.
+fn normalize_cwes(rule_id: &str, cwe: &mut Vec<String>) {
+    if !cwe.iter().any(|c| c == "CWE-326") || cwe.iter().any(|c| c == "CWE-327") {
+        return;
+    }
+    let name = rule_id
+        .rsplit('.')
+        .next()
+        .unwrap_or(rule_id)
+        .to_ascii_lowercase();
+    if name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| BROKEN_CIPHER_TOKENS.contains(&token))
+    {
+        cwe.push("CWE-327".into());
     }
 }
 
@@ -254,7 +323,8 @@ fn compile_rules_multi(packs: &[Vec<u8>]) -> Result<Rules> {
     for rule in &mut retained {
         if let Some(obj) = rule.as_object_mut() {
             // This product runs per-file analysis. Never enable custom or interfile options
-            // from a remotely maintained ruleset implicitly.
+            // from a remotely maintained ruleset implicitly; Otto's own pinned taint
+            // options are applied afterwards by `with_scan_policy`.
             obj.remove("options");
         }
         if let Some(id) = rule["id"].as_str() {
@@ -377,6 +447,7 @@ pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Find
                 path,
                 line,
                 end_line,
+                sarif_source: None,
                 rule: rule.into(),
                 title: text(&description.message, 240),
                 description: description.message.clone(),
@@ -527,5 +598,93 @@ mod tests {
             .collect();
         let unique: HashSet<&str> = ids.iter().copied().collect();
         assert_eq!(ids.len(), unique.len());
+    }
+
+    #[test]
+    fn scan_policy_sets_taint_options_only_on_taint_rules_and_changes_digest() {
+        let pack = json!({"rules": [
+            {"id":"java.taint", "mode":"taint", "languages":["java"],
+                "metadata":{"category":"security"}, "options":{"interfile":true},
+                "pattern-sources":[{"pattern":"source()"}], "pattern-sinks":[{"pattern":"sink(...)"}]},
+            {"id":"java.search", "languages":["java"], "metadata":{"category":"security"},
+                "pattern":"bad(...)"}
+        ]});
+        let compiled = compile_rules(&serde_json::to_vec(&pack).unwrap()).unwrap();
+        let raw_digest = compiled.digest.clone();
+        let rules = with_scan_policy(compiled).unwrap();
+        let by_id = |id: &str| {
+            rules.config["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        let taint = by_id("java.taint");
+        assert_eq!(taint["options"], taint_policy_options());
+        assert!(taint["options"].get("interfile").is_none());
+        assert!(by_id("java.search").get("options").is_none());
+        assert_ne!(rules.digest, raw_digest);
+        // Idempotent: re-applying to already-policed rules (e.g. a cached copy) is stable.
+        let again = with_scan_policy(rules.clone()).unwrap();
+        assert_eq!(again.digest, rules.digest);
+        assert_eq!(again.config, rules.config);
+    }
+
+    #[test]
+    fn broken_cipher_rules_gain_cwe_327_and_key_size_rules_do_not() {
+        let mut des = vec!["CWE-326".to_string()];
+        normalize_cwes(
+            "java.lang.security.audit.crypto.des-is-deprecated.des-is-deprecated",
+            &mut des,
+        );
+        assert_eq!(des, vec!["CWE-326", "CWE-327"]);
+        let mut desede = vec!["CWE-326".to_string()];
+        normalize_cwes("x.desede-is-deprecated", &mut desede);
+        assert_eq!(desede, vec!["CWE-326", "CWE-327"]);
+        let mut rc4 = vec!["CWE-326".to_string()];
+        normalize_cwes("go.crypto.use_of_rc4", &mut rc4);
+        assert_eq!(rc4, vec!["CWE-326", "CWE-327"]);
+        for id in [
+            "java.lang.security.audit.crypto.weak-rsa.use-of-weak-rsa-key",
+            "java.lang.security.audit.blowfish-insufficient-key-size.blowfish-insufficient-key-size",
+            "java.lang.security.audit.weak-ssl-context.weak-ssl-context",
+            // "des" must be a whole token, not a substring.
+            "java.lang.security.audit.design-description",
+        ] {
+            let mut cwe = vec!["CWE-326".to_string()];
+            normalize_cwes(id, &mut cwe);
+            assert_eq!(cwe, vec!["CWE-326"], "{id}");
+        }
+        // Only 326-tagged rules are touched, and 327 is never duplicated.
+        let mut other = vec!["CWE-89".to_string()];
+        normalize_cwes("x.des-sql", &mut other);
+        assert_eq!(other, vec!["CWE-89"]);
+        let mut both = vec!["CWE-326".to_string(), "CWE-327".to_string()];
+        normalize_cwes("x.des-is-deprecated", &mut both);
+        assert_eq!(both, vec!["CWE-326", "CWE-327"]);
+    }
+
+    #[test]
+    fn findings_carry_normalized_cwes_from_policed_rules() {
+        let pack = json!({"rules": [
+            {"id":"java.crypto.des-is-deprecated", "languages":["java"], "metadata":{
+                "category":"security", "cwe":"CWE-326: Inadequate Encryption Strength"},
+                "message":"DES is deprecated", "pattern":"DES"}
+        ]});
+        let rules =
+            with_scan_policy(compile_rules(&serde_json::to_vec(&pack).unwrap()).unwrap()).unwrap();
+        let report = json!({"results":[
+            {"check_id":"java.crypto.des-is-deprecated", "path":"src/A.java",
+                "start":{"line":3,"col":1}, "end":{"line":3,"col":9}, "extra":{"severity":"WARNING"}}
+        ]});
+        let findings = parse(
+            &serde_json::to_vec(&report).unwrap(),
+            Path::new("/project"),
+            &rules,
+        )
+        .unwrap();
+        assert_eq!(findings[0].cwe_ids, vec!["CWE-326", "CWE-327"]);
     }
 }

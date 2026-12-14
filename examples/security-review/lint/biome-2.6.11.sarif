@@ -1,0 +1,37 @@
+{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Biome",
+          "version": "2.6.11"
+        }
+      },
+      "results": [
+        {
+          "ruleId": "lint/correctness/noConstantCondition",
+          "level": "error",
+          "message": {
+            "text": "This condition always evaluates to the same value."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "labels.ts"
+                },
+                "region": {
+                  "startLine": 5,
+                  "startColumn": 7,
+                  "endLine": 5,
+                  "endColumn": 11
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
